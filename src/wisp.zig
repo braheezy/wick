@@ -6,6 +6,7 @@ test {
     _ = guest_memory;
     _ = linux_image;
     _ = @import("virtio/split_queue.zig");
+    _ = @import("virtio/mmio.zig");
 }
 
 /// Reports whether the target matches Wisp's host platform.
