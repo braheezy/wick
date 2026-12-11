@@ -1,4 +1,9 @@
 const std = @import("std");
+pub const guest_memory = @import("guest_memory.zig");
+
+test {
+    _ = guest_memory;
+}
 
 /// Reports whether the target matches Wisp's host platform.
 pub fn supportsHostTarget(target: std.Target) bool {

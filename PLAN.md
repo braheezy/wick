@@ -14,6 +14,8 @@ Implement VM and single-vCPU ownership, RAM mapping and checked guest address tr
 
 **Done when** the fixture reaches a known exit, repeated runs release all resources, and a forced partial startup failure exercises rollback.
 
+Verified on the reference Mac with `zig build hvf-smoke`. The probe checks the HVC syndrome and register marker, rejects an invalid entry after vCPU creation, and runs the fixture again after teardown.
+
 ## 2. Boot Linux to Zig PID 1
 
 Pin a kernel revision, configuration, and initramfs build. Implement direct Image loading, boot registers, FDT, early serial, interrupts, timers, and shutdown. Check guest layout in pure tests and validate the FDT with an independent parser.

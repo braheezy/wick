@@ -1,21 +1,15 @@
 pub fn main(init: std.process.Init) !void {
-    // Repeat in the same process to check that teardown allows a new VM.
-    const cycle_count = 2;
-    for (0..cycle_count) |_| {
-        const create_status = hvf.hv_vm_create(null);
-        if (create_status != hvf.HV_SUCCESS) {
-            std.log.err("hv_vm_create failed with status {d}", .{create_status});
-            return error.VmCreateFailed;
-        }
-
-        const destroy_status = hvf.hv_vm_destroy();
-        if (destroy_status != hvf.HV_SUCCESS) {
-            std.log.err("hv_vm_destroy failed with status {d}", .{destroy_status});
-            return error.VmDestroyFailed;
-        }
+    try guest.run(.execute);
+    if (guest.run(.invalid_entry)) |_| {
+        return error.ExpectedGuestAddressOutOfBounds;
+    } else |failure| {
+        if (failure != error.GuestAddressOutOfBounds) return failure;
     }
-
-    try std.Io.File.stdout().writeStreamingAll(init.io, "Hypervisor VM lifecycle passed twice.\n");
+    try guest.run(.execute);
+    try std.Io.File.stdout().writeStreamingAll(
+        init.io,
+        "ARM64 guest reached the expected HVC twice and recovered from a failed setup.\n",
+    );
 
     // Look up the optional entry point so older systems can still run the lifecycle probe.
     const symbol = hvf.dlsym(hvf.RTLD_DEFAULT, "hv_gic_get_distributor_size");
@@ -41,3 +35,4 @@ pub fn main(init: std.process.Init) !void {
 
 const std = @import("std");
 const hvf = @import("hvf");
+const guest = @import("guest.zig");

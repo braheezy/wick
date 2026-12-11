@@ -51,6 +51,15 @@ pub fn build(b: *std.Build) void {
     b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK")
         .dependOn(&translate.step);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
+    const assemble = b.addSystemCommand(&.{
+        "/usr/bin/xcrun", "clang", "-target", "aarch64-none-elf", "-c",
+    });
+    assemble.addFileArg(b.path("tests/fixtures/guest_exit.S"));
+    assemble.addArg("-o");
+    const fixture_object = assemble.addOutputFileArg("guest_exit.o");
+    const extract = b.addSystemCommand(&.{ b.graph.zig_exe, "objcopy", "-O", "binary" });
+    extract.addFileArg(fixture_object);
+    const fixture_binary = extract.addOutputFileArg("guest_exit.bin");
     const probe = b.addExecutable(.{
         .name = "wisp-hvf-smoke",
         .root_module = b.createModule(.{
@@ -58,9 +67,13 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{.{ .name = "hvf", .module = bindings }},
+            .imports = &.{
+                .{ .name = "hvf", .module = bindings },
+                .{ .name = "wisp", .module = wisp },
+            },
         }),
     });
+    probe.root_module.addAnonymousImport("guest_exit", .{ .root_source_file = fixture_binary });
     probe.root_module.linkFramework("Hypervisor", .{});
 
     const sign = b.addSystemCommand(&.{
