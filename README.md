@@ -16,6 +16,25 @@ The diagnostic currently checks the build target. The pure test requires no hype
 
 Run `zig build hvf-smoke` on an Apple Silicon Mac with the macOS SDK selected by Xcode Command Line Tools. The build translates the SDK headers in [bindings.h](src/hvf/bindings.h), assembles the [guest fixture](tests/fixtures/guest_exit.S), and ad-hoc signs the probe with the hypervisor entitlement. The probe maps a 16 KiB guest page and runs one vCPU to a known hypervisor call. It rejects an out-of-bounds entry after allocating VM resources, tears those resources down, and boots the fixture again in the same process. Run `zig build hvf-bindings` to regenerate the build-local bindings on their own.
 
-On macOS 27.2.1 with SDK 27.2, the guest passed both runs and the framework reported a 65,536-byte GIC distributor region. The SDK marks the GIC query available from macOS 15.0. The probe resolves it at runtime, and the query result is a capability observation. Wisp's minimum macOS release remains open until the Linux boot path is tested.
+On macOS 27.2.1 with SDK 27.2, the guest passed both runs and the framework reported a 65,536-byte GIC distributor region. The SDK marks the GIC query available from macOS 15.0. The assembly probe resolves it at runtime.
+
+## Linux boot smoke test
+
+With `dtc` on your PATH and an uncompressed ARM64 Linux `Image`, run:
+
+```sh
+zig build linux-smoke -- /path/to/Image
+```
+
+The build compiles the [device tree](guest/platform.dts) and packages a static Zig [PID 1](guest/init.zig) in a deterministic newc initramfs. The probe boots at EL1 with one vCPU, 256 MiB of RAM, an in-kernel GICv3, and a polling 8250 console. PID 1 sleeps briefly to exercise the virtual timer, prints `WISP_PID1_READY`, and requests a PSCI poweroff through Linux. The host requires both readiness and shutdown. The Linux probe uses the macOS 15.0 GIC APIs and has been tested on 27.2.1.
+
+The reference image is Ubuntu Noble ARM64 `6.8.0-117-generic` (Ubuntu build `6.8.0-117.117`). The tested artifact came from the local Colima boot partition. To reproduce it, extract the corresponding Ubuntu package's `boot/vmlinuz-6.8.0-117-generic` and decompress it with `gzip -dc vmlinuz-6.8.0-117-generic > Image`. Verify the digest before comparing measurements. [Ubuntu package](https://packages.ubuntu.com/en/noble-updates/arm64/linux-image-6.8.0-117-generic/download)
+
+| Reference artifact | SHA-256 |
+| --- | --- |
+| Decompressed `Image` | `ce3cccafc326c6e1cf88a35e2976df1c084f5b1349abc70d0c94f7573181450e` |
+| `config-6.8.0-117-generic` | `674a12de6965a79b143d40ac67188b2db06d6fa64994dd2c25458e3cf1e8ae41` |
+
+Other kernels need built-in ARM GICv3, architected timer, PSCI, 8250 console and DT serial support, initramfs, and ELF support. The probe logs VM setup time and elapsed host time from vCPU entry to the readiness marker. Setup timing starts after the boot artifacts are loaded. The reference kernel and verbose console are intended for bring-up measurements.
 
 See [NOTES.md](NOTES.md) for the architecture and [PLAN.md](PLAN.md) for implementation milestones.

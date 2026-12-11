@@ -1,8 +1,10 @@
 const std = @import("std");
 pub const guest_memory = @import("guest_memory.zig");
+pub const linux_image = @import("linux_image.zig");
 
 test {
     _ = guest_memory;
+    _ = linux_image;
 }
 
 /// Reports whether the target matches Wisp's host platform.

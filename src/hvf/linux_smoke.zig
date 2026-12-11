@@ -1,0 +1,253 @@
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(gpa);
+    if (args.len != 2) {
+        std.log.err("usage: zig build linux-smoke -- /path/to/ARM64/Image", .{});
+        return error.ExpectedLinuxImagePath;
+    }
+
+    const image = try std.Io.Dir.cwd().readFileAlloc(
+        init.io,
+        args[1],
+        gpa,
+        .limited(dtb_offset),
+    );
+    const layout = try linux_image.layout(image, dtb_offset);
+    const ram = try allocateRam();
+    @memcpy(ram[layout.offset..][0..image.len], image);
+    @memcpy(ram[dtb_offset..][0..dtb.len], dtb);
+    @memcpy(ram[initrd_offset..][0..initramfs.len], initramfs);
+
+    // A host-side alarm also bounds a vCPU run that never returns to the exit loop.
+    _ = hvf.alarm(30);
+    defer _ = hvf.alarm(0);
+
+    const setup_started = std.Io.Clock.awake.now(init.io);
+    check("hv_vm_create", hvf.hv_vm_create(null)) catch |failure| {
+        try releaseRam(ram);
+        return failure;
+    };
+    const result = boot(init.io, ram, ram_base + layout.offset, setup_started);
+    // A failed destroy leaves the memory mapped until this process exits.
+    try check("hv_vm_destroy", hvf.hv_vm_destroy());
+    try releaseRam(ram);
+    try result;
+    std.log.info("guest powered off and VM resources released", .{});
+}
+
+const std = @import("std");
+const hvf = @import("hvf");
+const linux_image = @import("wisp").linux_image;
+
+const ram_base = 0x4000_0000;
+const ram_size_bytes = 256 * 1024 * 1024;
+const dtb_offset = 252 * 1024 * 1024;
+const initrd_offset = 254 * 1024 * 1024;
+const gic_distributor_base = 0x0800_0000;
+const gic_redistributor_base = 0x080a_0000;
+const uart_base = 0x0900_0000;
+const dtb = @embedFile("dtb");
+const initramfs = @embedFile("initramfs");
+
+comptime {
+    std.debug.assert(dtb.len <= initrd_offset - dtb_offset);
+    std.debug.assert(initramfs.len <= ram_size_bytes - initrd_offset);
+    std.debug.assert(dtb_offset % 8 == 0);
+}
+
+fn allocateRam() ![]u8 {
+    // Anonymous pages start zeroed without eagerly touching the full guest address space.
+    const mapped = hvf.mmap(
+        null,
+        ram_size_bytes,
+        hvf.PROT_READ | hvf.PROT_WRITE,
+        hvf.MAP_PRIVATE | hvf.MAP_ANON,
+        -1,
+        0,
+    );
+    if (mapped == hvf.MAP_FAILED) return error.HostRamAllocationFailed;
+    const bytes: [*]u8 = @ptrCast(mapped orelse return error.NullHostMapping);
+    return bytes[0..ram_size_bytes];
+}
+
+fn releaseRam(ram: []u8) !void {
+    if (hvf.munmap(ram.ptr, ram.len) != 0) return error.HostRamReleaseFailed;
+}
+
+fn boot(io: std.Io, ram: []u8, entry: u64, started: std.Io.Timestamp) !void {
+    const permissions = hvf.HV_MEMORY_READ | hvf.HV_MEMORY_WRITE | hvf.HV_MEMORY_EXEC;
+    try check("hv_vm_map", hvf.hv_vm_map(ram.ptr, ram_base, ram.len, permissions));
+    const result = bootMapped(io, entry, started);
+    try check("hv_vm_unmap", hvf.hv_vm_unmap(ram_base, ram.len));
+    try result;
+}
+
+fn bootMapped(io: std.Io, entry: u64, started: std.Io.Timestamp) !void {
+    const gic = hvf.hv_gic_config_create() orelse return error.GicConfigurationFailed;
+    defer hvf.os_release(gic);
+    try check("GIC distributor", hvf.hv_gic_config_set_distributor_base(gic, gic_distributor_base));
+    try check(
+        "GIC redistributor",
+        hvf.hv_gic_config_set_redistributor_base(gic, gic_redistributor_base),
+    );
+    try check("hv_gic_create", hvf.hv_gic_create(gic));
+
+    var vcpu: hvf.hv_vcpu_t = 0;
+    var exit_info: [*c]hvf.hv_vcpu_exit_t = null;
+    try check("hv_vcpu_create", hvf.hv_vcpu_create(&vcpu, &exit_info, null));
+    const result = run(io, vcpu, exit_info, entry, started);
+    try check("hv_vcpu_destroy", hvf.hv_vcpu_destroy(vcpu));
+    try result;
+}
+
+fn run(
+    io: std.Io,
+    vcpu: hvf.hv_vcpu_t,
+    exit_info: [*c]hvf.hv_vcpu_exit_t,
+    entry: u64,
+    started: std.Io.Timestamp,
+) !void {
+    if (exit_info == null) return error.MissingVcpuExitInfo;
+    // Register CPU 0's affinity with the in-kernel GIC before Linux probes its redistributor.
+    try check("set MPIDR_EL1", hvf.hv_vcpu_set_sys_reg(vcpu, hvf.HV_SYS_REG_MPIDR_EL1, 1 << 31));
+    // Linux ARM64 direct boot enters EL1h with DAIF masked and DTB in X0.
+    try set(vcpu, hvf.HV_REG_CPSR, 0x3c5);
+    try set(vcpu, hvf.HV_REG_PC, entry);
+    try set(vcpu, hvf.HV_REG_X0, ram_base + dtb_offset);
+    try set(vcpu, hvf.HV_REG_X1, 0);
+    try set(vcpu, hvf.HV_REG_X2, 0);
+    try set(vcpu, hvf.HV_REG_X3, 0);
+
+    var console = Console{};
+    const kernel_entry = std.Io.Clock.awake.now(io);
+    std.log.info("VM setup: {d} ms", .{started.durationTo(kernel_entry).toMilliseconds()});
+    const exit_count_max = 1_000_000;
+    for (0..exit_count_max) |_| {
+        try check("hv_vcpu_run", hvf.hv_vcpu_run(vcpu));
+        switch (exit_info.*.reason) {
+            hvf.HV_EXIT_REASON_EXCEPTION => {},
+            else => {
+                std.log.err("unexpected Linux vCPU exit reason {d}", .{exit_info.*.reason});
+                return error.UnexpectedLinuxExit;
+            },
+        }
+
+        const exception = exit_info.*.exception;
+        const syndrome = exception.syndrome;
+        const exception_class: u6 = @truncate(syndrome >> 26);
+        switch (exception_class) {
+            0x16 => if (try psci(vcpu)) {
+                const ready_at = console.ready_at orelse return error.GuestPoweredOffBeforeReady;
+                std.log.info("kernel entry to PID 1 ready: {d} ms", .{
+                    kernel_entry.durationTo(ready_at).toMilliseconds(),
+                });
+                return;
+            },
+            0x24 => try console.mmio(io, vcpu, syndrome, exception.physical_address),
+            0x18 => try systemRegister(vcpu, syndrome),
+            else => {
+                std.log.err("unhandled Linux exception ESR=0x{x} PC=0x{x} IPA=0x{x}", .{
+                    syndrome, try get(vcpu, hvf.HV_REG_PC), exception.physical_address,
+                });
+                return error.UnhandledLinuxException;
+            },
+        }
+    }
+
+    return error.LinuxExitBudgetExceeded;
+}
+
+fn systemRegister(vcpu: hvf.hv_vcpu_t, syndrome: u64) !void {
+    // Linux clears OSLAR_EL1 and OSDLR_EL1. This VM exposes no guest debug resources.
+    const iss = syndrome & 0x1ff_ffff;
+    const register_encoding = iss & ~@as(u64, 0x3e0);
+    if (register_encoding != 0x28_0400 and register_encoding != 0x28_0406) {
+        std.log.err("unhandled system register access ESR=0x{x}", .{syndrome});
+        return error.UnhandledSystemRegister;
+    }
+    try advancePc(vcpu);
+}
+
+// PSCI 0.2 function IDs and return values are defined by Arm DEN0022.
+fn psci(vcpu: hvf.hv_vcpu_t) !bool {
+    const call = try get(vcpu, hvf.HV_REG_X0);
+    switch (call) {
+        0x8400_0000 => try set(vcpu, hvf.HV_REG_X0, 2),
+        0x8400_0008 => return true,
+        else => try set(vcpu, hvf.HV_REG_X0, std.math.maxInt(u64)),
+    }
+    return false;
+}
+
+const Console = struct {
+    registers: [8]u8 = @splat(0),
+    line: [1024]u8 = undefined,
+    line_len: usize = 0,
+    ready_at: ?std.Io.Timestamp = null,
+
+    fn mmio(self: *Console, io: std.Io, vcpu: hvf.hv_vcpu_t, syndrome: u64, ipa: u64) !void {
+        // Arm ESR_ELx data abort ISS. The UART exposes eight byte-addressed registers.
+        if (ipa < uart_base or ipa >= uart_base + self.registers.len) {
+            std.log.err("unmapped guest access IPA=0x{x} ESR=0x{x}", .{ ipa, syndrome });
+            return error.UnhandledGuestAddress;
+        }
+        if (syndrome & (1 << 24) == 0) return error.MissingDataAbortSyndrome;
+        if ((syndrome >> 22) & 3 != 0) return error.UnsupportedUartAccessSize;
+        const index: usize = @intCast(ipa - uart_base);
+        const register: u5 = @truncate(syndrome >> 16);
+        const dlab = self.registers[3] & 0x80 != 0;
+
+        if (syndrome & (1 << 6) != 0) {
+            const value: u8 = if (register == 31) 0 else @truncate(try get(vcpu, register));
+            if (index == 0 and !dlab) {
+                try self.transmit(io, value);
+            } else {
+                self.registers[index] = value;
+            }
+        } else if (register != 31) {
+            const value: u8 = switch (index) {
+                2 => 0xc1, // FIFO present with no interrupt pending.
+                5 => 0x60, // Holding register and transmitter empty.
+                6 => 0xb0, // CTS, DSR, and carrier detect.
+                else => self.registers[index],
+            };
+            try set(vcpu, register, value);
+        }
+
+        try advancePc(vcpu);
+    }
+
+    fn transmit(self: *Console, io: std.Io, byte: u8) !void {
+        self.line[self.line_len] = byte;
+        self.line_len += 1;
+        if (byte == '\n' or self.line_len == self.line.len) {
+            const line = self.line[0..self.line_len];
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r\n"), "WISP_PID1_READY")) {
+                self.ready_at = std.Io.Clock.awake.now(io);
+            }
+            try std.Io.File.stdout().writeStreamingAll(io, line);
+            self.line_len = 0;
+        }
+    }
+};
+
+fn advancePc(vcpu: hvf.hv_vcpu_t) !void {
+    const pc = try get(vcpu, hvf.HV_REG_PC);
+    try set(vcpu, hvf.HV_REG_PC, pc +% 4);
+}
+
+fn get(vcpu: hvf.hv_vcpu_t, register: hvf.hv_reg_t) !u64 {
+    var value: u64 = 0;
+    try check("hv_vcpu_get_reg", hvf.hv_vcpu_get_reg(vcpu, register, &value));
+    return value;
+}
+
+fn set(vcpu: hvf.hv_vcpu_t, register: hvf.hv_reg_t, value: u64) !void {
+    try check("hv_vcpu_set_reg", hvf.hv_vcpu_set_reg(vcpu, register, value));
+}
+
+fn check(operation: []const u8, status: hvf.hv_return_t) error{HypervisorCallFailed}!void {
+    if (status == hvf.HV_SUCCESS) return;
+    std.log.err("{s} failed with status {d}", .{ operation, status });
+    return error.HypervisorCallFailed;
+}

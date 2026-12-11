@@ -29,9 +29,11 @@ pub fn build(b: *std.Build) void {
     b.step("test", "Run Wisp tests without hypervisor access").dependOn(&run_tests.step);
 
     const smoke = b.step("hvf-smoke", "Sign and run the Hypervisor.framework lifecycle probe");
+    const linux_smoke = b.step("linux-smoke", "Boot an uncompressed ARM64 Linux Image");
     if (target.result.os.tag != .macos or target.result.cpu.arch != .aarch64) {
         const unsupported = b.addFail("hvf-smoke requires an Apple Silicon macOS target");
         smoke.dependOn(&unsupported.step);
+        linux_smoke.dependOn(&unsupported.step);
         return;
     }
 
@@ -76,6 +78,54 @@ pub fn build(b: *std.Build) void {
     probe.root_module.addAnonymousImport("guest_exit", .{ .root_source_file = fixture_binary });
     probe.root_module.linkFramework("Hypervisor", .{});
 
+    smoke.dependOn(&signedRun(b, probe).step);
+
+    const init = b.addExecutable(.{
+        .name = "init",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("guest/init.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
+            .optimize = .small,
+        }),
+    });
+    const archive = b.addExecutable(.{
+        .name = "wisp-initramfs",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("guest/archive.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+        }),
+    });
+    const pack = b.addRunArtifact(archive);
+    pack.addArtifactArg(init);
+    const initramfs = pack.captureStdOut(.{ .basename = "initramfs.cpio" });
+
+    const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
+    const dtb = dtc.addOutputFileArg("wisp.dtb");
+    dtc.addFileArg(b.path("guest/platform.dts"));
+
+    const linux_probe = b.addExecutable(.{
+        .name = "wisp-linux-smoke",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hvf/linux_smoke.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "hvf", .module = bindings },
+                .{ .name = "wisp", .module = wisp },
+            },
+        }),
+    });
+    linux_probe.root_module.linkFramework("Hypervisor", .{});
+    linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
+    linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
+    const run_linux = signedRun(b, linux_probe);
+    run_linux.addPassthruArgs();
+    linux_smoke.dependOn(&run_linux.step);
+}
+
+fn signedRun(b: *std.Build, executable: *std.Build.Step.Compile) *std.Build.Step.Run {
     const sign = b.addSystemCommand(&.{
         "/bin/sh",       "-eu", "-c",
         \\/bin/cp "$1" "$3"
@@ -84,10 +134,10 @@ pub fn build(b: *std.Build) void {
         ,
         "wisp-hvf-sign",
     });
-    sign.addArtifactArg(probe);
+    sign.addArtifactArg(executable);
     sign.addFileArg(b.path("src/hvf/entitlements.plist"));
-    const signed_probe = sign.addOutputFileArg("wisp-hvf-smoke");
+    const signed_probe = sign.addOutputFileArg(executable.name);
     const run_probe = b.addSystemCommand(&.{"/usr/bin/env"});
     run_probe.addFileArg(signed_probe);
-    smoke.dependOn(&run_probe.step);
+    return run_probe;
 }

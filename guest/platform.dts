@@ -1,0 +1,58 @@
+/dts-v1/;
+
+/ {
+    compatible = "wisp,linux-smoke";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    chosen {
+        bootargs = "console=ttyS0,115200 earlycon=uart8250,mmio,0x09000000 rdinit=/init";
+        stdout-path = "/serial@9000000";
+        linux,initrd-start = <0 0x4fe00000>;
+        linux,initrd-end = <0 0x50000000>;
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        cpu@0 {
+            compatible = "arm,arm-v8";
+            device_type = "cpu";
+            reg = <0>;
+        };
+    };
+
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0 0x40000000 0 0x10000000>;
+    };
+
+    psci {
+        compatible = "arm,psci-0.2";
+        method = "hvc";
+    };
+
+    gic: interrupt-controller@8000000 {
+        compatible = "arm,gic-v3";
+        #address-cells = <0>;
+        #interrupt-cells = <3>;
+        interrupt-controller;
+        reg = <0 0x08000000 0 0x10000>, <0 0x080a0000 0 0x20000>;
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+        always-on;
+    };
+
+    serial@9000000 {
+        compatible = "ns16550a";
+        reg = <0 0x09000000 0 8>;
+        interrupts = <0 1 4>;
+        clock-frequency = <1843200>;
+        no-loopback-test;
+    };
+};
