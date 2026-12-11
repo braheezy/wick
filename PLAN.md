@@ -26,6 +26,8 @@ Verified on the reference Mac with the Ubuntu ARM64 Image identified in [README.
 
 ## 3. Add storage and guest control
 
+Started with a host-independent split-queue implementation for direct descriptor chains. The first slice assumes access is serialized with guest execution and allows one outstanding chain per queue. MMIO transport, interrupt delivery, block and console devices, and the guest control protocol follow.
+
 Implement Virtio-MMIO split queues, console, and block support. Cover negotiation, reset, descriptor validation, and completion. Define message versioning, size limits, request correlation, and disconnect behavior for the Zig guest agent. Evaluate virtio-vsock as the durable transport. A framed virtio console can carry the first slice if vsock delays it.
 
 **Done when** the guest retains flushed test data across reboot and answers a host control request. Exercise malformed queues and shutdown during pending I/O.
