@@ -30,5 +30,25 @@ fn checkDisk() bool {
         if (linux.fsync(fd) != 0) std.process.exit(10);
     }
     if (linux.close(fd) != 0) std.process.exit(11);
+    checkControl();
     return verified;
+}
+
+fn checkControl() void {
+    const raw = linux.openat(linux.AT.FDCWD, "/dev/hvc0", .{ .ACCMODE = .RDWR }, 0);
+    if (raw > std.math.maxInt(i32)) std.process.exit(12);
+    const fd: i32 = @intCast(raw);
+    var settings: linux.termios = undefined;
+    if (linux.ioctl(fd, linux.T.CGETS, @intFromPtr(&settings)) != 0) std.process.exit(13);
+    settings.lflag.ECHO = false;
+    settings.lflag.ICANON = true;
+    if (linux.ioctl(fd, linux.T.CSETS, @intFromPtr(&settings)) != 0) std.process.exit(14);
+    const hello = "1 HELLO\n";
+    if (linux.write(fd, hello, hello.len) != hello.len) std.process.exit(15);
+    var frame: [32]u8 = undefined;
+    if (linux.read(fd, &frame, frame.len) != 9) std.process.exit(16);
+    if (!std.mem.eql(u8, frame[0..7], "1 PING ") or frame[8] != '\n') std.process.exit(17);
+    frame[3] = 'O';
+    if (linux.write(fd, &frame, 9) != 9) std.process.exit(18);
+    if (linux.close(fd) != 0) std.process.exit(19);
 }

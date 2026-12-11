@@ -13,11 +13,29 @@ pub fn main(init: std.process.Init) !void {
         .limited(dtb_offset),
     );
     const layout = try linux_image.layout(image, dtb_offset);
-    const disk = try gpa.alloc(u8, if (block_enabled) 4 * 1024 * 1024 else 0);
-    @memset(disk, 0);
-    for (0..if (block_enabled) 2 else 1) |iteration| {
-        try bootOnce(init.io, image, layout.offset, disk, iteration);
+    if (!block_enabled) return bootOnce(init.io, image, layout.offset, &.{}, 0);
+
+    // Unlink immediately so even a timeout cannot leave a disk behind.
+    var path = "/tmp/wisp-block-XXXXXX".*;
+    const fd = hvf.mkstemp(&path);
+    if (fd < 0) return error.CreateDiskFailed;
+    defer if (hvf.close(fd) != 0) std.log.err("disk close failed", .{});
+    if (hvf.unlink(&path) != 0) return error.UnlinkDiskFailed;
+    const size = 4 * 1024 * 1024;
+    if (hvf.ftruncate(fd, size) != 0) return error.ResizeDiskFailed;
+    for (0..2) |iteration| {
+        const flags = hvf.PROT_READ | hvf.PROT_WRITE;
+        const mapped = hvf.mmap(null, size, flags, hvf.MAP_SHARED, fd, 0);
+        if (mapped == hvf.MAP_FAILED) return error.MapDiskFailed;
+        const bytes: [*]u8 = @ptrCast(mapped orelse return error.NullDiskMapping);
+        const result = bootOnce(init.io, image, layout.offset, bytes[0..size], iteration);
+        if (hvf.munmap(mapped, size) != 0) return error.UnmapDiskFailed;
+        try result;
     }
+}
+
+fn syncDisk(disk: []u8) !void {
+    if (hvf.msync(disk.ptr, disk.len, hvf.MS_SYNC) != 0) return error.DiskFlushFailed;
 }
 
 fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration: usize) !void {
@@ -31,12 +49,17 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
     defer _ = hvf.alarm(0);
 
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
+    if (block_enabled) device.sync = syncDisk;
+    var devices = Devices{
+        .block = &device,
+        .control = Control.init(ram, ram_base, if (iteration == 0) '1' else '2'),
+    };
     const setup_started = std.Io.Clock.awake.now(io);
     check("hv_vm_create", hvf.hv_vm_create(null)) catch |failure| {
         try releaseRam(ram);
         return failure;
     };
-    const result = boot(io, ram, ram_base + offset, setup_started, &device);
+    const result = boot(io, ram, ram_base + offset, setup_started, &devices);
     // A failed destroy leaves the memory mapped until this process exits.
     try check("hv_vm_destroy", hvf.hv_vm_destroy());
     try releaseRam(ram);
@@ -47,6 +70,11 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
 }
 
 const block_enabled = @import("options").block;
+const Control = @import("wisp").control.Device;
+const Devices = struct {
+    block: *Block,
+    control: Control,
+};
 const Block = @import("wisp").block.Device;
 const std = @import("std");
 const hvf = @import("hvf");
@@ -87,15 +115,15 @@ fn releaseRam(ram: []u8) !void {
     if (hvf.munmap(ram.ptr, ram.len) != 0) return error.HostRamReleaseFailed;
 }
 
-fn boot(io: std.Io, ram: []u8, entry: u64, started: std.Io.Timestamp, device: *Block) !bool {
+fn boot(io: std.Io, ram: []u8, entry: u64, started: std.Io.Timestamp, devices: *Devices) !bool {
     const permissions = hvf.HV_MEMORY_READ | hvf.HV_MEMORY_WRITE | hvf.HV_MEMORY_EXEC;
     try check("hv_vm_map", hvf.hv_vm_map(ram.ptr, ram_base, ram.len, permissions));
-    const result = bootMapped(io, entry, started, device);
+    const result = bootMapped(io, entry, started, devices);
     try check("hv_vm_unmap", hvf.hv_vm_unmap(ram_base, ram.len));
     return result;
 }
 
-fn bootMapped(io: std.Io, entry: u64, started: std.Io.Timestamp, device: *Block) !bool {
+fn bootMapped(io: std.Io, entry: u64, started: std.Io.Timestamp, devices: *Devices) !bool {
     const gic = hvf.hv_gic_config_create() orelse return error.GicConfigurationFailed;
     defer hvf.os_release(gic);
     try check("GIC distributor", hvf.hv_gic_config_set_distributor_base(gic, gic_distributor_base));
@@ -108,7 +136,7 @@ fn bootMapped(io: std.Io, entry: u64, started: std.Io.Timestamp, device: *Block)
     var vcpu: hvf.hv_vcpu_t = 0;
     var exit_info: [*c]hvf.hv_vcpu_exit_t = null;
     try check("hv_vcpu_create", hvf.hv_vcpu_create(&vcpu, &exit_info, null));
-    const result = run(io, vcpu, exit_info, entry, started, device);
+    const result = run(io, vcpu, exit_info, entry, started, devices);
     try check("hv_vcpu_destroy", hvf.hv_vcpu_destroy(vcpu));
     return result;
 }
@@ -119,7 +147,7 @@ fn run(
     exit_info: [*c]hvf.hv_vcpu_exit_t,
     entry: u64,
     started: std.Io.Timestamp,
-    device: *Block,
+    devices: *Devices,
 ) !bool {
     if (exit_info == null) return error.MissingVcpuExitInfo;
     // Register CPU 0's affinity with the in-kernel GIC before Linux probes its redistributor.
@@ -155,12 +183,19 @@ fn run(
                 std.log.info("kernel entry to PID 1 ready: {d} ms", .{
                     kernel_entry.durationTo(ready_at).toMilliseconds(),
                 });
+                if (block_enabled) {
+                    try devices.control.finish();
+                    std.log.info("guest answered control request {c}", .{devices.control.id});
+                }
                 return console.verified;
             },
             0x24 => {
                 const ipa = exception.physical_address;
                 if (ipa >= 0x0a000000 and ipa < 0x0a000200) {
-                    try blockAccess(device, vcpu, syndrome, @intCast(ipa - 0x0a000000));
+                    try deviceAccess(devices.block, vcpu, syndrome, @intCast(ipa - 0x0a000000), 34);
+                } else if (ipa >= 0x0a001000 and ipa < 0x0a001200) {
+                    const offset: u32 = @intCast(ipa - 0x0a001000);
+                    try deviceAccess(&devices.control, vcpu, syndrome, offset, 35);
                 } else {
                     try console.mmio(io, vcpu, syndrome, ipa);
                 }
@@ -200,7 +235,13 @@ fn psci(vcpu: hvf.hv_vcpu_t) !bool {
     return false;
 }
 
-fn blockAccess(device: *Block, vcpu: hvf.hv_vcpu_t, syndrome: u64, offset: u32) !void {
+fn deviceAccess(
+    device: anytype,
+    vcpu: hvf.hv_vcpu_t,
+    syndrome: u64,
+    offset: u32,
+    spi: u32,
+) !void {
     if (syndrome & (1 << 24) == 0) return error.MissingDataAbortSyndrome;
     if ((syndrome >> 22) & 3 != 2 or offset % 4 != 0) return error.InvalidBlockAccess;
     const register: u5 = @truncate(syndrome >> 16);
@@ -209,7 +250,7 @@ fn blockAccess(device: *Block, vcpu: hvf.hv_vcpu_t, syndrome: u64, offset: u32) 
         const asserted = device.transport.interruptAsserted();
         try device.write(@fromBackingInt(offset), value);
         const level = device.transport.interruptAsserted();
-        if (level != asserted) try check("block SPI", hvf.hv_gic_set_spi(34, level));
+        if (level != asserted) try check("Virtio SPI", hvf.hv_gic_set_spi(spi, level));
     } else if (register != 31) {
         // A zero device ID marks an empty Virtio-MMIO slot for the boot-only probe.
         const value = if (!block_enabled and offset == 8) 0 else device.read(offset);

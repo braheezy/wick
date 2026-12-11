@@ -60,7 +60,8 @@ pub const Transport = struct {
     device_features: u24,
     ram: []u8,
     ram_base: u64,
-    queue: QueueState = .{},
+    queues: [2]QueueState = @splat(.{}),
+    queue_count: u8,
     device_features_select: u32 = 0,
     driver_features_select: u32 = 0,
     driver_features: u64 = 0,
@@ -72,12 +73,16 @@ pub const Transport = struct {
         device_id: u32,
         vendor_id: u32,
         device_features: u24 = 0,
+        queue_count: u8 = 1,
         ram: []u8,
         ram_base: u64,
     }) Transport {
         std.debug.assert(config.device_id != 0);
+        std.debug.assert(config.queue_count > 0);
+        std.debug.assert(config.queue_count <= 2);
         return .{
             .device_id = config.device_id,
+            .queue_count = config.queue_count,
             .vendor_id = config.vendor_id,
             .device_features = config.device_features,
             .ram = config.ram,
@@ -96,12 +101,12 @@ pub const Transport = struct {
                 1 => 1,
                 else => 0,
             },
-            .queue_size_max => if (transport.queue_select == 0)
+            .queue_size_max => if (transport.queue_select < transport.queue_count)
                 split.size_max
             else
                 0,
-            .queue_ready => if (transport.queue_select == 0)
-                @intFromBool(transport.queue.active != null)
+            .queue_ready => if (transport.queue_select < transport.queue_count)
+                @intFromBool(transport.queues[transport.queue_select].active != null)
             else
                 0,
             .interrupt_status => transport.interrupt_status,
@@ -171,19 +176,21 @@ pub const Transport = struct {
     }
 
     fn activeQueue(transport: *Transport, index: u32) ?*split.Queue {
-        if (index != 0) return null;
+        if (index >= transport.queue_count) return null;
         if (transport.status & status_driver_ok == 0) return null;
         if (transport.status & (status_needs_reset | status_failed) != 0) return null;
-        if (transport.queue.active) |*queue| return queue;
+        if (transport.queues[index].active) |*queue| return queue;
         return null;
     }
 
     fn writeStatus(transport: *Transport, value: u32) !void {
         if (value == 0) {
-            if (transport.queue.active) |queue| {
-                if (queue.pending != null) return error.RequestInFlight;
+            for (&transport.queues) |*slot| {
+                if (slot.active) |*queue| {
+                    if (queue.pending != null) return error.RequestInFlight;
+                }
             }
-            transport.queue = .{};
+            transport.queues = @splat(.{});
             transport.device_features_select = 0;
             transport.driver_features_select = 0;
             transport.driver_features = 0;
@@ -208,8 +215,8 @@ pub const Transport = struct {
     }
 
     fn writeQueue(transport: *Transport, register: Register, value: u32) !void {
-        if (transport.queue_select != 0) return;
-        const slot = &transport.queue;
+        if (transport.queue_select >= transport.queue_count) return;
+        const slot = &transport.queues[transport.queue_select];
         if (slot.active) |queue| {
             if (register == .queue_ready and value == 0) {
                 if (queue.pending != null) return error.RequestInFlight;

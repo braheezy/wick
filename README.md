@@ -39,6 +39,8 @@ Other kernels need built-in ARM GICv3, architected timer, PSCI, 8250 console and
 
 ## Virtio block smoke test
 
-Run `zig build linux-smoke -Dblock=true -- /path/to/Image` with the reference kernel. This requires built-in Virtio-MMIO, Virtio block, and devtmpfs. The first guest writes a sector to a fresh 4 MiB RAM disk and calls fsync. The host requires a Virtio flush, destroys the VM, then boots a second guest with the same disk. The second PID 1 must read the expected contents and print `WISP_DISK_OK`. The disk disappears when the probe exits. These timings include device initialization and disk access.
+Run `zig build linux-smoke -Dblock=true -- /path/to/Image` with the reference kernel. This requires built-in Virtio-MMIO, Virtio block, Virtio console, and devtmpfs. The first guest writes a sector to a fresh 4 MiB temporary file and calls fsync. The host synchronizes the shared mapping on flush, tears down the VM, and remaps the file for a second guest. That guest must read the expected contents and print `WISP_DISK_OK`. The file is unlinked immediately and released on process exit. The single-vCPU smoke backend handles flush synchronously.
+
+Both guests open `/dev/hvc0` and send `1 HELLO`. The host sends `1 PING N` and expects `1 PONG N` with the same single-digit boot ID. Frames are newline terminated with at most 32 bytes before the newline. Each boot has one request and a 30-second watchdog. Reset clears partial frames and shutdown with an unanswered request fails the probe.
 
 See [NOTES.md](NOTES.md) for the architecture and [PLAN.md](PLAN.md) for implementation milestones.

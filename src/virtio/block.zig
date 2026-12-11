@@ -2,13 +2,14 @@ const std = @import("std");
 const split = @import("split_queue.zig");
 const mmio = @import("mmio.zig");
 
-// Virtio 1.3 §5.2.4 and §5.2.6. The smoke disk lives across VM resets in host RAM.
+// Virtio 1.3 §5.2.4 and §5.2.6. The caller owns the disk backing.
 pub const sector_bytes = 512;
 const feature_flush = 1 << 9;
 
 pub const Device = struct {
     transport: mmio.Transport,
     disk: []u8,
+    sync: ?*const fn ([]u8) anyerror!void = null,
     flush_count: u64 = 0,
 
     pub fn init(options: struct { ram: []u8, base: u64, disk: []u8 }) Device {
@@ -65,7 +66,7 @@ pub const Device = struct {
                 return error.UnsupportedRequest;
             }
             if (buffers.len != 0 or sector != 0) return error.InvalidFlush;
-            // Synchronous copies are already visible to subsequent reads of this volatile disk.
+            if (self.sync) |sync| try sync(self.disk);
             self.flush_count += 1;
             return 0;
         }
@@ -90,6 +91,9 @@ pub const Device = struct {
                 @memcpy(data, buffer.bytes);
             }
             offset += buffer.bytes.len;
+        }
+        if (!reading and self.transport.driver_features & feature_flush == 0) {
+            if (self.sync) |sync| try sync(self.disk);
         }
         return if (reading) @intCast(size) else 0;
     }

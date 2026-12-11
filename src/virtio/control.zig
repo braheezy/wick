@@ -1,0 +1,112 @@
+const std = @import("std");
+const split = @import("split_queue.zig");
+const mmio = @import("mmio.zig");
+
+// Virtio 1.3 §5.3.2, single-port console. Guest sends HELLO after opening hvc0.
+// One bounded ASCII request per connection. A reset discards any partial response.
+pub const Device = struct {
+    transport: mmio.Transport,
+    state: enum { opening, sending, waiting, answered } = .opening,
+    line: [32]u8 = undefined,
+    length: usize = 0,
+    sent: usize = 0,
+    id: u8,
+
+    pub fn init(ram: []u8, base: u64, id: u8) Device {
+        return .{
+            .transport = mmio.Transport.init(.{
+                .device_id = 3,
+                .vendor_id = 0x575350,
+                .queue_count = 2,
+                .ram = ram,
+                .ram_base = base,
+            }),
+            .id = id,
+        };
+    }
+
+    pub fn read(self: *Device, offset: u32) u32 {
+        return self.transport.read(@fromBackingInt(offset));
+    }
+
+    pub fn write(self: *Device, register: mmio.Register, value: u32) !void {
+        const notified = try self.transport.write(register, value);
+        if (register == .status and value == 0) {
+            self.state = .opening;
+            self.length = 0;
+            self.sent = 0;
+        }
+        const index = notified orelse return;
+        var scratch: [split.size_max]split.Buffer = undefined;
+        if (index == 1) {
+            for (0..split.size_max) |_| {
+                const chain = try self.transport.take(1, &scratch) orelse break;
+                for (chain) |buffer| {
+                    if (buffer.writable) return error.InvalidConsoleDirection;
+                    for (buffer.bytes) |byte| try self.receive(byte);
+                }
+                try self.transport.complete(.{ .index = 1, .written_bytes = 0 });
+            }
+        }
+        if (self.state != .sending) return;
+        var request = "1 PING 0\n".*;
+        request[7] = self.id;
+        for (0..split.size_max) |_| {
+            const chain = try self.transport.take(0, &scratch) orelse break;
+            const before = self.sent;
+            for (chain) |buffer| {
+                if (!buffer.writable) return error.InvalidConsoleDirection;
+                const count = @min(buffer.bytes.len, request.len - self.sent);
+                @memcpy(buffer.bytes[0..count], request[self.sent..][0..count]);
+                self.sent += count;
+            }
+            try self.transport.complete(.{
+                .index = 0,
+                .written_bytes = @intCast(self.sent - before),
+            });
+            if (self.sent == request.len) {
+                self.state = .waiting;
+                break;
+            }
+        }
+    }
+
+    /// Shutdown invalidates partial frames. No guest buffers survive a successful write.
+    pub fn finish(self: *Device) !void {
+        const answered = self.state == .answered and self.length == 0;
+        try self.write(.status, 0);
+        if (!answered) return error.MissingControlReply;
+    }
+
+    fn receive(self: *Device, byte: u8) !void {
+        if (byte != '\n') {
+            if (self.length == self.line.len) return error.ControlFrameTooLong;
+            self.line[self.length] = byte;
+            self.length += 1;
+            return;
+        }
+        const line = std.mem.trimEnd(u8, self.line[0..self.length], "\r");
+        self.length = 0;
+        if (self.state == .opening and std.mem.eql(u8, line, "1 HELLO")) {
+            self.state = .sending;
+            return;
+        }
+        if (self.state != .waiting) return error.UnexpectedControlFrame;
+        var expected = "1 PONG 0".*;
+        expected[7] = self.id;
+        if (!std.mem.eql(u8, line, &expected)) return error.InvalidControlReply;
+        self.state = .answered;
+    }
+};
+
+test "reset drops partial control traffic and stale replies fail correlation" {
+    var ram: [16]u8 = @splat(0);
+    var device = Device.init(&ram, 0, '2');
+    device.state = .waiting;
+    for ("1 PONG 1") |byte| try device.receive(byte);
+    try std.testing.expectError(error.InvalidControlReply, device.receive('\n'));
+    try device.receive('1');
+    try std.testing.expectError(error.MissingControlReply, device.finish());
+    try std.testing.expectEqual(@as(usize, 0), device.length);
+    try std.testing.expect(device.state == .opening);
+}

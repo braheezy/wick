@@ -1,9 +1,11 @@
+pub const control = @import("virtio/control.zig");
 const std = @import("std");
 pub const block = @import("virtio/block.zig");
 pub const guest_memory = @import("guest_memory.zig");
 pub const linux_image = @import("linux_image.zig");
 
 test {
+    _ = control;
     _ = block;
     _ = guest_memory;
     _ = linux_image;
