@@ -1,10 +1,10 @@
 // Virtio 1.3 §5.11 and Linux v6.8 fs/fuse/virtio_fs.c. The pinned Zig 0.17.0
 // linux/{virtio_fs,fuse}.h UAPI supplies layouts. Negotiate only FUSE 7.31.
 const std = @import("std");
-const abi = @import("fs_abi");
+pub const abi = @import("fs_abi");
 const mmio = @import("mmio.zig");
 const split = @import("split_queue.zig");
-const Input = abi.fuse_in_header;
+pub const Input = abi.fuse_in_header;
 const Output = abi.fuse_out_header;
 const contents = "hello from wisp\n";
 const Errno = std.os.linux.E;
@@ -21,10 +21,20 @@ comptime {
     std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
 }
 
+// One header plus a batch of forget records covering the entire export table.
+pub const input_max = 4096;
+
 pub const Device = struct {
     transport: mmio.Transport,
     initialized: bool = false,
     did_read: bool = false,
+    backend: ?Backend = null,
+
+    pub const Backend = struct {
+        context: *anyopaque,
+        request: *const fn (*anyopaque, Input, []const u8, *Reply) void,
+        reset: *const fn (*anyopaque) void,
+    };
 
     pub fn init(ram: []u8, base: u64) Device {
         return .{ .transport = mmio.Transport.init(.{
@@ -48,6 +58,7 @@ pub const Device = struct {
     }
 
     pub fn write(self: *Device, register: mmio.Register, value: u32) !void {
+        if (self.backend != null) return error.RequiresFsWorker;
         const notified = try self.transport.write(register, value);
         if (register == .status and value == 0) {
             self.initialized = false;
@@ -64,7 +75,7 @@ pub const Device = struct {
 
     // Snapshot bounded input before touching potentially aliased guest output.
     fn exchange(self: *Device, index: u8, chain: []const split.Buffer) u32 {
-        var input: [512]u8 = undefined;
+        var input: [input_max]u8 = undefined;
         var length: usize = 0;
         var capacity: usize = 0;
         for (chain) |buffer| {
@@ -76,17 +87,9 @@ pub const Device = struct {
             @memcpy(input[length..][0..buffer.bytes.len], buffer.bytes);
             length += buffer.bytes.len;
         }
-        if (length < @sizeOf(Input)) return 0;
-        const header = decode(Input, input[0..@sizeOf(Input)]);
-        if (header.len != length or header.total_extlen != 0) return 0;
-        if (header.opcode == abi.FUSE_FORGET or header.opcode == abi.FUSE_BATCH_FORGET) return 0;
-        if (index != 1 or capacity < @sizeOf(Output)) return 0;
-
         var reply = Reply{};
-        self.dispatch(header, input[@sizeOf(Input)..length], &reply);
-        if (reply.len > capacity) return 0;
-        const out = Output{ .len = reply.len, .unique = header.unique, .@"error" = reply.status };
-        @memcpy(reply.bytes[0..@sizeOf(Output)], std.mem.asBytes(&out));
+        const written = self.process(index, input[0..length], capacity, &reply);
+        if (written == 0) return 0;
         var offset: usize = 0;
         for (chain) |buffer| {
             if (!buffer.writable) continue;
@@ -95,6 +98,32 @@ pub const Device = struct {
             offset += count;
             if (offset == reply.len) break;
         }
+        return written;
+    }
+
+    /// Uses worker-owned input and writes directly into the staged reply.
+    pub fn process(self: *Device, index: u8, input: []const u8, capacity: usize, reply: *Reply) u32 {
+        const length = input.len;
+        if (length < @sizeOf(Input)) return 0;
+        const header = decode(Input, input[0..@sizeOf(Input)]);
+        if (header.len != length or header.total_extlen != 0) return 0;
+        if (header.opcode == abi.FUSE_FORGET or header.opcode == abi.FUSE_BATCH_FORGET) {
+            if (self.initialized) {
+                if (self.backend) |backend| {
+                    backend.request(backend.context, header, input[@sizeOf(Input)..length], reply);
+                }
+            }
+            return 0;
+        }
+        if (index != 1 or capacity < @sizeOf(Output)) return 0;
+
+        reply.len = @sizeOf(Output);
+        reply.status = 0;
+        reply.capacity = capacity - @sizeOf(Output);
+        self.dispatch(header, input[@sizeOf(Input)..length], reply);
+        if (reply.len > capacity) return 0;
+        const out = Output{ .len = reply.len, .unique = header.unique, .@"error" = reply.status };
+        @memcpy(reply.bytes[0..@sizeOf(Output)], std.mem.asBytes(&out));
         if (reply.status == 0) {
             if (header.opcode == abi.FUSE_INIT) self.initialized = true;
             if (header.opcode == abi.FUSE_DESTROY) self.initialized = false;
@@ -112,6 +141,13 @@ pub const Device = struct {
             return reply.put(abi.fuse_init_out{ .major = 7, .minor = 31, .max_write = 4096 });
         }
         if (!self.initialized) return reply.fail(.PROTO);
+        if (self.backend) |backend| {
+            if (header.opcode == abi.FUSE_DESTROY) {
+                if (body.len != 0) return reply.fail(.INVAL);
+                return backend.reset(backend.context);
+            }
+            return backend.request(backend.context, header, body, reply);
+        }
         const node = header.nodeid;
         switch (header.opcode) {
             abi.FUSE_LOOKUP => {
@@ -149,7 +185,7 @@ pub const Device = struct {
     }
 };
 
-fn decode(comptime T: type, bytes: []const u8) T {
+pub fn decode(comptime T: type, bytes: []const u8) T {
     std.debug.assert(bytes.len == @sizeOf(T));
     return std.mem.bytesToValue(T, bytes[0..@sizeOf(T)]);
 }
@@ -164,16 +200,25 @@ fn attributes(node: u64) abi.fuse_attr {
     };
 }
 
-const Reply = struct {
-    bytes: [@sizeOf(Output) + @sizeOf(abi.fuse_entry_out)]u8 = undefined,
+pub const Reply = struct {
+    // Linux v6.8 fs/fuse defaults to 32 pages without FUSE_MAX_PAGES (4 KiB guest pages).
+    pub const payload_max = 128 * 1024;
+    pub const size_max = @sizeOf(Output) + payload_max;
+    bytes: [size_max]u8 = undefined,
+
     len: u32 = @sizeOf(Output),
     status: i32 = 0,
+    capacity: usize = payload_max,
 
-    fn fail(self: *Reply, code: Errno) void {
+    pub fn payload(self: *Reply) []u8 {
+        return self.bytes[@sizeOf(Output)..];
+    }
+
+    pub fn fail(self: *Reply, code: Errno) void {
         self.status = -@as(i32, @backingInt(code));
     }
 
-    fn put(self: *Reply, value: anytype) void {
+    pub fn put(self: *Reply, value: anytype) void {
         self.data(std.mem.asBytes(&value));
     }
 

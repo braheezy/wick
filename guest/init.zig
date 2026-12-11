@@ -70,6 +70,9 @@ fn checkFs() void {
         const rc = linux.syscall3(.init_module, @intFromPtr(module), module.len, @intFromPtr(""));
         if (rc != 0) std.process.exit(29);
     }
+    if (@import("options").host_fs) {
+        if (linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0) != 0) std.process.exit(48);
+    }
     for (0..2) |_| checkMount();
 }
 
@@ -82,6 +85,78 @@ fn checkMount() void {
     const expected = "hello from wisp\n";
     if (linux.read(fd, &bytes, bytes.len) != expected.len) std.process.exit(32);
     if (!std.mem.eql(u8, bytes[0..expected.len], expected)) std.process.exit(33);
+    if (@import("options").host_fs) measureFs(fd);
     if (linux.close(fd) != 0) std.process.exit(34);
     if (linux.umount2("/mnt", 0) != 0) std.process.exit(35);
+}
+
+fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    if (linux.clock_gettime(.MONOTONIC, &ts) != 0) std.process.exit(36);
+    return @intCast(ts.sec * std.time.ns_per_s + ts.nsec);
+}
+
+// Linux v6.8 include/uapi/linux/stat.h and fs/readdir.c (linux_dirent64).
+fn measureFs(fd: i32) void {
+    var stat: linux.Statx = undefined;
+    var bytes: [16]u8 = undefined;
+    var lookup: [128]u64 = undefined;
+    var scan: [128]u64 = undefined;
+    var read: [128]u64 = undefined;
+    for (0..lookup.len) |i| {
+        const start = nowNs();
+        if (linux.statx(linux.AT.FDCWD, "/mnt/hello", 0, .{ .SIZE = true }, &stat) != 0) {
+            std.process.exit(37);
+        }
+        const found = nowNs();
+        if (linux.pread(fd, &bytes, bytes.len, 0) != bytes.len) std.process.exit(38);
+        const loaded = nowNs();
+        scanRoot();
+        scan[i] = nowNs() - loaded;
+        lookup[i] = found - start;
+        read[i] = loaded - found;
+        if (stat.size != bytes.len or !std.mem.eql(u8, &bytes, "hello from wisp\n")) {
+            std.process.exit(39);
+        }
+    }
+    report("statx", &lookup);
+    report("scan", &scan);
+    report("pread", &read);
+}
+
+fn report(name: []const u8, samples: *[128]u64) void {
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    var buffer: [96]u8 = undefined;
+    const line = std.fmt.bufPrint(&buffer, "wisp fs {s} p50_ns={d} p99_ns={d}\n", .{
+        name, samples[63], samples[126],
+    }) catch std.process.exit(40);
+    // printk uses the synchronous console path, avoiding the 16-byte UART FIFO limit.
+    const raw = linux.openat(linux.AT.FDCWD, "/dev/kmsg", .{ .ACCMODE = .WRONLY }, 0);
+    if (raw > std.math.maxInt(i32)) std.process.exit(41);
+    const fd: i32 = @intCast(raw);
+    if (linux.write(fd, line.ptr, line.len) != line.len) std.process.exit(49);
+    if (linux.close(fd) != 0) std.process.exit(50);
+}
+
+fn scanRoot() void {
+    const raw = linux.openat(linux.AT.FDCWD, "/mnt", .{ .DIRECTORY = true }, 0);
+    if (raw > std.math.maxInt(i32)) std.process.exit(42);
+    const fd: i32 = @intCast(raw);
+    var buffer: [4096]u8 = undefined;
+    var found = false;
+    for (0..256) |_| {
+        const size = linux.getdents64(fd, &buffer, buffer.len);
+        if (size > buffer.len) std.process.exit(43);
+        if (size == 0) break;
+        var pos: usize = 0;
+        while (pos < size) {
+            const record = buffer[pos..size];
+            if (record.len < 20) std.process.exit(44);
+            const len = std.mem.readInt(u16, record[16..18], .little);
+            if (len < 20 or len > record.len) std.process.exit(45);
+            if (std.mem.startsWith(u8, record[19..len], "hello\x00")) found = true;
+            pos += len;
+        }
+    } else std.process.exit(46);
+    if (!found or linux.close(fd) != 0) std.process.exit(47);
 }

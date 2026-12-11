@@ -109,6 +109,22 @@ pub fn build(b: *std.Build) void {
     b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK")
         .dependOn(&translate.step);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
+    const export_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/hvf/Export.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "hvf", .module = bindings },
+                .{ .name = "wisp", .module = wisp },
+            },
+        }),
+    });
+    const run_exports = b.addRunArtifact(export_tests);
+    check.dependOn(&run_exports.step);
+    b.step("test-export", "Test macOS read-only exports without a VM")
+        .dependOn(&run_exports.step);
     const assemble = b.addSystemCommand(&.{
         "/usr/bin/xcrun", "clang", "-target", "aarch64-none-elf", "-c",
     });
@@ -143,7 +159,9 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "replay", replay);
     const block = b.option(bool, "block", "Check Virtio block across two boots") orelse false;
     options.addOption(bool, "block", block);
-    const fs = b.option(bool, "fs", "Mount and read the VirtioFS fixture") orelse false;
+    const root = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory");
+    const fs = (b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false) or root != null;
+    options.addOption(bool, "host_fs", root != null);
     options.addOption(bool, "fs", fs);
     const init = b.addExecutable(.{
         .name = "init",
@@ -213,6 +231,7 @@ pub fn build(b: *std.Build) void {
     const signed_linux = signProbe(b, linux_probe);
     const run_linux = signedRun(b, signed_linux);
     if (wick) run_linux.stdio = .inherit;
+    if (root) |path| run_linux.addArg(path);
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);
 

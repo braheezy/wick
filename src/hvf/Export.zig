@@ -1,0 +1,430 @@
+// macOS 27.2 SDK sys/fcntl.h, sys/stat.h and dirent.h. Resolve every child
+// from the original root in one kernel path walk, never from a moved parent fd.
+const Export = @This();
+const std = @import("std");
+const c = std.c;
+const sdk = @import("hvf");
+const fs = @import("wisp").fs;
+const abi = fs.abi;
+const Reply = fs.Reply;
+const max_nodes = 128;
+const max_dirs = 8;
+const confined: u32 = sdk.O_RESOLVE_BENEATH | sdk.O_NOFOLLOW_ANY |
+    sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
+
+comptime {
+    std.debug.assert(@sizeOf(abi.fuse_dirent) == 24);
+    std.debug.assert(@offsetOf(abi.fuse_dirent, "namelen") == 16);
+    std.debug.assert(@sizeOf(abi.fuse_forget_one) == 16);
+}
+const Node = struct {
+    fd: c_int = -1,
+    id: u64 = 0,
+    lookups: u64 = 0,
+    opens: u32 = 0,
+    directory: bool = false,
+    path: [1024]u8 = undefined,
+    len: usize = 0,
+
+    fn retire(self: *Node) void {
+        if (self.id == 1 or self.lookups != 0 or self.opens != 0) return;
+        close(self.fd);
+        self.fd = -1;
+    }
+};
+const Scan = struct {
+    stream: ?*c.DIR = null,
+    node: u64 = 0,
+    offset: u64 = 0,
+    pending: ?*c.dirent = null,
+
+    fn finish(self: *Scan) void {
+        if (self.stream) |stream| {
+            if (c.closedir(stream) != 0) std.log.err("closedir failed", .{});
+        }
+        self.* = .{};
+    }
+};
+
+nodes: [max_nodes]Node = @splat(.{}),
+scans: [max_dirs]Scan = @splat(.{}),
+next_id: u64 = 2,
+
+pub fn open(self: *Export, path: [:0]const u8) !void {
+    if (!std.fs.path.isAbsolute(path)) return error.ExpectedAbsoluteExport;
+    const fd = c.openat(c.AT.FDCWD, path.ptr, .{
+        .DIRECTORY = true,
+        .CLOEXEC = true,
+        .NOFOLLOW = true,
+    });
+    if (fd < 0) return error.OpenExport;
+    self.nodes[0] = .{ .id = 1, .fd = fd, .directory = true };
+}
+
+pub fn backend(self: *Export) fs.Device.Backend {
+    return .{ .context = self, .request = request, .reset = reset };
+}
+
+pub fn deinit(self: *Export) void {
+    reset(self);
+    close(self.nodes[0].fd);
+    self.nodes[0].fd = -1;
+}
+
+fn close(fd: c_int) void {
+    if (c.close(fd) != 0) std.log.err("export close failed", .{});
+}
+
+fn reset(context: *anyopaque) void {
+    const self: *Export = @ptrCast(@alignCast(context));
+    for (&self.scans) |*scan| scan.finish();
+    self.nodes[0].opens = 0;
+    for (self.nodes[1..]) |*node| {
+        if (node.fd >= 0) close(node.fd);
+        node.fd = -1;
+    }
+}
+
+fn find(self: *Export, id: u64) ?*Node {
+    for (&self.nodes) |*node| {
+        if (node.fd >= 0 and node.id == id) return node;
+    }
+    return null;
+}
+
+fn forget(self: *Export, id: u64, count: u64) void {
+    const node = self.find(id) orelse return;
+    node.lookups -|= count;
+    node.retire();
+}
+
+fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Reply) void {
+    const self: *Export = @ptrCast(@alignCast(context));
+    if (header.opcode == abi.FUSE_BATCH_FORGET) {
+        const prefix = @sizeOf(abi.fuse_batch_forget_in);
+        const size = @sizeOf(abi.fuse_forget_one);
+        if (body.len < prefix) return;
+        const count = fs.decode(abi.fuse_batch_forget_in, body[0..prefix]).count;
+        if (body.len - prefix != @as(usize, count) * size) return;
+        for (0..count) |i| {
+            const item = fs.decode(abi.fuse_forget_one, body[prefix + i * size ..][0..size]);
+            self.forget(item.nodeid, item.nlookup);
+        }
+        return;
+    }
+    const node = self.find(header.nodeid) orelse return reply.fail(.NOENT);
+    switch (header.opcode) {
+        abi.FUSE_LOOKUP => self.lookup(node, body, reply),
+        abi.FUSE_FORGET => {
+            if (body.len != @sizeOf(abi.fuse_forget_in)) return;
+            self.forget(node.id, fs.decode(abi.fuse_forget_in, body).nlookup);
+        },
+        abi.FUSE_GETATTR => {
+            if (body.len != @sizeOf(abi.fuse_getattr_in)) return reply.fail(.INVAL);
+            var stat: c.Stat = undefined;
+            if (c.fstat(node.fd, &stat) != 0) return reply.fail(.IO);
+            reply.put(abi.fuse_attr_out{ .attr = attr(node.id, stat) });
+        },
+        abi.FUSE_OPEN, abi.FUSE_OPENDIR => {
+            if (body.len != @sizeOf(abi.fuse_open_in)) return reply.fail(.INVAL);
+            if (reply.capacity < @sizeOf(abi.fuse_open_out)) return reply.fail(.INVAL);
+            if (fs.decode(abi.fuse_open_in, body).flags & 3 != 0) return reply.fail(.ROFS);
+            if (node.directory != (header.opcode == abi.FUSE_OPENDIR)) return reply.fail(.INVAL);
+            if (node.directory) return self.openDir(node, reply);
+            if (node.opens == std.math.maxInt(u32)) return reply.fail(.MFILE);
+            node.opens += 1;
+            reply.put(abi.fuse_open_out{ .fh = node.id, .open_flags = abi.FOPEN_DIRECT_IO });
+        },
+        abi.FUSE_READ, abi.FUSE_READDIR => {
+            if (body.len != @sizeOf(abi.fuse_read_in)) return reply.fail(.INVAL);
+            const read = fs.decode(abi.fuse_read_in, body);
+            if (header.opcode == abi.FUSE_READDIR) return self.list(node, read, reply);
+            if (node.directory or node.opens == 0 or read.fh != node.id) return reply.fail(.BADF);
+            if (read.offset > std.math.maxInt(i64)) return reply.fail(.INVAL);
+            const size = @min(read.size, reply.capacity, Reply.payload_max);
+            const n = c.pread(node.fd, reply.payload().ptr, size, @intCast(read.offset));
+            if (n < 0) return reply.fail(.IO);
+            reply.len += @intCast(n);
+        },
+        abi.FUSE_RELEASE, abi.FUSE_RELEASEDIR => self.release(node, header.opcode, body, reply),
+        else => reply.fail(.NOSYS),
+    }
+}
+
+fn attr(id: u64, stat: c.Stat) abi.fuse_attr {
+    return .{
+        .ino = id,
+        .mode = if (c.S.ISDIR(stat.mode)) 0o040555 else 0o100444,
+        .size = @intCast(@max(0, stat.size)),
+        .mtime = @intCast(@max(0, stat.mtimespec.sec)),
+        .mtimensec = @intCast(stat.mtimespec.nsec),
+        .nlink = stat.nlink,
+        .blksize = 4096,
+    };
+}
+
+fn lookup(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
+    if (!parent.directory) return reply.fail(.NOTDIR);
+    if (reply.capacity < @sizeOf(abi.fuse_entry_out)) return reply.fail(.INVAL);
+    if (body.len < 2 or body[body.len - 1] != 0) return reply.fail(.INVAL);
+    const name = body[0 .. body.len - 1];
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return reply.fail(.INVAL);
+    if (std.mem.indexOfAny(u8, name, "/\x00") != null) return reply.fail(.INVAL);
+    var path: [1024]u8 = undefined;
+    const separator: []const u8 = if (parent.len == 0) "" else "/";
+    const relative = std.fmt.bufPrintSentinel(&path, "{s}{s}{s}", .{
+        parent.path[0..parent.len], separator, name,
+    }, 0) catch return reply.fail(.NAMETOOLONG);
+    const fd = c.openat(self.nodes[0].fd, relative.ptr, @bitCast(confined));
+    if (fd < 0) return reply.fail(.NOENT);
+    var keep = false;
+    defer if (!keep) close(fd);
+    var stat: c.Stat = undefined;
+    if (c.fstat(fd, &stat) != 0) return reply.fail(.IO);
+    if (!c.S.ISDIR(stat.mode) and !c.S.ISREG(stat.mode)) return reply.fail(.ACCES);
+
+    var free: ?*Node = null;
+    for (self.nodes[1..]) |*node| {
+        if (node.fd < 0) {
+            if (free == null) free = node;
+            continue;
+        }
+        if (!std.mem.eql(u8, node.path[0..node.len], relative)) continue;
+        var previous: c.Stat = undefined;
+        if (c.fstat(node.fd, &previous) != 0) return reply.fail(.IO);
+        if (stat.dev != previous.dev or stat.ino != previous.ino) continue;
+        if (node.lookups == std.math.maxInt(u64)) return reply.fail(.OVERFLOW);
+        node.lookups += 1;
+        return reply.put(abi.fuse_entry_out{ .nodeid = node.id, .attr = attr(node.id, stat) });
+    }
+    const node = free orelse return reply.fail(.MFILE);
+    if (self.next_id == std.math.maxInt(u64)) return reply.fail(.OVERFLOW);
+    node.* = .{
+        .fd = fd,
+        .len = relative.len,
+        .id = self.next_id,
+        .directory = c.S.ISDIR(stat.mode),
+        .lookups = 1,
+    };
+    @memcpy(node.path[0..relative.len], relative);
+    node.path[relative.len] = 0;
+    keep = true;
+    self.next_id += 1;
+    reply.put(abi.fuse_entry_out{ .nodeid = node.id, .attr = attr(node.id, stat) });
+}
+
+fn sameFile(first: c_int, second: c_int) bool {
+    var a: c.Stat = undefined;
+    var b: c.Stat = undefined;
+    if (c.fstat(first, &a) != 0 or c.fstat(second, &b) != 0) return false;
+    return a.dev == b.dev and a.ino == b.ino;
+}
+
+fn openDir(self: *Export, node: *Node, reply: *Reply) void {
+    for (&self.scans, 1..) |*scan, handle| {
+        if (scan.stream != null) continue;
+        // A lookup reference can outlive a host rename. Reopen under the export
+        // root and verify identity before granting a new directory stream.
+        const path: [*:0]const u8 = if (node.id == 1) "." else node.path[0..node.len :0].ptr;
+        const fd = c.openat(self.nodes[0].fd, path, @bitCast(confined | sdk.O_DIRECTORY));
+        if (fd < 0) return reply.fail(.NOENT);
+        if (node.id != 1 and !sameFile(fd, node.fd)) {
+            close(fd);
+            return reply.fail(.STALE);
+        }
+        const stream = c.fdopendir(fd) orelse {
+            close(fd);
+            return reply.fail(.IO);
+        };
+        scan.* = .{ .stream = stream, .node = node.id };
+        node.opens += 1;
+        return reply.put(abi.fuse_open_out{ .fh = handle });
+    }
+    reply.fail(.MFILE);
+}
+
+fn getScan(self: *Export, node: *Node, handle: u64) ?*Scan {
+    if (!node.directory or handle == 0 or handle > max_dirs) return null;
+    const scan = &self.scans[handle - 1];
+    if (scan.node != node.id) return null;
+    return scan;
+}
+
+fn release(self: *Export, node: *Node, opcode: u32, body: []const u8, reply: *Reply) void {
+    if (body.len != @sizeOf(abi.fuse_release_in)) return reply.fail(.INVAL);
+    const handle = fs.decode(abi.fuse_release_in, body).fh;
+    if (node.opens == 0) return reply.fail(.BADF);
+    if (opcode == abi.FUSE_RELEASEDIR) {
+        const scan = self.getScan(node, handle) orelse return reply.fail(.BADF);
+        scan.finish();
+    } else if (node.directory or handle != node.id) return reply.fail(.BADF);
+    node.opens -= 1;
+    node.retire();
+}
+
+fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply) void {
+    const scan = self.getScan(node, read.fh) orelse return reply.fail(.BADF);
+    const stream = scan.stream.?;
+    if (read.offset == 0 and scan.offset != 0) {
+        c.rewinddir(stream);
+        scan.pending = null;
+        scan.offset = 0;
+    }
+    if (read.offset != scan.offset) return reply.fail(.INVAL);
+    const bytes = reply.payload()[0..@min(read.size, reply.capacity, Reply.payload_max)];
+    var used: usize = 0;
+    for (0..128) |_| {
+        c._errno().* = 0;
+        const item = scan.pending orelse c.readdir(stream) orelse {
+            if (c._errno().* != 0 and used == 0) return reply.fail(.IO);
+            break;
+        };
+        const name = item.name[0..item.namlen];
+        const prefix = @sizeOf(abi.fuse_dirent);
+        const size = std.mem.alignForward(usize, prefix + name.len, 8);
+        if (size > bytes.len - used) {
+            scan.pending = item;
+            if (used == 0) return reply.fail(.INVAL);
+            break;
+        }
+        scan.pending = null;
+        scan.offset += 1;
+        const dirent = abi.fuse_dirent{
+            .ino = 0,
+            .off = scan.offset,
+            .namelen = item.namlen,
+            .type = item.type,
+        };
+        const dest = bytes[used..][0..size];
+        @memcpy(dest[0..prefix], std.mem.asBytes(&dirent));
+        @memcpy(dest[prefix..][0..name.len], name);
+        @memset(dest[prefix + name.len ..], 0);
+        used += size;
+    }
+    reply.len += @intCast(used);
+}
+
+fn testLookup(self: *Export, parent: u64, name: [:0]const u8) !u64 {
+    var reply = Reply{};
+    const header = fs.Input{ .nodeid = parent, .opcode = abi.FUSE_LOOKUP };
+    request(self, header, name[0 .. name.len + 1], &reply);
+    if (reply.status != 0) return error.LookupFailed;
+    return std.mem.readInt(u64, reply.payload()[0..8], .little);
+}
+
+test "pinned root rejects missing, traversal and replaced symlink components" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "root/child");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret", .data = "outside" });
+    try tmp.dir.symLink(io, "../secret", "root/link", .{});
+    const path = try tmp.dir.realPathFileAlloc(io, "root", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{};
+    try std.testing.expectError(error.ExpectedAbsoluteExport, share.open("relative"));
+    try share.open(path);
+    defer share.deinit();
+    for ([_][:0]const u8{ "missing", "link", "..", "../secret", "a\x00b", "/secret" }) |bad| {
+        try std.testing.expectError(error.LookupFailed, share.testLookup(1, bad));
+    }
+    const child = try share.testLookup(1, "child");
+    try tmp.dir.rename("root/child", tmp.dir, "moved", io);
+    try tmp.dir.symLink(io, "..", "root/child", .{});
+    try std.testing.expectError(error.LookupFailed, share.testLookup(child, "secret"));
+    var reply = Reply{};
+    share.openDir(share.find(child).?, &reply);
+    try std.testing.expect(reply.status < 0);
+}
+
+fn testRead(self: *Export, id: u64, expected: []const u8) !void {
+    var reply = Reply{};
+    const input = abi.fuse_read_in{ .fh = id, .size = 4096 };
+    request(self, .{ .nodeid = id, .opcode = abi.FUSE_READ }, std.mem.asBytes(&input), &reply);
+    try std.testing.expectEqual(@as(i32, 0), reply.status);
+    try std.testing.expectEqualStrings(expected, reply.payload()[0 .. reply.len - 16]);
+}
+
+test "edits are visible, replacement changes identity and forget respects open handles" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{};
+    try share.open(path);
+    defer share.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello", .data = "before" });
+    const id = try share.testLookup(1, "hello");
+    const input = abi.fuse_open_in{};
+    var reply = Reply{};
+    request(&share, .{ .nodeid = id, .opcode = abi.FUSE_OPEN }, std.mem.asBytes(&input), &reply);
+    try share.testRead(id, "before");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hello", .data = "edited" });
+    try share.testRead(id, "edited");
+    try tmp.dir.writeFile(io, .{ .sub_path = "next", .data = "replacement" });
+    try tmp.dir.rename("next", tmp.dir, "hello", io);
+    const next = try share.testLookup(1, "hello");
+    try std.testing.expect(next != id);
+    share.forget(id, 1);
+    try share.testRead(id, "edited");
+    reply = .{};
+    const release_in = abi.fuse_release_in{ .fh = id };
+    share.release(share.find(id).?, abi.FUSE_RELEASE, std.mem.asBytes(&release_in), &reply);
+    try std.testing.expect(share.find(id) == null);
+    reply = .{};
+    request(&share, .{ .nodeid = next, .opcode = abi.FUSE_OPEN }, std.mem.asBytes(&input), &reply);
+    try share.testRead(next, "replacement");
+    reset(&share);
+    try std.testing.expect(share.find(next) == null);
+    try std.testing.expect(share.find(1) != null);
+}
+
+test "bounded directory streams paginate without skipping entries and reject writable opens" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{};
+    try share.open(path);
+    defer share.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "first", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "second", .data = "" });
+    const id = try share.testLookup(1, "first");
+    var reply = Reply{};
+    const write = abi.fuse_open_in{ .flags = 1 };
+    request(&share, .{ .nodeid = id, .opcode = abi.FUSE_OPEN }, std.mem.asBytes(&write), &reply);
+    try std.testing.expectEqual(@as(i32, -30), reply.status);
+    const root = &share.nodes[0];
+    for (0..max_dirs) |_| {
+        reply.len = 16;
+        reply.status = 0;
+        share.openDir(root, &reply);
+        try std.testing.expectEqual(@as(i32, 0), reply.status);
+    }
+    share.openDir(root, &reply);
+    try std.testing.expectEqual(@as(i32, -24), reply.status);
+    var read = abi.fuse_read_in{ .fh = 1, .size = 32 };
+    var first: usize = 0;
+    var second: usize = 0;
+    for (0..8) |_| {
+        reply.len = 16;
+        reply.status = 0;
+        share.list(root, read, &reply);
+        try std.testing.expectEqual(@as(i32, 0), reply.status);
+        if (reply.len == 16) break;
+        try std.testing.expectEqual(@as(u32, 48), reply.len);
+        const bytes = reply.payload();
+        const length = std.mem.readInt(u32, bytes[16..20], .little);
+        const name = bytes[24..][0..length];
+        if (std.mem.eql(u8, name, "first")) first += 1;
+        if (std.mem.eql(u8, name, "second")) second += 1;
+        read.offset = std.mem.readInt(u64, bytes[8..16], .little);
+    } else return error.MissingEndOfDirectory;
+    try std.testing.expectEqual(@as(usize, 1), first);
+    try std.testing.expectEqual(@as(usize, 1), second);
+    reset(&share);
+    for (share.scans) |scan| try std.testing.expect(scan.stream == null);
+    try std.testing.expectEqual(@as(u32, 0), root.opens);
+}

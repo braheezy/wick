@@ -1,7 +1,8 @@
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const args = try init.minimal.args.toSlice(gpa);
-    if (args.len != 2) {
+    const expected: usize = if (@import("options").host_fs) 3 else 2;
+    if (args.len != expected) {
         std.log.err("usage: zig build linux-smoke -- /path/to/ARM64/Image", .{});
         return error.ExpectedLinuxImagePath;
     }
@@ -10,12 +11,20 @@ pub fn main(init: std.process.Init) !void {
     if (wick_enabled and block_enabled) return error.ConflictingProbeModes;
     const image = try std.Io.Dir.cwd().readFileAlloc(
         init.io,
-        args[1],
+        args[expected - 1],
         gpa,
         .limited(dtb_offset),
     );
     const layout = try linux_image.layout(image, dtb_offset);
-    if (!block_enabled) return bootOnce(init.io, image, layout.offset, &.{}, 0);
+    if (!block_enabled) {
+        const root: ?*Export = if (@import("options").host_fs) try gpa.create(Export) else null;
+        if (root) |dir| {
+            dir.* = .{};
+            try dir.open(args[1]);
+        }
+        defer if (root) |dir| dir.deinit();
+        return bootOnce(init.io, image, layout.offset, &.{}, 0, root);
+    }
 
     // Unlink immediately so even a timeout cannot leave a disk behind.
     var path = "/tmp/wisp-block-XXXXXX".*;
@@ -30,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
         const mapped = hvf.mmap(null, size, flags, hvf.MAP_SHARED, fd, 0);
         if (mapped == hvf.MAP_FAILED) return error.MapDiskFailed;
         const bytes: [*]u8 = @ptrCast(mapped orelse return error.NullDiskMapping);
-        const result = bootOnce(init.io, image, layout.offset, bytes[0..size], iteration);
+        const result = bootOnce(init.io, image, layout.offset, bytes[0..size], iteration, null);
         if (hvf.munmap(mapped, size) != 0) return error.UnmapDiskFailed;
         try result;
     }
@@ -40,7 +49,14 @@ fn syncDisk(disk: []u8) !void {
     if (hvf.msync(disk.ptr, disk.len, hvf.MS_SYNC) != 0) return error.DiskFlushFailed;
 }
 
-fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration: usize) !void {
+fn bootOnce(
+    io: std.Io,
+    image: []const u8,
+    offset: usize,
+    disk: []u8,
+    iteration: usize,
+    root: ?*Export,
+) !void {
     const ram = try allocateRam();
     @memcpy(ram[offset..][0..image.len], image);
     @memcpy(ram[dtb_offset..][0..dtb.len], dtb);
@@ -57,6 +73,7 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
         .block = &device,
         .control = Control.init(ram, ram_base, if (iteration == 0) '1' else '2'),
     };
+    if (root) |dir| devices.fs.backend = dir.backend();
     var server: @import("wick") = undefined;
     if (wick_enabled) {
         server.open(@import("options").replay) catch |failure| {
@@ -81,6 +98,8 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
     std.log.info("guest powered off and VM resources released", .{});
 }
 
+const Export = @import("Export.zig");
+const FsWorker = @import("wisp").FsWorker;
 const Fs = @import("wisp").fs.Device;
 const fs_enabled = @import("options").fs;
 const wick_enabled = @import("options").wick;
@@ -162,7 +181,7 @@ fn wakeVcpu(id: u64) void {
     // macOS SDK 27.2 hv_vcpu.h guarantees a pending exit even between hv_vcpu_run calls.
     var target: hvf.hv_vcpu_t = id;
     check("hv_vcpus_exit", hvf.hv_vcpus_exit(&target, 1)) catch |failure| {
-        std.log.err("block worker wake failed: {s}", .{@errorName(failure)});
+        std.log.err("worker wake failed: {s}", .{@errorName(failure)});
     };
 }
 
@@ -186,7 +205,15 @@ fn runWithWorker(
         .staging = staging,
     };
     if (block_enabled) try worker.start();
-    const result = run(io, vcpu, exit_info, entry, started, devices, &worker);
+    var fs_worker = FsWorker{
+        .io = io,
+        .device = &devices.fs,
+        .wake = wakeVcpu,
+        .wake_id = vcpu,
+    };
+    if (fs_enabled) try fs_worker.start();
+    const result = run(io, vcpu, exit_info, entry, started, devices, &worker, &fs_worker);
+    try fs_worker.shutdown();
     try worker.shutdown();
     return result;
 }
@@ -199,6 +226,7 @@ fn run(
     started: std.Io.Timestamp,
     devices: *Devices,
     worker: *Worker,
+    fs_worker: *FsWorker,
 ) !bool {
     if (exit_info == null) return error.MissingVcpuExitInfo;
     // Register CPU 0's affinity with the in-kernel GIC before Linux probes its redistributor.
@@ -216,6 +244,12 @@ fn run(
     std.log.info("VM setup: {d} ms", .{started.durationTo(kernel_entry).toMilliseconds()});
     const exit_count_max = 1_000_000;
     for (0..exit_count_max) |_| {
+        if (fs_worker.busy) {
+            const previous = devices.fs.transport.interruptAsserted();
+            try fs_worker.poll();
+            const level = devices.fs.transport.interruptAsserted();
+            if (previous != level) try check("fs SPI", hvf.hv_gic_set_spi(36, level));
+        }
         if (worker.busy) {
             const previous = devices.block.transport.interruptAsserted();
             try worker.poll();
@@ -254,6 +288,7 @@ fn run(
                     }
                 }
                 if (fs_enabled) {
+                    try fs_worker.shutdown();
                     if (!devices.fs.did_read) return error.MissingFixtureRead;
                     std.log.info("VirtioFS fixture verified across two mounts", .{});
                 }
@@ -269,7 +304,7 @@ fn run(
                     try deviceAccess(&devices.control, vcpu, syndrome, offset, 35);
                 } else if (ipa >= 0x0a002000 and ipa < 0x0a002200) {
                     const offset: u32 = @intCast(ipa - 0x0a002000);
-                    try deviceAccess(&devices.fs, vcpu, syndrome, offset, 36);
+                    try deviceAccess(fs_worker, vcpu, syndrome, offset, 36);
                 } else {
                     try console.mmio(io, vcpu, syndrome, ipa);
                 }
@@ -321,7 +356,10 @@ fn deviceAccess(
     const width = (syndrome >> 22) & 3;
     const byte_read = spi == 36 and offset >= 0x100 and width == 0 and syndrome & 64 == 0;
     if (!byte_read and (width != 2 or offset % 4 != 0)) return error.InvalidDeviceAccess;
-    const backend = if (@TypeOf(device) == *Worker) device.device else device;
+    const backend = switch (@TypeOf(device)) {
+        *Worker, *FsWorker => device.device,
+        else => device,
+    };
     const register: u5 = @truncate(syndrome >> 16);
     if (syndrome & (1 << 6) != 0) {
         const value: u32 = if (register == 31) 0 else @truncate(try get(vcpu, register));

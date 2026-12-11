@@ -69,7 +69,7 @@ The depth-8 single-request case constrains staging to one request, including the
 
 ### 5c. Mount a read-only VirtioFS fixture
 
-Verified two consecutive mount, lookup, open, read, close and unmount cycles in one ARM64 Linux guest. The MMIO device exposes tag `wisp`, a high-priority queue and one request queue. It serves only the immutable in-memory file `hello`. No host paths are accessible. Handling runs synchronously with bounded scratch space and no disk I/O.
+Verified two consecutive mount, lookup, open, read, close and unmount cycles in one ARM64 Linux guest. The MMIO device exposes tag `wisp`, a high-priority queue and one request queue. It serves only the immutable in-memory file `hello`. No host paths are accessible. The fixture originally handled requests synchronously. It now exercises the worker introduced in 5d.
 
 Run `zig build linux-smoke -Dfs=true -Dfs-module=/path/to/virtiofs.ko -- /path/to/Image`. Omit the module for a kernel with built-in VirtioFS. Ubuntu 6.8.0-117-generic requires its matching uncompressed ARM64 module (tested SHA-256 `b08fd0a005cbe889d5c5dad82f6100c41e33a4e1638c4af902de29e82361418a`). Guest artifacts stay outside the repo.
 
@@ -78,3 +78,23 @@ The build translates Zig 0.17.0's bundled ARM64 Linux UAPI headers on demand. In
 ### 5d. Export an explicit read-only host directory
 
 Keep host filesystem work off the vCPU thread. Bound outstanding requests and inode references, enforce directory confinement during concurrent path changes, and drain pending work before releasing handles. Test missing paths, symlink escapes, host edits and atomic replacement. Measure lookup, directory scan and small read latency separately.
+
+**Verified** on Apple Silicon macOS 27.2.1 with the 5c kernel and module. For the smoke workload, use an absolute disposable directory containing a regular file named `hello` with exactly `hello from wisp` followed by LF. The guest can read other files in the export too. No directory is exported by default.
+
+```sh
+zig build linux-smoke -Doptimize=ReleaseSafe -Dfs-root=/absolute/path/to/share \
+  -Dfs-module=/path/to/virtiofs.ko -- /path/to/Image
+```
+
+The root descriptor stays open until worker shutdown. The vCPU snapshots one request at a time and publishes the staged reply. A persistent worker handles filesystem calls and resets. The backend allows 128 nodes including the root and eight simultaneous sequential directory streams. New child paths resolve from the pinned root with macOS `O_RESOLVE_BENEATH` and `O_NOFOLLOW_ANY`. Symlinks are unsupported. Existing file handles and directory streams keep their identity across renames. Direct reads see in-place edits, and fresh lookup distinguishes an atomic replacement. These semantics were tested in `zig build test-export` without a VM. No writable mounts, watcher forwarding or long-lived metadata caching yet.
+
+Guest timings in µs from the second of two mounts, 128 samples per operation, Zig 0.17.0 ReleaseSafe, 1 vCPU, 256 MiB, warm host files, no networking. Each scan includes open, reading through EOF and close. The larger directory adds 255 empty files named `example-1.zig` through `example-255.zig`. Each cell shows p50 / p99 from one run.
+
+| Root files | Path lookup with statx | Full directory scan | 16-byte pread |
+| ---: | ---: | ---: | ---: |
+| 1 | 69.75 / 83.08 | 85.00 / 116.42 | 17.67 / 26.83 |
+| 256 | 72.54 / 94.88 | 224.83 / 290.83 | 17.71 / 30.17 |
+
+### 5e. Measure developer trees and reduce metadata overhead
+
+Run a deterministic nested tree walk with stat and small reads. Track FUSE operations and worker wakeups per file, quantify inode pressure and verify host edit visibility. Compare with equivalent Colima and guest-local workloads before choosing where to batch or cache metadata.
