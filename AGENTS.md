@@ -1,6 +1,6 @@
-# Wisp and Wick
-
 Read [NOTES.md](NOTES.md) for the architecture and [PLAN.md](PLAN.md) for implementation order and acceptance criteria.
+
+Suggest commit messages after large changes.
 
 ## Zig quality
 

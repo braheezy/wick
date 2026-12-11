@@ -12,4 +12,10 @@ zig build run
 
 The diagnostic currently checks the build target. The pure test requires no hypervisor access.
 
+## Hypervisor smoke test
+
+Run `zig build hvf-smoke` on an Apple Silicon Mac with the macOS SDK selected by Xcode Command Line Tools. It translates the SDK headers in [bindings.h](src/hvf/bindings.h), ad-hoc signs a separate probe with the hypervisor entitlement, and creates and destroys a VM twice in the same process. Run `zig build hvf-bindings` to regenerate the build-local bindings on their own.
+
+On macOS 27.2.1 with SDK 27.2, both cycles passed and the framework reported a 65,536-byte GIC distributor region. The SDK marks the GIC query available from macOS 15.0. The probe resolves it at runtime, and the query result is a capability observation. Wisp's minimum macOS release remains open until the Linux boot path is tested.
+
 See [NOTES.md](NOTES.md) for the architecture and [PLAN.md](PLAN.md) for implementation milestones.
