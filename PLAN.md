@@ -49,3 +49,20 @@ Use the next runnable workload to prioritize registry pulls, persistent state, n
 Accept up to eight outstanding direct chains in one fixed staging budget. Execute them in order on one worker and publish completions together. This targets guest-local layers and caches.
 
 **Verified** with pure tests for write, flush, read ordering, staging exhaustion, descriptor reuse, reset and shutdown, plus the two-boot Linux disk probe. The probe checks persistence and control. Measuring throughput and tail latency under sustained queue depth remains open.
+
+### 5b. Measure sustained block worker throughput and latency
+
+Run `zig build bench-block -Doptimize=ReleaseSafe`. One host producer repeatedly fills a 32-entry split ring at depth 1 or 8 and waits for the entire burst before refilling. Each case warms up with 1,024 requests and measures 16,384 requests of 4 KiB each. Timing covers available-index publication through worker completion and used-ring publication. Payload, status and used-index checks run outside the timed interval. The benchmark fails on unexpected batch sizes or incorrect data.
+
+Median of three runs on arm64 macOS 27.2.1 with Zig 0.17.0 ReleaseSafe. The sandbox denied the CPU model query. Latencies are for a complete burst. Each column is the median of that metric across runs.
+
+| Operation | Depth | Batch | IOPS | p50 µs | p99 µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Read | 1 | 1 | 280,789 | 3.00 | 10.42 |
+| Read | 8 | 1 | 273,376 | 26.50 | 72.25 |
+| Read | 8 | 8 | 1,349,461 | 4.79 | 20.92 |
+| Write | 1 | 1 | 287,184 | 3.00 | 11.25 |
+| Write | 8 | 1 | 271,752 | 26.83 | 62.00 |
+| Write | 8 | 8 | 1,265,838 | 6.67 | 11.88 |
+
+The depth-8 single-request case constrains staging to one request, including the cost of retrying the next chain. These figures characterize the current worker with hot RAM and a no-op vCPU wake callback. They exclude guest execution, VM exits, file backing and durable flushes. Measure those costs separately before drawing conclusions about container workloads.

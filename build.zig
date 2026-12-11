@@ -24,6 +24,19 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(diagnostic);
     b.step("run", "Run the Wisp diagnostic").dependOn(&run.step);
 
+    const block_bench = b.addExecutable(.{
+        .name = "wisp-block-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/block_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const measure = b.addRunArtifact(block_bench);
+    measure.stdio = .inherit;
+    b.step("bench-block", "Measure split-ring block worker throughput and latency")
+        .dependOn(&measure.step);
+
     // zig-cov test supplies both options. Keep instrumentation local to the test module.
     const coverage = b.option(bool, "coverage", "Instrument pure tests for zig-cov") orelse false;
     const runtime = b.option(std.Build.LazyPath, "coverage-rt", "Path to zig-cov-rt.o");
@@ -53,6 +66,7 @@ pub fn build(b: *std.Build) void {
     });
     const check = b.step("check", "Check formatting and run pure tests");
     check.dependOn(&fmt.step);
+    check.dependOn(&block_bench.step);
     check.dependOn(&run_tests.step);
     const lint = b.addSystemCommand(&[_][]const u8{"zlint"} ++ sources);
     b.step("lint", "Lint handwritten Zig with ZLint").dependOn(&lint.step);
