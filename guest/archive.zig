@@ -1,7 +1,7 @@
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
     const args = try init.minimal.args.toSlice(allocator);
-    if (args.len != 2) return error.ExpectedInitPath;
+    if (args.len != 2 and args.len != 3) return error.ExpectedInitPath;
     const binary = try std.Io.Dir.cwd().readFileAlloc(
         init.io,
         args[1],
@@ -22,6 +22,21 @@ pub fn main(init: std.process.Init) !void {
         .minor = 1,
     });
     try entry(output, .{ .inode = 3, .name = "init", .mode = 0o100755, .data = binary });
+    if (args.len == 3) {
+        const fixture = try std.Io.Dir.cwd().readFileAlloc(
+            init.io,
+            args[2],
+            allocator,
+            .limited(1024 * 1024),
+        );
+        try entry(output, .{ .inode = 4, .name = "image", .mode = 0o040755 });
+        try entry(output, .{
+            .inode = 5,
+            .name = "image/fixture",
+            .mode = 0o100755,
+            .data = fixture,
+        });
+    }
     try entry(output, .{ .inode = 0, .name = "TRAILER!!!", .mode = 0 });
     try output.flush();
 }

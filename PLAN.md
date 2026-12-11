@@ -34,6 +34,8 @@ Implement Virtio-MMIO split queues, console, and block support. Cover negotiatio
 
 ## 4. Run a container through Wick
 
+The fixture uses a small Linux namespace launcher and a preloaded static ARM64 executable. The socket-pair replay verifies two runs and their separate output streams and exit codes through the v1.52 handlers. Live Docker CLI 29.10.2 validation remains open because the development sandbox denied Unix socket binding. The reference kernel has OverlayFS as a module, and this fixture uses an initramfs root.
+
 Configure Linux for namespaces, cgroups v2, OverlayFS, and seccomp. Evaluate an existing OCI runtime for the first slice. Start Wick with one shared VM and a per-user Unix socket. Pin a Docker CLI and Engine API revision, record the client's negotiation and create, attach, start, wait, and remove requests, and generate applicable API types from the upstream schema. Verify stream framing and lifecycle semantics separately.
 
 **Done when** the stock Docker CLI runs and removes a preloaded fixture with networking disabled, receives its expected stdout, stderr, and exit status, and reuses the VM on a second run. Exercise guest disconnect and document the verified compatibility surface.

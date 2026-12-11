@@ -43,4 +43,16 @@ Run `zig build linux-smoke -Dblock=true -- /path/to/Image` with the reference ke
 
 Both guests open `/dev/hvc0` and send `1 HELLO`. The host sends `1 PING N` and expects `1 PONG N` with the same single-digit boot ID. Frames are newline terminated with at most 32 bytes before the newline. Each boot has one request and a 30-second watchdog. Reset clears partial frames and shutdown with an unanswered request fails the probe.
 
+## Wick fixture
+
+Run `zig build linux-smoke -Dwick-replay=true -- /path/to/Image` to exercise the Docker Engine v1.52 create, attach, wait, and start handlers over Unix socket pairs. The replay checks multiplexed stdout and stderr, exit code 7, and automatic removal across two runs in one VM. This is a synthetic API sequence.
+
+For a live CLI check, start `zig build linux-smoke -Dwick=true -- /path/to/Image`. In a second terminal export the printed `DOCKER_HOST` value and run this command twice within the probe's 120-second timeout.
+
+```sh
+docker run --rm --network none wick-fixture:latest
+```
+
+Each invocation should print `wick stdout` and `wick stderr` on their respective streams and exit with status 7. The probe ends after two runs. The only image is a bundled static executable under a read-only-to-the-child initramfs directory. Wick runs it as UID 65534 with a separate root and PID, mount, IPC, UTS, and network namespaces. This fixture handles fixed, bounded output and a single foreground client. Registry pulls, arbitrary commands, cgroup limits, OverlayFS layers, and seccomp profiles remain outside this probe.
+
 See [NOTES.md](NOTES.md) for the architecture and [PLAN.md](PLAN.md) for implementation milestones.

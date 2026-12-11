@@ -6,6 +6,7 @@ pub fn main(init: std.process.Init) !void {
         return error.ExpectedLinuxImagePath;
     }
 
+    if (wick_enabled and block_enabled) return error.ConflictingProbeModes;
     const image = try std.Io.Dir.cwd().readFileAlloc(
         init.io,
         args[1],
@@ -45,7 +46,7 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
     @memcpy(ram[initrd_offset..][0..initramfs.len], initramfs);
 
     // A host-side alarm also bounds a vCPU run that never returns to the exit loop.
-    _ = hvf.alarm(30);
+    _ = hvf.alarm(if (wick_enabled) 120 else 30);
     defer _ = hvf.alarm(0);
 
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
@@ -54,6 +55,15 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
         .block = &device,
         .control = Control.init(ram, ram_base, if (iteration == 0) '1' else '2'),
     };
+    var server: @import("wick") = undefined;
+    if (wick_enabled) {
+        server.open(@import("options").replay) catch |failure| {
+            try releaseRam(ram);
+            return failure;
+        };
+        devices.control.handler = .{ .context = &server, .exchange = @import("wick").exchange };
+    }
+    defer if (wick_enabled) server.deinit();
     const setup_started = std.Io.Clock.awake.now(io);
     check("hv_vm_create", hvf.hv_vm_create(null)) catch |failure| {
         try releaseRam(ram);
@@ -69,6 +79,7 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
     std.log.info("guest powered off and VM resources released", .{});
 }
 
+const wick_enabled = @import("options").wick;
 const block_enabled = @import("options").block;
 const Control = @import("wisp").control.Device;
 const Devices = struct {
@@ -229,6 +240,14 @@ fn run(
                     try devices.control.finish();
                     std.log.info("guest answered control request {c}", .{devices.control.id});
                 }
+                if (wick_enabled) {
+                    const server: *@import("wick") = @ptrCast(
+                        @alignCast(devices.control.handler.?.context),
+                    );
+                    if (server.number != '2' or server.state != .empty) {
+                        return error.GuestDisconnected;
+                    }
+                }
                 return console.verified;
             },
             0x24 => {
@@ -292,12 +311,15 @@ fn deviceAccess(
     if (syndrome & (1 << 6) != 0) {
         const value: u32 = if (register == 31) 0 else @truncate(try get(vcpu, register));
         const asserted = backend.transport.interruptAsserted();
-        if (block_enabled) try device.write(@fromBackingInt(offset), value);
+        if (block_enabled or (wick_enabled and spi == 35)) {
+            try device.write(@fromBackingInt(offset), value);
+        }
         const level = backend.transport.interruptAsserted();
         if (level != asserted) try check("Virtio SPI", hvf.hv_gic_set_spi(spi, level));
     } else if (register != 31) {
         // A zero device ID marks an empty Virtio-MMIO slot for the boot-only probe.
-        const value = if (!block_enabled and offset == 8) 0 else backend.read(offset);
+        const enabled = block_enabled or (wick_enabled and spi == 35);
+        const value = if (!enabled and offset == 8) 0 else backend.read(offset);
         try set(vcpu, register, value);
     }
     try advancePc(vcpu);

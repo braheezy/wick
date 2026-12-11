@@ -1,3 +1,5 @@
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <stdlib.h>
 #include <dlfcn.h>
 #include <sys/mman.h>

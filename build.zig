@@ -80,7 +80,11 @@ pub fn build(b: *std.Build) void {
 
     smoke.dependOn(&signedRun(b, probe).step);
 
+    const replay = b.option(bool, "wick-replay", "Replay Wick lifecycle") orelse false;
+    const wick = b.option(bool, "wick", "Run the Wick Docker CLI fixture") orelse false;
     const options = b.addOptions();
+    options.addOption(bool, "wick", wick or replay);
+    options.addOption(bool, "replay", replay);
     const block = b.option(bool, "block", "Check Virtio block across two boots") orelse false;
     options.addOption(bool, "block", block);
     const init = b.addExecutable(.{
@@ -92,6 +96,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     init.root_module.addOptions("options", options);
+    init.root_module.addAnonymousImport("agent", .{ .root_source_file = b.path("wick/agent.zig") });
     const archive = b.addExecutable(.{
         .name = "wisp-initramfs",
         .root_module = b.createModule(.{
@@ -102,6 +107,17 @@ pub fn build(b: *std.Build) void {
     });
     const pack = b.addRunArtifact(archive);
     pack.addArtifactArg(init);
+    if (wick or replay) {
+        const fixture = b.addExecutable(.{
+            .name = "fixture",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("wick/fixture.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
+                .optimize = .small,
+            }),
+        });
+        pack.addArtifactArg(fixture);
+    }
     const initramfs = pack.captureStdOut(.{ .basename = "initramfs.cpio" });
 
     const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
@@ -122,10 +138,15 @@ pub fn build(b: *std.Build) void {
         }),
     });
     linux_probe.root_module.addOptions("options", options);
+    linux_probe.root_module.addImport("wick", b.createModule(.{
+        .root_source_file = b.path("wick/server.zig"),
+        .imports = &.{.{ .name = "c", .module = bindings }},
+    }));
     linux_probe.root_module.linkFramework("Hypervisor", .{});
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
     const run_linux = signedRun(b, linux_probe);
+    if (wick) run_linux.stdio = .inherit;
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);
 }

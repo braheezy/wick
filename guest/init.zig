@@ -8,6 +8,10 @@ pub fn main() void {
     else
         "WISP_PID1_READY\n";
     if (linux.write(1, marker.ptr, marker.len) != marker.len) std.process.exit(2);
+    if (@import("options").wick) {
+        if (linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0) != 0) std.process.exit(4);
+        checkControl();
+    }
     const result = linux.reboot(.MAGIC1, .MAGIC2, .POWER_OFF, null);
     if (result != 0) std.process.exit(3);
 }
@@ -45,6 +49,11 @@ fn checkControl() void {
     if (linux.ioctl(fd, linux.T.CSETS, @intFromPtr(&settings)) != 0) std.process.exit(14);
     const hello = "1 HELLO\n";
     if (linux.write(fd, hello, hello.len) != hello.len) std.process.exit(15);
+    if (@import("options").wick) {
+        @import("agent").serve(fd) catch std.process.exit(20);
+        if (linux.close(fd) != 0) std.process.exit(19);
+        return;
+    }
     var frame: [32]u8 = undefined;
     if (linux.read(fd, &frame, frame.len) != 9) std.process.exit(16);
     if (!std.mem.eql(u8, frame[0..7], "1 PING ") or frame[8] != '\n') std.process.exit(17);

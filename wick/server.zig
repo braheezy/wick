@@ -1,0 +1,304 @@
+// Docker Engine API v1.52, /_ping and the foreground container lifecycle.
+// One client at a time. Attach and wait keep separate connections until the child exits.
+const std = @import("std");
+const c = @import("c");
+const Server = @This();
+
+listener: i32,
+path: [108:0]u8 = @splat(0),
+directory: @TypeOf("/tmp/wick-XXXXXX".*) = "/tmp/wick-XXXXXX".*,
+attached: i32 = -1,
+waiting: i32 = -1,
+state: enum { empty, created, running, exited } = .empty,
+number: u8 = '0',
+exit_code: u8 = 0,
+automatic: bool = false,
+
+replay: bool = false,
+step: usize = 0,
+peers: [4]i32 = @splat(-1),
+
+pub fn open(self: *Server, replay: bool) !void {
+    if (replay) {
+        self.* = .{ .listener = -1, .replay = true };
+        return;
+    }
+    self.* = .{ .listener = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0) };
+    if (self.listener < 0) return error.SocketFailed;
+    errdefer close(self.listener);
+    if (c.mkdtemp(&self.directory) == null) return error.DirectoryFailed;
+    errdefer removeDir(&self.directory);
+    const name = try std.fmt.bufPrint(&self.path, "{s}/docker.sock", .{self.directory});
+    var address = std.mem.zeroes(c.struct_sockaddr_un);
+    address.sun_family = c.AF_UNIX;
+    address.sun_len = @sizeOf(@TypeOf(address));
+    @memcpy(address.sun_path[0..name.len], name);
+    if (c.bind(self.listener, @ptrCast(&address), address.sun_len) != 0) return error.BindFailed;
+    errdefer unlink(&self.path);
+    if (c.listen(self.listener, 8) != 0) return error.ListenFailed;
+    std.log.info("DOCKER_HOST=unix://{s}", .{name});
+}
+
+fn close(fd: i32) void {
+    if (fd >= 0 and c.close(fd) != 0) std.log.warn("socket close failed", .{});
+}
+
+fn unlink(path: [*:0]const u8) void {
+    if (c.unlink(path) != 0) std.log.warn("socket unlink failed", .{});
+}
+
+fn removeDir(path: [*:0]const u8) void {
+    if (c.rmdir(path) != 0) std.log.warn("socket directory cleanup failed", .{});
+}
+
+pub fn deinit(self: *Server) void {
+    close(self.attached);
+    close(self.waiting);
+    if (self.replay) {
+        for (self.peers) |peer| close(peer);
+        return;
+    }
+    close(self.listener);
+    unlink(&self.path);
+    removeDir(&self.directory);
+}
+
+fn send(fd: i32, bytes: []const u8) !void {
+    var position: usize = 0;
+    while (position < bytes.len) {
+        const size = c.write(fd, bytes[position..].ptr, bytes.len - position);
+        if (size <= 0) return error.ClientDisconnected;
+        position += @intCast(size);
+    }
+}
+
+fn respond(fd: i32, status: []const u8, body: []const u8) !void {
+    var buffer: [512]u8 = undefined;
+    const headers = try std.fmt.bufPrint(
+        &buffer,
+        "HTTP/1.1 {s}\r\nApi-Version: 1.52\r\nOstype: linux\r\n" ++
+            "Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status, body.len },
+    );
+    try send(fd, headers);
+    try send(fd, body);
+}
+
+const Request = struct {
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+
+    fn read(fd: i32, buffer: []u8) !Request {
+        var count: usize = 0;
+        while (count < buffer.len) {
+            const size = c.read(fd, buffer[count..].ptr, buffer.len - count);
+            if (size <= 0) return error.ClientDisconnected;
+            count += @intCast(size);
+            const end = std.mem.indexOf(u8, buffer[0..count], "\r\n\r\n") orelse continue;
+            var lines = std.mem.splitSequence(u8, buffer[0..end], "\r\n");
+            var fields = std.mem.tokenizeScalar(u8, lines.first(), ' ');
+            const method = fields.next() orelse return error.BadRequest;
+            var path = fields.next() orelse return error.BadRequest;
+            if (std.mem.startsWith(u8, path, "/v1.52/")) path = path[6..];
+            var length: usize = 0;
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " "), 10);
+                }
+            }
+            if (count - end - 4 < length) continue;
+            return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length] };
+        }
+        return error.RequestTooLarge;
+    }
+};
+
+fn handle(self: *Server, fd: i32, request: Request) !void {
+    const path = std.mem.sliceTo(request.path, '?');
+    const post = std.mem.eql(u8, request.method, "POST");
+    std.log.info("Wick {s} {s}", .{ request.method, request.path });
+    if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
+    if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
+        const Config = struct {
+            Image: []const u8,
+            Tty: bool = false,
+            Cmd: ?[]const []const u8 = null,
+            HostConfig: struct { NetworkMode: []const u8, AutoRemove: bool = false },
+        };
+        const config = try std.json.parseFromSlice(
+            Config,
+            std.heap.page_allocator,
+            request.body,
+            .{ .ignore_unknown_fields = true },
+        );
+        defer config.deinit();
+        const value = config.value;
+        if (!std.mem.eql(u8, value.Image, "wick-fixture:latest") or
+            !std.mem.eql(u8, value.HostConfig.NetworkMode, "none") or
+            value.Tty or (value.Cmd != null and value.Cmd.?.len > 0))
+        {
+            return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
+        }
+        self.automatic = value.HostConfig.AutoRemove;
+        const next = self.number + 1;
+        var result: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(
+            &result,
+            "{{\"Id\":\"{s}{c}\",\"Warnings\":[]}}",
+            .{ prefix, next },
+        );
+        try respond(fd, "201 Created", body);
+        self.number = next;
+        self.state = .created;
+        return;
+    }
+
+    var buffer: [128]u8 = undefined;
+    const base = try std.fmt.bufPrint(&buffer, "/containers/{s}{c}", .{ prefix, self.number });
+    if (self.state != .empty and std.mem.startsWith(u8, path, base)) {
+        const action = path[base.len..];
+        if (post and std.mem.eql(u8, action, "/attach") and self.state == .created and
+            self.attached < 0)
+        {
+            try send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
+                "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
+            self.attached = fd;
+            return;
+        }
+        if (post and std.mem.eql(u8, action, "/wait") and self.waiting < 0) {
+            try send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
+                "Connection: close\r\n\r\n");
+            self.waiting = fd;
+            return;
+        }
+        if (post and std.mem.eql(u8, action, "/start") and self.state == .created) {
+            try respond(fd, "204 No Content", "");
+            self.state = .running;
+            return;
+        }
+        if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
+            self.state == .exited)
+        {
+            self.state = .empty;
+            return respond(fd, "204 No Content", "");
+        }
+    }
+    try respond(fd, "404 Not Found", "{\"message\":\"unknown fixture or endpoint\"}");
+}
+
+const prefix = "000000000000000000000000000000000000000000000000000000000000000";
+
+fn acceptRequest(self: *Server) !void {
+    const fd = if (self.replay) try self.nextRequest() else c.accept(self.listener, null, null);
+    if (fd < 0) return error.AcceptFailed;
+    defer if (self.attached != fd and self.waiting != fd) close(fd);
+    var flag: c_int = 1;
+    if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &flag, @sizeOf(c_int)) != 0)
+        return error.SocketOptionFailed;
+    var buffer: [32768]u8 = undefined;
+    const request = Request.read(fd, &buffer) catch return;
+    self.handle(fd, request) catch |failure| {
+        std.log.warn("request rejected: {s}", .{@errorName(failure)});
+        try respond(fd, "400 Bad Request", "{\"message\":\"invalid request\"}");
+    };
+}
+
+pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
+    const self: *Server = @ptrCast(@alignCast(context));
+    if (std.mem.eql(u8, line, "1 HELLO")) {
+        if (self.state != .empty or self.number != '0') return error.UnexpectedGuestHello;
+    } else {
+        if (!std.mem.startsWith(u8, line, "1 ")) return error.BadGuestFrame;
+        if (line.len < 7 or self.state != .running or line[4] != self.number)
+            return error.BadGuestFrame;
+        const data = line[6..];
+        switch (line[2]) {
+            'O', 'E' => {
+                if (self.attached >= 0) {
+                    var header: [8]u8 = @splat(0);
+                    header[0] = if (line[2] == 'O') 1 else 2;
+                    std.mem.writeInt(u32, header[4..8], @intCast(data.len + 1), .big);
+                    try send(self.attached, &header);
+                    try send(self.attached, data);
+                    try send(self.attached, "\n");
+                }
+                return 0;
+            },
+            'X' => self.exit_code = try std.fmt.parseInt(u8, data, 10),
+            else => return error.BadGuestFrame,
+        }
+        close(self.attached);
+        self.attached = -1;
+        self.state = .exited;
+        while (self.waiting < 0) try self.acceptRequest();
+        var buffer: [64]u8 = undefined;
+        const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
+        try send(self.waiting, body);
+        close(self.waiting);
+        self.waiting = -1;
+        if (self.replay) try self.verify();
+        if (self.automatic) self.state = .empty;
+        while (self.state == .exited) try self.acceptRequest();
+    }
+    if (self.number == '2') {
+        @memcpy(output[0..7], "1 STOP\n");
+        return 7;
+    }
+    while (self.state != .running) try self.acceptRequest();
+    return (try std.fmt.bufPrint(output, "1 RUN {c}\n", .{self.number})).len;
+}
+
+fn nextRequest(self: *Server) !i32 {
+    const steps = [_][]const u8{ "create", "attach", "wait", "start" };
+    if (self.step >= steps.len) return error.UnexpectedRequest;
+    var pair: [2]i32 = undefined;
+    if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) != 0) return error.SocketPairFailed;
+    errdefer close(pair[0]);
+    self.peers[self.step] = pair[1];
+    var path_buffer: [128]u8 = undefined;
+    const path = if (self.step == 0) "create" else try std.fmt.bufPrint(
+        &path_buffer,
+        "{s}{c}/{s}",
+        .{ prefix, self.number, steps[self.step] },
+    );
+    const body = if (self.step == 0)
+        "{\"Image\":\"wick-fixture:latest\"," ++
+            "\"HostConfig\":{\"NetworkMode\":\"none\",\"AutoRemove\":true}}"
+    else
+        "";
+    var buffer: [512]u8 = undefined;
+    const request = try std.fmt.bufPrint(
+        &buffer,
+        "POST /v1.52/containers/{s} HTTP/1.1\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ path, body.len, body },
+    );
+    try send(pair[1], request);
+    self.step += 1;
+    return pair[0];
+}
+
+fn verify(self: *Server) !void {
+    const statuses = [_][]const u8{ "201", "101", "200", "204" };
+    for (&self.peers, statuses, 0..) |*peer, status, index| {
+        var buffer: [1024]u8 = undefined;
+        var used: usize = 0;
+        while (used < buffer.len) {
+            const count = c.read(peer.*, buffer[used..].ptr, buffer.len - used);
+            if (count < 0) return error.ReadFailed;
+            if (count == 0) break;
+            used += @intCast(count);
+        }
+        close(peer.*);
+        peer.* = -1;
+        if (used < 12 or !std.mem.eql(u8, buffer[9..12], status)) return error.BadHttpStatus;
+        const end = std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n") orelse return error.NoBody;
+        const data = buffer[end + 4 .. used];
+        if (index == 1 and !std.mem.eql(u8, data, "\x01\x00\x00\x00\x00\x00\x00\x0cwick stdout\n" ++
+            "\x02\x00\x00\x00\x00\x00\x00\x0cwick stderr\n")) return error.InvalidStreams;
+        if (index == 2 and !std.mem.eql(u8, data, "{\"StatusCode\":7}\n"))
+            return error.InvalidExitCode;
+    }
+    self.step = 0;
+    std.log.info("verified Wick streams and exit code 7 for run {c}", .{self.number});
+}

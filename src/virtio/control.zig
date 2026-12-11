@@ -11,6 +11,12 @@ pub const Device = struct {
     length: usize = 0,
     sent: usize = 0,
     id: u8,
+    handler: ?struct {
+        context: *anyopaque,
+        exchange: *const fn (*anyopaque, []const u8, []u8) anyerror!usize,
+    } = null,
+    outgoing: [32]u8 = undefined,
+    outgoing_len: usize = 0,
 
     pub fn init(ram: []u8, base: u64, id: u8) Device {
         return .{
@@ -49,8 +55,7 @@ pub const Device = struct {
             }
         }
         if (self.state != .sending) return;
-        var request = "1 PING 0\n".*;
-        request[7] = self.id;
+        const request = self.outgoing[0..self.outgoing_len];
         for (0..split.size_max) |_| {
             const chain = try self.transport.take(0, &scratch) orelse break;
             const before = self.sent;
@@ -87,7 +92,19 @@ pub const Device = struct {
         }
         const line = std.mem.trimEnd(u8, self.line[0..self.length], "\r");
         self.length = 0;
+        if (self.handler) |handler| {
+            self.outgoing_len = try handler.exchange(handler.context, line, &self.outgoing);
+            if (self.outgoing_len > self.outgoing.len) return error.ControlFrameTooLong;
+            if (self.outgoing_len > 0) {
+                self.sent = 0;
+                self.state = .sending;
+            }
+            return;
+        }
         if (self.state == .opening and std.mem.eql(u8, line, "1 HELLO")) {
+            @memcpy(self.outgoing[0..9], "1 PING 0\n");
+            self.outgoing[7] = self.id;
+            self.outgoing_len = 9;
             self.state = .sending;
             return;
         }
