@@ -53,7 +53,8 @@ const QueueState = struct {
 };
 
 /// Modern split-ring transport. The caller serializes register accesses and buffer
-/// processing with guest execution. Descriptor borrows end before the vCPU resumes.
+/// ring updates with guest execution. Async backends must snapshot request data before
+/// resuming and publish results only when the guest is stopped.
 pub const Transport = struct {
     device_id: u32,
     vendor_id: u32,

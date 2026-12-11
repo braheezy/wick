@@ -75,6 +75,7 @@ const Devices = struct {
     block: *Block,
     control: Control,
 };
+const Worker = @import("wisp").BlockWorker;
 const Block = @import("wisp").block.Device;
 const std = @import("std");
 const hvf = @import("hvf");
@@ -136,8 +137,41 @@ fn bootMapped(io: std.Io, entry: u64, started: std.Io.Timestamp, devices: *Devic
     var vcpu: hvf.hv_vcpu_t = 0;
     var exit_info: [*c]hvf.hv_vcpu_exit_t = null;
     try check("hv_vcpu_create", hvf.hv_vcpu_create(&vcpu, &exit_info, null));
-    const result = run(io, vcpu, exit_info, entry, started, devices);
+    const result = runWithWorker(io, vcpu, exit_info, entry, started, devices);
     try check("hv_vcpu_destroy", hvf.hv_vcpu_destroy(vcpu));
+    return result;
+}
+
+fn wakeVcpu(id: u64) void {
+    // macOS SDK 27.2 hv_vcpu.h guarantees a pending exit even between hv_vcpu_run calls.
+    var target: hvf.hv_vcpu_t = id;
+    check("hv_vcpus_exit", hvf.hv_vcpus_exit(&target, 1)) catch |failure| {
+        std.log.err("block worker wake failed: {s}", .{@errorName(failure)});
+    };
+}
+
+fn runWithWorker(
+    io: std.Io,
+    vcpu: hvf.hv_vcpu_t,
+    exit_info: [*c]hvf.hv_vcpu_exit_t,
+    entry: u64,
+    started: std.Io.Timestamp,
+    devices: *Devices,
+) !bool {
+    const allocator = std.heap.page_allocator;
+    const size = if (block_enabled) devices.block.disk.len + 17 else 0;
+    const staging = try allocator.alloc(u8, size);
+    defer allocator.free(staging);
+    var worker = Worker{
+        .io = io,
+        .device = devices.block,
+        .wake = wakeVcpu,
+        .wake_id = vcpu,
+        .staging = staging,
+    };
+    if (block_enabled) try worker.start();
+    const result = run(io, vcpu, exit_info, entry, started, devices, &worker);
+    try worker.shutdown();
     return result;
 }
 
@@ -148,6 +182,7 @@ fn run(
     entry: u64,
     started: std.Io.Timestamp,
     devices: *Devices,
+    worker: *Worker,
 ) !bool {
     if (exit_info == null) return error.MissingVcpuExitInfo;
     // Register CPU 0's affinity with the in-kernel GIC before Linux probes its redistributor.
@@ -165,9 +200,16 @@ fn run(
     std.log.info("VM setup: {d} ms", .{started.durationTo(kernel_entry).toMilliseconds()});
     const exit_count_max = 1_000_000;
     for (0..exit_count_max) |_| {
+        if (worker.busy) {
+            const previous = devices.block.transport.interruptAsserted();
+            try worker.poll();
+            const level = devices.block.transport.interruptAsserted();
+            if (previous != level) try check("block SPI", hvf.hv_gic_set_spi(34, level));
+        }
         try check("hv_vcpu_run", hvf.hv_vcpu_run(vcpu));
         switch (exit_info.*.reason) {
             hvf.HV_EXIT_REASON_EXCEPTION => {},
+            hvf.HV_EXIT_REASON_CANCELED => continue,
             else => {
                 std.log.err("unexpected Linux vCPU exit reason {d}", .{exit_info.*.reason});
                 return error.UnexpectedLinuxExit;
@@ -192,7 +234,8 @@ fn run(
             0x24 => {
                 const ipa = exception.physical_address;
                 if (ipa >= 0x0a000000 and ipa < 0x0a000200) {
-                    try deviceAccess(devices.block, vcpu, syndrome, @intCast(ipa - 0x0a000000), 34);
+                    const offset: u32 = @intCast(ipa - 0x0a000000);
+                    try deviceAccess(worker, vcpu, syndrome, offset, 34);
                 } else if (ipa >= 0x0a001000 and ipa < 0x0a001200) {
                     const offset: u32 = @intCast(ipa - 0x0a001000);
                     try deviceAccess(&devices.control, vcpu, syndrome, offset, 35);
@@ -244,16 +287,17 @@ fn deviceAccess(
 ) !void {
     if (syndrome & (1 << 24) == 0) return error.MissingDataAbortSyndrome;
     if ((syndrome >> 22) & 3 != 2 or offset % 4 != 0) return error.InvalidBlockAccess;
+    const backend = if (@TypeOf(device) == *Worker) device.device else device;
     const register: u5 = @truncate(syndrome >> 16);
     if (syndrome & (1 << 6) != 0) {
         const value: u32 = if (register == 31) 0 else @truncate(try get(vcpu, register));
-        const asserted = device.transport.interruptAsserted();
-        try device.write(@fromBackingInt(offset), value);
-        const level = device.transport.interruptAsserted();
+        const asserted = backend.transport.interruptAsserted();
+        if (block_enabled) try device.write(@fromBackingInt(offset), value);
+        const level = backend.transport.interruptAsserted();
         if (level != asserted) try check("Virtio SPI", hvf.hv_gic_set_spi(spi, level));
     } else if (register != 31) {
         // A zero device ID marks an empty Virtio-MMIO slot for the boot-only probe.
-        const value = if (!block_enabled and offset == 8) 0 else device.read(offset);
+        const value = if (!block_enabled and offset == 8) 0 else backend.read(offset);
         try set(vcpu, register, value);
     }
     try advancePc(vcpu);

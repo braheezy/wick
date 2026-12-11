@@ -26,7 +26,7 @@ Verified on the reference Mac with the Ubuntu ARM64 Image identified in [README.
 
 ## 3. Add storage and guest control
 
-Verified the two-boot smoke path with a temporary file-backed disk and a framed Virtio console. PID 1 answers a correlated host ping on each boot. Pure tests cover malformed queues and shutdown during a partial reply. Block operations remain serialized with vCPU execution. Asynchronous block workers and shutdown with pending host disk I/O remain open.
+Verified the two-boot smoke path with a temporary file-backed disk and a framed Virtio console. PID 1 answers a correlated host ping on each boot. Pure tests cover malformed queues and shutdown during a partial reply. One persistent worker performs block operations and wakes the vCPU for completion. A shutdown test submits a write, changes the guest buffer, and checks the original bytes and used ring after draining the worker. The smoke backend permits one outstanding operation per disk.
 
 Implement Virtio-MMIO split queues, console, and block support. Cover negotiation, reset, descriptor validation, and completion. Define message versioning, size limits, request correlation, and disconnect behavior for the Zig guest agent. Evaluate virtio-vsock as the durable transport. A framed virtio console can carry the first slice if vsock delays it.
 

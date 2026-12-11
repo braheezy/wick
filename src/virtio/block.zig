@@ -35,21 +35,12 @@ pub const Device = struct {
         };
     }
 
-    pub fn write(self: *Device, register: mmio.Register, value: u32) !void {
-        const index = try self.transport.write(register, value) orelse return;
-        var scratch: [split.size_max]split.Buffer = undefined;
-        for (0..split.size_max) |_| {
-            const chain = try self.transport.take(index, &scratch) orelse break;
-            const written = try self.process(chain);
-            try self.transport.complete(.{ .index = index, .written_bytes = written });
-        }
-    }
-
-    fn process(self: *Device, chain: []const split.Buffer) !u32 {
+    pub fn process(self: *Device, chain: []const split.Buffer, features: u64) !u32 {
         if (chain.len < 2) return error.MissingBlockStatus;
         const status = chain[chain.len - 1];
         if (!status.writable or status.bytes.len != 1) return error.InvalidBlockStatus;
-        const written = self.transfer(chain[0], chain[1 .. chain.len - 1]) catch |failure| {
+        const data = chain[1 .. chain.len - 1];
+        const written = self.transfer(chain[0], data, features) catch |failure| {
             status.bytes[0] = if (failure == error.UnsupportedRequest) 2 else 1;
             return 1;
         };
@@ -57,12 +48,17 @@ pub const Device = struct {
         return written + 1;
     }
 
-    fn transfer(self: *Device, header: split.Buffer, buffers: []const split.Buffer) !u32 {
+    fn transfer(
+        self: *Device,
+        header: split.Buffer,
+        buffers: []const split.Buffer,
+        features: u64,
+    ) !u32 {
         if (header.writable or header.bytes.len != 16) return error.InvalidHeader;
         const operation = std.mem.readInt(u32, header.bytes[0..4], .little);
         const sector = std.mem.readInt(u64, header.bytes[8..16], .little);
         if (operation == 4) {
-            if (self.transport.driver_features & feature_flush == 0) {
+            if (features & feature_flush == 0) {
                 return error.UnsupportedRequest;
             }
             if (buffers.len != 0 or sector != 0) return error.InvalidFlush;
@@ -92,7 +88,7 @@ pub const Device = struct {
             }
             offset += buffer.bytes.len;
         }
-        if (!reading and self.transport.driver_features & feature_flush == 0) {
+        if (!reading and features & feature_flush == 0) {
             if (self.sync) |sync| try sync(self.disk);
         }
         return if (reading) @intCast(size) else 0;
@@ -111,7 +107,7 @@ test "a write crossing the last sector leaves the entire disk intact" {
         .{ .bytes = ram[528..1040], .writable = false },
         .{ .bytes = ram[1040..], .writable = true },
     };
-    try std.testing.expectEqual(@as(u32, 1), try device.process(&chain));
+    try std.testing.expectEqual(@as(u32, 1), try device.process(&chain, 0));
     try std.testing.expectEqual(@as(u8, 1), ram[1040]);
     try std.testing.expectEqual(@as(u8, 0), disk[0]);
 }
