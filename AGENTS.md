@@ -4,6 +4,8 @@ Suggest commit messages after large changes.
 
 ## Zig quality
 
+Run `zig build check` for routine Zig changes. For split-queue changes also run `zig build test --fuzz=10000`. See [README.md](README.md) for optional coverage, lint, complexity, and boot benchmark commands.
+
 Load the `zig-tiger-style` skill before writing, reviewing, or refactoring Zig, including build scripts and generators. Use it to guide design and review the diff before handoff. If the skill is unavailable, apply these baseline rules:
 
 - Prioritize safety, then performance, then developer experience. Use explicit control flow, bounded work, and clear allocation and resource ownership.

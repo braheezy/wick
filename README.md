@@ -12,6 +12,21 @@ zig build run
 
 The diagnostic currently checks the build target. The pure test requires no hypervisor access.
 
+## Development checks
+
+Run `zig build check` for formatting and the pure tests. The split-queue fuzz test replays its seeds in the ordinary suite. Use `zig build test --fuzz=10000` for a bounded mutation run. The test checks that rejected chains leave guest memory and queue state intact and that valid chains publish the correct completion length.
+
+The following reports are opt-in. Install the corresponding command on PATH before running a target.
+
+| Command | Tool and scope |
+| --- | --- |
+| `zig build coverage` | [zcov](https://github.com/ericsssan/zcov) on the pure test module. Put `zig-cov` and `zig-cov-rt.o` in the same directory. For LCOV output use `zig-cov test --format=lcov --output=zig-out/coverage.lcov` after `zig build`. |
+| `zig build lint` | [ZLint](https://github.com/DonIsaac/zlint) on the build script, Wisp, guest, and Wick sources. |
+| `zig build complexity` | [Lizard](https://github.com/terryyin/lizard) with the Zig language reader. Check `lizard --help` for Zig support. |
+| `zig build bench -Doptimize=ReleaseSafe -Dimage=/path/to/Image` | [Hyperfine](https://github.com/sharkdp/hyperfine) runs the signed Linux probe twice to warm caches and records ten runs in `boot-benchmark.json`. |
+
+The benchmark measures process startup through guest poweroff, including Image loading and serial output. Compilation and signing happen before timing. Use the same kernel, host, and optimization mode when comparing runs. The probe also reports its internal readiness timing when run with `zig build linux-smoke`.
+
 ## Hypervisor smoke test
 
 Run `zig build hvf-smoke` on an Apple Silicon Mac with the macOS SDK selected by Xcode Command Line Tools. The build translates the SDK headers in [bindings.h](src/hvf/bindings.h), assembles the [guest fixture](tests/fixtures/guest_exit.S), and ad-hoc signs the probe with the hypervisor entitlement. The probe maps a 16 KiB guest page and runs one vCPU to a known hypervisor call. It rejects an out-of-bounds entry after allocating VM resources, tears those resources down, and boots the fixture again in the same process. Run `zig build hvf-bindings` to regenerate the build-local bindings on their own.

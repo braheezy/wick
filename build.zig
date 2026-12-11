@@ -24,9 +24,42 @@ pub fn build(b: *std.Build) void {
     const run = b.addRunArtifact(diagnostic);
     b.step("run", "Run the Wisp diagnostic").dependOn(&run.step);
 
-    const tests = b.addTest(.{ .root_module = wisp });
+    // zig-cov test supplies both options. Keep instrumentation local to the test module.
+    const coverage = b.option(bool, "coverage", "Instrument pure tests for zig-cov") orelse false;
+    const runtime = b.option(std.Build.LazyPath, "coverage-rt", "Path to zig-cov-rt.o");
+    const tests = b.addTest(.{
+        .root_module = if (coverage) b.createModule(.{
+            .root_source_file = b.path("src/wisp.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .fuzz = true,
+        }) else wisp,
+        .use_llvm = if (coverage) true else null,
+    });
+    if (coverage) {
+        if (runtime) |object| {
+            tests.root_module.addObjectFile(object);
+        } else {
+            tests.step.dependOn(&b.addFail("Run zig-cov test to supply -Dcoverage-rt").step);
+        }
+    }
     const run_tests = b.addRunArtifact(tests);
     b.step("test", "Run Wisp tests without hypervisor access").dependOn(&run_tests.step);
+    const sources = &[_][]const u8{ "build.zig", "src", "guest", "wick" };
+    const fmt = b.addFmt(.{
+        .paths = b.pathList(sources ++ &[_][]const u8{"build.zig.zon"}),
+        .check = true,
+    });
+    const check = b.step("check", "Check formatting and run pure tests");
+    check.dependOn(&fmt.step);
+    check.dependOn(&run_tests.step);
+    const lint = b.addSystemCommand(&[_][]const u8{"zlint"} ++ sources);
+    b.step("lint", "Lint handwritten Zig with ZLint").dependOn(&lint.step);
+    const complexity = b.addSystemCommand(&[_][]const u8{ "lizard", "-l", "zig" } ++ sources);
+    b.step("complexity", "Report Zig function complexity with Lizard").dependOn(&complexity.step);
+    const report = b.addSystemCommand(&.{ "zig-cov", "test" });
+    b.step("coverage", "Report pure test coverage with zig-cov").dependOn(&report.step);
 
     const smoke = b.step("hvf-smoke", "Sign and run the Hypervisor.framework lifecycle probe");
     const linux_smoke = b.step("linux-smoke", "Boot an uncompressed ARM64 Linux Image");
@@ -78,7 +111,7 @@ pub fn build(b: *std.Build) void {
     probe.root_module.addAnonymousImport("guest_exit", .{ .root_source_file = fixture_binary });
     probe.root_module.linkFramework("Hypervisor", .{});
 
-    smoke.dependOn(&signedRun(b, probe).step);
+    smoke.dependOn(&signedRun(b, signProbe(b, probe)).step);
 
     const replay = b.option(bool, "wick-replay", "Replay Wick lifecycle") orelse false;
     const wick = b.option(bool, "wick", "Run the Wick Docker CLI fixture") orelse false;
@@ -145,13 +178,33 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.linkFramework("Hypervisor", .{});
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
-    const run_linux = signedRun(b, linux_probe);
+    const signed_linux = signProbe(b, linux_probe);
+    const run_linux = signedRun(b, signed_linux);
     if (wick) run_linux.stdio = .inherit;
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);
+
+    const bench = b.step("bench", "Time the signed Linux boot probe with Hyperfine");
+    if (b.option([]const u8, "image", "ARM64 Linux Image path for bench")) |image| {
+        if (wick or replay or block) {
+            bench.dependOn(&b.addFail("bench measures the single-boot configuration").step);
+            return;
+        }
+        const timing = b.addSystemCommand(&.{"/usr/bin/env"});
+        timing.addFileArg2(signed_linux, .{ .prefix = "WISP_PROBE=" });
+        timing.addArg(b.fmt("WISP_IMAGE={s}", .{image}));
+        timing.addArgs(&.{ "hyperfine", "--shell", "/bin/sh" });
+        timing.addArgs(&.{ "--warmup", "2", "--runs", "10" });
+        timing.addArgs(&.{ "--export-json", "boot-benchmark.json" });
+        timing.addArg("exec \"$WISP_PROBE\" \"$WISP_IMAGE\"");
+        timing.stdio = .inherit;
+        bench.dependOn(&timing.step);
+    } else {
+        bench.dependOn(&b.addFail("Pass -Dimage=/path/to/Image for bench").step);
+    }
 }
 
-fn signedRun(b: *std.Build, executable: *std.Build.Step.Compile) *std.Build.Step.Run {
+fn signProbe(b: *std.Build, executable: *std.Build.Step.Compile) std.Build.LazyPath {
     const sign = b.addSystemCommand(&.{
         "/bin/sh",       "-eu", "-c",
         \\/bin/cp "$1" "$3"
@@ -162,7 +215,10 @@ fn signedRun(b: *std.Build, executable: *std.Build.Step.Compile) *std.Build.Step
     });
     sign.addArtifactArg(executable);
     sign.addFileArg(b.path("src/hvf/entitlements.plist"));
-    const signed_probe = sign.addOutputFileArg(executable.name);
+    return sign.addOutputFileArg(executable.name);
+}
+
+fn signedRun(b: *std.Build, signed_probe: std.Build.LazyPath) *std.Build.Step.Run {
     const run_probe = b.addSystemCommand(&.{"/usr/bin/env"});
     run_probe.addFileArg(signed_probe);
     return run_probe;

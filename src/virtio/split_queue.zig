@@ -45,7 +45,8 @@ pub const Queue = struct {
         }
         const descriptors = try region(ram, base, layout.descriptors, size * descriptor_size);
         const available = try region(ram, base, layout.available, ring_header_size + size * 2 + 2);
-        const used = try region(ram, base, layout.used, ring_header_size + size * used_entry_size + 2);
+        const used_bytes = ring_header_size + size * used_entry_size + 2;
+        const used = try region(ram, base, layout.used, used_bytes);
         if (overlaps(descriptors, available) or overlaps(descriptors, used) or
             overlaps(available, used)) return error.OverlappingQueueRegions;
         return .{
@@ -181,4 +182,57 @@ test "split queue rejects malformed descriptors without consuming the head" {
     try std.testing.expectError(error.GuestAddressOutOfBounds, queue.take(&scratch));
     try std.testing.expectEqual(@as(u16, 0), queue.next_available);
     try std.testing.expect(queue.pending == null);
+}
+
+test "fuzz direct chains preserve queue state on rejection" {
+    // Fit four compact descriptors into 16 input bytes so mutations reach deep chains.
+    try std.testing.fuzz({}, fuzzDirectChain, .{ .corpus = &.{
+        "\x80\x01\x01\x01\x81\x01\x02\x00",
+        "\x80\x01\x01\x01\x81\x01\x01\x00",
+        "\xff\x02\x02\x00",
+    } });
+}
+
+fn fuzzDirectChain(_: void, smith: *std.testing.Smith) !void {
+    var input: [16]u8 = undefined;
+    smith.bytes(&input);
+    var ram: [256]u8 = @splat(0);
+    for (0..4) |i| {
+        const descriptor = ram[i * descriptor_size ..][0..descriptor_size];
+        descriptor[0] = input[i * 4];
+        descriptor[8] = input[i * 4 + 1];
+        descriptor[12] = input[i * 4 + 2];
+        descriptor[14] = input[i * 4 + 3];
+    }
+    ram[66] = 1;
+    var queue = try Queue.init(&ram, 0, .{
+        .size = 4,
+        .descriptors = 0,
+        .available = 64,
+        .used = 80,
+    });
+    var scratch: [4]Buffer = undefined;
+    const before = ram;
+    const result = queue.take(&scratch) catch {
+        try std.testing.expect(queue.pending == null);
+        try std.testing.expectEqual(@as(u16, 0), queue.next_available);
+        try std.testing.expectEqualSlices(u8, &before, &ram);
+        return;
+    };
+    const buffers = result orelse return error.MissingAvailableHead;
+    try std.testing.expect(buffers.len > 0 and buffers.len <= scratch.len);
+    var written: u32 = 0;
+    var writing = false;
+    for (buffers) |buffer| {
+        if (buffer.writable) {
+            writing = true;
+            written += @intCast(buffer.bytes.len);
+        } else {
+            try std.testing.expect(!writing);
+        }
+    }
+    try std.testing.expectError(error.InvalidUsedLength, queue.complete(written + 1));
+    try queue.complete(written);
+    try std.testing.expectEqual(written, std.mem.readInt(u32, ram[88..92], .little));
+    try std.testing.expect((try queue.take(&scratch)) == null);
 }
