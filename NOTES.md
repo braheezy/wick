@@ -1,0 +1,616 @@
+# Wisp — Project Architecture
+
+## 1. Overview
+
+Wisp is a lightweight, high-performance virtual machine monitor (VMM) written in Zig for Apple Silicon macOS.
+
+Unlike general-purpose virtualization software, Wisp is explicitly designed to run Linux container workloads. It leverages Apple's Hypervisor.framework directly rather than Virtualization.framework, providing control over virtual hardware, memory management, device implementations, and host–guest communication.
+
+Wisp is intended to be independently usable as a library. Its flagship consumer will be **Wick**, a Docker-compatible container engine written in Zig.
+
+## 2. Project goals
+
+- Develop a competitive, minimal VMM written in Zig.
+- Target Apple Silicon exclusively.
+- Execute ARM64 Linux guests using hardware-assisted virtualization.
+- Optimize for container workloads rather than general-purpose virtual machines.
+- Minimize guest boot latency, memory consumption, VM exits, and I/O overhead.
+- Maintain full control over the virtual hardware and host–guest communication.
+- Favor specification-driven development and generated code wherever practical.
+- Provide a stable, embeddable library interface.
+- Minimize external dependencies.
+- Establish measurable performance, correctness, and reliability guarantees.
+
+Wisp is intended to be a serious systems project capable of supporting real developer workloads, not merely an educational hypervisor implementation.
+
+## 3. Non-goals
+
+- Intel Mac support.
+- Windows or Linux hosts.
+- Arbitrary guest operating systems.
+- CPU instruction emulation.
+- BIOS, UEFI, ACPI, or legacy hardware support.
+- Graphical displays or virtual GPUs.
+- General-purpose PCI device emulation.
+- Implementing container orchestration or the Docker Engine API.
+- Implementing a Linux-compatible kernel.
+
+Container management belongs to Wick, not Wisp.
+
+## 4. Architectural principles
+
+### 4.1 Hardware specialization
+
+Wisp should exploit its narrow target platform:
+
+- ARM64 host and guest.
+- Hardware-assisted execution through Hypervisor.framework.
+- Direct Linux kernel boot.
+- Device Tree-based hardware discovery.
+- A controlled virtual hardware configuration.
+- A known and configurable Linux kernel build.
+- Virtio-MMIO as the preferred device transport.
+
+Avoid introducing abstractions for unsupported architectures, platforms, or hardware.
+
+### 4.2 Guest–host co-design
+
+Wisp controls both the virtual hardware configuration and the environment in which Linux executes.
+
+This permits optimization of:
+
+- Guest initialization.
+- Device discovery.
+- Interrupt delivery.
+- Memory reclamation.
+- Shared-memory communication.
+- Storage and networking data paths.
+- Workload-aware resource allocation.
+
+Specialization should occur primarily at the virtualization boundary. Standard Linux userspace and container-facing kernel behavior must remain intact.
+
+### 4.3 Specification-first implementation
+
+Existing specifications should define behavior wherever possible.
+
+Implementation should distinguish between:
+
+- Generated ABI definitions, constants, structures, and serialization.
+- Handwritten behavioral implementations.
+- Specification-derived validation.
+- Conformance and differential testing.
+
+Generated code must be reproducible, versioned, and never manually modified.
+
+## 5. System architecture
+
+```text
+                 Wick / Other consumers
+                          |
+                   Wisp public API
+                          |
+    +-------------------------------------------+
+    |                  Wisp                     |
+    |                                           |
+    |  VM lifecycle       Memory management     |
+    |  vCPU execution     Interrupt controller  |
+    |  Linux boot         Device tree builder   |
+    |  Device bus         Event processing      |
+    |                                           |
+    |  +-------------------------------------+  |
+    |  |          Virtual devices            |  |
+    |  |                                     |  |
+    |  | Block     Network     Filesystem    |  |
+    |  | Console   Balloon     Shared Memory |  |
+    |  +-------------------------------------+  |
+    +-------------------------------------------+
+                          |
+                Hypervisor.framework
+                          |
+                Apple Silicon hardware
+                          |
+    +-------------------------------------------+
+    |               Linux guest                 |
+    |                                           |
+    |         Guest userspace / Wick agent      |
+    |                                           |
+    |   Container A   Container B   Container C |
+    +-------------------------------------------+
+```
+
+## 6. Core subsystems
+
+### 6.1 Hypervisor backend
+
+Direct integration with Apple's Hypervisor.framework using its C API.
+
+Responsibilities:
+
+- VM creation and destruction.
+- Guest physical memory mapping.
+- vCPU creation, configuration, and execution.
+- ARM64 register access.
+- Exception and VM exit handling.
+- Interrupt injection.
+- Virtual timer integration.
+- Host capability detection.
+
+Use Zig's C interoperability rather than introducing Swift or Objective-C dependencies.
+
+### 6.2 ARM64 boot environment
+
+Implement the Linux ARM64 boot protocol directly.
+
+Responsibilities:
+
+- Load an uncompressed Linux kernel image.
+- Load an optional initramfs.
+- Generate a Flattened Device Tree.
+- Construct the guest physical address space.
+- Configure initial CPU register state.
+- Provide kernel command-line arguments.
+- Support secondary CPU initialization through PSCI.
+- Provide guest shutdown and reboot mechanisms.
+
+No firmware or conventional bootloader is required.
+
+### 6.3 Memory management
+
+Provide a guest physical memory manager responsible for:
+
+- Host-backed guest RAM.
+- Address-space layout.
+- Memory region registration.
+- Guest-to-host address translation.
+- MMIO region management.
+- Safe access to guest-owned memory.
+- Memory accounting.
+- Dynamic memory reclamation.
+
+Investigate:
+
+- Lazy physical memory commitment.
+- Sparse guest memory backing.
+- Virtio ballooning.
+- Guest-assisted page reclamation.
+- Workload-aware memory allocation.
+- Snapshot-compatible memory layouts.
+
+### 6.4 Interrupts and timers
+
+Provide the interrupt and timer infrastructure required by ARM64 Linux.
+
+Prefer Hypervisor.framework's hardware-assisted interrupt controller facilities where available.
+
+Responsibilities:
+
+- GIC integration.
+- Virtual CPU timer handling.
+- Interrupt routing.
+- Interprocessor interrupts.
+- Device interrupt delivery.
+- Efficient idle vCPU handling.
+- Correct multicore synchronization.
+
+### 6.5 Virtual device infrastructure
+
+Implement a reusable virtual device subsystem.
+
+Initial transport: Virtio-MMIO.
+
+Responsibilities:
+
+- MMIO register dispatch.
+- Virtio feature negotiation.
+- Split virtqueue implementation.
+- Descriptor-chain traversal.
+- Queue notification.
+- Interrupt generation.
+- Device lifecycle management.
+- Guest memory validation.
+
+Investigate packed virtqueues and notification suppression after establishing correctness.
+
+Device implementations should be independent of the transport wherever practical.
+
+## 7. Virtual devices
+
+| Device | Purpose | Priority |
+|---|---|---|
+| UART console | Early kernel output and debugging | Initial |
+| Virtio console | Guest communication and diagnostics | Initial |
+| Virtio block | Persistent guest storage | Initial |
+| Virtio entropy | Guest entropy source | Initial |
+| Virtio network | Guest networking | Core |
+| Virtio balloon | Memory reclamation | Core |
+| Virtio socket | Standard host–guest communication | Core |
+| Virtio filesystem | Host directory sharing | Core |
+| Custom shared memory | Optimized host–guest IPC | Advanced |
+
+### 7.1 Block storage
+
+Optimize for container image layers, OverlayFS, databases, and build caches.
+
+Initial implementation:
+
+- Raw sparse disk images.
+- Asynchronous block operations.
+- Flush and durability semantics.
+- Discard/TRIM support.
+- Multiple outstanding requests.
+- Read-only device support.
+
+Investigate vectored I/O, copy-on-write backing, APFS cloning, and snapshot support.
+
+### 7.2 Networking
+
+Implement Virtio-net with a macOS-compatible networking backend.
+
+Evaluate Apple's vmnet framework and userspace networking alternatives.
+
+Requirements:
+
+- Reliable outbound connectivity.
+- TCP and UDP forwarding.
+- IPv4 and IPv6 support.
+- Configurable MAC addresses.
+- Checksum and segmentation offloading where supported.
+- Efficient concurrent connections.
+- Minimal packet copying.
+
+Container-level networking, DNS, IPAM, and bridge configuration remain Wick's responsibility.
+
+### 7.3 Filesystem sharing
+
+Make host-mounted source trees fast enough for everyday edit, build, and test loops. The target is to improve on Colima for metadata-heavy file operations while preserving the behavior developers expect from a live bind mount. Compare against recorded Colima configurations, including VZ with virtiofs. Colima exposes several mount backends with different performance characteristics. [Colima configuration](https://colima.run/docs/configuration/)
+
+Use guest-native storage by default for OCI layers, writable layers, named volumes, and build and package caches. Back it with virtual block storage so Linux handles metadata, OverlayFS, and caching locally. Keep container-to-container traffic inside the shared guest as well. Reserve host–guest file sharing for paths users explicitly export, especially source trees that need to remain editable with macOS tools.
+
+Use VirtioFS as the first live-mount candidate. Measure the cost of lookups, directory scans, and small reads before choosing where to batch requests or cache metadata. Evaluate each caching policy with host and guest edits, atomic saves, renames, deletes, and watcher delivery. Record platform behavior for case sensitivity, symlinks, and permissions. Evaluate opt-in synchronized guest workspaces for repositories that benefit from guest-local builds, with explicit rules for conflicts and write-back.
+
+Benchmark the same repository and tool versions on native macOS, guest-local storage, and live host mounts. Include a directory walk, Git status, a package install, and incremental rebuild after a host edit. Measure cold and warm caches separately, including change visibility and tail latency.
+
+Prioritize:
+
+- Metadata-heavy operations.
+- Small-file workloads.
+- File-change notification.
+- Permission and ownership semantics.
+- Symbolic and hard links.
+- Concurrent filesystem access.
+- Cache coherency.
+- Safe path resolution and host filesystem isolation.
+
+Representative workloads include Git repositories, package managers, compiler caches, and Node.js dependency trees.
+
+### 7.4 Shared-memory communication
+
+Investigate a Wisp-specific communication mechanism for tightly integrated consumers such as Wick.
+
+Potential design:
+
+- Host-backed memory regions exposed to the guest.
+- Shared command and response rings.
+- Separate event notification rings.
+- Dedicated bulk data buffers.
+- Batched notifications.
+- Explicit ownership and memory-ordering rules.
+
+The objective is to reduce copies, context switches, and virtualization exits.
+
+This mechanism must remain optional. Standard communication mechanisms should be available to guests that do not include a Wisp-specific driver.
+
+## 8. Specifications and code generation
+
+| Source | Implementation use |
+|---|---|
+| Apple Hypervisor.framework SDK headers | Zig bindings through C interoperability |
+| ARM64 architecture specification | Register definitions, exception decoding, CPU state |
+| Linux ARM64 boot protocol | Boot configuration and validation |
+| PSCI specification | CPU lifecycle interface |
+| ARM GIC specification | Interrupt controller semantics |
+| Devicetree specification | FDT structures, serialization, hardware descriptions |
+| Linux Devicetree bindings | Device compatibility and configuration validation |
+| OASIS Virtio specification | Device IDs, registers, features, queues, request structures |
+| Linux UAPI headers | Guest-side ABI definitions |
+| FUSE UAPI headers | VirtioFS protocol structures |
+| Wisp protocol schema | Custom IPC structures, serialization, validation |
+
+Where specifications are available only as prose, maintain curated machine-readable definitions referencing the relevant specification sections.
+
+Do not attempt to generate complex device behavior directly from prose specifications.
+
+### 8.1 Generated code
+
+Potential generated artifacts include:
+
+- Register identifiers and bitfields.
+- Virtio device and feature identifiers.
+- MMIO register layouts.
+- Device request and response structures.
+- ARM64 exception syndrome decoders.
+- Device Tree binding definitions.
+- Protocol message types.
+- ABI layout assertions.
+- Serialization and deserialization routines.
+
+### 8.2 Generation requirements
+
+- Pin upstream specification and header versions.
+- Maintain provenance for every generated definition.
+- Make regeneration deterministic.
+- Verify structure sizes, alignments, and offsets.
+- Validate endianness explicitly.
+- Integrate generation and validation into `zig build`.
+- Prefer official machine-readable sources over manually transcribed definitions.
+- Keep generation tools written in Zig where practical.
+
+## 9. Public library interface
+
+Wisp should expose a small, explicit, allocator-aware Zig API.
+
+Conceptual interface:
+
+```zig
+var vm = try wisp.Vm.init(allocator, .{
+    .memory = 512 * 1024 * 1024,
+    .vcpus = 4,
+    .kernel = kernel_image,
+    .initramfs = initramfs_image,
+    .cmdline = "console=hvc0",
+});
+defer vm.deinit();
+
+try vm.addBlockDevice(.{
+    .path = "data.img",
+});
+
+try vm.addNetworkDevice(.{});
+try vm.addConsoleDevice(.{});
+
+try vm.start();
+try vm.wait();
+```
+
+This is illustrative rather than a finalized API.
+
+The public interface should support:
+
+- Explicit resource ownership.
+- Configurable VM construction.
+- Device registration.
+- VM lifecycle control.
+- Event subscription.
+- Resource statistics.
+- Memory and CPU configuration.
+- Controlled extension through custom devices.
+
+A C-compatible ABI may be introduced later if external consumers justify it.
+
+## 10. Repository structure
+
+```text
+wisp/
+├── build.zig
+├── build.zig.zon
+├── src/
+│   ├── wisp.zig
+│   ├── vm.zig
+│   ├── hvf/
+│   ├── aarch64/
+│   ├── boot/
+│   ├── memory/
+│   ├── interrupt/
+│   ├── dtb/
+│   ├── bus/
+│   ├── virtio/
+│   │   ├── transport/
+│   │   ├── queue/
+│   │   └── devices/
+│   ├── backend/
+│   │   ├── storage/
+│   │   ├── network/
+│   │   └── filesystem/
+│   ├── ipc/
+│   └── generated/
+├── specs/
+├── tools/
+│   └── codegen/
+├── guest/
+│   ├── kernel/
+│   ├── init/
+│   └── drivers/
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   ├── conformance/
+│   └── fuzz/
+├── benchmarks/
+├── examples/
+├── docs/
+└── ARCHITECTURE.md
+```
+
+The project should also provide a small diagnostic CLI for booting test guests and exercising library functionality. This is not intended to compete with Wick's container CLI.
+
+## 11. Performance strategy
+
+Aim to match or beat Kiri on most comparable developer operations, with host-mounted file operations also measured against Colima. Kiri's lean guest and runtime are the starting reference. Wisp's hypothesis is that direct Hypervisor.framework integration, direct Linux boot, and a narrow device model can remove measurable setup and I/O overhead. Account for the work each layer performs before removing it. [Kiri architecture](https://github.com/libracoder/kiri/blob/main/docs/development.md), [Kiri benchmark suite](https://github.com/libracoder/kiri-bench)
+
+Define a reference workload set before comparing results. Include cold boot to agent ready, warm create/run/remove, idle resource use, block and network I/O, and both guest-local and host-mounted developer workflows. Pin both runtimes and record the Mac, guest configuration, image, cache state, and networking mode. Compare API timings and stock Docker CLI timings separately. Record medians and tail latencies, and report missing capabilities alongside the results.
+
+Keep blocking host I/O off the vCPU path. Start with the fewest queues and workers that support the workload, with explicit buffer ownership and support for multiple outstanding requests at the device boundary. For changes to hot paths, record the expected work per request, including copies, allocations, lock acquisitions, VM exits, and wakeups where relevant. Add counters or workload measurements as those paths land. Use Hyperfine for repeatable command timings once the diagnostic can boot Linux.
+
+Wisp should optimize measurable bottlenecks rather than assume that a lower-level virtualization API or Zig automatically provides better performance.
+
+Focus areas:
+
+- Direct kernel boot.
+- Minimal virtual hardware initialization.
+- Reduced VM exit frequency.
+- Batched device notifications.
+- Efficient interrupt delivery.
+- Concurrent virtual device processing.
+- Allocation-free hot paths where practical.
+- Zero-copy or reduced-copy I/O where safe.
+- Efficient guest memory reclamation.
+- Low idle CPU consumption.
+
+Measure independently:
+
+- VM creation latency.
+- Kernel boot latency.
+- Time until guest userspace readiness.
+- VM shutdown latency.
+- VM exits per operation.
+- Interrupts per operation.
+- Host–guest communication latency.
+- Block I/O throughput and latency.
+- Network throughput and latency.
+- Shared filesystem metadata performance.
+- Idle and active memory consumption.
+- Performance under concurrent workloads.
+
+Compare against Virtualization.framework-based implementations and libkrun/krunkit under equivalent configurations.
+
+Kiri reports a 112 ms median from VM creation to agent readiness. Reproduce the comparable path on the reference Mac and time VM setup, kernel boot, and agent startup separately. [Kiri benchmark breakdown](https://docs.runkiri.com/benchmarks/)
+
+## 12. Correctness and security
+
+Guest-controlled memory and device requests must be treated as untrusted.
+
+Requirements:
+
+- Validate all guest physical addresses.
+- Validate descriptor-chain lengths and bounds.
+- Detect cyclic descriptor chains.
+- Prevent integer overflow during address calculations.
+- Enforce bounded resource consumption.
+- Avoid unchecked host pointer construction.
+- Isolate host filesystem access.
+- Handle malformed and adversarial device requests.
+- Ensure thread-safe VM and device shutdown.
+- Prevent resource leaks across repeated VM lifecycle operations.
+
+Fuzzing is particularly important for Virtio descriptor processing, MMIO dispatch, filesystem requests, device tree serialization, and custom IPC decoding.
+
+Performance optimizations must not weaken isolation or correctness.
+
+## 13. Initial development milestones
+
+### Milestone 1 — Minimal execution environment
+
+- Establish the Zig build system.
+- Integrate Hypervisor.framework.
+- Create and destroy a VM.
+- Map guest memory.
+- Execute a minimal ARM64 guest program.
+- Handle basic VM exits.
+- Establish automated tests on Apple Silicon.
+
+### Milestone 2 — Linux boot
+
+- Implement ARM64 Linux boot protocol.
+- Generate a valid Device Tree.
+- Implement interrupt and timer support.
+- Provide early serial output.
+- Boot a Linux kernel with a minimal initramfs.
+- Reach a Zig-written guest PID 1.
+- Support clean shutdown.
+
+### Milestone 3 — General virtual device infrastructure
+
+- Implement MMIO device registration.
+- Implement Virtio-MMIO transport.
+- Implement virtqueues.
+- Establish specification-derived tests.
+- Implement console, entropy, and block devices.
+- Boot Linux with persistent storage.
+
+### Milestone 4 — Container-capable guest
+
+- Support multiple vCPUs.
+- Implement networking.
+- Configure Linux for namespaces, cgroups v2, OverlayFS, seccomp, and netfilter.
+- Demonstrate execution of isolated Linux container processes.
+- Establish baseline performance measurements.
+
+### Milestone 5 — Host integration
+
+- Implement filesystem sharing.
+- Implement memory ballooning.
+- Implement standard host–guest communication.
+- Establish sustained workload and lifecycle tests.
+- Validate common developer workloads.
+
+### Milestone 6 — Specialized optimization
+
+- Investigate custom shared-memory IPC.
+- Optimize device scheduling and notification batching.
+- Investigate snapshot and restoration support.
+- Improve filesystem and network performance.
+- Benchmark against competing VMM implementations.
+- Integrate Wick as a first-class consumer.
+
+## 14. Relationship with Wick
+
+Wisp provides virtualization primitives. Wick provides container semantics.
+
+Wick will eventually implement:
+
+- Docker Engine API compatibility.
+- OCI image and registry management.
+- Container lifecycle management.
+- A Zig guest agent.
+- Linux namespace and cgroup management.
+- Container networking and storage.
+- BuildKit integration.
+- Docker CLI, Compose, and buildx interoperability.
+
+Wick should use a single shared Wisp VM for container workloads by default.
+
+Wisp must not depend on Wick or embed container-management policy in its core API.
+
+## 15. Open technical questions
+
+- Which Hypervisor.framework capabilities should define the minimum supported macOS version?
+- What is the optimal macOS networking backend?
+- Can Linux Rosetta integration be supported through direct Hypervisor.framework usage?
+- What host filesystem caching model best balances performance and correctness?
+- How much guest memory can be reclaimed without negatively affecting workloads?
+- Does custom shared-memory IPC offer meaningful improvements over Virtio-vsock?
+- What snapshot and restoration capabilities are practical under Hypervisor.framework?
+- Which Linux kernel optimizations improve boot latency without compromising container compatibility?
+
+Resolve these through small experiments and benchmarks rather than premature architectural commitments.
+
+## 16. Technical references
+
+### Implementations
+
+- Kiri: https://github.com/libracoder/kiri
+- libkrun: https://github.com/libkrun/libkrun
+- krunkit: https://github.com/containers/krunkit
+- Firecracker: https://github.com/firecracker-microvm/firecracker
+- QEMU: https://github.com/qemu/qemu
+- Crosvm: https://github.com/google/crosvm
+- Apple Containerization: https://github.com/apple/containerization
+
+### Specifications
+
+- Apple Hypervisor.framework: https://developer.apple.com/documentation/hypervisor
+- Linux ARM64 boot protocol: https://docs.kernel.org/arch/arm64/booting.html
+- Linux kernel documentation: https://docs.kernel.org/
+- ARM architecture specifications: https://developer.arm.com/documentation
+- Virtio: https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html
+- Devicetree: https://www.devicetree.org/specifications/
+- VirtioFS: https://virtio-fs.gitlab.io/
+
+## 17. Development philosophy
+
+Wisp should demonstrate that a specialized, specification-driven VMM can provide excellent performance and reliability without the complexity of a general-purpose virtualization platform.
+
+The project should favor narrow scope, rigorous correctness, measurable performance, minimal dependencies, and deliberate control over the virtualization stack.
+
+Performance is earned through measurement. Compatibility is earned through testing. Neither should be inferred from implementation language or architecture alone.
+
