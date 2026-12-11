@@ -19,8 +19,10 @@ stop: bool = false,
 count: usize = 0,
 guest: [split.size_max]split.Buffer = undefined,
 local: [split.size_max]split.Buffer = undefined,
-written: u32 = 0,
+requests: [split.batch_max]Request = undefined,
 features: u64 = 0,
+
+const Request = struct { first: usize, end: usize, written: u32 = 0 };
 
 pub fn start(self: *Worker) !void {
     std.debug.assert(self.thread == null);
@@ -48,8 +50,11 @@ fn work(self: *Worker) void {
         self.submitted.reset();
         if (self.stop) return;
         // Framing was checked before submission. Device errors use the Virtio status byte.
-        const chain = self.local[0..self.count];
-        self.written = self.device.process(chain, self.features) catch unreachable;
+        // FIFO execution keeps a flush ordered with all writes in the batch.
+        for (self.requests[0..self.count]) |*request| {
+            const chain = self.local[request.first..request.end];
+            request.written = self.device.process(chain, self.features) catch unreachable;
+        }
         self.finished.set(self.io);
         self.wake(self.wake_id);
     }
@@ -74,35 +79,70 @@ pub fn poll(self: *Worker) !void {
 
 fn submit(self: *Worker) !void {
     std.debug.assert(!self.busy);
-    const chain = try self.device.transport.take(0, &self.guest) orelse return;
-    if (chain.len < 2) return error.MissingBlockStatus;
-    const status = chain[chain.len - 1];
-    if (!status.writable or status.bytes.len != 1) return error.InvalidBlockStatus;
-    var offset: usize = 0;
-    for (chain, 0..) |buffer, i| {
-        if (buffer.bytes.len > self.staging.len - offset) return error.BlockRequestTooLarge;
-        const bytes = self.staging[offset..][0..buffer.bytes.len];
-        if (!buffer.writable) @memcpy(bytes, buffer.bytes);
-        self.local[i] = .{ .bytes = bytes, .writable = buffer.writable };
-        offset += bytes.len;
+    const transport = &self.device.transport;
+    const queue = if (transport.queues[0].active) |*active| active else return;
+    std.debug.assert(queue.inFlight() == 0);
+    self.count = 0;
+    errdefer {
+        while (queue.inFlight() != 0) queue.untake();
+        self.count = 0;
     }
-    self.features = self.device.transport.driver_features;
-    self.count = chain.len;
+    var first: usize = 0;
+    var offset: usize = 0;
+    for (&self.requests) |*request| {
+        const chain = try transport.take(0, self.guest[first..]) orelse break;
+        if (chain.len < 2) return error.MissingBlockStatus;
+        const status = chain[chain.len - 1];
+        if (!status.writable or status.bytes.len != 1) return error.InvalidBlockStatus;
+        if (!self.stage(chain, first, &offset)) {
+            if (self.count == 0) return error.BlockRequestTooLarge;
+            // Retry the whole chain with the full staging budget on the next poll.
+            queue.untake();
+            break;
+        }
+        request.* = .{ .first = first, .end = first + chain.len };
+        first = request.end;
+        self.count += 1;
+    }
+    if (self.count == 0) return;
+    self.features = transport.driver_features;
     self.busy = true;
     self.submitted.set(self.io);
 }
 
+fn stage(self: *Worker, chain: []const split.Buffer, first: usize, offset: *usize) bool {
+    // Check capacity before copying any prefix that would need to be staged twice.
+    var remaining = self.staging.len - offset.*;
+    for (chain) |buffer| {
+        if (buffer.bytes.len > remaining) return false;
+        remaining -= buffer.bytes.len;
+    }
+    for (chain, first..) |buffer, i| {
+        const bytes = self.staging[offset.*..][0..buffer.bytes.len];
+        if (!buffer.writable) @memcpy(bytes, buffer.bytes);
+        self.local[i] = .{ .bytes = bytes, .writable = buffer.writable };
+        offset.* += bytes.len;
+    }
+    return true;
+}
+
 fn publish(self: *Worker) !void {
     std.debug.assert(self.finished.isSet());
-    const last = self.count - 1;
-    for (self.local[0..self.count], 0..) |buffer, i| {
-        if (!buffer.writable) continue;
-        // Failed reads only initialize the status byte.
-        if (i == last or self.written > 1) @memcpy(self.guest[i].bytes, buffer.bytes);
+    defer {
+        self.finished.reset();
+        self.busy = false;
     }
-    self.finished.reset();
-    self.busy = false;
-    try self.device.transport.complete(.{ .index = 0, .written_bytes = self.written });
+    for (self.requests[0..self.count]) |request| {
+        for (request.first..request.end) |i| {
+            const buffer = self.local[i];
+            if (!buffer.writable) continue;
+            // Failed reads only initialize the status byte.
+            if (i == request.end - 1 or request.written > 1) {
+                @memcpy(self.guest[i].bytes, buffer.bytes);
+            }
+        }
+        try self.device.transport.complete(.{ .index = 0, .written_bytes = request.written });
+    }
 }
 
 test "shutdown drains an accepted write before releasing borrowed buffers" {
@@ -146,4 +186,72 @@ test "shutdown drains an accepted write before releasing borrowed buffers" {
     try std.testing.expectEqual(@as(u8, 0), ram[768]);
     try std.testing.expectEqual(@as(u8, 1), ram[82]);
     try std.testing.expectError(error.WorkerStopped, worker.write(.queue_notify, 0));
+}
+
+test "batch orders write flush read and retries a chain that exceeds remaining staging" {
+    const Hooks = struct {
+        fn wake(_: u64) void {}
+        fn sync(disk: []u8) !void {
+            if (disk[0] != 42) return error.FlushBeforeWrite;
+        }
+    };
+    for ([_]usize{ 1075, 546 }) |budget| {
+        var ram: [2048]u8 = @splat(0);
+        var disk: [512]u8 = @splat(0);
+        var staging: [1075]u8 = undefined;
+        var device = block.Device.init(.{ .ram = &ram, .base = 0, .disk = &disk });
+        device.sync = Hooks.sync;
+        device.transport.driver_features = (1 << 32) | (1 << 9);
+        device.transport.status = 15;
+        device.transport.queues[0].active = try split.Queue.init(&ram, 0, .{
+            .size = 8,
+            .descriptors = 0,
+            .available = 128,
+            .used = 160,
+        });
+        const addresses = [_]u64{ 256, 512, 304, 272, 305, 288, 1024, 306 };
+        const lengths = [_]u32{ 16, 512, 1, 16, 1, 16, 512, 1 };
+        const flags = [_]u8{ 1, 1, 2, 1, 2, 1, 3, 2 };
+        for (addresses, lengths, flags, 0..) |address, length, flag, i| {
+            const descriptor = ram[i * 16 ..][0..16];
+            std.mem.writeInt(u64, descriptor[0..8], address, .little);
+            std.mem.writeInt(u32, descriptor[8..12], length, .little);
+            descriptor[12] = flag;
+            descriptor[14] = @intCast(i + 1);
+        }
+        ram[130] = 3;
+        ram[134] = 3;
+        ram[136] = 5;
+        ram[256] = 1;
+        ram[272] = 4;
+        ram[512] = 42;
+        @memset(ram[304..307], 0xff);
+        var worker = Worker{
+            .io = std.testing.io,
+            .device = &device,
+            .wake = Hooks.wake,
+            .wake_id = 0,
+            .staging = staging[0..budget],
+        };
+        try worker.start();
+        defer worker.shutdown() catch @panic("failed to drain batch");
+        try worker.write(.queue_notify, 0);
+        if (budget < staging.len) {
+            try std.testing.expectEqual(@as(usize, 2), worker.count);
+            worker.finished.waitUncancelable(worker.io);
+            try worker.poll();
+            try std.testing.expectEqual(@as(usize, 1), worker.count);
+        } else {
+            try std.testing.expectEqual(@as(usize, 3), worker.count);
+        }
+        try worker.write(.status, 0);
+        try std.testing.expect(!worker.busy);
+        try std.testing.expectEqual(@as(u64, 1), device.flush_count);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, ram[304..307]);
+        try std.testing.expectEqual(@as(u8, 42), ram[1024]);
+        try std.testing.expectEqual(@as(u8, 3), ram[162]);
+        try std.testing.expectEqual(@as(u8, 3), ram[172]);
+        try std.testing.expectEqual(@as(u8, 5), ram[180]);
+        try std.testing.expectEqual(@as(u16, 513), std.mem.readInt(u16, ram[184..186], .little));
+    }
 }

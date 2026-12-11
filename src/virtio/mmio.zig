@@ -188,7 +188,7 @@ pub const Transport = struct {
         if (value == 0) {
             for (&transport.queues) |*slot| {
                 if (slot.active) |*queue| {
-                    if (queue.pending != null) return error.RequestInFlight;
+                    if (queue.inFlight() != 0) return error.RequestInFlight;
                 }
             }
             transport.queues = @splat(.{});
@@ -220,7 +220,7 @@ pub const Transport = struct {
         const slot = &transport.queues[transport.queue_select];
         if (slot.active) |queue| {
             if (register == .queue_ready and value == 0) {
-                if (queue.pending != null) return error.RequestInFlight;
+                if (queue.inFlight() != 0) return error.RequestInFlight;
                 slot.active = null;
             }
             return;

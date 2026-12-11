@@ -2,7 +2,13 @@ const std = @import("std");
 const guest_memory = @import("../guest_memory.zig");
 
 // OASIS Virtio 1.3 §2.7. This slice handles direct descriptors with event-index disabled.
+pub const batch_max = 8;
 pub const size_max = 256;
+comptime {
+    // Pending slots must wrap at the same boundary as the 16-bit ring indices.
+    std.debug.assert(std.math.isPowerOfTwo(batch_max));
+    std.debug.assert(batch_max <= size_max);
+}
 const descriptor_size = 16;
 const used_entry_size = 8;
 const ring_header_size = 4;
@@ -23,9 +29,12 @@ pub const Queue = struct {
     size: u16,
     next_available: u16 = 0,
     next_used: u16 = 0,
-    pending: ?Pending = null,
+    pending: [batch_max]Pending = undefined,
+    borrowed: DescriptorSet = .empty,
 
-    const Pending = struct { head: u16, writable_bytes: u32 };
+    const DescriptorSet = std.bit_set.Static(size_max);
+
+    const Pending = struct { head: u16, writable_bytes: u32, descriptors: DescriptorSet };
 
     pub const Layout = struct {
         size: u16,
@@ -61,12 +70,13 @@ pub const Queue = struct {
 
     /// Borrow a chain into caller-owned scratch. A failed parse leaves queue indices unchanged.
     pub fn take(queue: *Queue, scratch: []Buffer) !?[]Buffer {
-        if (queue.pending != null) return error.RequestInFlight;
+        const outstanding = queue.inFlight();
         const available_index = std.mem.readInt(u16, queue.available[2..4], .little);
         const count = available_index -% queue.next_available;
         if (count == 0) return null;
-        if (count > queue.size) return error.AvailableRingOverrun;
+        if (count > queue.size - outstanding) return error.AvailableRingOverrun;
 
+        if (outstanding == batch_max) return error.BatchFull;
         const slot = ring_header_size + @as(usize, queue.next_available % queue.size) * 2;
         const head = std.mem.readInt(u16, queue.available[slot..][0..2], .little);
         var index = head;
@@ -76,6 +86,7 @@ pub const Queue = struct {
         for (0..queue.size) |buffer_index| {
             if (index >= queue.size) return error.InvalidDescriptorIndex;
             if (seen.isSet(index)) return error.DescriptorCycle;
+            if (queue.borrowed.isSet(index)) return error.DescriptorInFlight;
             seen.set(index);
             if (buffer_index >= scratch.len) return error.InsufficientScratch;
 
@@ -98,7 +109,12 @@ pub const Queue = struct {
             }
             scratch[buffer_index] = .{ .bytes = bytes, .writable = writable };
             if (flags & flag_next == 0) {
-                queue.pending = .{ .head = head, .writable_bytes = writable_bytes };
+                queue.pending[queue.next_available % batch_max] = .{
+                    .head = head,
+                    .writable_bytes = writable_bytes,
+                    .descriptors = seen,
+                };
+                queue.borrowed.setUnion(seen);
                 queue.next_available +%= 1;
                 return scratch[0 .. buffer_index + 1];
             }
@@ -107,16 +123,28 @@ pub const Queue = struct {
         return error.InvalidDescriptorChain;
     }
 
+    pub fn inFlight(queue: *const Queue) u16 {
+        return queue.next_available -% queue.next_used;
+    }
+
+    /// Undo only the newest borrow, before handing it to a worker.
+    pub fn untake(queue: *Queue) void {
+        std.debug.assert(queue.inFlight() > 0);
+        queue.next_available -%= 1;
+        queue.borrowed.toggleSet(queue.pending[queue.next_available % batch_max].descriptors);
+    }
+
     /// Publish the written length and retire the borrowed chain.
     pub fn complete(queue: *Queue, written_bytes: u32) !void {
-        const pending = queue.pending orelse return error.NoRequestInFlight;
+        if (queue.inFlight() == 0) return error.NoRequestInFlight;
+        const pending = queue.pending[queue.next_used % batch_max];
         if (written_bytes > pending.writable_bytes) return error.InvalidUsedLength;
         const slot = ring_header_size + @as(usize, queue.next_used % queue.size) * used_entry_size;
         std.mem.writeInt(u32, queue.used[slot..][0..4], pending.head, .little);
         std.mem.writeInt(u32, queue.used[slot + 4 ..][0..4], written_bytes, .little);
         queue.next_used +%= 1;
         std.mem.writeInt(u16, queue.used[2..4], queue.next_used, .little);
-        queue.pending = null;
+        queue.borrowed.toggleSet(pending.descriptors);
     }
 };
 
@@ -181,7 +209,7 @@ test "split queue rejects malformed descriptors without consuming the head" {
     ram[0] = 128;
     try std.testing.expectError(error.GuestAddressOutOfBounds, queue.take(&scratch));
     try std.testing.expectEqual(@as(u16, 0), queue.next_available);
-    try std.testing.expect(queue.pending == null);
+    try std.testing.expect(queue.inFlight() == 0);
 }
 
 test "fuzz direct chains preserve queue state on rejection" {
@@ -214,7 +242,7 @@ fn fuzzDirectChain(_: void, smith: *std.testing.Smith) !void {
     var scratch: [4]Buffer = undefined;
     const before = ram;
     const result = queue.take(&scratch) catch {
-        try std.testing.expect(queue.pending == null);
+        try std.testing.expect(queue.inFlight() == 0);
         try std.testing.expectEqual(@as(u16, 0), queue.next_available);
         try std.testing.expectEqualSlices(u8, &before, &ram);
         return;
@@ -235,4 +263,23 @@ fn fuzzDirectChain(_: void, smith: *std.testing.Smith) !void {
     try queue.complete(written);
     try std.testing.expectEqual(written, std.mem.readInt(u32, ram[88..92], .little));
     try std.testing.expect((try queue.take(&scratch)) == null);
+}
+
+test "reject descriptor reuse until FIFO completion" {
+    var ram: [128]u8 = @splat(0);
+    ram[34] = 2;
+    var queue = try Queue.init(&ram, 0, .{
+        .size = 2,
+        .descriptors = 0,
+        .available = 32,
+        .used = 48,
+    });
+    var scratch: [2]Buffer = undefined;
+    try std.testing.expect((try queue.take(&scratch)) != null);
+    try std.testing.expectError(error.DescriptorInFlight, queue.take(&scratch));
+    try std.testing.expectEqual(@as(u16, 1), queue.inFlight());
+    try queue.complete(0);
+    try std.testing.expect((try queue.take(&scratch)) != null);
+    queue.untake();
+    try std.testing.expectEqual(@as(u16, 0), queue.inFlight());
 }
