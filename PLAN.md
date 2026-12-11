@@ -66,3 +66,15 @@ Median of three runs on arm64 macOS 27.2.1 with Zig 0.17.0 ReleaseSafe. The sand
 | Write | 8 | 8 | 1,265,838 | 6.67 | 11.88 |
 
 The depth-8 single-request case constrains staging to one request, including the cost of retrying the next chain. These figures characterize the current worker with hot RAM and a no-op vCPU wake callback. They exclude guest execution, VM exits, file backing and durable flushes. Measure those costs separately before drawing conclusions about container workloads.
+
+### 5c. Mount a read-only VirtioFS fixture
+
+Verified two consecutive mount, lookup, open, read, close and unmount cycles in one ARM64 Linux guest. The MMIO device exposes tag `wisp`, a high-priority queue and one request queue. It serves only the immutable in-memory file `hello`. No host paths are accessible. Handling runs synchronously with bounded scratch space and no disk I/O.
+
+Run `zig build linux-smoke -Dfs=true -Dfs-module=/path/to/virtiofs.ko -- /path/to/Image`. Omit the module for a kernel with built-in VirtioFS. Ubuntu 6.8.0-117-generic requires its matching uncompressed ARM64 module (tested SHA-256 `b08fd0a005cbe889d5c5dad82f6100c41e33a4e1638c4af902de29e82361418a`). Guest artifacts stay outside the repo.
+
+The build translates Zig 0.17.0's bundled ARM64 Linux UAPI headers on demand. Independent tests check layout and wire bytes. See [Virtio 1.3 §5.11](https://docs.oasis-open.org/virtio/virtio/v1.3/virtio-v1.3.html), [Linux v6.8 FUSE UAPI](https://github.com/torvalds/linux/blob/v6.8/include/uapi/linux/fuse.h) and [VirtioFS driver](https://github.com/torvalds/linux/blob/v6.8/fs/fuse/virtio_fs.c).
+
+### 5d. Export an explicit read-only host directory
+
+Keep host filesystem work off the vCPU thread. Bound outstanding requests and inode references, enforce directory confinement during concurrent path changes, and drain pending work before releasing handles. Test missing paths, symlink escapes, host edits and atomic replacement. Measure lookup, directory scan and small read latency separately.

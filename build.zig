@@ -10,6 +10,14 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const fs_headers = b.addTranslateC(.{
+        .root_source_file = b.path("src/virtio/fs.h"),
+        .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl }),
+        .optimize = optimize,
+    });
+    const fs_abi = b.createModule(.{ .root_source_file = fs_headers.getOutput() });
+    wisp.addImport("fs_abi", fs_abi);
+
     const diagnostic = b.addExecutable(.{
         .name = "wisp-diagnostic",
         .root_module = b.createModule(.{
@@ -51,6 +59,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = if (coverage) true else null,
     });
     if (coverage) {
+        tests.root_module.addImport("fs_abi", fs_abi);
         if (runtime) |object| {
             tests.root_module.addObjectFile(object);
         } else {
@@ -134,6 +143,8 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "replay", replay);
     const block = b.option(bool, "block", "Check Virtio block across two boots") orelse false;
     options.addOption(bool, "block", block);
+    const fs = b.option(bool, "fs", "Mount and read the VirtioFS fixture") orelse false;
+    options.addOption(bool, "fs", fs);
     const init = b.addExecutable(.{
         .name = "init",
         .root_module = b.createModule(.{
@@ -142,6 +153,13 @@ pub fn build(b: *std.Build) void {
             .optimize = .small,
         }),
     });
+    const module_path = b.option([]const u8, "fs-module", "Uncompressed guest virtiofs.ko");
+    options.addOption(bool, "fs_module", module_path != null);
+    if (module_path) |path| {
+        init.root_module.addAnonymousImport("virtiofs_ko", .{
+            .root_source_file = .{ .cwd_relative = path },
+        });
+    }
     init.root_module.addOptions("options", options);
     init.root_module.addAnonymousImport("agent", .{ .root_source_file = b.path("wick/agent.zig") });
     const archive = b.addExecutable(.{
@@ -200,7 +218,7 @@ pub fn build(b: *std.Build) void {
 
     const bench = b.step("bench", "Time the signed Linux boot probe with Hyperfine");
     if (b.option([]const u8, "image", "ARM64 Linux Image path for bench")) |image| {
-        if (wick or replay or block) {
+        if (wick or replay or block or fs) {
             bench.dependOn(&b.addFail("bench measures the single-boot configuration").step);
             return;
         }

@@ -13,6 +13,7 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var writer = stdout.writer(init.io, &buffer);
     const output = &writer.interface;
+    try entry(output, .{ .inode = 6, .name = "mnt", .mode = 0o040755 });
     try entry(output, .{ .inode = 1, .name = "dev", .mode = 0o040755 });
     try entry(output, .{
         .inode = 2,

@@ -6,6 +6,7 @@ pub fn main(init: std.process.Init) !void {
         return error.ExpectedLinuxImagePath;
     }
 
+    if (fs_enabled and (wick_enabled or block_enabled)) return error.ConflictingProbeModes;
     if (wick_enabled and block_enabled) return error.ConflictingProbeModes;
     const image = try std.Io.Dir.cwd().readFileAlloc(
         init.io,
@@ -52,6 +53,7 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
     if (block_enabled) device.sync = syncDisk;
     var devices = Devices{
+        .fs = Fs.init(ram, ram_base),
         .block = &device,
         .control = Control.init(ram, ram_base, if (iteration == 0) '1' else '2'),
     };
@@ -79,10 +81,13 @@ fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration:
     std.log.info("guest powered off and VM resources released", .{});
 }
 
+const Fs = @import("wisp").fs.Device;
+const fs_enabled = @import("options").fs;
 const wick_enabled = @import("options").wick;
 const block_enabled = @import("options").block;
 const Control = @import("wisp").control.Device;
 const Devices = struct {
+    fs: Fs,
     block: *Block,
     control: Control,
 };
@@ -248,6 +253,10 @@ fn run(
                         return error.GuestDisconnected;
                     }
                 }
+                if (fs_enabled) {
+                    if (!devices.fs.did_read) return error.MissingFixtureRead;
+                    std.log.info("VirtioFS fixture verified across two mounts", .{});
+                }
                 return console.verified;
             },
             0x24 => {
@@ -258,6 +267,9 @@ fn run(
                 } else if (ipa >= 0x0a001000 and ipa < 0x0a001200) {
                     const offset: u32 = @intCast(ipa - 0x0a001000);
                     try deviceAccess(&devices.control, vcpu, syndrome, offset, 35);
+                } else if (ipa >= 0x0a002000 and ipa < 0x0a002200) {
+                    const offset: u32 = @intCast(ipa - 0x0a002000);
+                    try deviceAccess(&devices.fs, vcpu, syndrome, offset, 36);
                 } else {
                     try console.mmio(io, vcpu, syndrome, ipa);
                 }
@@ -305,22 +317,24 @@ fn deviceAccess(
     spi: u32,
 ) !void {
     if (syndrome & (1 << 24) == 0) return error.MissingDataAbortSyndrome;
-    if ((syndrome >> 22) & 3 != 2 or offset % 4 != 0) return error.InvalidBlockAccess;
+    const enabled = if (spi == 36) fs_enabled else block_enabled or (wick_enabled and spi == 35);
+    const width = (syndrome >> 22) & 3;
+    const byte_read = spi == 36 and offset >= 0x100 and width == 0 and syndrome & 64 == 0;
+    if (!byte_read and (width != 2 or offset % 4 != 0)) return error.InvalidDeviceAccess;
     const backend = if (@TypeOf(device) == *Worker) device.device else device;
     const register: u5 = @truncate(syndrome >> 16);
     if (syndrome & (1 << 6) != 0) {
         const value: u32 = if (register == 31) 0 else @truncate(try get(vcpu, register));
         const asserted = backend.transport.interruptAsserted();
-        if (block_enabled or (wick_enabled and spi == 35)) {
+        if (enabled) {
             try device.write(@fromBackingInt(offset), value);
         }
         const level = backend.transport.interruptAsserted();
         if (level != asserted) try check("Virtio SPI", hvf.hv_gic_set_spi(spi, level));
     } else if (register != 31) {
         // A zero device ID marks an empty Virtio-MMIO slot for the boot-only probe.
-        const enabled = block_enabled or (wick_enabled and spi == 35);
         const value = if (!enabled and offset == 8) 0 else backend.read(offset);
-        try set(vcpu, register, value);
+        try set(vcpu, register, if (byte_read) value & 255 else value);
     }
     try advancePc(vcpu);
 }

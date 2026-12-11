@@ -2,6 +2,7 @@ pub fn main() void {
     // Require a virtual timer wakeup before reporting readiness.
     const delay: linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
     if (linux.nanosleep(&delay, null) != 0) std.process.exit(1);
+    if (@import("options").fs) checkFs();
     // Keep the complete line within the polling UART's 16-byte transmit FIFO.
     const marker: []const u8 = if (@import("options").block and checkDisk())
         "WISP_DISK_OK\n"
@@ -60,4 +61,27 @@ fn checkControl() void {
     frame[3] = 'O';
     if (linux.write(fd, &frame, 9) != 9) std.process.exit(18);
     if (linux.close(fd) != 0) std.process.exit(19);
+}
+
+fn checkFs() void {
+    if (@import("options").fs_module) {
+        // Linux v6.8 kernel/module/main.c, SYSCALL_DEFINE3(init_module).
+        const module = @embedFile("virtiofs_ko");
+        const rc = linux.syscall3(.init_module, @intFromPtr(module), module.len, @intFromPtr(""));
+        if (rc != 0) std.process.exit(29);
+    }
+    for (0..2) |_| checkMount();
+}
+
+fn checkMount() void {
+    if (linux.mount("wisp", "/mnt", "virtiofs", 1, 0) != 0) std.process.exit(30);
+    const raw = linux.openat(linux.AT.FDCWD, "/mnt/hello", .{}, 0);
+    if (raw > std.math.maxInt(i32)) std.process.exit(31);
+    const fd: i32 = @intCast(raw);
+    var bytes: [32]u8 = undefined;
+    const expected = "hello from wisp\n";
+    if (linux.read(fd, &bytes, bytes.len) != expected.len) std.process.exit(32);
+    if (!std.mem.eql(u8, bytes[0..expected.len], expected)) std.process.exit(33);
+    if (linux.close(fd) != 0) std.process.exit(34);
+    if (linux.umount2("/mnt", 0) != 0) std.process.exit(35);
 }

@@ -1,0 +1,253 @@
+// Virtio 1.3 §5.11 and Linux v6.8 fs/fuse/virtio_fs.c. The pinned Zig 0.17.0
+// linux/{virtio_fs,fuse}.h UAPI supplies layouts. Negotiate only FUSE 7.31.
+const std = @import("std");
+const abi = @import("fs_abi");
+const mmio = @import("mmio.zig");
+const split = @import("split_queue.zig");
+const Input = abi.fuse_in_header;
+const Output = abi.fuse_out_header;
+const contents = "hello from wisp\n";
+const Errno = std.os.linux.E;
+
+comptime {
+    std.debug.assert(@sizeOf(abi.virtio_fs_config) == 40);
+    std.debug.assert(@offsetOf(abi.virtio_fs_config, "num_request_queues") == 36);
+    std.debug.assert(@sizeOf(Input) == 40);
+    std.debug.assert(@alignOf(Input) == 8);
+    std.debug.assert(@offsetOf(Input, "unique") == 8);
+    std.debug.assert(@sizeOf(Output) == 16);
+    std.debug.assert(@sizeOf(abi.fuse_init_out) == 64);
+    std.debug.assert(@sizeOf(abi.fuse_entry_out) == 128);
+    std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
+}
+
+pub const Device = struct {
+    transport: mmio.Transport,
+    initialized: bool = false,
+    did_read: bool = false,
+
+    pub fn init(ram: []u8, base: u64) Device {
+        return .{ .transport = mmio.Transport.init(.{
+            .device_id = abi.VIRTIO_ID_FS,
+            .vendor_id = 0x575350,
+            .queue_count = 2,
+            .ram = ram,
+            .ram_base = base,
+        }) };
+    }
+
+    pub fn read(self: *const Device, offset: u32) u32 {
+        if (offset < 0x100) return self.transport.read(@fromBackingInt(offset));
+        var config = abi.virtio_fs_config{ .num_request_queues = 1 };
+        config.tag[0..4].* = "wisp".*;
+        const bytes = std.mem.asBytes(&config);
+        const index = offset - 0x100;
+        if (index >= bytes.len) return 0;
+        if (index > bytes.len - 4) return bytes[index];
+        return std.mem.readInt(u32, bytes[index..][0..4], .little);
+    }
+
+    pub fn write(self: *Device, register: mmio.Register, value: u32) !void {
+        const notified = try self.transport.write(register, value);
+        if (register == .status and value == 0) {
+            self.initialized = false;
+            self.did_read = false;
+        }
+        const index = notified orelse return;
+        var scratch: [split.size_max]split.Buffer = undefined;
+        for (0..split.size_max) |_| {
+            const chain = try self.transport.take(index, &scratch) orelse break;
+            const written = self.exchange(index, chain);
+            try self.transport.complete(.{ .index = index, .written_bytes = written });
+        }
+    }
+
+    // Snapshot bounded input before touching potentially aliased guest output.
+    fn exchange(self: *Device, index: u8, chain: []const split.Buffer) u32 {
+        var input: [512]u8 = undefined;
+        var length: usize = 0;
+        var capacity: usize = 0;
+        for (chain) |buffer| {
+            if (buffer.writable) {
+                capacity += buffer.bytes.len;
+                continue;
+            }
+            if (buffer.bytes.len > input.len - length) return 0;
+            @memcpy(input[length..][0..buffer.bytes.len], buffer.bytes);
+            length += buffer.bytes.len;
+        }
+        if (length < @sizeOf(Input)) return 0;
+        const header = decode(Input, input[0..@sizeOf(Input)]);
+        if (header.len != length or header.total_extlen != 0) return 0;
+        if (header.opcode == abi.FUSE_FORGET or header.opcode == abi.FUSE_BATCH_FORGET) return 0;
+        if (index != 1 or capacity < @sizeOf(Output)) return 0;
+
+        var reply = Reply{};
+        self.dispatch(header, input[@sizeOf(Input)..length], &reply);
+        if (reply.len > capacity) return 0;
+        const out = Output{ .len = reply.len, .unique = header.unique, .@"error" = reply.status };
+        @memcpy(reply.bytes[0..@sizeOf(Output)], std.mem.asBytes(&out));
+        var offset: usize = 0;
+        for (chain) |buffer| {
+            if (!buffer.writable) continue;
+            const count = @min(reply.len - offset, buffer.bytes.len);
+            @memcpy(buffer.bytes[0..count], reply.bytes[offset..][0..count]);
+            offset += count;
+            if (offset == reply.len) break;
+        }
+        if (reply.status == 0) {
+            if (header.opcode == abi.FUSE_INIT) self.initialized = true;
+            if (header.opcode == abi.FUSE_DESTROY) self.initialized = false;
+            if (header.opcode == abi.FUSE_READ) self.did_read = true;
+        }
+        return reply.len;
+    }
+
+    fn dispatch(self: *Device, header: Input, body: []const u8, reply: *Reply) void {
+        if (header.opcode == abi.FUSE_INIT) {
+            if (self.initialized) return reply.fail(.INVAL);
+            if (body.len != @sizeOf(abi.fuse_init_in)) return reply.fail(.INVAL);
+            const request = decode(abi.fuse_init_in, body);
+            if (request.major != 7 or request.minor < 31) return reply.fail(.PROTO);
+            return reply.put(abi.fuse_init_out{ .major = 7, .minor = 31, .max_write = 4096 });
+        }
+        if (!self.initialized) return reply.fail(.PROTO);
+        const node = header.nodeid;
+        switch (header.opcode) {
+            abi.FUSE_LOOKUP => {
+                if (node != 1 or !std.mem.eql(u8, body, "hello\x00")) return reply.fail(.NOENT);
+                reply.put(abi.fuse_entry_out{ .nodeid = 2, .attr = attributes(2) });
+            },
+            abi.FUSE_GETATTR => {
+                if (body.len != @sizeOf(abi.fuse_getattr_in)) return reply.fail(.INVAL);
+                if (node != 1 and node != 2) return reply.fail(.NOENT);
+                reply.put(abi.fuse_attr_out{ .attr = attributes(node) });
+            },
+            abi.FUSE_OPEN => {
+                if (body.len != @sizeOf(abi.fuse_open_in)) return reply.fail(.INVAL);
+                if (node != 2) return reply.fail(.NOENT);
+                if (decode(abi.fuse_open_in, body).flags & 3 != 0) return reply.fail(.ROFS);
+                reply.put(abi.fuse_open_out{ .fh = 2 });
+            },
+            abi.FUSE_READ => {
+                if (body.len != @sizeOf(abi.fuse_read_in)) return reply.fail(.INVAL);
+                const request = decode(abi.fuse_read_in, body);
+                if (node != 2 or request.fh != 2) return reply.fail(.BADF);
+                const start = @min(contents.len, request.offset);
+                const size = @min(contents.len - start, request.size);
+                reply.data(contents[start..][0..size]);
+            },
+            abi.FUSE_RELEASE => {
+                if (body.len != @sizeOf(abi.fuse_release_in)) return reply.fail(.INVAL);
+                if (node != 2) return reply.fail(.BADF);
+                const release = decode(abi.fuse_release_in, body);
+                if (release.fh != 2) return reply.fail(.BADF);
+            },
+            abi.FUSE_DESTROY => if (body.len != 0) return reply.fail(.INVAL),
+            else => reply.fail(.NOSYS),
+        }
+    }
+};
+
+fn decode(comptime T: type, bytes: []const u8) T {
+    std.debug.assert(bytes.len == @sizeOf(T));
+    return std.mem.bytesToValue(T, bytes[0..@sizeOf(T)]);
+}
+
+fn attributes(node: u64) abi.fuse_attr {
+    return .{
+        .ino = node,
+        .mode = if (node == 1) 0o040555 else 0o100444,
+        .nlink = if (node == 1) 2 else 1,
+        .size = if (node == 1) 0 else contents.len,
+        .blksize = 4096,
+    };
+}
+
+const Reply = struct {
+    bytes: [@sizeOf(Output) + @sizeOf(abi.fuse_entry_out)]u8 = undefined,
+    len: u32 = @sizeOf(Output),
+    status: i32 = 0,
+
+    fn fail(self: *Reply, code: Errno) void {
+        self.status = -@as(i32, @backingInt(code));
+    }
+
+    fn put(self: *Reply, value: anytype) void {
+        self.data(std.mem.asBytes(&value));
+    }
+
+    fn data(self: *Reply, bytes: []const u8) void {
+        std.debug.assert(bytes.len <= self.bytes.len - @sizeOf(Output));
+        @memcpy(self.bytes[@sizeOf(Output)..][0..bytes.len], bytes);
+        self.len += @intCast(bytes.len);
+    }
+};
+
+test "fragmented INIT preserves unique and commits only after a complete response" {
+    var ram: [256]u8 = @splat(0);
+    var device = Device.init(&ram, 0);
+    try std.testing.expectEqual(@as(u32, 26), device.read(8));
+    try std.testing.expectEqual(@as(u32, 0x70736977), device.read(0x100));
+    try std.testing.expectEqual(@as(u32, 1), device.read(0x124));
+    // Independent little-endian Linux 7.39 wire fixture split inside the input header.
+    ram[0] = 104;
+    ram[4] = 26;
+    ram[8] = 0x12;
+    ram[15] = 0x34;
+    ram[40] = 7;
+    ram[44] = 39;
+    var chain = [_]split.Buffer{
+        .{ .bytes = ram[0..11], .writable = false },
+        .{ .bytes = ram[11..104], .writable = false },
+        .{ .bytes = ram[128..133], .writable = true },
+        .{ .bytes = ram[133..207], .writable = true },
+    };
+    try std.testing.expectEqual(@as(u32, 0), device.exchange(1, &chain));
+    try std.testing.expect(!device.initialized);
+    try std.testing.expectEqual(@as(u8, 0), ram[128]);
+    chain[3].bytes = ram[133..208];
+    ram[0] = 103;
+    try std.testing.expectEqual(@as(u32, 0), device.exchange(1, &chain));
+    ram[0] = 104;
+    try std.testing.expectEqual(@as(u32, 0), device.exchange(0, &chain));
+    try std.testing.expectEqual(@as(u32, 80), device.exchange(1, &chain));
+    try std.testing.expectEqualSlices(u8, ram[8..16], ram[136..144]);
+    try std.testing.expectEqualSlices(u8, &.{ 7, 0, 0, 0, 31, 0, 0, 0 }, ram[144..152]);
+    try std.testing.expect(device.initialized);
+    try device.write(.status, 0);
+    try std.testing.expect(!device.initialized);
+}
+
+test "read bounds, missing names, unsupported operations and forget" {
+    var ram: [256]u8 = @splat(0);
+    var device = Device.init(&ram, 0);
+    device.initialized = true;
+    var chain = [_]split.Buffer{
+        .{ .bytes = ram[0..80], .writable = false },
+        .{ .bytes = ram[128..], .writable = true },
+    };
+    ram[0] = 80;
+    ram[4] = 15;
+    ram[16] = 2;
+    ram[40] = 2;
+    @memset(ram[48..60], 0xff);
+    try std.testing.expectEqual(@as(u32, 16), device.exchange(1, &chain));
+    try std.testing.expectEqual(@as(u8, 0), ram[132]);
+    @memset(ram[48..56], 0);
+    ram[48] = 6;
+    try std.testing.expectEqual(@as(u32, 26), device.exchange(1, &chain));
+    try std.testing.expectEqualSlices(u8, "from wisp\n", ram[144..154]);
+    ram[0] = 43;
+    ram[4] = 1;
+    ram[16] = 1;
+    ram[40..43].* = "..\x00".*;
+    chain[0].bytes = ram[0..43];
+    try std.testing.expectEqual(@as(u32, 16), device.exchange(1, &chain));
+    try std.testing.expectEqual(@as(i32, -2), std.mem.readInt(i32, ram[132..136], .little));
+    ram[4] = 255;
+    try std.testing.expectEqual(@as(u32, 16), device.exchange(1, &chain));
+    try std.testing.expectEqual(@as(i32, -38), std.mem.readInt(i32, ram[132..136], .little));
+    ram[4] = 2;
+    try std.testing.expectEqual(@as(u32, 0), device.exchange(0, &chain));
+}
