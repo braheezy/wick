@@ -2,11 +2,33 @@ pub fn main() void {
     // Require a virtual timer wakeup before reporting readiness.
     const delay: linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
     if (linux.nanosleep(&delay, null) != 0) std.process.exit(1);
-    const marker = "WISP_PID1_READY\n";
-    if (linux.write(1, marker, marker.len) != marker.len) std.process.exit(2);
+    // Keep the complete line within the polling UART's 16-byte transmit FIFO.
+    const marker: []const u8 = if (@import("options").block and checkDisk())
+        "WISP_DISK_OK\n"
+    else
+        "WISP_PID1_READY\n";
+    if (linux.write(1, marker.ptr, marker.len) != marker.len) std.process.exit(2);
     const result = linux.reboot(.MAGIC1, .MAGIC2, .POWER_OFF, null);
     if (result != 0) std.process.exit(3);
 }
 
 const std = @import("std");
 const linux = std.os.linux;
+
+fn checkDisk() bool {
+    if (linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0) != 0) std.process.exit(4);
+    const raw = linux.openat(linux.AT.FDCWD, "/dev/vda", .{ .ACCMODE = .RDWR }, 0);
+    if (raw > std.math.maxInt(i32)) std.process.exit(5);
+    const fd: i32 = @intCast(raw);
+    var sector: [512]u8 = undefined;
+    if (linux.pread(fd, &sector, sector.len, 4096) != sector.len) std.process.exit(6);
+    const expected: [512]u8 = @splat(0x57);
+    const verified = std.mem.eql(u8, &sector, &expected);
+    if (!verified) {
+        if (!std.mem.allEqual(u8, &sector, 0)) std.process.exit(8);
+        if (linux.pwrite(fd, &expected, expected.len, 4096) != expected.len) std.process.exit(9);
+        if (linux.fsync(fd) != 0) std.process.exit(10);
+    }
+    if (linux.close(fd) != 0) std.process.exit(11);
+    return verified;
+}

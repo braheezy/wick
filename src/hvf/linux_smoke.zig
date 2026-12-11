@@ -13,8 +13,16 @@ pub fn main(init: std.process.Init) !void {
         .limited(dtb_offset),
     );
     const layout = try linux_image.layout(image, dtb_offset);
+    const disk = try gpa.alloc(u8, if (block_enabled) 4 * 1024 * 1024 else 0);
+    @memset(disk, 0);
+    for (0..if (block_enabled) 2 else 1) |iteration| {
+        try bootOnce(init.io, image, layout.offset, disk, iteration);
+    }
+}
+
+fn bootOnce(io: std.Io, image: []const u8, offset: usize, disk: []u8, iteration: usize) !void {
     const ram = try allocateRam();
-    @memcpy(ram[layout.offset..][0..image.len], image);
+    @memcpy(ram[offset..][0..image.len], image);
     @memcpy(ram[dtb_offset..][0..dtb.len], dtb);
     @memcpy(ram[initrd_offset..][0..initramfs.len], initramfs);
 
@@ -22,19 +30,24 @@ pub fn main(init: std.process.Init) !void {
     _ = hvf.alarm(30);
     defer _ = hvf.alarm(0);
 
-    const setup_started = std.Io.Clock.awake.now(init.io);
+    var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
+    const setup_started = std.Io.Clock.awake.now(io);
     check("hv_vm_create", hvf.hv_vm_create(null)) catch |failure| {
         try releaseRam(ram);
         return failure;
     };
-    const result = boot(init.io, ram, ram_base + layout.offset, setup_started);
+    const result = boot(io, ram, ram_base + offset, setup_started, &device);
     // A failed destroy leaves the memory mapped until this process exits.
     try check("hv_vm_destroy", hvf.hv_vm_destroy());
     try releaseRam(ram);
-    try result;
+    const verified = try result;
+    if (verified != (iteration == 1)) return error.UnexpectedDiskContents;
+    if (block_enabled and iteration == 0 and device.flush_count == 0) return error.MissingFlush;
     std.log.info("guest powered off and VM resources released", .{});
 }
 
+const block_enabled = @import("options").block;
+const Block = @import("wisp").block.Device;
 const std = @import("std");
 const hvf = @import("hvf");
 const linux_image = @import("wisp").linux_image;
@@ -74,15 +87,15 @@ fn releaseRam(ram: []u8) !void {
     if (hvf.munmap(ram.ptr, ram.len) != 0) return error.HostRamReleaseFailed;
 }
 
-fn boot(io: std.Io, ram: []u8, entry: u64, started: std.Io.Timestamp) !void {
+fn boot(io: std.Io, ram: []u8, entry: u64, started: std.Io.Timestamp, device: *Block) !bool {
     const permissions = hvf.HV_MEMORY_READ | hvf.HV_MEMORY_WRITE | hvf.HV_MEMORY_EXEC;
     try check("hv_vm_map", hvf.hv_vm_map(ram.ptr, ram_base, ram.len, permissions));
-    const result = bootMapped(io, entry, started);
+    const result = bootMapped(io, entry, started, device);
     try check("hv_vm_unmap", hvf.hv_vm_unmap(ram_base, ram.len));
-    try result;
+    return result;
 }
 
-fn bootMapped(io: std.Io, entry: u64, started: std.Io.Timestamp) !void {
+fn bootMapped(io: std.Io, entry: u64, started: std.Io.Timestamp, device: *Block) !bool {
     const gic = hvf.hv_gic_config_create() orelse return error.GicConfigurationFailed;
     defer hvf.os_release(gic);
     try check("GIC distributor", hvf.hv_gic_config_set_distributor_base(gic, gic_distributor_base));
@@ -95,9 +108,9 @@ fn bootMapped(io: std.Io, entry: u64, started: std.Io.Timestamp) !void {
     var vcpu: hvf.hv_vcpu_t = 0;
     var exit_info: [*c]hvf.hv_vcpu_exit_t = null;
     try check("hv_vcpu_create", hvf.hv_vcpu_create(&vcpu, &exit_info, null));
-    const result = run(io, vcpu, exit_info, entry, started);
+    const result = run(io, vcpu, exit_info, entry, started, device);
     try check("hv_vcpu_destroy", hvf.hv_vcpu_destroy(vcpu));
-    try result;
+    return result;
 }
 
 fn run(
@@ -106,7 +119,8 @@ fn run(
     exit_info: [*c]hvf.hv_vcpu_exit_t,
     entry: u64,
     started: std.Io.Timestamp,
-) !void {
+    device: *Block,
+) !bool {
     if (exit_info == null) return error.MissingVcpuExitInfo;
     // Register CPU 0's affinity with the in-kernel GIC before Linux probes its redistributor.
     try check("set MPIDR_EL1", hvf.hv_vcpu_set_sys_reg(vcpu, hvf.HV_SYS_REG_MPIDR_EL1, 1 << 31));
@@ -141,9 +155,16 @@ fn run(
                 std.log.info("kernel entry to PID 1 ready: {d} ms", .{
                     kernel_entry.durationTo(ready_at).toMilliseconds(),
                 });
-                return;
+                return console.verified;
             },
-            0x24 => try console.mmio(io, vcpu, syndrome, exception.physical_address),
+            0x24 => {
+                const ipa = exception.physical_address;
+                if (ipa >= 0x0a000000 and ipa < 0x0a000200) {
+                    try blockAccess(device, vcpu, syndrome, @intCast(ipa - 0x0a000000));
+                } else {
+                    try console.mmio(io, vcpu, syndrome, ipa);
+                }
+            },
             0x18 => try systemRegister(vcpu, syndrome),
             else => {
                 std.log.err("unhandled Linux exception ESR=0x{x} PC=0x{x} IPA=0x{x}", .{
@@ -179,7 +200,26 @@ fn psci(vcpu: hvf.hv_vcpu_t) !bool {
     return false;
 }
 
+fn blockAccess(device: *Block, vcpu: hvf.hv_vcpu_t, syndrome: u64, offset: u32) !void {
+    if (syndrome & (1 << 24) == 0) return error.MissingDataAbortSyndrome;
+    if ((syndrome >> 22) & 3 != 2 or offset % 4 != 0) return error.InvalidBlockAccess;
+    const register: u5 = @truncate(syndrome >> 16);
+    if (syndrome & (1 << 6) != 0) {
+        const value: u32 = if (register == 31) 0 else @truncate(try get(vcpu, register));
+        const asserted = device.transport.interruptAsserted();
+        try device.write(@fromBackingInt(offset), value);
+        const level = device.transport.interruptAsserted();
+        if (level != asserted) try check("block SPI", hvf.hv_gic_set_spi(34, level));
+    } else if (register != 31) {
+        // A zero device ID marks an empty Virtio-MMIO slot for the boot-only probe.
+        const value = if (!block_enabled and offset == 8) 0 else device.read(offset);
+        try set(vcpu, register, value);
+    }
+    try advancePc(vcpu);
+}
+
 const Console = struct {
+    verified: bool = false,
     registers: [8]u8 = @splat(0),
     line: [1024]u8 = undefined,
     line_len: usize = 0,
@@ -224,6 +264,10 @@ const Console = struct {
             const line = self.line[0..self.line_len];
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r\n"), "WISP_PID1_READY")) {
                 self.ready_at = std.Io.Clock.awake.now(io);
+            }
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r\n"), "WISP_DISK_OK")) {
+                self.ready_at = std.Io.Clock.awake.now(io);
+                self.verified = true;
             }
             try std.Io.File.stdout().writeStreamingAll(io, line);
             self.line_len = 0;

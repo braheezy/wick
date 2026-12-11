@@ -80,6 +80,9 @@ pub fn build(b: *std.Build) void {
 
     smoke.dependOn(&signedRun(b, probe).step);
 
+    const options = b.addOptions();
+    const block = b.option(bool, "block", "Check Virtio block across two boots") orelse false;
+    options.addOption(bool, "block", block);
     const init = b.addExecutable(.{
         .name = "init",
         .root_module = b.createModule(.{
@@ -88,6 +91,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .small,
         }),
     });
+    init.root_module.addOptions("options", options);
     const archive = b.addExecutable(.{
         .name = "wisp-initramfs",
         .root_module = b.createModule(.{
@@ -117,6 +121,7 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    linux_probe.root_module.addOptions("options", options);
     linux_probe.root_module.linkFramework("Hypervisor", .{});
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });

@@ -26,7 +26,7 @@ Verified on the reference Mac with the Ubuntu ARM64 Image identified in [README.
 
 ## 3. Add storage and guest control
 
-The host-independent split queue and modern MMIO register transport are in place. Pure tests exercise feature negotiation, queue setup, notification, completion, acknowledgment, and reset. This slice assumes access is serialized with guest execution and supports one queue with one outstanding chain. Wire the transport into vCPU exit dispatch and route its interrupt state to the GIC for the first device integration.
+The Linux block smoke test exercises Virtio-MMIO, GIC interrupts, a synchronous split queue, and sector reads, writes, and flushes across two VM boots. The disposable RAM disk survives VM teardown within the host process. File-backed durability, asynchronous shutdown, and the guest control channel remain open.
 
 Implement Virtio-MMIO split queues, console, and block support. Cover negotiation, reset, descriptor validation, and completion. Define message versioning, size limits, request correlation, and disconnect behavior for the Zig guest agent. Evaluate virtio-vsock as the durable transport. A framed virtio console can carry the first slice if vsock delays it.
 

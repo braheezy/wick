@@ -37,4 +37,8 @@ The reference image is Ubuntu Noble ARM64 `6.8.0-117-generic` (Ubuntu build `6.8
 
 Other kernels need built-in ARM GICv3, architected timer, PSCI, 8250 console and DT serial support, initramfs, and ELF support. The probe logs VM setup time and elapsed host time from vCPU entry to the readiness marker. Setup timing starts after the boot artifacts are loaded. The reference kernel and verbose console are intended for bring-up measurements.
 
+## Virtio block smoke test
+
+Run `zig build linux-smoke -Dblock=true -- /path/to/Image` with the reference kernel. This requires built-in Virtio-MMIO, Virtio block, and devtmpfs. The first guest writes a sector to a fresh 4 MiB RAM disk and calls fsync. The host requires a Virtio flush, destroys the VM, then boots a second guest with the same disk. The second PID 1 must read the expected contents and print `WISP_DISK_OK`. The disk disappears when the probe exits. These timings include device initialization and disk access.
+
 See [NOTES.md](NOTES.md) for the architecture and [PLAN.md](PLAN.md) for implementation milestones.
