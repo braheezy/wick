@@ -6,9 +6,17 @@
         #address-cells = <2>;
         #size-cells = <2>;
         ranges;
-        wick@4fddc000 {
+        wick_pages: wick@4fddc000 {
             reg = <0 0x4fddc000 0 0x24000>;
             no-map;
         };
+    };
+
+    // Linux v6.8 drivers/uio/uio_pdrv_genirq.c. One resource, no IRQ.
+    wick-bulk@4fddc000 {
+        compatible = "wick,bulk-v1";
+        linux,uio-name = "wick-bulk-v1";
+        reg = <0 0x4fddc000 0 0x24000>;
+        memory-region = <&wick_pages>;
     };
 };

@@ -15,7 +15,7 @@ windows: [2]Window = .{ .{}, .{} },
 shutdown: std.Io.Timestamp = .zero,
 started: std.Io.Timestamp = .zero,
 cpu: std.Io.Timestamp = .zero,
-cancelled: std.Io.Timestamp = .zero,
+cancellation: ?struct { target: u32, arrived: std.Io.Timestamp } = null,
 cancel_ns: i96 = 0,
 cancellations: [2]i96 = @splat(0),
 first_ns: i96 = 0,
@@ -37,7 +37,10 @@ fn start(self: *Self, base: *Server, id: u32) !wire.Command {
     const slot = &self.clients[id % 2];
     if (slot.* != null) return error.SlotOccupied;
     self.windows[id % 2] = .{};
+    const mixed = base.network and (id == 2 or id == 3);
     slot.* = .{
+        .cache = mixed,
+        .network = mixed,
         .job_id = id,
         .listener = -1,
         .cancel = base.cancel,
@@ -46,6 +49,7 @@ fn start(self: *Self, base: *Server, id: u32) !wire.Command {
     };
     const server = &slot.*.?;
     try server.beginJob();
+    if (server.connected != mixed) return error.UnexpectedNetwork;
     var headers: [512]u8 = undefined;
     const n = c.recv(server.peers[1], &headers, headers.len, c.MSG_DONTWAIT);
     if (n <= 0) return error.MissingUpgrade;
@@ -58,7 +62,7 @@ fn start(self: *Self, base: *Server, id: u32) !wire.Command {
         .ring => .ring,
         .coalesced => .coalesced,
     }, .id = id };
-    return .{ .op = .start, .id = id };
+    return .{ .op = if (mixed) .mixed else .start, .id = id };
 }
 
 fn finish(self: *Self, id: u32, code: u8) !void {
@@ -156,10 +160,19 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
     if (self.receiver.used == 0) {
         self.started = std.Io.Clock.awake.now(io);
         self.cpu = std.Io.Clock.cpu_process.now(io);
-        self.pending = try self.start(base, 1);
+        self.pending = if (self.port == .ring)
+            .{ .op = .offer, .id = Server.ring.layout_id }
+        else
+            try self.start(base, 1);
     } else {
         const event = try wire.Event.decode(self.receiver.bytes[0..wire.header]);
         if (event.id != self.pending.id) return error.StaleGeneration;
+        if (self.pending.op == .offer) {
+            self.port = try selectPort(event);
+            std.log.info("Wick negotiated {s}", .{@tagName(self.port)});
+            self.pending = try self.start(base, 1);
+            return self.pending.encode(out);
+        }
         const wide = self.pending.op == .burst;
         if (wide and self.port != .ring and event.kind != .burst) return error.BadEvent;
         const count: usize = if (wide) wire.depth else 1;
@@ -196,7 +209,7 @@ fn advance(
     const server = try self.lookup(event.id);
     const window = &self.windows[event.id % 2];
     switch (self.pending.op) {
-        .shared, .separate, .coalesced, .ring, .start => {
+        .shared, .separate, .coalesced, .ring, .start, .mixed => {
             if (event.kind != .started or event.value != 0) return error.BadStart;
             if (event.id % 2 == 1) return self.start(base, event.id + 1);
             const first: u32 = if (self.round == 2) 5 else slow;
@@ -215,10 +228,11 @@ fn advance(
                 try window.stall(server);
             } else {
                 try window.drain(server, io, self);
-                if (window.sequence == 8) {
+                if (window.sequence == cancelAt(base.network)) {
                     if (self.round == 1) try self.disconnect(slow);
-                    self.cancelled = std.Io.Clock.awake.now(io);
-                    return .{ .op = .kill, .id = slow };
+                    const request = self.cancellation orelse return error.MissedArrival;
+                    if (request.target != slow) return error.StaleGeneration;
+                    return .{ .op = .kill, .id = request.target };
                 }
                 if (window.sequence == wire.batches) {
                     const op: @FieldType(wire.Command, "op") = if (self.port == .ring)
@@ -238,7 +252,9 @@ fn advance(
         .kill => {
             if (event.kind != .exited or event.value != 137) return error.CancelFailed;
             try self.finish(slow, 137);
-            const elapsed = self.cancelled.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+            const request = self.cancellation orelse return error.MissedArrival;
+            self.cancellation = null;
+            const elapsed = request.arrived.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
             self.cancel_ns = @max(self.cancel_ns, elapsed);
             self.cancellations[self.round] = elapsed;
             return self.windows[fast % 2].credit(fast);
@@ -266,7 +282,7 @@ fn advance(
             });
             return .{ .op = .done, .id = 0 };
         },
-        .done => return error.UnexpectedEvent,
+        .offer, .done => return error.UnexpectedEvent,
     }
 }
 
@@ -345,4 +361,77 @@ fn deliverTail(server: *Server, bytes: []const u8) !void {
     var expected: [wire.record]u8 = undefined;
     wire.fill(&expected, wire.batches * 4);
     if (!std.mem.eql(u8, expected[0..wire.tail], received[8..])) return error.InvalidTail;
+}
+
+fn selectPort(event: wire.Event) !wire.Port {
+    if (event.kind != .capability or event.id != Server.ring.layout_id) return error.BadCapability;
+    return switch (event.value) {
+        0 => .coalesced,
+        1 => .ring,
+        else => error.BadCapability,
+    };
+}
+
+// The owner injects the request at the first guest MMIO exit after
+// granting output, before the console completion can reach the worker.
+fn cancelAt(mixed: bool) u32 {
+    return if (mixed) 64 else 8;
+}
+
+pub fn armArrival(self: *const Self, mixed: bool) bool {
+    if (self.round >= 2) return false;
+    const width: u32 = switch (self.pending.op) {
+        .grant => 1,
+        .burst => wire.depth,
+        else => return false,
+    };
+    const fast: u32 = if (self.round == 0) 2 else 3;
+    return self.pending.id == fast and self.windows[fast % 2].sequence + width == cancelAt(mixed);
+}
+
+test "offer opens no clients and only explicit absence falls back" {
+    var bulk = Self{ .port = .ring };
+    defer bulk.deinit();
+    var server = Server{ .listener = -1, .replay = true, .source = "/fixture" };
+    var out: [32]u8 = undefined;
+    const n = try bulk.step(std.testing.io, &server, &out);
+    const offer = try wire.Command.decode(out[0..n]);
+    try std.testing.expect(offer.op == .offer and offer.id == Server.ring.layout_id);
+    try std.testing.expect(bulk.clients[0] == null and bulk.clients[1] == null);
+    var event = wire.Event{ .id = offer.id, .kind = .capability, .value = 1 };
+    try std.testing.expectEqual(wire.Port.ring, try selectPort(event));
+    event.value = 2;
+    try std.testing.expectError(error.BadCapability, selectPort(event));
+    event.value = 0;
+    event.id +%= 1;
+    try std.testing.expectError(error.BadCapability, selectPort(event));
+    event.id = offer.id;
+    event.kind = .started;
+    try std.testing.expectError(error.BadCapability, selectPort(event));
+    event.kind = .capability;
+    event.encode(bulk.receiver.bytes[0..wire.header]);
+    bulk.receiver.used = wire.header;
+    const length = try bulk.step(std.testing.io, &server, &out);
+    try std.testing.expectEqual(wire.Port.coalesced, bulk.port);
+    try std.testing.expect((try wire.Command.decode(out[0..length])).op == .coalesced);
+}
+
+test "cancellation is armed only for the active generation's in-flight credit" {
+    var bulk = Self{ .port = .ring, .pending = .{ .op = .burst, .id = 2 } };
+    bulk.windows[0].sequence = 60;
+    try std.testing.expect(bulk.armArrival(true));
+    try std.testing.expect(!bulk.armArrival(false));
+    bulk.pending.id = 1;
+    try std.testing.expect(!bulk.armArrival(true));
+    bulk.pending.id = 2;
+    bulk.pending.op = .kill;
+    try std.testing.expect(!bulk.armArrival(true));
+}
+
+// Called on the owner thread only between grant delivery and publication.
+// The next worker submission transfers this request with the reply snapshot.
+pub fn requestCancellation(self: *Self, now: std.Io.Timestamp) void {
+    std.debug.assert(self.cancellation == null and self.round < 2);
+    const target: u32 = if (self.round == 0) 1 else 4;
+    self.cancellation = .{ .target = target, .arrived = now };
 }

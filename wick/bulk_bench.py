@@ -12,7 +12,28 @@ import tempfile
 from cache_bench import seed_hash, source_state
 
 
-def replay(probe, seed, kernel, root, port):
+def workload(log, boot, elapsed, mmio, mixed):
+    result = {}
+    idle = re.findall(r"info: idle_ns=\d+ cpu_ns=\d+ resident_bytes=(\d+)", log)
+    if idle:
+        result["idle_mib"] = int(idle[0]) / 2**20
+    if not mixed:
+        return result
+    reports = re.findall(
+        r"wick mixed udp_ns=(\d+) overlap=(\d+) hits=(\d+) cache_ns=(\d+)", log)
+    if len(reports) != 2 or log.count("net udp=2048 ") != 1:
+        raise RuntimeError("missing mixed workload")
+    if not {"block", "fs", "net_or_data"} <= {name for name, _, _, _ in mmio}:
+        raise RuntimeError("missing device activity")
+    udp, overlap, hits, cache = zip(*(map(int, r) for r in reports))
+    if hits != ((15, 16) if boot == 0 else (16, 16)) or min(overlap) == 0:
+        raise RuntimeError("cache restart or network overlap failed")
+    result.update(udp_mean_us=sum(udp) / 2048 / 1000, overlapping_echoes=sum(overlap),
+                  cache_checks_s=32e9 / elapsed, cache_ms=sum(cache) / 1e6)
+    return result
+
+
+def replay(probe, seed, kernel, root, port, mixed):
     child = subprocess.run([probe, root, seed, kernel, port], timeout=60, text=True,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if child.returncode:
@@ -22,8 +43,14 @@ def replay(probe, seed, kernel, root, port):
     if len(boots) != 3:
         raise RuntimeError("missing clean shutdown")
     for boot, log in enumerate(boots[:2]):
+        actual = port
+        if port == "ring":
+            choices = re.findall(r"Wick negotiated (ring|coalesced)\b", log)
+            if len(choices) != 1:
+                raise RuntimeError("missing or duplicate transport negotiation")
+            actual = choices[0]
         sample = re.findall(
-            rf"bulk port={port} bytes=(\d+) ns=(\d+) cpu_ns=(\d+) first_ns=(\d+) cancel_ns=(\d+)",
+            rf"bulk port={actual} bytes=(\d+) ns=(\d+) cpu_ns=(\d+) first_ns=(\d+) cancel_ns=(\d+)",
             log)
         counters = re.findall(r"bulk exits=(\d+) resident_bytes=(\d+)", log)
         shutdown = re.findall(r"bulk shutdown_ns=(\d+)", log)
@@ -44,38 +71,48 @@ def replay(probe, seed, kernel, root, port):
         if size != 16 * 2**20 or min(ns, cpu, first, cancel, exits, ram) <= 0:
             raise RuntimeError("invalid delivery measurement")
         yield dict(cancellations_us=[x / 1000 for x in latency], mmio=mmio,
-                   progress=int(progress[0]), port=port, boot=boot,
+                   progress=int(progress[0]), port=port, selected=actual, boot=boot,
                    mib_s=size * 1e9 / ns / 2**20, first_us=first / 1000,
                    cancel_us=cancel / 1000, shutdown_us=int(shutdown[0]) / 1000,
-                   cpu_ms=cpu / 1e6, resident_mib=ram / 2**20, exits_mib=exits * 2**20 / size)
+                   cpu_ms=cpu / 1e6, resident_mib=ram / 2**20, exits_mib=exits * 2**20 / size,
+                   **workload(log, boot, ns, mmio, mixed))
 
 
-def main(probe, seed, kernel):
+def main(probe, seed, kind, rounds, kernel):
+    probe, seed, kernel = map(Path, (probe, seed, kernel))
+    mixed = kind == "mixed"
+    if kind not in ("mixed", "bulk") or not 1 <= int(rounds) <= 64:
+        raise ValueError("expected bulk or mixed and 1 to 64 rounds")
     original = seed_hash(seed)
-    modes = ("shared", "coalesced", "ring", "separate")
+    modes = ("shared", "coalesced", "ring") + (() if mixed else ("separate",))
     rows = []
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         (root / "pkg0").mkdir()
         (root / "pkg0/mod0.zig").write_bytes(b"pub const value: u32 = 3;\n")
         before = source_state(root)
-        for pair in range(6):
-            offset = pair // 2
+        for pair in range(int(rounds)):
+            offset = (pair // 2) % len(modes)
             order = modes[offset:] + modes[:offset]
             for port in order if pair % 2 == 0 else reversed(order):
-                for row in replay(probe, seed, kernel, root, port):
+                for row in replay(probe, seed, kernel, root, port, mixed):
                     rows.append(row)
                     print(json.dumps(row), flush=True)
                 if seed_hash(seed) != original or source_state(root) != before:
                     raise RuntimeError("fixture changed")
     for mode in modes:
         group = [r for r in rows if r["port"] == mode]
-        metrics = group[0].keys() - {"port", "boot", "mmio", "cancellations_us"}
+        selected = {row["selected"] for row in group}
+        if len(selected) != 1:
+            raise RuntimeError("transport changed between boots")
+        metrics = group[0].keys() - {"port", "selected", "boot", "mmio", "cancellations_us"}
         values = {k: median(r[k] for r in group) for k in sorted(metrics)}
         samples = sorted(x for row in group for x in row["cancellations_us"])
-        print(json.dumps(dict(port=mode, medians=values,
-                              cancel_p95_us=samples[ceil(0.95 * len(samples)) - 1])))
+        print(json.dumps(dict(requested=mode, port=selected.pop(), medians=values,
+                              cancel_samples=len(samples),
+                              cancel_p95_us=samples[ceil(0.95 * len(samples)) - 1],
+                              cancel_p99_us=samples[ceil(0.99 * len(samples)) - 1])))
 
 
 if __name__ == "__main__":
-    main(*map(Path, sys.argv[1:]))
+    main(*sys.argv[1:])

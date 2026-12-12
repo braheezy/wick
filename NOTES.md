@@ -287,7 +287,9 @@ Representative workloads include Git repositories, package managers, compiler ca
 
 Milestone 5y established an optional shared-memory output path for Wick. Keep grants, completion notices and cancellation on the existing Virtio console. Put the bulk bytes in bounded, per-job guest RAM slots. This leaves the NIC slot available. The vCPU owner validates and snapshots the published slots before resuming Linux. The worker owns only host buffers. A stalled client cannot retain a pointer into guest memory.
 
-The experiment uses a separate device tree and a privileged PID 1 mapping of reserved guest RAM through guest `/dev/mem`. The mapping is excluded from child processes. Keep this mode opt-in and retain console fallback. A deployed guest needs a narrowly scoped mapping interface and a negotiated capability before relying on this path. See [5y measurements](PLAN.md#5y-reduce-vm-exits-for-bulk-guest-communication).
+The opt-in ring board reserves 144 KiB of no-map RAM at `0x4fddc000`. Linux v6.8 UIO exposes that one resource through `uio_pdrv_genirq` with `of_id=wick,bulk-v1` (see `drivers/uio/uio.c`, `drivers/uio/uio_pdrv_genirq.c` and `Documentation/driver-api/uio-howto.rst`). PID 1 checks the device name, address, size, zero offset and absence of a second map via a temporary read-only sysfs mount. It requires the kernel to reject an oversized mapping, closes the descriptor and marks the mapping DONTFORK. The guest no longer needs /dev/mem.
+
+Before opening clients, Wick offers a layout CRC covering the descriptor revision and slot geometry. This detects incompatible builds. It provides no authentication. A matching capability selects the ring, explicit device absence selects coalesced console output, and malformed replies, layout mismatches or mapping errors stop startup. Reset revokes the grant and the host view. Keep the ring opt-in while measuring control latency under contention. See [mixed measurements](PLAN.md#5z-negotiate-a-restricted-bulk-transport-and-run-mixed-workloads).
 
 Potential design:
 

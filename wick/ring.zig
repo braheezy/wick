@@ -6,6 +6,18 @@ const std = @import("std");
 const wire = @import("binary.zig");
 pub const address = 0x4fddc000;
 pub const size = 0x24000;
+// Bind both peers to the same fixed layout, including descriptor revision.
+pub const layout_id = std.hash.Crc32.hash(std.fmt.comptimePrint(
+    "wick-v1:{x}:{d}:{d}:{d}:{d}:{d}:{d}",
+    .{ address, size, metadata, descriptor, wire.depth, wire.batch, wire.tail },
+));
+pub const device_name = "wick-bulk-v1";
+
+pub fn checkResource(name: []const u8, base: u64, length: u64, offset: u64) !void {
+    if (!std.mem.eql(u8, name, device_name)) return error.UnknownDevice;
+    if (base != address or length != size or offset != 0) return error.BadLayout;
+}
+
 pub const Region = [size]u8;
 const metadata = 0x4000;
 const descriptor = 16;
@@ -129,4 +141,21 @@ test "recycled slots reject old generations even after index rollover" {
     try std.testing.expectError(error.StalePublication, grant.snapshot(&region, old, &out));
     const current = wire.Event{ .kind = .published, .id = 5, .value = 0 };
     try std.testing.expectError(error.StaleSlot, grant.snapshot(&region, current, &out));
+}
+
+test "mapping is exactly one named Wick region at offset zero" {
+    try checkResource(device_name, address, size, 0);
+    try std.testing.expectError(
+        error.UnknownDevice,
+        checkResource("wick-bulk-v2", address, size, 0),
+    );
+    try std.testing.expectError(
+        error.BadLayout,
+        checkResource(device_name, address + 4096, size, 0),
+    );
+    try std.testing.expectError(
+        error.BadLayout,
+        checkResource(device_name, address, size + 4096, 0),
+    );
+    try std.testing.expectError(error.BadLayout, checkResource(device_name, address, size, 1));
 }

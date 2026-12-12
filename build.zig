@@ -296,6 +296,19 @@ pub fn build(b: *std.Build) void {
             .root_source_file = .{ .cwd_relative = path },
         });
     }
+    const uio = b.option([]const u8, "uio-module", "Guest Linux uio.ko");
+    const platform = b.option([]const u8, "uio-platform", "Guest Linux uio_pdrv_genirq.ko");
+    if ((uio == null) != (platform == null))
+        init.step.dependOn(&b.addFail("Supply both uio-module and uio-platform").step);
+    options.addOption(bool, "uio_modules", uio != null and platform != null);
+    if (uio != null and platform != null) {
+        init.root_module.addAnonymousImport("uio_ko", .{
+            .root_source_file = .{ .cwd_relative = uio.? },
+        });
+        init.root_module.addAnonymousImport("uio_platform_ko", .{
+            .root_source_file = .{ .cwd_relative = platform.? },
+        });
+    }
     init.root_module.addOptions("options", options);
     init.root_module.addOptions("tree_options", tree_options);
     init.root_module.addAnonymousImport("agent", .{ .root_source_file = b.path("wick/agent.zig") });
@@ -396,19 +409,22 @@ pub fn build(b: *std.Build) void {
         net_bench.dependOn(&b.addFail("net-bench requires wick-net, wick-cache, wick-replay and tree without fs-root or other trials").step);
     }
 
-    const bulk_bench = b.step("bulk-bench", "Compare shared and dedicated Wick output consoles");
-    if (!network and seed != null and root == null and replay and !wick and tree and !watch and
+    const bulk_bench = b.step("bulk-bench", "Compare Wick bulk and mixed workloads");
+    const rounds = b.option(u8, "bulk-rounds", "Matched bulk benchmark rounds per mode") orelse 6;
+    if (!balloon and seed != null and root == null and replay and !wick and tree and !watch and
         !profile and !handoff and !parallel and !intermittent and !fail_start and !recovery)
     {
         const compare = b.addSystemCommand(&.{ "python3", "-B" });
         compare.addFileArg(b.path("wick/bulk_bench.py"));
         compare.addFileArg(signed_linux);
         compare.addArg(seed.?);
+        compare.addArg(if (network) "mixed" else "bulk");
+        compare.addArg(b.fmt("{d}", .{rounds}));
         compare.addPassthruArgs();
         compare.stdio = .inherit;
         bulk_bench.dependOn(&compare.step);
     } else {
-        const message = "bulk-bench needs wick-cache, wick-replay and tree alone";
+        const message = "bulk-bench needs wick-cache, wick-replay, tree and no fs-root or balloon";
         bulk_bench.dependOn(&b.addFail(message).step);
     }
 

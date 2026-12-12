@@ -43,8 +43,8 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
     for (0..protocol.runs_max + 1) |index| {
         const size = linux.read(fd, &frame, frame.len);
         if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "3 ")) {
-            if (!cache or network or balloon) return error.UnsupportedSession;
-            return @import("pump.zig").serve(fd, frame[0..size]);
+            if (!cache or balloon) return error.UnsupportedSession;
+            return @import("pump.zig").serve(fd, frame[0..size], network);
         }
         if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "2 ")) {
             if (!cache or balloon or network) return error.UnsupportedSession;

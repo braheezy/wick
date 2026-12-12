@@ -21,6 +21,10 @@ pub fn main() void {
             const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
             if (linux.mount("/dev/vda", "/mnt", "ext4", flags, 0) != 0) std.process.exit(60);
         }
+        if (@import("options").uio_modules) {
+            loadModule(@embedFile("uio_ko"), "");
+            loadModule(@embedFile("uio_platform_ko"), "of_id=wick,bulk-v1");
+        }
         checkControl();
         if (@import("options").cache) {
             if (linux.umount2("/mnt", 0) != 0) std.process.exit(61);
@@ -80,12 +84,20 @@ fn checkControl() void {
     if (linux.close(fd) != 0) std.process.exit(19);
 }
 
+// Linux v6.8 kernel/module/main.c, SYSCALL_DEFINE3(init_module).
+fn loadModule(module: []const u8, params: [*:0]const u8) void {
+    const rc = linux.syscall3(
+        .init_module,
+        @intFromPtr(module.ptr),
+        module.len,
+        @intFromPtr(params),
+    );
+    if (rc != 0) std.process.exit(29);
+}
+
 fn checkFs() void {
     if (@import("options").fs_module) {
-        // Linux v6.8 kernel/module/main.c, SYSCALL_DEFINE3(init_module).
-        const module = @embedFile("virtiofs_ko");
-        const rc = linux.syscall3(.init_module, @intFromPtr(module), module.len, @intFromPtr(""));
-        if (rc != 0) std.process.exit(29);
+        loadModule(@embedFile("virtiofs_ko"), "");
     }
     if (@import("options").wick) return;
     if (@import("options").host_fs) {

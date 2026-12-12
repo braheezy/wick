@@ -21,9 +21,11 @@ pub const Command = struct {
     op: enum(u8) {
         shared = 'M',
         ring = 'R',
+        offer = 'N',
         coalesced = 'C',
         separate = 'S',
         start = 'H',
+        mixed = 'X',
         grant = 'G',
         burst = 'B',
         tail = 'T',
@@ -56,7 +58,15 @@ pub const Command = struct {
 };
 
 pub const Event = struct {
-    kind: enum(u8) { started = 1, data = 2, exited = 3, drained = 4, burst = 5, published = 6 },
+    kind: enum(u8) {
+        started = 1,
+        data = 2,
+        exited = 3,
+        drained = 4,
+        burst = 5,
+        published = 6,
+        capability = 7,
+    },
     id: u32,
     value: u32,
 
@@ -129,6 +139,10 @@ test "v3 split header, embedded zeros and invalid lengths" {
     try std.testing.expect(try receiver.append(wire[wire.len - 1 ..]));
     try std.testing.expectError(error.ExcessBytes, receiver.append("x"));
     receiver.used = 0;
+    wire[2] = 4;
+    try std.testing.expectError(error.BadVersion, receiver.append(wire[0..header]));
+    receiver.used = 0;
+    wire[2] = 3;
     wire[15] = 255;
     try std.testing.expectError(error.BadSize, receiver.append(wire[0..header]));
 }

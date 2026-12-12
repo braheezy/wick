@@ -135,7 +135,7 @@ fn fetchWindow(fd: i32, base: u32) !void {
     return error.BrokerTimeout;
 }
 
-const Trial = struct {
+pub const Trial = struct {
     windowed: bool,
     local: bool,
     http_trial: bool,
@@ -174,7 +174,7 @@ const Trial = struct {
         return @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
     }
 
-    fn worker(self: *Trial) void {
+    pub fn worker(self: *Trial) void {
         self.elapsed = if (self.http_trial) self.download() else self.measure();
         self.ready.store(true, .release);
     }

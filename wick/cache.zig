@@ -163,3 +163,17 @@ test "source replacement changes the cache key and damaged output fails verifica
     generate(bytes, replacement);
     try std.testing.expectEqualSlices(u8, &.{ 14, 0, 0, 0 }, bytes[72..76]);
 }
+
+// Replay durable compiler cache writes even on a warm guest. Each pass
+// reopens the source and verifies the artifact before replacing it.
+pub fn refresh(io: std.Io, replace: bool) !bool {
+    const input = try source();
+    var bytes: Artifact = undefined;
+    const hit = try load(&bytes);
+    if (hit and !std.mem.eql(u8, bytes[0..32], &input.digest)) return error.WrongSource;
+    if (!hit or replace) {
+        generate(&bytes, input);
+        _ = try publish(io, &bytes);
+    }
+    return hit;
+}

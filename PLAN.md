@@ -650,3 +650,39 @@ All rows except cancellation are medians. The first matched run measured 192.92 
 ### 5z. Negotiate a restricted bulk transport and run mixed workloads
 
 Replace the guest physical memory device dependency with a mapping restricted to the Wick region. Negotiate capabilities at startup, retain console fallback and fail closed on inconsistent layout or version. Keep filesystem, block and network devices active while a job streams and another is cancelled. Test reader stalls, early disconnect, reset, guest restart and cancellation arriving during a grant. Compare throughput, cache progress, network latency, CPU, idle RAM and p95/p99 cancellation under sustained load against 5y. Include request arrival through verified completion in the latency measurement.
+
+**Implemented.** The ring replay negotiates the restricted [UIO mapping](NOTES.md) before opening clients. Supply matching Linux guest modules `uio.ko` and `uio_pdrv_genirq.ko` together. Omitting both on the modular 6.8.0-117-generic guest exercised console fallback on both boots. The signed recovery run reset control during a four-slot grant with a stalled reader, discarded the interrupted disk and completed two fresh boots. Pure tests cover resource bounds, version, layout, capability and cancellation boundaries.
+
+```sh
+zig build bulk-bench -Doptimize=ReleaseSafe -Dwick-replay=true \
+  -Dwick-net=true -Didle-sample=true -Dbulk-rounds=26 \
+  -Duio-module="$UIO" -Duio-platform="$UIO_PLATFORM" \
+  -Dfs-module="$MODULE" -Dtree=true -Dtree-groups=8 \
+  -Dtree-attrs=true -Dtree-plus=true -Dtree-entries=true \
+  -Dwick-cache="$SEED" -- "$IMAGE"
+```
+
+For reset testing use `linux-smoke`, replace `-Dbulk-rounds=26` with `-Dfs-root="$TREE" -Dvm-recovery=true` and append `ring` after the image. Use the 5x disposable inputs. The separate console occupies the NIC slot and is excluded from mixed runs.
+
+**Measurement.** One vCPU, 256 MiB, 26 rounds, 52 boots per mode. Each boot verifies 16 MiB across two streams, a stalled reader, early disconnect and shutdown under backpressure. The producers reopen source through virtiofs every 512 KiB, verify the ext4 cache and durably publish eight times per boot. All 2,048 UDP echoes per boot completed during production. The harness checks cache hits across restart and activity on all three devices.
+
+| ReleaseSafe mixed | Shared | Coalesced | Ring |
+| --- | ---: | ---: | ---: |
+| Verified MiB/s | 114.20 | 130.50 | 223.35 |
+| Owner exits/MiB | 2488.97 | 2153.59 | 602.59 |
+| Host CPU ms | 152.65 | 130.70 | 86.18 |
+| Idle resident guest MiB | 83.40 | 83.39 | 83.41 |
+| Final resident guest MiB | 85.23 | 85.23 | 85.58 |
+| Cache checks/s | 228.41 | 261.00 | 446.70 |
+| Total cache work ms | 35.75 | 36.36 | 38.52 |
+| Mean UDP round trip µs | 17.61 | 19.87 | 23.48 |
+| Cancellation p95 µs | 677.54 | 1666.00 | 1795.38 |
+| Cancellation p99 µs | 1537.58 | 2051.83 | 1994.79 |
+
+Medians across boots except cancellation, which uses nearest ranks over 104 requests per mode. The replay injects a targeted cancellation at the first MMIO exit during the peer's grant reaching 1 MiB. Timing includes waiting for that grant, dispatch, exit 137 and client wait verification. This models arrival inside the VMM and excludes external API ingress. Idle samples precede module loading during a 250 ms PID 1 sleep. CPU includes verification. Cache rate uses the whole replay interval. UDP time includes guest scheduling.
+
+**Decision.** Keep the ring opt-in. In a six-round isolated replay without network or cache traffic, shared reached 143.38 MiB/s and ring reached 306.04 MiB/s, down from 179.79 and 573.08 in 5y. Ring exits stayed close at 122.19/MiB, while host CPU rose from 38.18 to 70.35 ms. Idle RAM was 83.37 MiB. Isolated ring cancellation p95/p99 was 665/721 µs over 24 samples at the 128 KiB boundary. The historical 98.54 µs p95 started later and 5y lacked idle, network and cache samples. These runs cannot isolate the cost of UIO. Mixed ring delivery nearly doubled shared throughput, but UDP took 33% longer and cancellation tails increased.
+
+### 6a. Bound control latency while recovering isolated throughput
+
+Separate mapping, copy and scheduling costs with matched isolated and mixed runs. Measure grant wait, dispatch and verified completion individually. Compare bounded grant sizes and priority for pending control work. Preserve mapping isolation, backpressure and reset safety. Require repeatable gains across runs and report CPU, throughput, UDP latency, cache progress and cancellation tails before changing defaults.

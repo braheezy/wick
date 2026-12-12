@@ -11,6 +11,7 @@ server: *Server,
 bulk: ?*Server.Bulk = null,
 region: ?*const @import("ring.zig").Region = null,
 grant: ?@import("ring.zig").Grant = null,
+arrival_armed: bool = false,
 overlap: ?@import("Overlap.zig") = null,
 context: *anyopaque,
 wake: *const fn (*anyopaque) void,
@@ -50,6 +51,7 @@ fn closePair(self: *Session) void {
 fn revoke(self: *Session) void {
     self.phase = .done;
     self.grant = null;
+    self.arrival_armed = false;
     self.region = null;
 }
 
@@ -97,9 +99,10 @@ pub fn poll(self: *Session) !?[]const u8 {
     const bytes = self.response[0..try self.result];
     if (self.bulk) |bulk| {
         bulk.receiver.used = 0;
+        self.arrival_armed = bulk.armArrival(self.server.network);
         if (bulk.port == .ring) {
             self.grant = try bulk.ringGrant();
-        }
+        } else self.region = null;
         self.phase = if (bulk.pending.op == .done) .done else .running;
         return bytes;
     }
@@ -249,4 +252,11 @@ test "reset abandons pending grant and rejects late publication" {
     session.revoke();
     try std.testing.expect(session.grant == null and session.region == null);
     try std.testing.expectError(error.ControlBusy, consumeControl(&session, "WK"));
+}
+
+pub fn arrive(self: *Session) void {
+    if (!self.arrival_armed) return;
+    std.debug.assert(self.phase == .running);
+    self.bulk.?.requestCancellation(std.Io.Clock.awake.now(self.io));
+    self.arrival_armed = false;
 }

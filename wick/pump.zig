@@ -35,13 +35,15 @@ fn batch(job: *Job, buf: []u8) !void {
     }
 }
 
-pub fn serve(fd: i32, first: []const u8) !void {
-    const initial = try wire.Command.decode(first);
-    const region = if (initial.op == .ring) try mapRing() else null;
+pub fn serve(fd: i32, first: []const u8, network: bool) !void {
+    var initial = try wire.Command.decode(first);
+    if (initial.op == .ring) return error.MissingOffer;
+    try rawOutput(fd);
+    var buf: [wire.maximum]u8 = undefined;
+    const region = if (initial.op == .offer) try negotiate(fd, &initial, &buf) else null;
     defer if (region) |pages| {
         if (linux.munmap(pages, ring.size) != 0) std.process.exit(54);
     };
-    try rawOutput(fd);
     var data = fd;
     if (initial.op == .separate) {
         const raw = linux.openat(linux.AT.FDCWD, "/dev/hvc1", .{
@@ -60,7 +62,6 @@ pub fn serve(fd: i32, first: []const u8) !void {
     }
     var sequence = [_]u32{ 0, 0 };
     var last: u32 = 0;
-    var buf: [wire.maximum]u8 = undefined;
     var cmd = initial;
     for (0..2 * wire.batches + 32) |iteration| {
         if (iteration != 0) {
@@ -76,14 +77,21 @@ pub fn serve(fd: i32, first: []const u8) !void {
         const index = cmd.id % 2;
         const job = &jobs[index];
         const seq = &sequence[index];
-        if (iteration == 0 or cmd.op == .start) {
+        if (iteration == 0 or cmd.op == .start or cmd.op == .mixed) {
             if (cmd.id <= last or job.id != 0) return error.BadGeneration;
             last = cmd.id;
-            const name = if (region != null) "TAIL" else "BINARY";
-            const child = try @import("agent.zig").spawnFixture(fd, .SRC, true, name);
+            const mixed = cmd.op == .mixed;
+            if (mixed and (!network or (cmd.id != 2 and cmd.id != 3))) return error.BadNetworkJob;
+            if (mixed and (jobs[0].writer or jobs[1].writer)) return error.CacheBusy;
+            const name = if (mixed)
+                (if (region != null) "MIXTAIL" else "MIX")
+            else if (region != null) "TAIL" else "BINARY";
+            const mode: @import("protocol.zig").Mode = if (mixed) .NET else .SRC;
+            const child = try @import("agent.zig").spawnFixture(fd, mode, true, name);
             job.* = .{
                 .id = cmd.id,
                 .child = child,
+                .writer = mixed,
                 .streams = .{ .{ .fd = child.out }, .{ .fd = child.err } },
             };
             seq.* = 0;
@@ -105,6 +113,10 @@ pub fn serve(fd: i32, first: []const u8) !void {
                 const code = if (cmd.op == .kill) job.abort() else code: {
                     const goal = wire.batches + @as(u32, @intFromBool(region != null));
                     if (seq.* != goal) return error.PendingData;
+                    if (job.writer) {
+                        try reportMixed(job.child.out);
+                        job.writer = false;
+                    }
                     for (&job.streams) |*stream| stream.close();
                     break :code try job.reap();
                 };
@@ -116,25 +128,24 @@ pub fn serve(fd: i32, first: []const u8) !void {
     return error.CommandLimit;
 }
 
-// Guest Linux v6.8 drivers/char/mem.c mmap_mem. Only the privileged
-// benchmark agent maps the no-map carveout. No child inherits it.
-fn mapRing() !*ring.Region {
-    const mem = linux.openat(linux.AT.FDCWD, "/dev/mem", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-    if (mem > std.math.maxInt(i32)) return error.NoGuestMemoryDevice;
-    defer if (linux.close(@intCast(mem)) != 0) std.process.exit(51);
-    const ptr = linux.mmap(
-        null,
-        ring.size,
-        .{ .READ = true, .WRITE = true },
-        .{ .TYPE = .SHARED },
-        @intCast(mem),
-        ring.address,
-    );
-    if (linux.errno(ptr) != .SUCCESS) return error.MapRing;
-    const pages: *ring.Region = @ptrFromInt(ptr);
-    errdefer if (linux.munmap(pages, ring.size) != 0) std.process.exit(52);
-    if (linux.madvise(pages, ring.size, linux.MADV.DONTFORK) != 0) return error.InheritedRing;
-    return pages;
+fn negotiate(fd: i32, cmd: *wire.Command, buf: *[wire.maximum]u8) !?*ring.Region {
+    if (cmd.id != ring.layout_id) return error.BadLayout;
+    const region = try @import("uio.zig").map();
+    errdefer if (region) |pages| {
+        if (linux.munmap(pages, ring.size) != 0) std.process.exit(52);
+    };
+    try reply(fd, .{
+        .kind = .capability,
+        .id = ring.layout_id,
+        .value = @intFromBool(region != null),
+    }, buf);
+    var bytes: [32]u8 = undefined;
+    const n = linux.read(fd, &bytes, bytes.len);
+    if (n > bytes.len) return error.Disconnected;
+    cmd.* = try wire.Command.decode(bytes[0..n]);
+    if (region != null and cmd.op != .ring) return error.BadNegotiation;
+    if (region == null and cmd.op != .coalesced) return error.BadNegotiation;
+    return region;
 }
 
 fn transfer(
@@ -180,4 +191,29 @@ fn readRecord(fd: i32, dest: []u8) !void {
         if (n == 0 or n > dest.len - used) return error.ShortRecord;
         used += n;
     }
+}
+
+// Only numeric counters leave the child. Never log arbitrary pipe bytes.
+fn reportMixed(fd: i32) !void {
+    var buf: [160]u8 = undefined;
+    try readRecord(fd, buf[0..32]);
+    const ns = std.mem.readInt(u64, buf[0..8], .little);
+    const overlap = std.mem.readInt(u64, buf[8..16], .little);
+    const hits = std.mem.readInt(u64, buf[16..24], .little);
+    const cache_ns = std.mem.readInt(u64, buf[24..32], .little);
+    if (ns == 0 or overlap == 0 or overlap > @import("link.zig").rounds)
+        return error.BadMixedReport;
+    if (hits < 15 or hits > 16 or cache_ns == 0)
+        return error.BadMixedReport;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const log = try std.Io.Dir.cwd().openFile(io, "/dev/kmsg", .{ .mode = .write_only });
+    defer log.close(io);
+    const format = "wick mixed udp_ns={d} overlap={d} hits={d} cache_ns={d}\n";
+    const line = try std.fmt.bufPrint(&buf, format, .{
+        ns,
+        overlap,
+        hits,
+        cache_ns,
+    });
+    try log.writeStreamingAll(io, line);
 }

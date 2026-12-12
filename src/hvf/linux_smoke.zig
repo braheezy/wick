@@ -3,7 +3,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
-    if (cache_enabled and !net_enabled and args.len == expected + 1 and
+    if (cache_enabled and args.len == expected + 1 and
         (std.mem.eql(u8, args[expected], "overlap") or
             std.meta.stringToEnum(@import("wick").Port, args[expected]) != null))
     {
@@ -11,6 +11,8 @@ pub fn main(init: std.process.Init) !void {
             return error.ConflictingProbeModes;
         trial.port = std.meta.stringToEnum(@import("wick").Port, args[expected]);
         trial.overlap = trial.port == null;
+        if (net_enabled and (trial.overlap or trial.port == .separate or balloon_enabled))
+            return error.ConflictingProbeModes;
     } else if (wick_enabled and !@import("options").replay and args.len == expected + 1 and
         std.mem.eql(u8, args[expected], "persistent"))
     {
@@ -277,7 +279,9 @@ fn bootGuest(
         std.log.info("net udp={d} tx={d} rx={d} drops={d} kicks={d} copied={d} irq={d} ipv6={d}", .{
             peer.replies, net.sent, net.received, net.dropped, net.kicks, net.copied, net.assertions, peer.ipv6,
         });
-        const expected: usize = if (trial.loopback) 0 else if (trial.persistent) 3 * Echo.rounds else Echo.rounds;
+        const expected: usize = if (trial.port != null)
+            2 * Echo.rounds
+        else if (trial.loopback) 0 else if (trial.persistent) 3 * Echo.rounds else Echo.rounds;
         if (proxy) {
             const delivered = if (trial.windowed) broker.cursor else broker.consumed.load(.acquire);
             if (trial.loss and peer.loss != .done) return error.MissingLossInjection;
@@ -470,6 +474,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 return console.verified;
             },
             .mmio => |access| {
+                if (wick_enabled and devices.session.arrival_armed) devices.session.arrive();
                 if (bulk_start != null) profile.record(access);
                 const ipa = access.address;
                 const value = if (ipa >= 0x0a000000 and ipa < 0x0a005000 and ipa & 0xfff < 0x200)

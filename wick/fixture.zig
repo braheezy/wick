@@ -11,8 +11,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = args.next();
         const argument = args.next();
         if (argument) |arg| {
-            if (std.mem.eql(u8, arg, "BINARY")) return produce(false);
-            if (std.mem.eql(u8, arg, "TAIL")) return produce(true);
+            if (@import("options").network and (std.mem.eql(u8, arg, "MIX") or
+                std.mem.eql(u8, arg, "MIXTAIL"))) return mixed(io, arg.len == 7) catch 115;
+            if (std.mem.eql(u8, arg, "BINARY")) return produce(false, null);
+            if (std.mem.eql(u8, arg, "TAIL")) return produce(true, null);
         }
         if (argument) |arg| hold = std.mem.eql(u8, arg, "HOLD");
         if (argument != null and !hold) {
@@ -72,10 +74,26 @@ fn checkSource(io: std.Io) !void {
     try tree.measureSpaced(io, "/src", out, "wick", @import("options").intermittent);
 }
 
-fn produce(tail: bool) u8 {
+const CacheProgress = struct {
+    io: std.Io,
+    hits: u64 = 0,
+    elapsed: u64 = 0,
+};
+
+fn produce(tail: bool, progress: ?*CacheProgress) u8 {
     const binary = @import("binary.zig");
     var bytes: [binary.record]u8 = undefined;
     for (0..binary.batches * 4) |index| {
+        if (progress) |cache| {
+            if (index % 128 == 0) {
+                const start = std.Io.Clock.awake.now(cache.io);
+                const refresh = @import("cache.zig").refresh;
+                const hit = refresh(cache.io, index % 512 == 0) catch return 114;
+                cache.hits += @intFromBool(hit);
+                const end = std.Io.Clock.awake.now(cache.io);
+                cache.elapsed += @intCast(start.durationTo(end).toNanoseconds());
+            }
+        }
         binary.fill(&bytes, @intCast(index));
         const fd: i32 = if (index % 2 == 0) 1 else 2;
         if (linux.write(fd, &bytes, bytes.len) != bytes.len) return 126;
@@ -84,5 +102,27 @@ fn produce(tail: bool) u8 {
         binary.fill(&bytes, binary.batches * 4);
         if (linux.write(1, &bytes, binary.tail) != binary.tail) return 127;
     }
+    return 7;
+}
+
+fn mixed(io: std.Io, tail: bool) !u8 {
+    var trial = @import("network.zig").Trial{
+        .local = false,
+        .windowed = false,
+        .http_trial = false,
+    };
+    const thread = try std.Thread.spawn(.{}, @import("network.zig").Trial.worker, .{&trial});
+    var progress = CacheProgress{ .io = io };
+    const before = trial.completed.load(.monotonic);
+    const code = produce(tail, &progress);
+    const overlap = trial.completed.load(.monotonic) - before;
+    thread.join();
+    if (code != 7) return code;
+    var buf: [32]u8 = undefined;
+    std.mem.writeInt(u64, buf[0..8], try trial.elapsed, .little);
+    std.mem.writeInt(u64, buf[8..16], overlap, .little);
+    std.mem.writeInt(u64, buf[16..24], progress.hits, .little);
+    std.mem.writeInt(u64, buf[24..32], progress.elapsed, .little);
+    if (linux.write(1, &buf, buf.len) != buf.len) return 116;
     return 7;
 }
