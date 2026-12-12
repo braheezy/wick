@@ -49,6 +49,30 @@ const Scan = struct {
 nodes: [max_nodes]Node = @splat(.{}),
 scans: [max_dirs]Scan = @splat(.{}),
 next_id: u64 = 2,
+live: usize = 1,
+peak: usize = 1,
+counts: [64]u64 = @splat(0),
+attr_ns: u32 = 0,
+
+pub fn report(self: *const Export, visits: u64) void {
+    const ops = self.counts;
+    var total: u64 = 0;
+    for (ops) |count| total += count;
+    std.log.info("tree backend_ops={d} ops_per_file={d}.{d:0>2} peak_nodes={d}/{d} attr_ns={d}", .{
+        total, total / visits, total * 100 / visits % 100, self.peak, max_nodes, self.attr_ns,
+    });
+    std.log.info("tree lookup={d} getattr={d} open={d} read={d} release={d} " ++
+        "readdir={d} forget={d} batch_forget={d}", .{
+        ops[abi.FUSE_LOOKUP],
+        ops[abi.FUSE_GETATTR],
+        ops[abi.FUSE_OPEN],
+        ops[abi.FUSE_READ],
+        ops[abi.FUSE_RELEASE],
+        ops[abi.FUSE_READDIR],
+        ops[abi.FUSE_FORGET],
+        ops[abi.FUSE_BATCH_FORGET],
+    });
+}
 
 pub fn open(self: *Export, path: [:0]const u8) !void {
     if (!std.fs.path.isAbsolute(path)) return error.ExpectedAbsoluteExport;
@@ -79,6 +103,7 @@ fn reset(context: *anyopaque) void {
     const self: *Export = @ptrCast(@alignCast(context));
     for (&self.scans) |*scan| scan.finish();
     self.nodes[0].opens = 0;
+    self.live = 1;
     for (self.nodes[1..]) |*node| {
         if (node.fd >= 0) close(node.fd);
         node.fd = -1;
@@ -96,10 +121,12 @@ fn forget(self: *Export, id: u64, count: u64) void {
     const node = self.find(id) orelse return;
     node.lookups -|= count;
     node.retire();
+    if (node.fd < 0) self.live -= 1;
 }
 
 fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Reply) void {
     const self: *Export = @ptrCast(@alignCast(context));
+    if (header.opcode < self.counts.len) self.counts[header.opcode] +|= 1;
     if (header.opcode == abi.FUSE_BATCH_FORGET) {
         const prefix = @sizeOf(abi.fuse_batch_forget_in);
         const size = @sizeOf(abi.fuse_forget_one);
@@ -123,7 +150,10 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (body.len != @sizeOf(abi.fuse_getattr_in)) return reply.fail(.INVAL);
             var stat: c.Stat = undefined;
             if (c.fstat(node.fd, &stat) != 0) return reply.fail(.IO);
-            reply.put(abi.fuse_attr_out{ .attr = attr(node.id, stat) });
+            reply.put(abi.fuse_attr_out{
+                .attr_valid_nsec = self.attr_ns,
+                .attr = attr(node.id, stat),
+            });
         },
         abi.FUSE_OPEN, abi.FUSE_OPENDIR => {
             if (body.len != @sizeOf(abi.fuse_open_in)) return reply.fail(.INVAL);
@@ -195,7 +225,11 @@ fn lookup(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
         if (stat.dev != previous.dev or stat.ino != previous.ino) continue;
         if (node.lookups == std.math.maxInt(u64)) return reply.fail(.OVERFLOW);
         node.lookups += 1;
-        return reply.put(abi.fuse_entry_out{ .nodeid = node.id, .attr = attr(node.id, stat) });
+        return reply.put(abi.fuse_entry_out{
+            .nodeid = node.id,
+            .attr_valid_nsec = self.attr_ns,
+            .attr = attr(node.id, stat),
+        });
     }
     const node = free orelse return reply.fail(.MFILE);
     if (self.next_id == std.math.maxInt(u64)) return reply.fail(.OVERFLOW);
@@ -210,7 +244,13 @@ fn lookup(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
     node.path[relative.len] = 0;
     keep = true;
     self.next_id += 1;
-    reply.put(abi.fuse_entry_out{ .nodeid = node.id, .attr = attr(node.id, stat) });
+    self.live += 1;
+    self.peak = @max(self.peak, self.live);
+    reply.put(abi.fuse_entry_out{
+        .nodeid = node.id,
+        .attr_valid_nsec = self.attr_ns,
+        .attr = attr(node.id, stat),
+    });
 }
 
 fn sameFile(first: c_int, second: c_int) bool {
@@ -260,6 +300,7 @@ fn release(self: *Export, node: *Node, opcode: u32, body: []const u8, reply: *Re
     } else if (node.directory or handle != node.id) return reply.fail(.BADF);
     node.opens -= 1;
     node.retire();
+    if (node.fd < 0) self.live -= 1;
 }
 
 fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply) void {

@@ -20,10 +20,15 @@ pub fn main(init: std.process.Init) !void {
         const root: ?*Export = if (@import("options").host_fs) try gpa.create(Export) else null;
         if (root) |dir| {
             dir.* = .{};
+            if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
             try dir.open(args[1]);
         }
         defer if (root) |dir| dir.deinit();
-        return bootOnce(init.io, image, layout.offset, &.{}, 0, root);
+        try bootOnce(init.io, image, layout.offset, &.{}, 0, root);
+        if (@import("options").tree and !@import("options").tree_watch) {
+            root.?.report(@import("tree").visits);
+        }
+        return;
     }
 
     // Unlink immediately so even a timeout cannot leave a disk behind.
@@ -290,7 +295,18 @@ fn run(
                 if (fs_enabled) {
                     try fs_worker.shutdown();
                     if (!devices.fs.did_read) return error.MissingFixtureRead;
-                    std.log.info("VirtioFS fixture verified across two mounts", .{});
+                    if (@import("options").tree_watch) {
+                        std.log.info("VirtioFS live edits verified", .{});
+                    } else if (@import("options").tree) {
+                        const visits = @import("tree").visits;
+                        const signals = fs_worker.submissions;
+                        std.log.info("tree worker_signals={d} visits={d} " ++
+                            "signals_per_file={d}.{d:0>2}", .{
+                            signals, visits, signals / visits, signals * 100 / visits % 100,
+                        });
+                    } else {
+                        std.log.info("VirtioFS fixture verified across two mounts", .{});
+                    }
                 }
                 return console.verified;
             },

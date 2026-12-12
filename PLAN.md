@@ -98,3 +98,31 @@ Guest timings in µs from the second of two mounts, 128 samples per operation, Z
 ### 5e. Measure developer trees and reduce metadata overhead
 
 Run a deterministic nested tree walk with stat and small reads. Track FUSE operations and worker wakeups per file, quantify inode pressure and verify host edit visibility. Compare with equivalent Colima and guest-local workloads before choosing where to batch or cache metadata.
+
+**Measured on Wisp and native macOS. Colima comparison pending.** Zig 0.17.0 builds the same walk for macOS, Linux ARM64 and PID 1. It enumerates eight directories containing twelve small Zig files each, stats every file, opens it, reads and checks its contents, then closes it. One first walk and ten warm walks give 1,056 file visits. The first walk does not flush host caches.
+
+```sh
+zig build tree-tools
+work=$(mktemp -d /private/tmp/wisp-tree.XXXXXX)
+zig-out/bin/tree-host create "$work/tree"
+zig-out/bin/tree-host run "$work/tree"
+zig build linux-smoke -Doptimize=ReleaseSafe -Dtree=true -Dfs-root="$work/tree" \
+  -Dfs-module=/path/to/virtiofs.ko -- /path/to/Image
+```
+
+Add `-Dtree-attrs=true` to the build options to trial 1 ms attribute validity in LOOKUP and GETATTR replies. Entry validity stays zero and file reads remain direct. Linux may retain stale metadata during the validity interval and timer granularity affects expiry. This is a benchmark option only. The default remains zero.
+
+Median of three runs on macOS 27.2.1, Wisp ReleaseSafe with the 5c kernel, one vCPU and 256 MiB. Workload binaries use Zig's small optimization mode throughout. Warm time is the median of each run's ten warm samples, then the median across runs. Guest-local storage here is RAM-backed initramfs. The walk is synthetic and has no build or Git step.
+
+| Storage | First walk (ms) | Warm walk (ms) | GETATTRs | Worker signals/file | Peak nodes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native macOS | 1.28 | 1.13 | — | — | — |
+| Guest initramfs (baseline boots) | 0.43 | 0.38 | — | — | — |
+| Wisp VirtioFS, zero validity | 19.90 | 19.32 | 4,411 | 11.72 | 3/128 |
+| Wisp VirtioFS, 1 ms attributes | 13.89 | 13.26 | 103 | 7.64 | 4/128 |
+
+Signals count submissions to the worker, including mount and teardown. They do not measure scheduler wakeups. The trial reduced warm time by 31%. Both modes still issued 2,200 lookups and 2,200 forgets. Node pressure was low on this workload. No production caching decision follows from these data.
+
+**Live edits** passed for both modes using a fresh disposable tree each time. Add `-Dtree-watch=true` to run the edit probe instead of timings. When the guest prints `tree waiting for edit`, overwrite `pkg0/mod0.zig` in place with `edited` and LF. At `tree waiting for replacement`, atomically rename a new file containing `replacement` and LF over it. The guest polls with a bounded retry count and checks the new size and contents plus the original descriptor's contents. This tests eventual visibility, without establishing watcher support or a maximum visibility delay.
+
+**Open comparison.** Colima 0.10.3 with VZ, VirtioFS, one vCPU and 0.25 GiB failed during Lima startup because the sandbox denied boot-session ID access. Run `tree-linux run /path/to/tree` inside the VM on the same read-only export with the binary outside the tree. Record the guest kernel, mount and cache settings, and memory before comparing. Use `tree-linux watch /path/to/tree` on a separate disposable copy for the edit probe.

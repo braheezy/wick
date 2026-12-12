@@ -18,6 +18,28 @@ pub fn build(b: *std.Build) void {
     const fs_abi = b.createModule(.{ .root_source_file = fs_headers.getOutput() });
     wisp.addImport("fs_abi", fs_abi);
 
+    const tools = b.step("tree-tools", "Build native and ARM64 Linux tree benchmarks");
+    for ([_]bool{ false, true }) |linux| {
+        const runner = b.addExecutable(.{
+            .name = if (linux) "tree-linux" else "tree-host",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("guest/tree.zig"),
+                .target = if (linux) b.resolveTargetQuery(.{
+                    .cpu_arch = .aarch64,
+                    .os_tag = .linux,
+                }) else b.graph.host,
+                .optimize = .small,
+            }),
+        });
+        tools.dependOn(&b.addInstallArtifact(runner, .{}).step);
+    }
+    const tree_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("guest/tree.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
     const diagnostic = b.addExecutable(.{
         .name = "wisp-diagnostic",
         .root_module = b.createModule(.{
@@ -75,6 +97,7 @@ pub fn build(b: *std.Build) void {
     });
     const check = b.step("check", "Check formatting and run pure tests");
     check.dependOn(&fmt.step);
+    check.dependOn(&b.addRunArtifact(tree_tests).step);
     check.dependOn(&block_bench.step);
     check.dependOn(&run_tests.step);
     const lint = b.addSystemCommand(&[_][]const u8{"zlint"} ++ sources);
@@ -161,6 +184,16 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "block", block);
     const root = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory");
     const fs = (b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false) or root != null;
+    const tree = b.option(bool, "tree", "Run the developer tree workload") orelse false;
+    if (tree and root == null) {
+        linux_smoke.dependOn(&b.addFail("Pass -Dfs-root pointing to a tree-host fixture").step);
+    }
+    const attrs = b.option(bool, "tree-attrs", "Trial 1 ms attribute validity during tree walks");
+    const watch = b.option(bool, "tree-watch", "Verify live edits") orelse false;
+    if (watch and !tree) linux_smoke.dependOn(&b.addFail("tree-watch requires -Dtree=true").step);
+    options.addOption(bool, "tree_watch", watch);
+    options.addOption(bool, "tree_attrs", tree and (attrs orelse false));
+    options.addOption(bool, "tree", tree);
     options.addOption(bool, "host_fs", root != null);
     options.addOption(bool, "fs", fs);
     const init = b.addExecutable(.{
@@ -221,6 +254,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     linux_probe.root_module.addOptions("options", options);
+    linux_probe.root_module.addAnonymousImport("tree", .{
+        .root_source_file = b.path("guest/tree.zig"),
+    });
     linux_probe.root_module.addImport("wick", b.createModule(.{
         .root_source_file = b.path("wick/server.zig"),
         .imports = &.{.{ .name = "c", .module = bindings }},
@@ -230,7 +266,7 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
     const signed_linux = signProbe(b, linux_probe);
     const run_linux = signedRun(b, signed_linux);
-    if (wick) run_linux.stdio = .inherit;
+    if (wick or watch) run_linux.stdio = .inherit;
     if (root) |path| run_linux.addArg(path);
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);

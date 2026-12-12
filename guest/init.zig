@@ -73,6 +73,13 @@ fn checkFs() void {
     if (@import("options").host_fs) {
         if (linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0) != 0) std.process.exit(48);
     }
+    if (@import("options").tree) {
+        checkTree() catch |err| {
+            std.debug.print("tree failed {s}\n", .{@errorName(err)});
+            std.process.exit(51);
+        };
+        return;
+    }
     for (0..2) |_| checkMount();
 }
 
@@ -159,4 +166,23 @@ fn scanRoot() void {
         }
     } else std.process.exit(46);
     if (!found or linux.close(fd) != 0) std.process.exit(47);
+}
+
+fn checkTree() !void {
+    const tree = @import("tree.zig");
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const log = try std.Io.Dir.cwd().openFile(io, "/dev/kmsg", .{ .mode = .write_only });
+    defer log.close(io);
+    const watch = @import("options").tree_watch;
+    if (!watch) {
+        try tree.create(io, "/local");
+        try tree.measure(io, "/local", log, "initramfs");
+    }
+    if (linux.mount("wisp", "/mnt", "virtiofs", 1, 0) != 0) return error.MountFailed;
+    if (watch) {
+        try tree.watch(io, "/mnt", log);
+    } else {
+        try tree.measure(io, "/mnt", log, "virtiofs");
+    }
+    if (linux.umount2("/mnt", 0) != 0) return error.UnmountFailed;
 }

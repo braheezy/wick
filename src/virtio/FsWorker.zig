@@ -24,6 +24,7 @@ resetting: bool = false,
 length: usize = 0,
 capacity: usize = 0,
 written: u32 = 0,
+submissions: u64 = 0,
 
 pub fn start(self: *Worker) !void {
     std.debug.assert(self.thread == null);
@@ -116,6 +117,7 @@ fn submit(self: *Worker) !void {
         self.index = index;
         self.count = chain.len;
         self.busy = true;
+        self.submissions +|= 1;
         self.submitted.set(self.io);
         return;
     }
