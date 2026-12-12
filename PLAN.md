@@ -228,3 +228,19 @@ With `-Dtree-profile=true`, a bounded table of 64-bit path fingerprints counts t
 ### 5k. Explain repeated demand lookups
 
 Measure the timing of first and repeat demand lookups relative to directory grants, validity expiry and FORGET. Separate directory and file traffic. Determine how much of the pressure workload comes from zero-validity demand entries versus expired grants. Keep the existing validity windows and live-edit checks while establishing the baseline.
+
+**Measured on Apple Silicon.** The serial `-Dtree-profile=true` probe now groups successful demand lookups by file type and the previous reply for that path in the same walk. It measures elapsed host time from reply preparation to the next resolution and records when FORGET drops the last lookup reference for that node ID. Expiry is relative to the advertised entry window as seen by the worker. Guest receipt and kernel cache decisions are unobserved. The bounded fingerprint table resets at each root open.
+
+Three signed ReleaseSafe boots per size used the 5j filter, READDIRPLUS and unchanged 1 ms name and attribute windows. Counts sum 30 warm walks per size. Every demand open was accounted for, with zero table drops or lookup errors.
+
+| Files | First demand without a grant, file / dir | After expired grant, file / dir | Repeat after zero-validity demand, file / dir | Total |
+| ---: | ---: | ---: | ---: | ---: |
+| 96 | 0 / 0 | 0 / 158 | 0 / 0 | 158 |
+| 1,536 | 0 / 0 | 0 / 3,383 | 0 / 0 | 3,383 |
+| 4,608 | 25,560 / 1,830 | 10 / 8,717 | 25,560 / 0 | 61,677 |
+
+At pressure, 41.4% of demand opens followed a zero-validity file reply and 14.1% followed an expired grant. The remaining 44.4% had no grant in that walk. Repeat file demand arrived after 33.84 µs on average. In 25,496 of 25,560 repeats the last reference had already been forgotten, on average 11.36 µs before the retry. Expired directory grants averaged 3.34, 9.86 and 10.58 ms old in ascending tree size. No expired grant had a recorded final FORGET before demand. The separate 4,608-file live-edit probe passed for in-place changes and atomic replacement.
+
+### 5l. Test bounded reuse of pressure lookups
+
+Trial a short nonzero entry window for demand-resolved regular files while metadata is under pressure. Measure actual guest reuse, live inode and path peaks, demand failures and FORGET timing. Compare paired guest times and worker signals against 5k across all three sizes. Keep the existing reserve, descriptor ceiling, confinement and stale-ID checks. Exercise concurrent walks and live replacement before considering a default change.

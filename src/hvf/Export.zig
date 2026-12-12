@@ -297,6 +297,12 @@ fn requireFd(self: *Export, node: *Node, reply: *Reply) bool {
 
 fn forget(self: *Export, id: u64, count: u64) void {
     const node = self.find(id) orelse return;
+    if (profiling and node.lookups != 0 and count >= node.lookups) {
+        if (self.profile) |profile| {
+            var buffer: PathPool.Buffer = undefined;
+            profile.forget(self.paths.load(node.path, &buffer), id);
+        }
+    }
     node.lookups -|= count;
     self.retire(node);
 }
@@ -451,9 +457,15 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     const bucket_index = bucket(relative);
     const head = &self.buckets[bucket_index];
     const pressured = self.live >= cache_limit or self.paths.pressured(reserve);
+    const arrival = self.begin();
+    var resolved: ?*Node = null;
     var outcome: ?Profile.Outcome = if (prefetch) .skipped else null;
     defer if (profiling) {
-        if (self.profile) |profile| profile.observe(relative, outcome);
+        if (self.profile) |profile| profile.observe(relative, outcome, if (resolved) |node| .{
+            .id = node.id,
+            .directory = node.directory,
+            .valid_ns = self.entryValidity(),
+        } else null, arrival.?);
     };
     if (prefetch and pressured) {
         if (head.* == 0) return error.MFILE;
@@ -473,6 +485,7 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
         if (node.fd < 0) keep = self.attach(node, fd);
         if (node.lookups == std.math.maxInt(u64)) return error.OVERFLOW;
         node.lookups += 1;
+        resolved = node;
         if (prefetch) outcome = .granted;
         return .{
             .nodeid = node.id,
@@ -499,6 +512,7 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     head.* = @intCast(index);
     keep = self.attach(node, fd);
     if (prefetch) outcome = .granted;
+    resolved = node;
     self.generation += 1;
     self.live += 1;
     self.peak = @max(self.peak, self.live);
@@ -833,8 +847,11 @@ test "speculative lookups stop at the reserve and refresh existing references" {
         const entry = try share.resolve(root, name, true);
         try std.testing.expectEqual(@as(u32, std.time.ns_per_ms), entry.entry_valid_nsec);
     }
-    var profile = Profile{ .io = io };
-    share.profile = &profile;
+    const profile = try std.testing.allocator.create(Profile);
+    defer std.testing.allocator.destroy(profile);
+    profile.* = .{ .io = io };
+    share.profile = profile;
+    defer share.profile = null;
     profile.nextWalk();
     // Find a new name sharing a bucket with an unrelated cached path.
     for (0..256) |i| {
@@ -874,8 +891,10 @@ test "lookup IDs survive descriptor eviction but never alias a replacement or re
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
     var share = Export{};
-    var profile = Profile{ .io = io };
-    share.profile = &profile;
+    const profile = try std.testing.allocator.create(Profile);
+    defer std.testing.allocator.destroy(profile);
+    profile.* = .{ .io = io };
+    share.profile = profile;
     try share.open(path);
     defer share.deinit();
     const root = &share.nodes[0];
