@@ -171,7 +171,7 @@ fn bootOnce(
 ) !void {
     const vm = try Vm.init(std.heap.page_allocator, .{
         .kernel = image,
-        .dtb = dtb,
+        .dtb = if (trial.port == .ring) @embedFile("ring_dtb") else dtb,
         .initramfs = initramfs,
     });
     const result = bootGuest(io, vm, disk, iteration, root, trial);
@@ -237,6 +237,12 @@ fn bootGuest(
         if (trial.port) |port| {
             bulk = .{ .port = port };
             devices.session.bulk = &bulk;
+            if (port == .ring) {
+                const ring = @import("wick").ring;
+                const end = dtb_offset + @embedFile("ring_dtb").len;
+                comptime std.debug.assert(end <= ring.address - ram_base);
+                devices.session.region = ram[ring.address - ram_base ..][0..ring.size];
+            }
         }
         if (trial.overlap) devices.session.overlap = .{};
         if (balloon_enabled) devices.session.memory = .ready;
@@ -366,7 +372,8 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     // the benchmark budget with its bounded visit count. Keep the host alarm.
     const timed_tree = @import("options").tree and !@import("options").tree_watch;
     const exit_count_max = if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
-    var bulk_start: usize = 0;
+    var bulk_start: ?usize = null;
+    var profile = @import("ExitProfile.zig"){};
     for (0..exit_count_max) |exit_index| {
         if (devices.trial.interrupt_idle and console.ready_at != null and stopper == null) {
             stopper = try std.Thread.spawn(.{}, IdleStop.interrupt, .{&idle});
@@ -394,8 +401,9 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                         return error.MissedControlReset;
                     }
                     if (devices.session.phase == .done) {
+                        profile.report(exit_index - bulk_start.?);
                         std.log.info("bulk exits={d} resident_bytes={d}", .{
-                            exit_index - bulk_start,
+                            exit_index - bulk_start.?,
                             try vm.residentBytes(),
                         });
                     }
@@ -407,11 +415,23 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 }
                 try devices.control.respond(bytes);
                 try vm.setInterrupt(35, devices.control.transport.interruptAsserted());
+                // Abandon a four-slot grant with the other reader stalled.
+                if (devices.trial.reset_overlap) {
+                    if (devices.session.grant) |grant| {
+                        if (grant.first == 4) {
+                            try devices.control.write(.status, 0);
+                            return error.MissedControlReset;
+                        }
+                    }
+                }
             }
         }
         if (balloon_enabled) try devices.reclaim.update(io, devices, vm.busy());
         switch (try vm.next()) {
-            .progress => continue,
+            .progress => {
+                if (bulk_start != null) profile.progress += 1;
+                continue;
+            },
             .power_off => {
                 if (@import("options").idle_sample and !console.sampled) return error.NoIdle;
                 const ready_at = console.ready_at orelse return error.GuestPoweredOffBeforeReady;
@@ -450,6 +470,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 return console.verified;
             },
             .mmio => |access| {
+                if (bulk_start != null) profile.record(access);
                 const ipa = access.address;
                 const value = if (ipa >= 0x0a000000 and ipa < 0x0a005000 and ipa & 0xfff < 0x200)
                     try virtio(devices, access)

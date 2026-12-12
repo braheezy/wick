@@ -619,3 +619,34 @@ Throughput includes client setup, verification, cancellations and stopping the l
 ### 5y. Reduce VM exits for bulk guest communication
 
 Attribute the 5x exits by device, register and direction. Compare a coalesced console path with a bounded shared-memory data ring on the same board. Keep control and cancellation independent of reader progress, preserve the NIC slot and limit memory pinned by each job. Validate guest indices, generation rollover, short final writes, abandoned grants, cancellation during transfer and reset with outstanding buffers. Measure delivery rate, p95 cancellation, CPU, resident RAM and exits per MiB against 5x. Keep the simpler transport if the alternative cannot demonstrate a repeatable gain without compromising isolation.
+
+**Implemented for the signed replay.** The owner profiles accesses by device, MMIO address and direction from the first command through the final reply. The benchmark reconciles these counters with non-MMIO progress returns and rejects an overflowed profile. In a representative 5x replay, 30,906 of 31,974 loop exits came from the console, evenly split across queue notifications (writes to 0x050), interrupt status (reads from 0x060) and acknowledgements (writes to 0x064). VirtioFS accounted for 18 accesses. The remaining 1,050 were progress returns.
+
+Two new modes use the same 256 MiB single-vCPU board. Both leave SPI 37 available to the NIC.
+
+- `coalesced` groups four 16 KiB payloads under a single 64 KiB console credit. This reduces worker wakeups but Linux still fragments large tty writes.
+- `ring` transfers the same four payloads through a rotating per-job ring. Only a 16-byte publication notice crosses the console. The ring-specific device tree reserves 144 KiB within guest RAM, with 64 KiB per job and 16 KiB for metadata and alignment. A separate 137-byte final write per completed producer exercises the short path. Throughput counts the same 16 MiB in all modes and excludes these extra bytes.
+
+PID 1 maps just the reserved region through guest `/dev/mem`, closes the descriptor and applies `MADV_DONTFORK` before cloning. This is an opt-in probe for a trusted fixture kernel. The ordinary DTB has no ring reservation. The grant specifies the job generation, expected sequence, number of slots and exact lengths. A guest memory barrier precedes the notification. While the single vCPU is stopped, the owner computes offsets from the grant, checks the guest metadata and copies each bounded slot to host storage. Only after complete validation does the worker get the snapshot. No client or worker owns guest pages. Adding another vCPU would require revisiting this synchronization contract.
+
+**Verification.** Tests cover invalid indices, lengths, sequence limits, wrapping indices, retired generations, short tails and abandoned grants. Hardware runs cancel a partially delivered stream while its peer progresses, disconnect a reader, then stop with both sockets saturated. Ring recovery abandons a live four-slot grant while the other reader is stalled. The probe discards that disk before two normal boots. The coalesced and original overlap replays also exercise recovery.
+
+Use the 5x `bulk-bench` command to run all four modes, rotating and reversing order across six rounds. For hardware recovery use the 5x `linux-smoke` instructions with `ring` or `coalesced`. Each mode contributes 12 boots and 24 cancellation timings. Cancellation p95 uses the nearest rank from request to verified wait completion. This omits any delay before the replay decides to cancel. CPU includes the in-process clients. Resident memory measures guest pages at completion.
+
+| ReleaseSafe, final run | 5x shared | 5x separate | Coalesced | Ring |
+| --- | ---: | ---: | ---: | ---: |
+| Verified delivery, MiB/s | 179.79 | 177.62 | 230.26 | 573.08 |
+| Owner loop exits/MiB | 1,998.31 | 1,998.38 | 1,662.28 | 121.19 |
+| Host process CPU, ms | 98.04 | 98.67 | 75.06 | 38.18 |
+| Resident guest RAM, MiB | 84.59 | 85.70 | 84.62 | 84.84 |
+| First client read, ms | 1.287 | 1.300 | 1.418 | 1.295 |
+| Cancellation p95, µs | 100.96 | 90.08 | 94.46 | 98.54 |
+| Stop both jobs, µs | 109.88 | 108.92 | 111.60 | 118.90 |
+
+All rows except cancellation are medians. The first matched run measured 192.92 MiB/s shared and 617.76 MiB/s ring. The final matched run again showed roughly 3.2× throughput, 94% fewer exits and 61% less host CPU time. Cancellation tails varied. In an additional run that overlapped compilation and tests, ring cancellation p95 reached 215.71 µs versus 80.92 µs shared. The samples establish a repeatable bulk gain on this host. They do not establish a latency advantage under load.
+
+**Decision.** Keep the ring for controlled high-volume output and retain the shared console for compatibility. The dedicated console has no clear advantage here. Keep selection explicit until the agent can negotiate a safe mapping and fall back on unsupported guests. This is a synthetic output fixture with one active grant at a time. Live Docker streaming and concurrent NIC traffic were outside the measurement.
+
+### 5z. Negotiate a restricted bulk transport and run mixed workloads
+
+Replace the guest physical memory device dependency with a mapping restricted to the Wick region. Negotiate capabilities at startup, retain console fallback and fail closed on inconsistent layout or version. Keep filesystem, block and network devices active while a job streams and another is cancelled. Test reader stalls, early disconnect, reset, guest restart and cancellation arriving during a grant. Compare throughput, cache progress, network latency, CPU, idle RAM and p95/p99 cancellation under sustained load against 5y. Include request arrival through verified completion in the latency measurement.

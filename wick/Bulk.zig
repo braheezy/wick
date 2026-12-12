@@ -1,5 +1,5 @@
 // Wick v3 replay worker. One outstanding grant globally and at most one
-// undrained batch per job. No guest pointers or client I/O on the vCPU.
+// undrained window per job. No guest pointers or client I/O on the vCPU.
 const std = @import("std");
 const c = @import("c");
 const Server = @import("server.zig");
@@ -17,6 +17,7 @@ started: std.Io.Timestamp = .zero,
 cpu: std.Io.Timestamp = .zero,
 cancelled: std.Io.Timestamp = .zero,
 cancel_ns: i96 = 0,
+cancellations: [2]i96 = @splat(0),
 first_ns: i96 = 0,
 
 pub fn deinit(self: *Self) void {
@@ -51,7 +52,12 @@ fn start(self: *Self, base: *Server, id: u32) !wire.Command {
     const text = headers[0..@intCast(n)];
     if (!std.mem.startsWith(u8, text, "HTTP/1.1 101 ") or !std.mem.endsWith(u8, text, "\r\n\r\n"))
         return error.BadUpgrade;
-    if (id == 1) return .{ .op = if (self.port == .shared) .shared else .separate, .id = id };
+    if (id == 1) return .{ .op = switch (self.port) {
+        .shared => .shared,
+        .separate => .separate,
+        .ring => .ring,
+        .coalesced => .coalesced,
+    }, .id = id };
     return .{ .op = .start, .id = id };
 }
 
@@ -154,26 +160,51 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
     } else {
         const event = try wire.Event.decode(self.receiver.bytes[0..wire.header]);
         if (event.id != self.pending.id) return error.StaleGeneration;
-        self.pending = try self.advance(io, base, event);
+        const wide = self.pending.op == .burst;
+        if (wide and self.port != .ring and event.kind != .burst) return error.BadEvent;
+        const count: usize = if (wide) wire.depth else 1;
+        for (0..count) |i| {
+            if (i != 0 and self.pending.op != .grant) return error.ExcessBytes;
+            var item = event;
+            if (wide or event.kind == .published) {
+                if (self.port != .ring and !wide) return error.InvalidPort;
+                if (event.value >= wire.batches and self.pending.op != .tail)
+                    return error.BadSequence;
+                item.value += @as(u32, @intCast(i));
+                item.kind = .data;
+            }
+            const payload = self.receiver.bytes[wire.header + i * wire.batch ..][0..wire.batch];
+            self.pending = try self.advance(io, base, item, payload);
+        }
+        if (self.pending.op == .grant and (self.port == .coalesced or self.port == .ring)) {
+            const fast: u32 = if (self.round == 0) 2 else 3;
+            if (self.round < 2 and self.pending.id == fast) self.pending.op = .burst;
+        }
     }
     return self.pending.encode(out);
 }
 
-fn advance(self: *Self, io: std.Io, base: *Server, event: wire.Event) !wire.Command {
+fn advance(
+    self: *Self,
+    io: std.Io,
+    base: *Server,
+    event: wire.Event,
+    payload: []const u8,
+) !wire.Command {
     const slow: u32 = if (self.round == 0) 1 else 4;
     const fast: u32 = if (self.round == 0) 2 else 3;
     const server = try self.lookup(event.id);
     const window = &self.windows[event.id % 2];
     switch (self.pending.op) {
-        .shared, .separate, .start => {
+        .shared, .separate, .coalesced, .ring, .start => {
             if (event.kind != .started or event.value != 0) return error.BadStart;
             if (event.id % 2 == 1) return self.start(base, event.id + 1);
             const first: u32 = if (self.round == 2) 5 else slow;
             return self.windows[first % 2].credit(first);
         },
-        .grant => {
+        .grant, .burst => {
             if (event.kind != .data) return error.BadEvent;
-            try window.load(self.receiver.bytes[wire.header..], event.value);
+            try window.load(payload, event.value);
             if (self.round == 2) {
                 try window.stall(server);
                 if (event.id == 5) return self.windows[0].credit(6);
@@ -189,15 +220,27 @@ fn advance(self: *Self, io: std.Io, base: *Server, event: wire.Event) !wire.Comm
                     self.cancelled = std.Io.Clock.awake.now(io);
                     return .{ .op = .kill, .id = slow };
                 }
-                if (window.sequence == wire.batches) return .{ .op = .finish, .id = fast };
+                if (window.sequence == wire.batches) {
+                    const op: @FieldType(wire.Command, "op") = if (self.port == .ring)
+                        .tail
+                    else
+                        .finish;
+                    return .{ .op = op, .id = fast };
+                }
             }
             return self.windows[fast % 2].credit(fast);
+        },
+        .tail => {
+            if (event.kind != .data or event.value != wire.batches) return error.BadTail;
+            try deliverTail(server, payload[0..wire.tail]);
+            return .{ .op = .finish, .id = fast };
         },
         .kill => {
             if (event.kind != .exited or event.value != 137) return error.CancelFailed;
             try self.finish(slow, 137);
             const elapsed = self.cancelled.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
             self.cancel_ns = @max(self.cancel_ns, elapsed);
+            self.cancellations[self.round] = elapsed;
             return self.windows[fast % 2].credit(fast);
         },
         .finish => {
@@ -214,6 +257,9 @@ fn advance(self: *Self, io: std.Io, base: *Server, event: wire.Event) !wire.Comm
             std.log.info("bulk shutdown_ns={d}", .{elapsed.toNanoseconds()});
             const ns = self.started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
             const cpu_ns = self.cpu.durationTo(std.Io.Clock.cpu_process.now(io)).toNanoseconds();
+            std.log.info("bulk cancellations_ns={d},{d}", .{
+                self.cancellations[0], self.cancellations[1],
+            });
             const delivered = 2 * wire.batches * wire.batch;
             std.log.info("bulk port={s} bytes={d} ns={d} cpu_ns={d} first_ns={d} cancel_ns={d}", .{
                 @tagName(self.port), delivered, ns, cpu_ns, self.first_ns, self.cancel_ns,
@@ -270,4 +316,33 @@ test "a retired generation cannot advance the active replay" {
     try std.testing.expect(try bulk.receiver.append(&bytes));
     try std.testing.expectError(error.StaleGeneration, bulk.step(std.testing.io, &base, &output));
     try std.testing.expectEqual(1, bulk.pending.id);
+}
+
+pub fn ringGrant(self: *Self) !?@import("ring.zig").Grant {
+    switch (self.pending.op) {
+        .grant, .burst, .tail => {},
+        else => return null,
+    }
+    const seq = self.windows[self.pending.id % 2].sequence;
+    return try @import("ring.zig").Grant.init(self.pending, seq);
+}
+
+fn deliverTail(server: *Server, bytes: []const u8) !void {
+    var packet: [8 + wire.tail]u8 = @splat(0);
+    packet[0] = 1;
+    std.mem.writeInt(u32, packet[4..8], wire.tail, .big);
+    @memcpy(packet[8..], bytes);
+    try Server.send(server.attached, &packet);
+    var received: [packet.len]u8 = undefined;
+    var used: usize = 0;
+    while (used < received.len) {
+        const rest = received[used..];
+        const n = c.recv(server.peers[1], rest.ptr, rest.len, c.MSG_DONTWAIT);
+        if (n <= 0) return error.ShortTail;
+        used += @intCast(n);
+    }
+    if (!std.mem.eql(u8, received[0..8], packet[0..8])) return error.InvalidTail;
+    var expected: [wire.record]u8 = undefined;
+    wire.fill(&expected, wire.batches * 4);
+    if (!std.mem.eql(u8, expected[0..wire.tail], received[8..])) return error.InvalidTail;
 }

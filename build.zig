@@ -329,6 +329,10 @@ pub fn build(b: *std.Build) void {
     const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
     const dtb = dtc.addOutputFileArg("wisp.dtb");
     dtc.addFileArg(b.path("guest/platform.dts"));
+    const ring_dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
+    const ring_dtb = ring_dtc.addOutputFileArg("ring.dtb");
+    ring_dtc.addFileArg(b.path("guest/ring.dts"));
+    ring_dtc.addFileInput(b.path("guest/platform.dts"));
 
     const linux_probe = b.addExecutable(.{
         .name = "wisp-linux-smoke",
@@ -352,6 +356,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "c", .module = bindings }},
     }));
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
+    linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_dtb });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
     const signed_linux = signProbe(b, linux_probe);
     const run_linux = signedRun(b, signed_linux);

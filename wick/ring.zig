@@ -1,0 +1,132 @@
+// Wick v3 ring extension. The two jobs each own four rotating 16 KiB slots.
+// A console grant transfers ownership to PID 1. Its publication header
+// returns the slots to the stopped vCPU owner, who snapshots before resume.
+// No guest-supplied address, length or index is ever used to form a slice.
+const std = @import("std");
+const wire = @import("binary.zig");
+pub const address = 0x4fddc000;
+pub const size = 0x24000;
+pub const Region = [size]u8;
+const metadata = 0x4000;
+const descriptor = 16;
+
+comptime {
+    std.debug.assert(metadata + 2 * wire.depth * wire.batch == size);
+    std.debug.assert(2 * wire.depth * descriptor <= metadata);
+    std.debug.assert(address + size == 0x4fe00000);
+}
+
+fn index(id: u32, sequence: u32) usize {
+    return (id % 2) * wire.depth + (sequence +% id) % wire.depth;
+}
+
+pub fn slot(region: *Region, id: u32, sequence: u32) *[wire.batch]u8 {
+    const offset = metadata + index(id, sequence) * wire.batch;
+    return region[offset..][0..wire.batch];
+}
+
+pub fn publish(region: *Region, id: u32, sequence: u32, length: u32) void {
+    const i = index(id, sequence);
+    const desc = region[i * descriptor ..][0..descriptor];
+    std.mem.writeInt(u32, desc[0..4], id, .little);
+    std.mem.writeInt(u32, desc[4..8], sequence, .little);
+    std.mem.writeInt(u32, desc[8..12], @intCast(i), .little);
+    std.mem.writeInt(u32, desc[12..16], length, .little);
+}
+
+pub const Grant = struct {
+    id: u32,
+    first: u32,
+    count: usize,
+    length: usize,
+
+    pub fn init(cmd: wire.Command, seq: u32) !Grant {
+        if (cmd.id == 0) return error.BadGeneration;
+        const count: usize = switch (cmd.op) {
+            .grant, .tail => 1,
+            .burst => wire.depth,
+            else => return error.NoCredit,
+        };
+        if (cmd.op == .tail) {
+            if (seq != wire.batches) return error.BadSequence;
+        } else if (seq > wire.batches - count) return error.BadSequence;
+        return .{
+            .id = cmd.id,
+            .first = seq,
+            .count = count,
+            .length = if (cmd.op == .tail) wire.tail else wire.batch,
+        };
+    }
+
+    pub fn snapshot(self: Grant, region: *const Region, event: wire.Event, out: []u8) !void {
+        if (event.kind != .published or event.id != self.id or event.value != self.first)
+            return error.StalePublication;
+        if (out.len < self.length * self.count) return error.ShortBuffer;
+        for (0..self.count) |n| {
+            const seq = self.first + @as(u32, @intCast(n));
+            const i = index(self.id, seq);
+            const desc = region[i * descriptor ..][0..descriptor];
+            if (std.mem.readInt(u32, desc[0..4], .little) != self.id or
+                std.mem.readInt(u32, desc[4..8], .little) != seq) return error.StaleSlot;
+            if (std.mem.readInt(u32, desc[8..12], .little) != i) return error.InvalidIndex;
+            if (std.mem.readInt(u32, desc[12..16], .little) != self.length)
+                return error.InvalidLength;
+            const offset = metadata + i * wire.batch;
+            @memcpy(out[n * self.length ..][0..self.length], region[offset..][0..self.length]);
+        }
+    }
+};
+
+test "ring validates every slot before handoff and bounds short tails" {
+    var region: Region = @splat(0);
+    var out: [wire.depth * wire.batch]u8 = undefined;
+    const id = std.math.maxInt(u32);
+    const grant = try Grant.init(.{ .op = .burst, .id = id }, 0);
+    const event = wire.Event{ .kind = .published, .id = id, .value = 0 };
+    for (0..wire.depth) |n| {
+        const seq: u32 = @intCast(n);
+        @memset(slot(&region, id, seq), @intCast(n + 1));
+        publish(&region, id, seq, wire.batch);
+    }
+    try grant.snapshot(&region, event, &out);
+    for (0..wire.depth) |n| {
+        const block = out[n * wire.batch ..][0..wire.batch];
+        try std.testing.expect(std.mem.allEqual(u8, block, @intCast(n + 1)));
+    }
+    const offset = index(id, 3) * descriptor;
+    @memset(region[offset + 8 ..][0..4], 0xff);
+    try std.testing.expectError(error.InvalidIndex, grant.snapshot(&region, event, &out));
+    publish(&region, id, 3, wire.batch + 1);
+    try std.testing.expectError(error.InvalidLength, grant.snapshot(&region, event, &out));
+    publish(&region, id, 7, wire.batch);
+    try std.testing.expectError(error.StaleSlot, grant.snapshot(&region, event, &out));
+    try std.testing.expectError(error.BadGeneration, Grant.init(.{ .op = .grant, .id = 0 }, 0));
+    try std.testing.expectError(
+        error.BadSequence,
+        Grant.init(.{ .op = .burst, .id = 1 }, wire.batches - 1),
+    );
+
+    const tail = try Grant.init(.{ .op = .tail, .id = 2 }, wire.batches);
+    const notice = wire.Event{ .kind = .published, .id = 2, .value = wire.batches };
+    @memset(&out, 0xee);
+    @memset(slot(&region, 2, wire.batches), 0x42);
+    publish(&region, 2, wire.batches, wire.tail);
+    try tail.snapshot(&region, notice, &out);
+    try std.testing.expectEqual(0x42, out[wire.tail - 1]);
+    try std.testing.expectEqual(0xee, out[wire.tail]);
+    try std.testing.expectError(
+        error.ShortBuffer,
+        tail.snapshot(&region, notice, out[0 .. wire.tail - 1]),
+    );
+}
+
+test "recycled slots reject old generations even after index rollover" {
+    var region: Region = @splat(0);
+    var out: [wire.batch]u8 = undefined;
+    const grant = try Grant.init(.{ .op = .grant, .id = 5 }, 0);
+    publish(&region, 1, 0, wire.batch);
+    const old = wire.Event{ .kind = .published, .id = 1, .value = 0 };
+    try std.testing.expectError(error.StalePublication, grant.snapshot(&region, old, &out));
+    const current = wire.Event{ .kind = .published, .id = 5, .value = 0 };
+    try std.testing.expectError(error.StaleSlot, grant.snapshot(&region, current, &out));
+}

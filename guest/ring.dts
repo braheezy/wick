@@ -1,0 +1,14 @@
+/include/ "platform.dts"
+
+/ {
+    // Devicetree Specification v0.4 §3.5. Private to the ring replay.
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        wick@4fddc000 {
+            reg = <0 0x4fddc000 0 0x24000>;
+            no-map;
+        };
+    };
+};

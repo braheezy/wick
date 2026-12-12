@@ -285,7 +285,9 @@ Representative workloads include Git repositories, package managers, compiler ca
 
 ### 7.4 Shared-memory communication
 
-Investigate a Wisp-specific communication mechanism for tightly integrated consumers such as Wick.
+Milestone 5y established an optional shared-memory output path for Wick. Keep grants, completion notices and cancellation on the existing Virtio console. Put the bulk bytes in bounded, per-job guest RAM slots. This leaves the NIC slot available. The vCPU owner validates and snapshots the published slots before resuming Linux. The worker owns only host buffers. A stalled client cannot retain a pointer into guest memory.
+
+The experiment uses a separate device tree and a privileged PID 1 mapping of reserved guest RAM through guest `/dev/mem`. The mapping is excluded from child processes. Keep this mode opt-in and retain console fallback. A deployed guest needs a narrowly scoped mapping interface and a negotiated capability before relying on this path. See [5y measurements](PLAN.md#5y-reduce-vm-exits-for-bulk-guest-communication).
 
 Potential design:
 

@@ -2,6 +2,7 @@
 // One client at a time. Attach and wait keep separate connections until the child exits.
 const std = @import("std");
 const c = @import("c");
+pub const ring = @import("ring.zig");
 pub const Bulk = @import("Bulk.zig");
 pub const Port = @import("binary.zig").Port;
 pub const Session = @import("Session.zig");
@@ -97,7 +98,7 @@ fn waitReadable(fd: i32, cancel: i32) !void {
     if (fds[1].revents != 0) return error.Cancelled;
 }
 
-fn send(fd: i32, bytes: []const u8) !void {
+pub fn send(fd: i32, bytes: []const u8) !void {
     var position: usize = 0;
     while (position < bytes.len) {
         const size = c.send(fd, bytes[position..].ptr, bytes.len - position, c.MSG_DONTWAIT);

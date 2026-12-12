@@ -1,4 +1,4 @@
-// Wick v3. One grant authorizes one fixed batch for one generation.
+// Wick v3. Each credit authorizes one generation and a bounded batch count.
 // Commands stay canonical ASCII on hvc0. Replies are binary with a 16-byte
 // little-endian header. Payload alternates fixed stdout and stderr records.
 const std = @import("std");
@@ -6,11 +6,13 @@ pub const record = 4096;
 pub const batch = 4 * record;
 pub const batches = 512;
 pub const header = 16;
-pub const maximum = header + batch;
-pub const Port = enum { shared, separate };
+pub const depth = 4;
+pub const tail = 137;
+pub const maximum = header + depth * batch;
+pub const Port = enum { shared, separate, coalesced, ring };
 
 comptime {
-    std.debug.assert(maximum <= std.math.maxInt(u16));
+    std.debug.assert(maximum <= std.math.maxInt(u32));
     std.debug.assert(batch % record == 0);
     std.debug.assert(header == 4 * @sizeOf(u32));
 }
@@ -18,9 +20,13 @@ comptime {
 pub const Command = struct {
     op: enum(u8) {
         shared = 'M',
+        ring = 'R',
+        coalesced = 'C',
         separate = 'S',
         start = 'H',
         grant = 'G',
+        burst = 'B',
+        tail = 'T',
         kill = 'K',
         finish = 'F',
         stop = 'U',
@@ -50,15 +56,23 @@ pub const Command = struct {
 };
 
 pub const Event = struct {
-    kind: enum(u8) { started = 1, data = 2, exited = 3, drained = 4 },
+    kind: enum(u8) { started = 1, data = 2, exited = 3, drained = 4, burst = 5, published = 6 },
     id: u32,
     value: u32,
+
+    pub fn payload(self: Event) usize {
+        return switch (self.kind) {
+            .data => batch,
+            .burst => depth * batch,
+            else => 0,
+        };
+    }
 
     pub fn encode(self: Event, bytes: *[header]u8) void {
         bytes[0..4].* = .{ 'W', 'K', 3, @backingInt(self.kind) };
         std.mem.writeInt(u32, bytes[4..8], self.id, .little);
         std.mem.writeInt(u32, bytes[8..12], self.value, .little);
-        std.mem.writeInt(u32, bytes[12..16], if (self.kind == .data) batch else 0, .little);
+        std.mem.writeInt(u32, bytes[12..16], @intCast(self.payload()), .little);
     }
 
     pub fn decode(bytes: *const [header]u8) !Event {
@@ -66,10 +80,15 @@ pub const Event = struct {
         const kind = std.enums.fromInt(@FieldType(Event, "kind"), bytes[3]) orelse
             return error.BadKind;
         const size = std.mem.readInt(u32, bytes[12..16], .little);
-        if (size != (if (kind == .data) @as(u32, batch) else 0)) return error.BadSize;
         const id = std.mem.readInt(u32, bytes[4..8], .little);
         if (id == 0) return error.BadGeneration;
-        return .{ .kind = kind, .id = id, .value = std.mem.readInt(u32, bytes[8..12], .little) };
+        const event = Event{
+            .kind = kind,
+            .id = id,
+            .value = std.mem.readInt(u32, bytes[8..12], .little),
+        };
+        if (size != event.payload()) return error.BadSize;
+        return event;
     }
 };
 
@@ -83,7 +102,7 @@ pub const Receiver = struct {
         self.used += input.len;
         if (self.used < header) return false;
         const event = try Event.decode(self.bytes[0..header]);
-        const want: usize = if (event.kind == .data) maximum else header;
+        const want = header + event.payload();
         if (self.used > want) return error.ExcessBytes;
         return self.used == want;
     }
@@ -97,7 +116,7 @@ pub fn fill(out: *[record]u8, index: u32) void {
 
 test "v3 split header, embedded zeros and invalid lengths" {
     var receiver = Receiver{};
-    var wire: [maximum]u8 = @splat(0);
+    var wire: [header + batch]u8 = @splat(0);
     const event = Event{ .id = 0x12345678, .kind = .data, .value = 42 };
     event.encode(wire[0..header]);
     try std.testing.expectEqualSlices(
@@ -106,8 +125,8 @@ test "v3 split header, embedded zeros and invalid lengths" {
         wire[0..header],
     );
     try std.testing.expect(!try receiver.append(wire[0..3]));
-    try std.testing.expect(!try receiver.append(wire[3 .. maximum - 1]));
-    try std.testing.expect(try receiver.append(wire[maximum - 1 ..]));
+    try std.testing.expect(!try receiver.append(wire[3 .. wire.len - 1]));
+    try std.testing.expect(try receiver.append(wire[wire.len - 1 ..]));
     try std.testing.expectError(error.ExcessBytes, receiver.append("x"));
     receiver.used = 0;
     wire[15] = 255;

@@ -9,6 +9,8 @@ const Session = @This();
 io: std.Io,
 server: *Server,
 bulk: ?*Server.Bulk = null,
+region: ?*const @import("ring.zig").Region = null,
+grant: ?@import("ring.zig").Grant = null,
 overlap: ?@import("Overlap.zig") = null,
 context: *anyopaque,
 wake: *const fn (*anyopaque) void,
@@ -43,7 +45,16 @@ fn closePair(self: *Session) void {
     self.server.cancel = -1;
 }
 
+// The owner revokes abandoned credits before joining the worker. Only
+// host-owned snapshots can still be in use when the region is released.
+fn revoke(self: *Session) void {
+    self.phase = .done;
+    self.grant = null;
+    self.region = null;
+}
+
 pub fn stop(self: *Session) void {
+    self.revoke();
     self.closing.store(true, .release);
     Server.close(self.cancel); // EOF interrupts poll on a listener or partial request.
     self.cancel = -1;
@@ -86,6 +97,9 @@ pub fn poll(self: *Session) !?[]const u8 {
     const bytes = self.response[0..try self.result];
     if (self.bulk) |bulk| {
         bulk.receiver.used = 0;
+        if (bulk.port == .ring) {
+            self.grant = try bulk.ringGrant();
+        }
         self.phase = if (bulk.pending.op == .done) .done else .running;
         return bytes;
     }
@@ -179,6 +193,13 @@ fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
     const bulk = self.bulk orelse return error.UnexpectedData;
     if (data != (bulk.port == .separate and bulk.pending.op == .grant)) return error.WrongPort;
     if (!try bulk.receiver.append(bytes)) return;
+    if (self.grant) |grant| {
+        const wire = @import("binary.zig");
+        const event = try wire.Event.decode(bulk.receiver.bytes[0..wire.header]);
+        const pages = self.region orelse return error.NoRegion;
+        try grant.snapshot(pages, event, bulk.receiver.bytes[wire.header..]);
+        self.grant = null;
+    }
     self.phase = .pending;
     self.submit.set(self.io);
 }
@@ -198,7 +219,7 @@ test "separate data is rejected on control and no second frame can overwrite a h
         .phase = .running,
         .bulk = &bulk,
     };
-    var frame: [wire.maximum]u8 = @splat(0);
+    var frame: [wire.header + wire.batch]u8 = @splat(0);
     const event = wire.Event{ .kind = .data, .id = 5, .value = 0 };
     event.encode(frame[0..wire.header]);
     try std.testing.expectError(error.WrongPort, consumeControl(&session, &frame));
@@ -207,4 +228,25 @@ test "separate data is rejected on control and no second frame can overwrite a h
     try consumeData(&session, frame[8..]);
     try std.testing.expect(session.submit.isSet());
     try std.testing.expectError(error.ControlBusy, consumeData(&session, &frame));
+}
+
+test "reset abandons pending grant and rejects late publication" {
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    const ring = @import("ring.zig");
+    var server = Server{ .listener = -1 };
+    var pages: ring.Region = undefined;
+    var session = Session{
+        .io = std.testing.io,
+        .server = &server,
+        .context = &server,
+        .wake = Wake.notify,
+        .phase = .running,
+        .region = &pages,
+        .grant = try ring.Grant.init(.{ .op = .burst, .id = 2 }, 4),
+    };
+    session.revoke();
+    try std.testing.expect(session.grant == null and session.region == null);
+    try std.testing.expectError(error.ControlBusy, consumeControl(&session, "WK"));
 }

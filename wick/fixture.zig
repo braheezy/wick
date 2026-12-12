@@ -11,7 +11,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = args.next();
         const argument = args.next();
         if (argument) |arg| {
-            if (std.mem.eql(u8, arg, "BINARY")) return produce();
+            if (std.mem.eql(u8, arg, "BINARY")) return produce(false);
+            if (std.mem.eql(u8, arg, "TAIL")) return produce(true);
         }
         if (argument) |arg| hold = std.mem.eql(u8, arg, "HOLD");
         if (argument != null and !hold) {
@@ -71,13 +72,17 @@ fn checkSource(io: std.Io) !void {
     try tree.measureSpaced(io, "/src", out, "wick", @import("options").intermittent);
 }
 
-fn produce() u8 {
+fn produce(tail: bool) u8 {
     const binary = @import("binary.zig");
     var bytes: [binary.record]u8 = undefined;
     for (0..binary.batches * 4) |index| {
         binary.fill(&bytes, @intCast(index));
         const fd: i32 = if (index % 2 == 0) 1 else 2;
         if (linux.write(fd, &bytes, bytes.len) != bytes.len) return 126;
+    }
+    if (tail) {
+        binary.fill(&bytes, binary.batches * 4);
+        if (linux.write(1, &bytes, binary.tail) != binary.tail) return 127;
     }
     return 7;
 }

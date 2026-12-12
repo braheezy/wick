@@ -3,6 +3,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const wire = @import("binary.zig");
+const ring = @import("ring.zig");
 const Job = @import("supervisor.zig").Job;
 
 fn rawOutput(fd: i32) !void {
@@ -15,7 +16,7 @@ fn rawOutput(fd: i32) !void {
 
 fn reply(fd: i32, event: wire.Event, buf: *[wire.maximum]u8) !void {
     event.encode(buf[0..wire.header]);
-    const size: usize = if (event.kind == .data) wire.maximum else wire.header;
+    const size = wire.header + event.payload();
     var sent: usize = 0;
     while (sent < size) {
         const n = linux.write(fd, buf[sent..].ptr, size - sent);
@@ -30,19 +31,16 @@ fn batch(job: *Job, buf: []u8) !void {
     for (0..4) |i| {
         const fd = job.streams[i % 2].fd;
         const dest = buf[i * wire.record ..][0..wire.record];
-        var used: usize = 0;
-        while (used < dest.len) {
-            var poll = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-            if (linux.poll(&poll, 1, 500) != 1) return error.ProducerTimeout;
-            const n = linux.read(fd, dest[used..].ptr, dest.len - used);
-            if (n == 0 or n > dest.len - used) return error.ShortRecord;
-            used += n;
-        }
+        try readRecord(fd, dest);
     }
 }
 
 pub fn serve(fd: i32, first: []const u8) !void {
     const initial = try wire.Command.decode(first);
+    const region = if (initial.op == .ring) try mapRing() else null;
+    defer if (region) |pages| {
+        if (linux.munmap(pages, ring.size) != 0) std.process.exit(54);
+    };
     try rawOutput(fd);
     var data = fd;
     if (initial.op == .separate) {
@@ -52,7 +50,8 @@ pub fn serve(fd: i32, first: []const u8) !void {
         }, 0);
         if (raw > std.math.maxInt(i32)) return error.OpenConsole;
         data = @intCast(raw);
-    } else if (initial.op != .shared) return error.BadNegotiation;
+    } else if (initial.op != .shared and initial.op != .ring and initial.op != .coalesced)
+        return error.BadNegotiation;
     defer if (data != fd and linux.close(data) != 0) std.process.exit(49);
     if (data != fd) try rawOutput(data);
     var jobs: [2]Job = .{ .{}, .{} };
@@ -80,7 +79,8 @@ pub fn serve(fd: i32, first: []const u8) !void {
         if (iteration == 0 or cmd.op == .start) {
             if (cmd.id <= last or job.id != 0) return error.BadGeneration;
             last = cmd.id;
-            const child = try @import("agent.zig").spawnFixture(fd, .SRC, true, "BINARY");
+            const name = if (region != null) "TAIL" else "BINARY";
+            const child = try @import("agent.zig").spawnFixture(fd, .SRC, true, name);
             job.* = .{
                 .id = cmd.id,
                 .child = child,
@@ -92,11 +92,8 @@ pub fn serve(fd: i32, first: []const u8) !void {
         }
         if (job.id != cmd.id) return error.BadGeneration;
         switch (cmd.op) {
-            .grant => {
-                if (seq.* >= wire.batches) return error.CreditOverflow;
-                try batch(job, buf[wire.header..]);
-                try reply(data, .{ .kind = .data, .id = cmd.id, .value = seq.* }, &buf);
-                seq.* += 1;
+            .grant, .burst, .tail => {
+                try transfer(cmd, job, seq, region, initial.op == .coalesced, data, &buf);
             },
             .stop => {
                 for (&jobs) |*active| {
@@ -106,7 +103,8 @@ pub fn serve(fd: i32, first: []const u8) !void {
             },
             .finish, .kill => {
                 const code = if (cmd.op == .kill) job.abort() else code: {
-                    if (seq.* != wire.batches) return error.PendingData;
+                    const goal = wire.batches + @as(u32, @intFromBool(region != null));
+                    if (seq.* != goal) return error.PendingData;
                     for (&job.streams) |*stream| stream.close();
                     break :code try job.reap();
                 };
@@ -116,4 +114,70 @@ pub fn serve(fd: i32, first: []const u8) !void {
         }
     }
     return error.CommandLimit;
+}
+
+// Guest Linux v6.8 drivers/char/mem.c mmap_mem. Only the privileged
+// benchmark agent maps the no-map carveout. No child inherits it.
+fn mapRing() !*ring.Region {
+    const mem = linux.openat(linux.AT.FDCWD, "/dev/mem", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (mem > std.math.maxInt(i32)) return error.NoGuestMemoryDevice;
+    defer if (linux.close(@intCast(mem)) != 0) std.process.exit(51);
+    const ptr = linux.mmap(
+        null,
+        ring.size,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .SHARED },
+        @intCast(mem),
+        ring.address,
+    );
+    if (linux.errno(ptr) != .SUCCESS) return error.MapRing;
+    const pages: *ring.Region = @ptrFromInt(ptr);
+    errdefer if (linux.munmap(pages, ring.size) != 0) std.process.exit(52);
+    if (linux.madvise(pages, ring.size, linux.MADV.DONTFORK) != 0) return error.InheritedRing;
+    return pages;
+}
+
+fn transfer(
+    cmd: wire.Command,
+    job: *Job,
+    seq: *u32,
+    region: ?*ring.Region,
+    coalesced: bool,
+    data: i32,
+    buf: *[wire.maximum]u8,
+) !void {
+    const grant = try ring.Grant.init(cmd, seq.*);
+    if (cmd.op == .burst and region == null and !coalesced)
+        return error.BadNegotiation;
+    if (cmd.op == .tail and region == null) return error.BadNegotiation;
+    for (0..grant.count) |i| {
+        const target = if (region) |pages|
+            ring.slot(pages, cmd.id, seq.*)
+        else
+            buf[wire.header + i * wire.batch ..][0..wire.batch];
+        if (cmd.op == .tail) {
+            try readRecord(job.child.out, target[0..wire.tail]);
+        } else try batch(job, target);
+        if (region) |pages| ring.publish(pages, cmd.id, seq.*, @intCast(grant.length));
+        seq.* += 1;
+    }
+    const event = wire.Event{
+        .kind = if (region != null) .published else if (cmd.op == .burst) .burst else .data,
+        .id = cmd.id,
+        .value = grant.first,
+    };
+    // Complete all shared writes before the console doorbell.
+    if (region != null) asm volatile ("dmb sy" ::: .{ .memory = true });
+    try reply(data, event, buf);
+}
+
+fn readRecord(fd: i32, dest: []u8) !void {
+    var used: usize = 0;
+    while (used < dest.len) {
+        var poll = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        if (linux.poll(&poll, 1, 500) != 1) return error.ProducerTimeout;
+        const n = linux.read(fd, dest[used..].ptr, dest.len - used);
+        if (n == 0 or n > dest.len - used) return error.ShortRecord;
+        used += n;
+    }
 }
