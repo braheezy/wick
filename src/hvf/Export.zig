@@ -18,12 +18,15 @@ const max_dirs = 8;
 // Leave two full sets of directory handles worth of slots for demand lookups.
 const reserve = 2 * max_dirs;
 const cache_limit = max_nodes - reserve;
+const reuse_limit = cache_limit + 4;
+const reuse_ns = 100 * std.time.ns_per_us;
 const storage_bytes = @sizeOf(Export) + @sizeOf(Node) * max_nodes + PathPool.storage_bytes;
 const confined: u32 = sdk.O_RESOLVE_BENEATH | sdk.O_NOFOLLOW_ANY |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 
 comptime {
     std.debug.assert(storage_bytes <= 1024 * 1024);
+    std.debug.assert(reuse_limit + max_dirs <= max_nodes);
     std.debug.assert(max_fds <= 256);
     std.debug.assert(bucket_count <= std.math.maxInt(Slot));
     std.debug.assert(std.math.isPowerOfTwo(max_nodes));
@@ -104,6 +107,7 @@ peak: usize = 1,
 counts: [64]u64 = @splat(0),
 attr_ns: u32 = 0,
 entry_ns: u32 = 0,
+reuse: bool = false,
 plus: bool = false,
 prefetched: u64 = 0,
 
@@ -355,6 +359,12 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (node.opens == std.math.maxInt(u32)) return reply.fail(.MFILE);
             if (!self.requireFd(node, reply)) return;
             node.opens += 1;
+            if (profiling) {
+                if (self.profile) |profile| {
+                    var buffer: PathPool.Buffer = undefined;
+                    profile.opened(self.paths.load(node.path, &buffer), node.id);
+                }
+            }
             reply.put(abi.fuse_open_out{ .fh = node.id, .open_flags = abi.FOPEN_DIRECT_IO });
         },
         abi.FUSE_READ, abi.FUSE_READDIR, abi.FUSE_READDIRPLUS => {
@@ -406,9 +416,13 @@ fn lookup(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
     reply.put(entry);
 }
 
-fn entryValidity(self: *const Export) u32 {
-    if (self.live > cache_limit or self.paths.pressured(reserve)) return 0;
-    return self.entry_ns;
+fn entryValidity(self: *const Export, node: *const Node, prefetch: bool) u32 {
+    if (self.paths.pressured(reserve)) return 0;
+    if (self.live <= cache_limit) return self.entry_ns;
+    // Expiry does not guarantee a prompt FORGET. Stop extending demand
+    // lifetimes before the remaining transient slots are needed.
+    if (!self.reuse or prefetch or node.directory or self.live > reuse_limit) return 0;
+    return @min(self.entry_ns, reuse_ns);
 }
 
 fn verify(self: *Export, fd: c_int, relative: []const u8, head: Slot, stat: *c.Stat) !?*Node {
@@ -459,12 +473,14 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     const pressured = self.live >= cache_limit or self.paths.pressured(reserve);
     const arrival = self.begin();
     var resolved: ?*Node = null;
+    var validity_ns: u32 = 0;
     var outcome: ?Profile.Outcome = if (prefetch) .skipped else null;
     defer if (profiling) {
         if (self.profile) |profile| profile.observe(relative, outcome, if (resolved) |node| .{
             .id = node.id,
             .directory = node.directory,
-            .valid_ns = self.entryValidity(),
+            .valid_ns = validity_ns,
+            .short = self.live > cache_limit and validity_ns != 0,
         } else null, arrival.?);
     };
     if (prefetch and pressured) {
@@ -486,10 +502,11 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
         if (node.lookups == std.math.maxInt(u64)) return error.OVERFLOW;
         node.lookups += 1;
         resolved = node;
+        validity_ns = self.entryValidity(node, prefetch);
         if (prefetch) outcome = .granted;
         return .{
             .nodeid = node.id,
-            .entry_valid_nsec = self.entryValidity(),
+            .entry_valid_nsec = validity_ns,
             .attr_valid_nsec = self.attr_ns,
             .attr = attr(node.id, stat),
         };
@@ -516,9 +533,10 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     self.generation += 1;
     self.live += 1;
     self.peak = @max(self.peak, self.live);
+    validity_ns = self.entryValidity(node, prefetch);
     return .{
         .nodeid = node.id,
-        .entry_valid_nsec = self.entryValidity(),
+        .entry_valid_nsec = validity_ns,
         .attr_valid_nsec = self.attr_ns,
         .attr = attr(node.id, stat),
     };
@@ -870,6 +888,20 @@ test "speculative lookups stop at the reserve and refresh existing references" {
     const demand = try share.resolve(root, "extra", false);
     try std.testing.expectEqual(@as(u32, 0), demand.entry_valid_nsec);
     try std.testing.expectEqual(cache_limit + 1, share.live);
+    share.reuse = true;
+    const short = try share.resolve(root, "extra", false);
+    try std.testing.expectEqual(reuse_ns, short.entry_valid_nsec);
+    profile.opened("extra", short.nodeid);
+    profile.opened("extra", short.nodeid);
+    try std.testing.expectEqual(1, profile.first.short_opens);
+    share.forget(short.nodeid, 1);
+    try std.testing.expectEqual(0, profile.first.short_forgets.calls);
+    share.forget(short.nodeid, 1);
+    try std.testing.expectEqual(1, profile.first.short_forgets.calls);
+    _ = try share.resolve(root, "extra", false);
+    try std.testing.expectEqual(1, profile.first.short_repeats);
+    try std.testing.expectEqual(0, share.entryValidity(root, false));
+    try std.testing.expectEqual(0, (try share.resolve(root, "extra", true)).entry_valid_nsec);
     try std.testing.expectEqual(1, profile.first.demanded[@backingInt(Profile.Outcome.skipped)]);
     try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = "" });
     try tmp.dir.rename("replacement", tmp.dir, "1", io);
@@ -1025,7 +1057,7 @@ test "path pressure reserves demand space and a failed insertion returns its nod
     defer tmp.cleanup();
     const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(path);
-    var share = Export{ .entry_ns = std.time.ns_per_ms };
+    var share = Export{ .entry_ns = std.time.ns_per_ms, .reuse = true };
     try share.open(path);
     defer share.deinit();
     try tmp.dir.writeFile(io, .{ .sub_path = "test", .data = "" });
@@ -1043,4 +1075,14 @@ test "path pressure reserves demand space and a failed insertion returns its nod
     const next = try share.testLookup(1, "next");
     try std.testing.expect(next != entry.nodeid);
     try std.testing.expect(share.find(entry.nodeid) == null);
+}
+
+test "short demand validity stops before transient slots and respects disabled caching" {
+    var share = Export{ .reuse = true, .live = reuse_limit };
+    const file = Node{};
+    try std.testing.expectEqual(0, share.entryValidity(&file, false));
+    share.entry_ns = std.time.ns_per_ms;
+    try std.testing.expectEqual(reuse_ns, share.entryValidity(&file, false));
+    share.live += 1;
+    try std.testing.expectEqual(0, share.entryValidity(&file, false));
 }

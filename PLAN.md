@@ -244,3 +244,21 @@ At pressure, 41.4% of demand opens followed a zero-validity file reply and 14.1%
 ### 5l. Test bounded reuse of pressure lookups
 
 Trial a short nonzero entry window for demand-resolved regular files while metadata is under pressure. Measure actual guest reuse, live inode and path peaks, demand failures and FORGET timing. Compare paired guest times and worker signals against 5k across all three sizes. Keep the existing reserve, descriptor ceiling, confinement and stale-ID checks. Exercise concurrent walks and live replacement before considering a default change.
+
+**Decision.** Keep the 5k default. The opt-in `-Dtree-reuse=true` trial requires `-Dtree-entries=true`. It grants at most 100 µs to demand-resolved regular files at 4,081 through 4,084 live nodes. Above that range, or under path pressure, validity remains zero. Speculative admission still stops at 4,080, leaving the same 16 slots for demand. The live count controls eligibility, not how long Linux retains references.
+
+Four alternating pairs of signed ReleaseSafe boots per size compared the same 5k fixture and settings with profiling off. Times are medians of guest warm medians. Signals span all eleven walks. Each cell shows baseline → trial.
+
+| Files | Guest ms | Worker signals | Peak nodes | Peak path blocks |
+| ---: | ---: | ---: | ---: | ---: |
+| 96 | 5.56 → 5.51 | 3,666.5 → 3,666 | 105 → 105 | 104 → 104 |
+| 1,536 | 97.72 → 96.76 | 58,265.5 → 58,261 | 1,665 → 1,665 | 1,664 → 1,664 |
+| 4,608 | 365.81 → 524.39 | 213,611 → 289,919 | 4,083 → 4,087 | 4,082 → 4,086 |
+
+Only the largest tree reached the trial window. It was 43% slower by median and lost every pair. Three profiled pressure boots recorded 37,204 short replies in 30 warm walks. Of these, 37,202 reached a successful OPEN without another lookup and two saw repeat demand. No final FORGET was observed for a short reply before the path sample was replaced or the walk ended. This does not measure its eventual lifetime.
+
+The extra live nodes kept the export above the threshold for normal name validity. All 122,487 warm READDIRPLUS grants saw demand. For 112,947 zero-validity file grants, the final FORGET preceded demand by 470 µs on average. Total demand opens rose from 61,677 in 5k to 175,052, with zero warm lookup errors or dropped samples. The separate two-thread run verified 101,376 visits with peaks of 4,089 nodes, 4,088 path blocks and 128 cached descriptors. The live-edit probe passed for both in-place writes and atomic replacement.
+
+### 5m. Separate refresh validity from admission pressure
+
+Test preserving normal name validity on verified refreshes of already tracked paths while still denying new speculative allocations at the reserve. Keep short demand reuse off for the control and measure its interaction separately. Check whether retained references exhaust transient capacity under changing trees, concurrent walks and live replacement. Compare paired guest time, worker signals, demand opens and failures against 5k before changing defaults.

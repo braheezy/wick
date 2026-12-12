@@ -22,6 +22,7 @@ pub fn main(init: std.process.Init) !void {
             dir.* = .{};
             if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
             if (@import("options").tree_entries) dir.entry_ns = std.time.ns_per_ms;
+            dir.reuse = @import("options").tree_reuse;
             dir.plus = @import("options").tree_plus;
             if (@import("options").tree_profile) {
                 const profile = try gpa.create(Export.Profile);

@@ -211,6 +211,9 @@ pub fn build(b: *std.Build) void {
     }
     const filter = b.option(bool, "tree-filter", "Check cached paths before speculative opens under pressure") orelse plus;
     if (filter and !plus) linux_smoke.dependOn(&b.addFail("tree-filter requires tree-plus").step);
+    const reuse = b.option(bool, "tree-reuse", "Trial 100 us demand file entries under pressure") orelse false;
+    if (reuse and !entries) linux_smoke.dependOn(&b.addFail("tree-reuse requires tree-entries").step);
+    options.addOption(bool, "tree_reuse", reuse);
     options.addOption(bool, "tree_filter", filter);
     options.addOption(bool, "tree_profile", profile);
     options.addOption(bool, "tree_parallel", parallel);

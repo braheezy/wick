@@ -27,6 +27,10 @@ const Demand = struct {
 const Walk = struct {
     demand: [2][std.enums.values(Prior).len]Demand = @splat(@splat(.{})),
     errors: u64 = 0,
+    short_entries: u64 = 0,
+    short_opens: u64 = 0,
+    short_repeats: u64 = 0,
+    short_forgets: Total = .{},
     totals: [std.enums.values(Op).len]Total = @splat(.{}),
     resident: u64 = 0,
     missing: u64 = 0,
@@ -43,6 +47,8 @@ const Sample = struct {
     at: std.Io.Timestamp = .zero,
     valid_ns: u32 = 0,
     forgotten: ?std.Io.Timestamp = null,
+    short: bool = false,
+    opened: bool = false,
 
     fn prior(self: *const Sample, age_ns: u64) Prior {
         if (self.id == 0) return .no_entry;
@@ -80,12 +86,28 @@ fn locate(self: *Profile, path: []const u8) ?*Sample {
     return null;
 }
 
-pub fn forget(self: *Profile, path: []const u8, id: u64) void {
+// Count a successful OPEN once per short reply. Any intervening lookup
+// replaces the sample, so a retry cannot be mistaken for guest reuse.
+pub fn opened(self: *Profile, path: []const u8, id: u64) void {
     const sample = self.locate(path) orelse return;
-    if (sample.id == id) sample.forgotten = std.Io.Clock.awake.now(self.io);
+    if (sample.id != id or !sample.short or sample.opened or sample.forgotten != null) return;
+    sample.opened = true;
+    self.current().short_opens +|= 1;
 }
 
-pub const Reply = struct { id: u64, directory: bool, valid_ns: u32 };
+pub fn forget(self: *Profile, path: []const u8, id: u64) void {
+    const sample = self.locate(path) orelse return;
+    if (sample.id != id or sample.forgotten != null) return;
+    const now = std.Io.Clock.awake.now(self.io);
+    sample.forgotten = now;
+    if (sample.short) {
+        const total = &self.current().short_forgets;
+        total.calls +|= 1;
+        total.ns +|= @intCast(sample.at.durationTo(now).toNanoseconds());
+    }
+}
+
+pub const Reply = struct { id: u64, directory: bool, valid_ns: u32, short: bool = false };
 
 pub fn observe(self: *Profile, path: []const u8, outcome: ?Outcome, reply: ?Reply, start: std.Io.Timestamp) void {
     const walk = self.current();
@@ -96,6 +118,8 @@ pub fn observe(self: *Profile, path: []const u8, outcome: ?Outcome, reply: ?Repl
             walk.errors +|= 1;
             return;
         };
+        if (entry.short) walk.short_entries +|= 1;
+        if (sample.short) walk.short_repeats +|= 1;
         if (sample.outcome) |kind| walk.demanded[@backingInt(kind)] +|= 1;
         const age: u64 = if (sample.id == 0) 0 else @intCast(sample.at.durationTo(start).toNanoseconds());
         const kind: Kind = if (entry.directory) .dir else .file;
@@ -110,6 +134,7 @@ pub fn observe(self: *Profile, path: []const u8, outcome: ?Outcome, reply: ?Repl
     sample.* = .{
         .hash = sample.hash,
         .outcome = outcome,
+        .short = if (reply) |entry| entry.short else false,
         .id = if (reply) |entry| entry.id else 0,
         .valid_ns = if (reply) |entry| entry.valid_ns else 0,
         .at = std.Io.Clock.awake.now(self.io),
@@ -141,6 +166,9 @@ pub fn report(self: *const Profile) void {
             });
         }
         std.log.info("tree demand {s} errors={d}", .{ phase, walk.errors });
+        std.log.info("tree reuse {s} entries={d} opens={d} repeats={d} forgets={d} forget_age_ns={d}", .{
+            phase, walk.short_entries, walk.short_opens, walk.short_repeats, walk.short_forgets.calls, walk.short_forgets.ns,
+        });
         for (std.enums.values(Kind), walk.demand) |kind, totals| {
             for (std.enums.values(Prior), totals) |prior, total| {
                 if (total.calls == 0) continue;
