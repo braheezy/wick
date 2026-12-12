@@ -209,6 +209,9 @@ pub fn build(b: *std.Build) void {
     if (profile and (!tree or parallel or watch)) {
         linux_smoke.dependOn(&b.addFail("tree-profile requires serial tree without tree-watch").step);
     }
+    const filter = b.option(bool, "tree-filter", "Check cached paths before speculative opens under pressure") orelse plus;
+    if (filter and !plus) linux_smoke.dependOn(&b.addFail("tree-filter requires tree-plus").step);
+    options.addOption(bool, "tree_filter", filter);
     options.addOption(bool, "tree_profile", profile);
     options.addOption(bool, "tree_parallel", parallel);
     options.addOption(bool, "tree_plus", plus);

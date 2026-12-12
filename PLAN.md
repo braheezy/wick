@@ -210,3 +210,21 @@ At 96 files, all 1,093 warm identity matches had a resident descriptor and the c
 ### 5j. Reduce speculative opens under pressure
 
 Measure which READDIRPLUS probes fail to produce a usable entry and which lead to another demand lookup. At 4,608 files, demand opens alone took 27.83 ms per warm walk. Test earlier fallback to plain directory entries under metadata pressure against 5i on all three sizes. Track worker signals, opens and guest time together. Preserve confined path resolution, identity checks, the 128-descriptor ceiling and live edits. Keep the current policy unless paired runs show a repeatable improvement.
+
+**Implemented.** Under node or path pressure, check the full cached path before opening a READDIRPLUS candidate. An unrelated path in the same hash bucket used to trigger an open even though no new reference could be granted. Return the name with a zero node ID in that case. A matching path still requires a confined open and identity verification. The filter defaults on for the existing `-Dtree-plus=true` trial. Use `-Dtree-filter=false` for the old behavior. READDIRPLUS itself remains opt-in.
+
+**Apple Silicon measurements.** Six pairs per size alternated the signed ReleaseSafe 5i and filtered probes with profiling off, using the same trees and 1 ms validity settings. Guest times are medians of ten-walk warm medians. Signals cover all eleven walks. Open counts come from two additional profiled pairs per size and cover ten warm walks. Each cell shows baseline → filtered.
+
+| Files | Guest ms | Worker signals | READDIRPLUS opens | Demand opens |
+| ---: | ---: | ---: | ---: | ---: |
+| 96 | 5.625 → 5.626 | 3,669 → 3,668 | 1,040 → 1,040 | 53.5 → 53 |
+| 1,536 | 100.70 → 100.57 | 58,272.5 → 58,267 | 16,640 → 16,640 | 1,135.5 → 1,129.5 |
+| 4,608 | 372.40 → 363.35 | 213,714.5 → 213,650 | 44,480 → 40,790 | 20,554.5 → 20,549 |
+
+The pressure case improved 2.4% by median and won five of six pairs. The losing pair took 405.21 ms filtered versus 367.20 ms baseline. Smaller trees never reached metadata pressure. Directory opens were unchanged at 90, 1,290 and 3,850 respectively. Direct reopens stayed at zero. All runs respected the 128-descriptor limit. The filtered live-edit run verified in-place writes and atomic replacement on the largest fixture.
+
+With `-Dtree-profile=true`, a bounded table of 64-bit path fingerprints counts the first demand lookup after each probe within a walk. These approximate diagnostics never govern file access. Both pressure pairs recorded zero table drops. Each baseline had 5,440 skipped candidates and 3,690 opens without a grant. Every one saw subsequent demand. Filtering skipped all 9,130 before open and preserved all 40,790 grants. About 2,900 grants still saw demand. Counts exclude repeat demand for the same probe, so they do not sum to total demand opens.
+
+### 5k. Explain repeated demand lookups
+
+Measure the timing of first and repeat demand lookups relative to directory grants, validity expiry and FORGET. Separate directory and file traffic. Determine how much of the pressure workload comes from zero-validity demand entries versus expired grants. Keep the existing validity windows and live-edit checks while establishing the baseline.

@@ -305,7 +305,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
     const self: *Export = @ptrCast(@alignCast(context));
     // The serial fixture opens the root once per traversal.
     if (profiling and header.opcode == abi.FUSE_OPENDIR and header.nodeid == 1) {
-        if (self.profile) |profile| profile.roots +|= 1;
+        if (self.profile) |profile| profile.nextWalk();
     }
     if (header.opcode < self.counts.len) self.counts[header.opcode] +|= 1;
     if (header.opcode == abi.FUSE_BATCH_FORGET) {
@@ -424,6 +424,19 @@ fn verify(self: *Export, fd: c_int, relative: []const u8, head: Slot, stat: *c.S
     return null;
 }
 
+// A path miss cannot obtain a new slot under pressure. A hit still needs
+// confined open and identity verification, including after atomic replacement.
+fn hasPath(self: *Export, head: Slot, relative: []const u8) bool {
+    var slot = head;
+    for (0..max_nodes) |_| {
+        if (slot == 0) return false;
+        const node = &self.nodes[slot];
+        if (self.paths.eql(node.path, relative)) return true;
+        slot = node.next;
+    }
+    return false;
+}
+
 fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.fuse_entry_out {
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.INVAL;
     if (std.mem.indexOfAny(u8, name, "/\x00") != null) return error.INVAL;
@@ -438,8 +451,16 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     const bucket_index = bucket(relative);
     const head = &self.buckets[bucket_index];
     const pressured = self.live >= cache_limit or self.paths.pressured(reserve);
-    // Under pressure, skip speculative host I/O for paths with no possible hit.
-    if (prefetch and pressured and head.* == 0) return error.MFILE;
+    var outcome: ?Profile.Outcome = if (prefetch) .skipped else null;
+    defer if (profiling) {
+        if (self.profile) |profile| profile.observe(relative, outcome);
+    };
+    if (prefetch and pressured) {
+        if (head.* == 0) return error.MFILE;
+        const filter = @import("builtin").is_test or @import("options").tree_filter;
+        if (filter and !self.hasPath(head.*, relative)) return error.MFILE;
+    }
+    if (prefetch) outcome = .failed;
     const started = self.begin();
     const fd = c.openat(self.nodes[0].fd, relative.ptr, @bitCast(confined));
     self.end(if (prefetch) .plus_open else .lookup_open, started);
@@ -452,6 +473,7 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
         if (node.fd < 0) keep = self.attach(node, fd);
         if (node.lookups == std.math.maxInt(u64)) return error.OVERFLOW;
         node.lookups += 1;
+        if (prefetch) outcome = .granted;
         return .{
             .nodeid = node.id,
             .entry_valid_nsec = self.entryValidity(),
@@ -476,6 +498,7 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     };
     head.* = @intCast(index);
     keep = self.attach(node, fd);
+    if (prefetch) outcome = .granted;
     self.generation += 1;
     self.live += 1;
     self.peak = @max(self.peak, self.live);
@@ -810,6 +833,18 @@ test "speculative lookups stop at the reserve and refresh existing references" {
         const entry = try share.resolve(root, name, true);
         try std.testing.expectEqual(@as(u32, std.time.ns_per_ms), entry.entry_valid_nsec);
     }
+    var profile = Profile{ .io = io };
+    share.profile = &profile;
+    profile.nextWalk();
+    // Find a new name sharing a bucket with an unrelated cached path.
+    for (0..256) |i| {
+        var buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "collision-{d}", .{i});
+        if (share.buckets[bucket(name)] == 0) continue;
+        try std.testing.expectError(error.MFILE, share.resolve(root, name, true));
+        try std.testing.expectEqual(0, profile.first.totals[@backingInt(Profile.Op.plus_open)].calls);
+        break;
+    } else return error.NoCollision;
     const refresh = try share.resolve(root, "1", true);
     try std.testing.expectEqual(@as(u64, 2), share.find(refresh.nodeid).?.lookups);
     try tmp.dir.writeFile(io, .{ .sub_path = "extra", .data = "" });
@@ -818,6 +853,16 @@ test "speculative lookups stop at the reserve and refresh existing references" {
     const demand = try share.resolve(root, "extra", false);
     try std.testing.expectEqual(@as(u32, 0), demand.entry_valid_nsec);
     try std.testing.expectEqual(cache_limit + 1, share.live);
+    try std.testing.expectEqual(1, profile.first.demanded[@backingInt(Profile.Outcome.skipped)]);
+    try tmp.dir.writeFile(io, .{ .sub_path = "replacement", .data = "" });
+    try tmp.dir.rename("replacement", tmp.dir, "1", io);
+    try std.testing.expectError(error.MFILE, share.resolve(root, "1", true));
+    const replacement = try share.resolve(root, "1", false);
+    try std.testing.expect(replacement.nodeid != refresh.nodeid);
+    try std.testing.expectEqual(1, profile.first.demanded[@backingInt(Profile.Outcome.failed)]);
+    profile.nextWalk();
+    _ = try share.resolve(root, "1", false);
+    try std.testing.expectEqual(0, profile.warm.demanded[@backingInt(Profile.Outcome.failed)]);
     reset(&share);
     try std.testing.expectEqual(@as(usize, 1), share.live);
 }
