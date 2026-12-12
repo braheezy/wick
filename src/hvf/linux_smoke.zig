@@ -3,13 +3,21 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
+    const policy = if (args.len == expected + 1)
+        std.meta.stringToEnum(@import("wick").Bulk.Policy, args[expected])
+    else
+        null;
     if (cache_enabled and args.len == expected + 1 and
-        (std.mem.eql(u8, args[expected], "overlap") or
+        (policy != null or std.mem.eql(u8, args[expected], "overlap") or
             std.meta.stringToEnum(@import("wick").Port, args[expected]) != null))
     {
         if (@import("options").tree_watch or @import("options").fail_start)
             return error.ConflictingProbeModes;
         trial.port = std.meta.stringToEnum(@import("wick").Port, args[expected]);
+        if (policy) |value| {
+            trial.policy = value;
+            trial.port = .ring;
+        }
         trial.overlap = trial.port == null;
         if (net_enabled and (trial.overlap or trial.port == .separate or balloon_enabled))
             return error.ConflictingProbeModes;
@@ -148,6 +156,7 @@ fn syncDisk(disk: []u8) !void {
 
 const Trial = struct {
     persistent: bool = false,
+    policy: @import("wick").Bulk.Policy = .baseline,
     port: ?@import("wick").Port = null,
     overlap: bool = false,
     reset_overlap: bool = false,
@@ -237,7 +246,7 @@ fn bootGuest(
         server.persistent = trial.persistent;
         devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm };
         if (trial.port) |port| {
-            bulk = .{ .port = port };
+            bulk = .{ .port = port, .policy = trial.policy };
             devices.session.bulk = &bulk;
             if (port == .ring) {
                 const ring = @import("wick").ring;
@@ -419,7 +428,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 }
                 try devices.control.respond(bytes);
                 try vm.setInterrupt(35, devices.control.transport.interruptAsserted());
-                // Abandon a four-slot grant with the other reader stalled.
+                // Abandon a live grant with the other reader stalled.
                 if (devices.trial.reset_overlap) {
                     if (devices.session.grant) |grant| {
                         if (grant.first == 4) {

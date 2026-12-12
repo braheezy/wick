@@ -686,3 +686,41 @@ Medians across boots except cancellation, which uses nearest ranks over 104 requ
 ### 6a. Bound control latency while recovering isolated throughput
 
 Separate mapping, copy and scheduling costs with matched isolated and mixed runs. Measure grant wait, dispatch and verified completion individually. Compare bounded grant sizes and priority for pending control work. Preserve mapping isolation, backpressure and reset safety. Require repeatable gains across runs and report CPU, throughput, UDP latency, cache progress and cancellation tails before changing defaults.
+
+**Implemented.** Use the 5z command with `-Dbulk-policy=all -Dbulk-rounds=6` in place of the previous round count. Repeat without `-Dwick-net=true` for isolated output. Use `-Dbulk-policy=adaptive -Dbulk-rounds=26` for a longer two-way comparison. The policy suites require a negotiated ring. The default port comparison still permits console fallback.
+
+All modes use the same signed guest, slot geometry and verification. The baseline transfers four slots (64 KiB). `ring16` always grants one. `priority` retains the final framed 16 KiB in the existing host window while the cancellation is dispatched and verified. It drains that window before issuing new credit. `adaptive` combines priority with single-slot grants while the peer has undrained output. It resumes four-slot grants after the peer retires. `large_reads` changes only the synthetic client's receive limit, preserving byte verification. Run the 5z recovery command with `adaptive` as the final argument to interrupt a narrow grant.
+
+**Attribution.** The guest times UIO discovery, validation and mapping and reports once after the timed exchange. This interval is inside the host offer round trip. Snapshot time totals descriptor validation and copying on the owner thread. It excludes Linux pipe reads into UIO, socket framing and client verification. Cancellation starts at the same injected arrival as 5z. Grant wait ends after the reply snapshot, dispatch ends when the owner takes the kill command from the worker, and verification ends after guest exit and client wait checks. The benchmark rejects samples whose three phases do not sum to total latency. Each mode reaches the same byte boundary, with arrival earlier in the stream for wider grants. The replay models one in-flight grant. Real API arrivals may have a different distribution.
+
+**ReleaseSafe on Apple Silicon.** Six matched rounds per workload, 12 boots and 24 cancellations per policy. Columns show median delivery and host CPU per boot. UDP is median mean echo time. The two mixed cancellation columns use nearest ranks, so p99 here is the largest observation.
+
+| Policy | Isolated MiB/s | CPU ms | Mixed MiB/s | CPU ms | Checks/s | UDP µs | p95 µs | p99 µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ring | 510.8 | 42.0 | 212.2 | 88.2 | 424.4 | 22.7 | 1569 | 1574 |
+| Ring 16 KiB | 290.5 | 69.1 | 186.3 | 101.5 | 372.6 | 23.7 | 541 | 1499 |
+| Priority | 508.4 | 42.5 | 224.3 | 85.0 | 448.5 | 23.4 | 1822 | 2118 |
+| Large reads | 550.4 | 39.2 | 224.6 | 84.8 | 449.2 | 23.1 | 1440 | 1614 |
+| Adaptive | 540.7 | 40.1 | 214.1 | 89.3 | 428.3 | 23.7 | 567 | 665 |
+
+The isolated baseline spent 140 µs setting up UIO and 434 µs on host snapshots per 16 MiB. Together these account for under 2% of the median replay interval. The 306 MiB/s result from 5z did not reproduce. The current baseline recovered much of the gap to 5y's 573 MiB/s without changing the mapping. The data leaves the earlier slowdown unexplained. Fixed small grants add substantial CPU cost, and moving just the last client drain behind cancellation leaves the wide grant wait intact.
+
+**Longer mixed comparison.** 26 rounds, 52 boots and 104 cancellations per policy. Adaptive reduced p95 by 39% and p99 by 29% at a 6% throughput cost. The slowest six adaptive samples split evenly between grant wait and verification as the largest component. Dispatch stayed below 14 µs in all six.
+
+| Metric | Ring | Adaptive |
+| --- | ---: | ---: |
+| MiB/s | 229.8 | 216.1 |
+| Host CPU ms | 83.5 | 88.5 |
+| Cache checks/s | 459.6 | 432.1 |
+| Mean UDP µs | 24.5 | 24.4 |
+| Median grant wait µs | 363.0 | 17.0 |
+| Median dispatch µs | 52.0 | 8.8 |
+| Median verification µs | 271.7 | 91.1 |
+| Cancellation p95 µs | 1795 | 1087 |
+| Cancellation p99 µs | 2373 | 1680 |
+
+**Decision.** Keep adaptive scheduling opt-in. Cancellation improved in both mixed comparisons. The throughput and CPU gains from the shorter isolated run need independent confirmation. Small grants bound bytes in flight. They cannot bound time spent waiting for a producer.
+
+### 6b. Service control requests during a blocked output grant
+
+Allow PID 1 to handle cancellation while waiting on a producer. Exercise partial stdout and stderr records, a producer that pauses mid-grant, peer disconnect, cancellation of either generation and reset before publication. Bound pending data and work per wakeup, retain snapshot ownership and reject stale completions. Vary request arrival across each grant and report worst-case stalls alongside 6a's matched isolated and mixed metrics.

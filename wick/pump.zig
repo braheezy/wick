@@ -40,7 +40,8 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
     if (initial.op == .ring) return error.MissingOffer;
     try rawOutput(fd);
     var buf: [wire.maximum]u8 = undefined;
-    const region = if (initial.op == .offer) try negotiate(fd, &initial, &buf) else null;
+    var map_ns: i96 = 0;
+    const region = if (initial.op == .offer) try negotiate(fd, &initial, &buf, &map_ns) else null;
     defer if (region) |pages| {
         if (linux.munmap(pages, ring.size) != 0) std.process.exit(54);
     };
@@ -72,6 +73,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         }
         if (cmd.op == .done) {
             if (jobs[0].id != 0 or jobs[1].id != 0) return error.ActiveChildren;
+            if (region != null) try reportMapping(map_ns);
             return;
         }
         const index = cmd.id % 2;
@@ -128,9 +130,26 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
     return error.CommandLimit;
 }
 
-fn negotiate(fd: i32, cmd: *wire.Command, buf: *[wire.maximum]u8) !?*ring.Region {
+// Report once after the timed exchange, outside the offer round trip.
+fn reportMapping(ns: i96) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const log = try std.Io.Dir.cwd().openFile(io, "/dev/kmsg", .{ .mode = .write_only });
+    defer log.close(io);
+    var buf: [64]u8 = undefined;
+    try log.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "wick map_ns={d}\n", .{ns}));
+}
+
+fn negotiate(
+    fd: i32,
+    cmd: *wire.Command,
+    buf: *[wire.maximum]u8,
+    map_ns: *i96,
+) !?*ring.Region {
     if (cmd.id != ring.layout_id) return error.BadLayout;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const start = std.Io.Clock.awake.now(io);
     const region = try @import("uio.zig").map();
+    map_ns.* = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
     errdefer if (region) |pages| {
         if (linux.munmap(pages, ring.size) != 0) std.process.exit(52);
     };

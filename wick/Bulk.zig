@@ -7,6 +7,12 @@ const wire = @import("binary.zig");
 const Self = @This();
 
 port: wire.Port,
+policy: Policy = .baseline,
+snapshot_ns: i96 = 0,
+offer_ns: i96 = 0,
+published: std.Io.Timestamp = .zero,
+dispatched: std.Io.Timestamp = .zero,
+
 receiver: wire.Receiver = .{},
 clients: [2]?Server = .{ null, null },
 pending: wire.Command = .{ .op = .done, .id = 0 },
@@ -19,6 +25,8 @@ cancellation: ?struct { target: u32, arrived: std.Io.Timestamp } = null,
 cancel_ns: i96 = 0,
 cancellations: [2]i96 = @splat(0),
 first_ns: i96 = 0,
+
+pub const Policy = enum { baseline, ring16, priority, large_reads, adaptive };
 
 pub fn deinit(self: *Self) void {
     for (&self.clients) |*client| {
@@ -131,7 +139,8 @@ const Window = struct {
             if (self.sent == self.consumed) return error.ShortDelivery;
             while (self.consumed < self.sent) {
                 // Deliberately split reads across record boundaries.
-                const size = @min(3071, self.sent - self.consumed);
+                const limit: usize = if (owner.policy == .large_reads) received.len else 3071;
+                const size = @min(limit, self.sent - self.consumed);
                 const rest = received[self.consumed..];
                 const n = c.recv(server.peers[1], rest.ptr, size, c.MSG_DONTWAIT);
                 if (n <= 0) return error.ShortDelivery;
@@ -168,7 +177,9 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
         const event = try wire.Event.decode(self.receiver.bytes[0..wire.header]);
         if (event.id != self.pending.id) return error.StaleGeneration;
         if (self.pending.op == .offer) {
+            self.offer_ns = self.started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
             self.port = try selectPort(event);
+            if (self.port != .ring) self.policy = .baseline;
             std.log.info("Wick negotiated {s}", .{@tagName(self.port)});
             self.pending = try self.start(base, 1);
             return self.pending.encode(out);
@@ -191,10 +202,26 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
         }
         if (self.pending.op == .grant and (self.port == .coalesced or self.port == .ring)) {
             const fast: u32 = if (self.round == 0) 2 else 3;
-            if (self.round < 2 and self.pending.id == fast) self.pending.op = .burst;
+            if (self.wideCredit(fast)) self.pending.op = .burst;
         }
     }
     return self.pending.encode(out);
+}
+
+fn wideCredit(self: *const Self, fast: u32) bool {
+    if (self.round >= 2 or self.pending.id != fast) return false;
+    const peer = 1 - fast % 2;
+    return switch (self.policy) {
+        .ring16 => false,
+        .adaptive => self.clients[peer] == null or self.windows[peer].state != .buffered,
+        else => true,
+    };
+}
+
+fn deferDrain(self: *const Self, window: *const Window, mixed: bool) bool {
+    if (self.policy != .priority and self.policy != .adaptive) return false;
+    return self.cancellation != null and
+        window.sequence + 1 == cancelAt(mixed);
 }
 
 fn advance(
@@ -227,8 +254,11 @@ fn advance(
             if (event.id == slow) {
                 try window.stall(server);
             } else {
-                try window.drain(server, io, self);
-                if (window.sequence == cancelAt(base.network)) {
+                // Keep the final framed batch in its existing host window until
+                // cancellation completes. No further credit can reuse it.
+                const deferred = self.deferDrain(window, base.network);
+                if (!deferred) try window.drain(server, io, self);
+                if (deferred or window.sequence == cancelAt(base.network)) {
                     if (self.round == 1) try self.disconnect(slow);
                     const request = self.cancellation orelse return error.MissedArrival;
                     if (request.target != slow) return error.StaleGeneration;
@@ -254,7 +284,18 @@ fn advance(
             try self.finish(slow, 137);
             const request = self.cancellation orelse return error.MissedArrival;
             self.cancellation = null;
-            const elapsed = request.arrived.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+            const end = std.Io.Clock.awake.now(io);
+            const elapsed = request.arrived.durationTo(end).toNanoseconds();
+            std.log.info("bulk grant_ns={d} dispatch_ns={d} verify_ns={d}", .{
+                request.arrived.durationTo(self.published).toNanoseconds(),
+                self.published.durationTo(self.dispatched).toNanoseconds(),
+                self.dispatched.durationTo(end).toNanoseconds(),
+            });
+            if (self.policy == .priority or self.policy == .adaptive) {
+                const peer = &self.windows[fast % 2];
+                if (peer.state != .buffered) return error.MissingDeferredBatch;
+                try peer.drain(try self.lookup(fast), io, self);
+            }
             self.cancel_ns = @max(self.cancel_ns, elapsed);
             self.cancellations[self.round] = elapsed;
             return self.windows[fast % 2].credit(fast);
@@ -276,6 +317,7 @@ fn advance(
             std.log.info("bulk cancellations_ns={d},{d}", .{
                 self.cancellations[0], self.cancellations[1],
             });
+            std.log.info("bulk offer_ns={d} snapshot_ns={d}", .{ self.offer_ns, self.snapshot_ns });
             const delivered = 2 * wire.batches * wire.batch;
             std.log.info("bulk port={s} bytes={d} ns={d} cpu_ns={d} first_ns={d} cancel_ns={d}", .{
                 @tagName(self.port), delivered, ns, cpu_ns, self.first_ns, self.cancel_ns,
@@ -434,4 +476,35 @@ pub fn requestCancellation(self: *Self, now: std.Io.Timestamp) void {
     std.debug.assert(self.cancellation == null and self.round < 2);
     const target: u32 = if (self.round == 0) 1 else 4;
     self.cancellation = .{ .target = target, .arrived = now };
+}
+
+test "priority holds the last batch until cancellation while narrow credit stays single" {
+    var bulk = Self{ .port = .ring, .policy = .ring16, .pending = .{ .op = .grant, .id = 2 } };
+    try std.testing.expect(!bulk.wideCredit(2));
+    bulk.policy = .priority;
+    try std.testing.expect(bulk.wideCredit(2));
+    const window = &bulk.windows[0];
+    window.sequence = cancelAt(false) - 1;
+    try std.testing.expect(!bulk.deferDrain(window, false));
+    bulk.requestCancellation(.zero);
+    try std.testing.expect(bulk.deferDrain(window, false));
+    try std.testing.expect(!bulk.deferDrain(window, true));
+    window.state = .buffered;
+    try std.testing.expectError(error.NoCredit, window.credit(2));
+}
+
+test "adaptive grants widen after the stalled peer is retired" {
+    var bulk = Self{ .port = .ring, .policy = .adaptive };
+    for ([_]u32{ 2, 3 }, 0..) |fast, round| {
+        bulk.round = @intCast(round);
+        bulk.pending = .{ .op = .grant, .id = fast };
+        const peer = 1 - fast % 2;
+        bulk.clients[peer] = .{ .listener = -1 };
+        bulk.windows[peer].state = .buffered;
+        try std.testing.expect(!bulk.wideCredit(fast));
+        bulk.clients[peer] = null;
+        try std.testing.expect(bulk.wideCredit(fast));
+    }
+    bulk.round = 2;
+    try std.testing.expect(!bulk.wideCredit(3));
 }

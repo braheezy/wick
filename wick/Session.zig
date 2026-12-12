@@ -98,6 +98,7 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.count = 0;
     const bytes = self.response[0..try self.result];
     if (self.bulk) |bulk| {
+        if (bulk.pending.op == .kill) bulk.dispatched = std.Io.Clock.awake.now(self.io);
         bulk.receiver.used = 0;
         self.arrival_armed = bulk.armArrival(self.server.network);
         if (bulk.port == .ring) {
@@ -200,8 +201,13 @@ fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
         const wire = @import("binary.zig");
         const event = try wire.Event.decode(bulk.receiver.bytes[0..wire.header]);
         const pages = self.region orelse return error.NoRegion;
+        const snapshot_start = std.Io.Clock.awake.now(self.io);
         try grant.snapshot(pages, event, bulk.receiver.bytes[wire.header..]);
+        bulk.snapshot_ns += snapshot_start.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds();
         self.grant = null;
+    }
+    if (bulk.cancellation != null and bulk.pending.op != .kill) {
+        bulk.published = std.Io.Clock.awake.now(self.io);
     }
     self.phase = .pending;
     self.submit.set(self.io);

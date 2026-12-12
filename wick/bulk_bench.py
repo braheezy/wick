@@ -33,6 +33,9 @@ def workload(log, boot, elapsed, mmio, mixed):
     return result
 
 
+POLICIES = ("ring", "ring16", "priority", "large_reads", "adaptive")
+
+
 def replay(probe, seed, kernel, root, port, mixed):
     child = subprocess.run([probe, root, seed, kernel, port], timeout=60, text=True,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -44,11 +47,13 @@ def replay(probe, seed, kernel, root, port, mixed):
         raise RuntimeError("missing clean shutdown")
     for boot, log in enumerate(boots[:2]):
         actual = port
-        if port == "ring":
+        if port in POLICIES:
             choices = re.findall(r"Wick negotiated (ring|coalesced)\b", log)
             if len(choices) != 1:
                 raise RuntimeError("missing or duplicate transport negotiation")
             actual = choices[0]
+            if port != "ring" and actual != "ring":
+                raise RuntimeError("policy requires UIO")
         sample = re.findall(
             rf"bulk port={actual} bytes=(\d+) ns=(\d+) cpu_ns=(\d+) first_ns=(\d+) cancel_ns=(\d+)",
             log)
@@ -70,7 +75,22 @@ def replay(probe, seed, kernel, root, port, mixed):
             raise RuntimeError("exit counters do not balance")
         if size != 16 * 2**20 or min(ns, cpu, first, cancel, exits, ram) <= 0:
             raise RuntimeError("invalid delivery measurement")
-        yield dict(cancellations_us=[x / 1000 for x in latency], mmio=mmio,
+        phases = re.findall(r"bulk grant_ns=(\d+) dispatch_ns=(\d+) verify_ns=(\d+)", log)
+        timing = re.findall(r"bulk offer_ns=(\d+) snapshot_ns=(\d+)", log)
+        if len(phases) != 2 or len(timing) != 1:
+            raise RuntimeError("missing phase timings")
+        phases = [list(map(int, row)) for row in phases]
+        if list(map(sum, phases)) != latency:
+            raise RuntimeError("cancellation phases do not balance")
+        offer, snapshot = map(int, timing[0])
+        maps = re.findall(r"wick map_ns=(\d+)", log)
+        if len(maps) != int(actual == "ring"):
+            raise RuntimeError("unexpected mapping count")
+        mapping = int(maps[0]) if maps else 0
+        if actual == "ring" and min(mapping, offer, snapshot) <= 0:
+            raise RuntimeError("missing ring timing")
+        yield dict(map_us=mapping / 1000, offer_us=offer / 1000, snapshot_us=snapshot / 1000,
+                   phases_ns=phases, cancellations_us=[x / 1000 for x in latency], mmio=mmio,
                    progress=int(progress[0]), port=port, selected=actual, boot=boot,
                    mib_s=size * 1e9 / ns / 2**20, first_us=first / 1000,
                    cancel_us=cancel / 1000, shutdown_us=int(shutdown[0]) / 1000,
@@ -78,13 +98,19 @@ def replay(probe, seed, kernel, root, port, mixed):
                    **workload(log, boot, ns, mmio, mixed))
 
 
-def main(probe, seed, kind, rounds, kernel):
+def main(probe, seed, kind, suite, rounds, kernel):
     probe, seed, kernel = map(Path, (probe, seed, kernel))
     mixed = kind == "mixed"
     if kind not in ("mixed", "bulk") or not 1 <= int(rounds) <= 64:
         raise ValueError("expected bulk or mixed and 1 to 64 rounds")
     original = seed_hash(seed)
     modes = ("shared", "coalesced", "ring") + (() if mixed else ("separate",))
+    if suite == "all":
+        modes = POLICIES
+    elif suite == "adaptive":
+        modes = ("ring", "adaptive")
+    elif suite != "ports":
+        raise ValueError("unknown suite")
     rows = []
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
@@ -105,8 +131,10 @@ def main(probe, seed, kind, rounds, kernel):
         selected = {row["selected"] for row in group}
         if len(selected) != 1:
             raise RuntimeError("transport changed between boots")
-        metrics = group[0].keys() - {"port", "selected", "boot", "mmio", "cancellations_us"}
+        metrics = group[0].keys() - {"port", "selected", "boot", "mmio", "cancellations_us", "phases_ns"}
         values = {k: median(r[k] for r in group) for k in sorted(metrics)}
+        for i, name in enumerate(("grant", "dispatch", "verify")):
+            values[name + "_us"] = median(p[i] for r in group for p in r["phases_ns"]) / 1000
         samples = sorted(x for row in group for x in row["cancellations_us"])
         print(json.dumps(dict(requested=mode, port=selected.pop(), medians=values,
                               cancel_samples=len(samples),
