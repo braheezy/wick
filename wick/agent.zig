@@ -42,6 +42,10 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
     if (cache) try prepareCache();
     for (0..protocol.runs_max + 1) |index| {
         const size = linux.read(fd, &frame, frame.len);
+        if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "2 ")) {
+            if (!cache or balloon or network) return error.UnsupportedSession;
+            return @import("supervisor.zig").serve(fd, frame[0..size]);
+        }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
         if (index == protocol.runs_max) return error.RunLimit;
         if (size > frame.len) return error.ReadRequest;
@@ -71,70 +75,20 @@ fn prepareCache() !void {
 }
 
 fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
-    const mounted = mode != .RUN;
-    const volume = mode.volume();
-    if (volume and !cache) return error.NoCache;
-    var output: [2]i32 = undefined;
-    var diagnostic: [2]i32 = undefined;
-    if (linux.pipe2(&output, .{}) != 0) return error.PipeFailed;
-    defer close(output[0]);
-    if (linux.pipe2(&diagnostic, .{}) != 0) {
-        close(output[1]);
-        return error.PipeFailed;
-    }
-    defer close(diagnostic[0]);
+    const child = try spawn(fd, mode, cache, false);
+    const pid = child.pid;
+    defer close(child.out);
+    defer close(child.err);
     const io = std.Io.Threaded.global_single_threaded.io();
-    const started = std.Io.Clock.awake.now(io);
-    // Linux 6.8 arm64 clone(2), with a private address space and SIGCHLD.
-    // Only the local-service client uses the dedicated probe VM's eth0.
-    const network_flags: u32 = if (mode.host()) 0 else linux.CLONE.NEWNET;
-    const flags = linux.CLONE.NEWPID | linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
-        linux.CLONE.NEWIPC | network_flags | @as(u32, @backingInt(linux.SIG.CHLD));
-    const pid = linux.syscall5(.clone, flags, 0, 0, 0, 0);
-    if (pid > std.math.maxInt(i32)) {
-        close(output[1]);
-        close(diagnostic[1]);
-        return error.CloneFailed;
-    }
-    if (pid == 0) {
-        close(fd);
-        close(output[0]);
-        close(diagnostic[0]);
-        close(0);
-        if (linux.dup3(output[1], 1, 0) != 1) std.process.exit(32);
-        if (linux.dup3(diagnostic[1], 2, 0) != 2) std.process.exit(33);
-        close(output[1]);
-        close(diagnostic[1]);
-        // Linux 6.8 include/uapi/linux/mount.h. Only this child owns the
-        // mount. All exit paths release its namespace, including exec failure.
-        if (mounted) {
-            if (linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0) != 0) std.process.exit(37);
-            const ro = linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
-            if (linux.mount("wisp", "/image/src", "virtiofs", ro, 0) != 0) std.process.exit(38);
-        }
-        if (volume and linux.mount("/mnt/wick-build", "/image/cache", null, linux.MS.BIND, 0) != 0)
-            std.process.exit(39);
-        if (mode.connected()) {
-            @import("network.zig").configure(mode) catch std.process.exit(40);
-        }
-        if (linux.chroot("/image") != 0 or linux.chdir("/") != 0) std.process.exit(34);
-        if (linux.setgid(65534) != 0 or linux.setuid(65534) != 0) std.process.exit(35);
-        const argv: [*:null]const ?[*:0]const u8 = if (mounted) &.{ "/fixture", @tagName(mode) } else &.{"/fixture"};
-        const program = if (mode == .BAD or mode == .ERR) "/missing" else "/fixture";
-        if (linux.execve(program, argv, &.{}) != 0) std.process.exit(36);
-        unreachable;
-    }
-    close(output[1]);
-    close(diagnostic[1]);
-    if (mounted) metrics(io, output[0], started, mode) catch |err| {
+    if (mode != .RUN) metrics(io, child.out, child.started, mode) catch |err| {
         var failed: i32 = 0;
         _ = linux.wait4(@intCast(pid), &failed, 0, null);
         return err;
     };
     var status: i32 = 0;
-    if (linux.wait4(@intCast(pid), &status, 0, null) != pid) return error.WaitFailed;
-    try forward(fd, .{ .source = output[0], .stream = 'O', .id = id });
-    try forward(fd, .{ .source = diagnostic[0], .stream = 'E', .id = id });
+    if (linux.wait4(pid, &status, 0, null) != @as(usize, @intCast(pid))) return error.WaitFailed;
+    try forward(fd, .{ .source = child.out, .stream = 'O', .id = id });
+    try forward(fd, .{ .source = child.err, .stream = 'E', .id = id });
     var buffer: [32]u8 = undefined;
     const code = if (status & 127 == 0) status >> 8 else 128 + (status & 127);
     const line = try std.fmt.bufPrint(&buffer, "1 X {c} {d}\n", .{ id, code });
@@ -176,4 +130,67 @@ fn metrics(io: std.Io, pipe: i32, started: std.Io.Timestamp, mode: Mode) !void {
             break;
         } else return error.LineTooLong;
     }
+}
+
+pub const Child = struct { pid: i32, out: i32, err: i32, started: std.Io.Timestamp };
+
+pub fn spawn(fd: i32, mode: Mode, cache: bool, hold: bool) !Child {
+    const mounted = mode != .RUN;
+    const volume = mode.volume();
+    if (volume and !cache) return error.NoCache;
+    var output: [2]i32 = undefined;
+    var diagnostic: [2]i32 = undefined;
+    if (linux.pipe2(&output, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
+    errdefer close(output[0]);
+    if (linux.pipe2(&diagnostic, .{ .CLOEXEC = true }) != 0) {
+        close(output[1]);
+        return error.PipeFailed;
+    }
+    errdefer close(diagnostic[0]);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const started = std.Io.Clock.awake.now(io);
+    // Linux 6.8 arm64 clone(2), with a private address space and SIGCHLD.
+    // Only the local-service client uses the dedicated probe VM's eth0.
+    const network_flags: u32 = if (mode.host()) 0 else linux.CLONE.NEWNET;
+    const flags = linux.CLONE.NEWPID | linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
+        linux.CLONE.NEWIPC | network_flags | @as(u32, @backingInt(linux.SIG.CHLD));
+    const pid = linux.syscall5(.clone, flags, 0, 0, 0, 0);
+    if (pid > std.math.maxInt(i32)) {
+        close(output[1]);
+        close(diagnostic[1]);
+        return error.CloneFailed;
+    }
+    if (pid == 0) {
+        close(fd);
+        close(output[0]);
+        close(diagnostic[0]);
+        close(0);
+        if (linux.dup3(output[1], 1, 0) != 1) std.process.exit(32);
+        if (linux.dup3(diagnostic[1], 2, 0) != 2) std.process.exit(33);
+        close(output[1]);
+        close(diagnostic[1]);
+        // Linux 6.8 include/uapi/linux/mount.h. Only this child owns the
+        // mount. All exit paths release its namespace, including exec failure.
+        if (mounted) {
+            if (linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0) != 0) std.process.exit(37);
+            const ro = linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+            if (linux.mount("wisp", "/image/src", "virtiofs", ro, 0) != 0) std.process.exit(38);
+        }
+        if (volume and linux.mount("/mnt/wick-build", "/image/cache", null, linux.MS.BIND, 0) != 0)
+            std.process.exit(39);
+        if (mode.connected()) {
+            @import("network.zig").configure(mode) catch std.process.exit(40);
+        }
+        if (linux.chroot("/image") != 0 or linux.chdir("/") != 0) std.process.exit(34);
+        if (linux.setgid(65534) != 0 or linux.setuid(65534) != 0) std.process.exit(35);
+        const argv: [*:null]const ?[*:0]const u8 = if (hold)
+            &.{ "/fixture", "HOLD" }
+        else if (mounted) &.{ "/fixture", @tagName(mode) } else &.{"/fixture"};
+        const program = if (mode == .BAD or mode == .ERR) "/missing" else "/fixture";
+        if (linux.execve(program, argv, &.{}) != 0) std.process.exit(36);
+        unreachable;
+    }
+    close(output[1]);
+    close(diagnostic[1]);
+    return .{ .pid = @intCast(pid), .out = output[0], .err = diagnostic[0], .started = started };
 }

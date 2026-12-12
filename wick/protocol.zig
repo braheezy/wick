@@ -71,3 +71,72 @@ test "Wick v1 operations round trip with fixed framing" {
         try std.testing.expectError(error.InvalidRequest, Request.decode(bad));
     }
 }
+
+// Wick v2. One command grants one event. Eight hex digits identify a job
+// across slot reuse. Zero is reserved for session-wide messages.
+pub const Frame = struct {
+    pub const done = "2 D 00000000\n";
+    op: enum(u8) {
+        hold = 'H',
+        build = 'B',
+        cancel = 'K',
+        next = 'N',
+        stop = 'S',
+        tick = 'T',
+        busy = 'F',
+        started = 'A',
+        stdout = 'O',
+        stderr = 'E',
+        exit = 'X',
+        drained = 'Z',
+        done = 'D',
+    },
+    id: u32 = 0,
+    data: []const u8 = "",
+
+    pub fn decode(line: []const u8) !Frame {
+        if (line.len < 12 or line.len > 31 or !std.mem.startsWith(u8, line, "2 ") or
+            line[3] != ' ') return error.BadFrame;
+        const op = std.enums.fromInt(@FieldType(Frame, "op"), line[2]) orelse return error.BadFrame;
+        for (line[4..12]) |c| if (!std.ascii.isHex(c)) return error.BadFrame;
+        const id = try std.fmt.parseInt(u32, line[4..12], 16);
+        const global = op == .done or op == .tick or op == .next or op == .stop or op == .drained;
+        if (global != (id == 0)) return error.BadFrame;
+        const payload = op == .stdout or op == .stderr or op == .exit;
+        if (!payload and line.len != 12) return error.BadFrame;
+        if (payload and (line.len < 14 or line[12] != ' ')) return error.BadFrame;
+        const data = if (payload) line[13..] else "";
+        for (data) |byte| if (!std.ascii.isPrint(byte)) return error.BadFrame;
+        if (op == .exit) {
+            for (data) |byte| if (!std.ascii.isDigit(byte)) return error.BadFrame;
+            _ = try std.fmt.parseInt(u8, data, 10);
+        }
+        return .{ .op = op, .id = id, .data = data };
+    }
+
+    pub fn encode(self: Frame, out: []u8) !usize {
+        const text = try std.fmt.bufPrint(out, "2 {c} {x:0>8}{s}{s}\n", .{
+            @backingInt(self.op), self.id, if (self.data.len == 0) "" else " ", self.data,
+        });
+        _ = try decode(text[0 .. text.len - 1]);
+        return text.len;
+    }
+};
+
+test "v2 correlates generations and bounds payloads" {
+    var buf: [32]u8 = undefined;
+    const frame = Frame{ .op = .stdout, .id = 0xf00d1234, .data = "hello" };
+    const n = try frame.encode(&buf);
+    try std.testing.expectEqualStrings("2 O f00d1234 hello\n", buf[0..n]);
+    try std.testing.expectEqual(frame.id, (try Frame.decode(buf[0 .. n - 1])).id);
+    for ([_][]const u8{
+        "2 K 00000000",
+        "2 S 00000001",
+        "2 A 0000000g",
+        "2 K 00000001 x",
+        "2 X 00000001 256",
+        "2 E 00000001 a\nb",
+    }) |line| {
+        if (Frame.decode(line)) |_| return error.AcceptedInvalidFrame else |_| {}
+    }
+}

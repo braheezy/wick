@@ -9,6 +9,7 @@ const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
 
 listener: i32,
+job_id: ?u32 = null,
 cancel: i32 = -1,
 persistent: bool = false,
 path: [108:0]u8 = @splat(0),
@@ -181,8 +182,8 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
         var result: [128]u8 = undefined;
         const body = try std.fmt.bufPrint(
             &result,
-            "{{\"Id\":\"{s}{c}\",\"Warnings\":[]}}",
-            .{ prefix, next },
+            "{{\"Id\":\"{d:0>64}\",\"Warnings\":[]}}",
+            .{self.job_id orelse (next - '0')},
         );
         try respond(fd, "201 Created", body);
         self.plan = plan;
@@ -194,7 +195,8 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
     }
 
     var buffer: [128]u8 = undefined;
-    const base = try std.fmt.bufPrint(&buffer, "/containers/{s}{c}", .{ prefix, self.number });
+    const id = self.job_id orelse (self.number - '0');
+    const base = try std.fmt.bufPrint(&buffer, "/containers/{d:0>64}", .{id});
     if (self.state != .empty and std.mem.startsWith(u8, path, base)) {
         const action = path[base.len..];
         if (post and std.mem.eql(u8, action, "/attach") and self.state == .created and
@@ -226,8 +228,6 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
     try respond(fd, "404 Not Found", "{\"message\":\"unknown fixture or endpoint\"}");
 }
 
-const prefix = "000000000000000000000000000000000000000000000000000000000000000";
-
 fn acceptRequest(self: *Server) !void {
     if (!self.replay) try waitReadable(self.listener, self.cancel);
     const fd = if (self.replay) try self.nextRequest() else c.accept(self.listener, null, null);
@@ -237,6 +237,11 @@ fn acceptRequest(self: *Server) !void {
     if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &flag, @sizeOf(c_int)) != 0)
         return error.SocketOptionFailed;
     var buffer: [32768]u8 = undefined;
+    // Darwin sys/fcntl.h (macOS 27.2 SDK). Keep partial stream writes
+    // interruptible even when the peer has stopped reading.
+    const flags = c.fcntl(fd, c.F_GETFL);
+    if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
+        return error.SocketOptionFailed;
     const request = Request.read(fd, self.cancel, &buffer) catch |err| {
         if (err == error.Cancelled or self.replay) return err;
         return;
@@ -282,31 +287,13 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         const data = line[6..];
         switch (line[2]) {
             'O', 'E' => {
-                if (self.attached >= 0) {
-                    var header: [8]u8 = @splat(0);
-                    header[0] = if (line[2] == 'O') 1 else 2;
-                    std.mem.writeInt(u32, header[4..8], @intCast(data.len + 1), .big);
-                    sendStream(self.attached, &header, data) catch {
-                        close(self.attached);
-                        self.attached = -1;
-                    };
-                }
+                self.stream(line[2] == 'O', data);
                 return 0;
             },
             'X' => self.exit_code = try std.fmt.parseInt(u8, data, 10),
             else => return error.BadGuestFrame,
         }
-        self.plan = .empty;
-        self.connected = false;
-        close(self.attached);
-        self.attached = -1;
-        self.state = .exited;
-        while (self.waiting < 0) try self.acceptRequest();
-        var buffer: [64]u8 = undefined;
-        const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
-        send(self.waiting, body) catch |err| if (self.replay) return err;
-        close(self.waiting);
-        self.waiting = -1;
+        try self.finish(self.exit_code);
         if (self.replay) try self.verify();
         if (self.automatic) self.state = .empty;
         while (self.state == .exited) try self.acceptRequest();
@@ -348,8 +335,8 @@ fn nextRequest(self: *Server) !i32 {
     var path_buffer: [128]u8 = undefined;
     const path = if (self.step == 0) "create" else try std.fmt.bufPrint(
         &path_buffer,
-        "{s}{c}/{s}",
-        .{ prefix, self.number, steps[self.step] },
+        "{d:0>64}/{s}",
+        .{ self.job_id orelse (self.number - '0'), steps[self.step] },
     );
     // Replay a mounted run followed by an isolated run in the same VM.
     const selected = [_]mounts.Mount{
@@ -398,7 +385,7 @@ fn expectedOutput(self: *const Server) []const u8 {
     return "cache hit\n";
 }
 
-fn verify(self: *Server) !void {
+pub fn verify(self: *Server) !void {
     const failed = self.fail_start and self.number == '1';
     const text = self.expectedOutput();
     var streams: [64]u8 = @splat(0);
@@ -409,6 +396,10 @@ fn verify(self: *Server) !void {
     @memcpy(streams[8 + text.len ..][0..err.len], err);
     const length = if (failed) 0 else 8 + text.len + err.len;
     const exit = if (failed) "{\"StatusCode\":36}\n" else "{\"StatusCode\":7}\n";
+    try self.verifyClient(streams[0..length], exit);
+}
+
+pub fn verifyClient(self: *Server, expected: []const u8, exit: []const u8) !void {
     const statuses = [_][]const u8{ "201", "101", "200", "204" };
     for (&self.peers, statuses, 0..) |*peer, status, index| {
         var buffer: [1024]u8 = undefined;
@@ -424,7 +415,7 @@ fn verify(self: *Server) !void {
         if (used < 12 or !std.mem.eql(u8, buffer[9..12], status)) return error.BadHttpStatus;
         const end = std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n") orelse return error.NoBody;
         const data = buffer[end + 4 .. used];
-        if (index == 1 and !std.mem.eql(u8, data, streams[0..length])) return error.InvalidStreams;
+        if (index == 1 and !std.mem.eql(u8, data, expected)) return error.InvalidStreams;
         if (index == 2 and !std.mem.eql(u8, data, exit)) return error.InvalidExitCode;
     }
     self.step = 0;
@@ -539,4 +530,59 @@ test "cancellation takes priority over a partial HTTP request" {
     try send(pair[1], "POST /");
     var buf: [32]u8 = undefined;
     try std.testing.expectError(error.Cancelled, Request.read(pair[0], cancel[0], &buf));
+}
+
+pub fn stream(self: *Server, stdout: bool, data: []const u8) void {
+    if (self.attached >= 0) {
+        var header: [8]u8 = @splat(0);
+        header[0] = if (stdout) 1 else 2;
+        std.mem.writeInt(u32, header[4..8], @intCast(data.len + 1), .big);
+        sendStream(self.attached, &header, data) catch {
+            close(self.attached);
+            self.attached = -1;
+        };
+    }
+}
+
+pub fn finish(self: *Server, code: u8) !void {
+    self.exit_code = code;
+    self.plan = .empty;
+    self.connected = false;
+    close(self.attached);
+    self.attached = -1;
+    self.state = .exited;
+    while (self.waiting < 0) try self.acceptRequest();
+    var buffer: [64]u8 = undefined;
+    const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
+    send(self.waiting, body) catch |err| if (self.replay) return err;
+    close(self.waiting);
+    self.waiting = -1;
+}
+
+pub fn beginJob(self: *Server) !void {
+    for (0..4) |_| try self.acceptRequest();
+    if (self.state != .running or !self.automatic) return error.BadLifecycle;
+    const expected: mounts.Plan = if (self.cache) .build else .source;
+    if (self.plan != expected) return error.BadMount;
+}
+
+test "a stalled attach reader drops only its own stream" {
+    var slow = Server{ .listener = -1, .replay = true, .source = "/fixture", .job_id = 42 };
+    defer slow.deinit();
+    var fast = Server{ .listener = -1, .replay = true, .source = "/fixture", .job_id = 43 };
+    defer fast.deinit();
+    try slow.beginJob();
+    try fast.beginJob();
+    const bytes: [4096]u8 = @splat('x');
+    for (0..1024) |_| {
+        slow.stream(true, &bytes);
+        if (slow.attached == -1) break;
+    } else return error.MissingBackpressure;
+    try std.testing.expect(slow.waiting >= 0);
+    fast.stream(true, "wick stdout");
+    fast.stream(false, "wick stderr");
+    try fast.finish(7);
+    try fast.verify();
+    try slow.finish(137);
+    try std.testing.expectEqual(-1, slow.waiting);
 }

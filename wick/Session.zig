@@ -8,6 +8,7 @@ const Session = @This();
 
 io: std.Io,
 server: *Server,
+overlap: ?@import("Overlap.zig") = null,
 context: *anyopaque,
 wake: *const fn (*anyopaque) void,
 thread: std.Thread = undefined,
@@ -47,6 +48,7 @@ pub fn stop(self: *Session) void {
     self.cancel = -1;
     self.submit.set(self.io);
     self.thread.join();
+    if (self.overlap) |*jobs| jobs.deinit();
     self.closePair();
 }
 
@@ -64,6 +66,7 @@ fn work(self: *Session) void {
 fn process(self: *Session) !usize {
     for (0..self.count) |index| {
         const line = self.frames[index][0..self.lengths[index]];
+        if (self.overlap) |*jobs| return jobs.step(self.io, self.server, line, &self.response);
         const size = try Server.exchange(self.server, line, &self.response);
         if (size != 0) {
             if (index + 1 != self.count) return error.EarlyResponse;
@@ -78,6 +81,10 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.ready.reset();
     self.count = 0;
     const bytes = self.response[0..try self.result];
+    if (self.overlap != null) {
+        self.phase = if (std.mem.eql(u8, bytes, @import("protocol.zig").Frame.done)) .done else .running;
+        return bytes;
+    }
     if (std.mem.eql(u8, bytes, "1 STOP\n")) {
         self.phase = .done;
     } else {
@@ -95,7 +102,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
     switch (self.phase) {
         .pending, .done => return error.ControlBusy,
         .opening => if (!std.mem.eql(u8, line, "1 HELLO")) return error.ExpectedHello,
-        .running => {
+        .running => if (self.overlap == null) {
             if (self.memory == .ready and std.mem.eql(u8, line, "1 IDLE")) {
                 self.memory = .idle;
                 return 0;
@@ -112,7 +119,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
     }
     if (line.len > self.frames[0].len or self.count >= self.frames.len) return error.ControlOverflow;
     // Keep the last slot for exit, even if a peer floods stream frames.
-    const stream = self.phase == .running and line[2] != 'X';
+    const stream = self.overlap == null and self.phase == .running and line[2] != 'X';
     if (stream and self.count == self.frames.len - 1) return error.ControlOverflow;
     @memcpy(self.frames[self.count][0..line.len], line);
     self.lengths[self.count] = line.len;

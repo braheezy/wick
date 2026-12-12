@@ -556,3 +556,32 @@ First-boot warm startup rose 30 µs and bulk throughput fell 1.7%. Restart start
 ### 5w. Run overlapping Wick jobs with independent cancellation
 
 Replace single-digit fixture correlation with a versioned bounded protocol for concurrent jobs. Keep the serial replay as a baseline. Supervise two isolated guest processes, stream output before exit, cancel one job while the other finishes and reclaim its mounts and descriptors. Bound buffering for slow readers and reject excess creates predictably. Verify shutdown with both slots occupied, interrupted starts, repeated slot reuse, cache isolation and recovery after device reset. Compare client-visible startup, throughput, idle CPU and resident RAM against 5v on the same single-vCPU board before adding CPUs.
+
+**Implemented for the in-process replay.** The serial v1 path remains the default. Pass `overlap` to the cache replay to switch from the initial HELLO to Wick v2. The guest and host share the codec in `wick/protocol.zig`. Each command grants one event, with a 32-byte line limit, eight hex digits for a monotonically increasing job ID and zero reserved for session messages. The guest limits a session to 256 commands. A full table returns busy without replacing either child. An ID remains retired after exit or rejection.
+
+PID 1 owns two namespace-isolated children and four close-on-exec pipe readers. Each stream retains up to 192 bytes while assembling the fixture lines. The guest polls both jobs, forwards bounded output before waiting for exit and reaps the exact PID before reusing a slot. Each job has its own read-only source mount. Only the build sees the writable cache. The guest rejects a second writer to protect the staging file. The host worker owns two sets of Docker create, attach, wait and start socket pairs. Accepted sockets use `O_NONBLOCK` so a stalled attach reader loses only that stream. The VM owner still handles all console descriptors and interrupts.
+
+```sh
+zig build linux-smoke -Dwick-replay=true -Dvm-recovery=true \
+  -Dtree-groups=8 -Dfs-root="$TREE" -Dfs-module="$MODULE" -Dtree=true \
+  -Dtree-attrs=true -Dtree-plus=true -Dtree-entries=true \
+  -Dwick-cache="$SEED" -- "$IMAGE" overlap
+```
+
+**Hardware verification.** The recovery probe reset the console with both slots occupied, joined the worker and discarded that boot's scratch disk. Two subsequent boots shared a fresh disposable disk. On each boot four pairs delivered the holding child's stdout to its attach socket before cancellation, rejected a third start, returned 137 to the cancelled waiter and verified the builder's streams, exit 7 and cold or reused cache. Each boot also cancelled a child immediately after clone and reaped two occupied slots at shutdown. Both shutdown waiters received 137 before the host acknowledged drain. Serial network and balloon replay still passed 16 runs across two boots. The separate failed-exec replay verified exit 36 followed by successful runs.
+
+**Measurements.** Six alternating ReleaseSafe pairs used the same ARM64 kernel, single vCPU, disposable source and ext4 seed. Add `-Didle-sample=true -Doptimize=ReleaseSafe` and omit recovery for timing. The 5v comparison used 9b0f487 with host timestamps and an attach socket peek added to its serial cache replay. Measured from the start of create through the first fixture bytes visible on attach and through verified wait completion for the second build in each boot. Idle covers the 250 ms sleep after readiness. RAM counts resident guest pages.
+
+| Median | 5v first boot | 5w first boot | 5v restart | 5w restart |
+| --- | ---: | ---: | ---: | ---: |
+| Idle CPU, % of one core | 0.124 | 0.109 | 0.127 | 0.121 |
+| Idle RAM, MiB | 83.21 | 83.20 | 83.27 | 83.26 |
+| Warm first output, ms | 1.523 | 1.204 | 1.650 | 1.165 |
+| Warm completion, ms | 1.541 | 1.396 | 1.682 | 1.303 |
+| Warm builds/s including companion lifecycle | 649 | 427 | 595 | 480 |
+
+The rate is the median reciprocal of one warm trial's duration. Serial trials run one build alone. Overlap trials include creating the companion, rejecting the excess start, cancelling and verifying both exits. The extra lifecycle work reduced effective build throughput. V2 also filters the fixture timing prelude locally while v1 logs it through the kernel console. The earlier first output cannot be attributed solely to scheduling. These figures describe a local fixture. Live Docker concurrency, arbitrary byte streams and sustained throughput remain unverified.
+
+### 5x. Decouple Wick control from bulk output
+
+Move the two-job replay beyond single-line fixture streams. Use a bounded binary transport with explicit per-job flow control. Keep cancellation and shutdown responsive when either reader stalls. Compare a batched console path with the smallest viable alternative on the same single-vCPU board before choosing a permanent transport. Exercise interleaved stdout and stderr, embedded zeros, partial reads, disconnects, generation reuse and reset under load. Measure sustained delivered bytes/s, time to first byte, cancellation latency, host CPU, resident RAM and exits per MiB. Retain the 5w replay for regression checks.

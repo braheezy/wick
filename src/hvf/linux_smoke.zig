@@ -3,7 +3,13 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
-    if (wick_enabled and !@import("options").replay and args.len == expected + 1 and
+    if (cache_enabled and !net_enabled and args.len == expected + 1 and
+        std.mem.eql(u8, args[expected], "overlap"))
+    {
+        if (@import("options").tree_watch or @import("options").fail_start)
+            return error.ConflictingProbeModes;
+        trial.overlap = true;
+    } else if (wick_enabled and !@import("options").replay and args.len == expected + 1 and
         std.mem.eql(u8, args[expected], "persistent"))
     {
         trial.persistent = true;
@@ -89,6 +95,18 @@ pub fn main(init: std.process.Init) !void {
     if (hvf.unlink(&path) != 0) return error.UnlinkDiskFailed;
     const size = if (cache_enabled) 16 * 1024 * 1024 else 4 * 1024 * 1024;
     if (hvf.ftruncate(fd, size) != 0) return error.ResizeDiskFailed;
+    if (trial.overlap and @import("options").vm_recovery) {
+        // The reset boot is deliberately unclean. Never reuse that disk.
+        const scratch = try gpa.alloc(u8, size);
+        defer gpa.free(scratch);
+        try loadSeed(init.io, args[2], scratch);
+        var reset = trial;
+        reset.reset_overlap = true;
+        if (bootOnce(init.io, image, scratch, 0, root, reset)) |_| {
+            return error.MissedControlReset;
+        } else |err| if (err != error.ControlReset) return err;
+        std.log.info("Wick active control reset verified", .{});
+    }
     for (0..2) |iteration| {
         const flags = hvf.PROT_READ | hvf.PROT_WRITE;
         const mapped = hvf.mmap(null, size, flags, hvf.MAP_SHARED, fd, 0);
@@ -126,6 +144,8 @@ fn syncDisk(disk: []u8) !void {
 
 const Trial = struct {
     persistent: bool = false,
+    overlap: bool = false,
+    reset_overlap: bool = false,
     interrupt_idle: bool = false,
     loopback: bool = false,
     http: bool = false,
@@ -176,7 +196,7 @@ fn bootGuest(
     defer _ = hvf.alarm(0);
 
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
-    if (block_enabled) device.sync = syncDisk;
+    if (block_enabled and !trial.reset_overlap) device.sync = syncDisk;
     var peer = Echo.Peer{
         .windowed = trial.windowed,
         .broker = if (proxy) &broker else null,
@@ -209,6 +229,7 @@ fn bootGuest(
         server.network = net_enabled;
         server.persistent = trial.persistent;
         devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm };
+        if (trial.overlap) devices.session.overlap = .{};
         if (balloon_enabled) devices.session.memory = .ready;
         server.http = trial.http;
         server.windowed = trial.windowed;
@@ -342,6 +363,11 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
         if (devices.trial.interrupt_idle and console.sampled) return error.MissedIdleStop;
         if (wick_enabled) {
             if (try devices.session.poll()) |bytes| {
+                // The first rejected third start leaves both real slots occupied.
+                if (devices.trial.reset_overlap and std.mem.startsWith(u8, bytes, "2 K ")) {
+                    try devices.control.write(.status, 0);
+                    return error.MissedControlReset;
+                }
                 try devices.control.respond(bytes);
                 try vm.setInterrupt(35, devices.control.transport.interruptAsserted());
             }
