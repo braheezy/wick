@@ -2,7 +2,6 @@
 // sys/mman.h. Never change backing while HVF or a worker can use the RAM.
 const Self = @This();
 const std = @import("std");
-const hvf = @import("hvf");
 const balloon = @import("wisp").balloon;
 const host_bytes = 16384;
 const target_pages = 64 * 1024 * 1024 / balloon.page_bytes;
@@ -23,19 +22,6 @@ idle: usize = 0,
 released: usize = 0,
 inflate_ns: i96 = 0,
 deflate_ns: i96 = 0,
-
-fn resident(self: *Self) !usize {
-    const ram = self.device.transport.ram;
-    if (hvf.getpagesize() != host_bytes or ram.len != ram_bytes or
-        @intFromPtr(ram.ptr) % host_bytes != 0) return error.HostPageSize;
-    var status: [groups]u8 = undefined;
-    if (hvf.mincore(ram.ptr, ram.len, @ptrCast(&status)) != 0) return error.Residency;
-    var bytes: usize = 0;
-    for (status) |bits| {
-        if (bits & hvf.MINCORE_INCORE != 0) bytes += host_bytes;
-    }
-    return bytes;
-}
 
 fn protectRings(self: *Self, transport: anytype) !void {
     for (&transport.queues) |*slot| {
@@ -62,23 +48,15 @@ fn discard(self: *Self, devices: anytype) !void {
     // rest of RAM mapped. A failed replacement aborts the boot before reentry.
     // Anonymous backing faults in on demand, including after device reset.
     var cursor: usize = 0;
-    const flags = hvf.MAP_ANON | hvf.MAP_PRIVATE | hvf.MAP_FIXED;
     while (self.device.nextRun(&cursor)) |bytes| {
-        const t = &self.device.transport;
-        const ipa = t.ram_base + (@intFromPtr(bytes.ptr) - @intFromPtr(t.ram.ptr));
-        if (hvf.hv_vm_unmap(ipa, bytes.len) != hvf.HV_SUCCESS) return error.RangeUnmap;
-        const result = hvf.mmap(bytes.ptr, bytes.len, hvf.PROT_READ | hvf.PROT_WRITE, flags, -1, 0);
-        if (result != @as(?*anyopaque, @ptrCast(bytes.ptr))) return error.ReclaimFailed;
-        const permissions = hvf.HV_MEMORY_READ | hvf.HV_MEMORY_WRITE | hvf.HV_MEMORY_EXEC;
-        if (hvf.hv_vm_map(bytes.ptr, ipa, bytes.len, permissions) != hvf.HV_SUCCESS)
-            return error.RangeMap;
+        try devices.vm.discard(bytes);
         self.released += bytes.len;
     }
 }
 
-fn target(self: *Self, pages: u32) !void {
+fn target(self: *Self, vm: *@import("wisp").Vm, pages: u32) !void {
     try self.device.setTarget(pages);
-    if (hvf.hv_gic_set_spi(38, true) != hvf.HV_SUCCESS) return error.BalloonInterrupt;
+    try vm.setInterrupt(38, true);
 }
 
 fn resumeGuest(self: *Self, io: std.Io, devices: anytype, server: *@import("wick")) !void {
@@ -86,8 +64,7 @@ fn resumeGuest(self: *Self, io: std.Io, devices: anytype, server: *@import("wick
     self.started = std.Io.Clock.awake.now(io);
     server.memory = .resuming;
     try devices.control.respond("1 GO\n");
-    if (hvf.hv_gic_set_spi(35, devices.control.transport.interruptAsserted()) != hvf.HV_SUCCESS)
-        return error.ControlInterrupt;
+    try devices.vm.setInterrupt(35, devices.control.transport.interruptAsserted());
 }
 
 pub fn update(self: *Self, io: std.Io, devices: anytype, busy: bool) !void {
@@ -96,7 +73,7 @@ pub fn update(self: *Self, io: std.Io, devices: anytype, busy: bool) !void {
         .ready => {
             if (server.memory != .idle) return;
             if (self.cycles >= 2 or server.number != '1' + self.cycles) return error.InvalidIdle;
-            self.before = try self.resident();
+            self.before = try devices.vm.residentBytes();
             self.released = 0;
             self.started = std.Io.Clock.awake.now(io);
             if (devices.trial.baseline) {
@@ -104,17 +81,17 @@ pub fn update(self: *Self, io: std.Io, devices: anytype, busy: bool) !void {
                 return self.resumeGuest(io, devices, server);
             }
             self.phase = .inflating;
-            try self.target(target_pages);
+            try self.target(devices.vm, target_pages);
         },
         .inflating => {
             if (self.device.target != target_pages) return error.BalloonReset;
             if (!self.device.reached() or busy) return;
             try self.discard(devices);
             self.inflate_ns = self.started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
-            self.idle = try self.resident();
+            self.idle = try devices.vm.residentBytes();
             self.started = std.Io.Clock.awake.now(io);
             self.phase = .deflating;
-            try self.target(0);
+            try self.target(devices.vm, 0);
         },
         .deflating => {
             if (self.device.transport.status == 0) return error.BalloonReset;
@@ -125,7 +102,7 @@ pub fn update(self: *Self, io: std.Io, devices: anytype, busy: bool) !void {
         .resumed => {
             if (server.memory != .hot) return;
             const touch_ns = self.started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
-            const restored = try self.resident();
+            const restored = try devices.vm.residentBytes();
             self.cycles += 1;
             std.log.info("balloon cycle={d} before={d} idle={d} restored={d} replaced={d} " ++
                 "reclaim_ns={d} deflate_ns={d} touch_ns={d}", .{

@@ -131,8 +131,11 @@ pub fn build(b: *std.Build) void {
         "/bin/sh",           "-eu",           "-c",
         \\sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
         \\export ZIG_LOCAL_CACHE_DIR="$3.translate-cache"
-        \\exec "$1" translate-c -target aarch64-macos -lc -isystem "$sdk/usr/include" \
-        \\    -F "$sdk/System/Library/Frameworks" "$2" > "$3"
+        \\out="$3.tmp.$$"
+        \\trap 'rm -f "$out"' EXIT
+        \\"$1" translate-c -target aarch64-macos -lc -isystem "$sdk/usr/include" \
+        \\    -F "$sdk/System/Library/Frameworks" "$2" > "$out"
+        \\mv -f "$out" "$3"
         ,
         "wisp-hvf-bindings", b.graph.zig_exe,
     });
@@ -143,6 +146,13 @@ pub fn build(b: *std.Build) void {
     b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK")
         .dependOn(&translate.step);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
+    wisp.addImport("hvf", bindings);
+    wisp.linkFramework("Hypervisor", .{});
+    wisp.link_libc = true;
+    if (coverage) {
+        tests.root_module.addImport("hvf", bindings);
+        tests.root_module.linkFramework("Hypervisor", .{});
+    }
     // The server imports the mount policy and its pure tests.
     const server_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("wick/server.zig"),
@@ -199,6 +209,10 @@ pub fn build(b: *std.Build) void {
     const wick = b.option(bool, "wick", "Run the Wick Docker CLI fixture") orelse false;
     const options = b.addOptions();
     if (wick and replay) linux_smoke.dependOn(&b.addFail("Choose wick or wick-replay").step);
+    const idle = b.option(bool, "idle-sample", "Measure 250 ms of guest idle after readiness") orelse false;
+    options.addOption(bool, "idle_sample", idle);
+    const recovery = b.option(bool, "vm-recovery", "Check VM rollback and drain before boot") orelse false;
+    options.addOption(bool, "vm_recovery", recovery);
     options.addOption(bool, "wick", wick or replay);
     options.addOption(bool, "replay", replay);
     const seed = b.option([]const u8, "wick-cache", "Read-only 16 MiB empty ext4 seed for the two-boot Wick replay");
@@ -337,7 +351,6 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("wick/server.zig"),
         .imports = &.{.{ .name = "c", .module = bindings }},
     }));
-    linux_probe.root_module.linkFramework("Hypervisor", .{});
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
     const signed_linux = signProbe(b, linux_probe);

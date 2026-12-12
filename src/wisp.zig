@@ -1,3 +1,4 @@
+pub const Vm = @import("hvf/Vm.zig");
 pub const balloon = @import("virtio/balloon.zig");
 pub const net = @import("virtio/net.zig");
 pub const FsWorker = @import("virtio/FsWorker.zig");
@@ -10,6 +11,7 @@ pub const guest_memory = @import("guest_memory.zig");
 pub const linux_image = @import("linux_image.zig");
 
 test {
+    if (comptime supportsHostTarget(@import("builtin").target)) _ = Vm;
     _ = fs;
     _ = net;
     _ = balloon;

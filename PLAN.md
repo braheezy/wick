@@ -488,3 +488,33 @@ The first cycle reclaimed about 56 MiB of resident RAM. The between-build cycle 
 ### 5u. Run Linux through an embeddable Wisp VM lifecycle
 
 Move single-vCPU RAM, HVF, GIC, register setup and shutdown ownership out of the signed Linux probe into a small allocator-aware Wisp API. Keep Wick control, memory policy and benchmark decisions outside the library. Exercise the same runtime from a minimal Linux boot and the combined source, cache, network and balloon replay. Verify rollback after partial startup, shutdown during pending work, repeated boots and device reset. Compare boot latency, idle CPU, resident memory and the 5t workload against the current probe before accepting the extraction.
+
+**Implemented.** A Zig consumer imports `wisp` and calls `Vm.init(allocator, images)` with an uncompressed ARM64 kernel, matching DTB and initramfs. The runtime copies the images into sparse RAM and owns the host mappings, GIC, vCPU and optional block and filesystem workers. This first API uses the 256 MiB single-vCPU board in `guest/platform.dts`. The caller supplies a compatible DTB, signs its executable for Hypervisor.framework and keeps all lifecycle calls on the creating thread.
+
+Construct devices over `vm.ram` at `Vm.ram_base`, then call `vm.start(io, devices)` once. The caller keeps attached devices and their backing alive through `stop`. Use a bounded loop over `vm.next()`. On an MMIO exit route the access and call `vm.complete(value)` once, passing zero for a store. On progress check host work and on power-off leave the loop. The embedder owns its external timeout. `stop` drains workers before destroying their vCPU wake target. `deinit` also stops an active VM and releases the RAM and allocator-backed state. A failed HVF destroy leaves RAM reserved. Wick, UART logging, device routing, balloon policy and trial limits stay in the caller.
+
+The signed recovery check deliberately attaches a filesystem with the wrong RAM base after block worker startup. A second VM resets one outstanding sector write and stops with another pending. Both use the original staged bytes. The same process then boots Linux. A separate temporary Zig package depending only on Wisp also booted Linux to PID 1 and handled power-off. The following command combines recovery and idle measurement.
+
+```sh
+zig build linux-smoke -Dvm-recovery=true -Didle-sample=true -- "$IMAGE"
+```
+
+ReleaseSafe medians from six alternating pairs on the reference Apple Silicon host with Linux 6.8.0-117. Saved binaries from 1680153 with the same idle instrumentation and the extracted runtime ran 12 minimal boots and 24 combined boots. Idle CPU uses process CPU time divided by elapsed time over a 250 ms guest sleep after readiness. RAM counts resident guest mapping pages. Combined trials used the 5t 64 MiB target, disposable cache and socket-pair backend.
+
+| Metric | Prior probe | Wisp VM |
+| --- | ---: | ---: |
+| Kernel entry to PID 1, ms | 319 | 317 |
+| Idle CPU, % of one core | 0.103 | 0.099 |
+| Minimal resident RAM, MiB | 81.36 | 81.35 |
+| Between-build idle RAM, MiB | 115.23 | 115.29 |
+| Warm container startup, ms | 0.568 | 0.562 |
+| Warm cache, MiB/s | 529.6 | 550.9 |
+| Cold 1 KiB request, µs | 77.25 | 83.50 |
+| Cold bulk, MiB/s | 133.0 | 129.9 |
+| Restart bulk, MiB/s | 133.9 | 133.3 |
+
+Keep the extraction. The cold request was 6.25 µs slower and cold bulk throughput fell 2.3%. The restart request measured 77.13 µs versus 78.29 µs previously. Track both phases as the device path changes. These samples establish a local baseline only.
+
+### 5v. Run a persistent Wick guest with interruptible host control
+
+Use the embeddable lifecycle to keep one VM warm across independently arriving client requests. Move blocking client I/O off the vCPU, bound pending work and define cancellation and ownership for each request. Let an embedding thread request shutdown while Linux is idle or a device is busy. Test disconnect, backpressure, failed exec, device reset and clean restart with preserved cache contents. Exercise repeated source, storage and network workloads and compare idle CPU, resident RAM, warm startup and shutdown latency against 5u. Keep an in-process replay for restricted hosts and report live Docker client results separately.

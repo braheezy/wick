@@ -9,6 +9,12 @@ pub fn main() void {
     else
         "WISP_PID1_READY\n";
     if (linux.write(1, marker.ptr, marker.len) != marker.len) std.process.exit(2);
+    if (@import("options").idle_sample) {
+        if (linux.nanosleep(&.{ .sec = 0, .nsec = 250 * std.time.ns_per_ms }, null) != 0)
+            std.process.exit(42);
+        const done = "WISP_IDLE_DONE\n";
+        if (linux.write(1, done, done.len) != done.len) std.process.exit(43);
+    }
     if (@import("options").wick) {
         if (linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0) != 0) std.process.exit(4);
         if (@import("options").cache) {
