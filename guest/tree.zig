@@ -94,9 +94,14 @@ fn walkPackage(io: Io, dir: Io.Dir, group: usize) !void {
 }
 
 pub fn measure(io: Io, path: []const u8, out: Io.File, label: []const u8) !void {
+    return measureSpaced(io, path, out, label, false);
+}
+
+pub fn measureSpaced(io: Io, path: []const u8, out: Io.File, label: []const u8, intermittent: bool) !void {
     var samples: [rounds]u64 = undefined;
     var first: u64 = 0;
     for (0..rounds + 1) |i| {
+        if (i != 0 and intermittent) try Io.sleep(io, .fromMilliseconds(50), .awake);
         const start = Io.Clock.awake.now(io);
         try walk(io, path);
         const ns: u64 = @intCast(start.durationTo(Io.Clock.awake.now(io)).toNanoseconds());

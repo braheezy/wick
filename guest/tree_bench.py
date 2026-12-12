@@ -24,13 +24,18 @@ def measure(probe, root, image, spin, trace):
         sys.stderr.write(child.stdout)
         child.check_returncode()
     log = child.stdout
-    files, warm = re.search(
-        r"tree virtiofs files=(\d+) first_ns=\d+ warm_median_ns=(\d+)", log
+    workload, files, warm = re.search(
+        r"tree (virtiofs|wick) files=(\d+) first_ns=\d+ warm_median_ns=(\d+)", log
     ).groups()
     signals = int(re.search(r"tree worker_signals=(\d+)", log)[1])
     result = dict(files=int(files), spin=spin, warm_ms=int(warm) / 1e6,
                   boot_cpu_ms=cpu_ms, submissions=signals,
                   exits=int(re.search(r"tree vcpu_exits=(\d+)", log)[1]))
+    if workload == "wick":
+        if log.count("verified Wick streams and exit code 7") != 2:
+            raise ValueError("incomplete Wick lifecycle")
+        result["startup_us"] = int(re.search(r"wick startup_ns=(\d+)", log)[1]) / 1000
+        result["kernel_ms"] = int(re.search(r"kernel entry to PID 1 ready: (\d+) ms", log)[1])
     if trace:
         rows = re.findall(
             r"tree handoff (\w+) calls=(\d+) queue_ns=(\d+) service_ns=(\d+) delivery_ns=(\d+)",
@@ -62,6 +67,9 @@ def main(probe, root, spin_limit, image):
     for spin, samples in runs.items():
         medians = {key: statistics.median(row[key] for row in samples)
                    for key in ("warm_ms", "boot_cpu_ms", "submissions", "exits")}
+        if "startup_us" in samples[0]:
+            for key in ("startup_us", "kernel_ms"):
+                medians[key] = statistics.median(row[key] for row in samples)
         print(json.dumps(dict(spin=spin, medians=medians)), flush=True)
 
 

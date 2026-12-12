@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
         return error.ExpectedLinuxImagePath;
     }
 
-    if (fs_enabled and (wick_enabled or block_enabled)) return error.ConflictingProbeModes;
+    if (fs_enabled and block_enabled) return error.ConflictingProbeModes;
     if (wick_enabled and block_enabled) return error.ConflictingProbeModes;
     const image = try std.Io.Dir.cwd().readFileAlloc(
         init.io,
@@ -35,10 +35,11 @@ pub fn main(init: std.process.Init) !void {
                 dir.profile = profile;
             }
             try dir.open(args[1]);
+            trial.source = args[1];
         }
         defer if (root) |dir| dir.deinit();
         try bootOnce(init.io, image, layout.offset, &.{}, 0, root, trial);
-        if (@import("options").tree and !@import("options").tree_watch) {
+        if (@import("options").tree and !@import("options").tree_watch and !wick_enabled) {
             root.?.report(treeVisits());
         }
         return;
@@ -72,6 +73,7 @@ fn syncDisk(disk: []u8) !void {
 }
 
 const Trial = struct {
+    source: ?[]const u8 = null,
     spin: u12 = @import("options").tree_spin,
     trace: bool = @import("options").tree_handoff,
 };
@@ -109,6 +111,8 @@ fn bootOnce(
             try releaseRam(ram);
             return failure;
         };
+        server.source = trial.source;
+        server.fail_start = @import("options").fail_start;
         devices.control.handler = .{ .context = &server, .exchange = @import("wick").exchange };
     }
     defer if (wick_enabled) server.deinit();
@@ -326,8 +330,10 @@ fn run(
                 }
                 if (fs_enabled) {
                     try fs_worker.shutdown();
-                    if (!devices.fs.did_read) return error.MissingFixtureRead;
-                    if (@import("options").tree_watch) {
+                    if (!wick_enabled and !devices.fs.did_read) return error.MissingFixtureRead;
+                    if (wick_enabled and (!@import("options").replay or @import("options").fail_start)) {
+                        std.log.info("Wick filesystem submissions={d}", .{fs_worker.submissions});
+                    } else if (@import("options").tree_watch) {
                         std.log.info("VirtioFS live edits verified", .{});
                     } else if (@import("options").tree) {
                         std.log.info("tree vcpu_exits={d}/{d}", .{

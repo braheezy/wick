@@ -13,6 +13,9 @@ state: enum { empty, created, running, exited } = .empty,
 number: u8 = '0',
 exit_code: u8 = 0,
 automatic: bool = false,
+source: ?[]const u8 = null,
+mounted: bool = false,
+fail_start: bool = false,
 
 replay: bool = false,
 step: usize = 0,
@@ -33,7 +36,10 @@ pub fn open(self: *Server, replay: bool) !void {
     address.sun_family = c.AF_UNIX;
     address.sun_len = @sizeOf(@TypeOf(address));
     @memcpy(address.sun_path[0..name.len], name);
-    if (c.bind(self.listener, @ptrCast(&address), address.sun_len) != 0) return error.BindFailed;
+    if (c.bind(self.listener, @ptrCast(&address), address.sun_len) != 0) {
+        std.log.err("Wick socket bind failed with errno {d}", .{std.c._errno().*});
+        return error.BindFailed;
+    }
     errdefer unlink(&self.path);
     if (c.listen(self.listener, 8) != 0) return error.ListenFailed;
     std.log.info("DOCKER_HOST=unix://{s}", .{name});
@@ -61,6 +67,13 @@ pub fn deinit(self: *Server) void {
     close(self.listener);
     unlink(&self.path);
     removeDir(&self.directory);
+}
+
+// Zig 0.17 std.c.poll, Darwin poll.h. Bound idle clients so a disconnect
+// can unwind the VM and socket directory before the probe alarm.
+fn waitReadable(fd: i32) !void {
+    var fds = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN }};
+    if (std.c.poll(&fds, 1, 15000) != 1) return error.ClientTimeout;
 }
 
 fn send(fd: i32, bytes: []const u8) !void {
@@ -92,6 +105,7 @@ const Request = struct {
     fn read(fd: i32, buffer: []u8) !Request {
         var count: usize = 0;
         while (count < buffer.len) {
+            try waitReadable(fd);
             const size = c.read(fd, buffer[count..].ptr, buffer.len - count);
             if (size <= 0) return error.ClientDisconnected;
             count += @intCast(size);
@@ -124,7 +138,8 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
             Image: []const u8,
             Tty: bool = false,
             Cmd: ?[]const []const u8 = null,
-            HostConfig: struct { NetworkMode: []const u8, AutoRemove: bool = false },
+            HostConfig: @import("mount.zig").HostConfig,
+            Volumes: ?std.json.Value = null,
         };
         const config = try std.json.parseFromSlice(
             Config,
@@ -136,11 +151,11 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
         const value = config.value;
         if (!std.mem.eql(u8, value.Image, "wick-fixture:latest") or
             !std.mem.eql(u8, value.HostConfig.NetworkMode, "none") or
-            value.Tty or (value.Cmd != null and value.Cmd.?.len > 0))
+            value.Volumes != null or value.Tty or (value.Cmd != null and value.Cmd.?.len > 0))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
-        self.automatic = value.HostConfig.AutoRemove;
+        const mounted = try @import("mount.zig").select(value.HostConfig, self.source);
         const next = self.number + 1;
         var result: [128]u8 = undefined;
         const body = try std.fmt.bufPrint(
@@ -149,6 +164,8 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
             .{ prefix, next },
         );
         try respond(fd, "201 Created", body);
+        self.mounted = mounted;
+        self.automatic = value.HostConfig.AutoRemove;
         self.number = next;
         self.state = .created;
         return;
@@ -190,6 +207,7 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
 const prefix = "000000000000000000000000000000000000000000000000000000000000000";
 
 fn acceptRequest(self: *Server) !void {
+    if (!self.replay) try waitReadable(self.listener);
     const fd = if (self.replay) try self.nextRequest() else c.accept(self.listener, null, null);
     if (fd < 0) return error.AcceptFailed;
     defer if (self.attached != fd and self.waiting != fd) close(fd);
@@ -202,6 +220,12 @@ fn acceptRequest(self: *Server) !void {
         std.log.warn("request rejected: {s}", .{@errorName(failure)});
         try respond(fd, "400 Bad Request", "{\"message\":\"invalid request\"}");
     };
+}
+
+fn sendStream(fd: i32, header: []const u8, data: []const u8) !void {
+    try send(fd, header);
+    try send(fd, data);
+    try send(fd, "\n");
 }
 
 pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
@@ -219,22 +243,24 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                     var header: [8]u8 = @splat(0);
                     header[0] = if (line[2] == 'O') 1 else 2;
                     std.mem.writeInt(u32, header[4..8], @intCast(data.len + 1), .big);
-                    try send(self.attached, &header);
-                    try send(self.attached, data);
-                    try send(self.attached, "\n");
+                    sendStream(self.attached, &header, data) catch {
+                        close(self.attached);
+                        self.attached = -1;
+                    };
                 }
                 return 0;
             },
             'X' => self.exit_code = try std.fmt.parseInt(u8, data, 10),
             else => return error.BadGuestFrame,
         }
+        self.mounted = false;
         close(self.attached);
         self.attached = -1;
         self.state = .exited;
         while (self.waiting < 0) try self.acceptRequest();
         var buffer: [64]u8 = undefined;
         const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
-        try send(self.waiting, body);
+        send(self.waiting, body) catch |err| if (self.replay) return err;
         close(self.waiting);
         self.waiting = -1;
         if (self.replay) try self.verify();
@@ -246,7 +272,10 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         return 7;
     }
     while (self.state != .running) try self.acceptRequest();
-    return (try std.fmt.bufPrint(output, "1 RUN {c}\n", .{self.number})).len;
+    if (self.replay and self.mounted != (self.number == '1' and self.source != null))
+        return error.UnexpectedMount;
+    const command = if (self.mounted) "SRC" else "RUN";
+    return (try std.fmt.bufPrint(output, "1 {s} {c}\n", .{ command, self.number })).len;
 }
 
 fn nextRequest(self: *Server) !i32 {
@@ -262,16 +291,29 @@ fn nextRequest(self: *Server) !i32 {
         "{s}{c}/{s}",
         .{ prefix, self.number, steps[self.step] },
     );
-    const body = if (self.step == 0)
-        "{\"Image\":\"wick-fixture:latest\"," ++
-            "\"HostConfig\":{\"NetworkMode\":\"none\",\"AutoRemove\":true}}"
-    else
-        "";
-    var buffer: [512]u8 = undefined;
+    // Replay a mounted run followed by an isolated run in the same VM.
+    const source = if (self.number == '0') self.source else null;
+    var storage: [7168]u8 = undefined;
+    var body = std.Io.Writer.fixed(&storage);
+    if (self.step == 0) try std.json.Stringify.value(.{
+        .Image = "wick-fixture:latest",
+        .HostConfig = .{
+            .NetworkMode = "none",
+            .AutoRemove = true,
+            .Mounts = if (source) |root| &.{.{
+                .Type = "bind",
+                .Source = root,
+                .Target = "/src",
+                .ReadOnly = true,
+            }} else null,
+        },
+    }, .{}, &body);
+    var buffer: [8192]u8 = undefined;
+    const payload = body.buffered();
     const request = try std.fmt.bufPrint(
         &buffer,
         "POST /v1.52/containers/{s} HTTP/1.1\r\nContent-Length: {d}\r\n\r\n{s}",
-        .{ path, body.len, body },
+        .{ path, payload.len, payload },
     );
     try send(pair[1], request);
     self.step += 1;
@@ -279,6 +321,10 @@ fn nextRequest(self: *Server) !i32 {
 }
 
 fn verify(self: *Server) !void {
+    const failed = self.fail_start and self.number == '1';
+    const streams = if (failed) "" else "\x01\x00\x00\x00\x00\x00\x00\x0cwick stdout\n" ++
+        "\x02\x00\x00\x00\x00\x00\x00\x0cwick stderr\n";
+    const exit = if (failed) "{\"StatusCode\":36}\n" else "{\"StatusCode\":7}\n";
     const statuses = [_][]const u8{ "201", "101", "200", "204" };
     for (&self.peers, statuses, 0..) |*peer, status, index| {
         var buffer: [1024]u8 = undefined;
@@ -294,11 +340,59 @@ fn verify(self: *Server) !void {
         if (used < 12 or !std.mem.eql(u8, buffer[9..12], status)) return error.BadHttpStatus;
         const end = std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n") orelse return error.NoBody;
         const data = buffer[end + 4 .. used];
-        if (index == 1 and !std.mem.eql(u8, data, "\x01\x00\x00\x00\x00\x00\x00\x0cwick stdout\n" ++
-            "\x02\x00\x00\x00\x00\x00\x00\x0cwick stderr\n")) return error.InvalidStreams;
-        if (index == 2 and !std.mem.eql(u8, data, "{\"StatusCode\":7}\n"))
-            return error.InvalidExitCode;
+        if (index == 1 and !std.mem.eql(u8, data, streams)) return error.InvalidStreams;
+        if (index == 2 and !std.mem.eql(u8, data, exit)) return error.InvalidExitCode;
     }
     self.step = 0;
-    std.log.info("verified Wick streams and exit code 7 for run {c}", .{self.number});
+    std.log.info("verified Wick streams and exit code {d} for run {c}", .{ self.exit_code, self.number });
+}
+
+test "disconnected attach and wait peers release a mounted auto-remove run" {
+    var server = Server{
+        .listener = -1,
+        .number = '2',
+        .state = .running,
+        .mounted = true,
+        .automatic = true,
+    };
+    defer close(server.attached);
+    defer close(server.waiting);
+    for ([_]*i32{ &server.attached, &server.waiting }) |target| {
+        var pair: [2]i32 = undefined;
+        try std.testing.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        target.* = pair[0];
+        defer close(pair[1]);
+        var flag: c_int = 1;
+        try std.testing.expectEqual(0, c.setsockopt(target.*, c.SOL_SOCKET, c.SO_NOSIGPIPE, &flag, @sizeOf(c_int)));
+    }
+    var output: [32]u8 = undefined;
+    try std.testing.expectEqual(0, try exchange(&server, "1 O 2 data", &output));
+    try std.testing.expectEqual(-1, server.attached);
+    const size = try exchange(&server, "1 X 2 7", &output);
+    try std.testing.expectEqualStrings("1 STOP\n", output[0..size]);
+    try std.testing.expectEqual(-1, server.waiting);
+    try std.testing.expect(server.state == .empty and !server.mounted);
+}
+
+test "rejected create leaves the next mount decision untouched" {
+    var server = Server{ .listener = -1, .source = "/allowed" };
+    var pair: [2]i32 = undefined;
+    try std.testing.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer close(pair[0]);
+    defer close(pair[1]);
+    const request = Request{
+        .method = "POST",
+        .path = "/containers/create",
+        .body =
+        \\{"Image":"wick-fixture:latest","HostConfig":{"NetworkMode":"none","Binds":["/other:/src:ro"]}}
+        ,
+    };
+    try std.testing.expectError(error.UnsupportedMount, server.handle(pair[0], request));
+    try std.testing.expect(server.state == .empty and server.number == '0' and !server.mounted);
+    var valid = request;
+    valid.body =
+        \\{"Image":"wick-fixture:latest","HostConfig":{"NetworkMode":"none","Binds":["/allowed:/src:ro"]}}
+    ;
+    try server.handle(pair[0], valid);
+    try std.testing.expect(server.state == .created and server.mounted);
 }

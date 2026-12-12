@@ -32,6 +32,11 @@ pub fn main(init: std.process.Init) !void {
         );
         try entry(output, .{ .inode = 4, .name = "image", .mode = 0o040755 });
         try entry(output, .{
+            .inode = 7,
+            .name = "image/src",
+            .mode = 0o040755,
+        });
+        try entry(output, .{
             .inode = 5,
             .name = "image/fixture",
             .mode = 0o100755,

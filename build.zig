@@ -137,6 +137,15 @@ pub fn build(b: *std.Build) void {
     b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK")
         .dependOn(&translate.step);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
+    // The server imports the mount policy and its pure tests.
+    const server_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("wick/server.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "c", .module = bindings }},
+    }) });
+    check.dependOn(&b.addRunArtifact(server_tests).step);
     const export_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/hvf/Export.zig"),
@@ -183,6 +192,7 @@ pub fn build(b: *std.Build) void {
     const replay = b.option(bool, "wick-replay", "Replay Wick lifecycle") orelse false;
     const wick = b.option(bool, "wick", "Run the Wick Docker CLI fixture") orelse false;
     const options = b.addOptions();
+    if (wick and replay) linux_smoke.dependOn(&b.addFail("Choose wick or wick-replay").step);
     options.addOption(bool, "wick", wick or replay);
     options.addOption(bool, "replay", replay);
     const block = b.option(bool, "block", "Check Virtio block across two boots") orelse false;
@@ -224,6 +234,13 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "tree_reuse", reuse);
     options.addOption(bool, "tree_filter", filter);
     options.addOption(bool, "tree_profile", profile);
+    const fail_start = b.option(bool, "wick-fail-start", "Replay an exec failure after mounting") orelse false;
+    if (fail_start and (!replay or !tree or watch)) linux_smoke.dependOn(&b.addFail("wick-fail-start requires wick-replay and a timed tree").step);
+    options.addOption(bool, "fail_start", fail_start);
+    const intermittent = b.option(bool, "wick-intermittent", "Wait 50 ms between container tree walks") orelse false;
+    if ((wick or replay) and fs and (!tree or parallel)) linux_smoke.dependOn(&b.addFail("Wick exports require a serial tree").step);
+    if (intermittent and (!(wick or replay) or !tree or watch)) linux_smoke.dependOn(&b.addFail("wick-intermittent requires a timed Wick tree").step);
+    options.addOption(bool, "intermittent", intermittent);
     options.addOption(bool, "tree_parallel", parallel);
     options.addOption(bool, "tree_plus", plus);
     options.addOption(bool, "tree_entries", entries);
@@ -269,6 +286,10 @@ pub fn build(b: *std.Build) void {
                 .optimize = .small,
             }),
         });
+        fixture.root_module.addOptions("options", options);
+        const workload = b.createModule(.{ .root_source_file = b.path("guest/tree.zig") });
+        workload.addOptions("tree_options", tree_options);
+        fixture.root_module.addImport("tree", workload);
         pack.addArtifactArg(fixture);
     }
     const initramfs = pack.captureStdOut(.{ .basename = "initramfs.cpio" });
@@ -309,7 +330,7 @@ pub fn build(b: *std.Build) void {
     linux_smoke.dependOn(&run_linux.step);
 
     const tree_bench = b.step("tree-bench", "Compare parked and polling VirtioFS workers");
-    if (tree and root != null and !watch and !profile and !parallel and !handoff and spin != 0) {
+    if (!wick and !fail_start and tree and root != null and !watch and !profile and !parallel and !handoff and spin != 0) {
         const compare = b.addSystemCommand(&.{"python3"});
         compare.addFileArg(b.path("guest/tree_bench.py"));
         compare.addFileArg(signed_linux);

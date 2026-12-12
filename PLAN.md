@@ -318,3 +318,32 @@ Polling won all 12 pairs and reduced warm time by 25–33%. Process CPU rose 1.7
 ### 5o. Run a live host source tree inside a Wick container
 
 Deliver a complete read-only bind-mount workflow from an explicit macOS export through Wisp and the guest mount namespace to a Wick-launched ARM64 workload. Keep the export generic in Wisp. Wick selects the allowed source and validates the Docker request and destination. Use the pinned API and existing fixture image. Reject unsupported writes, paths outside the export and conflicting mounts. Verify isolation across repeated containers, cleanup on startup failure and disconnect, and host edits and atomic saves during a run. Exercise API replay and the stock CLI where available. Report container startup and warm tree timings separately from VM boot and compare parked and bounded polling under sustained and intermittent work. Keep compatibility claims scoped to tested workflows.
+
+**Implemented and verified through Docker Engine API v1.52 replay.** Wick accepts one read-only bind of the exact configured absolute export to `/src` in the preloaded ARM64 fixture. It accepts the literal `SOURCE:/src:ro` form or a structured bind with `ReadOnly=true`. The client cannot choose another host path, writable mode, additional mount or arbitrary destination. Wisp opens the export once. Only the mount decision and run ID cross the control channel. The probe still serves two foreground containers per VM with networking disabled.
+
+The child makes mount propagation private, mounts VirtioFS read-only with nodev, nosuid and noexec, changes root, drops to UID/GID 65534 and executes the fixture. Mount lifetime follows the child namespace. The mounted run checks write denial and reads the generated package tree. The second run checks that `/src` is empty. Both streams and exit code 7 were verified. This is a fixed workload, not a general OCI image or arbitrary host directory runner.
+
+**Recovery and edits.** The separate `-Dwick-fail-start=true` replay forced exec failure after mounting, verified empty streams and exit 36, then completed the isolated run and VM teardown. The `-Dtree-watch=true` replay observed an in-place edit and atomic replacement in a disposable tree while retaining the original open handle. Socket-pair tests cover disconnected attach and wait clients and a rejected create followed by a valid bind. A live Docker 29.10.2 attempt stopped before connection because the sandbox denied binding the per-user Unix socket (errno 1). Stock CLI compatibility remains unverified.
+
+**Reproduce** with a disposable 128-package tree created by the matching tree-host tool. Set `-Dwick-intermittent=true` for 50 ms pauses between traversals. Use `linux-smoke` instead of `tree-bench` for a single replay.
+
+```sh
+zig build tree-bench -Doptimize=ReleaseSafe -Dwick-replay=true \
+  -Dtree=true -Dtree-groups=128 -Dfs-root="$TREE" -Dfs-module="$MODULE" \
+  -Dtree-attrs=true -Dtree-entries=true -Dtree-plus=true -Dtree-spin=2048 -- "$IMAGE"
+```
+
+**Apple Silicon, 1,536 files.** Four alternating pairs per workload with tracing off, using the same signed probe per pair. Medians follow. PID 1 time starts at kernel entry. Container startup runs from just before clone through observation of the fixture's ready line after mount and exec, excluding API negotiation. Warm time excludes the deliberate pauses. CPU covers the complete child process including VM startup and both containers.
+
+| Workload | Polls | Kernel to PID 1 ms | Container startup µs | Warm walk ms | Process CPU ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Continuous | 0 | 329.5 | 536 | 94.12 | 1,475 |
+| Continuous | 2,048 | 322.5 | 498 | 68.64 | 1,593 |
+| Spaced | 0 | 317.5 | 532 | 102.00 | 1,529 |
+| Spaced | 2,048 | 318.0 | 512 | 66.79 | 1,563 |
+
+Polling improved warm time by 27% and 35% respectively. Process CPU increased by 8% and 2%. Keep polling opt-in. These timings do not measure battery use or compare against Kiri or Colima.
+
+### 5p. Persist guest-native build output across Wick containers
+
+Run Virtio block, control and VirtioFS together. Give the preloaded workload a read-only source tree and an explicitly selected writable guest-native cache backed by a disposable disk. Wick owns cache identity and mount policy. Prove reuse by a second container and after a clean VM restart, isolation from an unrelated container and absence of host source writes. Exercise invalid requests, failed startup, full storage and shutdown with pending I/O. Measure cold population, warm reuse, invalidation after an atomic source edit and flush costs separately. Keep disk ownership and teardown explicit and never format an existing user disk.

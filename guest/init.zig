@@ -51,7 +51,7 @@ fn checkControl() void {
     const hello = "1 HELLO\n";
     if (linux.write(fd, hello, hello.len) != hello.len) std.process.exit(15);
     if (@import("options").wick) {
-        @import("agent").serve(fd) catch std.process.exit(20);
+        @import("agent").serve(fd, @import("options").fail_start) catch std.process.exit(20);
         if (linux.close(fd) != 0) std.process.exit(19);
         return;
     }
@@ -70,6 +70,7 @@ fn checkFs() void {
         const rc = linux.syscall3(.init_module, @intFromPtr(module), module.len, @intFromPtr(""));
         if (rc != 0) std.process.exit(29);
     }
+    if (@import("options").wick) return;
     if (@import("options").host_fs) {
         if (linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0) != 0) std.process.exit(48);
     }
