@@ -2,7 +2,11 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (@import("options").host_fs) 3 else 2;
-    if (args.len != expected) {
+    var trial = Trial{};
+    if (@import("options").tree and args.len == expected + 2) {
+        trial.spin = try std.fmt.parseInt(u12, args[expected], 10);
+        trial.trace = try std.fmt.parseInt(u1, args[expected + 1], 10) == 1;
+    } else if (args.len != expected) {
         std.log.err("usage: zig build linux-smoke -- /path/to/ARM64/Image", .{});
         return error.ExpectedLinuxImagePath;
     }
@@ -33,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
             try dir.open(args[1]);
         }
         defer if (root) |dir| dir.deinit();
-        try bootOnce(init.io, image, layout.offset, &.{}, 0, root);
+        try bootOnce(init.io, image, layout.offset, &.{}, 0, root, trial);
         if (@import("options").tree and !@import("options").tree_watch) {
             root.?.report(treeVisits());
         }
@@ -53,7 +57,7 @@ pub fn main(init: std.process.Init) !void {
         const mapped = hvf.mmap(null, size, flags, hvf.MAP_SHARED, fd, 0);
         if (mapped == hvf.MAP_FAILED) return error.MapDiskFailed;
         const bytes: [*]u8 = @ptrCast(mapped orelse return error.NullDiskMapping);
-        const result = bootOnce(init.io, image, layout.offset, bytes[0..size], iteration, null);
+        const result = bootOnce(init.io, image, layout.offset, bytes[0..size], iteration, null, .{});
         if (hvf.munmap(mapped, size) != 0) return error.UnmapDiskFailed;
         try result;
     }
@@ -67,6 +71,11 @@ fn syncDisk(disk: []u8) !void {
     if (hvf.msync(disk.ptr, disk.len, hvf.MS_SYNC) != 0) return error.DiskFlushFailed;
 }
 
+const Trial = struct {
+    spin: u12 = @import("options").tree_spin,
+    trace: bool = @import("options").tree_handoff,
+};
+
 fn bootOnce(
     io: std.Io,
     image: []const u8,
@@ -74,6 +83,7 @@ fn bootOnce(
     disk: []u8,
     iteration: usize,
     root: ?*Export,
+    trial: Trial,
 ) !void {
     const ram = try allocateRam();
     @memcpy(ram[offset..][0..image.len], image);
@@ -87,6 +97,7 @@ fn bootOnce(
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
     if (block_enabled) device.sync = syncDisk;
     var devices = Devices{
+        .trial = trial,
         .fs = Fs.init(ram, ram_base),
         .block = &device,
         .control = Control.init(ram, ram_base, if (iteration == 0) '1' else '2'),
@@ -124,6 +135,7 @@ const wick_enabled = @import("options").wick;
 const block_enabled = @import("options").block;
 const Control = @import("wisp").control.Device;
 const Devices = struct {
+    trial: Trial,
     fs: Fs,
     block: *Block,
     control: Control,
@@ -223,7 +235,10 @@ fn runWithWorker(
         .staging = staging,
     };
     if (block_enabled) try worker.start();
+    var handoff = FsWorker.Handoff{};
     var fs_worker = FsWorker{
+        .handoff = if (devices.trial.trace) &handoff else null,
+        .spin_limit = devices.trial.spin,
         .io = io,
         .device = &devices.fs,
         .wake = wakeVcpu,
@@ -233,6 +248,7 @@ fn runWithWorker(
     const result = run(io, vcpu, exit_info, entry, started, devices, &worker, &fs_worker);
     try fs_worker.shutdown();
     try worker.shutdown();
+    if (devices.trial.trace) handoff.report();
     return result;
 }
 

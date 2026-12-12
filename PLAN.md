@@ -280,3 +280,41 @@ Refresh alone won four pairs by 0.82–6.13 ms. The median difference was about 
 ### 5n. Measure VirtioFS worker handoff cost
 
 The pressure workload still submits about 4.2 worker signals per file. Separate queue wait, backend service and completion delivery for the most frequent operations. Use bounded opt-in timing and compare uninstrumented guest times across the three tree sizes. Check concurrency and shutdown with pending requests before changing scheduling. Keep host filesystem work off the vCPU.
+
+**Implemented and measured.** The vCPU stages one request and signals the existing event. The worker optionally polls that event for a bounded number of iterations after waking the vCPU, then parks as before. A zero limit parks immediately. No new threads, I/O on the vCPU, per-request allocations, buffer copies or locks. The upper bound is 4,095 acquire loads and spin hints per completion. Reset and shutdown use the same event. The worker joins before the probe reads the totals.
+
+`-Dtree-handoff=true` records four awake-clock samples per request in fixed storage. Queue time runs from staged submission to worker start. Service covers device processing including the backend. Delivery runs from processing completion through reply copy and used-ring publication. It excludes interrupt handling and guest consumption. Spin hits count observed event signals, which may include control notifications. Timing is off by default.
+
+**Reproduce** with Zig 0.17.0, Python 3, the same ARM64 kernel and module, and a separate matching tree-host fixture for each group count (8, 128, 384). The benchmark uses one signed binary per size. It reports two traced boots followed by four pairs in alternating order without trace clocks, as JSON lines. Each trace must account for every submission.
+
+```sh
+zig build tree-bench -Doptimize=ReleaseSafe -Dtree=true -Dtree-groups=384 \
+  -Dfs-root="$TREE" -Dfs-module="$MODULE" -Dtree-attrs=true \
+  -Dtree-entries=true -Dtree-plus=true -Dtree-spin=2048 -- "$IMAGE"
+```
+
+**Apple Silicon results.** The 5k cache policy, one vCPU and one worker were held fixed. Each cell shows parked → 2,048 polls. Guest time is the median of warm medians. CPU is the median child process user plus system time across a complete boot, including guest-local work. Traced queue means include the first traversal and are separate from guest timing.
+
+| Files | Warm ms | Process CPU ms | Mean queue µs | Median VM exits |
+| ---: | ---: | ---: | ---: | ---: |
+| 96 | 5.78 → 4.33 | 425 → 437 | 3.95 → 0.25 | 47,032 → 49,128 |
+| 1,536 | 98.26 → 67.12 | 1,638 → 1,667 | 5.60 → 0.31 | 252,203 → 266,695 |
+| 4,608 | 366.55 → 245.22 | 5,043 → 5,178 | 5.26 → 0.15 | 842,640 → 867,679 |
+
+Mean worker timings in µs per request on the 4,608-file tree follow. Each mode has one diagnostic boot. Scheduling and clock overhead affect these samples.
+
+| Operation | Queue | Service | Delivery |
+| --- | ---: | ---: | ---: |
+| LOOKUP | 5.82 → 0.10 | 14.84 → 10.45 | 3.60 → 6.67 |
+| OPEN | 5.13 → 0.27 | 0.10 → 0.03 | 1.69 → 1.23 |
+| READ | 4.39 → 0.11 | 1.13 → 0.74 | 2.79 → 1.04 |
+| RELEASE | 6.17 → 0.10 | 0.09 → 0.03 | 3.93 → 1.04 |
+| FORGET | 4.95 → 0.11 | 0.93 → 0.44 | 2.60 → 0.75 |
+| READDIRPLUS | 5.22 → 0.12 | 65.40 → 59.50 | 2.49 → 3.85 |
+| All | 5.26 → 0.15 | 5.12 → 4.19 | 2.87 → 1.89 |
+
+Polling won all 12 pairs and reduced warm time by 25–33%. Process CPU rose 1.7–2.7% and VM exits increased at every size. Keep polling opt-in pending intermittent-workload and energy measurements. A two-thread polling run verified 101,376 visits and the live-edit run verified both writes and replacement. Tests cover pending reset, shutdown, restart, truncated headers and requests with payloads.
+
+### 5o. Run a live host source tree inside a Wick container
+
+Deliver a complete read-only bind-mount workflow from an explicit macOS export through Wisp and the guest mount namespace to a Wick-launched ARM64 workload. Keep the export generic in Wisp. Wick selects the allowed source and validates the Docker request and destination. Use the pinned API and existing fixture image. Reject unsupported writes, paths outside the export and conflicting mounts. Verify isolation across repeated containers, cleanup on startup failure and disconnect, and host edits and atomic saves during a run. Exercise API replay and the stock CLI where available. Report container startup and warm tree timings separately from VM boot and compare parked and bounded polling under sustained and intermittent work. Keep compatibility claims scoped to tested workflows.

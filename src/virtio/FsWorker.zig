@@ -6,6 +6,9 @@ const fs = @import("fs.zig");
 const split = @import("split_queue.zig");
 const mmio = @import("mmio.zig");
 
+pub const Handoff = @import("FsHandoff.zig");
+handoff: ?*Handoff = null,
+spin_limit: u12 = 0,
 device: *fs.Device,
 io: std.Io,
 wake: *const fn (u64) void,
@@ -43,14 +46,25 @@ fn work(self: *Worker) void {
             self.finished.set(self.io);
             continue;
         }
+        if (self.handoff) |trace| trace.started = std.Io.Clock.awake.now(self.io);
         self.written = self.device.process(
             self.index,
             self.input[0..self.length],
             self.capacity,
             &self.reply,
         );
+        if (self.handoff) |trace| trace.finished = std.Io.Clock.awake.now(self.io);
         self.finished.set(self.io);
         self.wake(self.wake_id);
+        // Only the worker polls. The event remains set until the next
+        // iteration consumes it, including a reset or shutdown notification.
+        for (0..self.spin_limit) |_| {
+            if (self.submitted.isSet()) {
+                if (self.handoff) |trace| trace.spin_hits +|= 1;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
     }
 }
 
@@ -119,6 +133,7 @@ fn submit(self: *Worker) !void {
         self.count = chain.len;
         self.busy = true;
         self.submissions +|= 1;
+        if (self.handoff) |trace| trace.submitted = std.Io.Clock.awake.now(self.io);
         self.submitted.set(self.io);
         return;
     }
@@ -138,21 +153,36 @@ fn publish(self: *Worker) !void {
     self.busy = false;
     self.finished.reset();
     try self.device.transport.complete(.{ .index = self.index, .written_bytes = self.written });
+    if (self.handoff) |trace| trace.record(self.input[0..self.length], std.Io.Clock.awake.now(self.io));
 }
 
 test "reset and shutdown drain a staged request before releasing the queue" {
     const Hooks = struct {
         fn wake(_: u64) void {}
+        fn request(_: *anyopaque, _: fs.Input, _: []const u8, _: *fs.Reply) void {
+            unreachable; // INIT is handled by the device.
+        }
+        fn onReset(context: *anyopaque) void {
+            const resets: *usize = @ptrCast(@alignCast(context));
+            resets.* += 1;
+        }
     };
     var ram: [512]u8 = @splat(0);
     var device = fs.Device.init(&ram, 0);
+    var resets: usize = 0;
+    device.backend = .{ .context = &resets, .request = Hooks.request, .reset = Hooks.onReset };
     var worker = Worker{
         .device = &device,
         .io = std.testing.io,
         .wake = Hooks.wake,
         .wake_id = 0,
     };
-    for ([_]bool{ true, false }) |reset| {
+    var trace = Handoff{};
+    for (0..4) |iteration| {
+        const reset = iteration % 2 == 0;
+        device.initialized = false;
+        worker.spin_limit = if (iteration < 2) 0 else std.math.maxInt(u12);
+        worker.handoff = if (iteration < 2) null else &trace;
         @memset(&ram, 0);
         ram[0..16].* = .{ 128, 0, 0, 0, 0, 0, 0, 0, 104, 0, 0, 0, 1, 0, 1, 0 };
         ram[16..32].* = .{ 0, 1, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0, 2, 0, 0, 0 };
@@ -181,5 +211,11 @@ test "reset and shutdown drain a staged request before releasing the queue" {
         try std.testing.expectEqual(@as(u8, 42), ram[264]);
         try std.testing.expectEqual(!reset, device.initialized);
         try std.testing.expectError(error.WorkerStopped, worker.write(.queue_notify, 1));
+        try std.testing.expect(!worker.busy and !worker.submitted.isSet() and !worker.finished.isSet());
     }
+    try std.testing.expectEqual(2, resets);
+    try std.testing.expectEqual(4, worker.submissions);
+    var traced: u64 = 0;
+    for (trace.totals) |total| traced += total.calls;
+    try std.testing.expectEqual(2, traced);
 }

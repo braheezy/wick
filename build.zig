@@ -211,6 +211,11 @@ pub fn build(b: *std.Build) void {
     }
     const filter = b.option(bool, "tree-filter", "Check cached paths before speculative opens under pressure") orelse plus;
     if (filter and !plus) linux_smoke.dependOn(&b.addFail("tree-filter requires tree-plus").step);
+    const handoff = b.option(bool, "tree-handoff", "Measure VirtioFS handoff by opcode") orelse false;
+    const spin = b.option(u12, "tree-spin", "Worker polling iterations after wake (0..4095)") orelse 0;
+    if ((handoff or spin != 0) and !tree) linux_smoke.dependOn(&b.addFail("worker trials require tree").step);
+    options.addOption(bool, "tree_handoff", handoff);
+    options.addOption(u12, "tree_spin", spin);
     const refresh = b.option(bool, "tree-refresh", "Keep verified cached names valid under pressure") orelse false;
     if (refresh and !entries) linux_smoke.dependOn(&b.addFail("tree-refresh requires tree-entries").step);
     options.addOption(bool, "tree_refresh", refresh);
@@ -302,6 +307,20 @@ pub fn build(b: *std.Build) void {
     if (root) |path| run_linux.addArg(path);
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);
+
+    const tree_bench = b.step("tree-bench", "Compare parked and polling VirtioFS workers");
+    if (tree and root != null and !watch and !profile and !parallel and !handoff and spin != 0) {
+        const compare = b.addSystemCommand(&.{"python3"});
+        compare.addFileArg(b.path("guest/tree_bench.py"));
+        compare.addFileArg(signed_linux);
+        compare.addArg(root.?);
+        compare.addArg(b.fmt("{d}", .{spin}));
+        compare.addPassthruArgs();
+        compare.stdio = .inherit;
+        tree_bench.dependOn(&compare.step);
+    } else {
+        tree_bench.dependOn(&b.addFail("tree-bench requires a serial -Dtree=true, -Dfs-root and nonzero -Dtree-spin without profiling").step);
+    }
 
     const bench = b.step("bench", "Time the signed Linux boot probe with Hyperfine");
     if (b.option([]const u8, "image", "ARM64 Linux Image path for bench")) |image| {
