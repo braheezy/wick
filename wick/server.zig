@@ -3,6 +3,8 @@
 const std = @import("std");
 const c = @import("c");
 const Server = @This();
+const mounts = @import("mount.zig");
+const protocol = @import("protocol.zig");
 
 listener: i32,
 path: [108:0]u8 = @splat(0),
@@ -14,7 +16,10 @@ number: u8 = '0',
 exit_code: u8 = 0,
 automatic: bool = false,
 source: ?[]const u8 = null,
-mounted: bool = false,
+plan: mounts.Plan = .empty,
+cache: bool = false,
+restarted: bool = false,
+edit: bool = false,
 fail_start: bool = false,
 
 replay: bool = false,
@@ -155,7 +160,7 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
-        const mounted = try @import("mount.zig").select(value.HostConfig, self.source);
+        const plan = try mounts.select(value.HostConfig, self.source, self.cache);
         const next = self.number + 1;
         var result: [128]u8 = undefined;
         const body = try std.fmt.bufPrint(
@@ -164,7 +169,7 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
             .{ prefix, next },
         );
         try respond(fd, "201 Created", body);
-        self.mounted = mounted;
+        self.plan = plan;
         self.automatic = value.HostConfig.AutoRemove;
         self.number = next;
         self.state = .created;
@@ -228,6 +233,20 @@ fn sendStream(fd: i32, header: []const u8, data: []const u8) !void {
     try send(fd, "\n");
 }
 
+pub fn limit(self: *const Server) u8 {
+    if (!self.cache) return '2';
+    return if (self.restarted) '4' else '3';
+}
+
+fn command(self: *const Server) protocol.Mode {
+    if (self.plan == .empty) return .RUN;
+    if (self.fail_start and self.number == '1') return if (self.cache) .ERR else .BAD;
+    if (self.plan == .source) return .SRC;
+    if (self.restarted and self.number == '3') return .FUL;
+    if (self.restarted and self.number == '2' and self.edit) return .EDT;
+    return .BLD;
+}
+
 pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
     const self: *Server = @ptrCast(@alignCast(context));
     if (std.mem.eql(u8, line, "1 HELLO")) {
@@ -253,7 +272,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             'X' => self.exit_code = try std.fmt.parseInt(u8, data, 10),
             else => return error.BadGuestFrame,
         }
-        self.mounted = false;
+        self.plan = .empty;
         close(self.attached);
         self.attached = -1;
         self.state = .exited;
@@ -267,15 +286,19 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         if (self.automatic) self.state = .empty;
         while (self.state == .exited) try self.acceptRequest();
     }
-    if (self.number == '2') {
+    if (self.number == self.limit()) {
         @memcpy(output[0..7], "1 STOP\n");
         return 7;
     }
     while (self.state != .running) try self.acceptRequest();
-    if (self.replay and self.mounted != (self.number == '1' and self.source != null))
-        return error.UnexpectedMount;
-    const command = if (self.mounted) "SRC" else "RUN";
-    return (try std.fmt.bufPrint(output, "1 {s} {c}\n", .{ command, self.number })).len;
+    if (self.replay) {
+        const expected: mounts.Plan = if (self.number == self.limit() or self.source == null)
+            .empty
+        else if (self.cache) .build else .source;
+        if (self.plan != expected) return error.UnexpectedMount;
+    }
+    const request = protocol.Request{ .mode = self.command(), .id = self.number };
+    return request.encode(output);
 }
 
 fn nextRequest(self: *Server) !i32 {
@@ -292,7 +315,13 @@ fn nextRequest(self: *Server) !i32 {
         .{ prefix, self.number, steps[self.step] },
     );
     // Replay a mounted run followed by an isolated run in the same VM.
-    const source = if (self.number == '0') self.source else null;
+    const selected = [_]mounts.Mount{
+        .{ .Type = "bind", .Source = self.source orelse "", .Target = "/src", .ReadOnly = true },
+        mounts.volume,
+    };
+    const count: usize = if (self.number + 1 == self.limit() or self.source == null)
+        0
+    else if (self.cache) 2 else 1;
     var storage: [7168]u8 = undefined;
     var body = std.Io.Writer.fixed(&storage);
     if (self.step == 0) try std.json.Stringify.value(.{
@@ -300,12 +329,7 @@ fn nextRequest(self: *Server) !i32 {
         .HostConfig = .{
             .NetworkMode = "none",
             .AutoRemove = true,
-            .Mounts = if (source) |root| &.{.{
-                .Type = "bind",
-                .Source = root,
-                .Target = "/src",
-                .ReadOnly = true,
-            }} else null,
+            .Mounts = selected[0..count],
         },
     }, .{}, &body);
     var buffer: [8192]u8 = undefined;
@@ -320,10 +344,24 @@ fn nextRequest(self: *Server) !i32 {
     return pair[0];
 }
 
+fn expectedOutput(self: *const Server) []const u8 {
+    if (!self.cache or self.number == self.limit()) return "wick stdout\n";
+    if (!self.restarted and (self.number == '1' or self.fail_start)) return "cache cold\n";
+    if (self.restarted and self.number == '3') return "cache full\n";
+    if (self.restarted and self.number == '2' and self.edit) return "cache changed\n";
+    return "cache hit\n";
+}
+
 fn verify(self: *Server) !void {
     const failed = self.fail_start and self.number == '1';
-    const streams = if (failed) "" else "\x01\x00\x00\x00\x00\x00\x00\x0cwick stdout\n" ++
-        "\x02\x00\x00\x00\x00\x00\x00\x0cwick stderr\n";
+    const text = self.expectedOutput();
+    var streams: [64]u8 = @splat(0);
+    streams[0] = 1;
+    streams[7] = @intCast(text.len);
+    @memcpy(streams[8..][0..text.len], text);
+    const err = "\x02\x00\x00\x00\x00\x00\x00\x0cwick stderr\n";
+    @memcpy(streams[8 + text.len ..][0..err.len], err);
+    const length = if (failed) 0 else 8 + text.len + err.len;
     const exit = if (failed) "{\"StatusCode\":36}\n" else "{\"StatusCode\":7}\n";
     const statuses = [_][]const u8{ "201", "101", "200", "204" };
     for (&self.peers, statuses, 0..) |*peer, status, index| {
@@ -340,7 +378,7 @@ fn verify(self: *Server) !void {
         if (used < 12 or !std.mem.eql(u8, buffer[9..12], status)) return error.BadHttpStatus;
         const end = std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n") orelse return error.NoBody;
         const data = buffer[end + 4 .. used];
-        if (index == 1 and !std.mem.eql(u8, data, streams)) return error.InvalidStreams;
+        if (index == 1 and !std.mem.eql(u8, data, streams[0..length])) return error.InvalidStreams;
         if (index == 2 and !std.mem.eql(u8, data, exit)) return error.InvalidExitCode;
     }
     self.step = 0;
@@ -352,7 +390,7 @@ test "disconnected attach and wait peers release a mounted auto-remove run" {
         .listener = -1,
         .number = '2',
         .state = .running,
-        .mounted = true,
+        .plan = .build,
         .automatic = true,
     };
     defer close(server.attached);
@@ -371,7 +409,7 @@ test "disconnected attach and wait peers release a mounted auto-remove run" {
     const size = try exchange(&server, "1 X 2 7", &output);
     try std.testing.expectEqualStrings("1 STOP\n", output[0..size]);
     try std.testing.expectEqual(-1, server.waiting);
-    try std.testing.expect(server.state == .empty and !server.mounted);
+    try std.testing.expect(server.state == .empty and server.plan == .empty);
 }
 
 test "rejected create leaves the next mount decision untouched" {
@@ -388,11 +426,11 @@ test "rejected create leaves the next mount decision untouched" {
         ,
     };
     try std.testing.expectError(error.UnsupportedMount, server.handle(pair[0], request));
-    try std.testing.expect(server.state == .empty and server.number == '0' and !server.mounted);
+    try std.testing.expect(server.state == .empty and server.number == '0' and server.plan == .empty);
     var valid = request;
     valid.body =
         \\{"Image":"wick-fixture:latest","HostConfig":{"NetworkMode":"none","Binds":["/allowed:/src:ro"]}}
     ;
     try server.handle(pair[0], valid);
-    try std.testing.expect(server.state == .created and server.mounted);
+    try std.testing.expect(server.state == .created and server.plan == .source);
 }

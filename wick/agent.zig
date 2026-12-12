@@ -1,17 +1,19 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-pub fn serve(fd: i32, fail_start: bool) !void {
+const protocol = @import("protocol.zig");
+const Mode = protocol.Mode;
+
+pub fn serve(fd: i32, cache: bool) !void {
     // The fixture has bounded single-line streams. Each reply carries the request ID.
     var frame: [32]u8 = undefined;
-    for (0..3) |_| {
+    if (cache) try prepareCache();
+    for (0..5) |_| {
         const size = linux.read(fd, &frame, frame.len);
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
-        if (size != 8) return error.InvalidRequest;
-        const mounted = std.mem.eql(u8, frame[0..6], "1 SRC ");
-        if (!mounted and !std.mem.eql(u8, frame[0..6], "1 RUN ")) return error.InvalidRequest;
-        if (frame[7] != '\n' or !std.ascii.isDigit(frame[6])) return error.InvalidRequest;
-        try run(fd, frame[6], mounted, fail_start and mounted);
+        if (size > frame.len) return error.ReadRequest;
+        const request = try protocol.Request.decode(frame[0..size]);
+        try run(fd, request.id, request.mode, cache);
     }
     return error.RunLimit;
 }
@@ -20,7 +22,23 @@ fn close(fd: i32) void {
     if (linux.close(fd) != 0) std.process.exit(31);
 }
 
-fn run(fd: i32, id: u8, mounted: bool, fail_start: bool) !void {
+// Only the agent owns the parent of the cache directory. Never follow a
+// supplied seed's symlink or expose the ext4 root to a fixture.
+fn prepareCache() !void {
+    const path = "/mnt/wick-build";
+    const created = linux.errno(linux.mkdirat(linux.AT.FDCWD, path, 0o700));
+    if (created != .SUCCESS and created != .EXIST) return error.CreateCache;
+    const raw = linux.openat(linux.AT.FDCWD, path, .{ .DIRECTORY = true, .NOFOLLOW = true }, 0);
+    if (raw > std.math.maxInt(i32)) return error.OpenCache;
+    const dir: i32 = @intCast(raw);
+    defer close(dir);
+    if (linux.fchown(dir, 65534, 65534) != 0) return error.CacheOwner;
+}
+
+fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
+    const mounted = mode != .RUN;
+    const volume = mode.volume();
+    if (volume and !cache) return error.NoCache;
     var output: [2]i32 = undefined;
     var diagnostic: [2]i32 = undefined;
     if (linux.pipe2(&output, .{}) != 0) return error.PipeFailed;
@@ -57,10 +75,12 @@ fn run(fd: i32, id: u8, mounted: bool, fail_start: bool) !void {
             const ro = linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
             if (linux.mount("wisp", "/image/src", "virtiofs", ro, 0) != 0) std.process.exit(38);
         }
+        if (volume and linux.mount("/mnt/wick-build", "/image/cache", null, linux.MS.BIND, 0) != 0)
+            std.process.exit(39);
         if (linux.chroot("/image") != 0 or linux.chdir("/") != 0) std.process.exit(34);
         if (linux.setgid(65534) != 0 or linux.setuid(65534) != 0) std.process.exit(35);
-        const argv: [*:null]const ?[*:0]const u8 = if (mounted) &.{ "/fixture", "src" } else &.{"/fixture"};
-        const program = if (fail_start) "/missing" else "/fixture";
+        const argv: [*:null]const ?[*:0]const u8 = if (mounted) &.{ "/fixture", @tagName(mode) } else &.{"/fixture"};
+        const program = if (mode == .BAD or mode == .ERR) "/missing" else "/fixture";
         if (linux.execve(program, argv, &.{}) != 0) std.process.exit(36);
         unreachable;
     }
@@ -109,7 +129,7 @@ fn metrics(io: std.Io, pipe: i32, started: std.Io.Timestamp) !void {
                 try log.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "wick startup_ns={d}\n", .{ns}));
             } else {
                 if (!std.mem.startsWith(u8, line, "tree ")) return error.BadPrelude;
-                const more = std.mem.eql(u8, line, "tree waiting for edit\n");
+                const more = std.mem.eql(u8, line, "tree waiting for edit\n") or std.mem.eql(u8, line, "tree waiting for cache edit\n");
                 try log.writeStreamingAll(io, line);
                 if (!more) return;
             }

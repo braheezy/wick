@@ -31,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
             .limited(1024 * 1024),
         );
         try entry(output, .{ .inode = 4, .name = "image", .mode = 0o040755 });
+        try entry(output, .{ .inode = 8, .name = "image/cache", .mode = 0o040755 });
         try entry(output, .{
             .inode = 7,
             .name = "image/src",

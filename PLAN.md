@@ -347,3 +347,38 @@ Polling improved warm time by 27% and 35% respectively. Process CPU increased by
 ### 5p. Persist guest-native build output across Wick containers
 
 Run Virtio block, control and VirtioFS together. Give the preloaded workload a read-only source tree and an explicitly selected writable guest-native cache backed by a disposable disk. Wick owns cache identity and mount policy. Prove reuse by a second container and after a clean VM restart, isolation from an unrelated container and absence of host source writes. Exercise invalid requests, failed startup, full storage and shutdown with pending I/O. Measure cold population, warm reuse, invalidation after an atomic source edit and flush costs separately. Keep disk ownership and teardown explicit and never format an existing user disk.
+
+**Implemented for the Docker v1.52 replay.** Wick accepts the named volume `wick-build` at `/cache` together with the explicitly selected read-only `/src` bind. The shared control format carries a fixed operation and run ID. The guest agent owns the ext4 mount and bind-mounts only the cache subdirectory into authorized child namespaces. The fixture runs as UID 65534. An unrelated fixture checks that both mount points are empty on each boot.
+
+Wisp reads an explicit 16 MiB empty ext4 seed directly into a new, unlinked disk mapping. Both workers drain before their buffers and the VM are released. The guest unmounts ext4 before poweroff, and the host requires a successful Virtio flush. The second VM remaps the same temporary file without reloading the seed. Closing the final descriptor discards the cache. This verifies a clean VM restart within one probe process. Crash recovery, persistence across host launches and live Docker volume management remain open.
+
+**Workload.** The fixture parses the generated u32 constant in `pkg0/mod0.zig` and builds a 256 KiB multiplication table. A BLAKE3 source key selects reuse and a separate digest checks the output. The fixture preallocates the staging file, writes and syncs it, renames it into place and syncs the directory. The full-disk trial reserves space until ENOSPC, requires another publication to fail and verifies the previous artifact. These are synthetic artifact timings, not compiler timings.
+
+**Reproduce** with an empty 16 MiB ext4 image, a guest kernel with ext4 and Virtio block support, and its VirtioFS module. For example, on a machine with e2fsprogs use a fresh temporary directory and a new filename.
+
+```sh
+seed_dir=$(mktemp -d) || exit 1
+SEED="$seed_dir/empty.ext4"
+mke2fs -t ext4 -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$SEED" 4096
+zig build cache-bench -Doptimize=ReleaseSafe -Dwick-replay=true \
+  -Dwick-cache="$SEED" -Dtree=true -Dtree-watch=true -Dtree-attrs=true \
+  -Dtree-plus=true -Dtree-entries=true -Dfs-module="$MODULE" -- "$IMAGE"
+```
+
+The benchmark creates a disposable source, verifies its contents and modification times around one atomic replacement, and checks the seed digest after each replay. To exercise failed startup use `linux-smoke` with the same seed and a disposable tree root, replacing `-Dtree-watch=true` with `-Dfs-root="$TREE" -Dwick-fail-start=true`.
+
+**Apple Silicon measurements.** Five ReleaseSafe replays each used two boots, seven containers, one vCPU and parked workers. Median guest operation times exclude VM startup, container launch and the wait for the edit. Flush time includes file sync, rename and directory sync within the total.
+
+| Operation | Total ms | Flush ms |
+| --- | ---: | ---: |
+| Cold build | 1.207 | 0.632 |
+| Second container hit | 0.405 | — |
+| First hit after VM restart | 0.648 | — |
+| Rebuild after atomic replacement | 1.677 | 0.677 |
+| Fill, reject publication and verify prior output | 1.568 | — |
+
+All five replays passed. A separate replay failed exec after both mounts, recovered in the next container and verified reuse after restart. An undersized seed failed before boot. Pure tests cover mount authorization, invalid control frames, malformed source, corrupted output and shutdown with staged block and filesystem requests. The original two-boot block, bare Wick and source-only replays still pass.
+
+### 5q. Give a Wick workload a working network path
+
+Deliver a complete bounded Virtio-net path from a Linux guest to a disposable host-local service. Pin and verify the ABI, separate generic packet transport from Wick network policy, and compare macOS backend options against entitlement and distribution constraints. Start with explicit local endpoints. Exercise a real request and response in a container, keep network-disabled containers isolated, and verify concurrent traffic alongside source reads and cache writes. Test malformed chains, backpressure, disconnect, reset and teardown with pending I/O. Report throughput, latency, CPU, copies and wakeups with an equivalent guest-local baseline. Keep external connectivity and Docker port publishing claims limited to verified workflows.

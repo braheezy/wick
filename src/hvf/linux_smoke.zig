@@ -1,7 +1,7 @@
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     const args = try init.minimal.args.toSlice(gpa);
-    const expected: usize = if (@import("options").host_fs) 3 else 2;
+    const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
     if (@import("options").tree and args.len == expected + 2) {
         trial.spin = try std.fmt.parseInt(u12, args[expected], 10);
@@ -11,8 +11,8 @@ pub fn main(init: std.process.Init) !void {
         return error.ExpectedLinuxImagePath;
     }
 
-    if (fs_enabled and block_enabled) return error.ConflictingProbeModes;
-    if (wick_enabled and block_enabled) return error.ConflictingProbeModes;
+    if (!cache_enabled and fs_enabled and block_enabled) return error.ConflictingProbeModes;
+    if (!cache_enabled and wick_enabled and block_enabled) return error.ConflictingProbeModes;
     const image = try std.Io.Dir.cwd().readFileAlloc(
         init.io,
         args[expected - 1],
@@ -20,24 +20,24 @@ pub fn main(init: std.process.Init) !void {
         .limited(dtb_offset),
     );
     const layout = try linux_image.layout(image, dtb_offset);
-    if (!block_enabled) {
-        const root: ?*Export = if (@import("options").host_fs) try gpa.create(Export) else null;
-        if (root) |dir| {
-            dir.* = .{};
-            if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
-            if (@import("options").tree_entries) dir.entry_ns = std.time.ns_per_ms;
-            dir.refresh = @import("options").tree_refresh;
-            dir.reuse = @import("options").tree_reuse;
-            dir.plus = @import("options").tree_plus;
-            if (@import("options").tree_profile) {
-                const profile = try gpa.create(Export.Profile);
-                profile.* = .{ .io = init.io };
-                dir.profile = profile;
-            }
-            try dir.open(args[1]);
-            trial.source = args[1];
+    const root: ?*Export = if (@import("options").host_fs) try gpa.create(Export) else null;
+    if (root) |dir| {
+        dir.* = .{};
+        if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
+        if (@import("options").tree_entries) dir.entry_ns = std.time.ns_per_ms;
+        dir.refresh = @import("options").tree_refresh;
+        dir.reuse = @import("options").tree_reuse;
+        dir.plus = @import("options").tree_plus;
+        if (@import("options").tree_profile) {
+            const profile = try gpa.create(Export.Profile);
+            profile.* = .{ .io = init.io };
+            dir.profile = profile;
         }
-        defer if (root) |dir| dir.deinit();
+        try dir.open(args[1]);
+        trial.source = args[1];
+    }
+    defer if (root) |dir| dir.deinit();
+    if (!block_enabled) {
         try bootOnce(init.io, image, layout.offset, &.{}, 0, root, trial);
         if (@import("options").tree and !@import("options").tree_watch and !wick_enabled) {
             root.?.report(treeVisits());
@@ -51,17 +51,33 @@ pub fn main(init: std.process.Init) !void {
     if (fd < 0) return error.CreateDiskFailed;
     defer if (hvf.close(fd) != 0) std.log.err("disk close failed", .{});
     if (hvf.unlink(&path) != 0) return error.UnlinkDiskFailed;
-    const size = 4 * 1024 * 1024;
+    const size = if (cache_enabled) 16 * 1024 * 1024 else 4 * 1024 * 1024;
     if (hvf.ftruncate(fd, size) != 0) return error.ResizeDiskFailed;
     for (0..2) |iteration| {
         const flags = hvf.PROT_READ | hvf.PROT_WRITE;
         const mapped = hvf.mmap(null, size, flags, hvf.MAP_SHARED, fd, 0);
         if (mapped == hvf.MAP_FAILED) return error.MapDiskFailed;
         const bytes: [*]u8 = @ptrCast(mapped orelse return error.NullDiskMapping);
-        const result = bootOnce(init.io, image, layout.offset, bytes[0..size], iteration, null, .{});
+        const disk = bytes[0..size];
+        if (cache_enabled and iteration == 0) {
+            loadSeed(init.io, args[2], disk) catch |err| {
+                if (hvf.munmap(mapped, size) != 0) return error.UnmapDiskFailed;
+                return err;
+            };
+        }
+        const result = bootOnce(init.io, image, layout.offset, disk, iteration, root, trial);
         if (hvf.munmap(mapped, size) != 0) return error.UnmapDiskFailed;
         try result;
     }
+}
+
+// The seed is never mapped writable. Copy directly into the disposable
+// mapping once, then remap the same disk for the clean restart.
+fn loadSeed(io: std.Io, path: []const u8, disk: []u8) !void {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    if (try file.length(io) != disk.len) return error.InvalidSeedSize;
+    if (try file.readPositionalAll(io, disk, 0) != disk.len) return error.ShortSeed;
 }
 
 fn treeVisits() u64 {
@@ -112,7 +128,10 @@ fn bootOnce(
             return failure;
         };
         server.source = trial.source;
-        server.fail_start = @import("options").fail_start;
+        server.fail_start = @import("options").fail_start and iteration == 0;
+        server.cache = cache_enabled;
+        server.restarted = iteration != 0;
+        server.edit = cache_enabled and @import("options").tree_watch;
         devices.control.handler = .{ .context = &server, .exchange = @import("wick").exchange };
     }
     defer if (wick_enabled) server.deinit();
@@ -126,7 +145,10 @@ fn bootOnce(
     try check("hv_vm_destroy", hvf.hv_vm_destroy());
     try releaseRam(ram);
     const verified = try result;
-    if (verified != (iteration == 1)) return error.UnexpectedDiskContents;
+    if (cache_enabled) {
+        if (!verified or device.flush_count == 0) return error.CacheNotFlushed;
+        std.log.info("cache boot={d} flushes={d}", .{ iteration + 1, device.flush_count });
+    } else if (verified != (iteration == 1)) return error.UnexpectedDiskContents;
     if (block_enabled and iteration == 0 and device.flush_count == 0) return error.MissingFlush;
     std.log.info("guest powered off and VM resources released", .{});
 }
@@ -136,6 +158,7 @@ const FsWorker = @import("wisp").FsWorker;
 const Fs = @import("wisp").fs.Device;
 const fs_enabled = @import("options").fs;
 const wick_enabled = @import("options").wick;
+const cache_enabled = @import("options").cache;
 const block_enabled = @import("options").block;
 const Control = @import("wisp").control.Device;
 const Devices = struct {
@@ -248,10 +271,14 @@ fn runWithWorker(
         .wake = wakeVcpu,
         .wake_id = vcpu,
     };
-    if (fs_enabled) try fs_worker.start();
+    if (fs_enabled) fs_worker.start() catch |err| {
+        try worker.shutdown();
+        return err;
+    };
     const result = run(io, vcpu, exit_info, entry, started, devices, &worker, &fs_worker);
-    try fs_worker.shutdown();
+    const fs_result = fs_worker.shutdown();
     try worker.shutdown();
+    try fs_result;
     if (devices.trial.trace) handoff.report();
     return result;
 }
@@ -316,7 +343,7 @@ fn run(
                 std.log.info("kernel entry to PID 1 ready: {d} ms", .{
                     kernel_entry.durationTo(ready_at).toMilliseconds(),
                 });
-                if (block_enabled) {
+                if (block_enabled and !cache_enabled) {
                     try devices.control.finish();
                     std.log.info("guest answered control request {c}", .{devices.control.id});
                 }
@@ -324,14 +351,14 @@ fn run(
                     const server: *@import("wick") = @ptrCast(
                         @alignCast(devices.control.handler.?.context),
                     );
-                    if (server.number != '2' or server.state != .empty) {
+                    if (server.number != server.limit() or server.state != .empty) {
                         return error.GuestDisconnected;
                     }
                 }
                 if (fs_enabled) {
                     try fs_worker.shutdown();
                     if (!wick_enabled and !devices.fs.did_read) return error.MissingFixtureRead;
-                    if (wick_enabled and (!@import("options").replay or @import("options").fail_start)) {
+                    if (wick_enabled and (cache_enabled or !@import("options").replay or @import("options").fail_start)) {
                         std.log.info("Wick filesystem submissions={d}", .{fs_worker.submissions});
                     } else if (@import("options").tree_watch) {
                         std.log.info("VirtioFS live edits verified", .{});
@@ -485,7 +512,7 @@ const Console = struct {
                 self.ready_at = std.Io.Clock.awake.now(io);
             }
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r\n"), "WISP_DISK_OK")) {
-                self.ready_at = std.Io.Clock.awake.now(io);
+                if (!cache_enabled) self.ready_at = std.Io.Clock.awake.now(io);
                 self.verified = true;
             }
             if (byte == '\r' and self.line_len < self.line.len) return;

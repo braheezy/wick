@@ -101,6 +101,12 @@ pub fn build(b: *std.Build) void {
         .check = true,
     });
     const check = b.step("check", "Check formatting and run pure tests");
+    const cache_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("wick/cache.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    check.dependOn(&b.addRunArtifact(cache_tests).step);
     check.dependOn(&fmt.step);
     check.dependOn(&b.addRunArtifact(tree_tests).step);
     check.dependOn(&block_bench.step);
@@ -195,10 +201,12 @@ pub fn build(b: *std.Build) void {
     if (wick and replay) linux_smoke.dependOn(&b.addFail("Choose wick or wick-replay").step);
     options.addOption(bool, "wick", wick or replay);
     options.addOption(bool, "replay", replay);
-    const block = b.option(bool, "block", "Check Virtio block across two boots") orelse false;
+    const seed = b.option([]const u8, "wick-cache", "Read-only 16 MiB empty ext4 seed for the two-boot Wick replay");
+    const block = (b.option(bool, "block", "Check Virtio block across two boots") orelse false) or seed != null;
+    options.addOption(bool, "cache", seed != null);
     options.addOption(bool, "block", block);
     const root = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory");
-    const fs = (b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false) or root != null;
+    const fs = (b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false) or root != null or seed != null;
     const tree = b.option(bool, "tree", "Run the developer tree workload") orelse false;
     if (tree and root == null) {
         linux_smoke.dependOn(&b.addFail("Pass -Dfs-root pointing to a tree-host fixture").step);
@@ -240,6 +248,9 @@ pub fn build(b: *std.Build) void {
     const intermittent = b.option(bool, "wick-intermittent", "Wait 50 ms between container tree walks") orelse false;
     if ((wick or replay) and fs and (!tree or parallel)) linux_smoke.dependOn(&b.addFail("Wick exports require a serial tree").step);
     if (intermittent and (!(wick or replay) or !tree or watch)) linux_smoke.dependOn(&b.addFail("wick-intermittent requires a timed Wick tree").step);
+    if (seed != null and (!replay or !tree or intermittent or parallel or profile)) {
+        linux_smoke.dependOn(&b.addFail("wick-cache requires serial wick-replay with tree and no tree-profile or intermittent").step);
+    }
     options.addOption(bool, "intermittent", intermittent);
     options.addOption(bool, "tree_parallel", parallel);
     options.addOption(bool, "tree_plus", plus);
@@ -247,7 +258,7 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "tree_watch", watch);
     options.addOption(bool, "tree_attrs", tree and (attrs orelse false));
     options.addOption(bool, "tree", tree);
-    options.addOption(bool, "host_fs", root != null);
+    options.addOption(bool, "host_fs", root != null or seed != null);
     options.addOption(bool, "fs", fs);
     const init = b.addExecutable(.{
         .name = "init",
@@ -326,11 +337,27 @@ pub fn build(b: *std.Build) void {
     const run_linux = signedRun(b, signed_linux);
     if (wick or watch) run_linux.stdio = .inherit;
     if (root) |path| run_linux.addArg(path);
+    if (seed) |path| run_linux.addArg(path);
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);
 
+    const cache_bench = b.step("cache-bench", "Verify cold, warm, restarted and edited Wick cache workloads");
+    if (seed != null and root == null and replay and !wick and tree and watch and
+        !profile and !handoff and !parallel and !intermittent and !fail_start)
+    {
+        const run_cache = b.addSystemCommand(&.{"python3"});
+        run_cache.addFileArg(b.path("wick/cache_bench.py"));
+        run_cache.addFileArg(signed_linux);
+        run_cache.addArg(seed.?);
+        run_cache.addPassthruArgs();
+        run_cache.stdio = .inherit;
+        cache_bench.dependOn(&run_cache.step);
+    } else {
+        cache_bench.dependOn(&b.addFail("cache-bench requires wick-cache, wick-replay, tree and tree-watch without fs-root or other trials").step);
+    }
+
     const tree_bench = b.step("tree-bench", "Compare parked and polling VirtioFS workers");
-    if (!wick and !fail_start and tree and root != null and !watch and !profile and !parallel and !handoff and spin != 0) {
+    if (seed == null and !wick and !fail_start and tree and root != null and !watch and !profile and !parallel and !handoff and spin != 0) {
         const compare = b.addSystemCommand(&.{"python3"});
         compare.addFileArg(b.path("guest/tree_bench.py"));
         compare.addFileArg(signed_linux);

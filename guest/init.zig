@@ -4,14 +4,23 @@ pub fn main() void {
     if (linux.nanosleep(&delay, null) != 0) std.process.exit(1);
     if (@import("options").fs) checkFs();
     // Keep the complete line within the polling UART's 16-byte transmit FIFO.
-    const marker: []const u8 = if (@import("options").block and checkDisk())
+    const marker: []const u8 = if (@import("options").block and !@import("options").cache and checkDisk())
         "WISP_DISK_OK\n"
     else
         "WISP_PID1_READY\n";
     if (linux.write(1, marker.ptr, marker.len) != marker.len) std.process.exit(2);
     if (@import("options").wick) {
         if (linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0) != 0) std.process.exit(4);
+        if (@import("options").cache) {
+            const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+            if (linux.mount("/dev/vda", "/mnt", "ext4", flags, 0) != 0) std.process.exit(60);
+        }
         checkControl();
+        if (@import("options").cache) {
+            if (linux.umount2("/mnt", 0) != 0) std.process.exit(61);
+            const done = "WISP_DISK_OK\n";
+            if (linux.write(1, done.ptr, done.len) != done.len) std.process.exit(62);
+        }
     }
     const result = linux.reboot(.MAGIC1, .MAGIC2, .POWER_OFF, null);
     if (result != 0) std.process.exit(3);
@@ -51,7 +60,7 @@ fn checkControl() void {
     const hello = "1 HELLO\n";
     if (linux.write(fd, hello, hello.len) != hello.len) std.process.exit(15);
     if (@import("options").wick) {
-        @import("agent").serve(fd, @import("options").fail_start) catch std.process.exit(20);
+        @import("agent").serve(fd, @import("options").cache) catch std.process.exit(20);
         if (linux.close(fd) != 0) std.process.exit(19);
         return;
     }
