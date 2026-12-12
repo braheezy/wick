@@ -42,6 +42,10 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
     if (cache) try prepareCache();
     for (0..protocol.runs_max + 1) |index| {
         const size = linux.read(fd, &frame, frame.len);
+        if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "3 ")) {
+            if (!cache or network or balloon) return error.UnsupportedSession;
+            return @import("pump.zig").serve(fd, frame[0..size]);
+        }
         if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "2 ")) {
             if (!cache or balloon or network) return error.UnsupportedSession;
             return @import("supervisor.zig").serve(fd, frame[0..size]);
@@ -135,6 +139,10 @@ fn metrics(io: std.Io, pipe: i32, started: std.Io.Timestamp, mode: Mode) !void {
 pub const Child = struct { pid: i32, out: i32, err: i32, started: std.Io.Timestamp };
 
 pub fn spawn(fd: i32, mode: Mode, cache: bool, hold: bool) !Child {
+    return spawnFixture(fd, mode, cache, if (hold) "HOLD" else null);
+}
+
+pub fn spawnFixture(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8) !Child {
     const mounted = mode != .RUN;
     const volume = mode.volume();
     if (volume and !cache) return error.NoCache;
@@ -183,8 +191,8 @@ pub fn spawn(fd: i32, mode: Mode, cache: bool, hold: bool) !Child {
         }
         if (linux.chroot("/image") != 0 or linux.chdir("/") != 0) std.process.exit(34);
         if (linux.setgid(65534) != 0 or linux.setuid(65534) != 0) std.process.exit(35);
-        const argv: [*:null]const ?[*:0]const u8 = if (hold)
-            &.{ "/fixture", "HOLD" }
+        const argv: [*:null]const ?[*:0]const u8 = if (arg) |name|
+            &.{ "/fixture", name }
         else if (mounted) &.{ "/fixture", @tagName(mode) } else &.{"/fixture"};
         const program = if (mode == .BAD or mode == .ERR) "/missing" else "/fixture";
         if (linux.execve(program, argv, &.{}) != 0) std.process.exit(36);

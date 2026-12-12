@@ -1,0 +1,127 @@
+// Wick v3. One grant authorizes one fixed batch for one generation.
+// Commands stay canonical ASCII on hvc0. Replies are binary with a 16-byte
+// little-endian header. Payload alternates fixed stdout and stderr records.
+const std = @import("std");
+pub const record = 4096;
+pub const batch = 4 * record;
+pub const batches = 512;
+pub const header = 16;
+pub const maximum = header + batch;
+pub const Port = enum { shared, separate };
+
+comptime {
+    std.debug.assert(maximum <= std.math.maxInt(u16));
+    std.debug.assert(batch % record == 0);
+    std.debug.assert(header == 4 * @sizeOf(u32));
+}
+
+pub const Command = struct {
+    op: enum(u8) {
+        shared = 'M',
+        separate = 'S',
+        start = 'H',
+        grant = 'G',
+        kill = 'K',
+        finish = 'F',
+        stop = 'U',
+        done = 'D',
+    },
+    id: u32,
+
+    pub fn encode(self: Command, out: []u8) !usize {
+        if ((self.id == 0) != (self.op == .done)) return error.BadGeneration;
+        const text = try std.fmt.bufPrint(out, "3 {c} {x:0>8}\n", .{
+            @backingInt(self.op),
+            self.id,
+        });
+        return text.len;
+    }
+
+    pub fn decode(bytes: []const u8) !Command {
+        if (bytes.len != 13 or !std.mem.eql(u8, bytes[0..2], "3 ") or
+            bytes[3] != ' ' or bytes[12] != '\n') return error.BadCommand;
+        const op = std.enums.fromInt(@FieldType(Command, "op"), bytes[2]) orelse
+            return error.BadCommand;
+        for (bytes[4..12]) |c| if (!std.ascii.isHex(c)) return error.BadCommand;
+        const id = try std.fmt.parseInt(u32, bytes[4..12], 16);
+        if ((id == 0) != (op == .done)) return error.BadGeneration;
+        return .{ .op = op, .id = id };
+    }
+};
+
+pub const Event = struct {
+    kind: enum(u8) { started = 1, data = 2, exited = 3, drained = 4 },
+    id: u32,
+    value: u32,
+
+    pub fn encode(self: Event, bytes: *[header]u8) void {
+        bytes[0..4].* = .{ 'W', 'K', 3, @backingInt(self.kind) };
+        std.mem.writeInt(u32, bytes[4..8], self.id, .little);
+        std.mem.writeInt(u32, bytes[8..12], self.value, .little);
+        std.mem.writeInt(u32, bytes[12..16], if (self.kind == .data) batch else 0, .little);
+    }
+
+    pub fn decode(bytes: *const [header]u8) !Event {
+        if (!std.mem.eql(u8, bytes[0..3], "WK\x03")) return error.BadVersion;
+        const kind = std.enums.fromInt(@FieldType(Event, "kind"), bytes[3]) orelse
+            return error.BadKind;
+        const size = std.mem.readInt(u32, bytes[12..16], .little);
+        if (size != (if (kind == .data) @as(u32, batch) else 0)) return error.BadSize;
+        const id = std.mem.readInt(u32, bytes[4..8], .little);
+        if (id == 0) return error.BadGeneration;
+        return .{ .kind = kind, .id = id, .value = std.mem.readInt(u32, bytes[8..12], .little) };
+    }
+};
+
+pub const Receiver = struct {
+    bytes: [maximum]u8 = undefined,
+    used: usize = 0,
+
+    pub fn append(self: *Receiver, input: []const u8) !bool {
+        if (input.len > maximum - self.used) return error.ExcessBytes;
+        @memcpy(self.bytes[self.used..][0..input.len], input);
+        self.used += input.len;
+        if (self.used < header) return false;
+        const event = try Event.decode(self.bytes[0..header]);
+        const want: usize = if (event.kind == .data) maximum else header;
+        if (self.used > want) return error.ExcessBytes;
+        return self.used == want;
+    }
+};
+
+// Every record includes all byte values and a sequence tag.
+pub fn fill(out: *[record]u8, index: u32) void {
+    for (out, 0..) |*byte, i| byte.* = @truncate(i);
+    std.mem.writeInt(u32, out[0..4], index, .little);
+}
+
+test "v3 split header, embedded zeros and invalid lengths" {
+    var receiver = Receiver{};
+    var wire: [maximum]u8 = @splat(0);
+    const event = Event{ .id = 0x12345678, .kind = .data, .value = 42 };
+    event.encode(wire[0..header]);
+    try std.testing.expectEqualSlices(
+        u8,
+        "WK\x03\x02\x78\x56\x34\x12\x2a\x00\x00\x00\x00\x40\x00\x00",
+        wire[0..header],
+    );
+    try std.testing.expect(!try receiver.append(wire[0..3]));
+    try std.testing.expect(!try receiver.append(wire[3 .. maximum - 1]));
+    try std.testing.expect(try receiver.append(wire[maximum - 1 ..]));
+    try std.testing.expectError(error.ExcessBytes, receiver.append("x"));
+    receiver.used = 0;
+    wire[15] = 255;
+    try std.testing.expectError(error.BadSize, receiver.append(wire[0..header]));
+}
+
+test "v3 rejects unknown commands, invalid generations and truncated credits" {
+    const command = Command{ .op = .grant, .id = 0xffffffff };
+    var bytes: [32]u8 = undefined;
+    const n = try command.encode(&bytes);
+    try std.testing.expectEqualStrings("3 G ffffffff\n", bytes[0..n]);
+    try std.testing.expectEqual(command, try Command.decode(bytes[0..n]));
+    try std.testing.expectError(error.BadCommand, Command.decode(bytes[0 .. n - 1]));
+    try std.testing.expectError(error.BadCommand, Command.decode("3 ? 00000001\n"));
+    try std.testing.expectError(error.BadGeneration, Command.decode("3 G 00000000\n"));
+    try std.testing.expectError(error.BadGeneration, Command.decode("3 D 00000001\n"));
+}

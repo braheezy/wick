@@ -2,6 +2,8 @@
 // One client at a time. Attach and wait keep separate connections until the child exits.
 const std = @import("std");
 const c = @import("c");
+pub const Bulk = @import("Bulk.zig");
+pub const Port = @import("binary.zig").Port;
 pub const Session = @import("Session.zig");
 const Server = @This();
 pub const echo = @import("echo.zig");
@@ -400,8 +402,17 @@ pub fn verify(self: *Server) !void {
 }
 
 pub fn verifyClient(self: *Server, expected: []const u8, exit: []const u8) !void {
+    try self.verifyResponses(expected, exit);
+}
+
+pub fn verifyRemaining(self: *Server, exit: []const u8) !void {
+    try self.verifyResponses(null, exit);
+}
+
+fn verifyResponses(self: *Server, expected: ?[]const u8, exit: []const u8) !void {
     const statuses = [_][]const u8{ "201", "101", "200", "204" };
     for (&self.peers, statuses, 0..) |*peer, status, index| {
+        if (index == 1 and expected == null) continue;
         var buffer: [1024]u8 = undefined;
         var used: usize = 0;
         while (used < buffer.len) {
@@ -415,7 +426,7 @@ pub fn verifyClient(self: *Server, expected: []const u8, exit: []const u8) !void
         if (used < 12 or !std.mem.eql(u8, buffer[9..12], status)) return error.BadHttpStatus;
         const end = std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n") orelse return error.NoBody;
         const data = buffer[end + 4 .. used];
-        if (index == 1 and !std.mem.eql(u8, data, expected)) return error.InvalidStreams;
+        if (index == 1 and !std.mem.eql(u8, data, expected.?)) return error.InvalidStreams;
         if (index == 2 and !std.mem.eql(u8, data, exit)) return error.InvalidExitCode;
     }
     self.step = 0;

@@ -585,3 +585,37 @@ The rate is the median reciprocal of one warm trial's duration. Serial trials ru
 ### 5x. Decouple Wick control from bulk output
 
 Move the two-job replay beyond single-line fixture streams. Use a bounded binary transport with explicit per-job flow control. Keep cancellation and shutdown responsive when either reader stalls. Compare a batched console path with the smallest viable alternative on the same single-vCPU board before choosing a permanent transport. Exercise interleaved stdout and stderr, embedded zeros, partial reads, disconnects, generation reuse and reset under load. Measure sustained delivered bytes/s, time to first byte, cancellation latency, host CPU, resident RAM and exits per MiB. Retain the 5w replay for regression checks.
+
+**Implemented for the two-job fixture.** Wick v3 negotiates binary output after the original HELLO. The shared path uses hvc0 for commands and batched output. The separate experiment routes only payloads through hvc1, reusing the inactive NIC slot at SPI 37. Both keep the single-vCPU board and the same host worker. The line-based v1 and v2 replays remain available.
+
+Each grant names a 32-bit generation and permits one 16 KiB batch containing alternating 4 KiB stdout and stderr records. The 16-byte little-endian header carries the version, event kind, generation, sequence or status, and payload length. The console owner copies bounded fragments before completing guest descriptors. The worker borrows one completed batch, frames Docker attach output and retains a short write in the corresponding job's window. It grants more credit only after the previous window drains. A reset revokes the binary sink and aborts the session before another VM can reuse the slot.
+
+**Hardware checks.** In the first round a short nonblocking send saturated the first reader's socket. The second job delivered 128 KiB before the host cancelled the blocked job and continued to 8 MiB. The second round reused both slots with new IDs, swapped the slow reader and disconnected it before cancellation. The final pair saturated both sockets before shutdown. Each boot verified 16 MiB at the receiving endpoints, including embedded zeros, partial reads crossing record boundaries, both successful exits and all four cancelled waiters. Separate recovery runs reset the active output device under load, discarded the scratch disk and completed two fresh boots. The 5w overlap regression also passed recovery and both normal boots.
+
+Run six alternating ReleaseSafe pairs with a disposable source and the read-only 5t seed.
+
+```sh
+zig build bulk-bench -Doptimize=ReleaseSafe -Dwick-replay=true \
+  -Dtree-groups=8 -Dfs-module="$MODULE" -Dtree=true -Dtree-attrs=true \
+  -Dtree-plus=true -Dtree-entries=true -Dwick-cache="$SEED" -- "$IMAGE"
+```
+
+For reset checks use `linux-smoke` with the same options, add `-Dvm-recovery=true -Dfs-root="$TREE"` and append `shared`, `separate` or `overlap` after the image.
+
+| Median across 12 boots per path | Shared | Separate |
+| --- | ---: | ---: |
+| Verified delivery, MiB/s | 170.84 | 181.41 |
+| Time to first client read, ms | 1.270 | 1.288 |
+| Slower cancellation, µs | 74.06 | 74.19 |
+| Both blocked jobs stopped, µs | 126.83 | 117.79 |
+| Host process CPU, ms | 103.30 | 100.85 |
+| Resident guest RAM, MiB | 84.62 | 85.68 |
+| VM loop exits per verified MiB | 1,998.31 | 1,998.38 |
+
+Throughput includes client setup, verification, cancellations and stopping the last pair. CPU includes the in-process readers. First read starts at the first create. Cancellation and shutdown end after wait verification, before VM teardown. RAM samples guest mapping residency at completion. Exit counts use the owner loop from first command to final acknowledgement.
+
+**Decision.** Keep the shared console as the baseline. A dedicated console gained 6.2% throughput while consuming the NIC slot and about 1 MiB more RAM. It left the roughly 2,000 exits per MiB unchanged. Keep both benchmark modes. The fixed producer writes complete alternating records and the replay schedules one grant at a time. These results do not establish arbitrary process streaming or live Docker performance.
+
+### 5y. Reduce VM exits for bulk guest communication
+
+Attribute the 5x exits by device, register and direction. Compare a coalesced console path with a bounded shared-memory data ring on the same board. Keep control and cancellation independent of reader progress, preserve the NIC slot and limit memory pinned by each job. Validate guest indices, generation rollover, short final writes, abandoned grants, cancellation during transfer and reset with outstanding buffers. Measure delivery rate, p95 cancellation, CPU, resident RAM and exits per MiB against 5x. Keep the simpler transport if the alternative cannot demonstrate a repeatable gain without compromising isolation.

@@ -11,6 +11,12 @@ pub const Device = struct {
     length: usize = 0,
     sent: usize = 0,
     id: u8,
+    // The owner can switch from the line handshake to a binary sink.
+    // The callback consumes the borrowed TX slice before queue completion.
+    sink: ?struct {
+        context: *anyopaque,
+        consume: *const fn (*anyopaque, []const u8) anyerror!void,
+    } = null,
     handler: ?struct {
         context: *anyopaque,
         exchange: *const fn (*anyopaque, []const u8, []u8) anyerror!usize,
@@ -38,7 +44,8 @@ pub const Device = struct {
     pub fn write(self: *Device, register: mmio.Register, value: u32) !void {
         const notified = try self.transport.write(register, value);
         if (register == .status and value == 0) {
-            const active = self.handler != null and self.state != .opening;
+            const active = self.sink != null or (self.handler != null and self.state != .opening);
+            self.sink = null;
             self.state = .opening;
             self.length = 0;
             self.sent = 0;
@@ -51,7 +58,11 @@ pub const Device = struct {
                 const chain = try self.transport.take(1, &scratch) orelse break;
                 for (chain) |buffer| {
                     if (buffer.writable) return error.InvalidConsoleDirection;
-                    for (buffer.bytes) |byte| try self.receive(byte);
+                    if (self.sink) |sink| {
+                        try sink.consume(sink.context, buffer.bytes);
+                    } else {
+                        for (buffer.bytes) |byte| try self.receive(byte);
+                    }
                 }
                 try self.transport.complete(.{ .index = 1, .written_bytes = 0 });
             }
@@ -173,4 +184,16 @@ test "reset aborts an active deferred handler and rejects its late reply" {
     for ("1 HELLO\n") |byte| try device.receive(byte);
     try std.testing.expectError(error.ControlReset, device.write(.status, 0));
     try std.testing.expectError(error.InvalidDeferredResponse, device.respond("1 RUN 1\n"));
+}
+
+test "binary sink reset revokes its borrow even without a line handshake" {
+    const Sink = struct {
+        fn consume(_: *anyopaque, _: []const u8) !void {}
+    };
+    var ram: [16]u8 = undefined;
+    var device = Device.init(&ram, 0, '0');
+    device.sink = .{ .context = &ram, .consume = Sink.consume };
+    try std.testing.expectError(error.ControlReset, device.write(.status, 0));
+    try std.testing.expect(device.sink == null);
+    try device.write(.status, 0);
 }

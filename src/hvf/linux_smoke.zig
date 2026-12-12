@@ -4,11 +4,13 @@ pub fn main(init: std.process.Init) !void {
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
     if (cache_enabled and !net_enabled and args.len == expected + 1 and
-        std.mem.eql(u8, args[expected], "overlap"))
+        (std.mem.eql(u8, args[expected], "overlap") or
+            std.meta.stringToEnum(@import("wick").Port, args[expected]) != null))
     {
         if (@import("options").tree_watch or @import("options").fail_start)
             return error.ConflictingProbeModes;
-        trial.overlap = true;
+        trial.port = std.meta.stringToEnum(@import("wick").Port, args[expected]);
+        trial.overlap = trial.port == null;
     } else if (wick_enabled and !@import("options").replay and args.len == expected + 1 and
         std.mem.eql(u8, args[expected], "persistent"))
     {
@@ -95,7 +97,7 @@ pub fn main(init: std.process.Init) !void {
     if (hvf.unlink(&path) != 0) return error.UnlinkDiskFailed;
     const size = if (cache_enabled) 16 * 1024 * 1024 else 4 * 1024 * 1024;
     if (hvf.ftruncate(fd, size) != 0) return error.ResizeDiskFailed;
-    if (trial.overlap and @import("options").vm_recovery) {
+    if ((trial.overlap or trial.port != null) and @import("options").vm_recovery) {
         // The reset boot is deliberately unclean. Never reuse that disk.
         const scratch = try gpa.alloc(u8, size);
         defer gpa.free(scratch);
@@ -144,6 +146,7 @@ fn syncDisk(disk: []u8) !void {
 
 const Trial = struct {
     persistent: bool = false,
+    port: ?@import("wick").Port = null,
     overlap: bool = false,
     reset_overlap: bool = false,
     interrupt_idle: bool = false,
@@ -213,6 +216,7 @@ fn bootGuest(
         .trial = trial,
         .fs = Fs.init(ram, ram_base),
         .block = &device,
+        .data = Control.init(ram, ram_base, '0'),
         .control = Control.init(ram, ram_base, if (iteration == 0) '1' else '2'),
     };
     defer devices.net.disconnect();
@@ -220,6 +224,7 @@ fn bootGuest(
         devices.reclaim.device = @import("wisp").balloon.Device.init(ram, ram_base, &devices.reclaim.masks);
     }
     if (root) |dir| devices.fs.backend = dir.backend();
+    var bulk: @import("wick").Bulk = undefined;
     var server: @import("wick") = undefined;
     if (wick_enabled) {
         try server.open(@import("options").replay);
@@ -229,6 +234,10 @@ fn bootGuest(
         server.network = net_enabled;
         server.persistent = trial.persistent;
         devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm };
+        if (trial.port) |port| {
+            bulk = .{ .port = port };
+            devices.session.bulk = &bulk;
+        }
         if (trial.overlap) devices.session.overlap = .{};
         if (balloon_enabled) devices.session.memory = .ready;
         server.http = trial.http;
@@ -307,6 +316,7 @@ const Devices = struct {
     fs: Fs,
     block: *Block,
     control: Control,
+    data: Control,
 };
 const Worker = @import("wisp").BlockWorker;
 const Block = @import("wisp").block.Device;
@@ -356,6 +366,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     // the benchmark budget with its bounded visit count. Keep the host alarm.
     const timed_tree = @import("options").tree and !@import("options").tree_watch;
     const exit_count_max = if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
+    var bulk_start: usize = 0;
     for (0..exit_count_max) |exit_index| {
         if (devices.trial.interrupt_idle and console.ready_at != null and stopper == null) {
             stopper = try std.Thread.spawn(.{}, IdleStop.interrupt, .{&idle});
@@ -363,6 +374,32 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
         if (devices.trial.interrupt_idle and console.sampled) return error.MissedIdleStop;
         if (wick_enabled) {
             if (try devices.session.poll()) |bytes| {
+                if (devices.trial.port) |port| {
+                    if (devices.control.sink == null) {
+                        bulk_start = exit_index;
+                        devices.control.sink = .{
+                            .context = &devices.session,
+                            .consume = Session.consumeControl,
+                        };
+                        if (port == .separate) {
+                            devices.data.sink = .{
+                                .context = &devices.session,
+                                .consume = Session.consumeData,
+                            };
+                        }
+                    }
+                    if (devices.trial.reset_overlap and std.mem.startsWith(u8, bytes, "3 K ")) {
+                        const target = if (port == .separate) &devices.data else &devices.control;
+                        try target.write(.status, 0);
+                        return error.MissedControlReset;
+                    }
+                    if (devices.session.phase == .done) {
+                        std.log.info("bulk exits={d} resident_bytes={d}", .{
+                            exit_index - bulk_start,
+                            try vm.residentBytes(),
+                        });
+                    }
+                }
                 // The first rejected third start leaves both real slots occupied.
                 if (devices.trial.reset_overlap and std.mem.startsWith(u8, bytes, "2 K ")) {
                     try devices.control.write(.status, 0);
@@ -429,7 +466,8 @@ fn virtio(devices: *Devices, access: Vm.Access) !u64 {
     const vm = devices.vm;
     const spi: u32 = @intCast(34 + (access.address - 0x0a000000) / 0x1000);
     const offset: u32 = @truncate(access.address & 0xfff);
-    const byte = (spi == 36 or spi == 37) and offset >= 0x100 and
+    const nic_slot = spi == 37 and devices.trial.port != .separate;
+    const byte = (spi == 36 or nic_slot) and offset >= 0x100 and
         access.width_bytes == 1 and access.write == null;
     if (!byte and (access.width_bytes != 4 or offset % 4 != 0)) return error.InvalidDeviceAccess;
     return switch (spi) {
@@ -439,7 +477,13 @@ fn virtio(devices: *Devices, access: Vm.Access) !u64 {
         else
             empty(offset),
         36 => if (vm.fs) |worker| try deviceAccess(vm, worker, access, offset, spi) else empty(offset),
-        37 => if (net_enabled) try deviceAccess(vm, &devices.net, access, offset, spi) else empty(offset),
+        // Only the dedicated console experiment borrows the inactive NIC slot.
+        37 => if (net_enabled)
+            try deviceAccess(vm, &devices.net, access, offset, spi)
+        else if (devices.trial.port == .separate)
+            try deviceAccess(vm, &devices.data, access, offset, spi)
+        else
+            empty(offset),
         38 => if (balloon_enabled)
             try deviceAccess(vm, &devices.reclaim.device, access, offset, spi)
         else

@@ -10,6 +10,9 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         var args = std.process.Args.Iterator.init(init.args);
         _ = args.next();
         const argument = args.next();
+        if (argument) |arg| {
+            if (std.mem.eql(u8, arg, "BINARY")) return produce();
+        }
         if (argument) |arg| hold = std.mem.eql(u8, arg, "HOLD");
         if (argument != null and !hold) {
             const arg = argument.?;
@@ -66,4 +69,15 @@ fn checkSource(io: std.Io) !void {
     const out = std.Io.File.stdout();
     if (@import("options").tree_watch) return tree.watch(io, "/src", out);
     try tree.measureSpaced(io, "/src", out, "wick", @import("options").intermittent);
+}
+
+fn produce() u8 {
+    const binary = @import("binary.zig");
+    var bytes: [binary.record]u8 = undefined;
+    for (0..binary.batches * 4) |index| {
+        binary.fill(&bytes, @intCast(index));
+        const fd: i32 = if (index % 2 == 0) 1 else 2;
+        if (linux.write(fd, &bytes, bytes.len) != bytes.len) return 126;
+    }
+    return 7;
 }

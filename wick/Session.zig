@@ -8,6 +8,7 @@ const Session = @This();
 
 io: std.Io,
 server: *Server,
+bulk: ?*Server.Bulk = null,
 overlap: ?@import("Overlap.zig") = null,
 context: *anyopaque,
 wake: *const fn (*anyopaque) void,
@@ -49,6 +50,7 @@ pub fn stop(self: *Session) void {
     self.submit.set(self.io);
     self.thread.join();
     if (self.overlap) |*jobs| jobs.deinit();
+    if (self.bulk) |bulk| bulk.deinit();
     self.closePair();
 }
 
@@ -64,6 +66,7 @@ fn work(self: *Session) void {
 }
 
 fn process(self: *Session) !usize {
+    if (self.bulk) |bulk| return bulk.step(self.io, self.server, &self.response);
     for (0..self.count) |index| {
         const line = self.frames[index][0..self.lengths[index]];
         if (self.overlap) |*jobs| return jobs.step(self.io, self.server, line, &self.response);
@@ -81,6 +84,11 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.ready.reset();
     self.count = 0;
     const bytes = self.response[0..try self.result];
+    if (self.bulk) |bulk| {
+        bulk.receiver.used = 0;
+        self.phase = if (bulk.pending.op == .done) .done else .running;
+        return bytes;
+    }
     if (self.overlap != null) {
         self.phase = if (std.mem.eql(u8, bytes, @import("protocol.zig").Frame.done)) .done else .running;
         return bytes;
@@ -155,4 +163,48 @@ test "stale and excess stream frames cannot consume the exit slot" {
     _ = try exchange(&session, "1 X 2 7", &.{});
     try std.testing.expect(session.phase == .pending);
     try std.testing.expectEqualStrings("1 X 2 7", session.frames[2][0..session.lengths[2]]);
+}
+
+pub fn consumeControl(context: *anyopaque, bytes: []const u8) !void {
+    return consume(context, bytes, false);
+}
+
+pub fn consumeData(context: *anyopaque, bytes: []const u8) !void {
+    return consume(context, bytes, true);
+}
+
+fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
+    const self: *Session = @ptrCast(@alignCast(context));
+    if (self.phase != .running) return error.ControlBusy;
+    const bulk = self.bulk orelse return error.UnexpectedData;
+    if (data != (bulk.port == .separate and bulk.pending.op == .grant)) return error.WrongPort;
+    if (!try bulk.receiver.append(bytes)) return;
+    self.phase = .pending;
+    self.submit.set(self.io);
+}
+
+test "separate data is rejected on control and no second frame can overwrite a handoff" {
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    const wire = @import("binary.zig");
+    var server = Server{ .listener = -1 };
+    var bulk = Server.Bulk{ .port = .separate, .pending = .{ .op = .grant, .id = 5 } };
+    var session = Session{
+        .io = std.testing.io,
+        .server = &server,
+        .context = &server,
+        .wake = Wake.notify,
+        .phase = .running,
+        .bulk = &bulk,
+    };
+    var frame: [wire.maximum]u8 = @splat(0);
+    const event = wire.Event{ .kind = .data, .id = 5, .value = 0 };
+    event.encode(frame[0..wire.header]);
+    try std.testing.expectError(error.WrongPort, consumeControl(&session, &frame));
+    try consumeData(&session, frame[0..8]);
+    try std.testing.expect(!session.submit.isSet());
+    try consumeData(&session, frame[8..]);
+    try std.testing.expect(session.submit.isSet());
+    try std.testing.expectError(error.ControlBusy, consumeData(&session, &frame));
 }

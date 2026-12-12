@@ -4,7 +4,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const agent = @import("agent.zig");
 const Frame = @import("protocol.zig").Frame;
-const Job = struct {
+pub const Job = struct {
     id: u32 = 0,
     child: agent.Child = undefined,
     writer: bool = false,
@@ -15,7 +15,7 @@ const Job = struct {
         if (result != 0 and linux.errno(result) != .SRCH) return error.KillFailed;
     }
 
-    fn reap(self: *Job) !u8 {
+    pub fn reap(self: *Job) !u8 {
         var status: i32 = 0;
         if (linux.wait4(self.child.pid, &status, 0, null) !=
             @as(usize, @intCast(self.child.pid))) return error.WaitFailed;
@@ -23,7 +23,7 @@ const Job = struct {
         return @intCast(if (status & 127 == 0) status >> 8 else 128 + (status & 127));
     }
 
-    fn abort(self: *Job) u8 {
+    pub fn abort(self: *Job) u8 {
         if (self.id == 0) return 0;
         self.kill() catch std.process.exit(45);
         for (&self.streams) |*stream| stream.close();
@@ -36,7 +36,7 @@ const Stream = struct {
     bytes: [192]u8 = undefined,
     len: usize = 0,
 
-    fn close(self: *Stream) void {
+    pub fn close(self: *Stream) void {
         if (self.fd >= 0 and linux.close(self.fd) != 0) std.process.exit(47);
         self.fd = -1;
     }
