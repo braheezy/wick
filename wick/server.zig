@@ -22,6 +22,7 @@ cache: bool = false,
 network: bool = false,
 http: bool = false,
 windowed: bool = false,
+memory: enum { disabled, ready, idle, resuming, hot } = .disabled,
 loopback: bool = false,
 connected: bool = false,
 cpu_start: std.Io.Timestamp = .zero,
@@ -262,6 +263,18 @@ fn command(self: *const Server) protocol.Mode {
 
 pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
     const self: *Server = @ptrCast(@alignCast(context));
+    if (self.memory != .disabled and self.state == .running) {
+        if (self.memory == .ready and std.mem.eql(u8, line, "1 IDLE")) {
+            self.memory = .idle;
+            return 0;
+        }
+        if (self.memory == .resuming and std.mem.eql(u8, line, "1 HOT")) {
+            self.memory = .hot;
+            const io = std.Io.Threaded.global_single_threaded.io();
+            if (self.connected) self.cpu_start = std.Io.Clock.cpu_process.now(io);
+            return 0;
+        }
+    }
     if (std.mem.eql(u8, line, "1 HELLO")) {
         if (self.state != .empty or self.number != '0') return error.UnexpectedGuestHello;
     } else {

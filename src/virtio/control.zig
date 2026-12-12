@@ -54,10 +54,27 @@ pub const Device = struct {
                 try self.transport.complete(.{ .index = 1, .written_bytes = 0 });
             }
         }
+        try self.flush(&scratch);
+    }
+
+    // Complete a deferred handler response on the vCPU owner. The guest may
+    // post its receive buffer later, in which case the next kick flushes it.
+    pub fn respond(self: *Device, bytes: []const u8) !void {
+        if (self.state != .waiting or self.length != 0 or bytes.len == 0 or
+            bytes.len > self.outgoing.len) return error.InvalidDeferredResponse;
+        @memcpy(self.outgoing[0..bytes.len], bytes);
+        self.outgoing_len = bytes.len;
+        self.sent = 0;
+        self.state = .sending;
+        var scratch: [split.size_max]split.Buffer = undefined;
+        try self.flush(&scratch);
+    }
+
+    fn flush(self: *Device, scratch: []split.Buffer) !void {
         if (self.state != .sending) return;
         const request = self.outgoing[0..self.outgoing_len];
         for (0..split.size_max) |_| {
-            const chain = try self.transport.take(0, &scratch) orelse break;
+            const chain = try self.transport.take(0, scratch) orelse break;
             const before = self.sent;
             for (chain) |buffer| {
                 if (!buffer.writable) return error.InvalidConsoleDirection;
@@ -126,4 +143,16 @@ test "reset drops partial control traffic and stale replies fail correlation" {
     try std.testing.expectError(error.MissingControlReply, device.finish());
     try std.testing.expectEqual(@as(usize, 0), device.length);
     try std.testing.expect(device.state == .opening);
+}
+
+test "reset cancels deferred console output before the guest posts RX" {
+    var ram: [16]u8 = undefined;
+    var device = Device.init(&ram, 0, '1');
+    device.state = .waiting;
+    try device.respond("1 GO\n");
+    try std.testing.expect(device.state == .sending);
+    try std.testing.expectError(error.InvalidDeferredResponse, device.respond("1 GO\n"));
+    try device.write(.status, 0);
+    try std.testing.expect(device.state == .opening);
+    try std.testing.expectError(error.InvalidDeferredResponse, device.respond("1 GO\n"));
 }

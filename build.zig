@@ -204,6 +204,9 @@ pub fn build(b: *std.Build) void {
     const seed = b.option([]const u8, "wick-cache", "Read-only 16 MiB empty ext4 seed for the two-boot Wick replay");
     const network = b.option(bool, "wick-net", "Exercise a host-local UDP service during cache replay") orelse false;
     if (network and (seed == null or !replay)) linux_smoke.dependOn(&b.addFail("wick-net requires wick-cache and wick-replay").step);
+    const balloon = b.option(bool, "balloon", "Run two idle RAM cycles in the Wick network replay") orelse false;
+    if (balloon and !network) linux_smoke.dependOn(&b.addFail("balloon requires wick-net").step);
+    options.addOption(bool, "balloon", balloon);
     options.addOption(bool, "network", network);
     const block = (b.option(bool, "block", "Check Virtio block across two boots") orelse false) or seed != null;
     options.addOption(bool, "cache", seed != null);

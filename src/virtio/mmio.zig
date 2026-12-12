@@ -172,6 +172,10 @@ pub const Transport = struct {
         }
     }
 
+    pub fn configChanged(transport: *Transport) void {
+        transport.interrupt_status |= interrupt_config_change;
+    }
+
     pub fn interruptAsserted(transport: *const Transport) bool {
         return transport.interrupt_status != 0;
     }

@@ -10,14 +10,17 @@ pub fn main(init: std.process.Init) !void {
             @"host-pair",
             @"host-tcp",
             @"window-pair",
+            @"window-baseline",
             @"window-tcp",
             @"window-loss",
         };
         const mode = std.meta.stringToEnum(Mode, args[expected]) orelse return error.UnknownTrial;
         trial.loopback = mode == .loopback or mode == .@"guest-tcp";
+        trial.baseline = mode == .@"window-baseline";
+        if (trial.baseline and !balloon_enabled) return error.BalloonRequired;
         trial.loss = mode == .@"window-loss";
-        trial.windowed = trial.loss or mode == .@"window-pair" or mode == .@"window-tcp";
-        trial.unix = trial.loss or mode == .@"host-pair" or mode == .@"window-pair";
+        trial.windowed = trial.baseline or trial.loss or mode == .@"window-pair" or mode == .@"window-tcp";
+        trial.unix = trial.baseline or trial.loss or mode == .@"host-pair" or mode == .@"window-pair";
         trial.http = mode != .loopback;
     } else if (@import("options").tree and args.len == expected + 2) {
         trial.spin = try std.fmt.parseInt(u12, args[expected], 10);
@@ -110,6 +113,7 @@ const Trial = struct {
     unix: bool = false,
     windowed: bool = false,
     loss: bool = false,
+    baseline: bool = false,
     source: ?[]const u8 = null,
     spin: u12 = @import("options").tree_spin,
     trace: bool = @import("options").tree_handoff,
@@ -157,6 +161,9 @@ fn bootOnce(
         .control = Control.init(ram, ram_base, if (iteration == 0) '1' else '2'),
     };
     defer devices.net.disconnect();
+    if (balloon_enabled) {
+        devices.reclaim.device = @import("wisp").balloon.Device.init(ram, ram_base, &devices.reclaim.masks);
+    }
     if (root) |dir| devices.fs.backend = dir.backend();
     var server: @import("wick") = undefined;
     if (wick_enabled) {
@@ -168,6 +175,7 @@ fn bootOnce(
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;
         server.network = net_enabled;
+        if (balloon_enabled) server.memory = .ready;
         server.http = trial.http;
         server.windowed = trial.windowed;
         if (proxy) peer.authorized = &server.connected;
@@ -221,7 +229,9 @@ comptime {
     std.debug.assert(Echo.window <= @import("wisp").net.burst_max);
 }
 const net_enabled = @import("options").network;
+const balloon_enabled = @import("options").balloon;
 const Devices = struct {
+    reclaim: if (balloon_enabled) @import("Reclaim.zig") else void = if (balloon_enabled) .{} else {},
     net: Net,
     trial: Trial,
     fs: Fs,
@@ -246,6 +256,7 @@ const initramfs = @embedFile("initramfs");
 
 comptime {
     std.debug.assert(dtb.len <= initrd_offset - dtb_offset);
+    if (balloon_enabled) std.debug.assert(ram_size_bytes == @import("Reclaim.zig").ram_bytes);
     std.debug.assert(initramfs.len <= ram_size_bytes - initrd_offset);
     std.debug.assert(dtb_offset % 8 == 0);
 }
@@ -385,6 +396,7 @@ fn run(
             const level = devices.block.transport.interruptAsserted();
             if (previous != level) try check("block SPI", hvf.hv_gic_set_spi(34, level));
         }
+        if (balloon_enabled) try devices.reclaim.update(io, devices, worker.busy or fs_worker.busy);
         try check("hv_vcpu_run", hvf.hv_vcpu_run(vcpu));
         switch (exit_info.*.reason) {
             hvf.HV_EXIT_REASON_EXCEPTION => {},
@@ -408,6 +420,7 @@ fn run(
                     try devices.control.finish();
                     std.log.info("guest answered control request {c}", .{devices.control.id});
                 }
+                if (balloon_enabled and devices.reclaim.cycles != 2) return error.MissingCycles;
                 if (wick_enabled) {
                     const server: *@import("wick") = @ptrCast(
                         @alignCast(devices.control.handler.?.context),
@@ -453,6 +466,13 @@ fn run(
                     try deviceAccess(fs_worker, vcpu, syndrome, offset, 36);
                 } else if (ipa >= 0x0a003000 and ipa < 0x0a003200) {
                     try deviceAccess(&devices.net, vcpu, syndrome, @intCast(ipa - 0x0a003000), 37);
+                } else if (ipa >= 0x0a004000 and ipa < 0x0a004200) {
+                    const offset: u32 = @intCast(ipa - 0x0a004000);
+                    if (balloon_enabled) {
+                        try deviceAccess(&devices.reclaim.device, vcpu, syndrome, offset, 38);
+                    } else {
+                        try deviceAccess(&devices.net, vcpu, syndrome, offset, 38);
+                    }
                 } else {
                     try console.mmio(io, vcpu, syndrome, ipa);
                 }
@@ -505,6 +525,7 @@ fn deviceAccess(
         35 => block_enabled or wick_enabled,
         36 => fs_enabled,
         37 => net_enabled,
+        38 => balloon_enabled,
         else => unreachable,
     };
     const width = (syndrome >> 22) & 3;

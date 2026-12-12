@@ -11,7 +11,39 @@ import tempfile
 from cache_bench import seed_hash, source_state
 
 
-def replay(probe, seed, kernel, root, mode):
+def memory_samples(log, mode):
+    cycles = re.findall(
+        r"balloon cycle=(\d+) before=(\d+) idle=(\d+) restored=(\d+) replaced=(\d+) "
+        r"reclaim_ns=(\d+) deflate_ns=(\d+) touch_ns=(\d+)", log)
+    startup = re.findall(r"wick startup_ns=(\d+)", log)
+    cache = re.findall(r"tree cache (\w+) total_ns=(\d+)", log)
+    if len(cycles) != 4 or len(startup) != 5 or [op for op, _ in cache] != [
+            "cold", "hit", "hit", "hit", "full"]:
+        raise RuntimeError("incomplete pressure or storage replay")
+    for boot in range(2):
+        result = {}
+        for offset, prefix in enumerate(("first", "warm")):
+            cycle, before, idle, restored, replaced, reclaim, deflate, touch = map(
+                int, cycles[2 * boot + offset])
+            if cycle != offset + 1 or replaced > 64 * 2**20:
+                raise RuntimeError("invalid balloon accounting")
+            if mode == "window-baseline":
+                if replaced or reclaim or deflate or before != idle:
+                    raise RuntimeError("baseline reclaimed pages")
+            elif not (replaced and reclaim and deflate and idle < min(before, restored)):
+                raise RuntimeError("guest RAM did not leave and regain residency")
+            i = 2 * boot + offset
+            # Wick table.v1 includes two digests and 65,536 u32 values.
+            result.update({f"{prefix}_{key}": value for key, value in dict(
+                before_mib=before / 2**20, idle_mib=idle / 2**20,
+                restored_mib=restored / 2**20, saved_mib=(before - idle) / 2**20,
+                reclaim_ms=reclaim / 1e6, deflate_ms=deflate / 1e6,
+                touch_ms=touch / 1e6, startup_ms=int(startup[i]) / 1e6,
+                cache_mib_s=(64 + 65536 * 4) * 1e9 / int(cache[i][1]) / 2**20).items()})
+        yield result
+
+
+def replay(probe, seed, kernel, root, mode, memory=False):
     command = [probe, root, seed, kernel]
     if mode == "LOC":
         command.append("loopback")
@@ -34,7 +66,8 @@ def replay(probe, seed, kernel, root, mode):
     devices = re.findall(r"net udp=(.*)", log)
     if (len(samples), len(cpu), len(devices), log.count("VM resources released")) != (2, 2, 2, 2):
         raise RuntimeError("missing network run or VM shutdown")
-    for phase, sample, ns, counters in zip(("cold", "restart"), samples, cpu, devices):
+    memory_rows = list(memory_samples(log, mode)) if memory else [{}, {}]
+    for phase, sample, ns, counters, extra in zip(("cold", "restart"), samples, cpu, devices, memory_rows):
         stats = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", "udp=" + counters)}
         if http:
             small, elapsed, overlap = map(int, sample)
@@ -44,7 +77,7 @@ def replay(probe, seed, kernel, root, mode):
                 raise RuntimeError(f"unexpected HTTP path {stats}")
             yield dict(mode=mode, phase=phase, small_us=small / 1000,
                        mib_per_s=1e9 / elapsed, container_cpu_ms=int(ns) / 1e6,
-                       overlap=overlap, **stats)
+                       overlap=overlap, **stats, **extra)
             continue
         rounds, payload, elapsed, overlap = map(int, sample)
         expected = rounds if mode == "NET" else 0
@@ -58,6 +91,7 @@ def replay(probe, seed, kernel, root, mode):
 def main(probe, seed, kernel, backend=None):
     modes = {
         None: ("NET", "LOC"),
+        "balloon": ("window-baseline", "window-pair"),
         "host-pair": ("host-pair", "guest-tcp"),
         "host-tcp": ("host-tcp", "guest-tcp"),
         "window-pair": ("host-pair", "window-pair", "NET"),
@@ -72,7 +106,7 @@ def main(probe, seed, kernel, backend=None):
         before = source_state(root)
         for pair in range(6):
             for mode in (modes if pair % 2 == 0 else reversed(modes)):
-                for row in replay(probe, seed, kernel, root, mode):
+                for row in replay(probe, seed, kernel, root, mode, backend == "balloon"):
                     print(json.dumps(dict(pair=pair, **row)), flush=True)
                     rows.append(row)
                 if seed_hash(seed) != original or source_state(root) != before:

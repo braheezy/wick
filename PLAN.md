@@ -458,3 +458,33 @@ Keep windowed delivery for bulk trials and retain single pulls for comparison. C
 ### 5t. Reclaim idle guest memory across Wick workloads
 
 Implement a bounded Virtio balloon with pinned ABI checks, host-controlled targets and explicit ownership of guest pages. Verify safe reclamation across guest and host page sizes, partial inflation, duplicate or invalid page numbers, deflation, reset and shutdown. Demonstrate physical memory returned to macOS between real builds and restored on demand. Measure idle footprint, reclaim latency, warm startup and storage and network throughput with and without ballooning. Preserve the cache and verify workload outputs across repeated cycles. Keep the outstanding loopback check independent of balloon support.
+
+**Implemented as an opt-in single-vCPU trial.** Wisp exposes a traditional Virtio 1.3 §5.5 balloon with two split queues and a host target in 4 KiB units. The pinned Zig Linux headers supply the ABI. One 16 KiB table tracks all 65,536 guest page frames in this 256 MiB VM. The device validates bounded lists, rolls back malformed chains and waits for both the guest's actual count and the owned page count to match. Only complete groups of four can lose backing. Reset drops ownership. Deflated memory already has anonymous backing and faults in on demand.
+
+The signed probe waits for the sole vCPU to exit and storage workers to drain. It checks active rings and borrowed chains before replacing backing. Each complete run is unmapped from HVF, replaced in its original host address range and remapped before reentry. Failure aborts the boot. An earlier whole-VM unmap increased warm startup from 0.55 to 1.17 ms. Keeping unrelated mappings intact avoided most of that penalty.
+
+Run with the same empty 16 MiB seed, module and ARM64 Linux image as 5q. The reference kernel has Virtio balloon built in.
+
+```sh
+zig build net-bench -Doptimize=ReleaseSafe -Dwick-replay=true -Dwick-net=true \
+  -Dballoon=true -Dwick-cache="$SEED" -Dtree=true -Dtree-groups=8 \
+  -Dtree-attrs=true -Dtree-plus=true -Dtree-entries=true \
+  -Dfs-module="$MODULE" -- "$IMAGE" balloon
+```
+
+Six alternating pairs, two boots per replay. The same signed binary runs with a zero or 64 MiB target. Before each of the first two containers, the agent touches and releases 96 MiB of anonymous memory, signals idle, then verifies zero-filled pages while touching another 96 MiB after resume. The second cycle occurs between builds. The host uses macOS `mincore` to count resident pages of the guest RAM mapping at idle and after reuse. These are immediate snapshots. Process footprint and sustained idle behavior remain unmeasured. Warm startup runs from guest clone preparation to the fixture's ready line, excluding the synthetic memory exercise. Cache throughput divides the 262,208-byte artifact by the complete warm hit time including source read and digest verification. Network throughput measures the first container's 1 MiB windowed transfer over the host socket-pair diagnostic.
+
+Medians on the reference Apple Silicon host with Linux 6.8.0-117. All 24 boots completed both cycles and verified the cache and network output.
+
+| Boot and target | Idle MiB | Restored MiB | Reclaim ms | Deflate ms | Touch ms | Warm start ms | Cache MiB/s | Network MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| First, zero | 179.23 | 179.23 | — | — | 21.91 | 0.589 | 530.8 | 128.7 |
+| First, 64 MiB | 115.33 | 179.28 | 2.63 | 1.27 | 28.22 | 0.598 | 518.1 | 129.3 |
+| Restart, zero | 179.22 | 179.22 | — | — | 23.47 | 0.599 | 539.3 | 132.7 |
+| Restart, 64 MiB | 115.24 | 179.20 | 2.63 | 1.30 | 29.50 | 0.561 | 539.8 | 133.3 |
+
+The first cycle reclaimed about 56 MiB of resident RAM. The between-build cycle reclaimed about 64 MiB. Reusing the synthetic working set cost an additional 6.0–6.3 ms after deflation. Keep this opt-in until longer idle intervals and realistic working sets justify an automatic policy. A separate two-boot replay without the balloon also passed.
+
+### 5u. Run Linux through an embeddable Wisp VM lifecycle
+
+Move single-vCPU RAM, HVF, GIC, register setup and shutdown ownership out of the signed Linux probe into a small allocator-aware Wisp API. Keep Wick control, memory policy and benchmark decisions outside the library. Exercise the same runtime from a minimal Linux boot and the combined source, cache, network and balloon replay. Verify rollback after partial startup, shutdown during pending work, repeated boots and device reset. Compare boot latency, idle CPU, resident memory and the 5t workload against the current probe before accepting the extraction.

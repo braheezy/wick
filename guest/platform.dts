@@ -76,6 +76,13 @@
         dma-coherent;
     };
 
+    virtio@a004000 {
+        compatible = "virtio,mmio";
+        reg = <0 0x0a004000 0 0x200>;
+        interrupts = <0 6 4>;
+        dma-coherent;
+    };
+
     serial@9000000 {
         compatible = "ns16550a";
         reg = <0 0x09000000 0 8>;

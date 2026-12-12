@@ -4,7 +4,39 @@ const linux = std.os.linux;
 const protocol = @import("protocol.zig");
 const Mode = protocol.Mode;
 
-pub fn serve(fd: i32, cache: bool, network: bool) !void {
+// Fault in a repeatable working set without keeping a live reference
+// across the idle interval. Verify newly allocated anonymous pages are zero.
+fn pressure() !void {
+    // Linux v6.8 mmap(2) MAP_ANONYMOUS supplies zero-filled pages. Zig
+    // allocator.alloc would mark the returned storage undefined.
+    const size = 96 * 1024 * 1024;
+    const raw = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{
+        .TYPE = .PRIVATE,
+        .ANONYMOUS = true,
+    }, -1, 0);
+    if (linux.errno(raw) != .SUCCESS or raw == 0) return error.PressureMapping;
+    const bytes: [*]u8 = @ptrFromInt(raw);
+    defer if (linux.munmap(bytes, size) != 0) std.process.exit(41);
+    for (0..size / 4096) |i| {
+        const page: *volatile u8 = &bytes[i * 4096];
+        if (page.* != 0) return error.DirtyAnonymousPage;
+        page.* = 0x5a;
+    }
+}
+
+fn idleCycle(fd: i32) !void {
+    try pressure();
+    const idle = "1 IDLE\n";
+    if (linux.write(fd, idle, idle.len) != idle.len) return error.Disconnected;
+    var reply: [32]u8 = undefined;
+    if (linux.read(fd, &reply, reply.len) != 5 or !std.mem.eql(u8, reply[0..5], "1 GO\n"))
+        return error.InvalidResume;
+    try pressure();
+    const hot = "1 HOT\n";
+    if (linux.write(fd, hot, hot.len) != hot.len) return error.Disconnected;
+}
+
+pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
     // The fixture has bounded single-line streams. Each reply carries the request ID.
     var frame: [32]u8 = undefined;
     if (cache) try prepareCache();
@@ -14,6 +46,7 @@ pub fn serve(fd: i32, cache: bool, network: bool) !void {
         if (size > frame.len) return error.ReadRequest;
         const request = try protocol.Request.decode(frame[0..size]);
         if (!network and request.mode.connected()) return error.NetworkDisabled;
+        if (balloon and (request.id == '1' or request.id == '2')) try idleCycle(fd);
         try run(fd, request.id, request.mode, cache);
     }
     return error.RunLimit;
