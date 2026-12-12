@@ -3,7 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const groups = @import("tree_options").groups;
 comptime {
-    if (groups == 0 or groups > 128) @compileError("tree-groups must be in 1..128");
+    if (groups == 0 or groups > 384) @compileError("tree-groups must be in 1..384");
 }
 const files = 12;
 const rounds = 10;

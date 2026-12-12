@@ -161,3 +161,34 @@ Run the 5e commands with the same `-Dtree-groups=N` on both `zig build tree-tool
 | 1,536 | 187.91 | 168.14 | 1,011 | 128 | 11,425 | 5.15 |
 
 The 96-file result is close to the previous 5.61 ms run. The larger walk exposes the cost of the fallback. Doubling files from 768 to 1,536 increased warm time by 3.6×. The concurrent 1,536-file probe completed 33,792 verified visits and peaked at 1,014 nodes and 128 cached descriptors. Host tests cover stale IDs after reuse, replacement and deletion after descriptor eviction, pinned handles surviving FORGET, and recovery when all cached descriptors are pinned.
+
+### 5h. Compact inode paths and bound metadata pressure
+
+The export now holds up to 4,096 nodes and the same 128 cached file descriptors. The root, transient probes and open directory streams remain separate from the descriptor cache. macOS path resolution still starts at the pinned root. A node owns its complete relative path so it can outlive its parent and reopen after descriptor eviction.
+
+| Per-export storage on ARM64 | 5g | 5h |
+| --- | ---: | ---: |
+| Node record bytes | 1,104 | 72 |
+| Node slots including root | 1,024 | 4,096 |
+| Total fixed storage bytes | 1,135,856 | 837,272 |
+
+Fixed storage is the Zig layout size of the export, node array and any separate path storage. It excludes allocator rounding, worker buffers and kernel resources. The build checks that this total stays within 1 MiB. The new path pool has 8,192 reusable 64-byte blocks. Each carries 62 path bytes and a link. A path can use up to 17 blocks for 1,023 bytes. Long names and deep trees can therefore exhaust path storage before reaching the node limit. Speculative lookups leave room for 16 ordinary lookups with maximum-length paths. Under pressure the export stops granting positive name validity, and READDIRPLUS can still return names without acquiring references. Exhausting either budget with live references can still return EMFILE.
+
+The 5g procedure now accepts up to 384 groups. Use matching `-Dtree-groups` values for `tree-tools` and `linux-smoke`. The benchmark reports fixed storage, peak path blocks, inode references and cached descriptor use separately.
+
+**Paired hardware measurements.** The 5g and 5h signed ReleaseSafe probes ran on the same host, kernel and fixture with 5g's experimental READDIRPLUS and 1 ms name and attribute validity. Each size had six pairs of boots, reversing order each pair. Times are medians of the ten-walk warm medians. The 384-group case used three 5h boots only because the 5g tool limited group count to 128.
+
+| Files | 5g warm (ms) | 5h warm (ms) | 5h peak nodes | 5h peak cached descriptors | 5h signals/file |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 96 | 6.10 | 5.78 | 105 | 104 | 3.48 |
+| 768 | 50.48 | 50.17 | 833 | 128 | 3.45 |
+| 1,536 | 147.96 | 99.43 | 1,665 | 128 | 3.45 |
+| 4,608 | — | 409.60 | 4,083 | 128 | 4.22 |
+
+The 1,536-file walk took 33% less time. Its worker submissions fell from 5.13 to 3.45 per file while descriptor evictions rose from 11,425 to 18,979 over eleven walks. The 4,608-file workload still shows higher per-file cost at saturation. This synthetic fixture uses short paths that fit in one block. Long-path tests separately cover fragmentation, parent retirement, descriptor eviction, failed insertion and reset.
+
+**Stress and edit checks.** Two guest threads on the same vCPU verified 101,376 file visits on the 4,608-file tree, peaking at 4,085 nodes and 128 cached descriptors. The first attempt exhausted the original one-million-exit probe budget. Timed tree probes now allow the larger of one million exits and 32 exits per planned visit. The rerun used 1,306,118 of 3,244,032 exits. The 30-second host alarm still applies. The separate live-edit probe passed on the same tree size for both in-place changes and atomic replacement.
+
+### 5i. Measure the cost of repeated opens
+
+The 1,536-file workload evicted more descriptors despite fewer worker signals. Separate the cost of host open, identity verification, reads and close under warm and pressure workloads. Measure before changing replacement policy. Keep the descriptor ceiling, stale-ID checks and edit semantics in the comparison.

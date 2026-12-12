@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
     const fs_abi = b.createModule(.{ .root_source_file = fs_headers.getOutput() });
     wisp.addImport("fs_abi", fs_abi);
 
-    const groups = b.option(u8, "tree-groups", "Tree packages, 12 files each (1-128)") orelse 8;
+    const groups = b.option(u16, "tree-groups", "Tree packages, 12 files each (1-384)") orelse 8;
     const tree_options = b.addOptions();
     tree_options.addOption(usize, "groups", groups);
     const tools = b.step("tree-tools", "Build native and ARM64 Linux tree benchmarks");

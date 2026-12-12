@@ -7,7 +7,8 @@ const sdk = @import("hvf");
 const fs = @import("wisp").fs;
 const abi = fs.abi;
 const Reply = fs.Reply;
-const max_nodes = 1024;
+const PathPool = @import("PathPool.zig");
+const max_nodes = 4096;
 const max_fds = 128; // Excludes the root, temporary path probes and directory streams.
 const bucket_count = 2 * max_nodes;
 const Slot = u16; // Zero is the root and the end of a hash chain.
@@ -15,11 +16,16 @@ const FreeSlots = std.bit_set.Static(max_nodes);
 const FreeFds = std.bit_set.Static(max_fds);
 const max_dirs = 8;
 // Leave two full sets of directory handles worth of slots for demand lookups.
-const cache_limit = max_nodes - 2 * max_dirs;
+const reserve = 2 * max_dirs;
+const cache_limit = max_nodes - reserve;
+const storage_bytes = @sizeOf(Export) + @sizeOf(Node) * max_nodes + PathPool.storage_bytes;
 const confined: u32 = sdk.O_RESOLVE_BENEATH | sdk.O_NOFOLLOW_ANY |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 
 comptime {
+    std.debug.assert(storage_bytes <= 1024 * 1024);
+    std.debug.assert(max_fds <= 256);
+    std.debug.assert(bucket_count <= std.math.maxInt(Slot));
     std.debug.assert(std.math.isPowerOfTwo(max_nodes));
     std.debug.assert(max_nodes <= std.math.maxInt(Slot));
     std.debug.assert(@sizeOf(abi.fuse_dirent) == 24);
@@ -34,10 +40,10 @@ const Node = struct {
     lookups: u64 = 0,
     opens: u32 = 0,
     directory: bool = false,
-    path: [1024]u8 = undefined,
-    len: usize = 0,
+    path: PathPool.Path = .{},
+    bucket_index: Slot = 0,
     next: Slot = 0,
-    fd_slot: usize = 0,
+    fd_slot: u8 = 0,
     identity: Identity = undefined,
 };
 
@@ -79,6 +85,7 @@ const Scan = struct {
 };
 
 nodes: []Node = &.{},
+paths: PathPool = .{},
 buckets: [bucket_count]Slot = @splat(0),
 free: FreeSlots = .full,
 owners: [max_fds]Slot = @splat(0),
@@ -100,6 +107,9 @@ prefetched: u64 = 0,
 pub fn report(self: *const Export, visits: u64) void {
     std.log.info("tree peak_fds={d}/{d} evictions={d} reopens={d}", .{
         self.peak_fds, max_fds, self.evictions, self.reopens,
+    });
+    std.log.info("tree node_bytes={d} export_bytes={d} peak_path_blocks={d}/{d}", .{
+        @sizeOf(Node), storage_bytes, self.paths.peak, PathPool.capacity,
     });
     const ops = self.counts;
     std.log.info("tree entry_ns={d} readdirplus={d} prefetched={d}", .{
@@ -132,6 +142,8 @@ pub fn open(self: *Export, path: [:0]const u8) !void {
     });
     if (fd < 0) return error.OpenExport;
     errdefer close(fd);
+    self.paths = try PathPool.init();
+    errdefer self.paths.deinit();
     self.nodes = try std.heap.page_allocator.alloc(Node, max_nodes);
     self.free.unset(0);
     self.nodes[0] = .{ .id = 1, .fd = fd, .directory = true };
@@ -145,6 +157,7 @@ pub fn deinit(self: *Export) void {
     reset(self);
     close(self.nodes[0].fd);
     std.heap.page_allocator.free(self.nodes);
+    self.paths.deinit();
     self.nodes = &.{};
 }
 
@@ -160,6 +173,7 @@ fn reset(context: *anyopaque) void {
         if (slot != 0) close(self.nodes[slot].fd);
     }
     self.nodes[0].opens = 0;
+    self.paths.reset();
     self.live = 1;
     self.buckets = @splat(0);
     self.free = .full;
@@ -184,7 +198,7 @@ fn bucket(path: []const u8) usize {
 fn retire(self: *Export, node: *Node) void {
     if (node.id == 1 or node.lookups != 0 or node.opens != 0) return;
     const slot = node.id % max_nodes;
-    var link = &self.buckets[bucket(node.path[0..node.len])];
+    var link = &self.buckets[node.bucket_index];
     for (0..max_nodes) |_| {
         if (link.* == slot) break;
         std.debug.assert(link.* != 0);
@@ -196,6 +210,7 @@ fn retire(self: *Export, node: *Node) void {
         self.owners[node.fd_slot] = 0;
         self.free_fds.set(node.fd_slot);
     }
+    self.paths.release(node.path);
     self.free.set(slot);
     self.live -= 1;
 }
@@ -223,7 +238,7 @@ fn reserveFd(self: *Export) ?usize {
 fn attach(self: *Export, node: *Node, fd: c_int) bool {
     const index = self.reserveFd() orelse return false;
     self.owners[index] = @intCast(node.id % max_nodes);
-    node.fd_slot = index;
+    node.fd_slot = @intCast(index);
     node.fd = fd;
     return true;
 }
@@ -231,7 +246,9 @@ fn attach(self: *Export, node: *Node, fd: c_int) bool {
 fn ensureFd(self: *Export, node: *Node) error{ Stale, Full }!void {
     if (node.fd >= 0) return;
     std.debug.assert(node.directory or node.opens == 0);
-    const fd = c.openat(self.nodes[0].fd, node.path[0..node.len :0].ptr, @bitCast(confined));
+    var buffer: PathPool.Buffer = undefined;
+    const path = self.paths.load(node.path, &buffer);
+    const fd = c.openat(self.nodes[0].fd, path.ptr, @bitCast(confined));
     if (fd < 0) return error.Stale;
     errdefer close(fd);
     if (!node.identity.matches(fd)) return error.Stale;
@@ -346,17 +363,27 @@ fn lookup(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
     reply.put(entry);
 }
 
+fn entryValidity(self: *const Export) u32 {
+    if (self.live > cache_limit or self.paths.pressured(reserve)) return 0;
+    return self.entry_ns;
+}
+
 fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.fuse_entry_out {
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.INVAL;
     if (std.mem.indexOfAny(u8, name, "/\x00") != null) return error.INVAL;
-    var path: [1024]u8 = undefined;
-    const separator: []const u8 = if (parent.len == 0) "" else "/";
-    const relative = std.fmt.bufPrintSentinel(&path, "{s}{s}{s}", .{
-        parent.path[0..parent.len], separator, name,
-    }, 0) catch return error.NAMETOOLONG;
-    const head = &self.buckets[bucket(relative)];
+    var path: PathPool.Buffer = undefined;
+    const prefix_len = self.paths.load(parent.path, &path).len;
+    const start = prefix_len + @as(usize, @intFromBool(prefix_len != 0));
+    if (start >= path.len or name.len >= path.len - start) return error.NAMETOOLONG;
+    if (prefix_len != 0) path[prefix_len] = '/';
+    @memcpy(path[start..][0..name.len], name);
+    path[start + name.len] = 0;
+    const relative = path[0 .. start + name.len :0];
+    const bucket_index = bucket(relative);
+    const head = &self.buckets[bucket_index];
+    const pressured = self.live >= cache_limit or self.paths.pressured(reserve);
     // Under pressure, skip speculative host I/O for paths with no possible hit.
-    if (prefetch and self.live >= cache_limit and head.* == 0) return error.MFILE;
+    if (prefetch and pressured and head.* == 0) return error.MFILE;
     const fd = c.openat(self.nodes[0].fd, relative.ptr, @bitCast(confined));
     if (fd < 0) return error.NOENT;
     var keep = false;
@@ -372,31 +399,32 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
         const node = &self.nodes[slot];
         slot = node.next;
         if (!std.meta.eql(identity, node.identity)) continue;
-        if (!std.mem.eql(u8, node.path[0..node.len], relative)) continue;
+        if (!self.paths.eql(node.path, relative)) continue;
         if (node.fd < 0) keep = self.attach(node, fd);
         if (node.lookups == std.math.maxInt(u64)) return error.OVERFLOW;
         node.lookups += 1;
         return .{
             .nodeid = node.id,
-            .entry_valid_nsec = if (self.live <= cache_limit) self.entry_ns else 0,
+            .entry_valid_nsec = self.entryValidity(),
             .attr_valid_nsec = self.attr_ns,
             .attr = attr(node.id, stat),
         };
     }
-    if (prefetch and self.live >= cache_limit) return error.MFILE;
+    if (prefetch and pressured) return error.MFILE;
     if (self.generation > std.math.maxInt(u64) / max_nodes) return error.OVERFLOW;
     const index = self.free.toggleFirstSet() orelse return error.MFILE;
+    errdefer self.free.set(index);
+    const stored = self.paths.store(relative) catch return error.MFILE;
     const node = &self.nodes[index];
     node.* = .{
         .next = head.*,
         .identity = identity,
-        .len = relative.len,
+        .path = stored,
+        .bucket_index = @intCast(bucket_index),
         .id = self.generation * max_nodes + index,
         .directory = c.S.ISDIR(stat.mode),
         .lookups = 1,
     };
-    @memcpy(node.path[0..relative.len], relative);
-    node.path[relative.len] = 0;
     head.* = @intCast(index);
     keep = self.attach(node, fd);
     self.generation += 1;
@@ -404,7 +432,7 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     self.peak = @max(self.peak, self.live);
     return .{
         .nodeid = node.id,
-        .entry_valid_nsec = if (self.live <= cache_limit) self.entry_ns else 0,
+        .entry_valid_nsec = self.entryValidity(),
         .attr_valid_nsec = self.attr_ns,
         .attr = attr(node.id, stat),
     };
@@ -415,7 +443,11 @@ fn openDir(self: *Export, node: *Node, reply: *Reply) void {
         if (scan.stream != null) continue;
         // A lookup reference can outlive a host rename. Reopen under the export
         // root and verify identity before granting a new directory stream.
-        const path: [*:0]const u8 = if (node.id == 1) "." else node.path[0..node.len :0].ptr;
+        var buffer: PathPool.Buffer = undefined;
+        const path: [*:0]const u8 = if (node.id == 1)
+            "."
+        else
+            self.paths.load(node.path, &buffer).ptr;
         const fd = c.openat(self.nodes[0].fd, path, @bitCast(confined | sdk.O_DIRECTORY));
         if (fd < 0) return reply.fail(.NOENT);
         if (node.id != 1 and !node.identity.matches(fd)) {
@@ -822,4 +854,71 @@ test "pinned descriptors return MFILE and recover after release" {
     try std.testing.expectEqual(@as(i32, 0), reply.status);
     try std.testing.expectEqual(@as(u64, 1), share.evictions);
     try share.testRead(header.nodeid, "test");
+}
+
+test "long nested paths survive parent retirement and confined reopen" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{};
+    try share.open(path);
+    defer share.deinit();
+
+    const parent: [96:0]u8 = @splat('p');
+    const file: [100:0]u8 = @splat('m');
+    try tmp.dir.createDir(io, &parent, .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = &(parent ++ "/".* ++ file), .data = "value" });
+    const parent_id = try share.testLookup(1, &parent);
+    const node = share.find(parent_id).?;
+    const oversized: [927]u8 = @splat('x');
+    try std.testing.expectError(error.NAMETOOLONG, share.resolve(node, &oversized, false));
+    const file_id = try share.testLookup(parent_id, &file);
+    share.forget(parent_id, 1);
+    try std.testing.expect(share.find(parent_id) == null);
+    try std.testing.expectEqual(@as(usize, 4), share.paths.live);
+
+    // Cycle past the descriptor budget so the worker must reconstruct the path.
+    for (0..max_fds + 1) |i| {
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "file{d}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+        _ = try share.resolve(&share.nodes[0], name, false);
+    }
+    const child = share.find(file_id).?;
+    try std.testing.expect(child.fd < 0);
+    try share.ensureFd(child);
+    const next_parent = try share.testLookup(1, &parent);
+    try std.testing.expectEqual(file_id, try share.testLookup(next_parent, &file));
+    share.forget(file_id, 2);
+    try std.testing.expect(share.find(file_id) == null);
+    reset(&share);
+    try std.testing.expectEqual(@as(usize, 0), share.paths.live);
+}
+
+test "path pressure reserves demand space and a failed insertion returns its node slot" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{ .entry_ns = std.time.ns_per_ms };
+    try share.open(path);
+    defer share.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "test", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "next", .data = "" });
+    const root = &share.nodes[0];
+    for (0..PathPool.capacity - 1) |_| _ = try share.paths.store("x");
+    try std.testing.expectError(error.MFILE, share.resolve(root, "test", true));
+    const entry = try share.resolve(root, "test", false);
+    try std.testing.expectEqual(@as(u32, 0), entry.entry_valid_nsec);
+    const free_before = share.free.count();
+    try std.testing.expectError(error.MFILE, share.resolve(root, "next", false));
+    try std.testing.expectEqual(free_before, share.free.count());
+    try std.testing.expectEqual(entry.nodeid, try share.testLookup(1, "test"));
+    share.forget(entry.nodeid, 2);
+    const next = try share.testLookup(1, "next");
+    try std.testing.expect(next != entry.nodeid);
+    try std.testing.expect(share.find(entry.nodeid) == null);
 }

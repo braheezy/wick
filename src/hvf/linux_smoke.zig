@@ -253,8 +253,11 @@ fn run(
     var console = Console{};
     const kernel_entry = std.Io.Clock.awake.now(io);
     std.log.info("VM setup: {d} ms", .{started.durationTo(kernel_entry).toMilliseconds()});
-    const exit_count_max = 1_000_000;
-    for (0..exit_count_max) |_| {
+    // Large tree walks issue several MMIO exits per FUSE request. Scale only
+    // the benchmark budget with its bounded visit count. Keep the host alarm.
+    const timed_tree = @import("options").tree and !@import("options").tree_watch;
+    const exit_count_max = if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
+    for (0..exit_count_max) |exit_index| {
         if (fs_worker.busy) {
             const previous = devices.fs.transport.interruptAsserted();
             try fs_worker.poll();
@@ -304,6 +307,10 @@ fn run(
                     if (@import("options").tree_watch) {
                         std.log.info("VirtioFS live edits verified", .{});
                     } else if (@import("options").tree) {
+                        std.log.info("tree vcpu_exits={d}/{d}", .{
+                            exit_index + 1,
+                            exit_count_max,
+                        });
                         const visits = treeVisits();
                         const signals = fs_worker.submissions;
                         std.log.info("tree worker_signals={d} visits={d} " ++
