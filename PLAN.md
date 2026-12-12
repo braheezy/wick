@@ -262,3 +262,21 @@ The extra live nodes kept the export above the threshold for normal name validit
 ### 5m. Separate refresh validity from admission pressure
 
 Test preserving normal name validity on verified refreshes of already tracked paths while still denying new speculative allocations at the reserve. Keep short demand reuse off for the control and measure its interaction separately. Check whether retained references exhaust transient capacity under changing trees, concurrent walks and live replacement. Compare paired guest time, worker signals, demand opens and failures against 5k before changing defaults.
+
+**Decision.** Keep the 5k default. The opt-in `-Dtree-refresh=true` trial requires `-Dtree-entries=true`. A node admitted with normal validity before pressure can refresh that window while Linux still holds a lookup reference. The host still opens the confined path and verifies identity. A replacement starts a new generation. Neither a speculative miss nor a transient demand allocation gains admission through this rule. Node size stayed at 72 bytes.
+
+Four matched sets of signed ReleaseSafe boots varied the order of the three configurations on the 4,608-file tree. Times are medians of ten-walk VirtioFS warm medians. Signals and demand LOOKUP requests are median whole-boot counts across eleven walks. Profiling was disabled for timing.
+
+| Configuration | Warm ms | Worker signals | Demand lookups | Peak nodes | Peak path blocks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 5k | 376.66 | 213,773 | 22,628 | 4,083 | 4,082 |
+| Refresh | 372.70 | 213,706 | 22,632.5 | 4,083 | 4,082 |
+| Refresh and 100 µs reuse | 377.63 | 213,750.5 | 22,586.5 | 4,087 | 4,086 |
+
+Refresh alone won four pairs by 0.82–6.13 ms. The median difference was about 1%, with essentially unchanged demand and worker traffic. The combined trial avoided the 5l regression but offered no clear advantage over 5k. Separate profiled boots recorded 20,612, 20,576 and 20,527 warm demand opens respectively, with zero demand errors. Only 40 combined-trial warm replies used the short window. All led to OPEN without another lookup. Of 40,830 directory grants, 2,957 saw demand.
+
+**Pressure checks.** Each configuration completed a walk series while three batches atomically replaced one file per directory on a disposable copy (1,152 replacements with identical contents). The two-thread trials each verified 101,376 visits. Refresh peaked at 4,086 nodes, combined at 4,090, both below 4,096 and at the 128-descriptor ceiling. The combined live-edit probe verified changed contents in place and after replacement. A host test held an old generation across 32 replacements under path pressure and checked block recovery after each final FORGET. These runs did not exhaust transient capacity.
+
+### 5n. Measure VirtioFS worker handoff cost
+
+The pressure workload still submits about 4.2 worker signals per file. Separate queue wait, backend service and completion delivery for the most frequent operations. Use bounded opt-in timing and compare uninstrumented guest times across the three tree sizes. Check concurrency and shutdown with pending requests before changing scheduling. Keep host filesystem work off the vCPU.

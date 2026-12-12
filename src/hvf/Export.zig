@@ -43,6 +43,7 @@ const Node = struct {
     lookups: u64 = 0,
     opens: u32 = 0,
     directory: bool = false,
+    admitted: bool = false,
     path: PathPool.Path = .{},
     bucket_index: Slot = 0,
     next: Slot = 0,
@@ -108,6 +109,7 @@ counts: [64]u64 = @splat(0),
 attr_ns: u32 = 0,
 entry_ns: u32 = 0,
 reuse: bool = false,
+refresh: bool = false,
 plus: bool = false,
 prefetched: u64 = 0,
 
@@ -474,13 +476,14 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     const arrival = self.begin();
     var resolved: ?*Node = null;
     var validity_ns: u32 = 0;
+    var refreshed = false;
     var outcome: ?Profile.Outcome = if (prefetch) .skipped else null;
     defer if (profiling) {
         if (self.profile) |profile| profile.observe(relative, outcome, if (resolved) |node| .{
             .id = node.id,
             .directory = node.directory,
             .valid_ns = validity_ns,
-            .short = self.live > cache_limit and validity_ns != 0,
+            .short = !refreshed and self.live > cache_limit and validity_ns != 0,
         } else null, arrival.?);
     };
     if (prefetch and pressured) {
@@ -500,9 +503,12 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
         if (profiling) if (self.profile) |profile| profile.match(node.fd >= 0);
         if (node.fd < 0) keep = self.attach(node, fd);
         if (node.lookups == std.math.maxInt(u64)) return error.OVERFLOW;
+        // Only refresh a verified, still-referenced cache admission. A
+        // transient demand node must never acquire a long lease this way.
+        refreshed = self.refresh and node.admitted and node.lookups != 0;
         node.lookups += 1;
         resolved = node;
-        validity_ns = self.entryValidity(node, prefetch);
+        validity_ns = if (refreshed) self.entry_ns else self.entryValidity(node, prefetch);
         if (prefetch) outcome = .granted;
         return .{
             .nodeid = node.id,
@@ -534,6 +540,7 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     self.live += 1;
     self.peak = @max(self.peak, self.live);
     validity_ns = self.entryValidity(node, prefetch);
+    node.admitted = self.live <= cache_limit and validity_ns != 0;
     return .{
         .nodeid = node.id,
         .entry_valid_nsec = validity_ns,
@@ -888,6 +895,13 @@ test "speculative lookups stop at the reserve and refresh existing references" {
     const demand = try share.resolve(root, "extra", false);
     try std.testing.expectEqual(@as(u32, 0), demand.entry_valid_nsec);
     try std.testing.expectEqual(cache_limit + 1, share.live);
+    try std.testing.expectEqual(0, (try share.resolve(root, "1", true)).entry_valid_nsec);
+    share.refresh = true;
+    const cached = try share.resolve(root, "1", true);
+    try std.testing.expectEqual(refresh.nodeid, cached.nodeid);
+    try std.testing.expectEqual(share.entry_ns, cached.entry_valid_nsec);
+    try std.testing.expectEqual(0, (try share.resolve(root, "extra", true)).entry_valid_nsec);
+    share.forget(demand.nodeid, 1);
     share.reuse = true;
     const short = try share.resolve(root, "extra", false);
     try std.testing.expectEqual(reuse_ns, short.entry_valid_nsec);
@@ -908,6 +922,8 @@ test "speculative lookups stop at the reserve and refresh existing references" {
     try std.testing.expectError(error.MFILE, share.resolve(root, "1", true));
     const replacement = try share.resolve(root, "1", false);
     try std.testing.expect(replacement.nodeid != refresh.nodeid);
+    try std.testing.expectEqual(reuse_ns, replacement.entry_valid_nsec);
+    try std.testing.expectEqual(0, (try share.resolve(root, "1", true)).entry_valid_nsec);
     try std.testing.expectEqual(1, profile.first.demanded[@backingInt(Profile.Outcome.failed)]);
     profile.nextWalk();
     _ = try share.resolve(root, "1", false);
@@ -1085,4 +1101,43 @@ test "short demand validity stops before transient slots and respects disabled c
     try std.testing.expectEqual(reuse_ns, share.entryValidity(&file, false));
     share.live += 1;
     try std.testing.expectEqual(0, share.entryValidity(&file, false));
+}
+
+test "verified refresh survives path pressure without admitting replacement generations" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{ .entry_ns = std.time.ns_per_ms, .refresh = true };
+    try share.open(path);
+    defer share.deinit();
+    const root = &share.nodes[0];
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "a" });
+    const original = try share.resolve(root, "file", true);
+    for (share.paths.live..PathPool.capacity - reserve) |_| {
+        _ = try share.paths.store("x");
+    }
+    const blocks = share.paths.live;
+    const cached = try share.resolve(root, "file", false);
+    try std.testing.expectEqual(original.nodeid, cached.nodeid);
+    try std.testing.expectEqual(share.entry_ns, cached.entry_valid_nsec);
+    try std.testing.expectEqual(blocks, share.paths.live);
+
+    // Keep the old generation referenced across more changes than fit in
+    // the reserve, releasing each transient replacement before the next.
+    for (0..2 * reserve) |_| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "new", .data = "b" });
+        try tmp.dir.rename("new", tmp.dir, "file", io);
+        try std.testing.expectError(error.MFILE, share.resolve(root, "file", true));
+        const next = try share.resolve(root, "file", false);
+        try std.testing.expect(next.nodeid != original.nodeid);
+        try std.testing.expectEqual(0, next.entry_valid_nsec);
+        try std.testing.expectEqual(0, (try share.resolve(root, "file", true)).entry_valid_nsec);
+        share.forget(next.nodeid, 2);
+        try std.testing.expect(share.find(next.nodeid) == null);
+        try std.testing.expectEqual(blocks, share.paths.live);
+    }
+    share.forget(original.nodeid, 2);
+    try std.testing.expectEqual(1, share.live);
 }
