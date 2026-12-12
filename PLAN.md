@@ -411,3 +411,27 @@ Median device totals per connected boot were 2,207,954 bytes copied (one gather 
 ### 5r. Reach an explicit host TCP service from a Wick build
 
 Connect a build container to a disposable loopback HTTP server through an opt-in unprivileged backend. Compare a guest socket proxy and a userspace TCP implementation for compatibility, CPU, copies and distribution cost before choosing the transport. Keep endpoint authorization in Wick. Bound connections, bytes and timeouts. Keep blocking work off the vCPU and define worker ownership, cancellation and reset before adding concurrency. Verify partial reads and writes, slow peers, refusal, half-close, denied destinations, disabled containers and teardown under load. Transfer and verify an artifact during source reads and cache writes across two boots. Compare small requests and bulk transfers against guest loopback and recheck UDP and storage performance.
+
+**Status — implemented, host TCP verification pending.** The signed probe with `host-tcp` failed at the macOS loopback bind under the execution sandbox. No automatic fallback. The separate `host-pair` diagnostic uses a macOS Unix stream socket pair. Only the guest loopback control exercised TCP here.
+
+| Design considered | Compatibility | CPU and copies | Distribution |
+| --- | --- | --- | --- |
+| Fixed Wick service proxy | Requires a cooperating guest client and explicit endpoint policy | Kernel TCP handles retransmission. Staging and one request per chunk cost copies and VM exits. | Uses existing Zig and system sockets |
+| Userspace TCP behind Virtio-net | Could support unmodified Linux TCP clients | Adds stream state, timers, checksums and reassembly on the host. Could avoid per-chunk pulls. | Requires implementing or shipping and maintaining a stack |
+
+Selected the proxy for a bounded experiment. The comparison above is architectural. We have no userspace TCP measurements. The only host destination is a disposable listener on 127.0.0.1 with a kernel-assigned port. The host preconnects and checks the accepted peer before VM startup. One thread drives both ends of that stream. The guest sends exact GET requests and ordered chunk pulls over the 5q UDP path. It cannot choose a host address, port or arbitrary request. Only the authorized build can use the broker. A 16-slot ring bounds read-ahead to 16 KiB. The worker owns stream I/O, never touches guest RAM and publishes immutable chunks until consumed. Reset after a request cancels the service. Teardown wakes and joins the worker before closing sockets. Stream readiness waits are limited to 500 ms. The guest limits busy retries and checks every byte and sequence number.
+
+Use the 5q `net-bench` command with `host-tcp` after `"$IMAGE"` to compare macOS loopback with guest TCP. Substitute `host-pair` to reproduce the diagnostic. Both commands alternate six pairs of two-boot replays. Each runs two HTTP/1.1 requests on a preconnected stream. Small request timing includes first guest address resolution on the proxy path. Bulk timing includes the second request, the 1 MiB response and half-close. The CPU column covers the first container including storage, excluding host connection setup.
+
+| Verified path | Cache | 1 KiB µs | 1 MiB throughput MiB/s | Process CPU ms |
+| --- | --- | ---: | ---: | ---: |
+| Host socket pair via Virtio-net | Cold | 78.0 | 73.5 | 17.23 |
+| Guest TCP loopback | Cold | 31.0 | 113.4 | 10.98 |
+| Host socket pair via Virtio-net | Restart | 75.5 | 72.6 | 17.72 |
+| Guest TCP loopback | Restart | 31.1 | 116.2 | 10.58 |
+
+All 24 boots observed transfer progress during cache work. Disabling Nagle on the responder reduced a guest debug bulk transfer from 54 ms to 9 ms. The cold proxy median still involved 1,061 kicks and 2,214,422 bytes of device copies. Separate UDP replays measured 12.18 µs cold and 11.79 µs after restart. Five cache replays passed with medians of 1.297 ms cold, 0.412 ms warm, 0.656 ms after restart and 2.028 ms after replacement. The replacement result was slower than 5p. Repeat interleaved trials before attributing a regression.
+
+### 5s. Batch host artifact delivery and verify the TCP path
+
+Close the 5r macOS loopback verification gap on a host permitting local listeners. Keep the socket pair as an independent diagnostic. Compare the current pull protocol with bounded windowed delivery over Virtio-net. Preserve authorization, guest isolation and reset semantics. Include delayed consumers, lost or repeated requests, short RX buffers and interrupted builds. Quantify copies, kicks, CPU, small-request latency and bulk throughput against 5r under identical storage load. Check cache replacement and UDP performance in alternating runs. Keep the simpler path if batching fails to improve measured costs.

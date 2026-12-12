@@ -20,6 +20,7 @@ comptime {
 // borrowed Ethernet frame in place. No blocking, retaining slices or host I/O.
 pub const Backend = struct {
     context: *anyopaque,
+    reset: ?*const fn (*anyopaque) void = null,
     exchange: *const fn (*anyopaque, []u8) bool,
 };
 
@@ -52,7 +53,14 @@ pub const Device = struct {
     }
 
     pub fn disconnect(self: *Device) void {
+        self.resetBackend();
         self.backend = null;
+    }
+
+    fn resetBackend(self: *Device) void {
+        if (self.backend) |backend| {
+            if (backend.reset) |reset| reset(backend.context);
+        }
         self.pending = 0;
     }
 
@@ -68,7 +76,7 @@ pub const Device = struct {
             self.assertions +|= 1;
         };
         const queue = try self.transport.write(register, value);
-        if (value == 0 and (register == .status or register == .queue_ready)) self.pending = 0;
+        if (value == 0 and (register == .status or register == .queue_ready)) self.resetBackend();
         if (queue == null) return;
         self.kicks +|= 1;
         var scratch: [split.size_max]split.Buffer = undefined;

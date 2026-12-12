@@ -4,9 +4,20 @@ const std = @import("std");
 const link = @import("link.zig");
 pub const mac = link.guest_mac;
 pub const rounds = link.rounds;
+pub const Broker = @import("Broker.zig");
+pub const chunks = @import("http.zig").count;
 pub const Peer = struct {
+    broker: ?*Broker = null,
+    authorized: ?*const bool = null,
     replies: u64 = 0,
     ipv6: u64 = 0,
+
+    pub fn reset(context: *anyopaque) void {
+        const self: *Peer = @ptrCast(@alignCast(context));
+        if (self.broker) |broker| {
+            if (broker.requested.load(.acquire) != 0) broker.cancel();
+        }
+    }
 
     pub fn exchange(context: *anyopaque, frame: []u8) bool {
         const self: *Peer = @ptrCast(@alignCast(context));
@@ -21,6 +32,12 @@ pub const Peer = struct {
             },
             0x0800 => {
                 if (!std.mem.eql(u8, frame[0..6], &link.host_mac) or !udp(frame[14..])) return false;
+                if (self.broker) |broker| {
+                    if (!(self.authorized orelse return false).*) return false;
+                    if (!broker.pull(frame[42..])) return false;
+                    // RFC 768 permits IPv4 UDP without a checksum.
+                    @memset(frame[40..42], 0);
+                }
                 self.replies +|= 1;
             },
             else => return false,
@@ -108,4 +125,16 @@ test "ARP answers only for the configured IPv4 peer" {
     try std.testing.expectEqualSlices(u8, &link.host_mac, frame[22..28]);
     try std.testing.expectEqualSlices(u8, &link.guest, frame[38..42]);
     try std.testing.expectEqual(0, peer.replies);
+}
+
+test "initial NIC reset preserves the unopened service and later reset revokes it" {
+    var broker: Broker = undefined;
+    try broker.start(std.testing.io, true);
+    defer broker.shutdown();
+    var peer = Peer{ .broker = &broker };
+    Peer.reset(&peer);
+    var request = @import("http.zig").request(0);
+    try std.testing.expect(broker.pull(&request));
+    Peer.reset(&peer);
+    try std.testing.expect(broker.stop.load(.acquire));
 }

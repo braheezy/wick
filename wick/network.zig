@@ -35,8 +35,8 @@ fn interface(name: []const u8) linux.ifreq {
 pub fn configure(mode: Mode) !void {
     const fd = try socket();
     defer close(fd);
-    var req = interface(if (mode == .NET) "eth0" else "lo");
-    if (mode == .NET) {
+    var req = interface(if (mode.host()) "eth0" else "lo");
+    if (mode.host()) {
         @memcpy(std.mem.asBytes(&req.ifru.addr), std.mem.asBytes(&address(link.guest, 0)));
         if (linux.ioctl(fd, linux.SIOCSIFADDR, @intFromPtr(&req)) != 0) return error.AssignAddress;
         @memcpy(std.mem.asBytes(&req.ifru.netmask), std.mem.asBytes(&address(.{ 255, 255, 255, 0 }, 0)));
@@ -74,14 +74,55 @@ fn send(fd: i32, to: Address, bytes: *const Payload) !void {
         return error.Send;
 }
 
+const http = @import("http.zig");
+
+fn pull(fd: i32, index: u32, reply: *Payload) !void {
+    const dest = address(link.host, link.port);
+    const request = http.request(index);
+    for (0..256) |_| {
+        try send(fd, dest, &request);
+        const sender = try receive(fd, reply);
+        if (sender.addr != dest.addr or sender.port != dest.port) return error.BadPeer;
+        if (reply[0] != 0xff) return;
+        _ = linux.sched_yield();
+    }
+    return error.BrokerTimeout;
+}
+
 const Trial = struct {
     local: bool,
+    http_trial: bool,
+    small_ns: u64 = 0,
     ready: std.atomic.Value(bool) = .init(false),
     completed: std.atomic.Value(u32) = .init(0),
     elapsed: anyerror!u64 = error.NoResult,
 
+    fn download(self: *Trial) !u64 {
+        const fd = if (self.local) -1 else try socket();
+        defer if (!self.local) close(fd);
+        const pair = if (self.local) try http.Pair.open(false) else undefined;
+        defer if (self.local) pair.deinit();
+        var threaded: std.Io.Threaded = .init_single_threaded;
+        const io = threaded.io();
+        var start = std.Io.Clock.awake.now(io);
+        for (0..http.count) |i| {
+            var chunk: Payload = undefined;
+            const index: u32 = @intCast(i);
+            if (self.local) try pair.transfer(index, &chunk) else try pull(fd, index, &chunk);
+            if (!std.mem.eql(u8, &chunk, &http.artifact(index))) return error.BadArtifact;
+            self.completed.store(index + 1, .monotonic);
+            if (i == 0) {
+                self.small_ns = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+                start = std.Io.Clock.awake.now(io);
+            } else if (i == 1) {
+                self.ready.store(true, .release);
+            }
+        }
+        return @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
+    }
+
     fn worker(self: *Trial) void {
-        self.elapsed = self.measure();
+        self.elapsed = if (self.http_trial) self.download() else self.measure();
         self.ready.store(true, .release);
     }
 
@@ -119,7 +160,7 @@ const Trial = struct {
 };
 
 pub fn concurrent(io: std.Io, mode: Mode) ![]const u8 {
-    var trial = Trial{ .local = mode == .LOC };
+    var trial = Trial{ .local = !mode.host(), .http_trial = mode == .GET or mode == .TCP };
     const thread = try std.Thread.spawn(.{}, Trial.worker, .{&trial});
     for (0..1000) |_| {
         if (trial.ready.load(.acquire)) break;
@@ -131,6 +172,13 @@ pub fn concurrent(io: std.Io, mode: Mode) ![]const u8 {
     thread.join();
     const ns = try trial.elapsed;
     var buf: [144]u8 = undefined;
+    if (trial.http_trial) {
+        const line = try std.fmt.bufPrint(&buf, "tree http {s} small_ns={d} bulk_ns={d} overlap={d}\n", .{
+            @tagName(mode), trial.small_ns, ns, overlap,
+        });
+        try std.Io.File.stdout().writeStreamingAll(io, line);
+        return cache;
+    }
     try std.Io.File.stdout().writeStreamingAll(io, try std.fmt.bufPrint(&buf, "tree net {s} rounds={d} payload={d} elapsed_ns={d} overlap={d}\n", .{
         @tagName(mode), link.rounds, link.payload, ns, overlap,
     }));

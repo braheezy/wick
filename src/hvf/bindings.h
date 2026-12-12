@@ -10,3 +10,7 @@
 #include <Hypervisor/hv_vcpu.h>
 #include <Hypervisor/hv_vm.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <netinet/tcp.h>
+#include <errno.h>

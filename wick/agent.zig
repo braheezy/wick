@@ -13,7 +13,7 @@ pub fn serve(fd: i32, cache: bool, network: bool) !void {
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
         if (size > frame.len) return error.ReadRequest;
         const request = try protocol.Request.decode(frame[0..size]);
-        if (!network and (request.mode == .NET or request.mode == .LOC)) return error.NetworkDisabled;
+        if (!network and request.mode.connected()) return error.NetworkDisabled;
         try run(fd, request.id, request.mode, cache);
     }
     return error.RunLimit;
@@ -53,7 +53,7 @@ fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
     const started = std.Io.Clock.awake.now(io);
     // Linux 6.8 arm64 clone(2), with a private address space and SIGCHLD.
     // Only the local-service client uses the dedicated probe VM's eth0.
-    const network_flags: u32 = if (mode == .NET) 0 else linux.CLONE.NEWNET;
+    const network_flags: u32 = if (mode.host()) 0 else linux.CLONE.NEWNET;
     const flags = linux.CLONE.NEWPID | linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
         linux.CLONE.NEWIPC | network_flags | @as(u32, @backingInt(linux.SIG.CHLD));
     const pid = linux.syscall5(.clone, flags, 0, 0, 0, 0);
@@ -80,7 +80,7 @@ fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
         }
         if (volume and linux.mount("/mnt/wick-build", "/image/cache", null, linux.MS.BIND, 0) != 0)
             std.process.exit(39);
-        if (mode == .NET or mode == .LOC) {
+        if (mode.connected()) {
             @import("network.zig").configure(mode) catch std.process.exit(40);
         }
         if (linux.chroot("/image") != 0 or linux.chdir("/") != 0) std.process.exit(34);
@@ -137,7 +137,7 @@ fn metrics(io: std.Io, pipe: i32, started: std.Io.Timestamp, mode: Mode) !void {
                 if (!std.mem.startsWith(u8, line, "tree ")) return error.BadPrelude;
                 const more = std.mem.eql(u8, line, "tree waiting for edit\n") or std.mem.eql(u8, line, "tree waiting for cache edit\n");
                 try log.writeStreamingAll(io, line);
-                if (!more and !(index == 1 and (mode == .NET or mode == .LOC))) return;
+                if (!more and !(index == 1 and mode.connected())) return;
             }
             break;
         } else return error.LineTooLong;

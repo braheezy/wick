@@ -1,4 +1,4 @@
-"""Compare the local Ethernet peer with a guest UDP echo socket."""
+"""Compare UDP echo or proxied HTTP with guest loopback."""
 
 import json
 from pathlib import Path
@@ -15,6 +15,9 @@ def replay(probe, seed, kernel, root, mode):
     command = [probe, root, seed, kernel]
     if mode == "LOC":
         command.append("loopback")
+    http = mode in ("host-pair", "host-tcp", "guest-tcp")
+    if http:
+        command.append(mode)
     child = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, timeout=60)
     log = child.stdout
@@ -23,13 +26,27 @@ def replay(probe, seed, kernel, root, mode):
         child.check_returncode()
     samples = re.findall(
         rf"tree net {mode} rounds=(\d+) payload=(\d+) elapsed_ns=(\d+) overlap=(\d+)", log)
+    if http:
+        tag = "TCP" if mode == "guest-tcp" else "GET"
+        samples = re.findall(
+            rf"tree http {tag} small_ns=(\d+) bulk_ns=(\d+) overlap=(\d+)", log)
     cpu = re.findall(r"net container_cpu_ns=(\d+)", log)
     devices = re.findall(r"net udp=(.*)", log)
     if (len(samples), len(cpu), len(devices), log.count("VM resources released")) != (2, 2, 2, 2):
         raise RuntimeError("missing network run or VM shutdown")
     for phase, sample, ns, counters in zip(("cold", "restart"), samples, cpu, devices):
-        rounds, payload, elapsed, overlap = map(int, sample)
         stats = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", "udp=" + counters)}
+        if http:
+            small, elapsed, overlap = map(int, sample)
+            if stats["drops"] != stats["ipv6"]:
+                raise RuntimeError(f"unexpected drops {stats}")
+            if mode == "guest-tcp" and stats["tx"] or mode != "guest-tcp" and stats["udp"] < 1025:
+                raise RuntimeError(f"unexpected HTTP path {stats}")
+            yield dict(mode=mode, phase=phase, small_us=small / 1000,
+                       mib_per_s=1e9 / elapsed, container_cpu_ms=int(ns) / 1e6,
+                       overlap=overlap, **stats)
+            continue
+        rounds, payload, elapsed, overlap = map(int, sample)
         expected = rounds if mode == "NET" else 0
         if stats["udp"] != expected or stats["drops"] != stats["ipv6"]:
             raise RuntimeError(f"unexpected device traffic {stats}")
@@ -38,7 +55,10 @@ def replay(probe, seed, kernel, root, mode):
                    container_cpu_ms=int(ns) / 1e6, overlap=overlap, **stats)
 
 
-def main(probe, seed, kernel):
+def main(probe, seed, kernel, backend=None):
+    if backend not in (None, "host-pair", "host-tcp"):
+        raise ValueError("expected host-pair or host-tcp")
+    modes = (backend, "guest-tcp") if backend else ("NET", "LOC")
     original = seed_hash(seed)
     rows = []
     with tempfile.TemporaryDirectory() as directory:
@@ -47,13 +67,13 @@ def main(probe, seed, kernel):
         (root / "pkg0/mod0.zig").write_bytes(b"pub const value: u32 = 3;\n")
         before = source_state(root)
         for pair in range(6):
-            for mode in (("NET", "LOC") if pair % 2 == 0 else ("LOC", "NET")):
+            for mode in (modes if pair % 2 == 0 else reversed(modes)):
                 for row in replay(probe, seed, kernel, root, mode):
                     print(json.dumps(dict(pair=pair, **row)), flush=True)
                     rows.append(row)
                 if seed_hash(seed) != original or source_state(root) != before:
                     raise RuntimeError("source or seed changed")
-    for mode in ("NET", "LOC"):
+    for mode in modes:
         for phase in ("cold", "restart"):
             group = [r for r in rows if (r["mode"], r["phase"]) == (mode, phase)]
             if not any(r["overlap"] for r in group):
@@ -64,4 +84,4 @@ def main(probe, seed, kernel):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], Path(sys.argv[2]), sys.argv[3])
+    main(sys.argv[1], Path(sys.argv[2]), *sys.argv[3:])

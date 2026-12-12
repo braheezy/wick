@@ -12,7 +12,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             const mode = std.meta.stringToEnum(@import("protocol.zig").Mode, arg) orelse return 120;
             trySource(io) catch return 124;
             if (@import("options").cache) {
-                const result = if (mode == .NET or mode == .LOC)
+                const result = if (mode.connected())
                     @import("network.zig").concurrent(io, mode)
                 else
                     @import("cache.zig").run(io, mode);
