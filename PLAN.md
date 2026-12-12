@@ -192,3 +192,21 @@ The 1,536-file walk took 33% less time. Its worker submissions fell from 5.13 to
 ### 5i. Measure the cost of repeated opens
 
 The 1,536-file workload evicted more descriptors despite fewer worker signals. Separate the cost of host open, identity verification, reads and close under warm and pressure workloads. Measure before changing replacement policy. Keep the descriptor ceiling, stale-ID checks and edit semantics in the comparison.
+
+**Measured on Apple Silicon.** Add `-Dtree-profile=true` to the serial 5h tree probe. The single worker accumulates call counts and elapsed nanoseconds without allocating or logging per request. The host reports after joining the worker. Timing compiles out by default. The second root OPENDIR starts the warm interval. All nine profiled boots saw eleven root opens and ten warm reads per file. Late releases count when processed. Root setup and reset cleanup are excluded.
+
+Three alternating pairs of signed ReleaseSafe boots per size used the 5h fixture, READDIRPLUS and 1 ms name and attribute validity. The first two columns of times are medians of guest warm medians. Remaining times are medians of worker totals divided by ten, in ms per warm walk.
+
+| Files | Guest off | Guest profiled | Host openat | Of which READDIRPLUS | Verify | pread | Close |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 96 | 5.62 | 5.56 | 1.166 | 0.981 | 0.047 | 0.105 | 0.040 |
+| 1,536 | 99.41 | 99.97 | 22.087 | 19.000 | 0.796 | 1.673 | 1.653 |
+| 4,608 | 373.00 | 371.89 | 85.617 | 53.332 | 3.065 | 5.170 | 5.971 |
+
+Open includes directory streams and failed attempts. Verify includes fstat, type and identity checks and the path bucket search. GETATTR is timed separately. Close includes discarded probes, eviction, retirement and closedir. These samples include clock overhead and omit other worker and guest work. They do not predict savings from skipping an open.
+
+At 96 files, all 1,093 warm identity matches had a resident descriptor and the candidate was discarded. At 1,536 files, 17,370 matches needed a descriptor and 399 already had one (median counts across ten warm walks). Direct reopens stayed at zero because resolution opens the candidate before checking residency. Peak cached descriptors were 104, 128 and 128. The stale-ID test covered failed and successful reopens. The 4,608-file live-edit probe verified in-place writes and atomic replacement.
+
+### 5j. Reduce speculative opens under pressure
+
+Measure which READDIRPLUS probes fail to produce a usable entry and which lead to another demand lookup. At 4,608 files, demand opens alone took 27.83 ms per warm walk. Test earlier fallback to plain directory entries under metadata pressure against 5i on all three sizes. Track worker signals, opens and guest time together. Preserve confined path resolution, identity checks, the 128-descriptor ceiling and live edits. Keep the current policy unless paired runs show a repeatable improvement.

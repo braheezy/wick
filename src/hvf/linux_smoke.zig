@@ -18,11 +18,13 @@ pub fn main(init: std.process.Init) !void {
     const layout = try linux_image.layout(image, dtb_offset);
     if (!block_enabled) {
         const root: ?*Export = if (@import("options").host_fs) try gpa.create(Export) else null;
+        var profile = Export.Profile{ .io = init.io };
         if (root) |dir| {
             dir.* = .{};
             if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
             if (@import("options").tree_entries) dir.entry_ns = std.time.ns_per_ms;
             dir.plus = @import("options").tree_plus;
+            if (@import("options").tree_profile) dir.profile = &profile;
             try dir.open(args[1]);
         }
         defer if (root) |dir| dir.deinit();

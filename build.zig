@@ -205,6 +205,11 @@ pub fn build(b: *std.Build) void {
     if (parallel and (!tree or watch)) {
         linux_smoke.dependOn(&b.addFail("tree-parallel requires tree without tree-watch").step);
     }
+    const profile = b.option(bool, "tree-profile", "Time serial tree host file operations") orelse false;
+    if (profile and (!tree or parallel or watch)) {
+        linux_smoke.dependOn(&b.addFail("tree-profile requires serial tree without tree-watch").step);
+    }
+    options.addOption(bool, "tree_profile", profile);
     options.addOption(bool, "tree_parallel", parallel);
     options.addOption(bool, "tree_plus", plus);
     options.addOption(bool, "tree_entries", entries);
