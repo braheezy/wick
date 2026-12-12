@@ -60,8 +60,12 @@ pub fn isolated() !void {
 
 const Payload = [link.payload]u8;
 fn receive(fd: i32, bytes: *Payload) !Address {
+    return receiveTimeout(fd, bytes, 1000);
+}
+
+fn receiveTimeout(fd: i32, bytes: *Payload, timeout_ms: i32) !Address {
     var poll = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-    if (linux.poll(&poll, 1, 1000) != 1) return error.EchoTimeout;
+    if (linux.poll(&poll, 1, timeout_ms) != 1) return error.EchoTimeout;
     var from: Address = undefined;
     var size: linux.socklen_t = @sizeOf(Address);
     if (linux.recvfrom(fd, bytes, bytes.len, linux.MSG.TRUNC, @ptrCast(&from), &size) != bytes.len or
@@ -76,20 +80,63 @@ fn send(fd: i32, to: Address, bytes: *const Payload) !void {
 
 const http = @import("http.zig");
 
+// Let a descheduled producer catch up instead of exhausting all 256
+// retries in a few milliseconds when storage and the VM compete for CPU.
+fn retryDelay(attempt: usize) !void {
+    if (attempt < 8) {
+        _ = linux.sched_yield();
+        return;
+    }
+    if (linux.nanosleep(&.{ .sec = 0, .nsec = 500_000 }, null) != 0)
+        return error.RetryInterrupted;
+}
+
 fn pull(fd: i32, index: u32, reply: *Payload) !void {
     const dest = address(link.host, link.port);
     const request = http.request(index);
-    for (0..256) |_| {
+    for (0..256) |attempt| {
         try send(fd, dest, &request);
         const sender = try receive(fd, reply);
         if (sender.addr != dest.addr or sender.port != dest.port) return error.BadPeer;
         if (reply[0] != 0xff) return;
-        _ = linux.sched_yield();
+        try retryDelay(attempt);
+    }
+    return error.BrokerTimeout;
+}
+
+// Accept out-of-order datagrams within this window. A duplicate never
+// satisfies a missing slot. Keep the bitmap across bounded retransmissions.
+fn fetchWindow(fd: i32, base: u32) !void {
+    const dest = address(link.host, link.port);
+    const request = http.request(base);
+    const count: u32 = if (base == 0) 1 else http.window;
+    var seen: std.StaticBitSet(http.window) = .empty;
+    var timeouts: u8 = 0;
+    for (0..256) |attempt| {
+        try send(fd, dest, &request);
+        for (0..2 * http.window) |_| {
+            var reply: Payload = undefined;
+            const sender = receiveTimeout(fd, &reply, 20) catch |err| {
+                if (err != error.EchoTimeout or timeouts == 3) return err;
+                timeouts += 1;
+                break;
+            };
+            if (sender.addr != dest.addr or sender.port != dest.port) return error.BadPeer;
+            if (reply[0] == 0xff) break;
+            const index = std.mem.readInt(u32, reply[0..4], .big);
+            if (index < base) continue;
+            if (index >= base + count) return error.BadSequence;
+            if (!std.mem.eql(u8, &reply, &http.artifact(index))) return error.BadArtifact;
+            seen.set(index - base);
+            if (seen.count() == count) return;
+        }
+        try retryDelay(attempt);
     }
     return error.BrokerTimeout;
 }
 
 const Trial = struct {
+    windowed: bool,
     local: bool,
     http_trial: bool,
     small_ns: u64 = 0,
@@ -108,9 +155,15 @@ const Trial = struct {
         for (0..http.count) |i| {
             var chunk: Payload = undefined;
             const index: u32 = @intCast(i);
-            if (self.local) try pair.transfer(index, &chunk) else try pull(fd, index, &chunk);
-            if (!std.mem.eql(u8, &chunk, &http.artifact(index))) return error.BadArtifact;
-            self.completed.store(index + 1, .monotonic);
+            if (self.windowed) {
+                if (index != 0 and (index - 1) % http.window != 0) continue;
+                try fetchWindow(fd, index);
+            } else {
+                if (self.local) try pair.transfer(index, &chunk) else try pull(fd, index, &chunk);
+                if (!std.mem.eql(u8, &chunk, &http.artifact(index))) return error.BadArtifact;
+            }
+            const step: u32 = if (self.windowed and i != 0) http.window else 1;
+            self.completed.store(index + step, .monotonic);
             if (i == 0) {
                 self.small_ns = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds());
                 start = std.Io.Clock.awake.now(io);
@@ -160,7 +213,11 @@ const Trial = struct {
 };
 
 pub fn concurrent(io: std.Io, mode: Mode) ![]const u8 {
-    var trial = Trial{ .local = !mode.host(), .http_trial = mode == .GET or mode == .TCP };
+    var trial = Trial{
+        .local = !mode.host(),
+        .windowed = mode == .WIN,
+        .http_trial = mode == .GET or mode == .TCP or mode == .WIN,
+    };
     const thread = try std.Thread.spawn(.{}, Trial.worker, .{&trial});
     for (0..1000) |_| {
         if (trial.ready.load(.acquire)) break;

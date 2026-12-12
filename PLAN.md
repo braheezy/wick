@@ -435,3 +435,26 @@ All 24 boots observed transfer progress during cache work. Disabling Nagle on th
 ### 5s. Batch host artifact delivery and verify the TCP path
 
 Close the 5r macOS loopback verification gap on a host permitting local listeners. Keep the socket pair as an independent diagnostic. Compare the current pull protocol with bounded windowed delivery over Virtio-net. Preserve authorization, guest isolation and reset semantics. Include delayed consumers, lost or repeated requests, short RX buffers and interrupted builds. Quantify copies, kicks, CPU, small-request latency and bulk throughput against 5r under identical storage load. Check cache replacement and UDP performance in alternating runs. Keep the simpler path if batching fails to improve measured costs.
+
+**Implemented with an outstanding host TCP check.** The signed `window-tcp` probe still failed at `LoopbackBind` under the sandbox. All host service results below use the explicit socket-pair diagnostic. No claims about host TCP throughput or external connectivity.
+
+Wick's `WIN` control operation keeps the 5r small GET separate. Bulk requests identify the first chunk in an eight-chunk window. Asking for the next window acknowledges the previous one. The 16 KiB worker ring holds the unacknowledged window and one window of read-ahead. Retries replay retained data including the final window. Guest verification tracks distinct sequence numbers and checks every byte. Wisp limits each request to eight same-size replies, including across RX starvation. The device reuses the frame header and never retains guest slices. A short RX buffer loses one frame. Reset clears the pending frame and cancels active work.
+
+The first interleaved cache trial exhausted 256 busy retries. After eight immediate retries the guest now waits 500 µs between attempts. Six subsequent alternating pairs completed both boots, source replacement, cache reuse and the full-volume check. Median replacement times were 1.674 ms for single pulls and 1.811 ms for windows, including 0.716 and 0.808 ms of flush time respectively. Replacement runs in a later container after transfer, so these samples cannot establish a causal storage regression.
+
+Reproduce using the 5q `net-bench` command with `window-pair` after `"$IMAGE"`. The runner alternates single pulls, windows and UDP in forward and reverse order. Change the step to `cache-bench` and add `-Dtree-watch=true` for the replacement comparison. Substitute `window-tcp` on a host allowing local listeners. For fault injection use `linux-smoke` with the 5q options, an explicit `-Dfs-root` containing the 5p source fixture and `window-loss` after the image. Both boots recovered from a deliberately lost bulk request and a missing interior reply. Pure tests cover interrupted transfers, duplicate and skipped requests, delayed consumers, short RX buffers and reset.
+
+Final ReleaseSafe run on Apple Silicon with Linux 6.8.0-117, six samples per cell, medians across 36 boots. Every boot recorded progress during cache work. CPU includes concurrent storage for the connected container. Bytes count Virtio-net gather and scatter only.
+
+| Path | Cache | 1 KiB µs | 1 MiB throughput MiB/s | CPU ms | Kicks | Bytes copied |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Single | Cold | 104.27 | 69.61 | 19.91 | 1063 | 2218734 |
+| Window | Cold | 103.52 | 124.16 | 13.96 | 166.5 | 1262548 |
+| Single | Restart | 110.44 | 68.47 | 20.55 | 1063 | 2218734 |
+| Window | Restart | 96.44 | 118.69 | 13.76 | 171.5 | 1270143 |
+
+Keep windowed delivery for bulk trials and retain single pulls for comparison. Cold throughput improved 78% with 30% less process CPU. Interleaved UDP averaged 13.13 µs cold and 12.94 µs on restart by median run, slower than the separate 5r run. Recheck UDP and cache timings against the previous revision on the same host before attributing differences to the device.
+
+### 5t. Reclaim idle guest memory across Wick workloads
+
+Implement a bounded Virtio balloon with pinned ABI checks, host-controlled targets and explicit ownership of guest pages. Verify safe reclamation across guest and host page sizes, partial inflation, duplicate or invalid page numbers, deflation, reset and shutdown. Demonstrate physical memory returned to macOS between real builds and restored on demand. Measure idle footprint, reclaim latency, warm startup and storage and network throughput with and without ballooning. Preserve the cache and verify workload outputs across repeated cycles. Keep the outstanding loopback check independent of balloon support.

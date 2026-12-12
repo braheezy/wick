@@ -15,7 +15,7 @@ def replay(probe, seed, kernel, root, mode):
     command = [probe, root, seed, kernel]
     if mode == "LOC":
         command.append("loopback")
-    http = mode in ("host-pair", "host-tcp", "guest-tcp")
+    http = mode not in ("NET", "LOC")
     if http:
         command.append(mode)
     child = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -27,7 +27,7 @@ def replay(probe, seed, kernel, root, mode):
     samples = re.findall(
         rf"tree net {mode} rounds=(\d+) payload=(\d+) elapsed_ns=(\d+) overlap=(\d+)", log)
     if http:
-        tag = "TCP" if mode == "guest-tcp" else "GET"
+        tag = "WIN" if mode.startswith("window-") else "TCP" if mode == "guest-tcp" else "GET"
         samples = re.findall(
             rf"tree http {tag} small_ns=(\d+) bulk_ns=(\d+) overlap=(\d+)", log)
     cpu = re.findall(r"net container_cpu_ns=(\d+)", log)
@@ -56,9 +56,13 @@ def replay(probe, seed, kernel, root, mode):
 
 
 def main(probe, seed, kernel, backend=None):
-    if backend not in (None, "host-pair", "host-tcp"):
-        raise ValueError("expected host-pair or host-tcp")
-    modes = (backend, "guest-tcp") if backend else ("NET", "LOC")
+    modes = {
+        None: ("NET", "LOC"),
+        "host-pair": ("host-pair", "guest-tcp"),
+        "host-tcp": ("host-tcp", "guest-tcp"),
+        "window-pair": ("host-pair", "window-pair", "NET"),
+        "window-tcp": ("host-tcp", "window-tcp", "NET"),
+    }[backend]
     original = seed_hash(seed)
     rows = []
     with tempfile.TemporaryDirectory() as directory:

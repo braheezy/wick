@@ -22,7 +22,7 @@ def source_state(root):
             for p in root.rglob("*") if p.is_file()}
 
 
-def replay(probe, seed, kernel, directory):
+def replay(probe, seed, kernel, directory, mode=None):
     root = directory / "source"
     package = root / "pkg0"
     package.mkdir(parents=True)
@@ -32,7 +32,10 @@ def replay(probe, seed, kernel, directory):
     after = None
     samples = []
     released = 0
-    with subprocess.Popen([probe, root, seed, kernel], stdout=subprocess.PIPE,
+    command = [probe, root, seed, kernel]
+    if mode:
+        command.append(mode)
+    with subprocess.Popen(command, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True) as vm:
         try:
             for line in vm.stdout:
@@ -65,18 +68,28 @@ def replay(probe, seed, kernel, directory):
     return result
 
 
-def main(probe, seed, kernel):
+def main(probe, seed, kernel, backend=None):
     original = seed_hash(seed)
-    rows = []
-    for _ in range(5):
-        with tempfile.TemporaryDirectory() as directory:
-            row = replay(probe, seed, kernel, Path(directory).resolve())
-        if seed_hash(seed) != original:
-            raise RuntimeError("seed changed")
-        rows.append(row)
-        print(json.dumps(row), flush=True)
-    print(json.dumps({"medians": {k: statistics.median(r[k] for r in rows) for k in rows[0]}}))
+    modes = {
+        None: (None,),
+        "window-pair": ("host-pair", "window-pair"),
+        "window-tcp": ("host-tcp", "window-tcp"),
+    }[backend]
+    groups = {mode: [] for mode in modes}
+    for i in range(6 if backend else 5):
+        for mode in (modes if i % 2 == 0 else reversed(modes)):
+            with tempfile.TemporaryDirectory() as directory:
+                row = replay(probe, seed, kernel, Path(directory).resolve(), mode)
+            if seed_hash(seed) != original:
+                raise RuntimeError("seed changed")
+            groups[mode].append(row)
+            print(json.dumps(dict(mode=mode, **row) if mode else row), flush=True)
+    for mode, rows in groups.items():
+        summary = {"medians": {k: statistics.median(r[k] for r in rows) for k in rows[0]}}
+        if mode:
+            summary["mode"] = mode
+        print(json.dumps(summary))
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], Path(sys.argv[2]), sys.argv[3])
+    main(sys.argv[1], Path(sys.argv[2]), *sys.argv[3:])

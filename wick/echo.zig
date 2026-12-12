@@ -5,10 +5,14 @@ const link = @import("link.zig");
 pub const mac = link.guest_mac;
 pub const rounds = link.rounds;
 pub const Broker = @import("Broker.zig");
+pub const window = @import("http.zig").window;
 pub const chunks = @import("http.zig").count;
 pub const Peer = struct {
     broker: ?*Broker = null,
     authorized: ?*const bool = null,
+    windowed: bool = false,
+    // Explicit fault trial only. Lose a request, then one interior reply.
+    loss: enum { off, request, reply, done } = .off,
     replies: u64 = 0,
     ipv6: u64 = 0,
 
@@ -17,6 +21,19 @@ pub const Peer = struct {
         if (self.broker) |broker| {
             if (broker.requested.load(.acquire) != 0) broker.cancel();
         }
+    }
+
+    pub fn next(context: *anyopaque, frame: []u8) bool {
+        const self: *Peer = @ptrCast(@alignCast(context));
+        if (frame.len != 42 + link.payload or !(self.authorized orelse return false).*) return false;
+        const broker = self.broker orelse return false;
+        if (!broker.next(frame[42..])) return false;
+        if (self.loss == .reply and broker.cursor == 5) {
+            self.loss = .done;
+            if (!broker.next(frame[42..])) return false;
+        }
+        self.replies +|= 1;
+        return true;
     }
 
     pub fn exchange(context: *anyopaque, frame: []u8) bool {
@@ -34,7 +51,15 @@ pub const Peer = struct {
                 if (!std.mem.eql(u8, frame[0..6], &link.host_mac) or !udp(frame[14..])) return false;
                 if (self.broker) |broker| {
                     if (!(self.authorized orelse return false).*) return false;
-                    if (!broker.pull(frame[42..])) return false;
+                    if (self.loss == .request and std.mem.readInt(u32, frame[42..46], .big) == 1) {
+                        self.loss = .reply;
+                        return false;
+                    }
+                    const ok = if (self.windowed)
+                        broker.begin(frame[42..])
+                    else
+                        broker.pull(frame[42..]);
+                    if (!ok) return false;
                     // RFC 768 permits IPv4 UDP without a checksum.
                     @memset(frame[40..42], 0);
                 }

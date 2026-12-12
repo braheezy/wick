@@ -21,6 +21,7 @@ plan: mounts.Plan = .empty,
 cache: bool = false,
 network: bool = false,
 http: bool = false,
+windowed: bool = false,
 loopback: bool = false,
 connected: bool = false,
 cpu_start: std.Io.Timestamp = .zero,
@@ -251,6 +252,7 @@ fn command(self: *const Server) protocol.Mode {
     if (self.plan == .empty) return .RUN;
     if (self.fail_start and self.number == '1') return if (self.cache) .ERR else .BAD;
     if (self.plan == .source) return .SRC;
+    if (self.connected and self.windowed) return .WIN;
     if (self.connected and self.http) return if (self.loopback) .TCP else .GET;
     if (self.connected) return if (self.loopback) .LOC else .NET;
     if (self.restarted and self.number == '3') return .FUL;

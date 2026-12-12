@@ -11,6 +11,7 @@ pub const Mode = enum {
     EDT, // Wait for an atomic edit before building.
     NET, // Build while exchanging UDP with the host-local service.
     LOC, // Same workload using guest loopback.
+    WIN, // Windowed host HTTP broker.
     GET, // Host HTTP broker.
     TCP, // Guest TCP loopback control.
     FUL, // Exercise a full build volume.
@@ -20,12 +21,12 @@ pub const Mode = enum {
     }
 
     pub fn host(self: Mode) bool {
-        return self == .NET or self == .GET;
+        return self == .NET or self == .GET or self == .WIN;
     }
 
     pub fn volume(self: Mode) bool {
         return switch (self) {
-            .BLD, .ERR, .EDT, .FUL, .NET, .LOC, .GET, .TCP => true,
+            .BLD, .ERR, .EDT, .FUL, .NET, .LOC, .GET, .WIN, .TCP => true,
             .RUN, .SRC, .BAD => false,
         };
     }

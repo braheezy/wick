@@ -10,6 +10,10 @@ const c = if (guest) linux else @import("c");
 const link = @import("link.zig");
 pub const Chunk = [link.payload]u8;
 pub const count = 1025;
+pub const window = 8;
+comptime {
+    std.debug.assert((count - 1) % window == 0);
+}
 pub const small = "GET /small HTTP/1.1\r\nHost: fixture\r\n\r\n";
 pub const bulk = "GET /artifact HTTP/1.1\r\nHost: fixture\r\nConnection: close\r\n\r\n";
 const first = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n";

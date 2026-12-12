@@ -4,11 +4,21 @@ pub fn main(init: std.process.Init) !void {
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
     if (net_enabled and args.len == expected + 1) {
-        const mode = args[expected];
-        trial.loopback = std.mem.eql(u8, mode, "loopback") or std.mem.eql(u8, mode, "guest-tcp");
-        trial.unix = std.mem.eql(u8, mode, "host-pair");
-        trial.http = trial.unix or std.mem.eql(u8, mode, "host-tcp") or std.mem.eql(u8, mode, "guest-tcp");
-        if (!trial.http and !trial.loopback) return error.UnknownTrial;
+        const Mode = enum {
+            loopback,
+            @"guest-tcp",
+            @"host-pair",
+            @"host-tcp",
+            @"window-pair",
+            @"window-tcp",
+            @"window-loss",
+        };
+        const mode = std.meta.stringToEnum(Mode, args[expected]) orelse return error.UnknownTrial;
+        trial.loopback = mode == .loopback or mode == .@"guest-tcp";
+        trial.loss = mode == .@"window-loss";
+        trial.windowed = trial.loss or mode == .@"window-pair" or mode == .@"window-tcp";
+        trial.unix = trial.loss or mode == .@"host-pair" or mode == .@"window-pair";
+        trial.http = mode != .loopback;
     } else if (@import("options").tree and args.len == expected + 2) {
         trial.spin = try std.fmt.parseInt(u12, args[expected], 10);
         trial.trace = try std.fmt.parseInt(u1, args[expected + 1], 10) == 1;
@@ -98,6 +108,8 @@ const Trial = struct {
     loopback: bool = false,
     http: bool = false,
     unix: bool = false,
+    windowed: bool = false,
+    loss: bool = false,
     source: ?[]const u8 = null,
     spin: u12 = @import("options").tree_spin,
     trace: bool = @import("options").tree_handoff,
@@ -127,9 +139,18 @@ fn bootOnce(
 
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
     if (block_enabled) device.sync = syncDisk;
-    var peer = Echo.Peer{ .broker = if (proxy) &broker else null };
+    var peer = Echo.Peer{
+        .windowed = trial.windowed,
+        .broker = if (proxy) &broker else null,
+        .loss = if (trial.loss) .request else .off,
+    };
     var devices = Devices{
-        .net = Net.init(ram, ram_base, Echo.mac, .{ .context = &peer, .exchange = Echo.Peer.exchange, .reset = Echo.Peer.reset }),
+        .net = Net.init(ram, ram_base, Echo.mac, .{
+            .context = &peer,
+            .exchange = Echo.Peer.exchange,
+            .next = if (trial.windowed) Echo.Peer.next else null,
+            .reset = Echo.Peer.reset,
+        }),
         .trial = trial,
         .fs = Fs.init(ram, ram_base),
         .block = &device,
@@ -148,6 +169,7 @@ fn bootOnce(
         server.cache = cache_enabled;
         server.network = net_enabled;
         server.http = trial.http;
+        server.windowed = trial.windowed;
         if (proxy) peer.authorized = &server.connected;
         server.loopback = trial.loopback;
         server.restarted = iteration != 0;
@@ -172,7 +194,9 @@ fn bootOnce(
         });
         const expected: usize = if (trial.loopback) 0 else Echo.rounds;
         if (proxy) {
-            if (broker.consumed.load(.acquire) != Echo.chunks) return error.IncompleteArtifact;
+            const delivered = if (trial.windowed) broker.cursor else broker.consumed.load(.acquire);
+            if (trial.loss and peer.loss != .done) return error.MissingLossInjection;
+            if (delivered != Echo.chunks) return error.IncompleteArtifact;
         } else if (peer.replies != expected) return error.UnexpectedNetworkTraffic;
     }
     if (cache_enabled) {
@@ -193,6 +217,9 @@ const block_enabled = @import("options").block;
 const Control = @import("wisp").control.Device;
 const Echo = @import("wick").echo;
 const Net = @import("wisp").net.Device;
+comptime {
+    std.debug.assert(Echo.window <= @import("wisp").net.burst_max);
+}
 const net_enabled = @import("options").network;
 const Devices = struct {
     net: Net,

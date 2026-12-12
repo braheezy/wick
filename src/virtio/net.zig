@@ -5,6 +5,7 @@ const abi = @import("virtio_abi");
 const mmio = @import("mmio.zig");
 const split = @import("split_queue.zig");
 const header = @sizeOf(abi.virtio_net_hdr_v1);
+pub const burst_max = 8;
 const max_frame = 14 + 1500;
 const rx = 0;
 const tx = 1;
@@ -21,6 +22,8 @@ comptime {
 pub const Backend = struct {
     context: *anyopaque,
     reset: ?*const fn (*anyopaque) void = null,
+    // Optional same-size continuation, reusing the previous frame in place.
+    next: ?*const fn (*anyopaque, []u8) bool = null,
     exchange: *const fn (*anyopaque, []u8) bool,
 };
 
@@ -30,6 +33,7 @@ pub const Device = struct {
     backend: ?Backend,
     packet: [header + max_frame]u8 = undefined,
     pending: usize = 0,
+    remaining: usize = 0,
     sent: u64 = 0,
     received: u64 = 0,
     dropped: u64 = 0,
@@ -62,6 +66,7 @@ pub const Device = struct {
             if (backend.reset) |reset| reset(backend.context);
         }
         self.pending = 0;
+        self.remaining = 0;
     }
 
     pub fn read(self: *const Device, offset: u32) u32 {
@@ -107,16 +112,27 @@ pub const Device = struct {
         if (!backend.exchange(backend.context, self.packet[header..size])) return false;
         @memset(self.packet[0..header], 0);
         self.pending = size;
+        self.remaining = burst_max - 1;
         return true;
     }
 
     fn deliver(self: *Device, scratch: []split.Buffer) !void {
-        if (self.pending == 0) return;
-        const chain = try self.transport.take(rx, scratch) orelse return;
-        const written = self.scatter(chain);
-        if (written == 0) self.dropped +|= 1 else self.received +|= 1;
-        self.pending = 0;
-        try self.transport.complete(.{ .index = rx, .written_bytes = written });
+        // Bound fan-out even for a backend that always has another packet.
+        for (0..burst_max) |_| {
+            if (self.pending == 0) return;
+            const chain = try self.transport.take(rx, scratch) orelse return;
+            const written = self.scatter(chain);
+            if (written == 0) self.dropped +|= 1 else self.received +|= 1;
+            try self.transport.complete(.{ .index = rx, .written_bytes = written });
+            const size = self.pending;
+            self.pending = 0;
+            if (self.remaining == 0) return;
+            self.remaining -= 1;
+            const backend = self.backend orelse return;
+            const next = backend.next orelse return;
+            if (!next(backend.context, self.packet[header..size])) return;
+            self.pending = size;
+        }
     }
 
     fn scatter(self: *Device, chain: []const split.Buffer) u32 {
@@ -210,4 +226,40 @@ test "reject invalid TX and preflight all RX buffers before scattering" {
     try std.testing.expectEqual(26, device.scatter(&chain));
     try std.testing.expectEqual(1, data[header]);
     try std.testing.expectEqual(42, data[26]);
+}
+
+test "short RX drops one frame and starvation preserves the burst budget" {
+    var ram: [512]u8 = @splat(0);
+    var context: u8 = 0;
+    var device = Device.init(&ram, 0, @splat(0), .{
+        .context = &context,
+        .exchange = reflect,
+        .next = reflect,
+    });
+    device.transport.status = 15;
+    device.transport.queues[rx].active = try split.Queue.init(&ram, 0, .{
+        .size = 2,
+        .descriptors = 0,
+        .available = 32,
+        .used = 48,
+    });
+    var frame: [26]u8 = @splat(0);
+    try std.testing.expect(device.transmit(&.{.{ .bytes = &frame, .writable = false }}));
+    ram[0] = 192;
+    ram[12] = 2;
+    ram[192] = 99;
+    for (0..burst_max) |i| {
+        ram[8] = if (i == 0) 25 else 26;
+        ram[34] += 1;
+        try device.write(.queue_notify, rx);
+        if (i == 0) try std.testing.expectEqual(99, ram[192]);
+        if (i + 1 < burst_max) try std.testing.expectEqual(26, device.pending);
+    }
+    try std.testing.expectEqual(1, device.dropped);
+    try std.testing.expectEqual(burst_max - 1, device.received);
+    try std.testing.expectEqual(0, device.pending);
+    try std.testing.expect(device.transmit(&.{.{ .bytes = &frame, .writable = false }}));
+    try device.write(.status, 0);
+    try std.testing.expectEqual(0, device.remaining);
+    try std.testing.expectEqual(0, device.pending);
 }
