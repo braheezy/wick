@@ -40,9 +40,10 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
     // The fixture has bounded single-line streams. Each reply carries the request ID.
     var frame: [32]u8 = undefined;
     if (cache) try prepareCache();
-    for (0..5) |_| {
+    for (0..protocol.runs_max + 1) |index| {
         const size = linux.read(fd, &frame, frame.len);
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
+        if (index == protocol.runs_max) return error.RunLimit;
         if (size > frame.len) return error.ReadRequest;
         const request = try protocol.Request.decode(frame[0..size]);
         if (!network and request.mode.connected()) return error.NetworkDisabled;

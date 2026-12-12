@@ -59,7 +59,7 @@ fn target(self: *Self, vm: *@import("wisp").Vm, pages: u32) !void {
     try vm.setInterrupt(38, true);
 }
 
-fn resumeGuest(self: *Self, io: std.Io, devices: anytype, server: *@import("wick")) !void {
+fn resumeGuest(self: *Self, io: std.Io, devices: anytype, server: *@import("wick").Session) !void {
     self.phase = .resumed;
     self.started = std.Io.Clock.awake.now(io);
     server.memory = .resuming;
@@ -68,7 +68,7 @@ fn resumeGuest(self: *Self, io: std.Io, devices: anytype, server: *@import("wick
 }
 
 pub fn update(self: *Self, io: std.Io, devices: anytype, busy: bool) !void {
-    const server: *@import("wick") = @ptrCast(@alignCast(devices.control.handler.?.context));
+    const server = &devices.session;
     switch (self.phase) {
         .ready => {
             if (server.memory != .idle) return;

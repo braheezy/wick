@@ -518,3 +518,41 @@ Keep the extraction. The cold request was 6.25 µs slower and cold bulk throughp
 ### 5v. Run a persistent Wick guest with interruptible host control
 
 Use the embeddable lifecycle to keep one VM warm across independently arriving client requests. Move blocking client I/O off the vCPU, bound pending work and define cancellation and ownership for each request. Let an embedding thread request shutdown while Linux is idle or a device is busy. Test disconnect, backpressure, failed exec, device reset and clean restart with preserved cache contents. Exercise repeated source, storage and network workloads and compare idle CPU, resident RAM, warm startup and shutdown latency against 5u. Keep an in-process replay for restricted hosts and report live Docker client results separately.
+
+**Implemented.** Wick owns a single blocking HTTP worker. It borrows a fixed batch of at most two fixture stream lines and one exit line, then publishes one command. The VM owner alone handles guest memory, network authorization, balloon transitions and console interrupts. The fixture buffers stdout and stderr until exit. A second exchange while one is pending fails with `ControlBusy`. Accepted sockets use nonblocking sends. Attach or wait disconnects release their handles. A control reset after HELLO aborts the session and rejects stale replies.
+
+After `start`, embedding threads can call `Vm.interrupt` to wake the owner or `Vm.requestStop` to make the next owner step return `ShutdownRequested`. Finish any outstanding MMIO access. Cancel socket waits by closing the cancellation peer and join the Wick worker and every external caller before `vm.stop()`. The VM drains storage before destroying the vCPU. This forced stop does not guarantee a clean guest filesystem. Normal Wick shutdown sends STOP and waits for Linux to unmount and power off.
+
+The persistent probe admits eight sequential runs under the existing 120 s alarm and 15 s client poll timeout. The first create of each run arrives over a socket pair from a separate thread after 25 ms. The remaining fixture requests use the regular replay. Live probes accept `-Dwick=true -- "$IMAGE" persistent` with the same run bound. The sandbox denied Unix listener binding with errno 1, so live Docker CLI behavior remains unverified.
+
+Use the disposable 5t source tree and read-only ext4 seed for the combined replay.
+
+```sh
+zig build linux-smoke -Doptimize=ReleaseSafe -Dwick-replay=true \
+  -Dtree-groups=8 -Dfs-root="$TREE" -Dfs-module="$MODULE" -Dtree=true \
+  -Dtree-attrs=true -Dtree-plus=true -Dtree-entries=true \
+  -Dwick-cache="$SEED" -Dwick-net=true -Dballoon=true -- "$IMAGE" persistent
+zig build linux-smoke -Dvm-recovery=true -Didle-sample=true -- "$IMAGE"
+```
+
+Hardware checks verified 16 stream and exit pairs over two boots, 3,072 UDP replies per boot, cache reuse across restart, full-volume recovery and an isolated final run. Replacing the network and balloon flags with `-Dwick-fail-start=true` and dropping the trailing mode verified exit 36 followed by successful runs. The recovery probe requested stop from another thread with a staged sector write and again during the 250 ms Linux sleep. The idle owner returned in 44 µs in one debug sample, then the same process booted and powered off normally.
+
+Six alternating ReleaseSafe pairs against ba7103f used the same minimal idle probe and the 5t `window-pair` replay. Minimal CPU excludes Wick. RAM counts resident guest pages. Shutdown measures host observation of the Linux power-down line through the VM release log, including pipe scheduling. Warm startup measures guest fixture startup within each boot.
+
+| Median | 5u | 5v |
+| --- | ---: | ---: |
+| Minimal idle CPU, % of one core | 0.073 | 0.069 |
+| Minimal idle RAM, MiB | 81.34 | 81.34 |
+| Between-build RAM, MiB | 115.31 | 115.30 |
+| Warm startup, first boot, ms | 0.547 | 0.577 |
+| Warm startup, restart, ms | 0.574 | 0.527 |
+| Shutdown, first boot, ms | 2.973 | 2.887 |
+| Shutdown, restart, ms | 2.987 | 3.011 |
+| First boot bulk, MiB/s | 131.65 | 129.47 |
+| Restart bulk, MiB/s | 133.62 | 133.42 |
+
+First-boot warm startup rose 30 µs and bulk throughput fell 1.7%. Restart startup improved by 47 µs. These local samples show no consistent latency win. Keep the worker for interruptibility and measure end-to-end client latency as the fixture grows.
+
+### 5w. Run overlapping Wick jobs with independent cancellation
+
+Replace single-digit fixture correlation with a versioned bounded protocol for concurrent jobs. Keep the serial replay as a baseline. Supervise two isolated guest processes, stream output before exit, cancel one job while the other finishes and reclaim its mounts and descriptors. Bound buffering for slow readers and reject excess creates predictably. Verify shutdown with both slots occupied, interrupted starts, repeated slot reuse, cache isolation and recovery after device reset. Compare client-visible startup, throughput, idle CPU and resident RAM against 5v on the same single-vCPU board before adding CPUs.

@@ -2,6 +2,12 @@
 // Only fixed operations cross the console. Paths and volume names stay local.
 const std = @import("std");
 
+// Reserve one extra read in the agent for STOP after the final run.
+pub const runs_max = 8;
+comptime {
+    std.debug.assert(runs_max <= 9);
+}
+
 pub const Mode = enum {
     RUN, // Isolated fixture.
     SRC, // Read-only source.

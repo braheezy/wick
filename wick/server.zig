@@ -2,12 +2,15 @@
 // One client at a time. Attach and wait keep separate connections until the child exits.
 const std = @import("std");
 const c = @import("c");
+pub const Session = @import("Session.zig");
 const Server = @This();
 pub const echo = @import("echo.zig");
 const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
 
 listener: i32,
+cancel: i32 = -1,
+persistent: bool = false,
 path: [108:0]u8 = @splat(0),
 directory: @TypeOf("/tmp/wick-XXXXXX".*) = "/tmp/wick-XXXXXX".*,
 attached: i32 = -1,
@@ -22,10 +25,8 @@ cache: bool = false,
 network: bool = false,
 http: bool = false,
 windowed: bool = false,
-memory: enum { disabled, ready, idle, resuming, hot } = .disabled,
 loopback: bool = false,
 connected: bool = false,
-cpu_start: std.Io.Timestamp = .zero,
 restarted: bool = false,
 edit: bool = false,
 fail_start: bool = false,
@@ -58,7 +59,7 @@ pub fn open(self: *Server, replay: bool) !void {
     std.log.info("DOCKER_HOST=unix://{s}", .{name});
 }
 
-fn close(fd: i32) void {
+pub fn close(fd: i32) void {
     if (fd >= 0 and c.close(fd) != 0) std.log.warn("socket close failed", .{});
 }
 
@@ -82,17 +83,21 @@ pub fn deinit(self: *Server) void {
     removeDir(&self.directory);
 }
 
-// Zig 0.17 std.c.poll, Darwin poll.h. Bound idle clients so a disconnect
+// macOS 27.2 SDK poll.h and sys/socket.h (MSG_DONTWAIT). Bound idle clients so a disconnect
 // can unwind the VM and socket directory before the probe alarm.
-fn waitReadable(fd: i32) !void {
-    var fds = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN }};
-    if (std.c.poll(&fds, 1, 15000) != 1) return error.ClientTimeout;
+fn waitReadable(fd: i32, cancel: i32) !void {
+    var fds = [_]std.c.pollfd{
+        .{ .fd = fd, .events = std.c.POLL.IN },
+        .{ .fd = cancel, .events = std.c.POLL.IN },
+    };
+    if (std.c.poll(&fds, fds.len, 15000) <= 0) return error.ClientTimeout;
+    if (fds[1].revents != 0) return error.Cancelled;
 }
 
 fn send(fd: i32, bytes: []const u8) !void {
     var position: usize = 0;
     while (position < bytes.len) {
-        const size = c.write(fd, bytes[position..].ptr, bytes.len - position);
+        const size = c.send(fd, bytes[position..].ptr, bytes.len - position, c.MSG_DONTWAIT);
         if (size <= 0) return error.ClientDisconnected;
         position += @intCast(size);
     }
@@ -115,10 +120,10 @@ const Request = struct {
     path: []const u8,
     body: []const u8,
 
-    fn read(fd: i32, buffer: []u8) !Request {
+    fn read(fd: i32, cancel: i32, buffer: []u8) !Request {
         var count: usize = 0;
         while (count < buffer.len) {
-            try waitReadable(fd);
+            try waitReadable(fd, cancel);
             const size = c.read(fd, buffer[count..].ptr, buffer.len - count);
             if (size <= 0) return error.ClientDisconnected;
             count += @intCast(size);
@@ -134,6 +139,7 @@ const Request = struct {
                     length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " "), 10);
                 }
             }
+            if (length > buffer.len - end - 4) return error.RequestTooLarge;
             if (count - end - 4 < length) continue;
             return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length] };
         }
@@ -223,7 +229,7 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
 const prefix = "000000000000000000000000000000000000000000000000000000000000000";
 
 fn acceptRequest(self: *Server) !void {
-    if (!self.replay) try waitReadable(self.listener);
+    if (!self.replay) try waitReadable(self.listener, self.cancel);
     const fd = if (self.replay) try self.nextRequest() else c.accept(self.listener, null, null);
     if (fd < 0) return error.AcceptFailed;
     defer if (self.attached != fd and self.waiting != fd) close(fd);
@@ -231,7 +237,10 @@ fn acceptRequest(self: *Server) !void {
     if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &flag, @sizeOf(c_int)) != 0)
         return error.SocketOptionFailed;
     var buffer: [32768]u8 = undefined;
-    const request = Request.read(fd, &buffer) catch return;
+    const request = Request.read(fd, self.cancel, &buffer) catch |err| {
+        if (err == error.Cancelled or self.replay) return err;
+        return;
+    };
     self.handle(fd, request) catch |failure| {
         std.log.warn("request rejected: {s}", .{@errorName(failure)});
         try respond(fd, "400 Bad Request", "{\"message\":\"invalid request\"}");
@@ -245,6 +254,7 @@ fn sendStream(fd: i32, header: []const u8, data: []const u8) !void {
 }
 
 pub fn limit(self: *const Server) u8 {
+    if (self.persistent) return '0' + protocol.runs_max;
     if (!self.cache) return '2';
     return if (self.restarted) '4' else '3';
 }
@@ -263,18 +273,6 @@ fn command(self: *const Server) protocol.Mode {
 
 pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
     const self: *Server = @ptrCast(@alignCast(context));
-    if (self.memory != .disabled and self.state == .running) {
-        if (self.memory == .ready and std.mem.eql(u8, line, "1 IDLE")) {
-            self.memory = .idle;
-            return 0;
-        }
-        if (self.memory == .resuming and std.mem.eql(u8, line, "1 HOT")) {
-            self.memory = .hot;
-            const io = std.Io.Threaded.global_single_threaded.io();
-            if (self.connected) self.cpu_start = std.Io.Clock.cpu_process.now(io);
-            return 0;
-        }
-    }
     if (std.mem.eql(u8, line, "1 HELLO")) {
         if (self.state != .empty or self.number != '0') return error.UnexpectedGuestHello;
     } else {
@@ -297,10 +295,6 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             },
             'X' => self.exit_code = try std.fmt.parseInt(u8, data, 10),
             else => return error.BadGuestFrame,
-        }
-        if (self.connected) {
-            const now = std.Io.Clock.cpu_process.now(std.Io.Threaded.global_single_threaded.io());
-            std.log.info("net container_cpu_ns={d}", .{self.cpu_start.durationTo(now).toNanoseconds()});
         }
         self.plan = .empty;
         self.connected = false;
@@ -328,10 +322,21 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         else if (self.cache) .build else .source;
         if (self.plan != expected) return error.UnexpectedMount;
     }
-    if (self.connected) self.cpu_start = std.Io.Clock.cpu_process.now(std.Io.Threaded.global_single_threaded.io());
     const request = protocol.Request{ .mode = self.command(), .id = self.number };
     return request.encode(output);
 }
+
+const Arrival = struct {
+    fd: i32,
+    request: []const u8,
+    result: anyerror!void = undefined,
+
+    fn write(self: *Arrival) void {
+        var none: [0]std.c.pollfd = .{};
+        _ = std.c.poll(&none, 0, 25);
+        self.result = send(self.fd, self.request);
+    }
+};
 
 fn nextRequest(self: *Server) !i32 {
     const steps = [_][]const u8{ "create", "attach", "wait", "start" };
@@ -359,7 +364,7 @@ fn nextRequest(self: *Server) !i32 {
     if (self.step == 0) try std.json.Stringify.value(.{
         .Image = "wick-fixture:latest",
         .HostConfig = .{
-            .NetworkMode = if (self.network and self.number == '0') "wick-local" else "none",
+            .NetworkMode = if (self.network and (self.number == '0' or (self.persistent and (self.number == '3' or self.number == '6')))) "wick-local" else "none",
             .AutoRemove = true,
             .Mounts = selected[0..count],
         },
@@ -371,14 +376,23 @@ fn nextRequest(self: *Server) !i32 {
         "POST /v1.52/containers/{s} HTTP/1.1\r\nContent-Length: {d}\r\n\r\n{s}",
         .{ path, payload.len, payload },
     );
-    try send(pair[1], request);
+    if (self.persistent and self.step == 0) {
+        // Borrow the request and both endpoints only until the sender joins.
+        // No client bytes are queued when the server begins waiting.
+        var client = Arrival{ .fd = pair[1], .request = request };
+        const thread = try std.Thread.spawn(.{}, Arrival.write, .{&client});
+        const readable = waitReadable(pair[0], self.cancel);
+        thread.join();
+        try client.result;
+        try readable;
+    } else try send(pair[1], request);
     self.step += 1;
     return pair[0];
 }
 
 fn expectedOutput(self: *const Server) []const u8 {
     if (!self.cache or self.number == self.limit()) return "wick stdout\n";
-    if (!self.restarted and (self.number == '1' or self.fail_start)) return "cache cold\n";
+    if (!self.restarted and (self.number == '1' or (self.fail_start and self.number == '2'))) return "cache cold\n";
     if (self.restarted and self.number == '3') return "cache full\n";
     if (self.restarted and self.number == '2' and self.edit) return "cache changed\n";
     return "cache hit\n";
@@ -481,4 +495,48 @@ test "local networking requires explicit authorization and the build fixture" {
     server.network = true;
     try std.testing.expectError(error.UnsupportedNetwork, server.handle(-1, request));
     try std.testing.expect(server.state == .empty and server.number == '0');
+}
+
+test "session rejects pipelined frames and cancels a waiting worker" {
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var pair: [2]i32 = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) == 0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    var server = Server{ .listener = pair[0] };
+    var session = Session{
+        .io = std.testing.io,
+        .server = &server,
+        .context = &server,
+        .wake = Wake.notify,
+    };
+    try session.start();
+    {
+        defer session.stop();
+        try std.testing.expectEqual(0, try Session.exchange(&session, "1 HELLO", &.{}));
+        try std.testing.expectError(error.ControlBusy, Session.exchange(&session, "1 HELLO", &.{}));
+        try std.testing.expect(try session.poll() == null);
+        // Wait until the worker has taken the batch before cancelling.
+        for (0..1000) |_| {
+            if (!session.submit.isSet()) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        } else return error.WorkerDidNotStart;
+    }
+    try std.testing.expectEqual(-1, server.cancel);
+}
+
+test "cancellation takes priority over a partial HTTP request" {
+    var pair: [2]i32 = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) == 0);
+    defer close(pair[0]);
+    defer close(pair[1]);
+    var cancel: [2]i32 = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &cancel) == 0);
+    defer close(cancel[0]);
+    close(cancel[1]);
+    try send(pair[1], "POST /");
+    var buf: [32]u8 = undefined;
+    try std.testing.expectError(error.Cancelled, Request.read(pair[0], cancel[0], &buf));
 }

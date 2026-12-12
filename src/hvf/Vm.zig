@@ -49,6 +49,7 @@ fs: ?*FsWorker = null,
 state: enum { prepared, running, mmio, halted, stopped } = .prepared,
 created: bool = false,
 mapped: bool = false,
+stop_requested: std.atomic.Value(bool) = .init(false),
 cpu: ?hvf.hv_vcpu_t = null,
 info: [*c]hvf.hv_vcpu_exit_t = null,
 read_reg: ?u5 = null,
@@ -56,7 +57,8 @@ owner: std.Thread.Id,
 
 /// Copies the guest images. The allocator owns runtime and worker metadata
 /// and staging buffers. Anonymous RAM stays sparse and page aligned.
-/// Use the returned VM exclusively on this thread until deinit.
+/// Keep lifecycle calls on this thread until deinit. Other threads may
+/// borrow interrupt and requestStop only while the vCPU is alive.
 pub fn init(allocator: std.mem.Allocator, images: Images) !*Vm {
     const layout = try linux.layout(images.kernel, dtb_offset);
     if (images.dtb.len == 0 or images.dtb.len > initrd_offset - dtb_offset)
@@ -154,6 +156,17 @@ fn createGic() !void {
 
 fn assertOwner(self: *const Vm) void {
     std.debug.assert(self.owner == std.Thread.getCurrentId());
+}
+
+/// Cross-thread operations borrow the stable vCPU between start and stop.
+/// The owner must join all callers before stop destroys the vCPU.
+pub fn interrupt(self: *Vm) void {
+    wake(self.cpu.?);
+}
+
+pub fn requestStop(self: *Vm) void {
+    self.stop_requested.store(true, .release);
+    self.interrupt();
 }
 
 fn wake(id: u64) void {
@@ -271,6 +284,7 @@ pub fn discard(self: *Vm, bytes: []u8) !void {
 pub fn next(self: *Vm) !Exit {
     self.assertOwner();
     if (self.state != .running) return error.InvalidVmState;
+    if (self.stop_requested.load(.acquire)) return error.ShutdownRequested;
     const pending = self.busy();
     if (self.fs) |worker| try self.poll(worker, 36);
     if (self.block) |worker| try self.poll(worker, 34);

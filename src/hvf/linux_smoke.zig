@@ -3,8 +3,13 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
-    if (net_enabled and args.len == expected + 1) {
+    if (wick_enabled and !@import("options").replay and args.len == expected + 1 and
+        std.mem.eql(u8, args[expected], "persistent"))
+    {
+        trial.persistent = true;
+    } else if (net_enabled and args.len == expected + 1) {
         const Mode = enum {
+            persistent,
             loopback,
             @"guest-tcp",
             @"host-pair",
@@ -21,7 +26,8 @@ pub fn main(init: std.process.Init) !void {
         trial.loss = mode == .@"window-loss";
         trial.windowed = trial.baseline or trial.loss or mode == .@"window-pair" or mode == .@"window-tcp";
         trial.unix = trial.baseline or trial.loss or mode == .@"host-pair" or mode == .@"window-pair";
-        trial.http = mode != .loopback;
+        trial.persistent = mode == .persistent;
+        trial.http = !trial.persistent and mode != .loopback;
     } else if (@import("options").tree and args.len == expected + 2) {
         trial.spin = try std.fmt.parseInt(u12, args[expected], 10);
         trial.trace = try std.fmt.parseInt(u1, args[expected + 1], 10) == 1;
@@ -63,6 +69,11 @@ pub fn main(init: std.process.Init) !void {
     }
     defer if (root) |dir| dir.deinit();
     if (!block_enabled) {
+        if (@import("options").vm_recovery and @import("options").idle_sample and !wick_enabled and !fs_enabled) {
+            if (bootOnce(init.io, image, &.{}, 0, null, .{ .interrupt_idle = true })) |_| {
+                return error.MissedIdleStop;
+            } else |err| if (err != error.ShutdownRequested) return err;
+        }
         try bootOnce(init.io, image, &.{}, 0, root, trial);
         if (@import("options").tree and !@import("options").tree_watch and !wick_enabled) {
             root.?.report(treeVisits());
@@ -114,6 +125,8 @@ fn syncDisk(disk: []u8) !void {
 }
 
 const Trial = struct {
+    persistent: bool = false,
+    interrupt_idle: bool = false,
     loopback: bool = false,
     http: bool = false,
     unix: bool = false,
@@ -194,14 +207,16 @@ fn bootGuest(
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;
         server.network = net_enabled;
-        if (balloon_enabled) server.memory = .ready;
+        server.persistent = trial.persistent;
+        devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm };
+        if (balloon_enabled) devices.session.memory = .ready;
         server.http = trial.http;
         server.windowed = trial.windowed;
-        if (proxy) peer.authorized = &server.connected;
+        if (proxy) peer.authorized = &devices.session.connected;
         server.loopback = trial.loopback;
         server.restarted = iteration != 0;
         server.edit = cache_enabled and @import("options").tree_watch;
-        devices.control.handler = .{ .context = &server, .exchange = @import("wick").exchange };
+        devices.control.handler = .{ .context = &devices.session, .exchange = Session.exchange };
     }
     defer if (wick_enabled) server.deinit();
     const setup_started = std.Io.Clock.awake.now(io);
@@ -212,7 +227,12 @@ fn bootGuest(
         .handoff = if (trial.trace) &handoff else null,
         .spin_limit = trial.spin,
     });
+    if (wick_enabled) devices.session.start() catch |err| {
+        try vm.stop();
+        return err;
+    };
     const result = run(io, setup_started, &devices);
+    if (wick_enabled) devices.session.stop();
     try vm.stop();
     if (trial.trace) handoff.report();
     const verified = try result;
@@ -221,7 +241,7 @@ fn bootGuest(
         std.log.info("net udp={d} tx={d} rx={d} drops={d} kicks={d} copied={d} irq={d} ipv6={d}", .{
             peer.replies, net.sent, net.received, net.dropped, net.kicks, net.copied, net.assertions, peer.ipv6,
         });
-        const expected: usize = if (trial.loopback) 0 else Echo.rounds;
+        const expected: usize = if (trial.loopback) 0 else if (trial.persistent) 3 * Echo.rounds else Echo.rounds;
         if (proxy) {
             const delivered = if (trial.windowed) broker.cursor else broker.consumed.load(.acquire);
             if (trial.loss and peer.loss != .done) return error.MissingLossInjection;
@@ -250,7 +270,15 @@ comptime {
 }
 const net_enabled = @import("options").network;
 const balloon_enabled = @import("options").balloon;
+const Session = @import("wick").Session;
+
+fn wakeVm(context: *anyopaque) void {
+    const vm: *Vm = @ptrCast(@alignCast(context));
+    vm.interrupt();
+}
+
 const Devices = struct {
+    session: Session = undefined,
     vm: *Vm,
     reclaim: if (balloon_enabled) @import("Reclaim.zig") else void = if (balloon_enabled) .{} else {},
     net: Net,
@@ -279,9 +307,28 @@ comptime {
     std.debug.assert(dtb_offset % 8 == 0);
 }
 
+const IdleStop = struct {
+    vm: *Vm,
+    io: std.Io,
+    requested: std.Io.Timestamp = .zero,
+
+    fn interrupt(self: *IdleStop) void {
+        std.Io.sleep(self.io, .fromMilliseconds(25), .awake) catch return;
+        self.requested = std.Io.Clock.awake.now(self.io);
+        self.vm.requestStop();
+    }
+};
+
 fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const vm = devices.vm;
     var console = Console{ .vm = vm };
+    var idle = IdleStop{ .vm = vm, .io = io };
+    var stopper: ?std.Thread = null;
+    defer if (stopper) |thread| {
+        thread.join();
+        const elapsed = idle.requested.durationTo(std.Io.Clock.awake.now(io));
+        std.log.info("idle stop to owner_us={d}", .{elapsed.toMicroseconds()});
+    };
     const kernel_entry = std.Io.Clock.awake.now(io);
     std.log.info("VM setup: {d} ms", .{started.durationTo(kernel_entry).toMilliseconds()});
     // Large tree walks issue several MMIO exits per FUSE request. Scale only
@@ -289,6 +336,16 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const timed_tree = @import("options").tree and !@import("options").tree_watch;
     const exit_count_max = if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
     for (0..exit_count_max) |exit_index| {
+        if (devices.trial.interrupt_idle and console.ready_at != null and stopper == null) {
+            stopper = try std.Thread.spawn(.{}, IdleStop.interrupt, .{&idle});
+        }
+        if (devices.trial.interrupt_idle and console.sampled) return error.MissedIdleStop;
+        if (wick_enabled) {
+            if (try devices.session.poll()) |bytes| {
+                try devices.control.respond(bytes);
+                try vm.setInterrupt(35, devices.control.transport.interruptAsserted());
+            }
+        }
         if (balloon_enabled) try devices.reclaim.update(io, devices, vm.busy());
         switch (try vm.next()) {
             .progress => continue,
@@ -304,12 +361,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 }
                 if (balloon_enabled and devices.reclaim.cycles != 2) return error.MissingCycles;
                 if (wick_enabled) {
-                    const server: *@import("wick") = @ptrCast(
-                        @alignCast(devices.control.handler.?.context),
-                    );
-                    if (server.number != server.limit() or server.state != .empty) {
-                        return error.GuestDisconnected;
-                    }
+                    if (devices.session.phase != .done) return error.GuestDisconnected;
                 }
                 if (fs_enabled) {
                     if (!wick_enabled and !devices.fs.did_read) return error.MissingFixtureRead;

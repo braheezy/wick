@@ -41,6 +41,11 @@ fn exercise(vm: *Vm, io: std.Io, devices: Vm.Devices, fail: bool) !void {
     if (worker.busy or vm.ram[768] != 0 or worker.device.disk[0] != 42 or
         worker.device.transport.queues[0].active != null) return error.ResetNotDrained;
     try submit(vm.ram, worker, 43);
+    const stopper = try std.Thread.spawn(.{}, Vm.requestStop, .{vm});
+    stopper.join();
+    if (vm.next()) |_| return error.MissedStop else |err| {
+        if (err != error.ShutdownRequested) return err;
+    }
     try vm.stop();
     if (vm.ram[768] != 0 or vm.ram[82] != 1) return error.WriteNotPublished;
     try vm.stop();

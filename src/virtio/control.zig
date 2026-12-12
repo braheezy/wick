@@ -38,9 +38,11 @@ pub const Device = struct {
     pub fn write(self: *Device, register: mmio.Register, value: u32) !void {
         const notified = try self.transport.write(register, value);
         if (register == .status and value == 0) {
+            const active = self.handler != null and self.state != .opening;
             self.state = .opening;
             self.length = 0;
             self.sent = 0;
+            if (active) return error.ControlReset;
         }
         const index = notified orelse return;
         var scratch: [split.size_max]split.Buffer = undefined;
@@ -112,6 +114,7 @@ pub const Device = struct {
         if (self.handler) |handler| {
             self.outgoing_len = try handler.exchange(handler.context, line, &self.outgoing);
             if (self.outgoing_len > self.outgoing.len) return error.ControlFrameTooLong;
+            if (self.state == .opening) self.state = .waiting;
             if (self.outgoing_len > 0) {
                 self.sent = 0;
                 self.state = .sending;
@@ -155,4 +158,19 @@ test "reset cancels deferred console output before the guest posts RX" {
     try device.write(.status, 0);
     try std.testing.expect(device.state == .opening);
     try std.testing.expectError(error.InvalidDeferredResponse, device.respond("1 GO\n"));
+}
+
+test "reset aborts an active deferred handler and rejects its late reply" {
+    const Deferred = struct {
+        fn exchange(_: *anyopaque, _: []const u8, _: []u8) !usize {
+            return 0;
+        }
+    };
+    var ram: [16]u8 = undefined;
+    var device = Device.init(&ram, 0, '1');
+    device.handler = .{ .context = &ram, .exchange = Deferred.exchange };
+    try device.write(.status, 0);
+    for ("1 HELLO\n") |byte| try device.receive(byte);
+    try std.testing.expectError(error.ControlReset, device.write(.status, 0));
+    try std.testing.expectError(error.InvalidDeferredResponse, device.respond("1 RUN 1\n"));
 }
