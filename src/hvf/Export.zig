@@ -7,7 +7,12 @@ const sdk = @import("hvf");
 const fs = @import("wisp").fs;
 const abi = fs.abi;
 const Reply = fs.Reply;
-const max_nodes = 128;
+const max_nodes = 1024;
+const max_fds = 128; // Excludes the root, temporary path probes and directory streams.
+const bucket_count = 2 * max_nodes;
+const Slot = u16; // Zero is the root and the end of a hash chain.
+const FreeSlots = std.bit_set.Static(max_nodes);
+const FreeFds = std.bit_set.Static(max_fds);
 const max_dirs = 8;
 // Leave two full sets of directory handles worth of slots for demand lookups.
 const cache_limit = max_nodes - 2 * max_dirs;
@@ -15,6 +20,8 @@ const confined: u32 = sdk.O_RESOLVE_BENEATH | sdk.O_NOFOLLOW_ANY |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 
 comptime {
+    std.debug.assert(std.math.isPowerOfTwo(max_nodes));
+    std.debug.assert(max_nodes <= std.math.maxInt(Slot));
     std.debug.assert(@sizeOf(abi.fuse_dirent) == 24);
     std.debug.assert(@offsetOf(abi.fuse_direntplus, "dirent") == 128);
     std.debug.assert(@sizeOf(abi.fuse_direntplus) == 152);
@@ -29,13 +36,34 @@ const Node = struct {
     directory: bool = false,
     path: [1024]u8 = undefined,
     len: usize = 0,
+    next: Slot = 0,
+    fd_slot: usize = 0,
+    identity: Identity = undefined,
+};
 
-    fn retire(self: *Node) void {
-        if (self.id == 1 or self.lookups != 0 or self.opens != 0) return;
-        close(self.fd);
-        self.fd = -1;
+// Validate a reopened path against the original macOS stat identity. Content
+// edits may change size and modification time without replacing the inode.
+const Identity = struct {
+    dev: i32,
+    ino: c.ino_t,
+    generation: u32,
+    birth: c.timespec,
+
+    fn from(stat: *const c.Stat) Identity {
+        return .{
+            .dev = stat.dev,
+            .ino = stat.ino,
+            .generation = stat.gen,
+            .birth = stat.birthtimespec,
+        };
+    }
+
+    fn matches(self: Identity, fd: c_int) bool {
+        var stat: c.Stat = undefined;
+        return c.fstat(fd, &stat) == 0 and std.meta.eql(self, from(&stat));
     }
 };
+
 const Scan = struct {
     stream: ?*c.DIR = null,
     node: u64 = 0,
@@ -50,9 +78,17 @@ const Scan = struct {
     }
 };
 
-nodes: [max_nodes]Node = @splat(.{}),
+nodes: []Node = &.{},
+buckets: [bucket_count]Slot = @splat(0),
+free: FreeSlots = .full,
+owners: [max_fds]Slot = @splat(0),
+free_fds: FreeFds = .full,
+cursor: usize = 0,
+peak_fds: usize = 0,
+evictions: u64 = 0,
+reopens: u64 = 0,
 scans: [max_dirs]Scan = @splat(.{}),
-next_id: u64 = 2,
+generation: u64 = 1,
 live: usize = 1,
 peak: usize = 1,
 counts: [64]u64 = @splat(0),
@@ -62,6 +98,9 @@ plus: bool = false,
 prefetched: u64 = 0,
 
 pub fn report(self: *const Export, visits: u64) void {
+    std.log.info("tree peak_fds={d}/{d} evictions={d} reopens={d}", .{
+        self.peak_fds, max_fds, self.evictions, self.reopens,
+    });
     const ops = self.counts;
     std.log.info("tree entry_ns={d} readdirplus={d} prefetched={d}", .{
         self.entry_ns, ops[abi.FUSE_READDIRPLUS], self.prefetched,
@@ -92,6 +131,9 @@ pub fn open(self: *Export, path: [:0]const u8) !void {
         .NOFOLLOW = true,
     });
     if (fd < 0) return error.OpenExport;
+    errdefer close(fd);
+    self.nodes = try std.heap.page_allocator.alloc(Node, max_nodes);
+    self.free.unset(0);
     self.nodes[0] = .{ .id = 1, .fd = fd, .directory = true };
 }
 
@@ -102,7 +144,8 @@ pub fn backend(self: *Export) fs.Device.Backend {
 pub fn deinit(self: *Export) void {
     reset(self);
     close(self.nodes[0].fd);
-    self.nodes[0].fd = -1;
+    std.heap.page_allocator.free(self.nodes);
+    self.nodes = &.{};
 }
 
 fn close(fd: c_int) void {
@@ -112,26 +155,105 @@ fn close(fd: c_int) void {
 fn reset(context: *anyopaque) void {
     const self: *Export = @ptrCast(@alignCast(context));
     for (&self.scans) |*scan| scan.finish();
+    if (self.nodes.len == 0) return;
+    for (self.owners) |slot| {
+        if (slot != 0) close(self.nodes[slot].fd);
+    }
     self.nodes[0].opens = 0;
     self.live = 1;
-    for (self.nodes[1..]) |*node| {
-        if (node.fd >= 0) close(node.fd);
-        node.fd = -1;
-    }
+    self.buckets = @splat(0);
+    self.free = .full;
+    self.free.unset(0);
+    self.owners = @splat(0);
+    self.free_fds = .full;
 }
 
 fn find(self: *Export, id: u64) ?*Node {
-    for (&self.nodes) |*node| {
-        if (node.fd >= 0 and node.id == id) return node;
+    if (self.nodes.len == 0) return null;
+    // The low bits select a slot. Comparing the full ID rejects an old generation.
+    const slot = if (id == 1) 0 else id % max_nodes;
+    if (self.free.isSet(slot)) return null;
+    const node = &self.nodes[slot];
+    return if (node.id == id) node else null;
+}
+
+fn bucket(path: []const u8) usize {
+    return std.hash.Wyhash.hash(0, path) % bucket_count;
+}
+
+fn retire(self: *Export, node: *Node) void {
+    if (node.id == 1 or node.lookups != 0 or node.opens != 0) return;
+    const slot = node.id % max_nodes;
+    var link = &self.buckets[bucket(node.path[0..node.len])];
+    for (0..max_nodes) |_| {
+        if (link.* == slot) break;
+        std.debug.assert(link.* != 0);
+        link = &self.nodes[link.*].next;
+    } else unreachable;
+    link.* = node.next;
+    if (node.fd >= 0) {
+        close(node.fd);
+        self.owners[node.fd_slot] = 0;
+        self.free_fds.set(node.fd_slot);
+    }
+    self.free.set(slot);
+    self.live -= 1;
+}
+
+// Round-robin replacement only when full. The worker is the sole owner.
+// Open guest handles stay pinned until their last RELEASE, even across FORGET.
+fn reserveFd(self: *Export) ?usize {
+    if (self.free_fds.toggleFirstSet()) |index| {
+        self.peak_fds = @max(self.peak_fds, max_fds - self.free_fds.count());
+        return index;
+    }
+    for (0..max_fds) |_| {
+        const index = self.cursor;
+        self.cursor = (index + 1) % max_fds;
+        const victim = &self.nodes[self.owners[index]];
+        if (victim.opens != 0) continue;
+        close(victim.fd);
+        victim.fd = -1;
+        self.evictions +|= 1;
+        return index;
     }
     return null;
+}
+
+fn attach(self: *Export, node: *Node, fd: c_int) bool {
+    const index = self.reserveFd() orelse return false;
+    self.owners[index] = @intCast(node.id % max_nodes);
+    node.fd_slot = index;
+    node.fd = fd;
+    return true;
+}
+
+fn ensureFd(self: *Export, node: *Node) error{ Stale, Full }!void {
+    if (node.fd >= 0) return;
+    std.debug.assert(node.directory or node.opens == 0);
+    const fd = c.openat(self.nodes[0].fd, node.path[0..node.len :0].ptr, @bitCast(confined));
+    if (fd < 0) return error.Stale;
+    errdefer close(fd);
+    if (!node.identity.matches(fd)) return error.Stale;
+    if (!self.attach(node, fd)) return error.Full;
+    self.reopens +|= 1;
+}
+
+fn requireFd(self: *Export, node: *Node, reply: *Reply) bool {
+    self.ensureFd(node) catch |err| {
+        reply.fail(switch (err) {
+            error.Stale => .STALE,
+            error.Full => .MFILE,
+        });
+        return false;
+    };
+    return true;
 }
 
 fn forget(self: *Export, id: u64, count: u64) void {
     const node = self.find(id) orelse return;
     node.lookups -|= count;
-    node.retire();
-    if (node.fd < 0) self.live -= 1;
+    self.retire(node);
 }
 
 fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Reply) void {
@@ -158,6 +280,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
         },
         abi.FUSE_GETATTR => {
             if (body.len != @sizeOf(abi.fuse_getattr_in)) return reply.fail(.INVAL);
+            if (!self.requireFd(node, reply)) return;
             var stat: c.Stat = undefined;
             if (c.fstat(node.fd, &stat) != 0) return reply.fail(.IO);
             reply.put(abi.fuse_attr_out{
@@ -172,6 +295,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (node.directory != (header.opcode == abi.FUSE_OPENDIR)) return reply.fail(.INVAL);
             if (node.directory) return self.openDir(node, reply);
             if (node.opens == std.math.maxInt(u32)) return reply.fail(.MFILE);
+            if (!self.requireFd(node, reply)) return;
             node.opens += 1;
             reply.put(abi.fuse_open_out{ .fh = node.id, .open_flags = abi.FOPEN_DIRECT_IO });
         },
@@ -230,6 +354,9 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     const relative = std.fmt.bufPrintSentinel(&path, "{s}{s}{s}", .{
         parent.path[0..parent.len], separator, name,
     }, 0) catch return error.NAMETOOLONG;
+    const head = &self.buckets[bucket(relative)];
+    // Under pressure, skip speculative host I/O for paths with no possible hit.
+    if (prefetch and self.live >= cache_limit and head.* == 0) return error.MFILE;
     const fd = c.openat(self.nodes[0].fd, relative.ptr, @bitCast(confined));
     if (fd < 0) return error.NOENT;
     var keep = false;
@@ -238,16 +365,15 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     if (c.fstat(fd, &stat) != 0) return error.IO;
     if (!c.S.ISDIR(stat.mode) and !c.S.ISREG(stat.mode)) return error.ACCES;
 
-    var free: ?*Node = null;
-    for (self.nodes[1..]) |*node| {
-        if (node.fd < 0) {
-            if (free == null) free = node;
-            continue;
-        }
+    const identity = Identity.from(&stat);
+    var slot = head.*;
+    for (0..max_nodes) |_| {
+        if (slot == 0) break;
+        const node = &self.nodes[slot];
+        slot = node.next;
+        if (!std.meta.eql(identity, node.identity)) continue;
         if (!std.mem.eql(u8, node.path[0..node.len], relative)) continue;
-        var previous: c.Stat = undefined;
-        if (c.fstat(node.fd, &previous) != 0) return error.IO;
-        if (stat.dev != previous.dev or stat.ino != previous.ino) continue;
+        if (node.fd < 0) keep = self.attach(node, fd);
         if (node.lookups == std.math.maxInt(u64)) return error.OVERFLOW;
         node.lookups += 1;
         return .{
@@ -258,19 +384,22 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
         };
     }
     if (prefetch and self.live >= cache_limit) return error.MFILE;
-    const node = free orelse return error.MFILE;
-    if (self.next_id == std.math.maxInt(u64)) return error.OVERFLOW;
+    if (self.generation > std.math.maxInt(u64) / max_nodes) return error.OVERFLOW;
+    const index = self.free.toggleFirstSet() orelse return error.MFILE;
+    const node = &self.nodes[index];
     node.* = .{
-        .fd = fd,
+        .next = head.*,
+        .identity = identity,
         .len = relative.len,
-        .id = self.next_id,
+        .id = self.generation * max_nodes + index,
         .directory = c.S.ISDIR(stat.mode),
         .lookups = 1,
     };
     @memcpy(node.path[0..relative.len], relative);
     node.path[relative.len] = 0;
-    keep = true;
-    self.next_id += 1;
+    head.* = @intCast(index);
+    keep = self.attach(node, fd);
+    self.generation += 1;
     self.live += 1;
     self.peak = @max(self.peak, self.live);
     return .{
@@ -281,13 +410,6 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
     };
 }
 
-fn sameFile(first: c_int, second: c_int) bool {
-    var a: c.Stat = undefined;
-    var b: c.Stat = undefined;
-    if (c.fstat(first, &a) != 0 or c.fstat(second, &b) != 0) return false;
-    return a.dev == b.dev and a.ino == b.ino;
-}
-
 fn openDir(self: *Export, node: *Node, reply: *Reply) void {
     for (&self.scans, 1..) |*scan, handle| {
         if (scan.stream != null) continue;
@@ -296,7 +418,7 @@ fn openDir(self: *Export, node: *Node, reply: *Reply) void {
         const path: [*:0]const u8 = if (node.id == 1) "." else node.path[0..node.len :0].ptr;
         const fd = c.openat(self.nodes[0].fd, path, @bitCast(confined | sdk.O_DIRECTORY));
         if (fd < 0) return reply.fail(.NOENT);
-        if (node.id != 1 and !sameFile(fd, node.fd)) {
+        if (node.id != 1 and !node.identity.matches(fd)) {
             close(fd);
             return reply.fail(.STALE);
         }
@@ -327,8 +449,7 @@ fn release(self: *Export, node: *Node, opcode: u32, body: []const u8, reply: *Re
         scan.finish();
     } else if (node.directory or handle != node.id) return reply.fail(.BADF);
     node.opens -= 1;
-    node.retire();
-    if (node.fd < 0) self.live -= 1;
+    self.retire(node);
 }
 
 fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply, plus: bool) void {
@@ -614,4 +735,91 @@ test "speculative lookups stop at the reserve and refresh existing references" {
     try std.testing.expectEqual(cache_limit + 1, share.live);
     reset(&share);
     try std.testing.expectEqual(@as(usize, 1), share.live);
+}
+
+test "lookup IDs survive descriptor eviction but never alias a replacement or reused slot" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{};
+    try share.open(path);
+    defer share.deinit();
+    const root = &share.nodes[0];
+    for (0..max_fds + 3) |i| {
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "original" });
+        const entry = try share.resolve(root, name, false);
+        if (i == 0) {
+            var reply = Reply{};
+            const input = abi.fuse_open_in{};
+            const header = fs.Input{ .nodeid = entry.nodeid, .opcode = abi.FUSE_OPEN };
+            request(&share, header, std.mem.asBytes(&input), &reply);
+            try std.testing.expectEqual(@as(i32, 0), reply.status);
+        }
+    }
+    try std.testing.expectEqual(max_fds, share.peak_fds);
+    try std.testing.expectEqual(@as(u64, 3), share.evictions);
+    const pinned = share.nodes[1].id;
+    share.forget(pinned, 1);
+    try share.testRead(pinned, "original");
+    const old = share.nodes[2].id;
+    try tmp.dir.writeFile(io, .{ .sub_path = "new", .data = "replacement" });
+    try tmp.dir.rename("new", tmp.dir, "1", io);
+    try std.testing.expectError(error.Stale, share.ensureFd(share.find(old).?));
+    const fresh = try share.testLookup(1, "1");
+    try std.testing.expect(fresh != old);
+    share.forget(old, 1);
+    try std.testing.expectEqual(fresh, try share.testLookup(1, "1"));
+    try tmp.dir.deleteFile(io, "2");
+    try std.testing.expectError(error.Stale, share.ensureFd(&share.nodes[3]));
+    try share.ensureFd(&share.nodes[4]);
+    try std.testing.expectEqual(@as(u64, 1), share.reopens);
+    try tmp.dir.writeFile(io, .{ .sub_path = "again", .data = "" });
+    const reused = try share.testLookup(1, "again");
+    try std.testing.expectEqual(old % max_nodes, reused % max_nodes);
+    try std.testing.expect(share.find(old) == null);
+    share.forget(old, 1);
+    try std.testing.expect(share.find(reused) != null);
+    reset(&share);
+    try std.testing.expectEqual(max_fds, share.free_fds.count());
+    try std.testing.expect(share.find(pinned) == null);
+    try std.testing.expect(pinned != try share.testLookup(1, "0"));
+}
+
+test "pinned descriptors return MFILE and recover after release" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{};
+    try share.open(path);
+    defer share.deinit();
+    var reply = Reply{};
+    const input = abi.fuse_open_in{};
+    var header = fs.Input{ .opcode = abi.FUSE_OPEN };
+    for (0..max_fds + 1) |i| {
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "test" });
+        const entry = try share.resolve(&share.nodes[0], name, false);
+        header.nodeid = entry.nodeid;
+        reply.len = 16;
+        request(&share, header, std.mem.asBytes(&input), &reply);
+        if (i < max_fds) try std.testing.expectEqual(@as(i32, 0), reply.status);
+    }
+    try std.testing.expectEqual(@as(i32, -24), reply.status);
+    try std.testing.expectEqual(@as(u64, 0), share.evictions);
+    const first = &share.nodes[1];
+    try share.testRead(first.id, "test");
+    const release_in = abi.fuse_release_in{ .fh = first.id };
+    reply.status = 0;
+    share.release(first, abi.FUSE_RELEASE, std.mem.asBytes(&release_in), &reply);
+    request(&share, header, std.mem.asBytes(&input), &reply);
+    try std.testing.expectEqual(@as(i32, 0), reply.status);
+    try std.testing.expectEqual(@as(u64, 1), share.evictions);
+    try share.testRead(header.nodeid, "test");
 }

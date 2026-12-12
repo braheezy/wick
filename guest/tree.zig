@@ -1,7 +1,10 @@
 // Same bounded workload for native, guest-local, and shared directories.
 const std = @import("std");
 const Io = std.Io;
-const groups = 8;
+const groups = @import("tree_options").groups;
+comptime {
+    if (groups == 0 or groups > 128) @compileError("tree-groups must be in 1..128");
+}
 const files = 12;
 const rounds = 10;
 pub const visits = groups * files * (rounds + 1);
@@ -162,4 +165,31 @@ fn matches(io: Io, file: Io.File, expected: []const u8) !bool {
     var bytes: [64]u8 = undefined;
     const size = try file.readPositional(io, &.{&bytes}, 0);
     return std.mem.eql(u8, bytes[0..size], expected);
+}
+
+// Two independent traversals share one guest mount and vCPU. Only the parent
+// reports results, after joining the second thread even on a failed walk.
+pub fn parallel(io: Io, path: []const u8, out: Io.File) !void {
+    const start = Io.Clock.awake.now(io);
+    var other: anyerror!void = undefined;
+    const worker = try std.Thread.spawn(.{}, parallelPeer, .{ path, &other });
+    const result = repeated(io, path);
+    worker.join();
+    try result;
+    try other;
+    const elapsed = start.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
+    var msg: [128]u8 = undefined;
+    const line = try std.fmt.bufPrint(&msg, "tree parallel visits={d} total_ns={d}\n", .{
+        visits * 2, elapsed,
+    });
+    try out.writeStreamingAll(io, line);
+}
+
+fn parallelPeer(path: []const u8, result: *anyerror!void) void {
+    var threaded: Io.Threaded = .init_single_threaded;
+    result.* = repeated(threaded.io(), path);
+}
+
+fn repeated(io: Io, path: []const u8) !void {
+    for (0..rounds + 1) |_| try walk(io, path);
 }

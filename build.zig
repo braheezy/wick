@@ -18,6 +18,9 @@ pub fn build(b: *std.Build) void {
     const fs_abi = b.createModule(.{ .root_source_file = fs_headers.getOutput() });
     wisp.addImport("fs_abi", fs_abi);
 
+    const groups = b.option(u8, "tree-groups", "Tree packages, 12 files each (1-128)") orelse 8;
+    const tree_options = b.addOptions();
+    tree_options.addOption(usize, "groups", groups);
     const tools = b.step("tree-tools", "Build native and ARM64 Linux tree benchmarks");
     for ([_]bool{ false, true }) |linux| {
         const runner = b.addExecutable(.{
@@ -31,6 +34,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = .small,
             }),
         });
+        runner.root_module.addOptions("tree_options", tree_options);
         tools.dependOn(&b.addInstallArtifact(runner, .{}).step);
     }
     const tree_tests = b.addTest(.{
@@ -40,6 +44,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    tree_tests.root_module.addOptions("tree_options", tree_options);
     const diagnostic = b.addExecutable(.{
         .name = "wisp-diagnostic",
         .root_module = b.createModule(.{
@@ -196,6 +201,11 @@ pub fn build(b: *std.Build) void {
     if (!tree and (plus or entries)) {
         linux_smoke.dependOn(&b.addFail("Directory trials require -Dtree=true").step);
     }
+    const parallel = b.option(bool, "tree-parallel", "Run two concurrent tree walks") orelse false;
+    if (parallel and (!tree or watch)) {
+        linux_smoke.dependOn(&b.addFail("tree-parallel requires tree without tree-watch").step);
+    }
+    options.addOption(bool, "tree_parallel", parallel);
     options.addOption(bool, "tree_plus", plus);
     options.addOption(bool, "tree_entries", entries);
     options.addOption(bool, "tree_watch", watch);
@@ -219,6 +229,7 @@ pub fn build(b: *std.Build) void {
         });
     }
     init.root_module.addOptions("options", options);
+    init.root_module.addOptions("tree_options", tree_options);
     init.root_module.addAnonymousImport("agent", .{ .root_source_file = b.path("wick/agent.zig") });
     const archive = b.addExecutable(.{
         .name = "wisp-initramfs",
@@ -261,9 +272,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     linux_probe.root_module.addOptions("options", options);
-    linux_probe.root_module.addAnonymousImport("tree", .{
-        .root_source_file = b.path("guest/tree.zig"),
-    });
+    const tree_module = b.createModule(.{ .root_source_file = b.path("guest/tree.zig") });
+    tree_module.addOptions("tree_options", tree_options);
+    linux_probe.root_module.addImport("tree", tree_module);
     linux_probe.root_module.addImport("wick", b.createModule(.{
         .root_source_file = b.path("wick/server.zig"),
         .imports = &.{.{ .name = "c", .module = bindings }},

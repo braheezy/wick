@@ -143,3 +143,21 @@ The guest and host must both accept FUSE_DO_READDIRPLUS on INIT. Each complete r
 | READDIRPLUS | 1 ms | 6.12 | 5.61 | 59 | 3,667 | 105 |
 
 Each READDIRPLUS run returned 1,144 positive entries in 198 directory requests. With zero name validity, LOOKUP traffic stayed constant and the guest sent additional FORGET requests. With 1 ms name validity, batching reduced warm time by 37% relative to ordinary listings with the same validity. The combined reduction from the attribute-only baseline was 56%. These results cover a small sequential tree. Before enabling caching by default, exercise trees larger than the node budget, concurrent walks, repeated replacements, deletes and stale handle recovery. The external Colima comparison remains open.
+
+### 5g. Scale VirtioFS inode tracking independently of open files
+
+Each export preallocates 1,024 node slots at startup. A generation and slot number identify each node. Path hash buckets narrow the search for repeat lookups, with full relative path and file identity checks for collisions. Only FORGET and RELEASE together can retire a referenced node. The worker drops unused descriptors in round-robin order while retaining lookup references. It pins open files and keeps at most 128 cached descriptors, excluding the root, eight possible directory streams and transient path probes. Reopening uses the confined root and checks device, inode, generation and birth time. A replaced or deleted path returns ESTALE on a failed identity check. If all descriptors are pinned, a new file open returns EMFILE until one is released.
+
+The final 16 node slots are reserved for ordinary lookups. Under pressure, READDIRPLUS can return names without acquiring new lookup references. Ordinary lookups above the cache threshold have zero name validity. A guest retaining all 1,024 references can still exhaust this bounded table.
+
+Run the 5e commands with the same `-Dtree-groups=N` on both `zig build tree-tools` and `zig build linux-smoke`. Generate a fresh directory per size. N ranges from 1 to 128 packages with 12 files each, default 8. To reproduce the scale measurements, enable `-Dtree=true -Dtree-plus=true -Dtree-attrs=true -Dtree-entries=true`. Add `-Dtree-parallel=true` for the separate two-reader stress probe. Both threads walk the same mount eleven times on one vCPU and verify every file. Timing includes thread startup and join.
+
+**Hardware results.** Same Apple Silicon configuration as 5f, ReleaseSafe with experimental READDIRPLUS and 1 ms name and attribute validity. Medians across three boots. Warm time uses ten walks per boot. The first walk does not flush host caches. Descriptor counts cover the cache only. Evictions and signals include the first walk and all ten repeats.
+
+| Files | First (ms) | Warm (ms) | Peak nodes | Peak cached descriptors | Evictions | Signals/file |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 96 | 6.09 | 5.21 | 105 | 104 | 0 | 3.47 |
+| 768 | 51.06 | 46.67 | 833 | 128 | 9,387 | 3.45 |
+| 1,536 | 187.91 | 168.14 | 1,011 | 128 | 11,425 | 5.15 |
+
+The 96-file result is close to the previous 5.61 ms run. The larger walk exposes the cost of the fallback. Doubling files from 768 to 1,536 increased warm time by 3.6×. The concurrent 1,536-file probe completed 33,792 verified visits and peaked at 1,014 nodes and 128 cached descriptors. Host tests cover stale IDs after reuse, replacement and deletion after descriptor eviction, pinned handles surviving FORGET, and recovery when all cached descriptors are pinned.

@@ -174,13 +174,16 @@ fn checkTree() !void {
     const log = try std.Io.Dir.cwd().openFile(io, "/dev/kmsg", .{ .mode = .write_only });
     defer log.close(io);
     const watch = @import("options").tree_watch;
-    if (!watch) {
+    const parallel = @import("options").tree_parallel;
+    if (!watch and !parallel) {
         try tree.create(io, "/local");
         try tree.measure(io, "/local", log, "initramfs");
     }
     if (linux.mount("wisp", "/mnt", "virtiofs", 1, 0) != 0) return error.MountFailed;
     if (watch) {
         try tree.watch(io, "/mnt", log);
+    } else if (parallel) {
+        try tree.parallel(io, "/mnt", log);
     } else {
         try tree.measure(io, "/mnt", log, "virtiofs");
     }

@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
         defer if (root) |dir| dir.deinit();
         try bootOnce(init.io, image, layout.offset, &.{}, 0, root);
         if (@import("options").tree and !@import("options").tree_watch) {
-            root.?.report(@import("tree").visits);
+            root.?.report(treeVisits());
         }
         return;
     }
@@ -50,6 +50,10 @@ pub fn main(init: std.process.Init) !void {
         if (hvf.munmap(mapped, size) != 0) return error.UnmapDiskFailed;
         try result;
     }
+}
+
+fn treeVisits() u64 {
+    return @import("tree").visits * (if (@import("options").tree_parallel) 2 else 1);
 }
 
 fn syncDisk(disk: []u8) !void {
@@ -300,7 +304,7 @@ fn run(
                     if (@import("options").tree_watch) {
                         std.log.info("VirtioFS live edits verified", .{});
                     } else if (@import("options").tree) {
-                        const visits = @import("tree").visits;
+                        const visits = treeVisits();
                         const signals = fs_worker.submissions;
                         std.log.info("tree worker_signals={d} visits={d} " ++
                             "signals_per_file={d}.{d:0>2}", .{
@@ -437,7 +441,9 @@ const Console = struct {
     fn transmit(self: *Console, io: std.Io, byte: u8) !void {
         self.line[self.line_len] = byte;
         self.line_len += 1;
-        if (byte == '\n' or self.line_len == self.line.len) {
+        // Linux expands LF to CRLF. The final LF can miss the 16-byte UART
+        // FIFO during poweroff, so recognize a complete marker at either boundary.
+        if (byte == '\n' or byte == '\r' or self.line_len == self.line.len) {
             const line = self.line[0..self.line_len];
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r\n"), "WISP_PID1_READY")) {
                 self.ready_at = std.Io.Clock.awake.now(io);
@@ -446,6 +452,7 @@ const Console = struct {
                 self.ready_at = std.Io.Clock.awake.now(io);
                 self.verified = true;
             }
+            if (byte == '\r' and self.line_len < self.line.len) return;
             try std.Io.File.stdout().writeStreamingAll(io, line);
             self.line_len = 0;
         }
