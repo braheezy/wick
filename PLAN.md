@@ -382,3 +382,32 @@ All five replays passed. A separate replay failed exec after both mounts, recove
 ### 5q. Give a Wick workload a working network path
 
 Deliver a complete bounded Virtio-net path from a Linux guest to a disposable host-local service. Pin and verify the ABI, separate generic packet transport from Wick network policy, and compare macOS backend options against entitlement and distribution constraints. Start with explicit local endpoints. Exercise a real request and response in a container, keep network-disabled containers isolated, and verify concurrent traffic alongside source reads and cache writes. Test malformed chains, backpressure, disconnect, reset and teardown with pending I/O. Report throughput, latency, CPU, copies and wakeups with an equivalent guest-local baseline. Keep external connectivity and Docker port publishing claims limited to verified workflows.
+
+Implemented in the signed replay. Wisp translates the pinned Zig 0.17.0 Linux Virtio headers and exposes a modern MAC-only device with separate split RX and TX rings. The vCPU owns the rings. A synchronous backend exchanges one borrowed Ethernet frame in place. One fixed buffer holds a reply across RX starvation. Subsequent packets drop until RX resumes. Disconnect and reset discard any held reply. Tests exercise these transitions, cyclic descriptors, short and mixed-direction chains, unsupported offloads and malformed packets.
+
+Wick opts the first build container into `wick-local`. It uses the probe VM's eth0 and exchanges IPv4 UDP datagrams with a disposable ARP and echo peer at 10.73.0.1 port 19001 inside the macOS process. Disabled containers get private network namespaces. The unrelated fixture checks that eth0 is absent and the peer is unreachable. This verifies one connected container per VM, with no TCP, DNS, external route, published port or live Docker client.
+
+The in-process peer needs no host socket or extra networking entitlement. An ordinary unprivileged socket broker could reach selected services with explicit endpoint policy and asynchronous I/O. Apple's vmnet offers host, shared and bridged modes (macOS 27.2 SDK, vmnet/vmnet.h). Unprivileged use depends on [Apple's restricted networking entitlement](https://developer.apple.com/documentation/BundleResources/Entitlements/com.apple.vm.networking). Keep that distribution dependency optional.
+
+Reproduce with the 5p empty seed and an ARM64 kernel with built-in Virtio-net.
+
+```sh
+zig build net-bench -Doptimize=ReleaseSafe -Dwick-replay=true -Dwick-net=true \
+  -Dwick-cache="$SEED" -Dtree=true -Dtree-groups=8 -Dtree-attrs=true \
+  -Dtree-plus=true -Dtree-entries=true -Dfs-module="$MODULE" -- "$IMAGE"
+```
+
+Six alternating pairs on Apple Silicon with Linux 6.8.0-117, two boots per replay. Each boot checks 1,024 sequential 1 KiB echoes including sender and sequence while reading source and using the ext4 cache. All 24 boots observed overlap. The loopback control runs the responder inline in the guest with the same signed binary. Medians below use per-boot means including initial address resolution. Throughput counts request payload once. Process CPU covers the connected container from command to exit including concurrent storage.
+
+| Path | Cache | RTT µs | MiB/s | Process CPU ms | Replies during cache work |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Virtio-net | Cold | 12.06 | 81.0 | 13.85 | 221 |
+| Loopback | Cold | 9.78 | 99.8 | 11.61 | 225.5 |
+| Virtio-net | Restart | 11.65 | 83.8 | 13.26 | 53 |
+| Loopback | Restart | 9.42 | 103.6 | 11.06 | 63.5 |
+
+Median device totals per connected boot were 2,207,954 bytes copied (one gather and one scatter per exchange), 1,058 queue kicks and 1,026 interrupt assertions. The control recorded zero for all three. Neither uses a host network worker, so there are zero network worker wakeups. Interrupt assertions do not measure scheduler wakeups. Only unsolicited IPv6 frames dropped. These are sequential echo costs, not saturation measurements.
+
+### 5r. Reach an explicit host TCP service from a Wick build
+
+Connect a build container to a disposable loopback HTTP server through an opt-in unprivileged backend. Compare a guest socket proxy and a userspace TCP implementation for compatibility, CPU, copies and distribution cost before choosing the transport. Keep endpoint authorization in Wick. Bound connections, bytes and timeouts. Keep blocking work off the vCPU and define worker ownership, cancellation and reset before adding concurrency. Verify partial reads and writes, slow peers, refusal, half-close, denied destinations, disabled containers and teardown under load. Transfer and verify an artifact during source reads and cache writes across two boots. Compare small requests and bulk transfers against guest loopback and recheck UDP and storage performance.

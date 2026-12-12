@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("c");
 const Server = @This();
+pub const echo = @import("echo.zig");
 const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
 
@@ -18,6 +19,10 @@ automatic: bool = false,
 source: ?[]const u8 = null,
 plan: mounts.Plan = .empty,
 cache: bool = false,
+network: bool = false,
+loopback: bool = false,
+connected: bool = false,
+cpu_start: std.Io.Timestamp = .zero,
 restarted: bool = false,
 edit: bool = false,
 fail_start: bool = false,
@@ -154,13 +159,15 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
         );
         defer config.deinit();
         const value = config.value;
+        const connected = std.mem.eql(u8, value.HostConfig.NetworkMode, "wick-local");
         if (!std.mem.eql(u8, value.Image, "wick-fixture:latest") or
-            !std.mem.eql(u8, value.HostConfig.NetworkMode, "none") or
+            (!std.mem.eql(u8, value.HostConfig.NetworkMode, "none") and !connected) or
             value.Volumes != null or value.Tty or (value.Cmd != null and value.Cmd.?.len > 0))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
         const plan = try mounts.select(value.HostConfig, self.source, self.cache);
+        if (connected and (!self.network or plan != .build)) return error.UnsupportedNetwork;
         const next = self.number + 1;
         var result: [128]u8 = undefined;
         const body = try std.fmt.bufPrint(
@@ -170,6 +177,7 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
         );
         try respond(fd, "201 Created", body);
         self.plan = plan;
+        self.connected = connected;
         self.automatic = value.HostConfig.AutoRemove;
         self.number = next;
         self.state = .created;
@@ -242,6 +250,7 @@ fn command(self: *const Server) protocol.Mode {
     if (self.plan == .empty) return .RUN;
     if (self.fail_start and self.number == '1') return if (self.cache) .ERR else .BAD;
     if (self.plan == .source) return .SRC;
+    if (self.connected) return if (self.loopback) .LOC else .NET;
     if (self.restarted and self.number == '3') return .FUL;
     if (self.restarted and self.number == '2' and self.edit) return .EDT;
     return .BLD;
@@ -272,7 +281,12 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             'X' => self.exit_code = try std.fmt.parseInt(u8, data, 10),
             else => return error.BadGuestFrame,
         }
+        if (self.connected) {
+            const now = std.Io.Clock.cpu_process.now(std.Io.Threaded.global_single_threaded.io());
+            std.log.info("net container_cpu_ns={d}", .{self.cpu_start.durationTo(now).toNanoseconds()});
+        }
         self.plan = .empty;
+        self.connected = false;
         close(self.attached);
         self.attached = -1;
         self.state = .exited;
@@ -297,6 +311,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         else if (self.cache) .build else .source;
         if (self.plan != expected) return error.UnexpectedMount;
     }
+    if (self.connected) self.cpu_start = std.Io.Clock.cpu_process.now(std.Io.Threaded.global_single_threaded.io());
     const request = protocol.Request{ .mode = self.command(), .id = self.number };
     return request.encode(output);
 }
@@ -327,7 +342,7 @@ fn nextRequest(self: *Server) !i32 {
     if (self.step == 0) try std.json.Stringify.value(.{
         .Image = "wick-fixture:latest",
         .HostConfig = .{
-            .NetworkMode = "none",
+            .NetworkMode = if (self.network and self.number == '0') "wick-local" else "none",
             .AutoRemove = true,
             .Mounts = selected[0..count],
         },
@@ -433,4 +448,20 @@ test "rejected create leaves the next mount decision untouched" {
     ;
     try server.handle(pair[0], valid);
     try std.testing.expect(server.state == .created and server.plan == .source);
+}
+
+test "local networking requires explicit authorization and the build fixture" {
+    _ = echo;
+    var server = Server{ .listener = -1 };
+    const request = Request{
+        .method = "POST",
+        .path = "/containers/create",
+        .body =
+        \\{"Image":"wick-fixture:latest","HostConfig":{"NetworkMode":"wick-local"}}
+        ,
+    };
+    try std.testing.expectError(error.UnsupportedNetwork, server.handle(-1, request));
+    server.network = true;
+    try std.testing.expectError(error.UnsupportedNetwork, server.handle(-1, request));
+    try std.testing.expect(server.state == .empty and server.number == '0');
 }

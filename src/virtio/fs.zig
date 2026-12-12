@@ -1,7 +1,7 @@
 // Virtio 1.3 §5.11 and Linux v6.8 fs/fuse/virtio_fs.c. The pinned Zig 0.17.0
 // linux/{virtio_fs,fuse}.h UAPI supplies layouts. Negotiate only FUSE 7.31.
 const std = @import("std");
-pub const abi = @import("fs_abi");
+pub const abi = @import("virtio_abi");
 const mmio = @import("mmio.zig");
 const split = @import("split_queue.zig");
 pub const Input = abi.fuse_in_header;

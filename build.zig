@@ -10,13 +10,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const fs_headers = b.addTranslateC(.{
-        .root_source_file = b.path("src/virtio/fs.h"),
+    const device_headers = b.addTranslateC(.{
+        .root_source_file = b.path("src/virtio/devices.h"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl }),
         .optimize = optimize,
     });
-    const fs_abi = b.createModule(.{ .root_source_file = fs_headers.getOutput() });
-    wisp.addImport("fs_abi", fs_abi);
+    const virtio_abi = b.createModule(.{ .root_source_file = device_headers.getOutput() });
+    wisp.addImport("virtio_abi", virtio_abi);
 
     const groups = b.option(u16, "tree-groups", "Tree packages, 12 files each (1-384)") orelse 8;
     const tree_options = b.addOptions();
@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
         .use_llvm = if (coverage) true else null,
     });
     if (coverage) {
-        tests.root_module.addImport("fs_abi", fs_abi);
+        tests.root_module.addImport("virtio_abi", virtio_abi);
         if (runtime) |object| {
             tests.root_module.addObjectFile(object);
         } else {
@@ -202,6 +202,9 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "wick", wick or replay);
     options.addOption(bool, "replay", replay);
     const seed = b.option([]const u8, "wick-cache", "Read-only 16 MiB empty ext4 seed for the two-boot Wick replay");
+    const network = b.option(bool, "wick-net", "Exercise a host-local UDP service during cache replay") orelse false;
+    if (network and (seed == null or !replay)) linux_smoke.dependOn(&b.addFail("wick-net requires wick-cache and wick-replay").step);
+    options.addOption(bool, "network", network);
     const block = (b.option(bool, "block", "Check Virtio block across two boots") orelse false) or seed != null;
     options.addOption(bool, "cache", seed != null);
     options.addOption(bool, "block", block);
@@ -244,6 +247,7 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "tree_profile", profile);
     const fail_start = b.option(bool, "wick-fail-start", "Replay an exec failure after mounting") orelse false;
     if (fail_start and (!replay or !tree or watch)) linux_smoke.dependOn(&b.addFail("wick-fail-start requires wick-replay and a timed tree").step);
+    if (network and fail_start) linux_smoke.dependOn(&b.addFail("wick-net requires a successful cache start").step);
     options.addOption(bool, "fail_start", fail_start);
     const intermittent = b.option(bool, "wick-intermittent", "Wait 50 ms between container tree walks") orelse false;
     if ((wick or replay) and fs and (!tree or parallel)) linux_smoke.dependOn(&b.addFail("Wick exports require a serial tree").step);
@@ -354,6 +358,21 @@ pub fn build(b: *std.Build) void {
         cache_bench.dependOn(&run_cache.step);
     } else {
         cache_bench.dependOn(&b.addFail("cache-bench requires wick-cache, wick-replay, tree and tree-watch without fs-root or other trials").step);
+    }
+
+    const net_bench = b.step("net-bench", "Compare local UDP and guest loopback during Wick cache replay");
+    if (network and seed != null and root == null and replay and !wick and tree and !watch and
+        !profile and !handoff and !parallel and !intermittent and !fail_start)
+    {
+        const run_net = b.addSystemCommand(&.{ "python3", "-B" });
+        run_net.addFileArg(b.path("wick/net_bench.py"));
+        run_net.addFileArg(signed_linux);
+        run_net.addArg(seed.?);
+        run_net.addPassthruArgs();
+        run_net.stdio = .inherit;
+        net_bench.dependOn(&run_net.step);
+    } else {
+        net_bench.dependOn(&b.addFail("net-bench requires wick-net, wick-cache, wick-replay and tree without fs-root or other trials").step);
     }
 
     const tree_bench = b.step("tree-bench", "Compare parked and polling VirtioFS workers");

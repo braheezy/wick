@@ -9,11 +9,13 @@ pub const Mode = enum {
     BLD, // Source and build volume.
     ERR, // Fail exec after mounting both.
     EDT, // Wait for an atomic edit before building.
+    NET, // Build while exchanging UDP with the host-local service.
+    LOC, // Same workload using guest loopback.
     FUL, // Exercise a full build volume.
 
     pub fn volume(self: Mode) bool {
         return switch (self) {
-            .BLD, .ERR, .EDT, .FUL => true,
+            .BLD, .ERR, .EDT, .FUL, .NET, .LOC => true,
             .RUN, .SRC, .BAD => false,
         };
     }

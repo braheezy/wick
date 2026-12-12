@@ -60,7 +60,7 @@ fn checkControl() void {
     const hello = "1 HELLO\n";
     if (linux.write(fd, hello, hello.len) != hello.len) std.process.exit(15);
     if (@import("options").wick) {
-        @import("agent").serve(fd, @import("options").cache) catch std.process.exit(20);
+        @import("agent").serve(fd, @import("options").cache, @import("options").network) catch std.process.exit(20);
         if (linux.close(fd) != 0) std.process.exit(19);
         return;
     }

@@ -1,2 +1,3 @@
 #include <linux/fuse.h>
 #include <linux/virtio_fs.h>
+#include <linux/virtio_net.h>

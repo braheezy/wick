@@ -1,3 +1,4 @@
+pub const net = @import("virtio/net.zig");
 pub const FsWorker = @import("virtio/FsWorker.zig");
 pub const fs = @import("virtio/fs.zig");
 pub const BlockWorker = @import("virtio/BlockWorker.zig");
@@ -9,6 +10,7 @@ pub const linux_image = @import("linux_image.zig");
 
 test {
     _ = fs;
+    _ = net;
     _ = FsWorker;
     _ = control;
     _ = BlockWorker;

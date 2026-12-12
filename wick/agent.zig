@@ -4,7 +4,7 @@ const linux = std.os.linux;
 const protocol = @import("protocol.zig");
 const Mode = protocol.Mode;
 
-pub fn serve(fd: i32, cache: bool) !void {
+pub fn serve(fd: i32, cache: bool, network: bool) !void {
     // The fixture has bounded single-line streams. Each reply carries the request ID.
     var frame: [32]u8 = undefined;
     if (cache) try prepareCache();
@@ -13,6 +13,7 @@ pub fn serve(fd: i32, cache: bool) !void {
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
         if (size > frame.len) return error.ReadRequest;
         const request = try protocol.Request.decode(frame[0..size]);
+        if (!network and (request.mode == .NET or request.mode == .LOC)) return error.NetworkDisabled;
         try run(fd, request.id, request.mode, cache);
     }
     return error.RunLimit;
@@ -51,8 +52,10 @@ fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const started = std.Io.Clock.awake.now(io);
     // Linux 6.8 arm64 clone(2), with a private address space and SIGCHLD.
+    // Only the local-service client uses the dedicated probe VM's eth0.
+    const network_flags: u32 = if (mode == .NET) 0 else linux.CLONE.NEWNET;
     const flags = linux.CLONE.NEWPID | linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
-        linux.CLONE.NEWIPC | linux.CLONE.NEWNET | @as(u32, @backingInt(linux.SIG.CHLD));
+        linux.CLONE.NEWIPC | network_flags | @as(u32, @backingInt(linux.SIG.CHLD));
     const pid = linux.syscall5(.clone, flags, 0, 0, 0, 0);
     if (pid > std.math.maxInt(i32)) {
         close(output[1]);
@@ -77,6 +80,9 @@ fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
         }
         if (volume and linux.mount("/mnt/wick-build", "/image/cache", null, linux.MS.BIND, 0) != 0)
             std.process.exit(39);
+        if (mode == .NET or mode == .LOC) {
+            @import("network.zig").configure(mode) catch std.process.exit(40);
+        }
         if (linux.chroot("/image") != 0 or linux.chdir("/") != 0) std.process.exit(34);
         if (linux.setgid(65534) != 0 or linux.setuid(65534) != 0) std.process.exit(35);
         const argv: [*:null]const ?[*:0]const u8 = if (mounted) &.{ "/fixture", @tagName(mode) } else &.{"/fixture"};
@@ -86,7 +92,7 @@ fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
     }
     close(output[1]);
     close(diagnostic[1]);
-    if (mounted) metrics(io, output[0], started) catch |err| {
+    if (mounted) metrics(io, output[0], started, mode) catch |err| {
         var failed: i32 = 0;
         _ = linux.wait4(@intCast(pid), &failed, 0, null);
         return err;
@@ -112,7 +118,7 @@ fn forward(fd: i32, options: struct { source: i32, stream: u8, id: u8 }) !void {
 
 // Only the fixed fixture emits this bounded prelude before its Docker streams.
 // Read it while the child runs so the live-edit host can react to each marker.
-fn metrics(io: std.Io, pipe: i32, started: std.Io.Timestamp) !void {
+fn metrics(io: std.Io, pipe: i32, started: std.Io.Timestamp, mode: Mode) !void {
     const log = try std.Io.Dir.cwd().openFile(io, "/dev/kmsg", .{ .mode = .write_only });
     defer log.close(io);
     var buf: [192]u8 = undefined;
@@ -131,7 +137,7 @@ fn metrics(io: std.Io, pipe: i32, started: std.Io.Timestamp) !void {
                 if (!std.mem.startsWith(u8, line, "tree ")) return error.BadPrelude;
                 const more = std.mem.eql(u8, line, "tree waiting for edit\n") or std.mem.eql(u8, line, "tree waiting for cache edit\n");
                 try log.writeStreamingAll(io, line);
-                if (!more) return;
+                if (!more and !(index == 1 and (mode == .NET or mode == .LOC))) return;
             }
             break;
         } else return error.LineTooLong;

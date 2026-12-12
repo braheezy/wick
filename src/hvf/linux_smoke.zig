@@ -3,7 +3,9 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
-    if (@import("options").tree and args.len == expected + 2) {
+    if (net_enabled and args.len == expected + 1 and std.mem.eql(u8, args[expected], "loopback")) {
+        trial.loopback = true;
+    } else if (@import("options").tree and args.len == expected + 2) {
         trial.spin = try std.fmt.parseInt(u12, args[expected], 10);
         trial.trace = try std.fmt.parseInt(u1, args[expected + 1], 10) == 1;
     } else if (args.len != expected) {
@@ -89,6 +91,7 @@ fn syncDisk(disk: []u8) !void {
 }
 
 const Trial = struct {
+    loopback: bool = false,
     source: ?[]const u8 = null,
     spin: u12 = @import("options").tree_spin,
     trace: bool = @import("options").tree_handoff,
@@ -114,12 +117,15 @@ fn bootOnce(
 
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
     if (block_enabled) device.sync = syncDisk;
+    var peer = Echo.Peer{};
     var devices = Devices{
+        .net = Net.init(ram, ram_base, Echo.mac, .{ .context = &peer, .exchange = Echo.Peer.exchange }),
         .trial = trial,
         .fs = Fs.init(ram, ram_base),
         .block = &device,
         .control = Control.init(ram, ram_base, if (iteration == 0) '1' else '2'),
     };
+    defer devices.net.disconnect();
     if (root) |dir| devices.fs.backend = dir.backend();
     var server: @import("wick") = undefined;
     if (wick_enabled) {
@@ -130,6 +136,8 @@ fn bootOnce(
         server.source = trial.source;
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;
+        server.network = net_enabled;
+        server.loopback = trial.loopback;
         server.restarted = iteration != 0;
         server.edit = cache_enabled and @import("options").tree_watch;
         devices.control.handler = .{ .context = &server, .exchange = @import("wick").exchange };
@@ -145,6 +153,14 @@ fn bootOnce(
     try check("hv_vm_destroy", hvf.hv_vm_destroy());
     try releaseRam(ram);
     const verified = try result;
+    if (net_enabled) {
+        const net = &devices.net;
+        std.log.info("net udp={d} tx={d} rx={d} drops={d} kicks={d} copied={d} irq={d} ipv6={d}", .{
+            peer.replies, net.sent, net.received, net.dropped, net.kicks, net.copied, net.assertions, peer.ipv6,
+        });
+        const expected: usize = if (trial.loopback) 0 else Echo.rounds;
+        if (peer.replies != expected) return error.UnexpectedNetworkTraffic;
+    }
     if (cache_enabled) {
         if (!verified or device.flush_count == 0) return error.CacheNotFlushed;
         std.log.info("cache boot={d} flushes={d}", .{ iteration + 1, device.flush_count });
@@ -161,7 +177,11 @@ const wick_enabled = @import("options").wick;
 const cache_enabled = @import("options").cache;
 const block_enabled = @import("options").block;
 const Control = @import("wisp").control.Device;
+const Echo = @import("wick").echo;
+const Net = @import("wisp").net.Device;
+const net_enabled = @import("options").network;
 const Devices = struct {
+    net: Net,
     trial: Trial,
     fs: Fs,
     block: *Block,
@@ -390,6 +410,8 @@ fn run(
                 } else if (ipa >= 0x0a002000 and ipa < 0x0a002200) {
                     const offset: u32 = @intCast(ipa - 0x0a002000);
                     try deviceAccess(fs_worker, vcpu, syndrome, offset, 36);
+                } else if (ipa >= 0x0a003000 and ipa < 0x0a003200) {
+                    try deviceAccess(&devices.net, vcpu, syndrome, @intCast(ipa - 0x0a003000), 37);
                 } else {
                     try console.mmio(io, vcpu, syndrome, ipa);
                 }
@@ -437,9 +459,15 @@ fn deviceAccess(
     spi: u32,
 ) !void {
     if (syndrome & (1 << 24) == 0) return error.MissingDataAbortSyndrome;
-    const enabled = if (spi == 36) fs_enabled else block_enabled or (wick_enabled and spi == 35);
+    const enabled = switch (spi) {
+        34 => block_enabled,
+        35 => block_enabled or wick_enabled,
+        36 => fs_enabled,
+        37 => net_enabled,
+        else => unreachable,
+    };
     const width = (syndrome >> 22) & 3;
-    const byte_read = spi == 36 and offset >= 0x100 and width == 0 and syndrome & 64 == 0;
+    const byte_read = (spi == 36 or spi == 37) and offset >= 0x100 and width == 0 and syndrome & 64 == 0;
     if (!byte_read and (width != 2 or offset % 4 != 0)) return error.InvalidDeviceAccess;
     const backend = switch (@TypeOf(device)) {
         *Worker, *FsWorker => device.device,

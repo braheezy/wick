@@ -12,7 +12,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             const mode = std.meta.stringToEnum(@import("protocol.zig").Mode, arg) orelse return 120;
             trySource(io) catch return 124;
             if (@import("options").cache) {
-                output = @import("cache.zig").run(io, mode) catch |err| {
+                const result = if (mode == .NET or mode == .LOC)
+                    @import("network.zig").concurrent(io, mode)
+                else
+                    @import("cache.zig").run(io, mode);
+                output = result catch |err| {
                     var buf: [96]u8 = undefined;
                     const message = std.fmt.bufPrint(&buf, "tree cache error {s}\n", .{@errorName(err)}) catch return 122;
                     _ = linux.write(1, message.ptr, message.len);
@@ -20,6 +24,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 };
             } else checkSource(io) catch return 124;
         } else {
+            if (@import("options").network) @import("network.zig").isolated() catch return 118;
             for ([_][]const u8{ "/src", "/cache" }) |path| {
                 const dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return 123;
                 defer dir.close(io);
