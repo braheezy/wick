@@ -27,11 +27,13 @@ pub const input_max = 4096;
 pub const Device = struct {
     transport: mmio.Transport,
     initialized: bool = false,
+    plus: bool = false,
     did_read: bool = false,
     backend: ?Backend = null,
 
     pub const Backend = struct {
         context: *anyopaque,
+        plus: bool = false,
         request: *const fn (*anyopaque, Input, []const u8, *Reply) void,
         reset: *const fn (*anyopaque) void,
     };
@@ -62,6 +64,7 @@ pub const Device = struct {
         const notified = try self.transport.write(register, value);
         if (register == .status and value == 0) {
             self.initialized = false;
+            self.plus = false;
             self.did_read = false;
         }
         const index = notified orelse return;
@@ -125,8 +128,16 @@ pub const Device = struct {
         const out = Output{ .len = reply.len, .unique = header.unique, .@"error" = reply.status };
         @memcpy(reply.bytes[0..@sizeOf(Output)], std.mem.asBytes(&out));
         if (reply.status == 0) {
-            if (header.opcode == abi.FUSE_INIT) self.initialized = true;
-            if (header.opcode == abi.FUSE_DESTROY) self.initialized = false;
+            if (header.opcode == abi.FUSE_INIT) {
+                const flags = @sizeOf(Output) + @offsetOf(abi.fuse_init_out, "flags");
+                const accepted = std.mem.readInt(u32, reply.bytes[flags..][0..4], .little);
+                self.plus = accepted & abi.FUSE_DO_READDIRPLUS != 0;
+                self.initialized = true;
+            }
+            if (header.opcode == abi.FUSE_DESTROY) {
+                self.initialized = false;
+                self.plus = false;
+            }
             if (header.opcode == abi.FUSE_READ) self.did_read = true;
         }
         return reply.len;
@@ -138,9 +149,19 @@ pub const Device = struct {
             if (body.len != @sizeOf(abi.fuse_init_in)) return reply.fail(.INVAL);
             const request = decode(abi.fuse_init_in, body);
             if (request.major != 7 or request.minor < 31) return reply.fail(.PROTO);
-            return reply.put(abi.fuse_init_out{ .major = 7, .minor = 31, .max_write = 4096 });
+            const supported: u32 = if (self.backend != null and self.backend.?.plus)
+                abi.FUSE_DO_READDIRPLUS
+            else
+                0;
+            return reply.put(abi.fuse_init_out{
+                .major = 7,
+                .minor = 31,
+                .max_write = 4096,
+                .flags = request.flags & supported,
+            });
         }
         if (!self.initialized) return reply.fail(.PROTO);
+        if (header.opcode == abi.FUSE_READDIRPLUS and !self.plus) return reply.fail(.NOSYS);
         if (self.backend) |backend| {
             if (header.opcode == abi.FUSE_DESTROY) {
                 if (body.len != 0) return reply.fail(.INVAL);

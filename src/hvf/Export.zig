@@ -9,11 +9,15 @@ const abi = fs.abi;
 const Reply = fs.Reply;
 const max_nodes = 128;
 const max_dirs = 8;
+// Leave two full sets of directory handles worth of slots for demand lookups.
+const cache_limit = max_nodes - 2 * max_dirs;
 const confined: u32 = sdk.O_RESOLVE_BENEATH | sdk.O_NOFOLLOW_ANY |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 
 comptime {
     std.debug.assert(@sizeOf(abi.fuse_dirent) == 24);
+    std.debug.assert(@offsetOf(abi.fuse_direntplus, "dirent") == 128);
+    std.debug.assert(@sizeOf(abi.fuse_direntplus) == 152);
     std.debug.assert(@offsetOf(abi.fuse_dirent, "namelen") == 16);
     std.debug.assert(@sizeOf(abi.fuse_forget_one) == 16);
 }
@@ -53,9 +57,15 @@ live: usize = 1,
 peak: usize = 1,
 counts: [64]u64 = @splat(0),
 attr_ns: u32 = 0,
+entry_ns: u32 = 0,
+plus: bool = false,
+prefetched: u64 = 0,
 
 pub fn report(self: *const Export, visits: u64) void {
     const ops = self.counts;
+    std.log.info("tree entry_ns={d} readdirplus={d} prefetched={d}", .{
+        self.entry_ns, ops[abi.FUSE_READDIRPLUS], self.prefetched,
+    });
     var total: u64 = 0;
     for (ops) |count| total += count;
     std.log.info("tree backend_ops={d} ops_per_file={d}.{d:0>2} peak_nodes={d}/{d} attr_ns={d}", .{
@@ -86,7 +96,7 @@ pub fn open(self: *Export, path: [:0]const u8) !void {
 }
 
 pub fn backend(self: *Export) fs.Device.Backend {
-    return .{ .context = self, .request = request, .reset = reset };
+    return .{ .context = self, .plus = self.plus, .request = request, .reset = reset };
 }
 
 pub fn deinit(self: *Export) void {
@@ -165,10 +175,12 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             node.opens += 1;
             reply.put(abi.fuse_open_out{ .fh = node.id, .open_flags = abi.FOPEN_DIRECT_IO });
         },
-        abi.FUSE_READ, abi.FUSE_READDIR => {
+        abi.FUSE_READ, abi.FUSE_READDIR, abi.FUSE_READDIRPLUS => {
             if (body.len != @sizeOf(abi.fuse_read_in)) return reply.fail(.INVAL);
             const read = fs.decode(abi.fuse_read_in, body);
-            if (header.opcode == abi.FUSE_READDIR) return self.list(node, read, reply);
+            if (header.opcode != abi.FUSE_READ) {
+                return self.list(node, read, reply, header.opcode == abi.FUSE_READDIRPLUS);
+            }
             if (node.directory or node.opens == 0 or read.fh != node.id) return reply.fail(.BADF);
             if (read.offset > std.math.maxInt(i64)) return reply.fail(.INVAL);
             const size = @min(read.size, reply.capacity, Reply.payload_max);
@@ -198,20 +210,33 @@ fn lookup(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
     if (reply.capacity < @sizeOf(abi.fuse_entry_out)) return reply.fail(.INVAL);
     if (body.len < 2 or body[body.len - 1] != 0) return reply.fail(.INVAL);
     const name = body[0 .. body.len - 1];
-    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return reply.fail(.INVAL);
-    if (std.mem.indexOfAny(u8, name, "/\x00") != null) return reply.fail(.INVAL);
+    const entry = self.resolve(parent, name, false) catch |err| return reply.fail(switch (err) {
+        error.INVAL => .INVAL,
+        error.NAMETOOLONG => .NAMETOOLONG,
+        error.NOENT => .NOENT,
+        error.IO => .IO,
+        error.ACCES => .ACCES,
+        error.OVERFLOW => .OVERFLOW,
+        error.MFILE => .MFILE,
+    });
+    reply.put(entry);
+}
+
+fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.fuse_entry_out {
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.INVAL;
+    if (std.mem.indexOfAny(u8, name, "/\x00") != null) return error.INVAL;
     var path: [1024]u8 = undefined;
     const separator: []const u8 = if (parent.len == 0) "" else "/";
     const relative = std.fmt.bufPrintSentinel(&path, "{s}{s}{s}", .{
         parent.path[0..parent.len], separator, name,
-    }, 0) catch return reply.fail(.NAMETOOLONG);
+    }, 0) catch return error.NAMETOOLONG;
     const fd = c.openat(self.nodes[0].fd, relative.ptr, @bitCast(confined));
-    if (fd < 0) return reply.fail(.NOENT);
+    if (fd < 0) return error.NOENT;
     var keep = false;
     defer if (!keep) close(fd);
     var stat: c.Stat = undefined;
-    if (c.fstat(fd, &stat) != 0) return reply.fail(.IO);
-    if (!c.S.ISDIR(stat.mode) and !c.S.ISREG(stat.mode)) return reply.fail(.ACCES);
+    if (c.fstat(fd, &stat) != 0) return error.IO;
+    if (!c.S.ISDIR(stat.mode) and !c.S.ISREG(stat.mode)) return error.ACCES;
 
     var free: ?*Node = null;
     for (self.nodes[1..]) |*node| {
@@ -221,18 +246,20 @@ fn lookup(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
         }
         if (!std.mem.eql(u8, node.path[0..node.len], relative)) continue;
         var previous: c.Stat = undefined;
-        if (c.fstat(node.fd, &previous) != 0) return reply.fail(.IO);
+        if (c.fstat(node.fd, &previous) != 0) return error.IO;
         if (stat.dev != previous.dev or stat.ino != previous.ino) continue;
-        if (node.lookups == std.math.maxInt(u64)) return reply.fail(.OVERFLOW);
+        if (node.lookups == std.math.maxInt(u64)) return error.OVERFLOW;
         node.lookups += 1;
-        return reply.put(abi.fuse_entry_out{
+        return .{
             .nodeid = node.id,
+            .entry_valid_nsec = if (self.live <= cache_limit) self.entry_ns else 0,
             .attr_valid_nsec = self.attr_ns,
             .attr = attr(node.id, stat),
-        });
+        };
     }
-    const node = free orelse return reply.fail(.MFILE);
-    if (self.next_id == std.math.maxInt(u64)) return reply.fail(.OVERFLOW);
+    if (prefetch and self.live >= cache_limit) return error.MFILE;
+    const node = free orelse return error.MFILE;
+    if (self.next_id == std.math.maxInt(u64)) return error.OVERFLOW;
     node.* = .{
         .fd = fd,
         .len = relative.len,
@@ -246,11 +273,12 @@ fn lookup(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
     self.next_id += 1;
     self.live += 1;
     self.peak = @max(self.peak, self.live);
-    reply.put(abi.fuse_entry_out{
+    return .{
         .nodeid = node.id,
+        .entry_valid_nsec = if (self.live <= cache_limit) self.entry_ns else 0,
         .attr_valid_nsec = self.attr_ns,
         .attr = attr(node.id, stat),
-    });
+    };
 }
 
 fn sameFile(first: c_int, second: c_int) bool {
@@ -303,7 +331,7 @@ fn release(self: *Export, node: *Node, opcode: u32, body: []const u8, reply: *Re
     if (node.fd < 0) self.live -= 1;
 }
 
-fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply) void {
+fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply, plus: bool) void {
     const scan = self.getScan(node, read.fh) orelse return reply.fail(.BADF);
     const stream = scan.stream.?;
     if (read.offset == 0 and scan.offset != 0) {
@@ -321,7 +349,8 @@ fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply) void 
             break;
         };
         const name = item.name[0..item.namlen];
-        const prefix = @sizeOf(abi.fuse_dirent);
+        const metadata: usize = if (plus) @sizeOf(abi.fuse_entry_out) else 0;
+        const prefix = metadata + @sizeOf(abi.fuse_dirent);
         const size = std.mem.alignForward(usize, prefix + name.len, 8);
         if (size > bytes.len - used) {
             scan.pending = item;
@@ -337,7 +366,18 @@ fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply) void 
             .type = item.type,
         };
         const dest = bytes[used..][0..size];
-        @memcpy(dest[0..prefix], std.mem.asBytes(&dirent));
+        // Linux v6.8 fs/fuse/readdir.c fuse_direntplus_link ignores zero nodeid.
+        // Check capacity before taking a reference. On pressure or a failed
+        // lookup, still return the name without granting an inode reference.
+        if (plus) {
+            var entry = abi.fuse_entry_out{};
+            if (item.type == c.DT.DIR or item.type == c.DT.REG) {
+                entry = self.resolve(node, name, true) catch .{};
+                if (entry.nodeid != 0) self.prefetched +|= 1;
+            }
+            @memcpy(dest[0..metadata], std.mem.asBytes(&entry));
+        }
+        @memcpy(dest[metadata..prefix], std.mem.asBytes(&dirent));
         @memcpy(dest[prefix..][0..name.len], name);
         @memset(dest[prefix + name.len ..], 0);
         used += size;
@@ -452,7 +492,7 @@ test "bounded directory streams paginate without skipping entries and reject wri
     for (0..8) |_| {
         reply.len = 16;
         reply.status = 0;
-        share.list(root, read, &reply);
+        share.list(root, read, &reply, false);
         try std.testing.expectEqual(@as(i32, 0), reply.status);
         if (reply.len == 16) break;
         try std.testing.expectEqual(@as(u32, 48), reply.len);
@@ -468,4 +508,110 @@ test "bounded directory streams paginate without skipping entries and reject wri
     reset(&share);
     for (share.scans) |scan| try std.testing.expect(scan.stream == null);
     try std.testing.expectEqual(@as(u32, 0), root.opens);
+}
+
+test "READDIRPLUS requires both driver and backend support and a complete INIT" {
+    var share = Export{ .plus = true };
+    var ram: [104]u8 = @splat(0);
+    var device = fs.Device.init(&ram, 0);
+    device.backend = share.backend();
+    ram[0] = 104;
+    ram[4] = 26;
+    ram[40] = 7;
+    ram[44] = 39;
+    var reply = Reply{};
+    try std.testing.expectEqual(@as(u32, 80), device.process(1, &ram, 80, &reply));
+    try std.testing.expect(!device.plus);
+    var request_bytes: [40]u8 = @splat(0);
+    request_bytes[0] = 40;
+    request_bytes[4] = 44;
+    try std.testing.expectEqual(@as(u32, 16), device.process(1, &request_bytes, 16, &reply));
+    try std.testing.expectEqual(@as(i32, -38), reply.status);
+    request_bytes[4] = 38;
+    try std.testing.expectEqual(@as(u32, 16), device.process(1, &request_bytes, 16, &reply));
+    ram[53] = 0x60;
+    try std.testing.expectEqual(@as(u32, 0), device.process(1, &ram, 79, &reply));
+    try std.testing.expect(!device.plus);
+    try std.testing.expectEqual(@as(u32, 80), device.process(1, &ram, 80, &reply));
+    try std.testing.expect(device.plus);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0x20, 0, 0 }, reply.bytes[28..32]);
+}
+
+test "plus pagination acquires only emitted references and skips symlink metadata" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "abc" });
+    try tmp.dir.symLink(io, "file", "link", .{});
+    var share = Export{ .plus = true };
+    try share.open(path);
+    defer share.deinit();
+    const root = &share.nodes[0];
+    var reply = Reply{};
+    share.openDir(root, &reply);
+    var read = abi.fuse_read_in{ .fh = 1, .size = 160 };
+    var file_id: u64 = 0;
+    var link_seen = false;
+    for (0..8) |_| {
+        const before = share.prefetched;
+        reply.len = 16;
+        reply.capacity = 159;
+        share.list(root, read, &reply, true);
+        try std.testing.expectEqual(before, share.prefetched);
+        if (reply.status == 0) break;
+        try std.testing.expectEqual(@as(i32, -22), reply.status);
+        reply.capacity = 160;
+        reply.status = 0;
+        share.list(root, read, &reply, true);
+        try std.testing.expectEqual(@as(u32, 176), reply.len);
+        const bytes = reply.payload();
+        const id = std.mem.readInt(u64, bytes[0..8], .little);
+        read.offset = std.mem.readInt(u64, bytes[136..144], .little);
+        const len = std.mem.readInt(u32, bytes[144..148], .little);
+        const name = bytes[152..][0..len];
+        if (std.mem.eql(u8, name, "file")) {
+            file_id = id;
+            try std.testing.expectEqual(@as(u64, 3), std.mem.readInt(u64, bytes[48..56], .little));
+        } else {
+            try std.testing.expectEqual(@as(u64, 0), id);
+            if (std.mem.eql(u8, name, "link")) link_seen = true;
+        }
+    } else return error.MissingEndOfDirectory;
+    try std.testing.expect(link_seen);
+    try std.testing.expect(file_id > 1);
+    try std.testing.expectEqual(@as(u64, 1), share.prefetched);
+    try std.testing.expectEqual(@as(usize, 2), share.live);
+    share.forget(file_id, 1);
+    try std.testing.expectEqual(@as(usize, 1), share.live);
+}
+
+test "speculative lookups stop at the reserve and refresh existing references" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var share = Export{ .plus = true, .entry_ns = std.time.ns_per_ms };
+    try share.open(path);
+    defer share.deinit();
+    const root = &share.nodes[0];
+    for (1..cache_limit) |i| {
+        var buf: [16]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+        const entry = try share.resolve(root, name, true);
+        try std.testing.expectEqual(@as(u32, std.time.ns_per_ms), entry.entry_valid_nsec);
+    }
+    const refresh = try share.resolve(root, "1", true);
+    try std.testing.expectEqual(@as(u64, 2), share.find(refresh.nodeid).?.lookups);
+    try tmp.dir.writeFile(io, .{ .sub_path = "extra", .data = "" });
+    try std.testing.expectError(error.MFILE, share.resolve(root, "extra", true));
+    try std.testing.expectEqual(cache_limit, share.live);
+    const demand = try share.resolve(root, "extra", false);
+    try std.testing.expectEqual(@as(u32, 0), demand.entry_valid_nsec);
+    try std.testing.expectEqual(cache_limit + 1, share.live);
+    reset(&share);
+    try std.testing.expectEqual(@as(usize, 1), share.live);
 }

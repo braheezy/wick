@@ -132,6 +132,8 @@ test "walk verifies the full fixture and detects same-length edits" {
 pub fn watch(io: Io, path: []const u8, out: Io.File) !void {
     const root = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer root.close(io);
+    // Exercise negotiated directory metadata before observing host changes.
+    try walk(io, path);
     const name = "pkg0/mod0.zig";
     const pinned = try root.openFile(io, name, .{ .follow_symlinks = false });
     defer pinned.close(io);

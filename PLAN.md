@@ -126,3 +126,20 @@ Signals count submissions to the worker, including mount and teardown. They do n
 **Live edits** passed for both modes using a fresh disposable tree each time. Add `-Dtree-watch=true` to run the edit probe instead of timings. When the guest prints `tree waiting for edit`, overwrite `pkg0/mod0.zig` in place with `edited` and LF. At `tree waiting for replacement`, atomically rename a new file containing `replacement` and LF over it. The guest polls with a bounded retry count and checks the new size and contents plus the original descriptor's contents. This tests eventual visibility, without establishing watcher support or a maximum visibility delay.
 
 **Open comparison.** Colima 0.10.3 with VZ, VirtioFS, one vCPU and 0.25 GiB failed during Lima startup because the sandbox denied boot-session ID access. Run `tree-linux run /path/to/tree` inside the VM on the same read-only export with the binary outside the tree. Record the guest kernel, mount and cache settings, and memory before comparing. Use `tree-linux watch /path/to/tree` on a separate disposable copy for the edit probe.
+
+### 5f. Return metadata with directory listings
+
+Use the 5e tree command with `-Dtree-attrs=true`. Independently toggle `-Dtree-plus=true` for FUSE READDIRPLUS and `-Dtree-entries=true` for 1 ms positive name validity. Both switches default off and require tree mode. The name trial can keep an old mapping visible briefly after replacement. Keep it separate from attribute validity, which controls inode metadata.
+
+The guest and host must both accept FUSE_DO_READDIRPLUS on INIT. Each complete record contains a 128-byte entry, 24-byte directory header and name padded to an eight-byte boundary. The worker uses the same confined path resolution as LOOKUP. Each positive entry acquires one lookup reference. Dot entries, symlinks and failed lookups return names with zero node IDs. The backend stops adding speculative nodes at 112 of 128 slots, leaving 16 available for ordinary requests. See [Linux v6.8 fuse.h](https://github.com/torvalds/linux/blob/v6.8/include/uapi/linux/fuse.h) and [fuse_direntplus_link](https://github.com/torvalds/linux/blob/v6.8/fs/fuse/readdir.c).
+
+**Results.** Same 96-file workload and guest configuration as 5e, with 1 ms attributes in every case. Three rounds each ran the four cases in table order. Each column reports the median across those three boots. LOOKUP and worker signal counts cover the first walk, ten warm walks and mount lifecycle. First-walk numbers do not imply cold host caches.
+
+| Directory mode | Name validity | First (ms) | Warm (ms) | LOOKUP | Worker signals | Peak nodes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| READDIR | 0 | 13.48 | 12.88 | 2,200 | 8,065 | 4 |
+| READDIRPLUS | 0 | 16.56 | 14.57 | 2,200 | 9,245 | 14 |
+| READDIR | 1 ms | 10.44 | 8.86 | 1,144 | 4,758 | 105 |
+| READDIRPLUS | 1 ms | 6.12 | 5.61 | 59 | 3,667 | 105 |
+
+Each READDIRPLUS run returned 1,144 positive entries in 198 directory requests. With zero name validity, LOOKUP traffic stayed constant and the guest sent additional FORGET requests. With 1 ms name validity, batching reduced warm time by 37% relative to ordinary listings with the same validity. The combined reduction from the attribute-only baseline was 56%. These results cover a small sequential tree. Before enabling caching by default, exercise trees larger than the node budget, concurrent walks, repeated replacements, deletes and stale handle recovery. The external Colima comparison remains open.

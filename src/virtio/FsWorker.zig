@@ -77,6 +77,7 @@ pub fn write(self: *Worker, register: mmio.Register, value: u32) !void {
     const notified = try self.device.transport.write(register, value);
     if (register == .status and value == 0) {
         self.device.initialized = false;
+        self.device.plus = false;
         self.device.did_read = false;
         if (self.device.backend != null) {
             self.resetting = true;

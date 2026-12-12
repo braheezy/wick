@@ -21,6 +21,8 @@ pub fn main(init: std.process.Init) !void {
         if (root) |dir| {
             dir.* = .{};
             if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
+            if (@import("options").tree_entries) dir.entry_ns = std.time.ns_per_ms;
+            dir.plus = @import("options").tree_plus;
             try dir.open(args[1]);
         }
         defer if (root) |dir| dir.deinit();

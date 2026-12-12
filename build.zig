@@ -191,6 +191,13 @@ pub fn build(b: *std.Build) void {
     const attrs = b.option(bool, "tree-attrs", "Trial 1 ms attribute validity during tree walks");
     const watch = b.option(bool, "tree-watch", "Verify live edits") orelse false;
     if (watch and !tree) linux_smoke.dependOn(&b.addFail("tree-watch requires -Dtree=true").step);
+    const plus = b.option(bool, "tree-plus", "Request READDIRPLUS during tree walks") orelse false;
+    const entries = b.option(bool, "tree-entries", "Trial 1 ms name validity") orelse false;
+    if (!tree and (plus or entries)) {
+        linux_smoke.dependOn(&b.addFail("Directory trials require -Dtree=true").step);
+    }
+    options.addOption(bool, "tree_plus", plus);
+    options.addOption(bool, "tree_entries", entries);
     options.addOption(bool, "tree_watch", watch);
     options.addOption(bool, "tree_attrs", tree and (attrs orelse false));
     options.addOption(bool, "tree", tree);
