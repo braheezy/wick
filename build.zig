@@ -437,6 +437,7 @@ pub fn build(b: *std.Build) void {
         bulk_bench.dependOn(&b.addFail(message).step);
     }
 
+    const schedule_timing = b.step("schedule-bench", "Compare Wick scheduler readiness policies");
     const schedule = b.step("schedule-test", "Drive independent jobs in a warm Wick guest");
     const pairs = b.option(bool, "socket-pairs", "Supply preconnected Unix clients") orelse false;
     if (seed != null and root == null and tree and replay and !wick and !balloon and
@@ -451,9 +452,20 @@ pub fn build(b: *std.Build) void {
         schedule_run.addPassthruArgs();
         schedule_run.stdio = .inherit;
         schedule.dependOn(&schedule_run.step);
+        const schedule_compare = b.addSystemCommand(&.{ "python3", "-B" });
+        schedule_compare.addFileArg(b.path("wick/schedule_bench.py"));
+        schedule_compare.addFileArg(signed_linux);
+        schedule_compare.addArg(seed.?);
+        schedule_compare.addArg(if (pairs) "connected" else "named");
+        schedule_compare.addArg(if (network) "mixed" else "source");
+        schedule_compare.addArg(b.fmt("{d}", .{rounds}));
+        schedule_compare.addPassthruArgs();
+        schedule_compare.stdio = .inherit;
+        schedule_timing.dependOn(&schedule_compare.step);
     } else {
         const msg = "schedule-test needs wick-cache, wick-replay and tree without fs-root or balloon";
         schedule.dependOn(&b.addFail(msg).step);
+        schedule_timing.dependOn(&b.addFail(msg).step);
     }
 
     const tree_bench = b.step("tree-bench", "Compare parked and polling VirtioFS workers");

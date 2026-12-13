@@ -86,7 +86,15 @@ fn work(self: *Session) void {
 }
 
 fn process(self: *Session) !usize {
-    if (self.bulk) |bulk| return bulk.step(self.io, self.server, &self.response);
+    if (self.bulk) |bulk| {
+        if (bulk.scheduler) |scheduler| {
+            if (bulk.receiver.used != 0) {
+                const elapsed = scheduler.submitted.durationTo(std.Io.Clock.awake.now(self.io));
+                scheduler.handoff_ns += elapsed.toNanoseconds();
+            }
+        }
+        return bulk.step(self.io, self.server, &self.response);
+    }
     for (0..self.count) |index| {
         const line = self.frames[index][0..self.lengths[index]];
         if (self.overlap) |*jobs| return jobs.step(self.io, self.server, line, &self.response);
@@ -241,6 +249,7 @@ fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
         bulk.published = std.Io.Clock.awake.now(self.io);
     }
     self.phase = .pending;
+    if (bulk.scheduler) |scheduler| scheduler.submitted = std.Io.Clock.awake.now(self.io);
     self.submit.set(self.io);
 }
 

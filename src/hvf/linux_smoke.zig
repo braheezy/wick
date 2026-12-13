@@ -5,12 +5,14 @@ pub fn main(init: std.process.Init) !void {
     var trial = Trial{};
     var inputs = @import("wick").Inputs{};
     defer inputs.deinit();
-    const scheduled = args.len == expected + 1 and
-        std.mem.startsWith(u8, args[expected], "scheduled=");
+    const argument = if (args.len == expected + 1) args[expected] else "";
+    const name = std.mem.sliceTo(argument, '=');
+    trial.measure = std.meta.stringToEnum(@import("wick").Scheduler.Readiness, name);
+    const scheduled = trial.measure != null or std.mem.startsWith(u8, argument, "scheduled=");
     const inherited = args.len == expected + 1 and
         std.mem.startsWith(u8, args[expected], "clients=");
-    if (inherited or scheduled) {
-        const prefix: usize = if (scheduled) "scheduled=".len else "clients=".len;
+    if (inherited or (scheduled and argument.len > name.len)) {
+        const prefix = name.len + 1;
         try inputs.parse(args[expected][prefix..]);
         trial.inputs = &inputs;
     }
@@ -134,7 +136,7 @@ pub fn main(init: std.process.Init) !void {
         } else |err| if (err != error.ControlReset) return err;
         std.log.info("Wick active control reset verified", .{});
     }
-    const boots: usize = if (trial.policy == .scheduled) 1 else 2;
+    const boots: usize = if (trial.policy == .scheduled and trial.measure == null) 1 else 2;
     for (0..boots) |iteration| {
         const flags = hvf.PROT_READ | hvf.PROT_WRITE;
         const mapped = hvf.mmap(null, size, flags, hvf.MAP_SHARED, fd, 0);
@@ -171,6 +173,7 @@ fn syncDisk(disk: []u8) !void {
 }
 
 const Trial = struct {
+    measure: ?@import("wick").Scheduler.Readiness = null,
     persistent: bool = false,
     inputs: ?*@import("wick").Inputs = null,
     policy: @import("wick").Bulk.Policy = .baseline,
@@ -257,7 +260,7 @@ fn bootGuest(
     else
         null;
     defer if (scheduler) |s| std.heap.page_allocator.destroy(s);
-    if (scheduler) |s| s.* = .{};
+    if (scheduler) |s| s.* = .{ .readiness = trial.measure orelse .bounded };
     var bulk: @import("wick").Bulk = undefined;
     var server: @import("wick") = undefined;
     if (wick_enabled) {

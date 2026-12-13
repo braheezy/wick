@@ -30,7 +30,8 @@ def headers(sock, status):
         if not chunk or len(raw) >= 2048:
             raise RuntimeError(f"bad HTTP response: {raw[:100]}")
         raw.extend(chunk)
-    if not raw.startswith(f"HTTP/1.1 {status} ".encode()):
+    codes = status if isinstance(status, tuple) else (status,)
+    if not any(raw.startswith(f"HTTP/1.1 {code} ".encode()) for code in codes):
         raise RuntimeError(f"expected HTTP {status}, got {raw[:100]}")
 
 
@@ -52,7 +53,7 @@ def receive(sock, output):
         output = output[n:]
 
 
-def exercise(connect, root, mixed, expected, reset=False):
+def exercise(connect, root, mixed, expected, reset=False, scheduled=False):
     def post(path, payload=b""):
         upgrade = "Connection: Upgrade\r\nUpgrade: tcp\r\n" if "/attach?" in path else ""
         request = (f"POST /v1.52/containers/{path} HTTP/1.1\r\nHost: localhost\r\n"
@@ -93,7 +94,8 @@ def exercise(connect, root, mixed, expected, reset=False):
         # Leave the next batch undrained. The server must still read kill.
         path = f"{victim:064d}/kill?signal=KILL"
         headers(post(f"{99:064d}/kill"), 404)
-        headers(post(f"{peer:064d}/kill"), 409)
+        if not scheduled:
+            headers(post(f"{peer:064d}/kill"), 409)
         headers(post(f"{victim:064d}/kill?signal=STOP"), 400)
         if victim == 4:
             jobs[victim][0].close()
@@ -113,15 +115,39 @@ def exercise(connect, root, mixed, expected, reset=False):
         done = time.monotonic_ns()
         # Race a request against the producer's final wait. Completion
         # owns the generation once the short tail is delivered.
-        late = post(f"{peer:064d}/kill")
+        if not scheduled:
+            late = post(f"{peer:064d}/kill")
         if stream.recv(1) or output != expected:
             raise RuntimeError("corrupt attach stream")
         waited(waiter, 7)
         # The accepted generation has been auto-removed. A queued duplicate
         # must not cancel its successor.
-        headers(duplicate, 404)
-        headers(late, 404)
+        headers(duplicate, (404, 409) if scheduled else 404)
+        if not scheduled:
+            headers(late, 404)
         samples.append(((end - before) / 1000, (len(output) - prefix) * 1e9 / (done - end) / 2**20))
+
+    if scheduled:
+        partial = connect()
+        partial.sendall(b"GET /v1.52/_pi")
+        final = [start(5), start(6)]
+        outputs = [bytearray(len(expected)) for _ in final]
+        began = time.monotonic_ns()
+        for offset in range(0, len(expected), 16384):
+            for (stream, _), output in zip(final, outputs):
+                receive(stream, memoryview(output)[offset:offset + 16384])
+        rate = 2 * len(expected) * 1e9 / (time.monotonic_ns() - began) / 2**20
+        for (stream, waiter), output in zip(final, outputs):
+            if stream.recv(1) or output != expected:
+                raise RuntimeError("bad concurrent output")
+            waited(waiter, 7)
+        partial.sendall(b"ng HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        headers(partial, 200)
+        shutdown = connect()
+        shutdown.sendall(b"POST /wick/shutdown HTTP/1.1\r\nHost: localhost\r\n"
+                         b"Content-Length: 0\r\n\r\n")
+        headers(shutdown, 204)
+        return samples, rate
 
     final = [start(5), start(6)]
     for stream, waiter in final:
@@ -132,12 +158,15 @@ def exercise(connect, root, mixed, expected, reset=False):
     return samples
 
 
-def run(probe, root, seed, kernel, mixed, inherited, recovery=False):
+def run(probe, root, seed, kernel, mixed, inherited, recovery=False, policy="clients"):
     expected = expected_stream()
-    count = 2 * (24 + 2 * 6) + (12 if recovery else 0)
+    scheduled = policy != "clients"
+    # Each scheduled boot uses 24 requests across two cancellations,
+    # eight requests for dual readers, one partial ping and one explicit shutdown.
+    count = 2 * (24 + 8 + 2) if scheduled else 72 + (12 if recovery else 0)
     with ExitStack() as stack:
         clients, servers = [], []
-        mode = "clients"
+        mode = policy
         if inherited:
             for _ in range(count):
                 client, server = socket.socketpair()
@@ -176,7 +205,7 @@ def run(probe, root, seed, kernel, mixed, inherited, recovery=False):
                     client.settimeout(10)
                     return client
 
-                trials.append(exercise(connect, root, mixed, expected, boot < 0))
+                trials.append(exercise(connect, root, mixed, expected, boot < 0, scheduled))
             if child.wait(timeout=15) or clients:
                 raise RuntimeError("unclean client shutdown")
         except BaseException:

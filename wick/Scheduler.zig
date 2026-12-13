@@ -67,6 +67,7 @@ const Job = struct {
     }
 };
 
+pub const Readiness = enum { @"poll-all", narrow, bounded };
 const clients_max = 12;
 clients: [clients_max]Client = @splat(.{}),
 jobs: [2]Job = .{ .{}, .{} },
@@ -76,6 +77,19 @@ cursor: usize = 0,
 shutdown: i32 = -1,
 opened: std.Io.Timestamp = .zero,
 closing: bool = false,
+readiness: Readiness = .bounded,
+skipped: u8 = 0,
+// A wide grant is issued only to a lone producer. A new peer may
+// start while its remaining batches await writable socket space.
+spill: [(wire.depth - 1) * wire.batch]u8 = undefined,
+spill_owner: u32 = 0,
+spill_offset: usize = 0,
+last_poll: std.Io.Timestamp = .zero,
+poll_ns: i96 = 0,
+drain_ns: i96 = 0,
+polls: u32 = 0,
+handoff_ns: i96 = 0,
+submitted: std.Io.Timestamp = .zero,
 network_started: usize = 0,
 network_finished: usize = 0,
 
@@ -126,9 +140,16 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
             Server.close(job.start);
             job.start = -1;
         },
-        .grant, .tail => {
+        .grant, .burst, .tail => {
             if (event.kind != .published or event.value != window.sequence)
                 return error.StalePublication;
+            if (cmd.op == .burst) {
+                std.debug.assert(self.spill_owner == 0);
+                @memcpy(&self.spill, payload[wire.batch..]);
+                self.spill_owner = cmd.id;
+                self.spill_offset = 0;
+                return window.load(payload[0..wire.batch], event.value);
+            }
             if (cmd.op == .grant) return window.load(payload[0..wire.batch], event.value);
             if (window.sequence != wire.batches or window.state != .ready) return error.BadTail;
             window.limit = 8 + wire.tail;
@@ -142,6 +163,7 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
             if (event.value != 7 and !(cmd.op == .kill and event.value == 137))
                 return error.ChildFailed;
             if (job.api.connected and event.value == 7) self.network_finished += 1;
+            if (self.spill_owner == cmd.id) self.spill_owner = 0;
             try job.complete(@intCast(event.value));
         },
         else => return error.UnexpectedEvent,
@@ -210,6 +232,13 @@ fn route(self: *Self, base: *Server, client: *Client, request: Request) !void {
             client.fd = -1;
             return;
         }
+        if (self.readiness != .@"poll-all" and post and std.mem.eql(u8, action, "/attach")) {
+            // Darwin sys/socket.h (macOS 27.2 SDK). Allow one complete
+            // framed ring grant before a slow reader applies backpressure.
+            const size: c_int = wire.depth * job.window.bytes.len;
+            if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_SNDBUF, &size, @sizeOf(c_int)) != 0)
+                return error.SocketOptionFailed;
+        }
         try api.handle(fd, request);
         if (api.attached == fd or api.waiting == fd) client.fd = -1;
         if (api.state == .exited and api.waiting >= 0) try api.replyWait();
@@ -252,7 +281,21 @@ fn listeners(base: *Server, out: []std.c.pollfd) []std.c.pollfd {
     return out[0..remaining.len];
 }
 
-// One receive per ready connection, one accept and one window per job
+fn drain(self: *Self, job: *Job) !void {
+    for (0..wire.depth) |_| {
+        try job.flush();
+        if (job.window.state != .ready or self.spill_owner == 0 or
+            self.spill_owner != job.generation) return;
+        const next = self.spill_offset + wire.batch;
+        _ = try job.window.credit(job.generation);
+        try job.window.load(self.spill[self.spill_offset..next], job.window.sequence);
+        self.spill_offset = next;
+        if (next == self.spill.len) self.spill_owner = 0;
+    }
+    unreachable;
+}
+
+// One receive per ready connection, one accept and one grant per job
 // per turn. Always observe the shutdown pipe before touching clients.
 fn service(self: *Self, io: std.Io, base: *Server, block: bool) !void {
     const Poll = std.c.pollfd;
@@ -267,16 +310,24 @@ fn service(self: *Self, io: std.Io, base: *Server, block: bool) !void {
         const fd = if (job.window.state == .buffered) job.api.attached else -1;
         fds[1 + clients_max + i] = .{ .fd = fd, .events = std.c.POLL.OUT };
     }
+    const start = std.Io.Clock.awake.now(io);
     const ready = std.c.poll(&fds, @intCast(fixed + incoming.len), if (block) 100 else 0);
     if (ready < 0) return error.PollFailed;
     if (fds[0].revents != 0) return error.Cancelled;
     const now = std.Io.Clock.awake.now(io);
+    self.last_poll = now;
+    self.skipped = 0;
+    if (!block) {
+        self.poll_ns += start.durationTo(now).toNanoseconds();
+        self.polls += 1;
+    }
     // Leave time to reap both jobs before the smoke probe's 120 s alarm.
     if (self.opened.durationTo(now).toMilliseconds() >= 90_000) self.closing = true;
     for (&self.jobs, 0..) |*job, i| {
         if (job.api.attached < 0 or fds[1 + clients_max + i].revents != 0)
-            try job.flush();
+            try self.drain(job);
     }
+    self.drain_ns += now.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
     if (self.closing) return;
     for (&self.clients, 0..) |*client, i| {
         if (client.fd < 0) continue;
@@ -335,7 +386,13 @@ fn choose(self: *Self) !?Command {
         if (job.window.state != .ready) continue;
         self.cursor = 1 - i;
         const seq = job.window.sequence;
-        if (seq < wire.batches) return try job.window.credit(job.generation);
+        if (seq < wire.batches) {
+            var cmd = try job.window.credit(job.generation);
+            if (self.readiness == .bounded and seq <= wire.batches - wire.depth and
+                self.jobs[1 - i].api.state != .running and self.spill_owner == 0)
+                cmd.op = .burst;
+            return cmd;
+        }
         return .{ .op = if (seq == wire.batches) .tail else .finish, .id = job.generation };
     }
     if (self.closing) {
@@ -351,17 +408,54 @@ fn choose(self: *Self) !?Command {
     return null;
 }
 
+// Only skip readiness scans for flowing streams. A stalled or detached
+// peer needs prompt cancellation even while the other producer makes progress.
+fn fastDrain(self: *Self, io: std.Io, id: u32) !bool {
+    if (self.readiness == .@"poll-all" or self.skipped >= 3) return false;
+    const job = try self.find(id);
+    if (job.api.attached < 0) return false;
+    const peer = &self.jobs[1 - id % 2];
+    if (peer.api.state == .running) {
+        if (peer.api.attached < 0 or peer.window.state != .ready) return false;
+    }
+    const now = std.Io.Clock.awake.now(io);
+    if (self.last_poll.durationTo(now).toNanoseconds() >= 150_000) return false;
+    try self.drain(job);
+    self.drain_ns += now.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+    if (job.window.state != .ready or job.api.attached < 0) return false;
+    self.skipped += 1;
+    return true;
+}
+
+fn report(self: *const Self, io: std.Io, bulk: *const Server.Bulk) void {
+    const cpu = bulk.cpu.durationTo(std.Io.Clock.cpu_process.now(io));
+    const fmt = "schedule polls={d} poll_ns={d} drain_ns={d} handoff_ns={d} " ++
+        "snapshot_ns={d} cpu_ns={d}";
+    std.log.info(fmt, .{
+        self.polls,      self.poll_ns,     self.drain_ns,
+        self.handoff_ns, bulk.snapshot_ns, cpu.toNanoseconds(),
+    });
+}
+
 pub fn step(self: *Self, io: std.Io, base: *Server, bulk: *Server.Bulk, out: []u8) !usize {
     if (bulk.receiver.used == 0) {
         if (base.inputs == null) try Server.nonblocking(base.listener);
         self.opened = std.Io.Clock.awake.now(io);
+        bulk.cpu = std.Io.Clock.cpu_process.now(io);
         bulk.pending = .{ .op = .offer, .id = Server.ring.layout_id };
         return bulk.pending.encode(out);
     }
     try self.consume(bulk);
+    if (bulk.pending.op == .grant and try self.fastDrain(io, bulk.pending.id)) {
+        if (try self.choose()) |command| {
+            bulk.pending = command;
+            return command.encode(out);
+        }
+    }
     for (0..4096) |turn| {
         try self.service(io, base, turn != 0);
         if (try self.choose()) |command| {
+            if (command.op == .done) self.report(io, bulk);
             bulk.pending = command;
             return command.encode(out);
         }
@@ -461,4 +555,84 @@ test "writer reservation survives pending cancellation and releases on reap" {
     try std.testing.expect(next.id > start.id);
     try std.testing.expectEqual(1, scheduler.network_started);
     try std.testing.expectEqual(0, scheduler.network_finished);
+}
+
+test "a queued burst belongs only to the live generation" {
+    var scheduler = Self{};
+    defer scheduler.deinit();
+    var bulk = Server.Bulk{ .port = .ring };
+    const producer = &scheduler.jobs[0];
+    producer.api.state = .running;
+    producer.generation = 2;
+    scheduler.last = 2;
+    bulk.pending = (try scheduler.choose()).?;
+    try std.testing.expectEqual(.burst, bulk.pending.op);
+    const event = wire.Event{ .id = 2, .kind = .published, .value = 0 };
+    event.encode(bulk.receiver.bytes[0..wire.header]);
+    @memset(bulk.receiver.bytes[wire.header..], 42);
+    try scheduler.consume(&bulk);
+    try std.testing.expectEqual(2, scheduler.spill_owner);
+    const peer = &scheduler.jobs[1];
+    peer.api.state = .running;
+    try std.testing.expectEqual(.start, (try scheduler.choose()).?.op);
+    try std.testing.expectEqual(.grant, (try scheduler.choose()).?.op);
+    bulk.pending = .{ .op = .kill, .id = 2 };
+    const exit = wire.Event{ .id = 2, .kind = .exited, .value = 137 };
+    exit.encode(bulk.receiver.bytes[0..wire.header]);
+    try scheduler.consume(&bulk);
+    try std.testing.expectEqual(0, scheduler.spill_owner);
+    producer.release();
+    producer.api.state = .running;
+    const next = (try scheduler.choose()).?;
+    try std.testing.expect(next.id > 2);
+    try std.testing.expectEqual(0, try scheduler.sequence(next.id));
+}
+
+test "wide grant drains exactly to the short tail boundary" {
+    var scheduler = Self{};
+    defer scheduler.deinit();
+    var bulk = Server.Bulk{ .port = .ring };
+    const job = &scheduler.jobs[1];
+    job.api.state = .running;
+    job.generation = 1;
+    job.window.sequence = wire.batches - wire.depth;
+    bulk.pending = (try scheduler.choose()).?;
+    try std.testing.expectEqual(.burst, bulk.pending.op);
+    const event = wire.Event{ .id = 1, .kind = .published, .value = job.window.sequence };
+    event.encode(bulk.receiver.bytes[0..wire.header]);
+    @memset(bulk.receiver.bytes[wire.header..], 0);
+    try scheduler.consume(&bulk);
+    try scheduler.drain(job);
+    try std.testing.expectEqual(0, scheduler.spill_owner);
+    try std.testing.expectEqual(wire.batches, job.window.sequence);
+    try std.testing.expectEqual(.tail, (try scheduler.choose()).?.op);
+}
+
+test "shortcuts never bypass control for stalled or detached peers" {
+    var scheduler = Self{};
+    defer scheduler.deinit();
+    const io = std.testing.io;
+    const job = &scheduler.jobs[0];
+    const peer = &scheduler.jobs[1];
+    var pair: [2]i32 = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) == 0);
+    job.api.attached = pair[0];
+    peer.api.attached = pair[1];
+    job.api.state = .running;
+    job.generation = 2;
+    peer.api.state = .running;
+    peer.generation = 3;
+    peer.window.state = .buffered;
+    scheduler.last_poll = std.Io.Clock.awake.now(io);
+    try std.testing.expect(!try scheduler.fastDrain(io, 2));
+    peer.window.state = .ready;
+    Server.close(peer.api.attached);
+    peer.api.attached = -1;
+    try std.testing.expect(!try scheduler.fastDrain(io, 2));
+    peer.api.state = .exited;
+    scheduler.skipped = 3;
+    try std.testing.expect(!try scheduler.fastDrain(io, 2));
+    scheduler.skipped = 0;
+    scheduler.last_poll = .zero;
+    try std.testing.expect(!try scheduler.fastDrain(io, 2));
 }

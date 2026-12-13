@@ -834,3 +834,24 @@ These are medians. Scheduled client waits ranged from 150 to 503 µs. The 6d con
 ### 6g. Recover scheduled throughput while keeping cancellation responsive
 
 Measure time spent polling, handing off to the worker, snapshotting and draining attach data. Separate inherited descriptor costs from the named listener. Match cache state, victim order and measurement boundaries across scheduled and 6d clients. Compare a bounded readiness strategy against the current poll loop with both readers active, one saturated, and partial headers outstanding. Keep the lower-memory path unless repeatable measurements justify a change. Report throughput, CPU time, memory and tail cancellation latency, and exercise the named Docker CLI workflow where binding is permitted.
+
+**Implemented for the scheduled fixture.** Use the 6e command with `schedule-bench` replacing `schedule-test` and add `-Dwick-net=true -Dbulk-rounds=6`. Omit `-Dsocket-pairs=true` to run the named listener separately. The 6e and 6f regression commands use the bounded policy. The transport and readiness policy are recorded with each summary.
+
+Each round alternates policy order. Each probe boots twice on a disposable disk, verifying 15 then 16 hits in the first boot and 16 then 16 on restart. Both clients kill victims 1 and 4, leaving the first attached and dropping the fourth. Both time the same 12-record prefix, 10 ms dwell, duplicate kill through wait status 137 and subsequent framed reader bytes. Only the fixed 6d fixture rejects a kill targeting the healthy peer, so its extra peer probes stay outside the timing windows. Scheduled boots also drain two full streams with a partial HTTP header pending, complete that request and shut down. The 6d control ends with two blocked jobs instead. Compare CPU only between scheduled policies.
+
+**Apple Silicon ReleaseSafe results.** Inherited streams, six rounds, 12 boots and 24 timed kills per policy. Rates, CPU, resident memory and p50 are medians. The p95 uses nearest rank. Dual throughput combines both readers.
+
+| Policy | Reader MiB/s | Dual MiB/s | CPU ms | Resident MiB | Wait p50 µs | p95 µs | Max µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original poll-all | 178.1 | 226.9 | 221.2 | 85.40 | 223 | 371 | 525 |
+| Narrow | 269.2 | 394.8 | 158.0 | 85.41 | 203 | 270 | 282 |
+| Bounded | 338.0 | 382.6 | 145.8 | 85.44 | 238 | 534 | 1,071 |
+| 6d connected | 337.5 | — | — | 85.44 | 234 | 330 | 379 |
+
+**Where the time went.** From poll-all to bounded, median nonblocking scans per boot fell from 2,184 to 709. Time in those calls fell from 15.60 to 7.04 ms, draining from 11.10 to 5.05 ms, submission to worker wakeup from 12.77 to 8.81 ms and snapshotting from 1.04 to 0.88 ms. Blocking polls are excluded from scan time. The first boot polls 34 additional inherited streams reserved for restart. Its original scan averaged 10.61 µs versus 3.98 µs on restart (median across rounds). Cache state also changes. Neither value predicts the cost of polling one named listener.
+
+**Decision.** Use bounded for scheduled replay. Both optimized policies request 65,664 socket send bytes per attach and skip up to three scans while output flows, checking a 150 µs elapsed budget between grants. A stalled or detached peer forces polling. Narrow keeps 16 KiB grants. Bounded gives a lone job four batches, uses a single shared 48 KiB remainder buffer and polls after every burst. The extra storage buys 26% more single-reader throughput over narrow. Both benchmarks reserve the buffer in the same binary. Keep narrow as a latency control. The higher p95 and small sample count preclude a tail-latency claim. These are fixture results with inherited streams.
+
+### 6h. Make scheduled cancellation interrupt a stalled guest producer
+
+Integrate the independent cancellation path with arbitrary scheduled generations. Exercise a silent child, partial stdout and stderr records, a slow reader and a healthy peer while a grant is outstanding. Preserve ownership of copied data, reject stale and duplicate kills, and verify shutdown and reset before reusing either slot. Compare tail latency, CPU and throughput with 6g under the same cache states and victim order. Keep the named Docker CLI check open until a host permits binding.

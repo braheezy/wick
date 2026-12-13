@@ -301,6 +301,8 @@ The [6e scheduler](PLAN.md#6e-serve-independently-scheduled-jobs-through-a-persi
 
 The [6f mixed workload](PLAN.md#6f-run-mixed-workloads-under-the-persistent-wick-scheduler) reserves the guest-native build volume when Wick accepts a start and holds it until PID 1 reports exit. A conflict leaves the second job available for retry. PID 1 independently checks the writer limit. Wick v3 command `W` mounts source and cache in a fresh network namespace. Only an explicit `wick-local` build on a network-enabled guest gets `X` and access to the in-process UDP peer. Neither the host export path nor the volume name crosses the console.
 
+The [6g readiness policy](PLAN.md#6g-recover-scheduled-throughput-while-keeping-cancellation-responsive) keeps 16 KiB grants when two jobs run. A lone producer can use the ring's four slots together. One generation owns the remaining 48 KiB of host storage until delivery or exit. A second job can start and make progress during that interval. Attach sockets request space for one framed burst. While both readers drain, Wick can skip at most three readiness scans and checks elapsed time at each publication. A partial write, detached reader, blocked peer or full burst forces a scan. These bounds apply between guest publications. They do not impose a wall-clock deadline on guest execution.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.
