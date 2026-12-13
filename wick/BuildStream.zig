@@ -166,6 +166,7 @@ test "revoke drains one granted frame and rejects stale or late fragments" {
 // At most one stale record from the preceding generation can be skipped.
 pub const Framing = struct {
     retire: bool = false,
+    stop: bool = false,
     records: usize = 0,
     partial: bool = false,
     ended: bool = false,
@@ -207,10 +208,17 @@ fn retiringRecord(self: *Stream, f: *Framing, input: []const u8, pos: *usize) !v
         return;
     };
     if (frame.len == 0) {
-        if (self.phase != .killed or (!f.partial and f.records != 16)) return error.BadControl;
+        // An early boundary is legal only after the cut and a whole group.
+        const early = f.stop and f.records > wire.Fragment.cutRecord(self.generation) and
+            f.records % 4 == 0;
+        if (self.phase != .killed or (!early and !f.partial and f.records != 16))
+            return error.BadControl;
         f.ended = true;
         f.retired_records = f.records;
-        f.late_bytes = f.wire_bytes - (input.len - pos.*) - f.revoked_at - 1;
+        // The separator and optional partial-frame terminator are control.
+        const through_separator = f.wire_bytes - (input.len - pos.*);
+        const delimiters: usize = if (f.partial) 2 else 1;
+        f.late_bytes = through_separator - f.revoked_at - delimiters;
         return;
     }
     if (f.records == 16 or f.partial) return error.ExcessBytes;
@@ -273,12 +281,13 @@ pub fn fragment(self: *Stream, input: []const u8) !?[]const u8 {
         }
         if (self.phase != .sending or frame.len != wire.Fragment.prefix + wire.record)
             return error.BadFragment;
-        if (!f.stale and self.sequence == 0 and self.receiver.used == 0 and self.generation > 'A' and
-            std.mem.eql(u8, frame[0..4], &wire.Fragment.tag(self.generation - 1, if (f.retire) wire.Fragment.retiredStderr(self.generation - 1) else 65)))
-        {
-            f.stale = true;
-            f.skipped += 1;
-            continue;
+        if (!f.stale and self.sequence == 0 and self.receiver.used == 0 and self.generation > 'A') {
+            const stale = if (f.retire) wire.Fragment.stderrAfter(f.retired_records) else 65;
+            if (std.mem.eql(u8, frame[0..4], &wire.Fragment.tag(self.generation - 1, stale))) {
+                f.stale = true;
+                f.skipped += 1;
+                continue;
+            }
         }
         if (self.full_at != 0) return error.ExcessBytes;
         if (self.receiver.used == 0) {
@@ -404,4 +413,36 @@ test "retired suffix rejects wrong generation, extra records and premature exit"
     try std.testing.expectError(error.BadControl, s.fragment("\x00"));
     f.records = 16;
     try std.testing.expectError(error.ExcessBytes, s.fragment(wrong));
+}
+
+test "early stop requires a complete group and tracks the exact retired stderr" {
+    var f = Framing{ .retire = true, .stop = true };
+    var s = Stream{ .burst = false, .adaptive = true, .preempt = true, .framing = &f };
+    s.begin('A');
+    s.sequence = 64;
+    const payload: [wire.record]u8 = @splat(1);
+    var storage: [wire.Fragment.maximum_bytes]u8 = undefined;
+    for (0..4) |i| {
+        const frame = wire.Fragment.encode(&storage, 'A', @intCast(64 + i), &payload);
+        try std.testing.expect(try s.fragment(frame) == null);
+    }
+    try std.testing.expect(try s.revoke('A'));
+    try std.testing.expect(try s.fragment("\x00") == null);
+    try std.testing.expectEqual(0, f.late_bytes);
+    try std.testing.expectEqualStrings("1 X A 137", (try s.fragment("1 X A 137\x00")).?);
+    try std.testing.expectEqual(6 * wire.record, s.discardedBytes());
+    s.phase = .idle;
+    s.begin('B');
+    const stale = wire.Fragment.encode(&storage, 'A', 69, &payload);
+    try std.testing.expect(try s.fragment(stale) == null);
+    try std.testing.expectEqual(0, s.receiver.used);
+    try std.testing.expectError(error.StaleStream, s.fragment(stale));
+}
+
+test "early stop cannot truncate before the cut or between group boundaries" {
+    for ([_]usize{ 0, 4, 7, 9, 15 }) |records| {
+        var f = Framing{ .retire = true, .stop = true, .records = records };
+        var s = Stream{ .burst = false, .framing = &f, .phase = .killed, .sequence = 64, .generation = 'D' };
+        try std.testing.expectError(error.BadControl, s.fragment("\x00"));
+    }
 }

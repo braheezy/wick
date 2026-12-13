@@ -1427,3 +1427,35 @@ CPU is median VM process ms per edit. Late is the maximum observed wire suffix i
 ### 6z. Stop producing revoked output between writes
 
 Compare the 6y four-record baseline with a sender that checks for revocation between writes and stops reading the producer promptly. Keep the same cuts and buffered controls. Distinguish bytes already queued from additional bytes submitted after cancellation. Bound unsent staging, pipe backlog and decoder drain. Verify split replies, interrupted writes, unrelated build progress, stale replay isolation and shutdown while blocked. Measure useful throughput, CPU, discard and request-to-exit latency by arrival state before selecting a policy.
+
+**Experiment.** Repeat 6y's four-record writes on the 4,608-input fixture. Compare finishing every grant, observing the kill reply but continuing, and stopping at the first observed kill. The latter two poll the shared console between groups during useful work too. Both read the kill reply in at least two pieces and verify the generation. All three split a write at the same ten offsets, hold the same three buffered controls and require the producer to be blocked with both pipes full at shutdown.
+
+```sh
+for order in --stop-reverse --stop; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$order"
+done
+```
+
+Flush before reading the next group. The stop path consumes no further producer records after observing the reply. At a split it terminates the partial frame. Otherwise an early separator requires revocation and a complete four-record group beyond the cut. The host derives the only permitted stale stderr index from the actual retired count. Scratch stays at 24,581 encoded bytes plus one 4 KiB input record. At most four records are staged and the two pipes hold 8 KiB. Even with polling, delayed notification can cost the full 72 KiB of discarded payload. The decoder still limits a grant to 16 records of at most 8,197 wire bytes each.
+
+**Accounting.** Late bytes enter the decoder after host revocation. Exclude the partial terminator and separator. Count bytes submitted by the guest after reading the kill reply separately. Subtracting those from late bytes gives the portion already submitted by observation, including writes in progress when the host revoked. This does not locate individual bytes in Linux or the virtqueue at the instant of revocation. Report totals over 20 edits. The unpolled arm has no intermediate observation.
+
+**Hardware results.** Six boots passed independent generation and digest verification, 20 interrupted headers, 19 stale replays, blocked producer retirement, recovery and teardown per boot. The first round ran stop first and the second ran it last. Useful throughput includes replacement. VM CPU is median ms per edit. Discard is mean KiB including pipes. Latencies are external request through verified exit in ms, p95 with counts for each arrival state. Subgroup p95 is the maximum at these sizes.
+
+| Round | Policy | MiB/s | CPU ms | Discard | In-flight discard | All | Paused | In flight | Buffered |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Stop | 52.7 | 5.06 | 46.4 | 36.8 | 0.147 | 0.140 (10) | 0.154 (5) | 0.105 (5) |
+| 1 | Observe | 57.2 | 4.84 | 55.2 | 72 | 0.338 | 0.116 (10) | 0.396 (5) | 0.129 (5) |
+| 1 | Finish | 58.2 | 4.70 | 55.2 | 72 | 0.319 | 0.120 (10) | 0.353 (6) | 0.113 (4) |
+| 2 | Finish | 58.3 | 4.65 | 55.2 | 72 | 0.325 | 0.121 (10) | 0.466 (5) | 0.076 (5) |
+| 2 | Observe | 58.8 | 4.64 | 55.2 | 72 | 0.318 | 0.127 (10) | 0.321 (7) | 0.073 (3) |
+| 2 | Stop | 60.2 | 4.59 | 44.8 | 37.3 | 0.137 | 0.102 (10) | 0.225 (6) | 0.073 (4) |
+
+Paused and buffered discard averaged 38.4 and 72 KiB respectively in every arm. The observer had 59,855 and 41,334 late bytes already submitted by observation and sent another 198,432 and 214,968 bytes afterwards. Stop had 43,608 and 47,448 already submitted and sent zero additional payload bytes. It ended five continuing grants early in each boot. Maximum late suffix fell from 66,137 bytes in both unpolled runs to 16,536 and 16,535 bytes.
+
+**Decision.** Use four-record writes with early stop for the next integration experiment. Cancellation p95 more than halved in both rounds. Throughput and CPU moved in opposite directions between rounds, so retain the unpolled comparison. The test forces split writes and reads at the application boundary. It does not establish a kernel short-write rate or a hard latency bound.
+
+## 7. Exercise shared control with a real incremental build
+
+Run a pinned ARM64 Linux build tool in a disposable Wick workload against an explicit host source tree. Reuse a guest-local dependency and output cache. Compare cold build, no-op, single-file edit, rename, deletion and recovery with and without a competing output-heavy job. Verify the actual build output against a clean reference, propagate failures and retire the competing job during output. Compare four-record early stop and finish on the shared console. Report edit-to-verified-output latency, VM CPU, filesystem operations, cache reuse and cancellation by arrival state. Keep the NIC slot free and distinguish fixture results from Docker client compatibility.

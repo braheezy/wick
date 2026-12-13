@@ -22,7 +22,8 @@ from discovery_bench import now_ns
 PREEMPT = ("small", "large", "adaptive")
 WRITES = ("fragmented", "batch4", "batch16")
 RETIRE = ("retire1", "retire4", "retire16")
-FRAMED = WRITES + RETIRE
+CHECKED = ("observe4", "stop4")
+FRAMED = WRITES + RETIRE + CHECKED
 CANCEL_POLICIES = PREEMPT + FRAMED
 WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
 CASES = ("overwrite", "atomic", "remove", "move", "create")
@@ -178,6 +179,12 @@ def measure(vm, writer, detector, root, groups, references, signal, policy):
                 row["requested"] = now_ns()
                 vm.stdin.buffer.write(bytes([128 + step]))
                 vm.stdin.flush()
+            observed = re.search(r"observed (\d+) records=(\d+) further=(\d+)", line)
+            if observed and policy in CHECKED:
+                edit, records, further = map(int, observed.groups())
+                if edit != step or further > row["late_bytes"] or "further" in row:
+                    raise RuntimeError("invalid kill observation")
+                row.update(records=records, further=further)
             late = re.search(r"late_bytes=(\d+)", line)
             if late:
                 row["late_bytes"] = int(late[1])
@@ -377,15 +384,27 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
                 if resources.get("wire_bytes") != resources["rx"]:
                     raise RuntimeError("console byte counts disagree: " + str(resources))
                 expected = 12288
-            if policy in RETIRE:
+            if policy in RETIRE + CHECKED:
                 for i, r in enumerate(warm):
                     records = 16 if i % 2 else (1, 8, 16)[(i // 2) % 3]
+                    if policy in CHECKED:
+                        cut = (1, 8, 16)[(i // 2) % 3]
+                        if policy == "stop4" and i % 2 and i < 15:
+                            records = r["records"]
+                            if not cut <= records <= 16 or (records != cut and records % 4):
+                                raise RuntimeError("invalid stop boundary")
+                        if records != r["records"] or (policy == "stop4" and r["further"]):
+                            raise RuntimeError("output continued after stop")
                     if r["discarded_bytes"] != (records + 2) * 4096:
                         raise RuntimeError("wrong retired grant size")
                     if i in (15, 17, 19) and (r["in_flight"] or r["late_bytes"]):
                         raise RuntimeError("missing buffered cancellation")
                     if not 0 <= r["late_bytes"] <= 16 * 8197:
                         raise RuntimeError("unbounded retired suffix")
+                if policy in CHECKED:
+                    stats["further_total"] = sum(r["further"] for r in warm)
+                    stats["early"] = sum(r["records"] < 16 for r in warm[1::2])
+                    stats["late_before_observation"] = sum(r["late_bytes"] - r["further"] for r in warm)
                 stats["late_max"] = max(r["late_bytes"] for r in warm)
                 stats["discard_mean"] = sum(r["discarded_bytes"] for r in warm) / len(warm)
             elif any(r.get("discarded_bytes") != expected for r in warm):
@@ -395,6 +414,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             for kind, subset in (("paused", warm[::2]),
                                  ("flight", [r for r in continuing if r["in_flight"]]),
                                  ("buffered", [r for r in continuing if not r["in_flight"]])):
+                if policy in RETIRE + CHECKED and subset:
+                    stats[kind + "_discard"] = sum(r["discarded_bytes"] for r in subset) / len(subset)
                 times = sorted(r["request_ms"] for r in subset)
                 stats[kind + "_count"] = len(times)
                 stats[kind + "_request_p95_ms"] = times[-1] if times else None  # at most ten samples
@@ -428,6 +449,14 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment in ("--stop", "--stop-reverse"):
+        policies = ("retire4", *CHECKED)
+        runs = {}
+        for policy in reversed(policies) if experiment.endswith("-reverse") else policies:
+            runs[policy] = trial(binary, probe, image, 384, "explicit", policy)
+        if runs["retire4"]["wire_bytes"] != runs["observe4"]["wire_bytes"]:
+            raise RuntimeError("observer changed baseline traffic")
+        return
     if experiment in ("--writes", "--writes-reverse", "--retire", "--retire-reverse"):
         policies = RETIRE if experiment.startswith("--retire") else WRITES
         sizes = set()

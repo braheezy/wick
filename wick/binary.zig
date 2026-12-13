@@ -276,8 +276,8 @@ pub const Fragment = struct {
         };
     }
 
-    pub fn retiredStderr(job: u8) u8 {
-        const read = if (job % 2 == 0) 16 else cutRecord(job) + 1;
+    pub fn stderrAfter(read: usize) u8 {
+        std.debug.assert(read >= 1 and read <= 16);
         return @intCast(65 + (read / 2) * 2);
     }
 
