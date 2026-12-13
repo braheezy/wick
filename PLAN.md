@@ -1621,3 +1621,43 @@ Host-only totals across 20 edits per sweep, with ranges over two sweeps.
 ### 7d. Bound descriptor pressure for larger source trees
 
 Compare retained Zig watches with a bounded directory-based Zig observer using the same process protocol. Scale the host sweep beyond the per-file descriptor budget and include changes outside the initial hot set. Verify timestamp-preserving edits, atomic replacement, deletion and recreation, history loss and stable retries. Measure descriptor high water, opens, metadata, bytes hashed and CPU as the working set changes. Run the real assembly comparison under quiet and contended schedules before selecting a crossover.
+
+**Experiment.** Compare two modes of the same Zig helper. Both use an anchored directory, the same input names, kqueue, the same three-attempt reconciliation and the same request/reply protocol. Directory mode watches only the parent. It checks identity, size, change time and modification time on every known path, even if the parent was quiet. It opens one changed file at a time, validates the opened descriptor, hashes the content, checks the stamp again and closes the file. A second name pass and final event drain precede publication. Losing history forces fresh reads of every present input. A replaced root aborts the run.
+
+```sh
+for order in --directory --directory-reverse; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$order"
+done
+```
+
+**Host sweep.** The 7c limit was 100 present files. Raise the comparison ceiling to 1,024 plus the alternate rename path. Count observer-owned descriptors including the root, queue and transient file during replacement. Exclude standard streams. The sweep launcher sets a 32-descriptor soft limit for the directory child and allows enough descriptors for the retained control. No parent limit changes. Each 20-edit interval includes two forced history losses. After the original edit set, shift to four previously untouched names distributed from the last file back toward the first quarter of the extra sources. Each new name gets a no-op, same-size overwrite with restored mtime, atomic replacement, deletion and recreation. Require the exact change mask and equal hashing across modes. Finish each sweep with a rename during reconciliation that must trigger a retry.
+
+Each row covers 20 edits, excluding startup. Paired counts are retained / directory. CPU is total milliseconds, with ranges across the two orders. Metadata counts stat-family calls. Hashed bytes were identical.
+
+| Files | Working set | Peak descriptors | Opens | Metadata | Bytes hashed | Retained CPU | Directory CPU |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | Original | 7 / 3 | 17 / 18 | 315 / 316 | 613 | 0.93–1.06 | 0.82–1.10 |
+| 100 | Original | 103 / 3 | 209 / 210 | 4539 / 4540 | 43621 | 9.37–9.65 | 8.63–8.93 |
+| 100 | Shifted | 103 / 3 | 207 / 210 | 4537 / 4540 | 45560 | 9.26–9.87 | 8.61–8.88 |
+| 256 | Original | 259 / 3 | 521 / 522 | 11403 / 11404 | 113509 | 22.30–25.12 | 21.99–22.12 |
+| 256 | Shifted | 259 / 3 | 519 / 522 | 11401 / 11404 | 115448 | 22.41–24.97 | 21.91–22.25 |
+| 1024 | Original | 1027 / 3 | 2057 / 2058 | 45195 / 45196 | 457573 | 93.09–116.64 | 84.74–102.89 |
+| 1024 | Shifted | 1027 / 3 | 2055 / 2058 | 45193 / 45196 | 459512 | 90.54–114.36 | 85.55–102.62 |
+
+**Hardware results.** The real four-input assembler workload ran three rotations in each order. Across 36 boots all 828 generation reports matched clean references. All observer boots detected the mid-pass rename and retried once. Each boot reused 41 of 57 warm object opportunities. As in 7c, values are medians across six boots per cell, with requests totaled over 19 warm edits and times averaged per edit.
+
+| Load | Validation | Detect µs | Detector CPU µs | Source requests | Peer requests | Verified ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Quiet | Full | 9.6 | 1.2 | 702.5 | 0 | 1.835 |
+| Quiet | Retained | 83.8 | 63.3 | 444.5 | 0 | 1.871 |
+| Quiet | Directory | 81.8 | 59.8 | 444 | 0 | 1.866 |
+| Early stop | Full | 15.4 | 1.8 | 681 | 1901 | 3.476 |
+| Early stop | Retained | 94.0 | 70.3 | 423.5 | 1900 | 3.139 |
+| Early stop | Directory | 94.5 | 70.2 | 424 | 1900.5 | 3.260 |
+
+**Decision.** For the experimental flat tree, choose directory observation when retaining all present files plus three descriptors would exceed the observer budget. Directory mode also used less CPU in both orders from 100 files upward. The four-file results establish no reliable latency crossover, and the larger sets were host-only. Keep full guest verification as the default. Both observers still inspect every known path twice. Directory mode relies on observable stamp changes for in-place edits and the fixture's quiescent publication boundary.
+
+### 7e. Reduce per-path metadata work
+
+Compare the directory observer with a batched macOS directory enumeration path on the same independent edits. Validate file identity, timestamps, type and absence, bound packed record parsing and handle unrelated names. Preserve history-loss recovery, root isolation and late-edit retries. Include the shifted working set through 1,024 inputs and the real assembly rotations. Report calls, metadata bytes, CPU, descriptor use and end-to-end latency before choosing a policy.

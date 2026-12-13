@@ -331,9 +331,10 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 4) return error.Arguments;
     const groups = try std.fmt.parseInt(usize, args[2], 10);
+    const directory = std.mem.eql(u8, args[3], "assembly-directory");
+    if (directory or std.mem.eql(u8, args[3], "assembly"))
+        return @import("AssemblyObserver.zig").run(init.io, args[1], groups, directory);
     if (groups == 0 or groups > max_groups) return error.InvalidGroups;
-    if (std.mem.eql(u8, args[3], "assembly"))
-        return @import("AssemblyObserver.zig").run(init.io, args[1], groups);
     const self = try init.arena.allocator().create(Self);
     self.* = .{
         .groups = groups,

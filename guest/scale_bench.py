@@ -365,7 +365,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False, directory=False):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -382,7 +382,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         observer = None
         if native:
             from assembly_observer import Observer, Retained
-            observer = stack.enter_context(Retained(binary, root) if retained else Observer(root))
+            helper = Retained(binary, root, directory=directory) if retained else Observer(root)
+            observer = stack.enter_context(helper)
             observer.reconcile()
         writer_mode = "--editor"
         if build:
@@ -506,7 +507,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
             stats["validation"] = "native" if native else ("delta" if delta else "full")
             if native:
                 if retained:
-                    stats["validation"] = "retained"
+                    stats["validation"] = "directory" if directory else "retained"
+                    stats["peak_fds"] = observer.peak_fds
                 metrics += ("opens", "metadata", "bytes_hashed")
                 stats["race_retries"] = rows[-1]["retries"]
                 stats["rescans"] = [i for i, r in enumerate(rows, 1) if r["rescan"]]
@@ -547,6 +549,17 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment in ("--directory", "--directory-reverse"):
+        reverse = experiment.endswith("-reverse")
+        from assembly_observer import directory_pressure
+        print(json.dumps(dict(pressure=directory_pressure(binary, assembly.edit, reverse))), flush=True)
+        arms = [(policy, (i + j) % 3) for i in range(3)
+                for policy in ("quiet", "stop4") for j in range(3)]
+        assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
+                                             build=build, delta=arm[1] != 0, native=arm[1] != 0,
+                                             retained=arm[1] != 0, directory=arm[1] == 2),
+                     reversed(arms) if reverse else arms)
+        return
     if experiment == "--retain":
         from assembly_observer import pressure
         with tempfile.TemporaryDirectory() as folder:

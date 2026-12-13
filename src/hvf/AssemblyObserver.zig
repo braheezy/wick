@@ -5,7 +5,8 @@ const c = std.c;
 const tree = @import("TreeDetector.zig");
 const Self = @This();
 const names = [_][:0]const u8{ "a.s", "b.s", "moved.s", "c.s", "value.h" };
-const maximum = names.len + 96;
+// One extra name covers the alternate spelling of b.s.
+const maximum = 1024 + 1;
 const Hash = [32]u8;
 const Stamp = struct {
     dev: i64,
@@ -30,6 +31,10 @@ path: [:0]const u8,
 root: c_int,
 count: usize,
 queue: c_int = -1,
+directory: bool = false,
+retained: usize = 0,
+// Lifetime high water includes the root, queue and temporary replacements.
+peak_fds: usize = 1,
 fds: [maximum]c_int = @splat(-1),
 baseline: [maximum]?Entry = @splat(null),
 dirty: [maximum]bool = @splat(false),
@@ -43,6 +48,7 @@ fn nameAt(i: usize, buf: *[32]u8) ![:0]const u8 {
 fn drop(self: *Self) void {
     tree.close(self.queue);
     self.queue = -1;
+    self.retained = 0;
     for (self.fds[0..self.count]) |*fd| {
         tree.close(fd.*);
         fd.* = -1;
@@ -74,35 +80,62 @@ fn lookup(self: *Self, name: [:0]const u8) !?Stamp {
     return error.Lookup;
 }
 
-fn sample(self: *Self, i: usize) !?Entry {
+fn openChecked(self: *Self, name: [:0]const u8, before: Stamp) !c_int {
+    self.metrics.opens += 1;
+    const fd = c.openat(self.root, name.ptr, @bitCast(tree.confined));
+    if (fd < 0) {
+        if (c.errno(fd) == .NOENT) return error.Unstable;
+        return error.Open;
+    }
+    errdefer tree.close(fd);
+    self.peak_fds = @max(self.peak_fds, self.retained + 3);
+    var opened: c.Stat = undefined;
+    self.metrics.metadata += 1;
+    if (c.fstat(fd, &opened) != 0 or !std.meta.eql(before, try Stamp.from(opened)))
+        return error.Unstable;
+    return fd;
+}
+
+fn sample(self: *Self, i: usize, full: bool) !?Entry {
     var buf: [32]u8 = undefined;
     const name = try nameAt(i, &buf);
     const before = try self.lookup(name) orelse {
-        tree.close(self.fds[i]);
-        self.fds[i] = -1;
+        if (self.fds[i] >= 0) {
+            tree.close(self.fds[i]);
+            self.retained -= 1;
+            self.fds[i] = -1;
+        }
         return null;
     };
     const old = self.baseline[i];
-    const replace = self.fds[i] < 0 or old == null or
-        before.inode != old.?.stamp.inode or before.dev != old.?.stamp.dev;
-    if (replace) {
-        self.metrics.opens += 1;
-        const fd = c.openat(self.root, name.ptr, @bitCast(tree.confined));
-        if (fd < 0) return error.Unstable;
+    // Directory events alone cannot identify an in-place edit. Compare
+    // stamps including ctime on every pass, even after an empty drain.
+    if (!full and !self.dirty[i] and old != null and std.meta.eql(before, old.?.stamp))
+        return old;
+    if (self.directory) {
+        const fd = try self.openChecked(name, before);
+        defer tree.close(fd);
+        return try self.hashFile(fd, before);
+    }
+    if (self.fds[i] < 0 or old == null or
+        before.inode != old.?.stamp.inode or before.dev != old.?.stamp.dev)
+    {
+        const fd = try self.openChecked(name, before);
         errdefer tree.close(fd);
-        var opened: c.Stat = undefined;
-        self.metrics.metadata += 1;
-        if (c.fstat(fd, &opened) != 0 or !std.meta.eql(before, try Stamp.from(opened)))
-            return error.Unstable;
         try tree.watchFd(self.queue, fd, i);
+        if (self.fds[i] < 0) self.retained += 1;
         tree.close(self.fds[i]);
         self.fds[i] = fd;
-    } else if (!self.dirty[i] and std.meta.eql(before, old.?.stamp)) return old;
+    }
+    return try self.hashFile(self.fds[i], before);
+}
+
+fn hashFile(self: *Self, fd: c_int, before: Stamp) !Entry {
     var bytes: [8193]u8 = undefined;
-    const n = c.pread(self.fds[i], &bytes, bytes.len, 0);
+    const n = c.pread(fd, &bytes, bytes.len, 0);
     var st: c.Stat = undefined;
     self.metrics.metadata += 1;
-    if (n != before.size or c.fstat(self.fds[i], &st) != 0 or
+    if (n != before.size or c.fstat(fd, &st) != 0 or
         !std.meta.eql(before, try Stamp.from(st))) return error.Unstable;
     var hash: Hash = undefined;
     const size: usize = @intCast(n);
@@ -119,15 +152,17 @@ fn checkRoot(self: *Self) !void {
 
 fn pass(self: *Self, barrier: bool) !u8 {
     try self.checkRoot();
-    if (self.queue < 0) {
+    const full = self.queue < 0;
+    if (full) {
         self.queue = c.kqueue();
+        self.peak_fds = @max(self.peak_fds, 2);
         if (self.queue < 0) return error.Queue;
         try tree.watchFd(self.queue, self.root, self.count);
     }
     var candidate: [maximum]?Entry = undefined;
     var mask: u8 = 0;
     for (0..self.count) |i| {
-        candidate[i] = try self.sample(i);
+        candidate[i] = try self.sample(i, full);
         const old = self.baseline[i];
         const new = candidate[i];
         if ((old == null) != (new == null) or
@@ -157,12 +192,12 @@ fn pass(self: *Self, barrier: bool) !u8 {
     return mask;
 }
 
-pub fn run(io: std.Io, path: [:0]const u8, count: usize) !void {
+pub fn run(io: std.Io, path: [:0]const u8, count: usize, directory: bool) !void {
     if (count < names.len or count > maximum) return error.InvalidCount;
     const root = c.openat(c.AT.FDCWD, path.ptr, .{ .DIRECTORY = true, .NOFOLLOW = true });
     if (root < 0) return error.Root;
     defer tree.close(root);
-    var self = Self{ .root = root, .path = path, .count = count };
+    var self = Self{ .root = root, .path = path, .count = count, .directory = directory };
     defer self.drop();
     for (0..512) |_| {
         const cmd = try tree.next();
@@ -179,12 +214,15 @@ pub fn run(io: std.Io, path: [:0]const u8, count: usize) !void {
                 self.drop();
                 continue;
             };
-            var watches: usize = 1;
-            for (self.fds[0..count]) |fd| watches += @intFromBool(fd >= 0);
+            if (directory) std.debug.assert(self.peak_fds <= 3);
+            const watches = 1 + self.retained;
             const cpu = start.durationTo(std.Io.Clock.cpu_process.now(io)).toNanoseconds();
             const m = self.metrics;
             var buf: [192]u8 = undefined;
-            try tree.send(try std.fmt.bufPrint(&buf, "{d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{ mask, @intFromBool(full), attempt, watches, m.opens, m.metadata, m.bytes, m.hashed, cpu }));
+            try tree.send(try std.fmt.bufPrint(&buf, "{d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+                mask,       @intFromBool(full), attempt,  watches, m.opens,
+                m.metadata, m.bytes,            m.hashed, cpu,     self.peak_fds,
+            }));
             break;
         } else return error.Unstable;
     }
@@ -245,4 +283,40 @@ test "assembly input cannot escape the anchored directory" {
     defer observer.drop();
     try std.testing.expectError(error.InvalidFile, observer.pass(false));
     try std.testing.expectEqual(0, observer.metrics.bytes);
+}
+
+test "directory mode bounds live descriptors and rehashes unchanged paths after loss" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tree");
+    const path = try tmp.dir.realPathFileAlloc(io, "tree", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    const root = c.openat(c.AT.FDCWD, path.ptr, .{ .DIRECTORY = true });
+    try std.testing.expect(root >= 0);
+    defer tree.close(root);
+    var observer = Self{ .path = path, .root = root, .count = maximum, .directory = true };
+    defer observer.drop();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/a.s", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/extra1019.s", .data = "far" });
+    try std.testing.expectEqual(5, try observer.pass(false));
+    try std.testing.expectEqual(0, observer.retained);
+    try std.testing.expectEqual(3, observer.peak_fds);
+    observer.metrics = .{};
+    try std.testing.expectEqual(0, try observer.pass(false));
+    try std.testing.expectEqual(0, observer.metrics.opens);
+    observer.drop();
+    try std.testing.expectEqual(0, try observer.pass(false));
+    try std.testing.expectEqual(6, observer.metrics.bytes);
+    try tmp.dir.deleteFile(io, "tree/extra1019.s");
+    try std.testing.expect(!try observer.drain(false));
+    try std.testing.expectEqual(4, try observer.pass(false));
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/extra1019.s", .data = "new" });
+    try std.testing.expect(try observer.drain(true));
+    observer.drop();
+    try std.testing.expectEqual(4, try observer.pass(false));
+    try std.testing.expectEqual(3, observer.peak_fds);
+    try tmp.dir.rename("tree", tmp.dir, "old", io);
+    try tmp.dir.createDirPath(io, "tree");
+    try std.testing.expectError(error.RootChanged, observer.pass(false));
 }
