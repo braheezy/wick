@@ -437,6 +437,24 @@ pub fn build(b: *std.Build) void {
         bulk_bench.dependOn(&b.addFail(message).step);
     }
 
+    const schedule = b.step("schedule-test", "Drive independent jobs in a warm Wick guest");
+    const pairs = b.option(bool, "socket-pairs", "Supply preconnected Unix clients") orelse false;
+    if (seed != null and root == null and tree and replay and !wick and !network and
+        !watch and !parallel and !intermittent and !recovery and !fail_start)
+    {
+        const schedule_run = b.addSystemCommand(&.{ "python3", "-B" });
+        schedule_run.addFileArg(b.path("wick/schedule_test.py"));
+        schedule_run.addFileArg(signed_linux);
+        schedule_run.addArg(seed.?);
+        schedule_run.addArg(if (pairs) "connected" else "named");
+        schedule_run.addPassthruArgs();
+        schedule_run.stdio = .inherit;
+        schedule.dependOn(&schedule_run.step);
+    } else {
+        const msg = "schedule-test needs wick-cache, wick-replay and tree without fs-root or net";
+        schedule.dependOn(&b.addFail(msg).step);
+    }
+
     const tree_bench = b.step("tree-bench", "Compare parked and polling VirtioFS workers");
     if (seed == null and !wick and !fail_start and tree and root != null and !watch and !profile and !parallel and !handoff and spin != 0) {
         const compare = b.addSystemCommand(&.{"python3"});

@@ -297,6 +297,8 @@ The [6c replay](PLAN.md#6c-deliver-independent-cancellation-across-the-full-gran
 
 The [6d fixture](PLAN.md#6d-drive-cancellation-from-independent-wick-clients) accepts Docker Engine v1.52 HTTP requests from another process. Wick's lifecycle worker lends the listener to one request reader while a producer holds a live grant and its peer's attach socket is full. The reader resolves the full generation, accepts at most one SIGKILL and wakes the owner. The lifecycle worker sends the wait status and acknowledges the kill after the guest confirms exit. Shutdown closes the cancellation channel before joining either worker. Only the fixture supports this schedule. General concurrent Docker API service remains open.
 
+The [6e scheduler](PLAN.md#6e-serve-independently-scheduled-jobs-through-a-persistent-wick-socket) keeps two jobs in one warm guest. A single worker outside the vCPU thread polls nonblocking HTTP streams and owns lifecycle state. Wick assigns the guest generation at start so creation order does not constrain execution order. Each job holds at most one undelivered batch. A full attach socket stalls credit for that job alone. The worker checks cancellation between grants and rotates among runnable jobs. Shutdown stops admission and reaps children even if neither reader drains.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

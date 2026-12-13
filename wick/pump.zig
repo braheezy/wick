@@ -55,7 +55,8 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         if (raw > std.math.maxInt(i32)) return error.OpenConsole;
         data = @intCast(raw);
     } else if (initial.op != .shared and initial.op != .ring and
-        initial.op != .paused and initial.op != .silent and initial.op != .coalesced)
+        initial.op != .paused and initial.op != .silent and initial.op != .done and
+        initial.op != .coalesced)
         return error.BadNegotiation;
     defer if (data != fd and linux.close(data) != 0) std.process.exit(49);
     if (data != fd) try rawOutput(data);
@@ -66,7 +67,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
     var sequence = [_]u32{ 0, 0 };
     var last: u32 = 0;
     var cmd = initial;
-    for (0..2 * wire.batches + 32) |iteration| {
+    for (0..wire.scheduled_jobs_max * (wire.batches + 4) + 1) |iteration| {
         if (iteration != 0) {
             var bytes: [32]u8 = undefined;
             const n = linux.read(fd, &bytes, bytes.len);
@@ -177,7 +178,8 @@ fn negotiate(
     const n = linux.read(fd, &bytes, bytes.len);
     if (n > bytes.len) return error.Disconnected;
     cmd.* = try wire.Command.decode(bytes[0..n]);
-    if (region != null and cmd.op != .ring and cmd.op != .paused and cmd.op != .silent)
+    if (region != null and cmd.op != .ring and cmd.op != .paused and
+        cmd.op != .silent and cmd.op != .done)
         return error.BadNegotiation;
     if (region == null and cmd.op != .coalesced) return error.BadNegotiation;
     return region;

@@ -5,13 +5,16 @@ pub fn main(init: std.process.Init) !void {
     var trial = Trial{};
     var inputs = @import("wick").Inputs{};
     defer inputs.deinit();
+    const scheduled = args.len == expected + 1 and
+        std.mem.startsWith(u8, args[expected], "scheduled=");
     const inherited = args.len == expected + 1 and
         std.mem.startsWith(u8, args[expected], "clients=");
-    if (inherited) {
-        try inputs.parse(args[expected]["clients=".len..]);
+    if (inherited or scheduled) {
+        const prefix: usize = if (scheduled) "scheduled=".len else "clients=".len;
+        try inputs.parse(args[expected][prefix..]);
         trial.inputs = &inputs;
     }
-    const policy: ?@import("wick").Bulk.Policy = if (inherited)
+    const policy: ?@import("wick").Bulk.Policy = if (scheduled) .scheduled else if (inherited)
         .clients
     else if (args.len == expected + 1)
         std.meta.stringToEnum(@import("wick").Bulk.Policy, args[expected])
@@ -25,6 +28,8 @@ pub fn main(init: std.process.Init) !void {
             return error.ConflictingProbeModes;
         trial.port = std.meta.stringToEnum(@import("wick").Port, args[expected]);
         if (policy) |value| {
+            if (value == .scheduled and (net_enabled or @import("options").vm_recovery))
+                return error.ConflictingProbeModes;
             trial.policy = value;
             trial.port = .ring;
         }
@@ -129,7 +134,8 @@ pub fn main(init: std.process.Init) !void {
         } else |err| if (err != error.ControlReset) return err;
         std.log.info("Wick active control reset verified", .{});
     }
-    for (0..2) |iteration| {
+    const boots: usize = if (trial.policy == .scheduled) 1 else 2;
+    for (0..boots) |iteration| {
         const flags = hvf.PROT_READ | hvf.PROT_WRITE;
         const mapped = hvf.mmap(null, size, flags, hvf.MAP_SHARED, fd, 0);
         if (mapped == hvf.MAP_FAILED) return error.MapDiskFailed;
@@ -246,12 +252,19 @@ fn bootGuest(
         devices.reclaim.device = @import("wisp").balloon.Device.init(ram, ram_base, &devices.reclaim.masks);
     }
     if (root) |dir| devices.fs.backend = dir.backend();
+    const scheduler = if (trial.policy == .scheduled)
+        try std.heap.page_allocator.create(@import("wick").Scheduler)
+    else
+        null;
+    defer if (scheduler) |s| std.heap.page_allocator.destroy(s);
+    if (scheduler) |s| s.* = .{};
     var bulk: @import("wick").Bulk = undefined;
     var server: @import("wick") = undefined;
     if (wick_enabled) {
         if (trial.inputs) |inputs| {
             server = .{ .listener = -1, .inputs = inputs };
-        } else try server.open(@import("options").replay and trial.policy != .clients);
+        } else try server.open(@import("options").replay and
+            trial.policy != .clients and scheduler == null);
         server.source = trial.source;
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;
@@ -259,7 +272,7 @@ fn bootGuest(
         server.persistent = trial.persistent;
         devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm };
         if (trial.port) |port| {
-            bulk = .{ .port = port, .policy = trial.policy };
+            bulk = .{ .port = port, .policy = trial.policy, .scheduler = scheduler };
             devices.session.bulk = &bulk;
             if (port == .ring) {
                 const ring = @import("wick").ring;

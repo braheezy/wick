@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("c");
 pub const ring = @import("ring.zig");
+pub const Scheduler = @import("Scheduler.zig");
 pub const Bulk = @import("Bulk.zig");
 pub const Port = @import("binary.zig").Port;
 pub const Session = @import("Session.zig");
@@ -12,6 +13,7 @@ const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
 
 listener: i32,
+scheduled: bool = false,
 inputs: ?*Inputs = null,
 job_id: ?u32 = null,
 cancel: i32 = -1,
@@ -109,7 +111,7 @@ pub fn send(fd: i32, bytes: []const u8) !void {
     }
 }
 
-fn respond(fd: i32, status: []const u8, body: []const u8) !void {
+pub fn respond(fd: i32, status: []const u8, body: []const u8) !void {
     var buffer: [512]u8 = undefined;
     const headers = try std.fmt.bufPrint(
         &buffer,
@@ -121,7 +123,7 @@ fn respond(fd: i32, status: []const u8, body: []const u8) !void {
     try send(fd, body);
 }
 
-const Request = struct {
+pub const Request = struct {
     method: []const u8,
     path: []const u8,
     body: []const u8,
@@ -133,36 +135,41 @@ const Request = struct {
             const size = c.read(fd, buffer[count..].ptr, buffer.len - count);
             if (size <= 0) return error.ClientDisconnected;
             count += @intCast(size);
-            const end = std.mem.indexOf(u8, buffer[0..count], "\r\n\r\n") orelse continue;
-            var lines = std.mem.splitSequence(u8, buffer[0..end], "\r\n");
-            var fields = std.mem.tokenizeScalar(u8, lines.first(), ' ');
-            const method = fields.next() orelse return error.BadRequest;
-            var path = fields.next() orelse return error.BadRequest;
-            if (std.mem.startsWith(u8, path, "/v1.52/")) path = path[6..];
-            const version = fields.next() orelse return error.BadRequest;
-            if (!std.mem.eql(u8, version, "HTTP/1.1") or fields.next() != null)
-                return error.BadRequest;
-            var length: usize = 0;
-            var has_length = false;
-            while (lines.next()) |line| {
-                if (std.ascii.startsWithIgnoreCase(line, "Transfer-Encoding:"))
-                    return error.BadRequest;
-                if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
-                    if (has_length) return error.BadRequest;
-                    has_length = true;
-                    length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " "), 10);
-                }
-            }
-            if (length > buffer.len - end - 4) return error.RequestTooLarge;
-            if (count - end - 4 < length) continue;
-            if (count - end - 4 != length) return error.BadRequest;
-            return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length] };
+            if (try parse(buffer, count)) |request| return request;
         }
         return error.RequestTooLarge;
     }
+
+    pub fn parse(buffer: []const u8, count: usize) !?Request {
+        std.debug.assert(count <= buffer.len);
+        const end = std.mem.indexOf(u8, buffer[0..count], "\r\n\r\n") orelse return null;
+        var lines = std.mem.splitSequence(u8, buffer[0..end], "\r\n");
+        var fields = std.mem.tokenizeScalar(u8, lines.first(), ' ');
+        const method = fields.next() orelse return error.BadRequest;
+        var path = fields.next() orelse return error.BadRequest;
+        if (std.mem.startsWith(u8, path, "/v1.52/")) path = path[6..];
+        const version = fields.next() orelse return error.BadRequest;
+        if (!std.mem.eql(u8, version, "HTTP/1.1") or fields.next() != null)
+            return error.BadRequest;
+        var length: usize = 0;
+        var has_length = false;
+        while (lines.next()) |line| {
+            if (std.ascii.startsWithIgnoreCase(line, "Transfer-Encoding:"))
+                return error.BadRequest;
+            if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                if (has_length) return error.BadRequest;
+                has_length = true;
+                length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " "), 10);
+            }
+        }
+        if (length > buffer.len - end - 4) return error.RequestTooLarge;
+        if (count - end - 4 < length) return null;
+        if (count - end - 4 != length) return error.BadRequest;
+        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length] };
+    }
 };
 
-fn handle(self: *Server, fd: i32, request: Request) !void {
+pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const path = std.mem.sliceTo(request.path, '?');
     const post = std.mem.eql(u8, request.method, "POST");
     std.log.info("Wick {s} {s}", .{ request.method, request.path });
@@ -191,6 +198,7 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
         const plan = try mounts.select(value.HostConfig, self.source, self.cache);
+        if (self.scheduled and plan != .source) return error.BadMount;
         if (connected and (!self.network or plan != .build)) return error.UnsupportedNetwork;
         const next = self.number + 1;
         var result: [128]u8 = undefined;
@@ -213,7 +221,8 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
     const base = try std.fmt.bufPrint(&buffer, "/containers/{d:0>64}", .{id});
     if (self.state != .empty and std.mem.startsWith(u8, path, base)) {
         const action = path[base.len..];
-        if (post and std.mem.eql(u8, action, "/attach") and self.state == .created and
+        if (post and std.mem.eql(u8, action, "/attach") and
+            (self.state == .created or (self.scheduled and self.state == .running)) and
             self.attached < 0)
         {
             try send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
@@ -245,7 +254,8 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
 // The lifecycle worker and the kill reader take turns owning accept.
 // The embedding probe can supply preconnected Unix streams for sandbox tests.
 pub const Inputs = struct {
-    fds: [96]i32 = undefined,
+    pub const inputs_max = 96;
+    fds: [inputs_max]i32 = undefined,
     count: usize = 0,
     next: usize = 0,
 
@@ -275,32 +285,41 @@ pub const Inputs = struct {
 };
 
 fn connection(self: *Server) !i32 {
+    if (!self.replay and self.inputs == null) try waitReadable(self.listener, self.cancel);
+    return self.acceptReady();
+}
+
+pub fn acceptReady(self: *Server) !i32 {
     const fd = if (self.inputs) |inputs| take: {
         if (inputs.next == inputs.count) return error.NoClient;
         const fd = inputs.fds[inputs.next];
         inputs.next += 1;
         break :take fd;
-    } else if (self.replay) try self.nextRequest() else accept: {
-        try waitReadable(self.listener, self.cancel);
-        break :accept c.accept(self.listener, null, null);
-    };
-    if (fd < 0) return error.AcceptFailed;
+    } else if (self.replay) try self.nextRequest() else c.accept(self.listener, null, null);
+    if (fd < 0) {
+        if (std.c._errno().* == c.EAGAIN) return error.WouldBlock;
+        return error.AcceptFailed;
+    }
     errdefer close(fd);
     var flag: c_int = 1;
     if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &flag, @sizeOf(c_int)) != 0)
         return error.SocketOptionFailed;
+    try nonblocking(fd);
     return fd;
+}
+
+pub fn nonblocking(fd: i32) !void {
+    // Darwin sys/fcntl.h (macOS 27.2 SDK). Keep partial stream writes
+    // interruptible even when the peer has stopped reading.
+    const flags = c.fcntl(fd, c.F_GETFL);
+    if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
+        return error.SocketOptionFailed;
 }
 
 fn acceptRequest(self: *Server) !void {
     const fd = try self.connection();
     defer if (self.attached != fd and self.waiting != fd) close(fd);
     var buffer: [32768]u8 = undefined;
-    // Darwin sys/fcntl.h (macOS 27.2 SDK). Keep partial stream writes
-    // interruptible even when the peer has stopped reading.
-    const flags = c.fcntl(fd, c.F_GETFL);
-    if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
-        return error.SocketOptionFailed;
     const request = Request.read(fd, self.cancel, &buffer) catch |err| {
         if (err == error.Cancelled or self.replay) return err;
         return;
@@ -613,13 +632,22 @@ pub fn stream(self: *Server, stdout: bool, data: []const u8) void {
 }
 
 pub fn finish(self: *Server, code: u8) !void {
+    self.markExited(code);
+    while (self.waiting < 0) try self.acceptRequest();
+    try self.replyWait();
+}
+
+pub fn markExited(self: *Server, code: u8) void {
     self.exit_code = code;
     self.plan = .empty;
     self.connected = false;
     close(self.attached);
     self.attached = -1;
     self.state = .exited;
-    while (self.waiting < 0) try self.acceptRequest();
+}
+
+pub fn replyWait(self: *Server) !void {
+    std.debug.assert(self.waiting >= 0 and self.state == .exited);
     var buffer: [64]u8 = undefined;
     const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
     send(self.waiting, body) catch |err| if (self.replay) return err;
@@ -661,7 +689,7 @@ test "a stalled attach reader drops only its own stream" {
 
 // Docker Engine API v1.52 POST /containers/{id}/kill. This fixture
 // supports only SIGKILL and full IDs. A reply is owed only after wait4.
-fn killTarget(request: Request) !u32 {
+pub fn killTarget(request: Request) !u32 {
     if (!std.mem.eql(u8, request.method, "POST") or request.body.len != 0)
         return error.BadRequest;
     const prefix = "/containers/";

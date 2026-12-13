@@ -5,6 +5,7 @@ const std = @import("std");
 pub const record = 4096;
 pub const batch = 4 * record;
 pub const batches = 512;
+pub const scheduled_jobs_max = 16;
 pub const header = 16;
 pub const depth = 4;
 pub const tail = 137;

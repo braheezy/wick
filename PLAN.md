@@ -798,3 +798,23 @@ Connect the bounded live grant path to the per-user Wick socket. Accept a Docker
 ### 6e. Serve independently scheduled jobs through a persistent Wick socket
 
 Remove the prescribed order of lifecycle requests. Keep a single guest warm across arbitrary arrivals within the two-job bound. Give each active generation its own attach, wait and kill state. Service control even while a client is sending a partial header or a different stream is saturated. Test both slot orders, concurrent duplicate kills, natural completion, disconnect and generation reuse. Bound request memory and shutdown time. Run a pinned Docker CLI workflow on the named socket when available and retain the connected-stream regression suite.
+
+**Implementation.** The opt-in scheduled fixture serves up to 16 creates per boot with two resident slots. Exited jobs occupy a slot until removal unless auto-remove was requested. Each of 12 connections has an 8 KiB request buffer and incomplete requests expire after three seconds. Each job buffers at most 16 KiB of payload plus Docker framing. A disconnected reader releases its backpressure and Wick discards subsequent output for that stream. A local `POST /wick/shutdown` or the 90-second deadline starts orderly shutdown before the smoke alarm at 120 seconds.
+
+Use the disposable kernel, modules and cache seed from 5z. The scheduled jobs use the read-only source fixture without network or job cache access.
+
+```sh
+zig build schedule-test -Doptimize=ReleaseSafe -Dsocket-pairs=true \
+  -Dwick-replay=true -Didle-sample=true -Duio-module="$UIO" \
+  -Duio-platform="$UIO_PLATFORM" -Dtree-groups=8 -Dfs-module="$MODULE" \
+  -Dtree=true -Dtree-attrs=true -Dtree-plus=true -Dtree-entries=true \
+  -Dwick-cache="$SEED" -- "$IMAGE"
+```
+
+**Hardware results.** Five ReleaseSafe runs each exercised six jobs in one guest over inherited Unix streams. The client checked reverse starts, capacity conflicts, partial headers, saturated readers, exact output including the short tail, duplicate kills, stale IDs after reuse, late waits and natural exit after disconnect. With both final readers stalled, the interval from shutdown request through acknowledgement and both wait replies measured 0.661 ms median and 1.302 ms maximum. Guest teardown was verified separately and excluded from timing. The 6d mixed connected regression also passed.
+
+Omit `-Dsocket-pairs=true` to exercise bind, listen, accept and Docker 29.10.2 (build 57d3ebd50e) running `docker wait` with API 1.52. The sandbox returned EPERM at bind, so this path remains unverified.
+
+### 6f. Run mixed workloads under the persistent Wick scheduler
+
+Allow independent jobs to combine read-only sources, a guest-native writable cache and opt-in wick-local networking. Enforce per-job policy and reject conflicting writers before launch. Verify cache contents after cancellation and reuse, network isolation, and control progress under simultaneous filesystem activity and output backpressure. Measure throughput and cancellation latency against equivalent 6c and 6d workloads. Retain the connected regression and verify the named Docker CLI workflow on a host that permits binding.

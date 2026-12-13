@@ -1,0 +1,412 @@
+// Worker-owned Wick v3 scheduling. The stopped owner still validates and
+// snapshots each grant. A blocked stream retains only its own framed batch.
+const std = @import("std");
+const c = @import("c");
+const Server = @import("server.zig");
+const wire = @import("binary.zig");
+const Self = @This();
+const Request = Server.Request;
+const Command = wire.Command;
+
+const Client = struct {
+    fd: i32 = -1,
+    bytes: [8192]u8 = undefined,
+    used: usize = 0,
+    opened: std.Io.Timestamp = .zero,
+
+    fn release(self: *Client) void {
+        Server.close(self.fd);
+        self.fd = -1;
+        self.used = 0;
+    }
+};
+
+const Job = struct {
+    api: Server = .{ .listener = -1, .job_id = 0, .scheduled = true },
+    generation: u32 = 0,
+    window: Server.Bulk.Window = .{},
+    kill: i32 = -1,
+    start: i32 = -1,
+
+    fn release(self: *Job) void {
+        self.api.deinit();
+        Server.close(self.kill);
+        Server.close(self.start);
+        self.* = .{};
+    }
+
+    fn flush(self: *Job) !void {
+        const window = &self.window;
+        if (window.state != .buffered) return;
+        if (self.api.attached >= 0) {
+            window.flush(self.api.attached) catch |err| {
+                if (err != error.ClientDisconnected) return err;
+                Server.close(self.api.attached);
+                self.api.attached = -1;
+            };
+            if (self.api.attached >= 0 and window.sent < window.limit) return;
+        }
+        window.sent = 0;
+        window.state = .ready;
+        window.sequence += 1;
+    }
+
+    fn complete(self: *Job, code: u8) !void {
+        self.api.markExited(code);
+        if (self.api.waiting >= 0) try self.api.replyWait();
+        if (self.kill >= 0) {
+            if (code == 137) {
+                Server.acknowledgeKill(self.kill);
+            } else {
+                reject(self.kill, "409 Conflict");
+                Server.close(self.kill);
+            }
+            self.kill = -1;
+        }
+        if (self.api.automatic) self.release();
+    }
+};
+
+const clients_max = 12;
+clients: [clients_max]Client = @splat(.{}),
+jobs: [2]Job = .{ .{}, .{} },
+created: u32 = 0,
+last: u32 = 0,
+cursor: usize = 0,
+shutdown: i32 = -1,
+opened: std.Io.Timestamp = .zero,
+closing: bool = false,
+
+pub fn deinit(self: *Self) void {
+    for (&self.clients) |*client| client.release();
+    for (&self.jobs) |*job| job.release();
+    Server.close(self.shutdown);
+    self.shutdown = -1;
+}
+
+fn find(self: *Self, generation: u32) !*Job {
+    const job = &self.jobs[generation % 2];
+    if (generation == 0 or generation != job.generation or job.api.state != .running)
+        return error.StaleGeneration;
+    return job;
+}
+
+pub fn sequence(self: *Self, generation: u32) !u32 {
+    return (try self.find(generation)).window.sequence;
+}
+
+fn consume(self: *Self, bulk: *Server.Bulk) !void {
+    const cmd = bulk.pending;
+    const event = try wire.Event.decode(bulk.receiver.bytes[0..wire.header]);
+    if (event.id != cmd.id) return error.StaleGeneration;
+    if (cmd.op == .offer) {
+        if (event.kind != .capability or event.value != 1) return error.MissingRing;
+        return;
+    }
+    const job = try self.find(cmd.id);
+    const window = &job.window;
+    const payload = bulk.receiver.bytes[wire.header..];
+    switch (cmd.op) {
+        .start, .ring => {
+            if (event.kind != .started or event.value != 0) return error.BadStart;
+            Server.respond(job.start, "204 No Content", "") catch |err| {
+                if (err != error.ClientDisconnected) return err;
+            };
+            Server.close(job.start);
+            job.start = -1;
+        },
+        .grant, .tail => {
+            if (event.kind != .published or event.value != window.sequence)
+                return error.StalePublication;
+            if (cmd.op == .grant) return window.load(payload[0..wire.batch], event.value);
+            if (window.sequence != wire.batches or window.state != .ready) return error.BadTail;
+            window.limit = 8 + wire.tail;
+            window.bytes[0..4].* = .{ 1, 0, 0, 0 };
+            std.mem.writeInt(u32, window.bytes[4..8], wire.tail, .big);
+            @memcpy(window.bytes[8..window.limit], payload[0..wire.tail]);
+            window.state = .buffered;
+        },
+        .kill, .finish => {
+            if (event.kind != .exited or event.value > 255) return error.BadExit;
+            if (event.value != 7 and !(cmd.op == .kill and event.value == 137))
+                return error.ChildFailed;
+            try job.complete(@intCast(event.value));
+        },
+        else => return error.UnexpectedEvent,
+    }
+}
+
+fn reject(fd: i32, status: []const u8) void {
+    Server.respond(fd, status, "{\"message\":\"request rejected\"}") catch |err| {
+        std.log.debug("reply dropped: {s}", .{@errorName(err)});
+    };
+}
+
+fn create(self: *Self, base: *Server, fd: i32, request: Request) !void {
+    if (self.created == wire.scheduled_jobs_max) return reject(fd, "409 Conflict");
+    for (&self.jobs) |*job| {
+        if (job.api.state != .empty) continue;
+        job.api.source = base.source;
+        job.api.job_id = self.created + 1;
+        try job.api.handle(fd, request);
+        if (job.api.state == .created) self.created += 1;
+        return;
+    }
+    reject(fd, "409 Conflict");
+}
+
+// Docker Engine API v1.52 /containers/{id}/{attach,start,wait,kill}.
+// An accepted socket has exactly one owner, even on duplicate requests.
+fn route(self: *Self, base: *Server, client: *Client, request: Request) !void {
+    const fd = client.fd;
+    const path = std.mem.sliceTo(request.path, '?');
+    const post = std.mem.eql(u8, request.method, "POST");
+    if (self.closing) return reject(fd, "409 Conflict");
+    if (post and std.mem.eql(u8, path, "/wick/shutdown")) {
+        self.closing = true;
+        self.shutdown = fd;
+        client.fd = -1;
+        return;
+    }
+    if (std.mem.eql(u8, path, "/_ping")) {
+        const head = std.mem.eql(u8, request.method, "HEAD");
+        return Server.respond(fd, "200 OK", if (head) "" else "OK");
+    }
+    if (post and std.mem.eql(u8, path, "/containers/create"))
+        return self.create(base, fd, request);
+    for (&self.jobs) |*job| {
+        const api = &job.api;
+        if (api.state == .empty) continue;
+        var buf: [80]u8 = undefined;
+        const prefix = try std.fmt.bufPrint(&buf, "/containers/{d:0>64}", .{api.job_id.?});
+        if (!std.mem.startsWith(u8, path, prefix)) continue;
+        const action = path[prefix.len..];
+        if (post and std.mem.eql(u8, action, "/start")) {
+            if (api.state != .created) return reject(fd, "409 Conflict");
+            api.state = .running;
+            job.start = fd;
+            client.fd = -1;
+            return;
+        }
+        if (post and std.mem.eql(u8, action, "/kill")) {
+            if (try Server.killTarget(request) != api.job_id.?) return error.BadRequest;
+            if (api.state != .running or job.kill >= 0) return reject(fd, "409 Conflict");
+            job.kill = fd;
+            client.fd = -1;
+            return;
+        }
+        try api.handle(fd, request);
+        if (api.attached == fd or api.waiting == fd) client.fd = -1;
+        if (api.state == .exited and api.waiting >= 0) try api.replyWait();
+        if (api.state == .empty) job.release();
+        return;
+    }
+    reject(fd, "404 Not Found");
+}
+
+fn readClient(self: *Self, base: *Server, client: *Client) void {
+    const rest = client.bytes[client.used..];
+    const n = c.recv(client.fd, rest.ptr, rest.len, c.MSG_DONTWAIT);
+    if (n < 0 and std.c._errno().* == c.EAGAIN) return;
+    if (n <= 0) return client.release();
+    client.used += @intCast(n);
+    const parsed = Request.parse(&client.bytes, client.used) catch {
+        reject(client.fd, "400 Bad Request");
+        return client.release();
+    };
+    if (parsed) |request| {
+        self.route(base, client, request) catch {
+            if (client.fd >= 0) reject(client.fd, "400 Bad Request");
+        };
+        client.release();
+    } else if (client.used == client.bytes.len) {
+        reject(client.fd, "413 Payload Too Large");
+        client.release();
+    }
+}
+
+// Inherited streams stand in for the listener in the sandbox. A client
+// that has sent no bytes must not hide a later readable connection.
+fn listeners(base: *Server, out: []std.c.pollfd) []std.c.pollfd {
+    const inputs = base.inputs orelse {
+        out[0] = .{ .fd = base.listener, .events = std.c.POLL.IN };
+        return out[0..1];
+    };
+    const remaining = inputs.fds[inputs.next..inputs.count];
+    for (remaining, 0..) |fd, i| out[i] = .{ .fd = fd, .events = std.c.POLL.IN };
+    return out[0..remaining.len];
+}
+
+// One receive per ready connection, one accept and one window per job
+// per turn. Always observe the shutdown pipe before touching clients.
+fn service(self: *Self, io: std.Io, base: *Server, block: bool) !void {
+    const Poll = std.c.pollfd;
+    const fixed = 1 + clients_max + 2;
+    var fds: [fixed + Server.Inputs.inputs_max]Poll = undefined;
+    const incoming = listeners(base, fds[fixed..]);
+    fds[0] = .{ .fd = base.cancel, .events = std.c.POLL.IN };
+    for (&self.clients, 0..) |*client, i| {
+        fds[1 + i] = .{ .fd = client.fd, .events = std.c.POLL.IN };
+    }
+    for (&self.jobs, 0..) |*job, i| {
+        const fd = if (job.window.state == .buffered) job.api.attached else -1;
+        fds[1 + clients_max + i] = .{ .fd = fd, .events = std.c.POLL.OUT };
+    }
+    const ready = std.c.poll(&fds, @intCast(fixed + incoming.len), if (block) 100 else 0);
+    if (ready < 0) return error.PollFailed;
+    if (fds[0].revents != 0) return error.Cancelled;
+    const now = std.Io.Clock.awake.now(io);
+    // Leave time to reap both jobs before the smoke probe's 120 s alarm.
+    if (self.opened.durationTo(now).toMilliseconds() >= 90_000) self.closing = true;
+    for (&self.jobs, 0..) |*job, i| {
+        if (job.api.attached < 0 or fds[1 + clients_max + i].revents != 0)
+            try job.flush();
+    }
+    if (self.closing) return;
+    for (&self.clients, 0..) |*client, i| {
+        if (client.fd < 0) continue;
+        if (client.opened.durationTo(now).toMilliseconds() >= 3000) {
+            client.release();
+        } else if (fds[1 + i].revents != 0) self.readClient(base, client);
+    }
+    for (incoming, 0..) |entry, index| {
+        if (entry.revents == 0) continue;
+        if (base.inputs) |inputs| {
+            const remaining = inputs.fds[inputs.next..inputs.count];
+            std.mem.copyBackwards(i32, remaining[1..][0..index], remaining[0..index]);
+            remaining[0] = entry.fd;
+        }
+        const fd = base.acceptReady() catch |err| switch (err) {
+            // A peer can disappear between poll, accept and configuring
+            // its stream. acceptReady closes the failed descriptor.
+            error.WouldBlock, error.SocketOptionFailed => return,
+            else => return err,
+        };
+        for (&self.clients) |*client| {
+            if (client.fd >= 0) continue;
+            client.fd = fd;
+            client.opened = now;
+            self.readClient(base, client);
+            return;
+        }
+        reject(fd, "503 Service Unavailable");
+        Server.close(fd);
+        return;
+    }
+}
+
+fn choose(self: *Self) !?Command {
+    for (&self.jobs) |*job| {
+        if (job.api.state != .running or job.generation == 0) continue;
+        if (self.closing or job.kill >= 0)
+            return .{ .op = .kill, .id = job.generation };
+    }
+    for (0..2) |n| {
+        const i = (self.cursor + n) % 2;
+        const job = &self.jobs[i];
+        if (job.api.state != .running) continue;
+        if (job.generation == 0) {
+            const first = self.last == 0;
+            self.last += 1;
+            if (self.last % 2 != i) self.last += 1;
+            job.generation = self.last;
+            self.cursor = 1 - i;
+            return .{ .op = if (first) .ring else .start, .id = job.generation };
+        }
+        if (job.window.state != .ready) continue;
+        self.cursor = 1 - i;
+        const seq = job.window.sequence;
+        if (seq < wire.batches) return try job.window.credit(job.generation);
+        return .{ .op = if (seq == wire.batches) .tail else .finish, .id = job.generation };
+    }
+    if (self.closing) {
+        if (self.shutdown >= 0) {
+            Server.respond(self.shutdown, "204 No Content", "") catch |err| {
+                if (err != error.ClientDisconnected) return err;
+            };
+        }
+        Server.close(self.shutdown);
+        self.shutdown = -1;
+        return .{ .op = .done, .id = 0 };
+    }
+    return null;
+}
+
+pub fn step(self: *Self, io: std.Io, base: *Server, bulk: *Server.Bulk, out: []u8) !usize {
+    if (bulk.receiver.used == 0) {
+        if (base.inputs == null) try Server.nonblocking(base.listener);
+        self.opened = std.Io.Clock.awake.now(io);
+        bulk.pending = .{ .op = .offer, .id = Server.ring.layout_id };
+        return bulk.pending.encode(out);
+    }
+    try self.consume(bulk);
+    for (0..4096) |turn| {
+        try self.service(io, base, turn != 0);
+        if (try self.choose()) |command| {
+            bulk.pending = command;
+            return command.encode(out);
+        }
+    }
+    return error.SchedulerBudget;
+}
+
+test "reverse starts map to distinct slots and recycled slots reject old publications" {
+    var scheduler = Self{};
+    defer scheduler.deinit();
+    scheduler.jobs[1].api.state = .running;
+    const second = (try scheduler.choose()).?;
+    try std.testing.expect(second.op == .ring and second.id % 2 == 1);
+    scheduler.jobs[0].api.state = .running;
+    const first = (try scheduler.choose()).?;
+    try std.testing.expect(first.op == .start and first.id > second.id and first.id % 2 == 0);
+    scheduler.jobs[1].release();
+    scheduler.jobs[1].api.state = .running;
+    const replacement = (try scheduler.choose()).?;
+    try std.testing.expect(replacement.op == .start and replacement.id > first.id);
+    try std.testing.expectError(error.StaleGeneration, scheduler.sequence(second.id));
+    try std.testing.expectEqual(0, try scheduler.sequence(replacement.id));
+    const a = (try scheduler.choose()).?;
+    const b = (try scheduler.choose()).?;
+    try std.testing.expect(a.id == first.id and b.id == replacement.id);
+}
+
+test "shutdown retires both blocked generations before done" {
+    var scheduler = Self{ .closing = true };
+    defer scheduler.deinit();
+    var bulk = Server.Bulk{ .port = .ring };
+    for (&scheduler.jobs, 0..) |*job, i| {
+        job.api.state = .running;
+        job.generation = @intCast(2 + i);
+        job.window.state = .buffered;
+    }
+    for (0..2) |i| {
+        bulk.pending = (try scheduler.choose()).?;
+        try std.testing.expect(bulk.pending.op == .kill and bulk.pending.id == 2 + i);
+        const exit = wire.Event{ .kind = .exited, .id = bulk.pending.id, .value = 137 };
+        exit.encode(bulk.receiver.bytes[0..wire.header]);
+        try scheduler.consume(&bulk);
+    }
+    try std.testing.expect((try scheduler.choose()).?.op == .done);
+}
+
+test "partial clients have a deadline and newly accepted streams are nonblocking" {
+    var pair: [2]i32 = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) == 0);
+    defer Server.close(pair[1]);
+    var inputs = Server.Inputs{ .count = 1 };
+    inputs.fds[0] = pair[0];
+    defer inputs.deinit();
+    const io = std.testing.io;
+    var scheduler = Self{ .opened = std.Io.Clock.awake.now(io) };
+    defer scheduler.deinit();
+    var base = Server{ .listener = -1, .inputs = &inputs };
+    try Server.send(pair[1], "POST /");
+    try scheduler.service(io, &base, false);
+    const client = &scheduler.clients[0];
+    try std.testing.expect(client.fd == pair[0] and client.used == 6);
+    const flags = c.fcntl(client.fd, c.F_GETFL);
+    try std.testing.expect(flags >= 0 and flags & c.O_NONBLOCK != 0);
+    client.opened = .zero;
+    try scheduler.service(io, &base, false);
+    try std.testing.expect(client.fd == -1);
+}

@@ -8,6 +8,7 @@ const Self = @This();
 
 port: wire.Port,
 policy: Policy = .baseline,
+scheduler: ?*Server.Scheduler = null,
 retained: bool = false,
 peer_send_bytes: c_int = 0,
 kill_fd: i32 = -1,
@@ -43,6 +44,7 @@ pub const Policy = enum {
     live,
     silent,
     clients,
+    scheduled,
 
     pub fn paused(self: Policy) bool {
         return self == .silent or self == .clients;
@@ -50,6 +52,7 @@ pub const Policy = enum {
 };
 
 pub fn deinit(self: *Self) void {
+    if (self.scheduler) |scheduler| scheduler.deinit();
     Server.close(self.kill_fd);
     self.kill_fd = -1;
     for (&self.clients) |*client| {
@@ -110,21 +113,22 @@ fn finish(self: *Self, id: u32, code: u8) !void {
 
 // Docker Engine v1.52 attach multiplexing. Keep unsent tails until the
 // reader progresses or its generation is cancelled. Only one grant per slot.
-const Window = struct {
+pub const Window = struct {
     const stride = 8 + wire.record;
     bytes: [4 * stride]u8 = undefined,
+    limit: usize = 4 * stride,
     state: enum { ready, granted, buffered } = .ready,
     sent: usize = 0,
     consumed: usize = 0,
     sequence: u32 = 0,
 
-    fn credit(self: *Window, id: u32) !wire.Command {
+    pub fn credit(self: *Window, id: u32) !wire.Command {
         if (self.state != .ready or self.sequence >= wire.batches) return error.NoCredit;
         self.state = .granted;
         return .{ .op = .grant, .id = id };
     }
 
-    fn load(self: *Window, payload: []const u8, sequence: u32) !void {
+    pub fn load(self: *Window, payload: []const u8, sequence: u32) !void {
         if (sequence != self.sequence or self.state != .granted or payload.len != wire.batch)
             return error.BadSequence;
         self.state = .buffered;
@@ -136,10 +140,10 @@ const Window = struct {
         }
     }
 
-    fn flush(self: *Window, fd: i32) !void {
+    pub fn flush(self: *Window, fd: i32) !void {
         std.debug.assert(self.state == .buffered);
-        while (self.sent < self.bytes.len) {
-            const rest = self.bytes[self.sent..];
+        while (self.sent < self.limit) {
+            const rest = self.bytes[self.sent..self.limit];
             const n = c.send(fd, rest.ptr, rest.len, c.MSG_DONTWAIT);
             if (n < 0 and std.c._errno().* == c.EAGAIN) return;
             if (n <= 0) return error.ClientDisconnected;
@@ -207,6 +211,7 @@ const Window = struct {
 };
 
 pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
+    if (self.scheduler) |scheduler| return scheduler.step(io, base, self, out);
     if (self.receiver.used == 0) {
         self.started = std.Io.Clock.awake.now(io);
         self.cpu = std.Io.Clock.cpu_process.now(io);
@@ -459,7 +464,10 @@ pub fn ringGrant(self: *Self) !?@import("ring.zig").Grant {
         .grant, .burst, .tail, .probe, .resume_grant, .live => {},
         else => return null,
     }
-    const seq = self.windows[self.pending.id % 2].sequence;
+    const seq = if (self.scheduler) |scheduler|
+        try scheduler.sequence(self.pending.id)
+    else
+        self.windows[self.pending.id % 2].sequence;
     return try @import("ring.zig").Grant.init(self.pending, seq);
 }
 
@@ -501,7 +509,7 @@ fn cancelAt(mixed: bool) u32 {
 }
 
 pub fn armArrival(self: *const Self, mixed: bool) bool {
-    if (self.round >= 2 or self.policy == .blocked) return false;
+    if (self.scheduler != null or self.round >= 2 or self.policy == .blocked) return false;
     if (self.policy.paused()) {
         const victim: u32 = if (self.round == 0) 1 else 4;
         return self.pending.op == .live and self.pending.id == victim;
