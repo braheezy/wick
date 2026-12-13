@@ -99,7 +99,7 @@ pub fn build(b: *std.Build) void {
     }
     const run_tests = b.addRunArtifact(tests);
     b.step("test", "Run Wisp tests without hypervisor access").dependOn(&run_tests.step);
-    const sources = &[_][]const u8{ "build.zig", "src", "guest", "wick" };
+    const sources = &[_][]const u8{ "build.zig", "src", "guest", "wick", "examples" };
     const fmt = b.addFmt(.{
         .paths = b.pathList(sources ++ &[_][]const u8{"build.zig.zon"}),
         .check = true,
@@ -350,6 +350,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .safe,
         }),
     });
+    addEmbedExample(b, wisp, target, optimize, archive, recovery);
     const pack = b.addRunArtifact(archive);
     pack.addArtifactArg(init);
     if (wick or replay or scale) {
@@ -673,4 +674,81 @@ fn signedRun(b: *std.Build, signed_probe: std.Build.LazyPath) *std.Build.Step.Ru
     const run_probe = b.addSystemCommand(&.{"/usr/bin/env"});
     run_probe.addFileArg(signed_probe);
     return run_probe;
+}
+
+fn addEmbedExample(
+    b: *std.Build,
+    wisp: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    archive: *std.Build.Step.Compile,
+    recovery: bool,
+) void {
+    const boot = @import("src/boot_layout.zig");
+    const step = b.step("embed", "Boot standalone Linux twice with an optional new disk");
+    const artifacts = b.step("embed-artifacts", "Install the standalone device tree and initramfs");
+    const ram = b.option(u16, "embed-ram-mib", "Even guest RAM size in MiB (128-1024)") orelse boot.default_mib;
+    const disk = b.option(bool, "embed-disk", "Require a fresh raw disk path") orelse true;
+    const memory = boot.calculate(ram) catch {
+        const fail = b.addFail("embed-ram-mib must be even and between 128 and 1024");
+        step.dependOn(&fail.step);
+        artifacts.dependOn(&fail.step);
+        return;
+    };
+    const config = b.addOptions();
+    config.addOption(u16, "ram_mib", ram);
+    config.addOption(bool, "disk", disk);
+    config.addOption(bool, "recovery", recovery);
+    const guest = b.addExecutable(.{
+        .name = "embed-init",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/init.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
+            .optimize = .small,
+        }),
+    });
+    guest.root_module.addOptions("config", config);
+    guest.root_module.addAnonymousImport("disk", .{ .root_source_file = b.path("guest/disk.zig") });
+    const pack = b.addRunArtifact(archive);
+    pack.addArtifactArg(guest);
+    const initramfs = pack.captureStdOut(.{ .basename = "embed.cpio" });
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(b.path("guest/platform.dts"), "platform.dts");
+    const dts = files.add("embed.dts", b.fmt(
+        \\/include/ "platform.dts"
+        \\/ {{
+        \\    compatible = "wisp,embedded";
+        \\    chosen {{
+        \\        linux,initrd-start = <0 0x{x}>;
+        \\        linux,initrd-end = <0 0x{x}>;
+        \\    }};
+        \\    memory@40000000 {{ reg = <0 0x40000000 0 0x{x}>; }};
+        \\}};
+    , .{ boot.base + memory.initrd_offset, boot.base + memory.ram_bytes, memory.ram_bytes }));
+    const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
+    const dtb = dtc.addOutputFileArg("embed.dtb");
+    dtc.addFileArg(dts);
+    artifacts.dependOn(&b.addInstallFile(dtb, "embed.dtb").step);
+    artifacts.dependOn(&b.addInstallFile(initramfs, "embed.cpio").step);
+
+    const example = b.addExecutable(.{
+        .name = "wisp-embed",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/embed.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wisp", .module = wisp }},
+        }),
+    });
+    example.root_module.addOptions("config", config);
+    example.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
+    example.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
+    if (recovery) example.root_module.addImport("recovery", b.createModule(.{
+        .root_source_file = b.path("src/hvf/vm_recovery.zig"),
+        .imports = &.{.{ .name = "wisp", .module = wisp }},
+    }));
+    const run = signedRun(b, signProbe(b, example));
+    run.stdio = .inherit;
+    run.addPassthruArgs();
+    step.dependOn(&run.step);
 }

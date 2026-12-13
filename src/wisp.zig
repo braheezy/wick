@@ -1,3 +1,5 @@
+pub const Board = @import("Board.zig");
+pub const FileDisk = @import("hvf/FileDisk.zig");
 pub const Vm = @import("hvf/Vm.zig");
 pub const balloon = @import("virtio/balloon.zig");
 pub const net = @import("virtio/net.zig");
@@ -11,7 +13,11 @@ pub const guest_memory = @import("guest_memory.zig");
 pub const linux_image = @import("linux_image.zig");
 
 test {
-    if (comptime supportsHostTarget(@import("builtin").target)) _ = Vm;
+    if (comptime supportsHostTarget(@import("builtin").target)) {
+        _ = Vm;
+        _ = Board;
+        _ = FileDisk;
+    }
     _ = fs;
     _ = net;
     _ = balloon;

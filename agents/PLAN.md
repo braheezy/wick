@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next milestone — make Wisp independently usable.** The first Docker workflow passed on Apple Silicon.
+**In progress — make Wisp independently usable.** The first Docker workflow passed on Apple Silicon.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -26,7 +26,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 ## 2. Make Wisp independently usable
 
-Provide a reproducible kernel and initramfs build and a documented embedding example. Let callers configure CPU count, RAM, storage and devices. Complete multi-vCPU startup, interrupts, stop and teardown. Keep benchmark fixtures outside the normal launch path.
+**Verified on Apple Silicon.** The [standalone example](EMBED.md) boots Linux twice without Wick. Diskless boots passed at 192 MiB. File-backed writes and flushes survived VM and disk remapping at 384 MiB in Debug and 256 MiB in ReleaseSafe. Startup rollback, device reset and shutdown with a pending write passed. Separate builds produced identical DTB and initramfs bytes. Wisp now owns board dispatch for both the example and the existing probes.
+
+**Remaining.** Build the kernel reproducibly from pinned inputs. Add configurable CPU count, secondary vCPU startup, interrupt delivery and coordinated shutdown. Repeat the lifecycle and pending I/O checks with multiple vCPUs and measure resource use across sustained restart cycles.
 
 **Done when** a standalone caller boots Linux without Wick on one and multiple vCPUs, persists disk writes across restart, recovers from partial startup and shuts down with I/O pending. Verify resource release over repeated cycles.
 

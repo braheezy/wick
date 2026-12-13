@@ -1,0 +1,26 @@
+// ARM64 Linux v6.8 Documentation/arch/arm64/booting.rst. Keep the DTB
+// and initramfs in separate aligned regions at the top of guest memory.
+pub const base = 0x4000_0000;
+pub const mib = 1024 * 1024;
+pub const default_mib = 256;
+pub const max_mib = 1024;
+pub const region_bytes = 2 * mib;
+
+pub const Layout = struct {
+    ram_bytes: usize,
+    dtb_offset: usize,
+    initrd_offset: usize,
+};
+
+pub fn calculate(ram_mib: usize) !Layout {
+    if (ram_mib < 128 or ram_mib > max_mib or ram_mib % 2 != 0)
+        return error.InvalidRamSize;
+    const bytes = ram_mib * mib;
+    return .{
+        .ram_bytes = bytes,
+        .dtb_offset = bytes - 2 * region_bytes,
+        .initrd_offset = bytes - region_bytes,
+    };
+}
+
+pub const default = calculate(default_mib) catch unreachable;

@@ -487,7 +487,7 @@ const Devices = struct {
     control: Control,
     data: Control,
 };
-const Worker = @import("wisp").BlockWorker;
+
 const Block = @import("wisp").block.Device;
 const std = @import("std");
 const hvf = @import("hvf");
@@ -496,7 +496,7 @@ const ram_base = Vm.ram_base;
 const ram_size_bytes = Vm.ram_size_bytes;
 const dtb_offset = Vm.dtb_offset;
 const initrd_offset = Vm.initrd_offset;
-const uart_base = 0x0900_0000;
+
 const dtb = @embedFile("dtb");
 const initramfs = @embedFile("initramfs");
 
@@ -521,7 +521,16 @@ const IdleStop = struct {
 
 fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const vm = devices.vm;
-    var console = Console{ .vm = vm };
+    var console = Console{ .vm = vm, .board = .{
+        .control = if (block_enabled or wick_enabled or devices.trial.notify) &devices.control else null,
+        .expansion = if (net_enabled)
+            .{ .network = &devices.net }
+        else if (devices.trial.port == .separate)
+            .{ .console = &devices.data }
+        else
+            .empty,
+        .balloon = if (balloon_enabled) &devices.reclaim.device else null,
+    } };
     const coexist = @import("options").scale and devices.trial.coexist;
     const separate = coexist and devices.trial.port == .separate;
     const channel = if (separate) &devices.data else &devices.control;
@@ -747,71 +756,12 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                     if (devices.session.arrival_armed) devices.session.arrive();
                 }
                 if (bulk_start != null) profile.record(access);
-                const ipa = access.address;
-                const value = if (ipa >= 0x0a000000 and ipa < 0x0a005000 and ipa & 0xfff < 0x200)
-                    try virtio(devices, access)
-                else
-                    try console.mmio(io, access);
+                const value = try console.mmio(io, access);
                 try vm.complete(value);
             },
         }
     }
     return error.LinuxExitBudgetExceeded;
-}
-
-fn virtio(devices: *Devices, access: Vm.Access) !u64 {
-    const vm = devices.vm;
-    const spi: u32 = @intCast(34 + (access.address - 0x0a000000) / 0x1000);
-    const offset: u32 = @truncate(access.address & 0xfff);
-    const nic_slot = spi == 37 and devices.trial.port != .separate;
-    const byte = (spi == 36 or nic_slot) and offset >= 0x100 and
-        access.width_bytes == 1 and access.write == null;
-    if (!byte and (access.width_bytes != 4 or offset % 4 != 0)) return error.InvalidDeviceAccess;
-    return switch (spi) {
-        34 => if (vm.block) |worker| try deviceAccess(vm, worker, access, offset, spi) else empty(offset),
-        35 => if (block_enabled or wick_enabled or devices.trial.notify)
-            try deviceAccess(vm, &devices.control, access, offset, spi)
-        else
-            empty(offset),
-        36 => if (vm.fs) |worker| try deviceAccess(vm, worker, access, offset, spi) else empty(offset),
-        // Only the dedicated console experiment borrows the inactive NIC slot.
-        37 => if (net_enabled)
-            try deviceAccess(vm, &devices.net, access, offset, spi)
-        else if (devices.trial.port == .separate)
-            try deviceAccess(vm, &devices.data, access, offset, spi)
-        else
-            empty(offset),
-        38 => if (balloon_enabled)
-            try deviceAccess(vm, &devices.reclaim.device, access, offset, spi)
-        else
-            empty(offset),
-        else => unreachable,
-    };
-}
-
-// Virtio 1.3 §4.2.2. DeviceID zero marks an empty MMIO slot.
-fn empty(offset: u32) u32 {
-    return switch (offset) {
-        0 => 0x74726976,
-        4 => 2,
-        else => 0,
-    };
-}
-
-fn deviceAccess(vm: *Vm, device: anytype, access: Vm.Access, offset: u32, spi: u32) !u32 {
-    const backend = switch (@TypeOf(device)) {
-        *Worker, *FsWorker => device.device,
-        else => device,
-    };
-    if (access.write) |value| {
-        const asserted = backend.transport.interruptAsserted();
-        try device.write(@fromBackingInt(offset), @truncate(value));
-        const level = backend.transport.interruptAsserted();
-        if (level != asserted) try vm.setInterrupt(spi, level);
-        return 0;
-    }
-    const value = backend.read(offset);
-    return if (access.width_bytes == 1) value & 255 else value;
 }
 
 const Console = struct {
@@ -820,7 +770,7 @@ const Console = struct {
     sampled: bool = false,
 
     verified: bool = false,
-    registers: [8]u8 = @splat(0),
+    board: @import("wisp").Board = .{},
     line: [1024]u8 = undefined,
     line_len: usize = 0,
     ready_at: ?std.Io.Timestamp = null,
@@ -838,28 +788,9 @@ const Console = struct {
     }
 
     fn mmio(self: *Console, io: std.Io, access: Vm.Access) !u64 {
-        const ipa = access.address;
-        if (ipa < uart_base or ipa >= uart_base + self.registers.len)
-            return error.UnhandledGuestAddress;
-        if (access.width_bytes != 1) return error.UnsupportedUartAccessSize;
-        const index: usize = @intCast(ipa - uart_base);
-        const dlab = self.registers[3] & 0x80 != 0;
-
-        if (access.write) |raw| {
-            const value: u8 = @truncate(raw);
-            if (index == 0 and !dlab) {
-                try self.transmit(io, value);
-            } else {
-                self.registers[index] = value;
-            }
-            return 0;
-        }
-        return switch (index) {
-            2 => 0xc1, // FIFO present with no interrupt pending.
-            5 => 0x60, // Holding register and transmitter empty.
-            6 => 0xb0, // CTS, DSR, and carrier detect.
-            else => self.registers[index],
-        };
+        const result = try self.board.access(self.vm, access);
+        if (result.tx) |byte| try self.transmit(io, byte);
+        return result.value;
     }
 
     fn transmit(self: *Console, io: std.Io, byte: u8) !void {

@@ -9,16 +9,19 @@ const linux = @import("../linux_image.zig");
 const BlockWorker = @import("../virtio/BlockWorker.zig");
 const FsWorker = @import("../virtio/FsWorker.zig");
 
-pub const ram_base = 0x4000_0000;
-pub const ram_size_bytes = 256 * 1024 * 1024;
-pub const dtb_offset = 252 * 1024 * 1024;
-pub const initrd_offset = 254 * 1024 * 1024;
+pub const boot = @import("../boot_layout.zig");
+pub const ram_base = boot.base;
+// Compatibility constants for the default board.
+pub const ram_size_bytes = boot.default.ram_bytes;
+pub const dtb_offset = boot.default.dtb_offset;
+pub const initrd_offset = boot.default.initrd_offset;
 const host_page_bytes = 16384;
 const permissions = hvf.HV_MEMORY_READ | hvf.HV_MEMORY_WRITE | hvf.HV_MEMORY_EXEC;
 
 /// Supply an uncompressed ARM64 Image, a DTB matching this board and
 /// an initramfs. Wisp checks placement. The caller owns DTB contents.
 pub const Images = struct {
+    ram_mib: usize = boot.default_mib,
     kernel: []const u8,
     dtb: []const u8,
     initramfs: []const u8,
@@ -45,6 +48,7 @@ pub const Exit = union(enum) { progress, power_off, mmio: Access };
 allocator: std.mem.Allocator,
 ram: []u8,
 entry: u64,
+dtb_address: u64,
 block: ?*BlockWorker = null,
 fs: ?*FsWorker = null,
 state: enum { prepared, running, mmio, halted, stopped } = .prepared,
@@ -61,26 +65,28 @@ owner: std.Thread.Id,
 /// Keep lifecycle calls on this thread until deinit. Other threads may
 /// borrow interrupt and requestStop only while the vCPU is alive.
 pub fn init(allocator: std.mem.Allocator, images: Images) !*Vm {
-    const layout = try linux.layout(images.kernel, dtb_offset);
-    if (images.dtb.len == 0 or images.dtb.len > initrd_offset - dtb_offset)
+    const memory = try boot.calculate(images.ram_mib);
+    const layout = try linux.layout(images.kernel, memory.dtb_offset);
+    if (images.dtb.len == 0 or images.dtb.len > boot.region_bytes)
         return error.InvalidDeviceTreeSize;
-    if (images.initramfs.len > ram_size_bytes - initrd_offset) return error.InitramfsTooLarge;
+    if (images.initramfs.len > boot.region_bytes) return error.InitramfsTooLarge;
     const self = try allocator.create(Vm);
     errdefer allocator.destroy(self);
     if (hvf.getpagesize() != host_page_bytes) return error.HostPageSize;
     const flags = hvf.MAP_PRIVATE | hvf.MAP_ANON;
-    const mapping = hvf.mmap(null, ram_size_bytes, hvf.PROT_READ | hvf.PROT_WRITE, flags, -1, 0);
+    const mapping = hvf.mmap(null, memory.ram_bytes, hvf.PROT_READ | hvf.PROT_WRITE, flags, -1, 0);
     if (mapping == hvf.MAP_FAILED) return error.HostRamAllocationFailed;
     const ptr: [*]u8 = @ptrCast(mapping orelse return error.NullHostMapping);
     self.* = .{
-        .ram = ptr[0..ram_size_bytes],
+        .ram = ptr[0..memory.ram_bytes],
+        .dtb_address = ram_base + memory.dtb_offset,
         .allocator = allocator,
         .entry = ram_base + layout.offset,
         .owner = std.Thread.getCurrentId(),
     };
     @memcpy(self.ram[layout.offset..][0..images.kernel.len], images.kernel);
-    @memcpy(self.ram[dtb_offset..][0..images.dtb.len], images.dtb);
-    @memcpy(self.ram[initrd_offset..][0..images.initramfs.len], images.initramfs);
+    @memcpy(self.ram[memory.dtb_offset..][0..images.dtb.len], images.dtb);
+    @memcpy(self.ram[memory.initrd_offset..][0..images.initramfs.len], images.initramfs);
     return self;
 }
 
@@ -110,7 +116,7 @@ fn setup(self: *Vm, io: std.Io, devices: Devices) !void {
     try check("MPIDR_EL1", hvf.hv_vcpu_set_sys_reg(id, hvf.HV_SYS_REG_MPIDR_EL1, 1 << 31));
     try set(id, hvf.HV_REG_CPSR, 0x3c5);
     try set(id, hvf.HV_REG_PC, self.entry);
-    try set(id, hvf.HV_REG_X0, ram_base + dtb_offset);
+    try set(id, hvf.HV_REG_X0, self.dtb_address);
     try set(id, hvf.HV_REG_X1, 0);
     try set(id, hvf.HV_REG_X2, 0);
     try set(id, hvf.HV_REG_X3, 0);
@@ -251,9 +257,10 @@ fn poll(self: *Vm, worker: anytype, spi: u32) !void {
 /// mincore(2) from the macOS 27.2 SDK sys/mman.h.
 pub fn residentBytes(self: *const Vm) !usize {
     self.assertOwner();
-    var status: [ram_size_bytes / host_page_bytes]u8 = undefined;
+    var pages: [boot.max_mib * boot.mib / host_page_bytes]u8 = undefined;
+    const status = pages[0 .. self.ram.len / host_page_bytes];
     std.debug.assert(self.ram.len == status.len * host_page_bytes);
-    if (hvf.mincore(self.ram.ptr, self.ram.len, @ptrCast(&status)) != 0) return error.Residency;
+    if (hvf.mincore(self.ram.ptr, self.ram.len, @ptrCast(status.ptr)) != 0) return error.Residency;
     var bytes: usize = 0;
     for (status) |bits| {
         if (bits & hvf.MINCORE_INCORE != 0) bytes += host_page_bytes;
@@ -404,4 +411,29 @@ test "prepare copies images, rejects invalid transitions and releases unstarted 
     try vm.stop();
     try vm.stop();
     try std.testing.expectError(error.InvalidVmState, vm.start(std.testing.io, .{}));
+}
+
+test "custom RAM moves both boot regions and bounds residency sampling" {
+    const t = std.testing;
+    for ([_]usize{ 0, 127, 129, 1025, std.math.maxInt(usize) }) |size| {
+        try t.expectError(error.InvalidRamSize, boot.calculate(size));
+    }
+    var image: [64]u8 = @splat(0);
+    image[56..60].* = "ARM\x64".*;
+    std.mem.writeInt(u64, image[16..24], image.len, .little);
+    for ([_]usize{ 128, 384, 1024 }) |size| {
+        const vm = try init(t.allocator, .{
+            .ram_mib = size,
+            .kernel = &image,
+            .dtb = "tree",
+            .initramfs = "init",
+        });
+        defer vm.deinit() catch @panic("VM release failed");
+        try t.expectEqual(size * boot.mib, vm.ram.len);
+        const offset = (size - 4) * boot.mib;
+        try t.expectEqual(ram_base + offset, vm.dtb_address);
+        try t.expectEqualStrings("tree", vm.ram[offset..][0..4]);
+        try t.expectEqualStrings("init", vm.ram[(size - 2) * boot.mib ..][0..4]);
+        try t.expect(try vm.residentBytes() <= vm.ram.len);
+    }
 }

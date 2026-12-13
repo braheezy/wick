@@ -9,6 +9,7 @@
         "build.zig.zon",
         "src",
         "guest",
+        "examples",
         "wick",
         "tests/fixtures",
     },
