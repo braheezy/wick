@@ -67,10 +67,21 @@ pub fn main(init: std.process.Init) !void {
         trial.http = !trial.persistent and mode != .loopback;
     } else if (@import("options").tree and args.len == expected + 2) {
         const mode = args[expected];
-        trial.demand_only = std.mem.startsWith(u8, mode, "demand=");
-        wake_marker = @import("options").scale and std.mem.startsWith(u8, mode, "wake=");
-        trial.notify = @import("options").scale and std.mem.startsWith(u8, mode, "notify=");
-        const limit = if (trial.notify) mode["notify=".len..] else if (wake_marker) mode["wake=".len..] else if (trial.demand_only) mode["demand=".len..] else mode;
+        var limit = mode;
+        if (std.mem.indexOfScalar(u8, mode, '=')) |index| {
+            const prefix = mode[0..index];
+            limit = mode[index + 1 ..];
+            if (std.mem.eql(u8, prefix, "demand")) {
+                trial.demand_only = true;
+            } else if (@import("options").scale) {
+                const Policy = enum { wake, notify, shared, second };
+                const wait_policy = std.meta.stringToEnum(Policy, prefix) orelse return error.UnknownTrial;
+                wake_marker = wait_policy == .wake;
+                trial.notify = !wake_marker;
+                trial.coexist = wait_policy == .shared or wait_policy == .second;
+                if (wait_policy == .second) trial.port = .separate;
+            } else return error.UnknownTrial;
+        }
         trial.spin = try std.fmt.parseInt(u12, limit, 10);
         trial.trace = try std.fmt.parseInt(u1, args[expected + 1], 10) == 1;
     } else if (args.len != expected) {
@@ -195,6 +206,7 @@ fn syncDisk(disk: []u8) !void {
 
 const Trial = struct {
     notify: bool = false,
+    coexist: bool = false,
     measure: ?@import("wick").Scheduler.Readiness = null,
     persistent: bool = false,
     inputs: ?*@import("wick").Inputs = null,
@@ -430,15 +442,29 @@ const IdleStop = struct {
 fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const vm = devices.vm;
     var console = Console{ .vm = vm };
-    var notifier = Notifier{ .vm = vm };
+    const coexist = @import("options").scale and devices.trial.coexist;
+    const separate = coexist and devices.trial.port == .separate;
+    const channel = if (separate) &devices.data else &devices.control;
+    var server = @import("wick"){ .listener = -1 };
+    if (coexist) {
+        devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm, .probe = 0 };
+        try devices.session.start();
+        devices.control.handler = .{ .context = &devices.session, .exchange = Session.submitProbe };
+        std.log.info("probe_session_bytes={d} console_bytes={d}", .{ @sizeOf(Session), @sizeOf(Control) });
+    }
+    defer if (coexist) {
+        devices.control.handler = null;
+        devices.session.stop();
+    };
+    var notifier = Notifier{ .vm = vm, .opened = coexist and !separate };
     const listener = if (@import("options").scale and devices.trial.notify) blk: {
-        devices.control.handler = .{ .context = &notifier, .exchange = Notifier.open };
+        if (!notifier.opened) channel.handler = .{ .context = &notifier, .exchange = Notifier.open };
         break :blk try std.Thread.spawn(.{}, Notifier.listen, .{&notifier});
     } else null;
     defer if (listener) |thread| {
         notifier.stopping.store(true, .release);
         thread.join();
-        devices.control.handler = null;
+        channel.handler = null;
     };
     var idle = IdleStop{ .vm = vm, .io = io };
     var stopper: ?std.Thread = null;
@@ -458,7 +484,15 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     var bulk_start: ?usize = null;
     var profile = @import("ExitProfile.zig"){};
     for (0..exit_count_max) |exit_index| {
-        if (listener != null) try notifier.deliver(&devices.control);
+        // Never overwrite a partially sent frame. One outstanding probe
+        // gets first service, then the pending generation can use the port.
+        if (coexist and devices.control.state == .waiting and devices.control.length == 0) {
+            if (try devices.session.poll()) |bytes| {
+                try devices.control.respond(bytes);
+                try vm.setInterrupt(35, devices.control.transport.interruptAsserted());
+            }
+        }
+        if (listener != null) try notifier.deliver(channel, if (separate) 37 else 35);
         if (devices.trial.interrupt_idle and console.ready_at != null and stopper == null) {
             stopper = try std.Thread.spawn(.{}, IdleStop.interrupt, .{&idle});
         }
@@ -783,12 +817,12 @@ const Notifier = struct {
         }
     }
 
-    fn deliver(self: *Notifier, control: *Control) !void {
-        if (!self.opened or control.state != .waiting or self.pending.load(.acquire) == 0) return;
+    fn deliver(self: *Notifier, control: *Control, spi: u32) !void {
+        if (!self.opened or control.state != .waiting or control.length != 0 or self.pending.load(.acquire) == 0) return;
         const next = self.pending.swap(0, .acquire);
         if (next == 254) return error.NotificationFailure;
         const code: u8 = if (next == 255) '!' else 'A' + next - 1;
         try control.respond(&.{ code, '\n' });
-        try self.vm.setInterrupt(35, control.transport.interruptAsserted());
+        try self.vm.setInterrupt(spi, control.transport.interruptAsserted());
     }
 };

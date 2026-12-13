@@ -123,6 +123,14 @@ pub const Device = struct {
         const line = std.mem.trimEnd(u8, self.line[0..self.length], "\r");
         self.length = 0;
         if (self.handler) |handler| {
+            // TX can finish while a previous deferred reply still lacks
+            // RX credit. A deferred handler must not clobber that reply.
+            if (self.state == .sending) {
+                var scratch: [32]u8 = undefined;
+                if (try handler.exchange(handler.context, line, &scratch) != 0)
+                    return error.InvalidDeferredResponse;
+                return;
+            }
             self.outgoing_len = try handler.exchange(handler.context, line, &self.outgoing);
             if (self.outgoing_len > self.outgoing.len) return error.ControlFrameTooLong;
             if (self.state == .opening) self.state = .waiting;
@@ -196,4 +204,26 @@ test "binary sink reset revokes its borrow even without a line handshake" {
     try std.testing.expectError(error.ControlReset, device.write(.status, 0));
     try std.testing.expect(device.sink == null);
     try device.write(.status, 0);
+}
+
+test "partial TX defers notification and a stalled RX survives the next request" {
+    const Deferred = struct {
+        fn exchange(_: *anyopaque, _: []const u8, output: []u8) !usize {
+            output[0] = 'x';
+            return 0;
+        }
+    };
+    var ram: [16]u8 = undefined;
+    var device = Device.init(&ram, 0, '1');
+    device.handler = .{ .context = &ram, .exchange = Deferred.exchange };
+    device.state = .waiting;
+    try device.receive('P');
+    try std.testing.expectError(error.InvalidDeferredResponse, device.respond("A\n"));
+    for ("0001\n") |byte| try device.receive(byte);
+    try device.respond("A\n");
+    for ("P0002\n") |byte| try device.receive(byte);
+    try std.testing.expect(device.state == .sending);
+    try std.testing.expectEqualStrings("A\n", device.outgoing[0..device.outgoing_len]);
+    try std.testing.expectError(error.ControlReset, device.write(.status, 0));
+    try std.testing.expectError(error.InvalidDeferredResponse, device.respond("R0002\n"));
 }

@@ -74,12 +74,12 @@ fn update(io: Io, root: Io.Dir, state: *State, batch: *const Batch, plan: Plan) 
     if (!std.mem.eql(u8, &key, batch[4 + slots * 2 ..])) return error.WrongIndex;
 }
 
-const Wait = enum(u8) { poll, backoff, wake, notify };
+const Wait = enum(u8) { poll, backoff, wake, notify, shared, second };
 const linux = std.os.linux;
 
 // Linux v6.8 include/uapi/asm-generic/{ioctls,termbits}.h and poll(2).
-fn connect() !i32 {
-    const raw = linux.openat(linux.AT.FDCWD, "/dev/hvc0", .{ .ACCMODE = .RDWR }, 0);
+fn connect(second: bool, ready: bool) !i32 {
+    const raw = linux.openat(linux.AT.FDCWD, if (second) "/dev/hvc1" else "/dev/hvc0", .{ .ACCMODE = .RDWR }, 0);
     if (raw > std.math.maxInt(i32)) return error.NoConsole;
     const fd: i32 = @intCast(raw);
     errdefer _ = linux.close(fd);
@@ -88,7 +88,7 @@ fn connect() !i32 {
     settings.lflag.ECHO = false;
     settings.lflag.ICANON = true;
     if (linux.ioctl(fd, linux.T.CSETS, @intFromPtr(&settings)) != 0) return error.Terminal;
-    if (linux.write(fd, "READY\n", 6) != 6) return error.Handshake;
+    if (ready and linux.write(fd, "READY\n", 6) != 6) return error.Handshake;
     return fd;
 }
 
@@ -105,6 +105,63 @@ fn receive(io: Io, fd: i32, expected: u8, stall: bool) !void {
     if (linux.read(fd, &buf, 2) != 2 or buf[0] != expected or buf[1] != '\n')
         return error.Notification;
 }
+
+// One reader demultiplexes both canonical lines. A generation can arrive
+// before a probe reply. Both must match before advancing to the next edit.
+const Probes = struct {
+    control: i32,
+    channel: i32,
+    serial: u16 = 0,
+
+    fn drive(self: *Probes, io: Io, log: Io.File, expected: u8, stall: bool) !void {
+        const shared = self.control == self.channel;
+        var polls = [_]linux.pollfd{
+            .{ .fd = self.control, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = self.channel, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const count: u32 = if (shared) 1 else 2;
+        if (stall) {
+            // Hold the notification unread while submitting a control request.
+            var event = [_]linux.pollfd{.{ .fd = self.channel, .events = linux.POLL.IN, .revents = 0 }};
+            if (linux.poll(&event, 1, 2000) != 1) return error.NotifyTimeout;
+        }
+        var received = false;
+        for (0..128) |round| {
+            if (self.serial >= 9999) return error.ProbeLimit;
+            self.serial += 1;
+            var request: [6]u8 = undefined;
+            _ = try std.fmt.bufPrint(&request, "P{d:0>4}\n", .{self.serial});
+            const start = Io.Clock.awake.now(io);
+            if (linux.write(self.control, &request, request.len) != request.len) return error.ProbeWrite;
+            request[0] = 'R';
+            if (stall and round == 0) try Io.sleep(io, .fromMilliseconds(10), .awake);
+            var replied = false;
+            for (0..3) |_| {
+                const n = linux.poll(&polls, count, if (replied) 2 else 2000);
+                if (n == 0 and replied) break;
+                if (n == 0 or n > count) return error.ProbeTimeout;
+                for (polls[0..count]) |event| {
+                    if (event.revents == 0) continue;
+                    var buf: [8]u8 = undefined;
+                    const len = linux.read(event.fd, &buf, buf.len);
+                    if (len == 2 and event.fd == self.channel and buf[0] == expected and buf[1] == '\n') {
+                        if (received) return error.DuplicateGeneration;
+                        received = true;
+                    } else if (len == 6 and event.fd == self.control and std.mem.eql(u8, buf[0..6], &request)) {
+                        if (replied) return error.DuplicateReply;
+                        replied = true;
+                        const ns = start.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
+                        var msg: [48]u8 = undefined;
+                        try log.writeStreamingAll(io, try std.fmt.bufPrint(&msg, "probe {d}\n", .{ns}));
+                    } else return error.BadFrame;
+                }
+                if (received and replied) return;
+            }
+            if (!replied) return error.MissingProbe;
+        }
+        return error.ProbeLimit;
+    }
+};
 
 const Peer = struct {
     stop: std.atomic.Value(bool) = .init(false),
@@ -138,7 +195,7 @@ fn wait(io: Io, marker: Io.File, policy: Wait, step: u8) !void {
         var byte: [1]u8 = undefined;
         if (try marker.readPositional(io, &.{&byte}, 0) != 1) return error.BadMarker;
         if (byte[0] == step) return;
-        if (policy == .wake or policy == .notify or byte[0] != step - 1) return error.BadMarker;
+        if (policy != .backoff or byte[0] != step - 1) return error.BadMarker;
         try Io.sleep(io, .fromNanoseconds(delay_ns), .awake);
         delay_ns = @min(delay_ns * 2, std.time.ns_per_ms);
     }
@@ -156,7 +213,13 @@ pub fn run(io: Io, log: Io.File) !void {
     const peer_file = if (traffic) try root.openFile(io, "pkg2/part0", .{ .follow_symlinks = false }) else null;
     defer if (peer_file) |file| file.close(io);
     const policy = std.enums.fromInt(Wait, config[0] & 127) orelse return error.BadMarker;
-    const fd = if (policy == .notify) try connect() else -1;
+    const coexist = policy == .shared or policy == .second;
+    const control = if (coexist) try connect(false, false) else -1;
+    defer if (control >= 0) {
+        _ = linux.close(control);
+    };
+    const fd = if (policy == .notify or policy == .second) try connect(policy == .second, true) else -1;
+    var probes = Probes{ .control = control, .channel = if (policy == .shared) control else fd };
     defer if (fd >= 0) {
         _ = linux.close(fd);
     };
@@ -172,7 +235,9 @@ pub fn run(io: Io, log: Io.File) !void {
                     peer.stop.store(true, .release);
                     thread.join();
                 };
-                if (policy == .notify) {
+                if (coexist) {
+                    try probes.drive(io, log, @intCast('A' + step - 1), step == 21);
+                } else if (policy == .notify) {
                     try receive(io, fd, @intCast('A' + step - 1), step == 21);
                 }
                 try wait(io, signal, policy, @intCast(step));
@@ -196,10 +261,12 @@ pub fn run(io: Io, log: Io.File) !void {
             step, ns,
         }));
     }
-    if (policy == .wake or policy == .notify) {
+    if (policy == .wake or policy == .notify or coexist) {
         try log.writeStreamingAll(io, "cycle cancel\n");
         var byte: [1]u8 = undefined;
-        if (policy == .notify) {
+        if (coexist) {
+            try probes.drive(io, log, '!', false);
+        } else if (policy == .notify) {
             try receive(io, fd, '!', false);
         } else if (try signal.readPositional(io, &.{&byte}, 0) != 0) {
             return error.ExpectedCancellation;

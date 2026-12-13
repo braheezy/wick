@@ -6,6 +6,9 @@ const Server = @import("server.zig");
 const Request = @import("protocol.zig").Request;
 const Session = @This();
 
+// Optional scale fixture. One numbered round trip borrows the same worker
+// and response slot as an ordinary Wick exchange.
+probe: ?u16 = null,
 io: std.Io,
 server: *Server,
 bulk: ?*Server.Bulk = null,
@@ -86,6 +89,17 @@ fn work(self: *Session) void {
 }
 
 fn process(self: *Session) !usize {
+    if (self.probe) |id| {
+        if (self.count != 1 or self.lengths[0] != 5) return error.BadProbe;
+        const frame = self.frames[0][0..5];
+        if (frame[0] != 'P') return error.BadProbe;
+        for (frame[1..]) |byte| if (!std.ascii.isDigit(byte)) return error.BadProbe;
+        if (try std.fmt.parseInt(u16, frame[1..], 10) != id) return error.BadProbe;
+        self.response[0] = 'R';
+        @memcpy(self.response[1..5], frame[1..]);
+        self.response[5] = '\n';
+        return 6;
+    }
     if (self.bulk) |bulk| {
         if (bulk.scheduler) |scheduler| {
             if (bulk.receiver.used != 0) {
@@ -112,6 +126,10 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.ready.reset();
     self.count = 0;
     const bytes = self.response[0..try self.result];
+    if (self.probe != null) {
+        self.phase = .running;
+        return bytes;
+    }
     if (self.bulk) |bulk| {
         if (bulk.pending.op == .kill) bulk.dispatched = std.Io.Clock.awake.now(self.io);
         bulk.receiver.used = 0;
@@ -141,6 +159,20 @@ pub fn poll(self: *Session) !?[]const u8 {
         self.phase = .running;
     }
     return bytes;
+}
+
+pub fn submitProbe(context: *anyopaque, line: []const u8, _: []u8) !usize {
+    const self: *Session = @ptrCast(@alignCast(context));
+    if (self.phase == .pending or self.phase == .done) return error.ControlBusy;
+    const previous = self.probe orelse return error.BadProbe;
+    if (previous >= 9999 or line.len != 5) return error.BadProbe;
+    self.probe = previous + 1;
+    @memcpy(self.frames[0][0..5], line);
+    self.lengths[0] = line.len;
+    self.count = 1;
+    self.phase = .pending;
+    self.submit.set(self.io);
+    return 0;
 }
 
 pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
@@ -626,4 +658,21 @@ test "parked control validates the grant before any snapshot" {
     try std.testing.expectEqual(0, bulk.snapshot_ns);
     session.revoke();
     try std.testing.expectError(error.ControlBusy, consumeControl(&session, &header));
+}
+
+test "probe session enforces one credit, correlation and revocation" {
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var server = Server{ .listener = -1 };
+    var session = Session{ .io = std.testing.io, .server = &server, .context = &server, .wake = Wake.notify, .probe = 0 };
+    _ = try submitProbe(&session, "P0001", &.{});
+    try std.testing.expectError(error.ControlBusy, submitProbe(&session, "P0002", &.{}));
+    session.result = session.process();
+    session.ready.set(session.io);
+    try std.testing.expectEqualStrings("R0001\n", (try session.poll()).?);
+    _ = try submitProbe(&session, "P0001", &.{});
+    try std.testing.expectError(error.BadProbe, session.process());
+    session.revoke();
+    try std.testing.expectError(error.ControlBusy, submitProbe(&session, "P0002", &.{}));
 }

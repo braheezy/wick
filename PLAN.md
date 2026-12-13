@@ -1201,3 +1201,33 @@ Each edit starts a guest reader on the unchanged pkg2/part0. It sleeps 2 ms betw
 ### 6s. Measure generation delivery alongside Wick control traffic
 
 Compare sharing the existing Wick session with an independent notification port under concurrent file reads and control requests. Use bounded message correlation and backpressure. Verify that a stalled reader, cancellation or reset cannot misroute a generation or delay unrelated control indefinitely. Measure control and notification p95, file progress, retained resources and VM CPU. Keep policy in the fixture or Wick and preserve the existing public Wisp API.
+
+**Experiment.** Four boots use the 6r reader and edit sequence on 4,608 inputs.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --coexist
+```
+
+The scale guest sends a six-byte line beginning with P and a four-digit, strictly increasing request number. Wick's Session worker validates the number and returns the corresponding R line. This exercises the real worker handoff, wake and console transport with a synthetic operation. Docker HTTP handling, container execution and bulk streams are outside the timed interval. One control request and one generation may be outstanding. The guest checks both port and frame contents before accepting either. It polls for another generation for up to 2 ms after each reply before sending the next probe, with at most 128 probes per edit and a two-second reply timeout.
+
+The shared arm multiplexes replies and generation letters on hvc0. The second arm keeps hvc0 for control and takes the inactive NIC slot for hvc1. The owner prioritizes ready control replies and retains notifications across partial TX frames. The first shared run exposed an InvalidDeferredResponse when a notification interrupted a partially received line. Both paths now wait for a frame boundary. A deferred handler accepting another request while RX credit is exhausted preserves the pending output. A device test covers that order, reset and late reply rejection. Session tests cover stale IDs and credit exhaustion.
+
+The recovery trial holds a readable generation, sends a control probe and stalls the reader for 10 ms before consuming both. The driver repeats generation 21. Cancellation closes the notification pipe during another sequence of probes. The guest must still match its outstanding control reply and cancellation frame before powering off. The notification listener and Wick worker join before VM teardown.
+
+**Retained resources.** Both arms use a 960-byte Session, one worker with a cancellation socket pair, one notification listener and a pipe. The smoke harness already reserves two 1,160-byte console devices. The second arm activates another pair of Virtio queues and one more guest descriptor, and occupies the NIC slot. Sizes exclude thread stacks, guest buffers and kernel allocations.
+
+**Apple Silicon ReleaseSafe results.** Twenty warm edits per boot. Control p95 covers all warm probe round trips measured in the guest. Wake p95 includes matching any outstanding reply and validating the marker. Read p95, overlap and median VM CPU follow 6r. All times are milliseconds.
+
+| Discovery | Port | Probes | Control p95 | Wake p95 | Read p95 | Overlap | VM CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| directory | shared | 105 | 0.163 | 0.212 | 0.125 | 4 | 1.97 |
+| directory | second | 106 | 0.153 | 0.182 | 0.115 | 4 | 2.02 |
+| scan | shared | 514 | 0.191 | 0.305 | 0.139 | 24 | 8.42 |
+| scan | second | 495 | 0.179 | 0.306 | 0.134 | 24 | 7.83 |
+
+**Decision.** Both arms passed all four boots including recovery and cancellation. Keep the shared path for the next experiment. The second port had slightly lower control p95 in this run, but the ordering reversed for scans in the preceding run (0.103 ms shared and 0.165 ms second). Both sustained a median 24 overlapping reads during scans. There is no consistent advantage here to justify consuming the NIC slot. Keep the default Wick protocol unchanged.
+
+### 6t. Carry verified generations through a real Wick build lifecycle
+
+Move from numbered probes to a running Wick build fixture. Interleave verified generation changes with actual control, output and exit frames on the shared console. Check cancellation during a build, stale delivery after restart, bounded stream backpressure and clean teardown. Compare edit-to-verified-result time, control latency and VM CPU against the same workload without concurrent output. Preserve the NIC slot and the public Wisp API.

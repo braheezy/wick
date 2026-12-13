@@ -19,7 +19,7 @@ import time
 
 from discovery_bench import now_ns
 
-WAITS = ("poll", "backoff", "wake", "notify")
+WAITS = ("poll", "backoff", "wake", "notify", "shared", "second")
 CASES = ("overwrite", "atomic", "remove", "move", "create")
 MODES = ("explicit", "scan", "vnode", "directory", "recursive")
 
@@ -154,6 +154,8 @@ def measure(vm, writer, detector, root, groups, references, signal):
     released = False
     cancelled = False
     samples = []
+    probes = []
+    resources = {}
     try:
         for line in vm.stdout:
             history.append(line)
@@ -164,6 +166,13 @@ def measure(vm, writer, detector, root, groups, references, signal):
             match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=(\d+) requests=(\d+)", line)
             if match:
                 cpu, wall, requests = map(int, match.groups())
+            sizes = re.search(r"probe_session_bytes=(\d+) console_bytes=(\d+)", line)
+            if sizes:
+                resources = dict(session_bytes=int(sizes[1]), console_bytes=int(sizes[2]))
+            reply = re.search(r"\] probe (\d+)", line)
+            if reply and 1 <= step <= 20:
+                probes.append(int(reply[1]) / 1e6)
+                row["probes"] = row.get("probes", 0) + 1
             peer = re.search(r"peer_ns=(\d+) at_ns=(\d+)", line)
             if peer:
                 latency, at = map(int, peer.groups())
@@ -220,7 +229,7 @@ def measure(vm, writer, detector, root, groups, references, signal):
             raise RuntimeError("incomplete trial")
         if cancelled != (vm.stdin is not None):
             raise RuntimeError("missing wake cancellation")
-        return cold, rows, samples
+        return cold, rows, samples, probes, resources
     except BaseException:
         sys.stderr.write("".join(history))
         raise
@@ -253,7 +262,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
         expected, key = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         publish(root, groups, 0, [], True, key)
-        pipe = policy in ("wake", "notify")
+        pipe = policy in ("wake", "notify", "shared", "second")
         spin = policy + "=2048" if pipe else "2048"
         vm = stack.enter_context(subprocess.Popen(
             [probe, root, image, spin, "0"],
@@ -269,7 +278,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
         timer = threading.Timer(40, stop)
         timer.start()
         try:
-            cold, rows, samples = measure(vm, writer, detector, root, groups, references, signal)
+            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal)
             if detector:
                 # End with a pending event, without issuing another generation.
                 name(root, 0).write_bytes(data(0, 99))
@@ -282,6 +291,11 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             timer.join()
         warm = rows[:20]
         stats = {k: round(median(r[k] for r in warm), 4) for k in warm[0]}
+        if policy in ("shared", "second"):
+            if not resources or any(not r.get("probes") for r in warm):
+                raise RuntimeError("missing Wick replies")
+            stats.update(resources, control_count=len(probes), control_ms=median(probes),
+                         control_p95_ms=sorted(probes)[math.ceil(.95 * len(probes)) - 1])
         if traffic:
             if not samples or any("wake_ms" not in r for r in warm):
                 raise RuntimeError("missing traffic measurements")
@@ -302,6 +316,11 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--coexist":
+        for mode in ("directory", "scan"):
+            for policy in ("shared", "second"):
+                trial(binary, probe, image, 384, mode, policy, True)
+        return
     if experiment == "--traffic":
         for mode in ("directory", "scan"):
             for policy in ("notify", "wake", "backoff"):
