@@ -49,7 +49,9 @@ const Manifest = struct {
     config: Descriptor,
     layers: []const Descriptor,
 };
+const launch = @import("launch.zig");
 const Config = struct {
+    config: ?launch.Defaults = null,
     architecture: Str,
     os: Str,
     rootfs: struct { type: Str, diff_ids: []const Str },
@@ -128,7 +130,7 @@ pub const Store = struct {
         return buf;
     }
 
-    fn verify(self: Store, source: anytype, manifest: Manifest, arena: Allocator) !void {
+    fn verify(self: Store, source: anytype, manifest: Manifest, arena: Allocator, builder: ?*launch.Builder) !void {
         if (manifest.schemaVersion != 2 or manifest.layers.len > layers_max)
             return error.InvalidManifest;
         const media = manifest.config.mediaType;
@@ -142,6 +144,7 @@ pub const Store = struct {
             return error.InvalidConfig;
         if (!eq(config.rootfs.type, "layers") or config.rootfs.diff_ids.len != manifest.layers.len)
             return error.InvalidConfig;
+        if (builder) |b| try b.start(config.config orelse .{}, manifest.layers.len);
         var remaining: usize = image_max;
         for (manifest.layers, config.rootfs.diff_ids) |layer, diff_id| {
             _ = try key(diff_id);
@@ -151,8 +154,46 @@ pub const Store = struct {
             if (layer.size > remaining) return error.ImageTooLarge;
             remaining -= layer.size;
             const payload = try self.obtain(source, layer, .layer);
-            self.allocator.free(payload);
+            defer self.allocator.free(payload);
+            if (builder) |b| try b.append(payload[0..layer.size], diff_id[7..]);
         }
+    }
+
+    const Offline = struct {
+        fn get(_: Offline, _: Route, _: Str, _: []u8) error{MissingBlob}!usize {
+            return error.MissingBlob;
+        }
+    };
+
+    pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
+        var parts = std.mem.splitScalar(u8, name, ':');
+        const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
+        if (parts.next() != null) return error.InvalidReference;
+        try ref.validate();
+        var buf: [210]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "ref-{s}@{s}", .{ ref.name, ref.tag });
+        const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
+        defer file.close(self.io);
+        var raw: [72]u8 = undefined;
+        const digest = try key(raw[0..try file.readPositionalAll(self.io, &raw, 0)]);
+        const manifest_file = try self.dir.openFile(self.io, &digest, .{ .follow_symlinks = false });
+        defer manifest_file.close(self.io);
+        const scratch = try self.allocator.alloc(u8, 8 * 1024 * 1024);
+        defer self.allocator.free(scratch);
+        var fixed = std.heap.FixedBufferAllocator.init(scratch);
+        const arena = fixed.allocator();
+        const bytes = try arena.alloc(u8, metadata_max + 1);
+        const n = try manifest_file.readPositionalAll(self.io, bytes, 0);
+        if (n > metadata_max or !eq(&hash(bytes[0..n]), &digest)) return error.CorruptCache;
+        const manifest = try parse(Manifest, arena, bytes[0..n]);
+        var output = try dir.createFileAtomic(self.io, launch.path, .{
+            .replace = false,
+            .permissions = .fromMode(0o600),
+        });
+        defer output.deinit(self.io);
+        var builder = launch.Builder{ .io = self.io, .file = output.file, .cmd = cmd };
+        try self.verify(Offline{}, manifest, arena, &builder);
+        try output.link(self.io);
     }
 
     pub fn pull(self: Store, ref: Ref, source: anytype) !Digest {
@@ -167,7 +208,7 @@ pub const Store = struct {
         const bytes = try self.obtain(source, descriptor, .manifest);
         defer self.allocator.free(bytes);
         const manifest = try parse(Manifest, arena, bytes[0..descriptor.size]);
-        try self.verify(source, manifest, arena);
+        try self.verify(source, manifest, arena, null);
         // The reference is the only commit point. Failed refreshes leave it untouched.
         var path: [210]u8 = undefined;
         const name = try std.fmt.bufPrint(&path, "ref-{s}@{s}", .{ ref.name, ref.tag });
@@ -287,4 +328,25 @@ test "reject paths, unsupported platforms and excessive descriptor sizes" {
     var sample = Sample{};
     try t.expectError(error.InvalidSize, store.obtain(&sample, item, .layer));
     try t.expectEqual(0, sample.calls);
+}
+
+test "staging verifies the diff ID and never replaces an occupied launch slot" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    var sample = Sample{};
+    const ref = Ref{ .name = "example", .tag = "latest" };
+    _ = try store.pull(ref, &sample);
+    const cmd = &[_]Str{"/bin/test"};
+    try store.stage(tmp.dir, "example", cmd);
+    try t.expectError(error.PathAlreadyExists, store.stage(tmp.dir, "example:latest", cmd));
+    var header: [8]u8 = undefined;
+    try t.expectEqualStrings(launch.magic, try tmp.dir.readFile(t.io, launch.path, &header));
+    try tmp.dir.deleteFile(t.io, launch.path);
+    var output = try tmp.dir.createFileAtomic(t.io, launch.path, .{});
+    defer output.deinit(t.io);
+    var builder = launch.Builder{ .io = t.io, .file = output.file, .cmd = cmd };
+    try t.expectError(error.DiffMismatch, builder.append(Sample.layer, Sample.expected));
+    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.path, &header));
 }

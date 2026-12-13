@@ -14,6 +14,8 @@ const protocol = @import("protocol.zig");
 const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
 listener: i32,
+image_stage: ?std.Io.Dir = null,
+staged: bool = false,
 image_store: ?@import("image.zig").Store = null,
 scheduled: bool = false,
 allow_commands: bool = false,
@@ -83,6 +85,7 @@ fn removeDir(path: [*:0]const u8) void {
 }
 
 pub fn deinit(self: *Server) void {
+    self.clearStage();
     close(self.attached);
     close(self.waiting);
     if (self.replay) {
@@ -193,6 +196,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         return respond(fd, "200 OK", body);
     }
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
+        if (self.staged) return error.StagingBusy;
         const Config = struct {
             Image: []const u8,
             Tty: bool = false,
@@ -215,15 +219,19 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         else
             null;
         // Engine API v1.52 ContainerCreate returns 404 for a missing local image.
-        if (!std.mem.eql(u8, value.Image, "wick-fixture:latest")) {
+        const image_run = !std.mem.eql(u8, value.Image, "wick-fixture:latest");
+        if (image_run and self.image_stage == null) {
             return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
         }
         const has_volumes = if (value.Volumes) |volumes|
             volumes != .object or volumes.object.count() != 0
         else
             false;
-        if ((!std.mem.eql(u8, value.HostConfig.NetworkMode, "none") and !connected) or
-            has_volumes or value.Tty or (args.len != 0 and fixture == null))
+        const net = value.HostConfig.NetworkMode;
+        const isolated = std.mem.eql(u8, net, "none") or
+            (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
+        if ((!isolated and !connected) or has_volumes or value.Tty or
+            (!image_run and args.len != 0 and fixture == null))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
@@ -234,6 +242,18 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         }
         if (self.scheduled and plan == .empty) return error.BadMount;
         if (connected and (!self.network or plan != .build)) return error.UnsupportedNetwork;
+        if (image_run) {
+            if (plan != .empty or connected) return error.BadMount;
+            const store = self.image_store orelse return error.MissingStore;
+            const dir = self.image_stage.?;
+            store.stage(dir, value.Image, args) catch |err| {
+                if (err == error.FileNotFound)
+                    return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
+                return err;
+            };
+            self.staged = true;
+        }
+        errdefer self.clearStage();
         const next = self.number + 1;
         var result: [128]u8 = undefined;
         const body = try std.fmt.bufPrint(
@@ -377,7 +397,19 @@ pub fn limit(self: *const Server) u8 {
     return if (self.restarted) '4' else '3';
 }
 
+fn clearStage(self: *Server) void {
+    if (!self.staged) return;
+    const io = self.image_store.?.io;
+    const dir = self.image_stage.?;
+    dir.deleteFile(io, @import("launch.zig").path) catch |err| {
+        std.log.warn("image staging cleanup failed: {s}", .{@errorName(err)});
+        return;
+    };
+    self.staged = false;
+}
+
 fn command(self: *const Server) protocol.Mode {
+    if (self.staged) return .IMG;
     if (self.plan == .empty) return .RUN;
     if (self.fail_start and self.number == '1') return if (self.cache) .ERR else .BAD;
     if (self.plan == .source) return .SRC;
@@ -673,6 +705,7 @@ pub fn finish(self: *Server, code: u8) !void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    self.clearStage();
     self.exit_code = code;
     self.plan = .empty;
     self.connected = false;
@@ -885,4 +918,7 @@ test "Docker CLI create accepts empty Volumes and keeps rejected requests statel
 
 test {
     _ = @import("pull.zig");
+}
+test {
+    _ = @import("rootfs.zig");
 }

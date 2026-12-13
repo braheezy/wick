@@ -85,6 +85,7 @@ fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
     defer close(child.out);
     defer close(child.err);
     const io = std.Io.Threaded.global_single_threaded.io();
+    if (mode == .IMG) return runImage(fd, id, io, child);
     if (mode != .RUN) metrics(io, child.out, child.started, mode) catch |err| {
         var failed: i32 = 0;
         _ = linux.wait4(@intCast(pid), &failed, 0, null);
@@ -94,8 +95,75 @@ fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
     if (linux.wait4(pid, &status, 0, null) != @as(usize, @intCast(pid))) return error.WaitFailed;
     try forward(fd, .{ .source = child.out, .stream = 'O', .id = id });
     try forward(fd, .{ .source = child.err, .stream = 'E', .id = id });
-    var buffer: [32]u8 = undefined;
     const code = if (status & 127 == 0) status >> 8 else 128 + (status & 127);
+    try reportExit(fd, id, @intCast(code));
+}
+
+// Control v1 has room for one short line per stream. Drain before wait4,
+// refuse oversized or embedded frames, and reap on every failure.
+const ImageOutput = struct {
+    data: [25]u8 = undefined,
+    len: usize = 0,
+
+    fn read(self: *ImageOutput, poll: *linux.pollfd) !void {
+        const part = self.data[self.len..];
+        const n = linux.read(poll.fd, part.ptr, part.len);
+        if (n >= part.len) return error.OutputLimit;
+        if (n == 0) {
+            poll.fd = -1;
+            if (self.len == 0) return;
+            const text = self.data[0 .. self.len - 1];
+            if (self.data[self.len - 1] != '\n' or std.mem.indexOfAny(u8, text, "\r\n") != null)
+                return error.InvalidLine;
+        }
+        self.len += n;
+    }
+};
+
+fn collect(io: std.Io, child: Child, streams: *[2]ImageOutput) !u8 {
+    var job = @import("supervisor.zig").Job{ .id = 1, .child = child };
+    errdefer {
+        const result = linux.kill(child.pid, .KILL);
+        if (result != 0 and linux.errno(result) != .SRCH) std.process.exit(51);
+        _ = job.reap() catch std.process.exit(52);
+    }
+    var polls: [2]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+    polls[0].fd = child.out;
+    polls[1].fd = child.err;
+    for (0..5120) |_| {
+        const elapsed = child.started.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        if (elapsed >= 5000) return error.CommandTimeout;
+        if (polls[0].fd < 0 and polls[1].fd < 0) {
+            if (try job.wait(true)) |code| return code;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            continue;
+        }
+        const count = linux.poll(&polls, 2, @intCast(5000 - elapsed));
+        if (count == 0 or count > 2) return error.CommandTimeout;
+        for (&polls, streams) |*poll, *stream| {
+            if (poll.revents != 0) try stream.read(poll);
+        }
+    }
+    return error.CommandTimeout;
+}
+
+fn runImage(fd: i32, id: u8, io: std.Io, child: Child) !void {
+    var streams: [2]ImageOutput = .{ .{}, .{} };
+    const code = collect(io, child, &streams) catch |err| {
+        return reportExit(fd, id, if (err == error.CommandTimeout) 124 else 125);
+    };
+    for (&streams, "OE") |*stream, kind| {
+        if (stream.len == 0) continue;
+        var line: [32]u8 = undefined;
+        line[0..6].* = .{ '1', ' ', kind, ' ', id, ' ' };
+        @memcpy(line[6..][0..stream.len], stream.data[0..stream.len]);
+        if (linux.write(fd, &line, 6 + stream.len) != 6 + stream.len) return error.Disconnected;
+    }
+    try reportExit(fd, id, code);
+}
+
+fn reportExit(fd: i32, id: u8, code: u8) !void {
+    var buffer: [32]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "1 X {c} {d}\n", .{ id, code });
     if (linux.write(fd, line.ptr, line.len) != line.len) return error.Disconnected;
 }
@@ -192,6 +260,12 @@ pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, inp
             if (linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0) != 0) std.process.exit(37);
             const ro = linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
             if (linux.mount("wisp", "/image/src", "virtiofs", ro, 0) != 0) std.process.exit(38);
+        }
+        if (mode == .IMG) {
+            @import("rootfs.zig").run(io) catch |err| {
+                std.debug.print("{s}\n", .{@errorName(err)});
+                std.process.exit(126);
+            };
         }
         // Linux v6.8 Documentation/filesystems/tmpfs.rst. Only the assembly
         // worker sees these objects. Namespace teardown drops the entire cache.

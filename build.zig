@@ -411,10 +411,20 @@ pub fn build(b: *std.Build) void {
     linux_smoke.dependOn(&run_linux.step);
 
     const cli = b.step("wick-cli", "Exercise foreground runs with the installed Docker CLI");
-    if (wick and !replay and !fs and !block and seed == null) {
+    if (wick and !replay and (!fs or (tree and root != null)) and !block and seed == null) {
         const test_cli = b.addSystemCommand(&.{ "python3", "-B" });
         test_cli.addFileArg(b.path("wick/cli_test.py"));
         test_cli.addFileArg(signed_linux);
+        if (root) |path| {
+            const demo = b.addExecutable(.{ .name = "wick-command", .root_module = b.createModule(.{
+                .root_source_file = b.path("wick/command_test.zig"),
+                .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
+                .optimize = .small,
+            }) });
+            test_cli.addArg("--image-test");
+            test_cli.addArg(path);
+            test_cli.addArtifactArg(demo);
+        }
         test_cli.addPassthruArgs();
         test_cli.stdio = .inherit;
         cli.dependOn(&test_cli.step);

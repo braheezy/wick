@@ -93,9 +93,15 @@ def bridge(client, incoming, outgoing):
 
 
 def run(probe, image, *options):
-    if set(options) - {"--connected", "--pull"}:
+    program = None
+    if image == "--image-test":
+        staging, program, image, *options = options
+    if set(options) - {"--connected", "--pull", "--failures"}:
         raise ValueError(options)
     live_pull = "--pull" in options
+    failures = "--failures" in options
+    if failures and (not program or live_pull):
+        raise ValueError("--failures requires the offline image test")
     docker = shutil.which("docker")
     if not docker:
         raise RuntimeError("install Docker CLI 29.10.2")
@@ -104,15 +110,21 @@ def run(probe, image, *options):
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir="/private/tmp")))
         env = dict(PATH=os.environ["PATH"], HOME=str(root), DOCKER_CONFIG=str(root / "config"))
         args = [probe, image]
+        if program:
+            stage = stack.enter_context(tempfile.TemporaryDirectory(dir=staging))
+            args.insert(1, stage)
         fds = []
         if "--connected" in options:
             servers, workers = connected(stack, root, env)
             fds = [s.fileno() for s in servers]
             args.append("clients=" + ",".join(map(str, fds)))
-        if live_pull:
+        if live_pull or program:
             store = root / "images"
             store.mkdir(mode=0o700)
             args.append(f"store={store}")
+            if program and not live_pull:
+                import image_fixture
+                image_fixture.seed(store, program)
         vm = stack.enter_context(subprocess.Popen(args, pass_fds=fds, stdout=subprocess.PIPE,
                                                   stderr=subprocess.STDOUT, text=True))
         stack.callback(vm.kill)
@@ -130,16 +142,31 @@ def run(probe, image, *options):
         else:
             raise RuntimeError("".join(lines[-10:]))
         fixture = ["--network=none", "wick-fixture:latest"]
-        if live_pull:
+        if live_pull and not program:
             pulled = subprocess.run([docker, "pull", "alpine"], env=env,
                                     capture_output=True, timeout=25)
             print(pulled, flush=True)
         missing = ["alpine", "echo", "hello from wisp"]
-        for image_args in ((fixture, fixture) if live_pull else (missing, fixture, fixture)):
+        cases = (fixture, fixture) if live_pull else (missing, fixture, fixture)
+        if program:
+            cases = (missing, missing) if live_pull else (["wick-test"], ["wick-test", "override"])
+        if failures:
+            cases = (["wick-missing"], ["wick-test", "fail"])
+        for image_args in cases:
             result = subprocess.run([docker, "run", "--rm", *image_args], env=env,
                                     capture_output=True, timeout=25)
             print(result, flush=True)
-            if image_args[0] == "alpine":
+            if program:
+                want = b"default" if len(image_args) == 1 else b"override"
+                expected = (0, (b"hello from wisp" if live_pull else want) + b"\n", b"")
+                if failures:
+                    expected = ((127, b"", b"") if image_args[0] == "wick-missing"
+                                else (9, b"", b"diagnostic\n"))
+                if (result.returncode, result.stdout, result.stderr) != expected:
+                    vm.kill()
+                    print(vm.stdout.read()[-1500:])
+                    raise RuntimeError("unexpected image command output")
+            elif image_args[0] == "alpine":
                 if result.returncode != 125 or b"No image store configured" not in result.stderr:
                     raise RuntimeError("expected a missing image followed by a pull attempt")
             elif (result.returncode, result.stdout, result.stderr) != (
@@ -152,9 +179,11 @@ def run(probe, image, *options):
             for worker in workers:
                 worker.result(timeout=3)
         print(tail[-2000:])
-        requests = re.findall(r"info: Wick (.+)", tail)
+        requests = re.findall(r"info: Wick ([A-Z]+ /.+)", tail)
         pull = "POST /images/create?fromImage=docker.io%2Flibrary%2Falpine&tag=latest"
         expected = [pull] if live_pull else ["POST /containers/create", pull]
+        if program:
+            expected = ["POST /containers/create", pull] if live_pull else []
         for number in (1, 2):
             path = f"POST /containers/{number:064d}"
             expected.extend(["POST /containers/create",
@@ -164,7 +193,9 @@ def run(probe, image, *options):
             raise RuntimeError(("unexpected Docker API sequence", requests))
         if vm.returncode or "VM resources released" not in tail:
             raise RuntimeError("VM failed")
-        if live_pull:
+        if program and (Path(stage) / "launch").exists():
+            raise RuntimeError("stale launch file")
+        if live_pull and not program:
             pulled.check_returncode()
             digest = (store / "ref-alpine@latest").read_bytes()
             if not re.fullmatch(rb"sha256:[0-9a-f]{64}", digest) or digest not in pulled.stdout:

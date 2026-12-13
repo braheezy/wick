@@ -1,0 +1,189 @@
+// OCI Image Spec v1.1.1 layer.md (whiteouts) and config.md. Linux v6.8
+// mount(2), chroot(2), prctl(PR_SET_NO_NEW_PRIVS) and execve(2).
+const std = @import("std");
+const Io = std.Io;
+const linux = std.os.linux;
+const launch = @import("launch.zig");
+const Str = []const u8;
+
+fn safe(name: Str) !void {
+    var parts = std.mem.splitScalar(u8, name, '/');
+    var depth: usize = 0;
+    while (parts.next()) |part| {
+        if (part.len == 0 or part.len > 255 or depth >= 48) return error.BadPath;
+        if (std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return error.BadPath;
+        if (std.mem.indexOfScalar(u8, part, 0) != null) return error.BadPath;
+        depth += 1;
+    }
+}
+
+// Never traverse a link from a previous entry, even within the private root.
+fn parent(io: Io, root: Io.Dir, path: Str) !Io.Dir {
+    var dir = try root.openDir(io, ".", .{});
+    errdefer dir.close(io);
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (parts.peek() == null) break;
+        dir.createDir(io, part, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+        const next = try dir.openDir(io, part, .{ .follow_symlinks = false });
+        dir.close(io);
+        dir = next;
+    }
+    return dir;
+}
+
+fn remove(io: Io, root: Io.Dir, path: Str) !void {
+    const base = std.fs.path.basename(path);
+    const opaque_dir = std.mem.eql(u8, base, ".wh..wh..opq");
+    const victim = if (opaque_dir) std.fs.path.dirname(path) orelse {
+        const dir = try root.openDir(io, ".", .{ .iterate = true });
+        defer dir.close(io);
+        for (0..32768) |_| {
+            var it = dir.iterate();
+            const entry = try it.next(io) orelse break;
+            try dir.deleteTree(io, entry.name);
+        } else return error.TooManyEntries;
+        return;
+    } else base[4..];
+    try safe(victim);
+    if (opaque_dir) {
+        const dir = try parent(io, root, victim);
+        defer dir.close(io);
+        const name = std.fs.path.basename(victim);
+        try dir.deleteTree(io, name);
+        try dir.createDir(io, name, .default_dir);
+    } else {
+        const dir = try parent(io, root, path);
+        defer dir.close(io);
+        try dir.deleteTree(io, victim);
+    }
+}
+
+fn apply(io: Io, root: Io.Dir, tar: Str, whiteouts: bool) !void {
+    var input = Io.Reader.fixed(tar);
+    var name_buf: [1024]u8 = undefined;
+    var link_buf: [1024]u8 = undefined;
+    var it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
+    for (0..16384) |_| {
+        const item = try it.next() orelse return;
+        var path = std.mem.trimEnd(u8, item.name, "/");
+        if (std.mem.startsWith(u8, path, "./")) path = path[2..];
+        if (item.kind == .directory and std.mem.eql(u8, path, ".")) continue;
+        try safe(path);
+        const name = std.fs.path.basename(path);
+        if (std.mem.startsWith(u8, name, ".wh.")) {
+            if (item.kind != .file or item.size != 0) return error.InvalidWhiteout;
+            if (whiteouts) try remove(io, root, path);
+            continue;
+        }
+        if (whiteouts) continue;
+        const dir = try parent(io, root, path);
+        defer dir.close(io);
+        const perms = Io.File.Permissions.fromMode(@intCast(item.mode & 0o1777));
+        if (item.kind == .directory) {
+            dir.createDir(io, name, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+            const child = try dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true });
+            defer child.close(io);
+            try child.setPermissions(io, perms);
+            continue;
+        }
+        try dir.deleteTree(io, name);
+        if (item.kind == .sym_link) {
+            if (std.mem.indexOfScalar(u8, item.link_name, 0) != null) return error.BadLink;
+            try dir.symLink(io, item.link_name, name, .{});
+            continue;
+        }
+        const file = try dir.createFile(io, name, .{ .exclusive = true });
+        defer file.close(io);
+        var writer = file.writer(io, &.{});
+        try it.streamRemaining(item, &writer.interface);
+        try writer.interface.flush();
+        try file.setPermissions(io, perms);
+    }
+    return error.TooManyEntries;
+}
+
+fn record(io: Io, file: Io.File, offset: *u64, limit: usize) ![]u8 {
+    var header: [4]u8 = undefined;
+    if (try file.readPositionalAll(io, &header, offset.*) != 4) return error.ShortRecord;
+    const size = std.mem.readInt(u32, &header, .little);
+    if (size == 0 or size > limit) return error.InvalidLength;
+    const data = try std.heap.page_allocator.alloc(u8, size);
+    errdefer std.heap.page_allocator.free(data);
+    if (try file.readPositionalAll(io, data, offset.* + 4) != size) return error.ShortRecord;
+    offset.* += 4 + size;
+    return data;
+}
+
+fn terminated(a: std.mem.Allocator, s: Str) ![:0]const u8 {
+    if (std.mem.indexOfScalar(u8, s, 0) != null) return error.InvalidArgument;
+    return a.dupeSentinel(u8, s, 0);
+}
+
+fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
+    var argv: [32:null]?[*:0]const u8 = @splat(null);
+    var env: [64:null]?[*:0]const u8 = @splat(null);
+    if (settings.argv.len == 0 or settings.argv.len > argv.len or settings.env.len > env.len)
+        return error.InvalidArguments;
+    for (settings.argv, 0..) |arg, i| argv[i] = try terminated(a, arg);
+    var path: Str = "/usr/local/bin:/usr/bin:/bin";
+    for (settings.env, 0..) |entry, i| {
+        env[i] = try terminated(a, entry);
+        if (std.mem.startsWith(u8, entry, "PATH=")) path = entry[5..];
+    }
+    if (linux.setgroups(0, &.{}) != 0 or linux.setgid(65534) != 0 or linux.setuid(65534) != 0)
+        return error.DropPrivileges;
+    if (linux.prctl(38, 1, 0, 0, 0) != 0) return error.NoNewPrivileges;
+    if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
+    const command = settings.argv[0];
+    if (std.mem.indexOfScalar(u8, command, '/') != null) {
+        _ = linux.execve(argv[0].?, &argv, &env);
+    } else {
+        var dirs = std.mem.splitScalar(u8, path, ':');
+        for (0..64) |_| {
+            const dir = dirs.next() orelse break;
+            if (dir.len == 0 or dir[0] != '/') continue;
+            var buf: [4096]u8 = undefined;
+            const full = try std.fmt.bufPrintSentinel(&buf, "{s}/{s}", .{ dir, command }, 0);
+            _ = linux.execve(full, &argv, &env);
+        }
+    }
+    std.process.exit(127);
+}
+
+pub fn run(io: Io) !noreturn {
+    const file = try Io.Dir.cwd().openFile(io, "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
+    const flags = linux.MS.NODEV | linux.MS.NOSUID;
+    if (linux.mount("tmpfs", "/mnt", "tmpfs", flags, @intFromPtr("size=72m,nr_inodes=32768,mode=0755")) != 0)
+        return error.MountFailed;
+    if (linux.chroot("/mnt") != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
+    var magic: [launch.magic.len]u8 = undefined;
+    if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
+        return error.InvalidMagic;
+    var offset: u64 = magic.len;
+    const data = try record(io, file, &offset, launch.settings_max);
+    var scratch: [131072]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const a = fixed.allocator();
+    const settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
+    if (settings.layers > 32) return error.TooManyLayers;
+    const root = Io.Dir.cwd();
+    for (0..settings.layers) |_| {
+        const tar = try record(io, file, &offset, launch.tar_max);
+        defer std.heap.page_allocator.free(tar);
+        try apply(io, root, tar, true);
+        try apply(io, root, tar, false);
+    }
+    file.close(io);
+    return execute(a, settings);
+}
+
+test "reject traversal and whiteouts targeting parent directories" {
+    for ([_]Str{ "", "..", "/abs", "bin/../x", "a//b", "a/./b", "bin\x00x" }) |name| {
+        try std.testing.expectError(error.BadPath, safe(name));
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(error.BadPath, remove(std.testing.io, tmp.dir, "foo/.wh..."));
+    try std.testing.expectError(error.BadPath, remove(std.testing.io, tmp.dir, "foo/.wh."));
+}

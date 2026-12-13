@@ -3,7 +3,7 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
-    if (wick_enabled and !@import("options").replay and !fs_enabled and args.len > expected) {
+    if (wick_enabled and !@import("options").replay and !cache_enabled and args.len > expected) {
         const last = args[args.len - 1];
         if (std.mem.startsWith(u8, last, "store=")) {
             const path = last["store=".len..];
@@ -328,6 +328,11 @@ fn bootGuest(
     defer if (scheduler) |s| std.heap.page_allocator.destroy(s);
     if (scheduler) |s| s.* = .{ .readiness = trial.measure orelse .interruptible };
     var bulk: @import("wick").Bulk = undefined;
+    const stage = if (trial.store != null and trial.source != null)
+        try std.Io.Dir.openDirAbsolute(io, trial.source.?, .{ .follow_symlinks = false })
+    else
+        null;
+    defer if (stage) |dir| dir.close(io);
     var server: @import("wick") = undefined;
     if (wick_enabled) {
         if (trial.inputs) |inputs| {
@@ -335,9 +340,10 @@ fn bootGuest(
         } else try server.open(@import("options").replay and
             trial.policy != .clients and scheduler == null);
         if (trial.store) |dir| {
+            server.image_stage = stage;
             server.image_store = .{ .io = io, .allocator = std.heap.page_allocator, .dir = dir };
         }
-        server.source = trial.source;
+        server.source = if (trial.store == null) trial.source else null;
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;
         server.network = net_enabled;

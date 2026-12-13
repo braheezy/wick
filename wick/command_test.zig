@@ -1,0 +1,21 @@
+const std = @import("std");
+pub fn main(init: std.process.Init.Minimal) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    var buf: [32]u8 = undefined;
+    if (!std.mem.eql(u8, try cwd.readFile(io, "data", &buf), "upper")) return error.BadData;
+    if (!std.mem.eql(u8, try cwd.readFile(io, "opaque/upper", &buf), "keep")) return error.Opaque;
+    for ([_][]const u8{ "removed", "marker", "opaque/lower", "/fixture" }) |name| {
+        if (cwd.access(io, name, .{})) return error.Leak else |err| if (err != error.FileNotFound) return err;
+    }
+    try cwd.writeFile(io, .{ .sub_path = "marker", .data = "written" });
+    var args = std.process.Args.Iterator.init(init.args);
+    _ = args.next();
+    const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "fail")) {
+        try std.Io.File.stderr().writeStreamingAll(io, "diagnostic\n");
+        std.process.exit(9);
+    }
+    try std.Io.File.stdout().writeStreamingAll(io, arg);
+    try std.Io.File.stdout().writeStreamingAll(io, "\n");
+}

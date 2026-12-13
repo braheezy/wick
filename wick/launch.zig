@@ -1,0 +1,75 @@
+// Wick launch v1: one atomic file per private, serial VM staging directory.
+// Magic, bounded JSON execution settings, then one tar per layer. Each
+// variable record is prefixed by a little-endian u32 length.
+const std = @import("std");
+const Io = std.Io;
+const Str = []const u8;
+pub const magic = "WICKIMG1";
+pub const path = "launch";
+pub const settings_max = 16384;
+pub const tar_max = 32 * 1024 * 1024;
+pub const Settings = struct {
+    argv: []const Str,
+    env: []const Str,
+    cwd: Str,
+    layers: usize,
+};
+pub const Defaults = struct {
+    Entrypoint: ?[]const Str = null,
+    Cmd: ?[]const Str = null,
+    Env: ?[]const Str = null,
+    WorkingDir: Str = "",
+    User: Str = "",
+};
+
+pub const Builder = struct {
+    io: Io,
+    file: Io.File,
+    cmd: []const Str,
+    remaining: usize = 64 * 1024 * 1024,
+
+    fn record(self: *Builder, data: Str) !void {
+        var size: [4]u8 = undefined;
+        std.mem.writeInt(u32, &size, @intCast(data.len), .little);
+        try self.file.writeStreamingAll(self.io, &size);
+        try self.file.writeStreamingAll(self.io, data);
+    }
+
+    pub fn start(self: *Builder, defaults: Defaults, layers: usize) !void {
+        const entry = defaults.Entrypoint orelse &.{};
+        const args = if (self.cmd.len > 0) self.cmd else defaults.Cmd orelse &.{};
+        const env = defaults.Env orelse &.{};
+        if (defaults.User.len != 0) return error.UnsupportedUser;
+        var argv: [32]Str = undefined;
+        const count = entry.len + args.len;
+        if (count == 0 or count > argv.len or env.len > 64) return error.InvalidArguments;
+        @memcpy(argv[0..entry.len], entry);
+        @memcpy(argv[entry.len..count], args);
+        const settings = Settings{
+            .argv = argv[0..count],
+            .env = env,
+            .layers = layers,
+            .cwd = if (defaults.WorkingDir.len == 0) "/" else defaults.WorkingDir,
+        };
+        var buf: [settings_max]u8 = undefined;
+        var writer = Io.Writer.fixed(&buf);
+        try std.json.Stringify.value(settings, .{}, &writer);
+        try self.file.writeStreamingAll(self.io, magic);
+        try self.record(writer.buffered());
+    }
+
+    pub fn append(self: *Builder, compressed: Str, expected: Str) !void {
+        var input = Io.Reader.fixed(compressed);
+        var window: [std.compress.flate.max_window_len]u8 = undefined;
+        var gzip = std.compress.flate.Decompress.init(&input, .gzip, &window);
+        const allocator = std.heap.page_allocator;
+        const tar = try gzip.reader.allocRemaining(allocator, .limited(@min(self.remaining, tar_max) + 1));
+        defer allocator.free(tar);
+        if (tar.len > self.remaining or tar.len > tar_max) return error.LayerTooLarge;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(tar, &digest, .{});
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected)) return error.DiffMismatch;
+        self.remaining -= tar.len;
+        try self.record(tar);
+    }
+};
