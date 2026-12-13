@@ -175,12 +175,19 @@ def run(probe, image, *options):
             pulled = subprocess.run([docker, "pull", "alpine"], env=env,
                                     capture_output=True, timeout=25)
             print(pulled, flush=True)
-        for image_args, expected in cases:
+        for index, (image_args, expected) in enumerate(cases):
             started = time.monotonic_ns()
             result = subprocess.run([docker, "run", "--rm", *image_args], env=env,
                                     capture_output=True, timeout=25)
             elapsed = time.monotonic_ns() - started
             print(result, "cli_ns", elapsed, flush=True)
+            if program and live_pull and index == 0 and result.returncode == 0:
+                digest = (store / "ref-alpine@latest").read_bytes()
+                if not re.fullmatch(rb"sha256:[0-9a-f]{64}", digest):
+                    raise RuntimeError("invalid Alpine manifest digest")
+                # Docker CLI 29.10.2 reports the implicit pull on stderr.
+                progress = b"Unable to find image 'alpine:latest' locally\nDigest: " + digest + b"\n"
+                expected = (0, b"hello from wisp\n", progress)
             if expected is None:
                 if result.returncode != 125 or b"No image store configured" not in result.stderr:
                     raise RuntimeError("expected a missing image followed by a pull attempt")
