@@ -42,6 +42,7 @@ fds: [maximum]c_int = @splat(-1),
 baseline: [maximum]?Entry = @splat(null),
 dirty: [maximum]bool = @splat(false),
 metrics: Metrics = .{},
+changed: u96 = 0,
 
 fn nameAt(i: usize, buf: *[32]u8) ![:0]const u8 {
     if (i < names.len) return names[i];
@@ -186,6 +187,7 @@ fn pass(self: *Self, barrier: bool) !u8 {
     try self.snapshot(slots);
     var candidate: [maximum]?Entry = undefined;
     var mask: u8 = 0;
+    self.changed = 0;
     for (0..self.count) |i| {
         candidate[i] = try self.sample(i, full, slots);
         const old = self.baseline[i];
@@ -193,6 +195,9 @@ fn pass(self: *Self, barrier: bool) !u8 {
         if ((old == null) != (new == null) or
             (old != null and !std.mem.eql(u8, &old.?.hash, &new.?.hash)))
         {
+            // Only the 96 additional graph units have individual notice bits.
+            if (i >= names.len and i < names.len + 96)
+                self.changed |= @as(u96, 1) << @intCast(i - names.len);
             mask |= switch (i) {
                 0 => 1,
                 1, 2 => 2,
@@ -245,11 +250,11 @@ pub fn run(io: std.Io, path: [:0]const u8, count: usize, mode: Mode) !void {
             const cpu = start.durationTo(std.Io.Clock.cpu_process.now(io)).toNanoseconds();
             const m = self.metrics;
             const metadata_bytes = m.stats * @sizeOf(c.Stat) + m.packed_bytes;
-            var buf: [192]u8 = undefined;
-            try tree.send(try std.fmt.bufPrint(&buf, "{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+            var buf: [256]u8 = undefined;
+            try tree.send(try std.fmt.bufPrint(&buf, "{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
                 mask,           @intFromBool(full), attempt,  watches, m.opens,
                 m.metadata,     m.bytes,            m.hashed, cpu,     self.peak_fds,
-                metadata_bytes,
+                metadata_bytes, self.changed,
             }));
             break;
         } else return error.Unstable;
@@ -349,6 +354,12 @@ fn checkDirectory(bulk: bool) !void {
     observer.drop();
     try std.testing.expectEqual(4, try observer.pass(false));
     try std.testing.expectEqual(3, observer.peak_fds);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tree/extra95.s", .data = "last" });
+    try std.testing.expect(!try observer.drain(false));
+    try std.testing.expectEqual(4, try observer.pass(false));
+    try std.testing.expectEqual(@as(u96, 1) << 95, observer.changed);
+    try std.testing.expectEqual(0, try observer.pass(false));
+    try std.testing.expectEqual(0, observer.changed);
     try tmp.dir.rename("tree", tmp.dir, "old", io);
     try tmp.dir.createDirPath(io, "tree");
     try std.testing.expectError(error.RootChanged, observer.pass(false));

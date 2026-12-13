@@ -163,7 +163,7 @@ class Retained:
         self.process.stdin.flush()
         if not select.select([self.process.stdout], [], [], 5)[0]:
             raise RuntimeError("observer timeout")
-        return self.process.stdout.readline(193).split()
+        return self.process.stdout.readline(257).split()
 
     def reconcile(self, barrier=None):
         if barrier:
@@ -173,10 +173,10 @@ class Retained:
             reply = self.request(b"a")
         else:
             reply = self.request(b"l" if self.lost else b"s")
-        if len(reply) != 11:
+        if len(reply) != 12:
             raise RuntimeError("invalid observer result")
         (mask, full, retries, self.watch_count, self.opens, self.metadata,
-         self.bytes_hashed, self.hashed, self.cpu_ns, self.peak_fds, self.metadata_bytes) = map(int, reply)
+         self.bytes_hashed, self.hashed, self.cpu_ns, self.peak_fds, self.metadata_bytes, self.changed) = map(int, reply)
         if self.directory and (self.watch_count != 1 or self.peak_fds > 3):
             raise RuntimeError("directory descriptor bound exceeded")
         if not (0 <= mask <= 15 and full in (0, 1) and 0 <= retries < MAX_ATTEMPTS):

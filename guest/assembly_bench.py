@@ -15,8 +15,18 @@ def source(symbol, value):
     return f"TEXT ·{symbol}(SB),4,$0-0\n MOVD ${value}, R0{padding}\n RET\n"
 
 
-def edit(root, step):
+EXTRA = 96
+EDIT_IDS = (0, 31, 55, 88, 17)
+
+
+def edit(root, step, graph=False):
     if step == 0:
+        if graph:
+            for i in range(EXTRA):
+                text = source(f"unit{i}", 0)
+                if i >= EXTRA - 7:
+                    text = '#include "value.h"\n' + source(f"unit{i}", "VALUE")
+                (root / f"extra{i}.s").write_text(text)
         (root / "a.s").write_text(source("a", 0))
         (root / "b.s").write_text(source("b", 1))
         (root / "c.s").write_text('#include "value.h"\n' + source("c", "VALUE"))
@@ -24,16 +34,18 @@ def edit(root, step):
         return
     case = CASES[(step - 1) % len(CASES)]
     if case == "edit":
-        path = root / "a.s"
+        index = EDIT_IDS[step // 5] if graph else None
+        path = root / (f"extra{index}.s" if graph else "a.s")
+        symbol = f"unit{index}" if graph else "a"
         if step in (7, 17):
             tmp = path.with_suffix(".saving")
-            tmp.write_text(source("a", step))
+            tmp.write_text(source(symbol, step))
             tmp.replace(path)
         else:
             old = path.stat()
-            path.write_text(source("a", step))
+            path.write_text(source(symbol, step))
             os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
-        return 1
+        return 4 if graph else 1
     elif case == "rename":
         first, second = root / "b.s", root / "moved.s"
         if first.exists():
@@ -63,25 +75,47 @@ def notification(step, changes, previous):
     return bytes((ord("D"), step - 1, step, mask)) + bytes(28)
 
 
-def expected_mask(step, delta):
+def expected_mask(step, delta, graph=False):
     if not delta or step in (0, 1, 12, 18, 21, 22) or step % 5 == 0:
         return 15
-    return (0, 1, 2, 8, 8)[(step - 1) % 5]
+    return (0, 4 if graph else 1, 2, 8, 8)[(step - 1) % 5]
 
 
-def clean(root, env, asm):
+def clean(root, env, asm, graph=False):
     digest = hashlib.sha256()
-    for name in ("a.s", "b.s" if (root / "b.s").exists() else "moved.s", "c.s"):
+    names = ["a.s", "b.s" if (root / "b.s").exists() else "moved.s", "c.s"]
+    if graph:
+        names.extend(f"extra{i}.s" for i in range(EXTRA))
+    failed = 0
+    for name in names:
         out = root / "clean.o"
         out.unlink(missing_ok=True)
         result = subprocess.run([asm, "-trimpath", f"{root}=>/src", "-I", root, "-p", "sample",
                                  "-o", out, root / name], cwd=root, env=env, capture_output=True, timeout=5)
         if result.returncode:
-            if result.returncode != 1 or name != "c.s" or b"value.h" not in result.stderr:
+            if result.returncode != 1 or not (root / name).read_bytes().startswith(b'#include "value.h"') or b"value.h" not in result.stderr:
                 raise RuntimeError(result.stderr)
-            return 1, bytes(32).hex()
+            if not graph:
+                return 1, bytes(32).hex()
+            failed += 1
+            digest.update(bytes(32))
+            continue
         digest.update(hashlib.sha256(out.read_bytes()).digest())
-    return 0, digest.hexdigest()
+    if failed not in (0, 8):
+        raise RuntimeError("incomplete shared dependency failure")
+    return int(bool(failed)), digest.hexdigest()
+
+
+def rebuilt(step):
+    if step <= 1:
+        return (1 << (3 + EXTRA)) - 1
+    if step % 5 == 2:
+        return (1 << (3 + EDIT_IDS[step // 5])) | (2 if step == 22 else 0)
+    if step % 5 == 3:
+        return 2
+    if step % 5 == 1:
+        return 0
+    return 4 | (127 << (3 + EXTRA - 7))
 
 
 def verify(line, step, expected):
@@ -94,7 +128,7 @@ def verify(line, step, expected):
     return actual[1]
 
 
-def run(trial, policies):
+def run(trial, policies, graph=False):
     env = dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0", GOTOOLCHAIN="local",
                GOFLAGS="", GOENV="off", GOPROXY="off")
     with TemporaryDirectory() as folder:
@@ -111,15 +145,15 @@ def run(trial, policies):
             raise RuntimeError("unexpected ARM64 assembler digest")
         references = []
         for step in range(23):
-            edit(root, step)
+            edit(root, step, graph)
             # The lifecycle harness coalesces one extra edit into its last
             # recovery generation before publishing the notification.
             if step == 22:
-                edit(root, 23)
-            status, digest = clean(root, env, Path(tools) / "asm")
+                edit(root, 23, graph)
+            status, digest = clean(root, env, Path(tools) / "asm", graph)
             if status != int(step % 5 == 4):
                 raise RuntimeError("unexpected reference failure")
             misses = {0: 3, 1: 3, 22: 2}.get(step, int(step % 5 != 1))
-            references.append((status, misses, digest))
+            references.append((status, bin(rebuilt(step)).count("1") if graph else misses, digest))
         for policy in policies:
             trial(policy, (tool, references))

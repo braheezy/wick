@@ -39,14 +39,14 @@ def data(index, version):
     return struct.pack("<II", index, version) * 16
 
 
-def editor(root, count, build=False, hints=True):
+def editor(root, count, build=False, hints=True, graph=False):
     # No detector, journal, or expected keys are visible to the writer.
     for step in range(1, 24):
         if sys.stdin.readline() != "edit\n":
             break
         case = (step - 1) % 5
         if build:
-            mask = assembly.edit(root, step)
+            mask = assembly.edit(root, step, graph)
             if hints:
                 print(now_ns(), mask, flush=True)
             else:
@@ -167,7 +167,7 @@ def publish(root, groups, step, ids, full, key):
     tmp.replace(root / ".batch")
 
 
-def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer):
+def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph):
     history = deque(maxlen=16)
     rows = []
     cpu = None
@@ -291,6 +291,8 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     full = full or step == 21
                     ids = [0]
                     key = bytes((ord("D"), step - 1, step, bits)) + bytes(28)
+                    if graph:
+                        key = bytes((ord("G"), step - 1, step, bits)) + observer.changed.to_bytes(12, "little") + bytes(16)
                     row = dict(watches=observer.watch_count, hashed=observer.hashed,
                                dirty=bits, retries=retries, rescan=int(full), opens=observer.opens,
                                metadata=observer.metadata, bytes_hashed=observer.bytes_hashed)
@@ -318,10 +320,12 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
             if build:
                 if "] cycle source" in line:
                     source_start = requests
-                mask = re.search(r"source_mask=(\d+)", line)
+                mask = re.search(r"source_mask=(\d+) rebuilt=(\d+)", line)
                 if mask:
-                    if int(mask[1]) != assembly.expected_mask(step, delta):
+                    if int(mask[1]) != assembly.expected_mask(step, delta, graph):
                         raise RuntimeError(f"unexpected dependency mask at generation {step}")
+                    if graph and int(mask[2]) != assembly.rebuilt(step):
+                        raise RuntimeError(f"wrong rebuilt units at generation {step}: {mask[2]}")
                     checked = step
                 if "] object " in line:
                     if verified is not None:
@@ -367,7 +371,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False, directory=False, bulk=False):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False, directory=False, bulk=False, graph=False, unrelated=0):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -376,7 +380,9 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                 (root / f"pkg{i // 12}").mkdir()
             name(root, i).write_bytes(source)
         if build:
-            assembly.edit(root, 0)
+            assembly.edit(root, 0, graph)
+            for i in range(unrelated):
+                (root / f"unrelated{i}").touch()
             (root / ".assembler").write_bytes(build[0].read_bytes())
         signal = stack.enter_context((root / ".step").open("w+b"))
         signal.write(bytes([0, WAITS.index(policy) | (64 if build else 0) | (128 if traffic else 0)]))
@@ -384,12 +390,14 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         observer = None
         if native:
             from assembly_observer import Observer, Retained
-            helper = Retained(binary, root, directory=directory, bulk=bulk) if retained else Observer(root)
+            helper = Retained(binary, root, extra=assembly.EXTRA if graph else 0, directory=directory, bulk=bulk) if retained else Observer(root)
             observer = stack.enter_context(helper)
             observer.reconcile()
         writer_mode = "--editor"
         if build:
             writer_mode = "--assembly-editor" if delta and not native else "--independent-editor"
+        if graph:
+            writer_mode = "--graph-editor"
         writer = stack.enter_context(subprocess.Popen(
             [sys.executable, "-B", __file__, writer_mode, root, str(len(state))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE))
@@ -408,7 +416,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
             references = [reference(state, step) for step in range(23)]
         expected, key, _ = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
-        publish(root, groups, 0, [], True, key)
+        publish(root, groups, 0, [], True, b"G" + bytes(31) if graph else key)
         pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
         spin = policy + "=2048" if pipe else "2048"
         vm = stack.enter_context(subprocess.Popen(
@@ -425,7 +433,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         timer = threading.Timer(40, stop)
         timer.start()
         try:
-            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer)
+            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph)
             if detector:
                 # End with a pending event, without issuing another generation.
                 name(root, 0).write_bytes(data(0, 99))
@@ -503,7 +511,10 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         if build:
             stats.update(resources)
             stats["attempts"] = sum(r["assembler_runs"] for r in warm[1:])
-            stats["cache_hits"] = 3 * (len(warm) - 1) - stats["attempts"]
+            units = 3 + (assembly.EXTRA if graph else 0)
+            if graph:
+                stats.update(units=units, unrelated=unrelated)
+            stats["cache_hits"] = units * (len(warm) - 1) - stats["attempts"]
             metrics = ("verified_ms", "vm_cycle_ms", "source_requests", "peer_requests",
                        "cycle_requests", "detect_ms", "detection_cpu_ms")
             stats["validation"] = "native" if native else ("delta" if delta else "full")
@@ -547,13 +558,22 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         stats["p95_ms"] = sorted(r["verified_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
         if not build:
             stats["overwrite_ms"] = median(r["verified_ms"] for r in warm[0::5])
-        print(json.dumps(dict(files=4 if build else len(state), mode=mode, wait=policy, cold_ms=cold,
+        print(json.dumps(dict(files=units + 1 if build else len(state), mode=mode, wait=policy, cold_ms=cold,
                               baseline_cpu_ms=baseline["cpu_ms"],
                               recovery_ms=[r["verified_ms"] for r in rows[-2:]], **stats)), flush=True)
         return stats
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--graph":
+        arms = [(policy, noise, bulk) for order in (False, True)
+                for policy in ("quiet", "stop4") for noise in (0, 512)
+                for bulk in (order, not order)]
+        assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
+                                             build=build, delta=True, native=True, retained=True,
+                                             directory=True, bulk=arm[2], graph=True, unrelated=arm[1]),
+                     arms, graph=True)
+        return
     if experiment in ("--directory", "--directory-reverse", "--enumerate", "--enumerate-reverse"):
         bulk = experiment.startswith("--enumerate")
         reverse = experiment.endswith("-reverse")
@@ -655,7 +675,9 @@ def main(binary, probe, image, experiment=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--independent-editor":
+    if sys.argv[1] == "--graph-editor":
+        editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False, graph=True)
+    elif sys.argv[1] == "--independent-editor":
         editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False)
     elif sys.argv[1] == "--assembly-editor":
         editor(Path(sys.argv[2]), int(sys.argv[3]), True)

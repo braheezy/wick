@@ -58,7 +58,7 @@ fn digest(io: Io, path: []const u8) !Key {
     return key;
 }
 
-const outputs = [_][*:0]const u8{ "/cache/a.o", "/cache/b.o", "/cache/c.o" };
+const outputs = [_][:0]const u8{ "/cache/a.o", "/cache/b.o", "/cache/c.o" };
 // Fixture 7a uses the assembly batch's otherwise unused 32-byte key slot.
 // D, base generation, target generation, dirty bits for a, b, c and value.h.
 // Missing, replayed or unrecognized notifications never authorize cache hits.
@@ -71,7 +71,23 @@ fn dirtyMask(previous: ?u8, step: u8, notice: *const Key) u8 {
     return notice[3];
 }
 
+// Worker pipe record: token, status, attempts, SHA-256, source mask,
+// then a little-endian bitmap in object digest order.
+pub const Report = [52]u8;
+const extra_count = @bitSizeOf(u96);
+const unit_count = outputs.len + extra_count;
+
+// G extends D with a little-endian bitmap for extra0.s through extra95.s.
+fn graphMask(previous: ?u8, step: u8, notice: *const Key) u8 {
+    if (notice[0] != 'G' or !std.mem.allEqual(u8, notice[16..], 0)) return all;
+    if (notice[3] & 4 == 0 and !std.mem.allEqual(u8, notice[4..16], 0)) return all;
+    var base: Key = @splat(0);
+    base[0..4].* = .{ 'D', notice[1], notice[2], notice[3] };
+    return dirtyMask(previous, step, &base);
+}
+
 const Sources = struct {
+    extra: [extra_count]Key = undefined,
     // The first refresh always reads every input before any hash is used.
     hashes: [4]Key = undefined,
     moved: bool = false,
@@ -97,54 +113,77 @@ const Sources = struct {
 };
 
 pub const Cache = struct {
-    keys: [3]?Key = @splat(null),
+    graph: bool = false,
+    keys: [unit_count]?Key = @splat(null),
     sources: Sources = .{},
     previous: ?u8 = null,
 
-    // The fixture has one declared include, used only by the last unit.
-    // Always reread outputs, including hits, before reporting the digest.
-    pub fn build(self: *Cache, io: Io, code: u8, notice: *const Key) !void {
-        // The baseline precedes competing job startup. Force an empty
-        // object and dependency cache again on the first contested build.
-        if (code == 'A') {
-            for (outputs) |out| {
-                if (linux.unlinkat(linux.AT.FDCWD, out, 0) != 0) return error.ClearObject;
-            }
-            self.keys = @splat(null);
+    fn unitKey(self: *Cache, io: Io, i: usize, name: []const u8, changed: u96) !Key {
+        var inputs = Hash.init(.{});
+        inputs.update(name);
+        if (i < outputs.len) {
+            inputs.update(&self.sources.hashes[i]);
+        } else {
+            const extra = i - outputs.len;
+            if (changed & (@as(u96, 1) << @intCast(extra)) != 0)
+                self.sources.extra[extra] = try digest(io, name);
+            inputs.update(&self.sources.extra[extra]);
         }
+        // c.s and the last seven extra units depend on value.h.
+        if (i == 2 or i >= unit_count - 7) inputs.update(&self.sources.hashes[3]);
+        return inputs.finalResult();
+    }
+
+    // The baseline fixes the graph size for the worker's lifetime.
+    pub fn build(self: *Cache, io: Io, code: u8, notice: *const Key, full: bool) !void {
         const step = code - '@';
-        const mask = dirtyMask(self.previous, step, notice);
+        if (step == 0) self.graph = notice[0] == 'G';
+        const previous = if (full) null else self.previous;
+        const mask = if (self.graph) graphMask(previous, step, notice) else dirtyMask(previous, step, notice);
         self.previous = null;
         try self.sources.refresh(io, mask);
-        var report: [36]u8 = @splat(0);
+        const changed = if (mask == all) std.math.maxInt(u96) else std.mem.readInt(u96, notice[4..16], .little);
+        var report: Report = @splat(0);
         report[0] = code;
         report[35] = mask;
+        var rebuilt: u128 = 0;
         var combined = Hash.init(.{});
         const names = [_][:0]const u8{
             "/src/a.s",
             if (self.sources.moved) "/src/moved.s" else "/src/b.s",
             "/src/c.s",
         };
-        for (names, outputs, 0..) |name, out, i| {
-            var inputs = Hash.init(.{});
-            inputs.update(name);
-            inputs.update(&self.sources.hashes[i]);
-            if (i == 2) inputs.update(&self.sources.hashes[3]);
-            const key = inputs.finalResult();
+        const count: usize = if (self.graph) unit_count else names.len;
+        for (0..count) |i| {
+            var src: [32]u8 = undefined;
+            var obj: [32]u8 = undefined;
+            const name = if (i < names.len) names[i] else try std.fmt.bufPrintSentinel(&src, "/src/extra{d}.s", .{i - names.len}, 0);
+            const out = if (i < outputs.len) outputs[i] else try std.fmt.bufPrintSentinel(&obj, "/cache/extra{d}.o", .{i - outputs.len}, 0);
+            // Empty the cache again for the first contested generation.
+            if (step == 1) {
+                if (linux.unlinkat(linux.AT.FDCWD, out.ptr, 0) != 0) return error.ClearObject;
+                self.keys[i] = null;
+            }
+            const key = try self.unitKey(io, i, name, changed);
             if (self.keys[i] == null or !std.mem.eql(u8, &self.keys[i].?, &key)) {
                 self.keys[i] = null;
                 report[2] += 1;
-                report[1] = try assemble(name.ptr, out);
-                if (report[1] != 0) break;
+                rebuilt |= @as(u128, 1) << @intCast(i);
+                const status = try assemble(name.ptr, out.ptr);
+                if (status != 0) {
+                    if (status != 1) return error.Assembler;
+                    report[1] = status;
+                    // Audit surviving objects even when a shared include is missing.
+                    combined.update(&@as(Key, @splat(0)));
+                    continue;
+                }
                 self.keys[i] = key;
             }
-            combined.update(&try digest(io, std.mem.span(out)));
+            combined.update(&try digest(io, out));
         }
-        // A failed compile leaves the next generation without a trusted base.
-        if (report[1] == 0) {
-            combined.final(report[3..35]);
-            self.previous = step;
-        }
+        std.mem.writeInt(u128, report[36..52], rebuilt, .little);
+        if (report[1] == 0 or self.graph) combined.final(report[3..35]);
+        if (report[1] == 0) self.previous = step;
         if (linux.write(1, &report, report.len) != report.len) return error.Report;
     }
 };
@@ -164,4 +203,18 @@ test "only a contiguous assembly notification permits source reuse" {
     notice[3] = 0;
     notice[31] = 1;
     try std.testing.expectEqual(all, dirtyMask(6, 7, &notice));
+}
+
+test "graph notices bind extra source bits to the generation and group" {
+    var notice: Key = @splat(0);
+    notice[0..4].* = .{ 'G', 6, 7, 4 };
+    notice[15] = 128;
+    try std.testing.expectEqual(4, graphMask(6, 7, &notice));
+    try std.testing.expectEqual(all, graphMask(5, 7, &notice));
+    try std.testing.expectEqual(all, dirtyMask(6, 7, &notice));
+    notice[3] = 0;
+    try std.testing.expectEqual(all, graphMask(6, 7, &notice));
+    notice[3] = 4;
+    notice[16] = 1;
+    try std.testing.expectEqual(all, graphMask(6, 7, &notice));
 }

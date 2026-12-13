@@ -1708,3 +1708,35 @@ The scanner reads through EOF in 32 KiB chunks, bounding each pass at 4,096 entr
 ### 7f. Verify enumeration gains on larger real builds
 
 Scale the real assembler graph beyond the four-input fixture with shared includes and independently editable units. Compare per-path and bulk observation in dense and sparsely tracked directories. Verify rebuilt units and all output digests against clean builds after edits, failed assembly, recovery and reconciliation races. Separate cold compilation, warm dependency checks, metadata calls and bytes, detector and VM CPU, and verified latency under quiet and contended schedules. Bound cache space, work per generation and descriptor use.
+
+**Experiment.** Run twice with the pinned Go 1.27.5 and milestone 7 kernel setup. Each invocation rotates the observer order once for each combination of quiet or four-record early stop and zero or 512 unrelated files. The host builds 23 independent clean references before booting the VMs.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --graph
+```
+
+The 100 inputs comprise 99 ARM64 assembly units and one header shared by eight units. The independent editor changes five different units across the schedule, preserves timestamps or atomically replaces a file, alternates a rename and removes and restores the header. Generation 22 includes another rename during observation. The two observers use the same directory watch, three-descriptor limit and retry policy as 7e.
+
+The disposable fixture uses the existing 32-byte batch slot. A G baseline selects the larger graph. Subsequent G notices extend the 7a generation pair and group mask with 96 little-endian bits for the extra units. An extra edit also rechecks c.s because they share a group bit. The guest rescans on lost history, retries marked full, malformed notices and after failed builds. One worker runs up to 99 sequential assembler processes per generation with a private 1 MiB tmpfs cache. It rereads all surviving objects, including hits, for an ordered SHA-256 of object hashes. Each failed slot contributes 32 zero bytes to the audit digest. Failed generations cannot authorize source reuse.
+
+**Verification.** The driver checks the exact attempted unit bitmap independently of the digest. Each 19-generation warm sequence required 72 attempts and reused 1,809 objects. Every header removal failed all eight consumers while retaining the other 91 outputs. Recovery rebuilt all eight. The two recovery probes after the warm sequence check duplicate delivery and the forced race separately.
+
+**Hardware results.** Medians of four trials per row. Empty is verified time for the first empty-cache rebuild under the selected schedule, excluding tool installation. Calls, returned bytes, detector CPU and VM process CPU are totals for 19 warm generations. Mean is verified latency per warm generation and no-op is the within-trial median for three unchanged generations. All times are milliseconds.
+
+| Schedule | Unrelated | Observer | Empty | Calls | Bytes | Detector CPU | VM CPU | Mean | No-op | Source requests |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| quiet | 0 | per-path | 110.12 | 4334 | 617472 | 11.12 | 194.08 | 8.6 | 2.39 | 4501 |
+| quiet | 0 | bulk | 114.04 | 656 | 480544 | 7.31 | 193.84 | 8.36 | 2.22 | 4499 |
+| quiet | 512 | per-path | 110.64 | 4334 | 617472 | 10.64 | 186.48 | 8.19 | 2.34 | 4497 |
+| quiet | 512 | bulk | 110.03 | 732 | 2629216 | 20.44 | 188.39 | 8.8 | 3.04 | 4501.5 |
+| stop4 | 0 | per-path | 111.46 | 4334 | 617472 | 11.59 | 230.54 | 9.72 | 3.89 | 4474.5 |
+| stop4 | 0 | bulk | 110.59 | 656 | 480544 | 8.03 | 232.51 | 9.58 | 3.64 | 4476.5 |
+| stop4 | 512 | per-path | 109.66 | 4334 | 617472 | 11.21 | 227.96 | 9.57 | 3.87 | 4474 |
+| stop4 | 512 | bulk | 109.9 | 732 | 2629216 | 20.41 | 225.2 | 9.89 | 4.35 | 4472 |
+
+**Decision.** All 736 generation reports across 32 VM boots matched the clean references and expected rebuild sets. In dense directories, enumeration removed 85% of metadata calls and reduced detector CPU by 31–34%. Median warm latency improved by less than 3%. The first quiet dense pair averaged 19.68 and 12.29 ms, well above later pairs, and the contended winner varied by order. With 512 unrelated files, bulk returned 4.26 times as many metadata bytes and increased detector CPU by 82–92%. Keep per-path checks for sparse directories and bulk as an experimental dense-directory option. Keep full guest verification as the default. This fixed graph exercises real assembly with declared dependencies and does not establish performance for arbitrary projects.
+
+### 7g. Reduce full source reads during recovery
+
+Measure the contribution of forced rescans to the roughly 4,500 warm source requests in 7f. Separate guest source hashing, assembler reads and object verification. Compare full rereads against a bounded recovery path that reuses demonstrably unchanged source content after an assembly failure. Preserve full fallback on lost or ambiguous history. Require identical rebuild sets and clean output digests through repeated failures, edits to unrelated units during failure, header restoration, duplicate delivery and reconciliation races. Report source requests, bytes, CPU and verified latency for quiet and contended runs with equivalent cache and descriptor budgets.

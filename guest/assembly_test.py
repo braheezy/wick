@@ -7,10 +7,27 @@ from unittest.mock import patch
 from assembly_observer import Observer, MAX_ATTEMPTS
 from discovery import RootChanged
 
-from assembly_bench import edit, expected_mask, notification, verify
+from assembly_bench import edit, expected_mask, notification, rebuilt, verify
 
 
 class AssemblyTests(unittest.TestCase):
+    def test_shared_graph(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            edit(root, 0, graph=True)
+            self.assertEqual(len(list(root.iterdir())), 100)
+            units = ["a.s", "b.s", "c.s"] + [f"extra{i}.s" for i in range(96)]
+            dependencies = sum(1 << i for i, name in enumerate(units)
+                               if b"value.h" in (root / name).read_bytes())
+            self.assertEqual(dependencies, rebuilt(4))
+            self.assertEqual(dependencies, rebuilt(5))
+            for step in (2, 7, 12, 17, 22):
+                before = [(root / name).read_bytes() for name in units]
+                edit(root, step, graph=True)
+                changes = sum(1 << i for i, name in enumerate(units)
+                              if before[i] != (root / name).read_bytes())
+                self.assertEqual(changes | (2 if step == 22 else 0), rebuilt(step))
+
     def test_edit_cycle(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
