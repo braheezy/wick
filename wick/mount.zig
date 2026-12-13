@@ -15,6 +15,8 @@ pub const Mount = struct {
 pub const HostConfig = struct {
     NetworkMode: []const u8,
     AutoRemove: bool = false,
+    PortBindings: ?std.json.Value = null,
+    PublishAllPorts: bool = false,
     Binds: ?[]const []const u8 = null,
     Mounts: ?[]const Mount = null,
     VolumesFrom: ?[]const []const u8 = null,

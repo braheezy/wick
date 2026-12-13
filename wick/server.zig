@@ -1,4 +1,4 @@
-// Docker Engine API v1.52, /_ping and the foreground container lifecycle.
+// Docker Engine API v1.52, /_ping and the container lifecycle.
 // One client at a time. Attach and wait keep separate connections until the child exits.
 const std = @import("std");
 const c = @import("c");
@@ -11,9 +11,11 @@ const Server = @This();
 pub const echo = @import("echo.zig");
 const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
+const Detached = @import("Detached.zig");
 const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
 listener: i32,
+detached: Detached = .{},
 image_stage: ?std.Io.Dir = null,
 staged: bool = false,
 lose_exit: bool = false,
@@ -90,6 +92,8 @@ pub fn deinit(self: *Server) void {
     self.clearStage();
     close(self.attached);
     close(self.waiting);
+    close(self.detached.stop_fd);
+    close(self.detached.wait_fd);
     if (self.replay) {
         for (self.peers) |peer| close(peer);
         return;
@@ -183,7 +187,13 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const post = std.mem.eql(u8, request.method, "POST");
     std.log.info("Wick {s} {s}", .{ request.method, request.path });
     if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
+    if (self.image_stage != null and std.mem.eql(u8, request.method, "GET") and
+        std.mem.eql(u8, path, "/containers/json"))
+        return self.detached.list(self, fd, request.path);
     // Docker CLI 29.10.2 retries a missing Image via Engine v1.52 ImageCreate.
+    if (self.detached.enabled and self.state != .empty and post and
+        (std.mem.eql(u8, path, "/containers/create") or std.mem.eql(u8, path, "/images/create")))
+        return respond(fd, "409 Conflict", "{\"message\":\"remove the current container first\"}");
     if (post and std.mem.eql(u8, path, "/images/create")) {
         const store = self.image_store orelse
             return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
@@ -229,10 +239,17 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             volumes != .object or volumes.object.count() != 0
         else
             false;
+        // Engine v1.52 HostConfig. Never report a successful port mapping
+        // until the host actually owns a listener.
+        const publish = if (value.HostConfig.PortBindings) |ports|
+            ports != .object or ports.object.count() != 0
+        else
+            false;
         const net = value.HostConfig.NetworkMode;
         const isolated = std.mem.eql(u8, net, "none") or
             (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
         if ((!isolated and !connected) or has_volumes or value.Tty or
+            publish or value.HostConfig.PublishAllPorts or
             (!image_run and args.len != 0 and fixture == null))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
@@ -244,6 +261,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         }
         if (self.scheduled and plan == .empty) return error.BadMount;
         if (connected and (!self.network or plan != .build)) return error.UnsupportedNetwork;
+        const detached: Detached = if (image_run)
+            try Detached.init(request.path, value.Image)
+        else
+            .{};
         if (image_run) {
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
@@ -264,6 +285,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             .{self.job_id orelse (next - '0')},
         );
         try respond(fd, "201 Created", body);
+        self.detached = detached;
+        if (image_run)
+            self.detached.created_s = std.Io.Clock.real.now(self.image_store.?.io).toSeconds();
+        self.exit_code = 0;
         self.fixture = fixture;
         self.plan = plan;
         self.connected = connected;
@@ -276,8 +301,14 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     var buffer: [128]u8 = undefined;
     const id = self.job_id orelse (self.number - '0');
     const base = try std.fmt.bufPrint(&buffer, "/containers/{d:0>64}", .{id});
-    if (self.state != .empty and std.mem.startsWith(u8, path, base)) {
-        const action = path[base.len..];
+    const suffix = if (std.mem.startsWith(u8, path, base))
+        path[base.len..]
+    else
+        self.detached.matches(path);
+    if (self.state != .empty and suffix != null) {
+        const action = suffix.?;
+        if (self.detached.enabled and
+            try self.detached.handle(self, fd, request, base["/containers/".len..], action)) return;
         if (post and std.mem.eql(u8, action, "/attach") and
             (self.state == .created or (self.scheduled and self.state == .running)) and
             self.attached < 0)
@@ -287,14 +318,26 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             self.attached = fd;
             return;
         }
-        if (post and std.mem.eql(u8, action, "/wait") and self.waiting < 0) {
+        if (post and std.mem.eql(u8, action, "/wait")) {
+            if (self.detached.enabled and self.state == .exited) {
+                const body = try std.fmt.bufPrint(&buffer, "{{\"StatusCode\":{d}}}\n", .{self.exit_code});
+                return respond(fd, "200 OK", body);
+            }
+            // CLI 29.10 registers a next-exit waiter even for run -d.
+            // Reserve one more connection for a concurrent docker wait.
+            const slot = if (self.detached.enabled) &self.detached.wait_fd else &self.waiting;
+            if (slot.* >= 0)
+                return respond(fd, "409 Conflict", "{\"message\":\"already waiting\"}");
             try send(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" ++
                 "Connection: close\r\n\r\n");
-            self.waiting = fd;
+            slot.* = fd;
             return;
         }
         if (post and std.mem.eql(u8, action, "/start") and self.state == .created) {
+            const detach = self.staged and self.attached < 0;
+            if (detach and self.inputs != null) return error.RequiresListener;
             try respond(fd, "204 No Content", "");
+            self.detached.enabled = detach;
             self.state = .running;
             return;
         }
@@ -373,17 +416,21 @@ pub fn nonblocking(fd: i32) !void {
         return error.SocketOptionFailed;
 }
 
-fn acceptRequest(self: *Server) !void {
+pub fn acceptRequest(self: *Server) !void {
     const fd = try self.connection();
-    defer if (self.attached != fd and self.waiting != fd) close(fd);
+    defer if (self.attached != fd and self.waiting != fd and
+        self.detached.stop_fd != fd and self.detached.wait_fd != fd) close(fd);
     var buffer: [32768]u8 = undefined;
     const request = Request.read(fd, self.cancel, &buffer) catch |err| {
         if (err == error.Cancelled or self.replay) return err;
         return;
     };
     self.handle(fd, request) catch |failure| {
+        if (failure == error.ClientDisconnected and !self.replay) return;
         std.log.warn("request rejected: {s}", .{@errorName(failure)});
-        try respond(fd, "400 Bad Request", "{\"message\":\"invalid request\"}");
+        respond(fd, "400 Bad Request", "{\"message\":\"invalid request\"}") catch |err| {
+            if (self.replay) return err;
+        };
     };
 }
 
@@ -416,7 +463,7 @@ pub fn guestLost(self: *Server) !void {
     std.debug.assert(self.cancel == -1);
     if (!self.staged or self.state != .running) return error.GuestDisconnected;
     self.markExited(125);
-    if (self.waiting >= 0) try self.replyWait();
+    try self.finishClients();
     if (self.staged) return error.StagingBusy;
     if (!self.automatic or self.number >= self.limit()) return error.GuestDisconnected;
     self.state = .empty;
@@ -425,6 +472,7 @@ pub fn guestLost(self: *Server) !void {
 }
 
 fn command(self: *const Server) protocol.Mode {
+    if (self.staged and self.detached.enabled) return .DET;
     if (self.staged and self.lose_exit) return .LOS;
     if (self.staged) return .IMG;
     if (self.plan == .empty) return .RUN;
@@ -451,6 +499,11 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         const data = line[6..];
         switch (line[2]) {
             'O', 'E' => {
+                if (self.detached.enabled) {
+                    try self.detached.append(line[2], data);
+                    output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                    return 6;
+                }
                 self.stream(line[2] == 'O', data);
                 return 0;
             },
@@ -719,8 +772,21 @@ pub fn stream(self: *Server, stdout: bool, data: []const u8) void {
 
 pub fn finish(self: *Server, code: u8) !void {
     self.markExited(code);
+    if (self.detached.enabled) {
+        return self.finishClients();
+    }
     while (self.waiting < 0) try self.acceptRequest();
     try self.replyWait();
+}
+
+fn finishClients(self: *Server) !void {
+    self.detached.completeStop();
+    if (self.waiting >= 0) try self.replyWait();
+    if (self.detached.wait_fd >= 0) {
+        self.waiting = self.detached.wait_fd;
+        self.detached.wait_fd = -1;
+        try self.replyWait();
+    }
 }
 
 pub fn markExited(self: *Server, code: u8) void {
@@ -936,6 +1002,7 @@ test "Docker CLI create accepts empty Volumes and keeps rejected requests statel
 }
 
 test {
+    _ = Detached;
     _ = @import("pull.zig");
 }
 test {

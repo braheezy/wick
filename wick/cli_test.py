@@ -114,6 +114,88 @@ def commands(program, mode):
     }[mode]
 
 
+def detached_runs(docker, env, stage, live, limits):
+    def cli(*args, success=True):
+        result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=12)
+        if (result.returncode == 0) != success:
+            raise RuntimeError(result)
+        return result.stdout, result.stderr
+
+    name = "wick-service"
+    if limits:
+        cli("run", "-d", "-p", "127.0.0.1:8080:80", "wick-test", "service", success=False)
+        cli("run", "-d", "--name", name, "wick-test", "noisy")
+        code = cli("wait", name)[0]
+        logs = cli("logs", name)
+        if code != b"0\n" or logs != (b"x" * 4096, b""):
+            raise RuntimeError(("unexpected output limit result", code, len(logs[0]), logs[1][:100]))
+        cli("rm", name)
+        cli("run", "-d", "--rm", "--name", name, "wick-test", "service")
+        cli("kill", name)
+        if (Path(stage) / "launch").exists():
+            raise RuntimeError("auto-removal leaked the staged image")
+        return
+    command = ("wick-test", "service")
+    if live:
+        script = ("trap 'echo stopped; exit 0' TERM; echo 'service started'; "
+                  "echo 'second line'; echo diagnostic >&2; while :; do sleep 1; done")
+        command = ("alpine", "sh", "-c", script)
+    first = cli("run", "-d", "--name", name, *command)[0].strip()
+    if first != f"{1:064d}".encode():
+        raise RuntimeError(("unexpected id", first))
+    state = cli("inspect", "--format", "{{.State.Status}}", name)[0]
+    if state != b"running\n":
+        raise RuntimeError(state)
+    if cli("ps", "--format", "{{.Names}} {{.State}}")[0] != b"wick-service running\n":
+        raise RuntimeError("missing running container")
+    cli("rm", name, success=False)
+    expected = b"service started\nsecond line\n", b"diagnostic\n"
+    for _ in range(20):
+        logs = cli("logs", name)
+        if logs == expected:
+            break
+        time.sleep(0.05)
+    else:
+        raise RuntimeError(("missing live logs", logs))
+    time.sleep(5.1)
+    if cli("inspect", "--format", "{{.State.Running}}", name)[0] != b"true\n":
+        raise RuntimeError("detached process hit the foreground deadline")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiter = pool.submit(cli, "wait", name)
+        time.sleep(0.15)
+        if waiter.done():
+            raise RuntimeError(("early wait", waiter.result()))
+        cli("stop", "-t", "3" if live else "0", name)
+        code = b"0\n" if live else b"137\n"
+        if waiter.result()[0] != code:
+            raise RuntimeError("wrong concurrent wait status")
+    if live:
+        expected = (expected[0] + b"stopped\n", expected[1])
+    if cli("wait", name)[0] != code or cli("logs", name) != expected:
+        raise RuntimeError("lost exit status or logs")
+    if cli("inspect", "-f", "{{.State.Status}}", name)[0] != b"exited\n":
+        raise RuntimeError("missing exited state")
+    if cli("ps", "-q")[0] or cli("ps", "-a", "--format", "{{.State}}")[0] != b"exited\n":
+        raise RuntimeError("wrong list after exit")
+    cli("rm", name)
+    if cli("ps", "-aq")[0]:
+        raise RuntimeError("removed container still listed")
+    cli("inspect", name, success=False)
+    command = ("alpine", "sleep", "30") if live else ("wick-test", "fail")
+    second = cli("run", "-d", "--name", name, *command)[0].strip()
+    if second != f"{2:064d}".encode():
+        raise RuntimeError(("unexpected second id", second))
+    if live:
+        cli("kill", name)
+    if cli("wait", name)[0] != (b"137\n" if live else b"9\n"):
+        raise RuntimeError("missing second exit")
+    if cli("logs", name) != (b"", b"" if live else b"diagnostic\n"):
+        raise RuntimeError("stale log stream")
+    cli("rm", name)
+    if (Path(stage) / "launch").exists():
+        raise RuntimeError("stale launch file")
+
+
 def run(probe, image, *options):
     program = None
     if image == "--image-test":
@@ -124,8 +206,11 @@ def run(probe, image, *options):
     mode = next(iter(modes), None)
     if not program and mode not in (None, "--pull"):
         raise ValueError("this check requires the image test")
-    cases = commands(program, mode)
-    live_pull = mode == "--pull"
+    detached = mode in ("--detached", "--detached-pull", "--detached-limits")
+    if detached and "--connected" in options:
+        raise ValueError("detached clients require a named socket")
+    cases = () if detached else commands(program, mode)
+    live_pull = mode in ("--pull", "--detached-pull")
     disconnect = mode == "--disconnect"
     docker = shutil.which("docker")
     if not docker:
@@ -171,6 +256,13 @@ def run(probe, image, *options):
         else:
             raise RuntimeError("".join(lines[-10:]))
         output = reader.submit(vm.stdout.read, 1024 * 1024)
+        if detached:
+            try:
+                detached_runs(docker, env, stage, live_pull, mode == "--detached-limits")
+            except Exception:
+                vm.kill()
+                print(output.result(timeout=5)[-2000:])
+                raise
         if live_pull and not program:
             pulled = subprocess.run([docker, "pull", "alpine"], env=env,
                                     capture_output=True, timeout=25)
@@ -214,6 +306,10 @@ def run(probe, image, *options):
                 worker.result(timeout=3)
         print("\n".join(line for line in tail.splitlines() if line.startswith("info:")))
         requests = re.findall(r"info: Wick ([A-Z]+ /.+)", transcript)
+        if detached:
+            if vm.returncode or "VM resources released" not in tail or "/attach" in tail:
+                raise RuntimeError("detached VM failed")
+            return
         pull = "POST /images/create?fromImage=docker.io%2Flibrary%2Falpine&tag=latest"
         expected = [pull] if live_pull else ["POST /containers/create", pull]
         if program:

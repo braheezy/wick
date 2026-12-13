@@ -26,6 +26,13 @@ context: *anyopaque,
 wake: *const fn (*anyopaque) void,
 thread: std.Thread = undefined,
 cancel: i32 = -1,
+// Detached runs use a second wake source for guest frames while the worker
+// accepts Docker requests. Only the owner touches detached and signal_frame.
+notify: [2]i32 = .{ -1, -1 },
+detached: bool = false,
+stop_request: std.atomic.Value(u8) = .init(0),
+failed: std.atomic.Value(bool) = .init(false),
+signal_frame: [16]u8 = undefined,
 submit: std.Io.Event = .unset,
 ready: std.Io.Event = .unset,
 closing: std.atomic.Value(bool) = .init(false),
@@ -46,12 +53,17 @@ pub fn start(self: *Session) !void {
     self.server.cancel = pair[0];
     self.cancel = pair[1];
     errdefer self.closePair();
+    if (self.server.image_stage != null) {
+        if (c.socketpair(c.AF_UNIX, c.SOCK_DGRAM, 0, &self.notify) != 0)
+            return error.SocketPairFailed;
+    }
     self.thread = try std.Thread.spawn(.{}, work, .{self});
 }
 
 fn closePair(self: *Session) void {
     Server.close(self.cancel);
     Server.close(self.server.cancel);
+    for (self.notify) |fd| Server.close(fd);
     self.server.cancel = -1;
 }
 
@@ -84,10 +96,59 @@ fn work(self: *Session) void {
         self.submit.waitUncancelable(self.io);
         self.submit.reset();
         if (self.closing.load(.acquire)) return;
+        // Retire a pending stop before accepting a new generation.
+        if (self.notify[0] >= 0 and self.count == 1 and self.lengths[0] >= 3 and
+            self.frames[0][2] == 'X') self.stop_request.store(0, .release);
         self.result = self.process();
+        const listen = self.notify[0] >= 0 and self.server.detached.enabled and
+            self.server.state == .running;
         self.ready.set(self.io);
         self.wake(self.context);
+        if (listen) self.waitDetached() catch {
+            if (self.closing.load(.acquire)) return;
+            self.failed.store(true, .release);
+            self.wake(self.context);
+            return;
+        };
     }
+}
+
+// macOS 27.2 SDK poll.h. Guest sends one notification per submitted
+// frame. Closing cancel interrupts both poll and partial request reads.
+fn waitDetached(self: *Session) !void {
+    const server = self.server;
+    var fds = [_]std.c.pollfd{
+        .{ .fd = self.notify[0], .events = std.c.POLL.IN },
+        .{ .fd = server.listener, .events = std.c.POLL.IN },
+        .{ .fd = server.cancel, .events = std.c.POLL.IN },
+    };
+    // One iteration per client until a guest frame or shutdown.
+    while (true) {
+        if (std.c.poll(&fds, fds.len, -1) < 0) return error.PollFailed;
+        if (fds[2].revents != 0) return error.Cancelled;
+        if (fds[0].revents != 0) {
+            var byte: u8 = undefined;
+            if (c.recv(self.notify[0], &byte, 1, c.MSG_DONTWAIT) != 1) return error.NotifyFailed;
+            return;
+        }
+        try server.acceptRequest();
+        if (server.detached.grace) |seconds| {
+            server.detached.grace = null;
+            self.stop_request.store(seconds + 1, .release);
+            self.wake(self.context);
+        }
+    }
+}
+
+pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
+    if (self.notify[0] < 0) return self.poll();
+    if (self.failed.load(.acquire)) return error.DetachedWorkerFailed;
+    if (!writable) return null;
+    if (!self.detached or self.phase != .running) return self.poll();
+    if (self.stop_request.load(.acquire) == 0) return null;
+    const encoded = self.stop_request.swap(0, .acquire);
+    if (encoded == 0) return null;
+    return try std.fmt.bufPrint(&self.signal_frame, "1 K {c} {d}\n", .{ self.number, encoded - 1 });
 }
 
 fn process(self: *Session) !usize {
@@ -157,10 +218,16 @@ pub fn poll(self: *Session) !?[]const u8 {
         self.phase = if (std.mem.eql(u8, bytes, @import("protocol.zig").Frame.done)) .done else .running;
         return bytes;
     }
+    if (self.detached and bytes.len == 6 and std.mem.startsWith(u8, bytes, "1 A ")) {
+        if (bytes[4] != self.number) return error.BadGuestFrame;
+        self.phase = .running;
+        return bytes;
+    }
     if (std.mem.eql(u8, bytes, "1 STOP\n")) {
         self.phase = .done;
     } else {
         const request = try Request.decode(bytes);
+        self.detached = request.mode == .DET;
         self.number = request.id;
         self.connected = request.mode.connected();
         if (self.connected) self.cpu_start = std.Io.Clock.cpu_process.now(self.io);
@@ -225,11 +292,15 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
     @memcpy(self.frames[self.count][0..line.len], line);
     self.lengths[self.count] = line.len;
     self.count += 1;
-    if (stream) return 0;
+    if (stream and !self.detached) return 0;
     if (self.connected) {
         const now = std.Io.Clock.cpu_process.now(self.io);
         std.log.info("net container_cpu_ns={d}", .{self.cpu_start.durationTo(now).toNanoseconds()});
         self.connected = false;
+    }
+    if (self.detached) {
+        if (c.send(self.notify[1], "!", 1, c.MSG_DONTWAIT) != 1) return error.NotifyFailed;
+        if (!stream) self.detached = false;
     }
     self.phase = .pending;
     self.submit.set(self.io);
@@ -698,4 +769,26 @@ test "probe session enforces one credit, correlation and revocation" {
     try std.testing.expectError(error.BadProbe, session.process());
     session.revoke();
     try std.testing.expectError(error.ControlBusy, submitFixture(&session, "P0002", &.{}));
+}
+
+test "detached stop survives backpressure and is delivered once to the current run" {
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var server = Server{ .listener = -1 };
+    var session = Session{
+        .io = std.testing.io,
+        .server = &server,
+        .context = &server,
+        .wake = Wake.notify,
+        .phase = .running,
+        .number = '2',
+        .detached = true,
+        .notify = .{ 0, -1 },
+    };
+    try std.testing.expectError(error.BadGuestFrame, exchange(&session, "1 O 1 ab", &.{}));
+    session.stop_request.store(4, .release);
+    try std.testing.expect(try session.pollControl(false) == null);
+    try std.testing.expectEqualStrings("1 K 2 3\n", (try session.pollControl(true)).?);
+    try std.testing.expect(try session.pollControl(true) == null);
 }

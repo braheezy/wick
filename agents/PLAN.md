@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next — support everyday Docker workflows.** Start with a detached service and its lifecycle in Wick. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
+**In progress — support everyday Docker workflows.** Wick can now run and stop a detached Alpine process. Published ports, exec and persistent volumes remain open. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -36,7 +36,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 ## 3. Support everyday Docker workflows
 
-Extend Wick to long-running containers, image and container inspection, logs, exec, signals, removal and persistent named volumes. Enforce namespace, capability, cgroup and seccomp policy. Add DNS, outbound connectivity, guest network isolation and explicit host port publishing.
+**Verified in the bounded probe.** Docker CLI 29.10.2 controlled a [detached Alpine service](DETACHED.md) on Linux 6.12.121-wisp. It stayed alive beyond the foreground deadline, appeared in `ps` and `inspect`, logged to both streams and exited zero on graceful stop. A concurrent waiter received its exit status. Removal freed the name for a second process, which exited 137 on kill.
+
+Extend Wick to sustained service operation, image inspection, richer container inspection and logs, exec, additional signals and persistent named volumes. Enforce namespace, capability, cgroup and seccomp policy. Add DNS, outbound connectivity, guest network isolation and explicit host port publishing.
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 

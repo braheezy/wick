@@ -6,9 +6,18 @@ const std = @import("std");
 pub const runs_max = 8;
 comptime {
     std.debug.assert(runs_max <= 9);
+    std.debug.assert(6 + log_chunk * 2 + 2 <= 32); // Header, hex payload, CRLF.
+    std.debug.assert(grace_max_s < std.math.maxInt(u8));
 }
 
+// Detached streams send at most 12 binary bytes as hex per console frame.
+// Each requires a matching ACK before the guest can send the next chunk.
+pub const log_chunk = 12;
+pub const log_limit = 4096;
+pub const grace_max_s = 30;
+
 pub const Mode = enum {
+    DET, // Staged image with independent exit and log delivery.
     LOS, // Probe only. Power off after successful image execution, before exit delivery.
     IMG, // Verified image in the private staging export.
     RUN, // Isolated fixture.
@@ -35,7 +44,7 @@ pub const Mode = enum {
     pub fn volume(self: Mode) bool {
         return switch (self) {
             .BLD, .ERR, .EDT, .FUL, .NET, .LOC, .GET, .WIN, .TCP => true,
-            .LOS, .IMG, .RUN, .SRC, .BAD => false,
+            .DET, .LOS, .IMG, .RUN, .SRC, .BAD => false,
         };
     }
 };

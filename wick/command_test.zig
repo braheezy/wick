@@ -12,13 +12,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "service")) {
+        try std.Io.File.stdout().writeStreamingAll(io, "service started\nsecond line\n");
+        try std.Io.File.stderr().writeStreamingAll(io, "diagnostic\n");
+        try std.Io.sleep(io, .fromSeconds(60), .awake);
+        return;
+    }
     if (std.mem.eql(u8, arg, "timeout")) {
         try std.Io.sleep(io, .fromSeconds(15), .awake);
         return error.MissedTimeout;
     }
-    if (std.mem.eql(u8, arg, "overflow")) {
+    if (std.mem.eql(u8, arg, "overflow") or std.mem.eql(u8, arg, "noisy")) {
         const block: [4096]u8 = @splat('x');
         for (0..64) |_| try std.Io.File.stdout().writeStreamingAll(io, &block);
+        if (std.mem.eql(u8, arg, "noisy")) return;
         return error.MissedOutputLimit;
     }
     if (std.mem.eql(u8, arg, "fail")) {

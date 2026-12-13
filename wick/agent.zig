@@ -41,8 +41,16 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
     // The fixture has bounded single-line streams. Each reply carries the request ID.
     var frame: [32]u8 = undefined;
     if (cache) try prepareCache();
+    var previous_service: ?u8 = null;
     for (0..protocol.runs_max + 1) |index| {
-        const size = linux.read(fd, &frame, frame.len);
+        var size = linux.read(fd, &frame, frame.len);
+        // A single stop can cross a natural exit in the opposite direction.
+        if (previous_service) |id| {
+            if (size >= 8 and size <= 9 and frame[4] == id and frame[5] == ' ' and
+                frame[size - 1] == '\n' and
+                std.mem.startsWith(u8, &frame, "1 K ")) size = linux.read(fd, &frame, frame.len);
+            previous_service = null;
+        }
         if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "3 ")) {
             if (!cache or balloon) return error.UnsupportedSession;
             return @import("pump.zig").serve(fd, frame[0..size], network);
@@ -57,6 +65,12 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
         const request = try protocol.Request.decode(frame[0..size]);
         if (!network and request.mode.connected()) return error.NetworkDisabled;
         if (balloon and (request.id == '1' or request.id == '2')) try idleCycle(fd);
+        if (request.mode == .DET) {
+            const code = @import("service.zig").serve(fd, request.id) catch 125;
+            try reportExit(fd, request.id, code);
+            previous_service = request.id;
+            continue;
+        }
         if (request.mode == .LOS) {
             // Reproduce a lost exit after side effects. PID 1 returns to its
             // normal power-off path without replying to the outstanding run.

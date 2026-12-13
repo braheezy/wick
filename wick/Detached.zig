@@ -1,0 +1,240 @@
+// Docker Engine API v1.52 ContainerInspect, ContainerLogs, ContainerStop,
+// ContainerKill and ContainerDelete. Owned by the session worker.
+const Detached = @This();
+const std = @import("std");
+const Server = @import("server.zig");
+const protocol = @import("protocol.zig");
+
+enabled: bool = false,
+created_s: i64 = 0,
+name: [64]u8 = undefined,
+name_len: usize = 0,
+image: [256]u8 = undefined,
+image_len: usize = 0,
+stop_fd: i32 = -1,
+wait_fd: i32 = -1,
+grace: ?u8 = null,
+// Retain stream selection and binary data, including partial lines. At
+// most one Docker multiplex header per byte in the worst case.
+data: [protocol.log_limit]u8 = undefined,
+stdout: std.StaticBitSet(protocol.log_limit) = .empty,
+used: usize = 0,
+
+pub fn init(path: []const u8, image: []const u8) !Detached {
+    var self: Detached = .{};
+    if (image.len > self.image.len) return error.InvalidImage;
+    @memcpy(self.image[0..image.len], image);
+    self.image_len = image.len;
+    if (std.mem.indexOfScalar(u8, path, '?')) |at| {
+        const query = path[at + 1 ..];
+        if (query.len == 0) return self;
+        if (!std.mem.startsWith(u8, query, "name=")) return error.UnsupportedQuery;
+        const name = query[5..];
+        if (name.len == 0 or name.len > self.name.len or !std.ascii.isAlphanumeric(name[0]))
+            return error.InvalidName;
+        for (name) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.')
+                return error.InvalidName;
+        }
+        @memcpy(self.name[0..name.len], name);
+        self.name_len = name.len;
+    }
+    return self;
+}
+
+pub fn append(self: *Detached, kind: u8, hex: []const u8) !void {
+    if (kind != 'O' and kind != 'E') return error.BadGuestFrame;
+    if (hex.len == 0 or hex.len > protocol.log_chunk * 2 or hex.len % 2 != 0)
+        return error.BadGuestFrame;
+    const end = self.used + hex.len / 2;
+    if (end > self.data.len) return error.OutputLimit;
+    _ = try std.fmt.hexToBytes(self.data[self.used..end], hex);
+    if (kind == 'O') self.stdout.setRangeValue(.{ .start = self.used, .end = end }, true);
+    self.used = end;
+}
+
+pub fn matches(self: *const Detached, path: []const u8) ?[]const u8 {
+    const prefix = "/containers/";
+    if (self.name_len == 0 or !std.mem.startsWith(u8, path, prefix)) return null;
+    const rest = path[prefix.len..];
+    if (!std.mem.eql(u8, std.mem.sliceTo(rest, '/'), self.name[0..self.name_len])) return null;
+    return rest[self.name_len..];
+}
+
+// Engine v1.52 ContainerList. Only the active generation can be listed.
+pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const u8) !void {
+    var all = false;
+    if (std.mem.indexOfScalar(u8, path, '?')) |at| {
+        const query = path[at + 1 ..];
+        if (!std.mem.eql(u8, query, "all=1")) return error.UnsupportedListFilter;
+        all = true;
+    }
+    if (server.state == .empty or (!all and server.state != .running))
+        return Server.respond(fd, "200 OK", "[]");
+    var id_buf: [64]u8 = undefined;
+    const id = try std.fmt.bufPrint(&id_buf, "{d:0>64}", .{server.number - '0'});
+    var full: [65]u8 = undefined;
+    const name = if (self.name_len == 0) id else self.name[0..self.name_len];
+    var buffer: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    var status: [32]u8 = undefined;
+    try std.json.Stringify.value(.{.{
+        .Id = id,
+        .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
+        .Image = self.image[0..self.image_len],
+        .Created = self.created_s,
+        .State = @tagName(server.state),
+        .Status = switch (server.state) {
+            .running => @as([]const u8, "Up"),
+            .exited => try std.fmt.bufPrint(&status, "Exited ({d})", .{server.exit_code}),
+            .created => "Created",
+            .empty => unreachable,
+        },
+    }}, .{}, &writer);
+    try Server.respond(fd, "200 OK", writer.buffered());
+}
+
+fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
+    var buffer: [2048]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    const name = if (self.name_len == 0) id else self.name[0..self.name_len];
+    var full: [65]u8 = undefined;
+    try std.json.Stringify.value(.{
+        .Id = id,
+        .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
+        .Config = .{ .Tty = false, .Image = self.image[0..self.image_len] },
+        .HostConfig = .{ .AutoRemove = server.automatic },
+        .State = .{
+            .Status = @tagName(server.state),
+            .Running = server.state == .running,
+            .ExitCode = server.exit_code,
+        },
+    }, .{}, &writer);
+    try Server.respond(fd, "200 OK", writer.buffered());
+}
+
+fn logs(self: *const Detached, fd: i32, path: []const u8) !void {
+    var out = false;
+    var err = false;
+    var query = std.mem.tokenizeAny(u8, path, "?&");
+    _ = query.next();
+    while (query.next()) |arg| {
+        if (std.mem.eql(u8, arg, "stdout=1")) out = true else if (std.mem.eql(u8, arg, "stderr=1"))
+            err = true
+        else if (!std.mem.eql(u8, arg, "tail=all")) return error.UnsupportedLogOption;
+    }
+    if (!out and !err) return error.MissingStream;
+    try Server.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n" ++
+        "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
+    // One bounded send even when every byte changes streams.
+    var packet: [protocol.log_limit * 9]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&packet);
+    var start: usize = 0;
+    while (start < self.used) {
+        const stdout = self.stdout.isSet(start);
+        var end = start + 1;
+        while (end < self.used and self.stdout.isSet(end) == stdout) end += 1;
+        if (if (stdout) out else err) {
+            var header: [8]u8 = @splat(0);
+            header[0] = if (stdout) 1 else 2;
+            std.mem.writeInt(u32, header[4..8], @intCast(end - start), .big);
+            try writer.writeAll(&header);
+            try writer.writeAll(self.data[start..end]);
+        }
+        start = end;
+    }
+    try Server.send(fd, writer.buffered());
+}
+
+fn graceSeconds(path: []const u8, kill: bool) !u8 {
+    const at = std.mem.indexOfScalar(u8, path, '?') orelse return if (kill) 0 else 10;
+    const query = path[at + 1 ..];
+    if (kill) {
+        if (std.mem.eql(u8, query, "signal=KILL") or std.mem.eql(u8, query, "signal=SIGKILL"))
+            return 0;
+        return error.UnsupportedSignal;
+    }
+    if (!std.mem.startsWith(u8, query, "t=")) return error.UnsupportedTimeout;
+    for (query[2..]) |byte| if (!std.ascii.isDigit(byte)) return error.UnsupportedTimeout;
+    const seconds = std.fmt.parseInt(u8, query[2..], 10) catch return error.UnsupportedTimeout;
+    if (seconds > protocol.grace_max_s) return error.UnsupportedTimeout;
+    return seconds;
+}
+
+pub fn handle(
+    self: *Detached,
+    server: *Server,
+    fd: i32,
+    request: Server.Request,
+    id: []const u8,
+    action: []const u8,
+) !bool {
+    const get = std.mem.eql(u8, request.method, "GET");
+    const post = std.mem.eql(u8, request.method, "POST");
+    const kill = std.mem.eql(u8, action, "/kill");
+    if (get and std.mem.eql(u8, action, "/json")) {
+        try self.inspect(server, fd, id);
+    } else if (get and std.mem.eql(u8, action, "/logs")) {
+        try self.logs(fd, request.path);
+    } else if (post and (kill or std.mem.eql(u8, action, "/stop"))) {
+        if (server.state != .running or self.stop_fd >= 0) {
+            try Server.respond(fd, "409 Conflict", "{\"message\":\"cannot stop container\"}");
+        } else {
+            self.grace = try graceSeconds(request.path, kill);
+            self.stop_fd = fd;
+        }
+    } else if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
+        server.state == .running)
+    {
+        try Server.respond(fd, "409 Conflict", "{\"message\":\"container is running\"}");
+    } else return false;
+    return true;
+}
+
+pub fn completeStop(self: *Detached) void {
+    if (self.stop_fd < 0) return;
+    // A disconnected client cannot undo the delivered signal.
+    Server.respond(self.stop_fd, "204 No Content", "") catch |err| {
+        std.log.debug("stop client closed: {s}", .{@errorName(err)});
+    };
+    Server.close(self.stop_fd);
+    self.stop_fd = -1;
+    self.grace = null;
+}
+
+test "detached names match a complete path component" {
+    const service = try init("/containers/create?name=srv-1", "alpine");
+    try std.testing.expectEqualStrings("/logs", service.matches("/containers/srv-1/logs").?);
+    try std.testing.expect(service.matches("/containers/srv-10/logs") == null);
+    try std.testing.expectError(error.InvalidName, init("?name=../bad", "img"));
+    try std.testing.expectError(error.InvalidName, init("?name=" ++ @as([65]u8, @splat(97)), "img"));
+    try std.testing.expectError(error.InvalidImage, init("", &@as([257]u8, @splat(97))));
+}
+
+test "detached streams preserve binary bytes and reject malformed or excess output" {
+    var service: Detached = .{};
+    try service.append('O', "000a");
+    try service.append('E', "ff");
+    try std.testing.expectEqualSlices(u8, &.{ 0, 10, 255 }, service.data[0..service.used]);
+    try std.testing.expect(service.stdout.isSet(1) and !service.stdout.isSet(2));
+    try std.testing.expectError(error.BadGuestFrame, service.append('O', "a"));
+    try std.testing.expectError(error.BadGuestFrame, service.append('X', "00"));
+    const excess: [2 * (protocol.log_chunk + 1)]u8 = @splat('a');
+    try std.testing.expectError(error.BadGuestFrame, service.append('E', &excess));
+    try std.testing.expectEqual(3, service.used);
+    service.used = protocol.log_limit - 1;
+    try service.append('E', "aa");
+    try std.testing.expectError(error.OutputLimit, service.append('O', "ff"));
+}
+
+test "stop requests have bounded decimal deadlines and kill only accepts SIGKILL" {
+    try std.testing.expectEqual(10, try graceSeconds("/stop", false));
+    try std.testing.expectEqual(30, try graceSeconds("/stop?t=30", false));
+    try std.testing.expectEqual(0, try graceSeconds("/kill?signal=KILL", true));
+    try std.testing.expectError(error.UnsupportedSignal, graceSeconds("/kill?signal=TERM", true));
+    for ([_][]const u8{ "31", "256", "-1", "1_0", "", "2&t=1" }) |seconds| {
+        var buf: [32]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "/stop?t={s}", .{seconds});
+        try std.testing.expectError(error.UnsupportedTimeout, graceSeconds(path, false));
+    }
+}
