@@ -19,7 +19,41 @@ EXTRA = 96
 EDIT_IDS = (0, 31, 55, 88, 17)
 
 
-def edit(root, step, graph=False, recovery=False):
+HOOKS = {2: "hash", 5: "asm", 8: "asm", 9: "hash", 12: "hash",
+         13: "asm", 14: "hash", 16: "hash", 20: "asm"}
+
+
+def conflicts(step):
+    return 3 if step == 16 else int(step in HOOKS)
+
+
+def epoch(root, value):
+    tmp = root / ".epoch.next"
+    tmp.write_bytes(bytes([value]))
+    tmp.replace(root / ".epoch")
+
+
+def inject(root, step, attempt):
+    if not 0 <= attempt < conflicts(step):
+        raise RuntimeError("unexpected concurrent edit")
+    version = step * 8 + 2 * attempt
+    epoch(root, version + 1)
+    if step in (8, 14):
+        (root / "value.h").unlink()
+    elif step in (9, 13):
+        (root / "value.h").write_text(f"#define VALUE {step + 30}\n")
+    elif step in (5, 12):
+        tmp = root / ".save"
+        tmp.write_text(source("a", step + 30))
+        tmp.replace(root / "a.s")
+    else:
+        with (root / "a.s").open("r+b") as f:
+            f.write(source("a", step + 30 + attempt).encode())
+            f.truncate()
+    epoch(root, version + 2)
+
+
+def edit(root, step, graph=False, recovery=False, stress=False):
     if recovery and step in (3, 13):
         (root / "value.h").unlink()
         return 8
@@ -60,7 +94,7 @@ def edit(root, step, graph=False, recovery=False):
             second.rename(first)
         return 2
     elif case == "delete":
-        (root / "value.h").unlink()
+        (root / "value.h").unlink(missing_ok=stress and step == 9)
         return 8
     elif case == "recover":
         (root / "value.h").write_text(f"#define VALUE {step}\n")
@@ -119,7 +153,9 @@ def clean(root, env, asm, graph=False):
     return int(bool(failed)), digest.hexdigest()
 
 
-def rebuilt(step, recovery=False):
+def rebuilt(step, recovery=False, stress=False):
+    if stress and (step in HOOKS or step == 17):
+        return (1 << (3 + EXTRA)) - 1
     if recovery and step in (3, 4, 13, 14):
         return rebuilt(5) | int(step in (4, 14))
     if step <= 1:
@@ -143,7 +179,7 @@ def verify(line, step, expected):
     return actual[1]
 
 
-def run(trial, policies, graph=False, recovery=False):
+def run(trial, policies, graph=False, recovery=False, stress=False):
     env = dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0", GOTOOLCHAIN="local",
                GOFLAGS="", GOENV="off", GOPROXY="off")
     with TemporaryDirectory() as folder:
@@ -160,15 +196,21 @@ def run(trial, policies, graph=False, recovery=False):
             raise RuntimeError("unexpected ARM64 assembler digest")
         references = []
         for step in range(23):
-            edit(root, step, graph, recovery)
+            edit(root, step, graph, recovery, stress)
+            if stress:
+                for attempt in range(conflicts(step)):
+                    inject(root, step, attempt)
             # The lifecycle harness coalesces one extra edit into its last
             # recovery generation before publishing the notification.
             if step == 22:
                 edit(root, 23, graph)
             status, digest = clean(root, env, Path(tools) / "asm", graph)
-            if status != int(step % 5 == 4 or (recovery and step in (3, 13))):
+            failed = step % 5 == 4 or (recovery and step in (3, 13))
+            if stress:
+                failed = step in (3, 4, 8, 14, 19)
+            if status != int(failed):
                 raise RuntimeError("unexpected reference failure")
             misses = {0: 3, 1: 3, 22: 2}.get(step, int(step % 5 != 1))
-            references.append((status, bin(rebuilt(step, recovery)).count("1") if graph else misses, digest))
+            references.append((status, bin(rebuilt(step, recovery, stress)).count("1") if graph else misses, digest))
         for policy in policies:
             trial(policy, (tool, references))

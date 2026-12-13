@@ -129,7 +129,39 @@ fn outputPath(i: usize, buf: *[32]u8) ![:0]const u8 {
     return std.fmt.bufPrintSentinel(buf, "/cache/extra{d}.o", .{i - outputs.len}, 0);
 }
 
+// Fixture-only optimistic snapshot. Each generation owns eight epoch values.
+// The single editor publishes odd before a write and the next even after it.
+pub const attempts_max = 3;
+pub const conflict = 2;
+pub const hash_hook = 1;
+pub const asm_hook = 2;
+
+fn epoch(io: Io) !u8 {
+    const file = try Io.Dir.cwd().openFile(io, "/src/.epoch", .{ .follow_symlinks = false });
+    defer file.close(io);
+    var bytes: [2]u8 = undefined;
+    if (try file.readPositionalAll(io, &bytes, 0) != 1) return error.InvalidEpoch;
+    return bytes[0];
+}
+
+fn stable(start: u8, end: u8) bool {
+    return start & 1 == 0 and start == end;
+}
+
+fn inject(io: Io, hook: u8, start: u8) !void {
+    try boundary(hook);
+    // Wait for the deterministic mid-pass edit, independent of the final check.
+    for (0..1024) |_| {
+        if (try epoch(io) == start + 2) return;
+    }
+    return error.EditorTimeout;
+}
+
 pub const Cache = struct {
+    guarded: bool = false,
+    stress: bool = false,
+    hook: u8 = 0,
+    start: u8 = 0,
     reuse_after_failure: bool = false,
     graph: bool = false,
     keys: [unit_count]?Key = @splat(null),
@@ -154,6 +186,7 @@ pub const Cache = struct {
 
     fn compileUnits(
         self: *Cache,
+        io: Io,
         step: u8,
         inputs: []const [:0]const u8,
         keys: []const Key,
@@ -163,6 +196,7 @@ pub const Cache = struct {
         std.debug.assert(inputs.len <= unit_count);
         var rebuilt: u128 = 0;
         for (inputs, 0..) |name, i| {
+            if (i == 3 and self.hook == asm_hook) try inject(io, asm_hook, self.start);
             var obj: [32]u8 = undefined;
             const out = try outputPath(i, &obj);
             // Empty the cache again for the first contested generation.
@@ -206,9 +240,45 @@ pub const Cache = struct {
     pub fn build(self: *Cache, io: Io, code: u8, notice: *const Key, full: bool) !void {
         const step = code - '@';
         if (step == 0) {
-            self.reuse_after_failure = notice[0] == 'R' and std.mem.allEqual(u8, notice[1..], 0);
+            const valid = std.mem.allEqual(u8, notice[1..], 0);
+            self.stress = valid and notice[0] == 'T';
+            self.guarded = self.stress or (valid and notice[0] == 'S');
+            self.reuse_after_failure = self.guarded or (valid and notice[0] == 'R');
             self.graph = self.reuse_after_failure or notice[0] == 'G';
         }
+        self.start = step * 8;
+        for (0..attempts_max) |attempt| {
+            self.hook = if (self.stress and (attempt == 0 or step == 16)) switch (step) {
+                2, 9, 12, 14, 16 => hash_hook,
+                5, 8, 13, 20 => asm_hook,
+                else => 0,
+            } else 0;
+            var report = try self.buildAttempt(io, code, notice, full);
+            const end = if (self.guarded) try epoch(io) else self.start;
+            if (stable(self.start, end)) {
+                if (report[1] == 0 or self.reuse_after_failure) self.previous = step;
+                return sendReport(&report);
+            }
+            // An object may have been assembled from different bytes than its key.
+            // No speculative digest or key may cross the retry boundary.
+            self.keys = @splat(null);
+            self.previous = null;
+            report[1] = conflict;
+            @memset(report[3..35], 0);
+            try sendReport(&report);
+            if (attempt + 1 == attempts_max) return;
+            if (end <= self.start or end / 8 != step or end & 1 != 0) return error.InvalidEpoch;
+            self.start = end;
+        }
+        unreachable;
+    }
+
+    fn sendReport(report: *const Report) !void {
+        if (linux.write(1, report, report.len) != report.len) return error.Report;
+    }
+
+    fn buildAttempt(self: *Cache, io: Io, code: u8, notice: *const Key, full: bool) !Report {
+        const step = code - '@';
         const previous = if (full) null else self.previous;
         const mask = if (self.graph)
             graphMask(previous, step, notice)
@@ -233,6 +303,7 @@ pub const Cache = struct {
         var paths: [unit_count][32]u8 = undefined;
         var inputs: [unit_count][:0]const u8 = undefined;
         for (0..count) |i| {
+            if (i == 48 and self.hook == hash_hook) try inject(io, hash_hook, self.start);
             const src = &paths[i];
             inputs[i] = if (i < names.len) names[i] else try std.fmt.bufPrintSentinel(
                 src,
@@ -243,13 +314,10 @@ pub const Cache = struct {
             keys[i] = try self.unitKey(io, i, inputs[i], changed);
         }
         try boundary(code);
-        try self.compileUnits(step, inputs[0..count], keys[0..count], &report);
+        try self.compileUnits(io, step, inputs[0..count], keys[0..count], &report);
         try boundary(code);
         try self.verifyObjects(io, count, &report);
-        // A completed source snapshot can survive an assembler error. Failed
-        // outputs remain unkeyed and must be attempted even on an empty delta.
-        if (report[1] == 0 or self.reuse_after_failure) self.previous = step;
-        if (linux.write(1, &report, report.len) != report.len) return error.Report;
+        return report;
     }
 };
 
@@ -282,4 +350,12 @@ test "graph notices bind extra source bits to the generation and group" {
     notice[3] = 4;
     notice[16] = 1;
     try std.testing.expectEqual(all, graphMask(6, 7, &notice));
+}
+
+test "accept only a stable committed editor epoch" {
+    try std.testing.expect(stable(8, 8));
+    try std.testing.expect(!stable(8, 9));
+    try std.testing.expect(!stable(9, 9));
+    try std.testing.expect(!stable(8, 10));
+    try std.testing.expect(!stable(10, 8));
 }

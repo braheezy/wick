@@ -7,10 +7,32 @@ from unittest.mock import patch
 from assembly_observer import Observer, MAX_ATTEMPTS
 from discovery import RootChanged
 
-from assembly_bench import edit, expected_mask, notification, rebuilt, verify
+from assembly_bench import conflicts, edit, inject, expected_mask, notification, rebuilt, verify
 
 
 class AssemblyTests(unittest.TestCase):
+    def test_concurrent_graph_and_retry_limit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            versions = []
+            for step in range(23):
+                edit(root, step, graph=True, recovery=True, stress=True)
+                for attempt in range(conflicts(step)):
+                    old = (root / "a.s").stat().st_ino
+                    inject(root, step, attempt)
+                    version, = (root / ".epoch").read_bytes()
+                    versions.append(version)
+                    self.assertEqual(version, step * 8 + 2 * (attempt + 1))
+                    if step in (5, 12):
+                        self.assertNotEqual(old, (root / "a.s").stat().st_ino)
+                    else:
+                        self.assertEqual(old, (root / "a.s").stat().st_ino)
+                self.assertEqual((root / "value.h").exists(), step not in (3, 4, 8, 14, 19))
+            self.assertEqual(11, len(set(versions)))
+            with self.assertRaises(RuntimeError):
+                inject(root, 16, 3)
+            self.assertEqual((1 << 99) - 1, rebuilt(17, recovery=True, stress=True))
+
     def test_repeated_failure_and_loss(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

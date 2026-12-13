@@ -104,6 +104,60 @@ fn generation(io: Io, signal: Io.File, fd: i32, step: u8) !void {
         return error.StaleGeneration;
 }
 
+const assembler = @import("assembly.zig");
+
+fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !void {
+    const step = code - '@';
+    for (0..assembler.attempts_max) |_| {
+        const markers = [_][]const u8{ "cycle assemble\n", "cycle verify\n" };
+        for (markers, 0..) |marker, i| {
+            try ready(job.child.out);
+            var token: [1]u8 = undefined;
+            if (linux.read(job.child.out, &token, 1) != 1) return error.ChildOutput;
+            if (token[0] != code) {
+                const hook = if (i == 0) @as(u8, assembler.hash_hook) else assembler.asm_hook;
+                if (token[0] != hook) return error.BadHook;
+                try log.writeStreamingAll(io, if (i == 0) "inject hash\n" else "inject asm\n");
+                try writeToken(job.input, hook);
+                try readToken(job.child.out, code);
+            }
+            try log.writeStreamingAll(io, marker);
+            try writeToken(job.input, code);
+        }
+        try ready(job.child.out);
+        var report: assembler.Report = undefined;
+        if (linux.read(job.child.out, &report, report.len) != report.len or report[0] != code)
+            return error.BadAssemblyReport;
+        if (report[1] == assembler.conflict) {
+            if (!std.mem.allEqual(u8, report[3..35], 0)) return error.SpeculativeDigest;
+            var buf: [64]u8 = undefined;
+            try log.writeStreamingAll(io, try std.fmt.bufPrint(
+                &buf,
+                "cycle discard {d} runs={d}\n",
+                .{ step, report[2] },
+            ));
+            continue;
+        }
+        var line: [128]u8 = undefined;
+        const rebuilt = std.mem.readInt(u128, report[36..52], .little);
+        const object_bytes = std.mem.readInt(u32, report[52..56], .little);
+        try log.writeStreamingAll(io, try std.fmt.bufPrint(
+            &line,
+            "source_mask={d} rebuilt={d} object_bytes={d}\n",
+            .{ report[35], rebuilt, object_bytes },
+        ));
+        const digest = std.fmt.bytesToHex(report[3..35].*, .lower);
+        try log.writeStreamingAll(io, try std.fmt.bufPrint(
+            &line,
+            "object {d} {d} {d} {s}\n",
+            .{ step, report[1], report[2], digest },
+        ));
+        return;
+    }
+    // The outer lifecycle acknowledges completion, never a successful object.
+    try log.writeStreamingAll(io, "snapshot exhausted\n");
+}
+
 pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, output: bool, credits: ?wire.Credits, preempt: bool, group: usize, retire: bool, check: Check) !void {
     try exchange(fd, "1 HELLO\n", "1 SRC 1\n");
     {
@@ -168,30 +222,7 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, outpu
             try writeToken(job.input, code);
         }
         if (assembly) {
-            // Acknowledge each boundary after sampling the host counters.
-            for ([_][]const u8{ "cycle assemble\n", "cycle verify\n" }) |marker| {
-                try readToken(job.child.out, code);
-                try log.writeStreamingAll(io, marker);
-                try writeToken(job.input, code);
-            }
-            try ready(job.child.out);
-            var report: @import("assembly.zig").Report = undefined;
-            if (linux.read(job.child.out, &report, report.len) != report.len or report[0] != code)
-                return error.BadAssemblyReport;
-            var line: [128]u8 = undefined;
-            const rebuilt = std.mem.readInt(u128, report[36..52], .little);
-            const object_bytes = std.mem.readInt(u32, report[52..56], .little);
-            try log.writeStreamingAll(io, try std.fmt.bufPrint(
-                &line,
-                "source_mask={d} rebuilt={d} object_bytes={d}\n",
-                .{ report[35], rebuilt, object_bytes },
-            ));
-            const digest = std.fmt.bytesToHex(report[3..35].*, .lower);
-            try log.writeStreamingAll(io, try std.fmt.bufPrint(
-                &line,
-                "object {d} {d} {d} {s}\n",
-                .{ step, report[1], report[2], digest },
-            ));
+            try assemblyResult(io, log, &job, code);
         } else try readToken(job.child.out, code);
         if (!preempt) {
             if (other) |*active| try saturated(active);

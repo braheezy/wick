@@ -1774,3 +1774,40 @@ Across all 368 recovery generations, the attempted unit sets and ordered audit d
 ### 7h. Validate source snapshots across concurrent edits
 
 Exercise the interval between host reconciliation and guest compilation. Inject in-place changes, atomic replacement, header deletion and restoration during hashing and assembly. Detect mixed generations before accepting results or reusing their source and object state. Bound retries, fail closed under sustained churn and verify recovery against a clean build after edits stop. Compare steady-state overhead, retry counts, source traffic, CPU and verified latency with 7g under quiet and contended schedules. Keep the protocol private to the fixture.
+
+**Experiment.** With the milestone 7 kernel, module and Go toolchain, run the 7g recovery schedule with and without final validation in both orders. Run a separate deterministic conflict schedule with the same quiet and four-record early stop policies.
+
+```sh
+for experiment in --snapshot --concurrent; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$experiment"
+done
+```
+
+**Commit rule.** The private S and T baselines enable the same 99-unit worker as R. One cooperating editor atomically replaces a one-byte version file before and after each edit. Odd means writing. Even means committed. The generation specifies its expected even version (eight times the step, no wrapping in 23 generations). The two edits coalesced at generation 22 finish at 174 and 176. In the T schedule each injected edit advances the version by two. The worker reads the version after object verification and before publishing an audit digest or advancing source history. Acceptance requires equality with the expected even version. A torn, missing or invalid version fails closed.
+
+**Conflict handling.** A mismatch clears the source base and all object keys. Files in the private tmpfs may still contain speculative data, so the next attempt must rehash all inputs and overwrite all outputs before using them. Failed assembler slots remain unkeyed. A retry uses only a newer committed version within the same generation. At three rejected attempts the control exchange completes with an exhaustion marker and no object result. The next generation must recover cold. There is no additional cache, background worker or public protocol change.
+
+**Fault injection.** The worker pauses midway through key preparation or immediately after the first three compile decisions. The lifecycle harness signals the independent editor and the guest waits at most 1,024 version probes for the scheduled write. The final validation runs separately. The editor overwrites a.s in place, replaces it atomically, deletes the shared header and restores it, exercising each operation in both phases. Restoring the header after c.s failed lets later consumers see different inputs within the same attempt. Generation 16 forces three consecutive changes. Generation 17 checks all 99 rebuilt units against an independent clean build. The existing duplicate wake, observer losses and reconciliation race remain active.
+
+**Conflict results.** All four stress boots rejected 11 attempts apiece and made 10 retries. Each boot exhausted the budget once without exposing a digest and produced 22 checked reports including successful recovery. All accepted unit bitmaps, statuses and ordered digests agreed with clean builds. Each warm schedule used 934 assembler invocations in accepted attempts plus 234 in rejected attempts. The medians below include the editor barriers, probes and rejected work in traffic and CPU. Verified time averages the 18 warm generations with results. Exhaustion and the subsequent cold rebuild are separate measurements.
+
+| Schedule | Source requests | VM CPU ms | Verified ms | Exhaustion ms | Cold recovery ms |
+|---|---:|---:|---:|---:|---:|
+| Quiet | 17,668.5 | 1,389.5 | 55.98 | 177.91 | 103.60 |
+| Early stop | 17,728 | 1,383.9 | 54.75 | 179.25 | 86.71 |
+
+**Steady results.** Two invocations of `--snapshot`, four trials per row. Median totals over 19 warm generations and median trial mean for verified latency. The timer starts at editor completion, excluding writer-side version publication. Both arms used 88 assembler invocations and read 15,041 hashing bytes and 6,097 assembler bytes. The last version read is charged to verification.
+
+| Schedule | Validation | Source requests | Detector CPU ms | VM CPU ms | Verified ms |
+|---|---|---:|---:|---:|---:|
+| Quiet | 7g | 2,817 | 11.34 | 159.62 | 7.78 |
+| Quiet | Versioned | 2,946.5 | 10.57 | 157.96 | 7.57 |
+| Early stop | 7g | 2,794 | 10.40 | 188.99 | 8.39 |
+| Early stop | Versioned | 2,921.5 | 11.43 | 204.03 | 9.11 |
+
+**Decision.** Final validation added about 4.6% more source submissions. Quiet latency varied by order. Contended latency rose in all four pairs, with an 8.6% median increase. Keep this private to the controlled fixture. An arbitrary host writer can bypass the version file. This check establishes consistency only through the final version read with the cooperating writer. It provides no isolation for subsequent changes.
+
+### 7i. Bound recompilation after a rejected snapshot
+
+Compare 7h full invalidation with retaining previously verified objects untouched by any rejected attempt. Invalidate a key before overwriting its output. Rehash all inputs after conflicts and prove a retained key still matches before reuse. Exercise partial overwrites, failed consumers, edits reverted to original bytes, repeated conflicts and cold recovery after exhaustion. Require clean digests and exact unit sets. Measure wasted invocations, source requests, CPU and verified latency against 7h with the same retry, descriptor and cache limits.
