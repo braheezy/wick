@@ -1,0 +1,259 @@
+"""Native detector and verified guest index. Run via zig build scale-bench."""
+
+from collections import deque
+from contextlib import ExitStack
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import resource
+from statistics import median
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+
+from discovery_bench import now_ns
+
+CASES = ("overwrite", "atomic", "remove", "move", "create")
+MODES = ("explicit", "scan", "vnode", "directory")
+
+
+def name(root, index):
+    return root / f"pkg{index // 12}/part{index % 12}"
+
+
+def data(index, version):
+    return struct.pack("<II", index, version) * 16
+
+
+def editor(root, count):
+    # No detector, journal, or expected keys are visible to the writer.
+    for step in range(1, 24):
+        if sys.stdin.readline() != "edit\n":
+            break
+        case = (step - 1) % 5
+        if step == 23:
+            tmp = root / "pkg0/.saving"
+            tmp.write_bytes(data(0, step))
+            tmp.replace(name(root, 0))
+        elif step <= 20 and case == 0:
+            path = name(root, 0)
+            old = path.stat()
+            with path.open("r+b") as out:
+                out.write(data(0, step))
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        elif step > 20 or case == 1:
+            path = name(root, count - 2)
+            tmp = path.with_suffix(".saving")
+            tmp.write_bytes(data(count - 2, step))
+            tmp.replace(path)
+        elif case == 2:
+            name(root, count - 1).unlink()
+        elif case == 3:
+            name(root, 23).rename(name(root, count - 1))
+        else:
+            name(root, 23).write_bytes(data(23, step))
+        print(now_ns(), flush=True)
+
+
+def reference(state, step):
+    # Construct a clean root from all expected bytes outside the timed interval.
+    last = len(state) - 1
+    ids = []
+    if step:
+        if step > 20 or step % 5 == 2:
+            ids = [last - 1]
+            state[last - 1] = data(last - 1, step)
+            if step == 22:
+                ids.insert(0, 0)
+                state[0] = data(0, 23)
+        elif step % 5 == 1:
+            ids = [0]
+            state[0] = data(0, step)
+        elif step % 5 == 3:
+            ids = [last]
+            state[last] = None
+        elif step % 5 == 4:
+            ids = [23, last]
+            state[last], state[23] = state[23], None
+        else:
+            ids = [23]
+            state[23] = data(23, step)
+    keys = [hashlib.sha256(x).digest() if x is not None else bytes(32) for x in state]
+    packages = [hashlib.sha256(b"".join(keys[i:i + 12])).digest() for i in range(0, len(keys), 12)]
+    return ids, hashlib.sha256(b"".join(packages)).digest()
+
+
+def change(child):
+    start = now_ns()
+    child.stdin.write(b"edit\n")
+    child.stdin.flush()
+    done = int(child.stdout.readline())
+    if not start <= done <= now_ns():
+        raise RuntimeError("invalid editor completion time")
+    return done
+
+
+def send(detector, cmd):
+    detector.stdin.write(cmd)
+    detector.stdin.flush()
+    return detector.stdout.readline().split()
+
+
+def reconcile(detector, writer, expected, step):
+    if detector is None:
+        if step == 22:
+            change(writer)
+        return expected, step in (0, 21, 22), dict(cpu_ms=0, rss=0, watches=0, meta=0, hashed=0,
+                                                  dirty=0)
+    report = send(detector, {21: b"l", 22: b"r"}.get(step, b"s"))
+    if step == 22:
+        if report != [b"race"]:
+            raise RuntimeError("missing mid-scan barrier")
+        change(writer)
+        report = send(detector, b"a")
+    cpu, rss, watches, meta, hashed, dirty, full, *ids = map(int, report)
+    if bool(full) != (step in (0, 21, 22)) or (not full and ids != expected):
+        raise RuntimeError(f"unexpected detector reply {report}, expected {expected}")
+    return ids, bool(full), dict(cpu_ms=cpu / 1e6, rss=rss, watches=watches, meta=meta,
+                                hashed=hashed, dirty=dirty)
+
+
+def publish(root, groups, step, ids, full, key):
+    values = [0] * 8 if full else ids + [0] * (8 - len(ids))
+    raw = struct.pack("<HBB8H32s", groups, step, 255 if full else len(ids), *values, key)
+    tmp = root / ".pending"
+    tmp.write_bytes(raw)
+    tmp.replace(root / ".batch")
+
+
+def measure(vm, writer, detector, root, groups, references, signal):
+    history = deque(maxlen=16)
+    rows = []
+    cpu = None
+    step = 0
+    released = False
+    try:
+        for line in vm.stdout:
+            history.append(line)
+            if "Kernel panic" in line:
+                raise RuntimeError("guest panic")
+            if "VM resources released" in line:
+                released = True
+            match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=\d+ requests=(\d+)", line)
+            if match:
+                cpu, requests = map(int, match.groups())
+            if "] cycle edit" in line:
+                step += 1
+                expected, key = references[step]
+                before_edit = cpu
+                done = change(writer)
+                ids, full, row = reconcile(detector, writer, expected, step)
+                row["detect_ms"] = (now_ns() - done) / 1e6
+                publish(root, groups, step, ids, full, key)
+                if os.pwrite(signal.fileno(), bytes([step]), 0) != 1:
+                    raise RuntimeError("short generation write")
+            if "] cycle begin" in line:
+                start_cpu, first = cpu, requests
+            match = re.search(r"\] cycle built (\d+) (\d+)", line)
+            if match:
+                if int(match[1]) != step:
+                    raise RuntimeError("wrong generation")
+                if step == 0:
+                    cold = int(match[2]) / 1e6
+                else:
+                    row.update(verified_ms=(now_ns() - done) / 1e6,
+                               guest_ms=int(match[2]) / 1e6, requests=requests - first,
+                               guest_cpu_ms=(cpu - start_cpu) / 1e6,
+                               vm_cycle_ms=(cpu - before_edit) / 1e6)
+                    rows.append(row)
+        if vm.wait() or not released or len(rows) != 22:
+            raise RuntimeError("incomplete trial")
+        return cold, rows
+    except BaseException:
+        sys.stderr.write("".join(history))
+        raise
+
+
+def trial(binary, probe, image, groups, mode):
+    with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+        root = Path(folder).resolve()
+        state = [data(i, 0) for i in range(groups * 12)]
+        for i, source in enumerate(state):
+            if i % 12 == 0:
+                (root / f"pkg{i // 12}").mkdir()
+            name(root, i).write_bytes(source)
+        signal = stack.enter_context((root / ".step").open("w+b"))
+        signal.write(bytes(1))
+        signal.flush()
+        writer = stack.enter_context(subprocess.Popen(
+            [sys.executable, "-B", __file__, "--editor", root, str(len(state))],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+        stack.callback(writer.kill)
+        detector = None
+        if mode != "explicit":
+            args = [binary, root, str(groups), mode]
+            if mode == "vnode":
+                args = [sys.executable, "-B", __file__, "--vnode", *args]
+            detector = stack.enter_context(subprocess.Popen(
+                args, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+            stack.callback(detector.kill)
+        references = [reference(state, step) for step in range(23)]
+        expected, key = references[0]
+        _, _, baseline = reconcile(detector, writer, expected, 0)
+        publish(root, groups, 0, [], True, key)
+        vm = stack.enter_context(subprocess.Popen(
+            [probe, root, image, "2048", "0"], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True))
+        stack.callback(vm.kill)
+
+        def stop():
+            for child in (vm, detector, writer):
+                if child:
+                    child.kill()
+
+        timer = threading.Timer(40, stop)
+        timer.start()
+        try:
+            cold, rows = measure(vm, writer, detector, root, groups, references, signal)
+            if detector:
+                # End with a pending event, without issuing another generation.
+                name(root, 0).write_bytes(data(0, 99))
+                detector.stdin.write(b"q")
+                detector.stdin.flush()
+                if detector.wait(timeout=5):
+                    raise RuntimeError("detector shutdown failed")
+        finally:
+            timer.cancel()
+            timer.join()
+        warm = rows[:20]
+        stats = {k: round(median(r[k] for r in warm), 4) for k in warm[0]}
+        stats["p95_ms"] = sorted(r["verified_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
+        stats["overwrite_ms"] = median(r["verified_ms"] for r in warm[0::5])
+        print(json.dumps(dict(files=len(state), mode=mode, cold_ms=cold,
+                              baseline_cpu_ms=baseline["cpu_ms"],
+                              recovery_ms=[r["verified_ms"] for r in rows[-2:]], **stats)), flush=True)
+
+
+def main(binary, probe, image):
+    for groups in (8, 128, 384):
+        for mode in MODES:
+            trial(binary, probe, image, groups, mode)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--editor":
+        editor(Path(sys.argv[2]), int(sys.argv[3]))
+    elif sys.argv[1] == "--vnode":
+        # Only the disposable per-file control needs more than 4096 descriptors.
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = int(sys.argv[4]) * 13 + 32
+        if soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        os.execv(sys.argv[2], sys.argv[2:])
+    else:
+        main(*sys.argv[1:])

@@ -1,0 +1,121 @@
+// Fixture v2. Build a content-addressed index. Each package key covers
+// twelve ordered file keys. The root key covers all ordered package keys.
+// A missing input has the reserved all-zero key. Paths never come from IPC.
+const std = @import("std");
+const Io = std.Io;
+const Hash = std.crypto.hash.sha2.Sha256;
+const Key = [32]u8;
+const max_groups = 384;
+const parts = 12;
+const steps = 22;
+const slots = 8;
+const State = struct {
+    files: [max_groups][parts]Key = undefined,
+    packages: [max_groups]Key = undefined,
+};
+
+fn leaf(io: Io, root: Io.Dir, id: usize) !Key {
+    var path: [48]u8 = undefined;
+    const name = try std.fmt.bufPrint(&path, "pkg{d}/part{d}", .{ id / parts, id % parts });
+    const file = root.openFile(io, name, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.FileNotFound) return @splat(0);
+        return err;
+    };
+    defer file.close(io);
+    var input: [129]u8 = undefined;
+    if (try file.readPositionalAll(io, &input, 0) != 128) return error.InvalidLength;
+    var digest: Key = undefined;
+    Hash.hash(input[0..128], &digest, .{});
+    return digest;
+}
+
+// Little-endian group count, generation, delta count (255 means full),
+// eight u16 file IDs, then an independent reference key for this generation.
+const Batch = [4 + slots * 2 + @sizeOf(Key)]u8;
+const Plan = struct {
+    groups: usize,
+    full: bool,
+    ids: [slots]u16 = undefined,
+    count: usize,
+};
+
+fn decode(batch: *const Batch, step: usize, groups: usize) !Plan {
+    const n = std.mem.readInt(u16, batch[0..2], .little);
+    if (n == 0 or n > max_groups or (step != 0 and n != groups)) return error.InvalidGroups;
+    if (batch[2] != step) return error.StaleGeneration;
+    const full = batch[3] == 255;
+    if (!full and (step == 0 or batch[3] == 0 or batch[3] > slots)) return error.InvalidCount;
+    var plan = Plan{ .groups = n, .full = full, .count = if (full) 0 else batch[3] };
+    for (0..plan.count) |i| {
+        const id = std.mem.readInt(u16, batch[4 + i * 2 ..][0..2], .little);
+        if (id >= n * parts or (i != 0 and plan.ids[i - 1] >= id)) return error.InvalidId;
+        plan.ids[i] = id;
+    }
+    return plan;
+}
+
+fn update(io: Io, root: Io.Dir, state: *State, batch: *const Batch, plan: Plan) !void {
+    var dirty = std.bit_set.Static(max_groups).empty;
+    for (plan.ids[0..plan.count]) |id| {
+        state.files[id / parts][id % parts] = try leaf(io, root, id);
+        dirty.set(id / parts);
+    }
+    for (0..plan.groups) |group| {
+        if (plan.full) {
+            for (0..parts) |i| {
+                state.files[group][i] = try leaf(io, root, group * parts + i);
+            }
+        } else if (!dirty.isSet(group)) continue;
+        Hash.hash(std.mem.asBytes(&state.files[group]), &state.packages[group], .{});
+    }
+    var key: Key = undefined;
+    Hash.hash(std.mem.sliceAsBytes(state.packages[0..plan.groups]), &key, .{});
+    // No partial index is exposed. A mismatch aborts this disposable guest.
+    if (!std.mem.eql(u8, &key, batch[4 + slots * 2 ..])) return error.WrongIndex;
+}
+
+pub fn run(io: Io, log: Io.File) !void {
+    const root = try Io.Dir.openDirAbsolute(io, "/mnt", .{});
+    defer root.close(io);
+    const signal = try root.openFile(io, ".step", .{ .follow_symlinks = false });
+    defer signal.close(io);
+    var state = State{};
+    var groups: usize = 0;
+    for (0..steps + 1) |step| {
+        if (step > 0) {
+            try log.writeStreamingAll(io, "cycle edit\n");
+            try @import("journal.zig").wait(io, signal, @intCast(step));
+        }
+        try log.writeStreamingAll(io, "cycle begin\n");
+        const start = Io.Clock.awake.now(io);
+        const file = try root.openFile(io, ".batch", .{ .follow_symlinks = false });
+        defer file.close(io);
+        var raw: [@sizeOf(Batch) + 1]u8 = undefined;
+        if (try file.readPositionalAll(io, &raw, 0) != @sizeOf(Batch)) return error.InvalidBatch;
+        const batch = raw[0..@sizeOf(Batch)];
+        const plan = try decode(batch, step, groups);
+        groups = plan.groups;
+        try update(io, root, &state, batch, plan);
+        const ns = start.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
+        var msg: [96]u8 = undefined;
+        try log.writeStreamingAll(io, try std.fmt.bufPrint(&msg, "cycle built {d} {d}\n", .{
+            step, ns,
+        }));
+    }
+}
+
+test "index batches require a full baseline and sorted bounded IDs" {
+    var batch: Batch = @splat(0);
+    batch[0] = 8;
+    batch[3] = 255;
+    try std.testing.expect((try decode(&batch, 0, 0)).full);
+    batch[3] = 2;
+    try std.testing.expectError(error.InvalidCount, decode(&batch, 0, 0));
+    try std.testing.expectError(error.StaleGeneration, decode(&batch, 1, 8));
+    batch[2] = 1;
+    try std.testing.expectError(error.InvalidId, decode(&batch, 1, 8));
+    batch[6] = 96;
+    try std.testing.expectError(error.InvalidId, decode(&batch, 1, 8));
+    batch[6] = 95;
+    try std.testing.expectEqual(2, (try decode(&batch, 1, 8)).count);
+}

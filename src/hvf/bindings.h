@@ -14,3 +14,4 @@
 #include <poll.h>
 #include <netinet/tcp.h>
 #include <errno.h>
+#include <sys/attr.h>

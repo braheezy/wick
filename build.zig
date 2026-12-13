@@ -230,9 +230,11 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "cache", seed != null);
     options.addOption(bool, "block", block);
     const root = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory");
+    const scale = b.option(bool, "scale", "Measure native host discovery at three sizes") orelse false;
+    options.addOption(bool, "scale", scale);
     const discovery = b.option(bool, "discovery", "Measure independent host edits") orelse false;
     const cycles_enabled = b.option(bool, "incremental", "Enable the edit/build benchmark");
-    const incremental = discovery or (cycles_enabled orelse false);
+    const incremental = scale or discovery or (cycles_enabled orelse false);
     options.addOption(bool, "discovery", discovery);
     options.addOption(bool, "incremental", incremental);
     const mount_fs = b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false;
@@ -506,13 +508,38 @@ pub fn build(b: *std.Build) void {
         schedule_timing.dependOn(&b.addFail(msg).step);
     }
 
+    const detector_module = b.createModule(.{
+        .root_source_file = b.path("src/hvf/TreeDetector.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "hvf", .module = bindings }},
+    });
+    const detector = b.addExecutable(.{ .name = "tree-detector", .root_module = detector_module });
+    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = detector_module })).step);
+    const scaling = b.step("scale-bench", "Compare bounded native tree detectors");
+    if (scale and !wick and !replay and !block and !parallel and !watch and
+        !plus and !entries and !profile and !handoff and (attrs orelse true) and
+        root == null and !network and !recovery and !idle and pins == 0 and !discovery)
+    {
+        const compare = b.addSystemCommand(&.{ "python3", "-B" });
+        compare.addFileArg(b.path("guest/scale_bench.py"));
+        compare.addArtifactArg(detector);
+        compare.addFileArg(signed_linux);
+        compare.addPassthruArgs();
+        compare.stdio = .inherit;
+        scaling.dependOn(&compare.step);
+    } else {
+        scaling.dependOn(&b.addFail("Use -Dscale=true with default VM settings").step);
+    }
+
     const cycles = b.step("incremental-bench", "Compare local and shared incremental builds");
     const detect = b.step("discovery-bench", "Compare host change detection policies");
     const chosen = if (discovery) detect else cycles;
     const other = if (discovery) cycles else detect;
     const flags = "Use -Ddiscovery=true for discovery-bench or -Dincremental=true for incremental-bench";
     other.dependOn(&b.addFail(flags).step);
-    if (incremental and groups == 8 and !wick and !replay and !block and !parallel and
+    if (incremental and !scale and groups == 8 and !wick and !replay and !block and !parallel and
         !watch and !plus and !entries and !profile and !handoff and (attrs orelse true) and
         root == null and !network and !recovery and !idle and pins == 0)
     {

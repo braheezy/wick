@@ -437,7 +437,9 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     // Large tree walks issue several MMIO exits per FUSE request. Scale only
     // the benchmark budget with its bounded visit count. Keep the host alarm.
     const timed_tree = @import("options").tree and !@import("options").tree_watch;
-    const exit_count_max = if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
+    const exit_count_max = if (@import("options").scale)
+        4_000_000
+    else if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
     var bulk_start: ?usize = null;
     var profile = @import("ExitProfile.zig"){};
     for (0..exit_count_max) |exit_index| {

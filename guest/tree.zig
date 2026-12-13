@@ -246,4 +246,5 @@ fn repeated(io: Io, path: []const u8) !void {
 
 test {
     _ = @import("incremental.zig");
+    _ = @import("scale.zig");
 }

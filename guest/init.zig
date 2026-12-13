@@ -205,7 +205,11 @@ fn checkTree() !void {
     defer log.close(io);
     if (@import("options").incremental) {
         if (linux.mount("wisp", "/mnt", "virtiofs", 1, 0) != 0) return error.MountFailed;
-        try @import("incremental.zig").run(io, log);
+        if (@import("options").scale) {
+            try @import("scale.zig").run(io, log);
+        } else {
+            try @import("incremental.zig").run(io, log);
+        }
         if (linux.umount2("/mnt", 0) != 0) return error.UnmountFailed;
         return;
     }

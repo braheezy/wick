@@ -1079,3 +1079,43 @@ Each row has 24 builds. Times are medians except for nearest-rank p95. Driver CP
 ### 6o. Scale change discovery beyond one descriptor per input
 
 Implement a bounded native Zig host detector and compare it with the 6n controls on 96, 1,536 and 4,608 source files. Explore a directory-level change feed with dirty-subtree reconciliation and explicit resource limits. Include in-place edits that leave the directory listing unchanged, newly created and removed files, changes across directories, queue loss and edits while reconciling. Require a verified generation or a conservative retry before a build proceeds. Measure editor-to-verified-build latency, CPU, memory, retained descriptors and work per change as tree size grows. Preserve direct export confinement and cancellation with pending events.
+
+**Implemented in the scale fixture.** Run on Apple Silicon with the matching guest kernel and VirtioFS module. The benchmark creates a disposable tree for every guest. The per-file control alone raises its subprocess soft descriptor limit to 5,024 when needed for the largest trial. The parent limit is unchanged.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE"
+```
+
+**What scales.** The independent editor and reference builder run in Python. The pinned-root detector runs in a separate native Zig process. The four arms use the explicit edit list, confined content scans, file and directory vnode subscriptions, or one subscription per package directory. These reproduce the 6n policy choices on a new workload. The two watch arms rehash all twelve known slots in a notified package. The file arm checks retained descriptor stamps elsewhere. The directory arm uses `getattrlistbulk` to compare file IDs and change times in unnotified packages, so a write with a restored mtime can be discovered without a directory notification. A full set of twelve unique entries ends that package's metadata scan. Metadata probes are still linear in package count. All payload opens use the original root with O_RESOLVE_BENEATH and O_NOFOLLOW_ANY. The queue closes before retained descriptors, including on failed initialization.
+
+**Limits and recovery.** The owner handles at most 384 groups, twelve named inputs per group, 128 bytes each. A 64-event drain reaching capacity, revoked watch or displaced directory discards the subscriptions and forces a full baseline. One pass can emit eight IDs before falling back to a full index. A second drain catches late events. Three attempts bound reconciliation. The driver checks a delta against the independent expected ID set before signaling the guest. The guest rejects stale generations, unsorted or invalid IDs and an incorrect final key. Uncertainty stops the trial or forces a full pass. This fixture assumes quiescent boundaries and a known namespace. Its independent oracle cannot be assumed to exist for arbitrary host writers.
+
+**Verification.** Fixture v2 builds a content-addressed index in the guest. SHA-256 covers each input, each ordered group of twelve file keys and the ordered package keys. Missing inputs have a reserved zero key. A fixed 52-byte batch carries the little-endian u16 group count, u8 generation, u8 change count (255 for full), eight little-endian u16 IDs and the clean reference key. The independent driver computes all reference keys before boot. The guest reads actual inputs from the read-only export and recomputes only affected packages and the root. The benchmark measures an index build, not compilation or a full source mirror.
+
+Each guest runs four cycles of a timestamp-restored overwrite, atomic save, removal, cross-package rename and creation. Then it discards history and rebuilds. A final editor save occurs after the first package has been inspected. Watch modes must detect that late replacement and retry. The scan control receives an explicit invalidation at the barrier. Both recoveries must produce the clean full index. The driver stops the detector with another edit pending. Pure checks cover malformed packed records, duplicate names, failed registration, root replacement, symlinks, history loss and invalid guest batches.
+
+**Apple Silicon ReleaseSafe results.** One boot per size and arm, twenty warm edits each. Times in ms are medians except nearest-rank p95. Detection spans editor completion through the validated ID list. Verified time ends when the driver receives the guest confirmation. Detector CPU covers one native reconciliation. VM CPU includes polling from the edit prompt through confirmation. The explicit control has no detector process. Watches count retained source descriptors, excluding the pinned root, queue, transient probes and control pipes. Probes count stamp checks outside dirty packages and exclude the opens and fstats of hashed inputs.
+
+| Files | Policy | Watches | Probes | Files hashed | Detect | Verified | P95 | Detector CPU | VM CPU |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 96 | explicit | 0 | 0 | 0 | 0.01 | 0.66 | 1.40 | 0.00 | 1.16 |
+| 96 | scan | 0 | 0 | 96 | 1.75 | 3.38 | 5.51 | 1.59 | 4.47 |
+| 96 | vnode | 104 | 84 | 12 | 0.54 | 2.02 | 2.27 | 0.42 | 3.20 |
+| 96 | directory | 8 | 7 | 12 | 0.82 | 2.51 | 3.12 | 0.65 | 3.38 |
+| 1,536 | explicit | 0 | 0 | 0 | 0.03 | 1.34 | 1.97 | 0.00 | 2.43 |
+| 1,536 | scan | 0 | 0 | 1536 | 24.69 | 26.01 | 29.00 | 24.45 | 45.09 |
+| 1,536 | vnode | 1664 | 1524 | 12 | 1.73 | 3.01 | 3.80 | 1.63 | 5.43 |
+| 1,536 | directory | 128 | 127 | 12 | 5.99 | 7.84 | 9.95 | 5.74 | 13.28 |
+| 4,608 | explicit | 0 | 0 | 0 | 0.02 | 1.23 | 1.78 | 0.00 | 2.30 |
+| 4,608 | scan | 0 | 0 | 4608 | 77.72 | 79.17 | 94.82 | 74.91 | 128.32 |
+| 4,608 | vnode | 4992 | 4596 | 12 | 4.46 | 5.49 | 6.25 | 4.21 | 8.26 |
+| 4,608 | directory | 384 | 383 | 12 | 15.86 | 17.43 | 23.21 | 15.09 | 23.10 |
+
+All native modes reported the same 2.61 MiB median process peak RSS via `getrusage`. They share fixed-capacity storage. The RSS sample does not isolate kernel watch memory. The guest index reserves 159,744 bytes for file and package keys. At 4,608 files the directory mode's initial guest build took 1,049 ms. Recovery from history loss took 840 ms and the mid-pass replacement took 903 ms. All warm arms had a median twelve VirtioFS submissions between guest begin and confirmation. The driver prints cold, recovery and overwrite results separately. Timings vary between boots and the p95 is a small-sample diagnostic.
+
+**Decision.** Retain directory reconciliation as a descriptor-saving experiment. It cut 4,992 watches to 384 and verified a warm edit about 4.5 times faster than a full scan on the largest tree. The per-file control was still about 3.2 times faster than directory reconciliation. A directory event alone cannot authorize skipping the other 383 metadata checks. Avoid switching the general export or Wick defaults. The independent editor can still change files immediately after reconciliation, and only the controlled fixture provides an independent key for every generation.
+
+### 6p. Measure a bounded recursive change feed and a build barrier
+
+Compare a native macOS recursive event stream against the 6o per-file and directory controls. Determine how to establish a reliable build boundary despite event delivery delay, coalescing, lost history and writes during reconciliation. Preserve an explicit fallback when the boundary cannot be verified. Test large trees, same-name replacement, in-place edits with restored timestamps, namespace changes and cancellation during callback delivery. Report the work needed for one changed package, latency including any flush or barrier, retained resources and VM CPU while waiting. Keep asynchronous callbacks isolated from guest memory and join before releasing the export.

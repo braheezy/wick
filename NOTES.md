@@ -317,6 +317,8 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Independent edits](PLAN.md#6n-validate-host-change-discovery-with-independent-writers) use a separate editor process with no journal access required. The macOS benchmark reconciles pending vnode events at a quiescent build boundary. For a same-size edit with restored timestamps, median editor completion to verified build was 1.47 ms with kqueue and 3.46 ms with a complete content scan. The explicit change-list control took 0.87 ms. Retaining 112 watches for 104 inputs and checking every stamp limits scalability. Keep this experiment separate from general bind mounts until larger trees and concurrent writers have a measured recovery path.
 
+[Native discovery at scale](PLAN.md#6o-scale-change-discovery-beyond-one-descriptor-per-input) uses kqueue directory notifications and batched metadata reads for otherwise invisible in-place edits. At 4,608 inputs it retained 384 watches and verified an incremental index in 17.43 ms median. A full scan took 79.17 ms. Per-file subscriptions reached 5.49 ms with 4,992 watches. All three detectors run in Zig. The remaining work grows with tree size even for one change. The next experiment needs a recursive feed with a verifiable build boundary and a conservative fallback before omitting those checks.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.
