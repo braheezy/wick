@@ -69,7 +69,8 @@ pub fn main(init: std.process.Init) !void {
         const mode = args[expected];
         trial.demand_only = std.mem.startsWith(u8, mode, "demand=");
         wake_marker = @import("options").scale and std.mem.startsWith(u8, mode, "wake=");
-        const limit = if (wake_marker) mode["wake=".len..] else if (trial.demand_only) mode["demand=".len..] else mode;
+        trial.notify = @import("options").scale and std.mem.startsWith(u8, mode, "notify=");
+        const limit = if (trial.notify) mode["notify=".len..] else if (wake_marker) mode["wake=".len..] else if (trial.demand_only) mode["demand=".len..] else mode;
         trial.spin = try std.fmt.parseInt(u12, limit, 10);
         trial.trace = try std.fmt.parseInt(u1, args[expected + 1], 10) == 1;
     } else if (args.len != expected) {
@@ -193,6 +194,7 @@ fn syncDisk(disk: []u8) !void {
 }
 
 const Trial = struct {
+    notify: bool = false,
     measure: ?@import("wick").Scheduler.Readiness = null,
     persistent: bool = false,
     inputs: ?*@import("wick").Inputs = null,
@@ -428,6 +430,16 @@ const IdleStop = struct {
 fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const vm = devices.vm;
     var console = Console{ .vm = vm };
+    var notifier = Notifier{ .vm = vm };
+    const listener = if (@import("options").scale and devices.trial.notify) blk: {
+        devices.control.handler = .{ .context = &notifier, .exchange = Notifier.open };
+        break :blk try std.Thread.spawn(.{}, Notifier.listen, .{&notifier});
+    } else null;
+    defer if (listener) |thread| {
+        notifier.stopping.store(true, .release);
+        thread.join();
+        devices.control.handler = null;
+    };
     var idle = IdleStop{ .vm = vm, .io = io };
     var stopper: ?std.Thread = null;
     defer if (stopper) |thread| {
@@ -446,6 +458,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     var bulk_start: ?usize = null;
     var profile = @import("ExitProfile.zig"){};
     for (0..exit_count_max) |exit_index| {
+        if (listener != null) try notifier.deliver(&devices.control);
         if (devices.trial.interrupt_idle and console.ready_at != null and stopper == null) {
             stopper = try std.Thread.spawn(.{}, IdleStop.interrupt, .{&idle});
         }
@@ -578,7 +591,7 @@ fn virtio(devices: *Devices, access: Vm.Access) !u64 {
     if (!byte and (access.width_bytes != 4 or offset % 4 != 0)) return error.InvalidDeviceAccess;
     return switch (spi) {
         34 => if (vm.block) |worker| try deviceAccess(vm, worker, access, offset, spi) else empty(offset),
-        35 => if (block_enabled or wick_enabled)
+        35 => if (block_enabled or wick_enabled or devices.trial.notify)
             try deviceAccess(vm, &devices.control, access, offset, spi)
         else
             empty(offset),
@@ -696,6 +709,17 @@ const Console = struct {
                 }
             }
             if (byte == '\r' and self.line_len < self.line.len) return;
+            if (@import("options").scale) {
+                const stamp = hvf.clock_gettime_nsec_np(hvf.CLOCK_UPTIME_RAW);
+                if (std.mem.indexOf(u8, line, "] peer ")) |at| {
+                    const ns = std.fmt.parseInt(u64, std.mem.trimEnd(u8, line[at + 7 ..], "\r\n"), 10) catch return error.BadPeer;
+                    std.log.info("peer_ns={d} at_ns={d}", .{ ns, stamp });
+                    self.line_len = 0;
+                    return;
+                }
+                if (std.mem.indexOf(u8, line, "] cycle awake") != null)
+                    std.log.info("awake_ns={d}", .{stamp});
+            }
             if (@import("options").incremental and std.mem.indexOf(u8, line, "cycle ") != null) {
                 if (std.mem.indexOf(u8, line, "cycle stag") != null) {
                     std.log.info("mirror_resident={d}", .{try self.vm.residentBytes()});
@@ -722,3 +746,49 @@ fn deliverKill(devices: *Devices, tx: bool) !void {
     }
     try devices.vm.setInterrupt(35, devices.control.transport.interruptAsserted());
 }
+
+// Scale-only, single outstanding generation. The pipe reader borrows only
+// Vm.interrupt. Console buffers and interrupt levels stay on the owner.
+const Notifier = struct {
+    vm: *Vm,
+    pending: std.atomic.Value(u8) = .init(0),
+    stopping: std.atomic.Value(bool) = .init(false),
+    opened: bool = false,
+
+    fn open(context: *anyopaque, line: []const u8, _: []u8) !usize {
+        const self: *Notifier = @ptrCast(@alignCast(context));
+        if (self.opened or !std.mem.eql(u8, line, "READY")) return error.BadHandshake;
+        self.opened = true;
+        return 0;
+    }
+
+    fn listen(self: *Notifier) void {
+        var last: u8 = 0;
+        // The VM alarm bounds total lifetime. Short polls also bound join
+        // when the run fails with the pipe writer still open.
+        while (!self.stopping.load(.acquire)) {
+            const next = Export.awaitGeneration(0, last, 25) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Cancelled => @as(u8, 255),
+                else => @as(u8, 254),
+            };
+            if (self.pending.cmpxchgStrong(0, next, .release, .monotonic) != null) {
+                self.pending.store(254, .release);
+                self.vm.interrupt();
+                return;
+            }
+            self.vm.interrupt();
+            if (next >= 254) return;
+            last = next;
+        }
+    }
+
+    fn deliver(self: *Notifier, control: *Control) !void {
+        if (!self.opened or control.state != .waiting or self.pending.load(.acquire) == 0) return;
+        const next = self.pending.swap(0, .acquire);
+        if (next == 254) return error.NotificationFailure;
+        const code: u8 = if (next == 255) '!' else 'A' + next - 1;
+        try control.respond(&.{ code, '\n' });
+        try self.vm.setInterrupt(35, control.transport.interruptAsserted());
+    }
+};

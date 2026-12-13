@@ -1171,3 +1171,33 @@ The driver duplicates generation 21 before the mid-pass replacement test. After 
 ### 6r. Deliver generation notifications alongside active filesystem traffic
 
 Compare the blocking marker control and backoff with a notification path that leaves the filesystem worker available. Measure unrelated guest reads completed during host reconciliation, their tail latency, wake latency, VM CPU and submissions. Use the same generation and content checks. Exercise early and duplicate notification, cancellation, stalled readers and teardown with an outstanding wait. Keep fixture policy outside the public Wisp API.
+
+**Experiment.** Run the six-arm fixture on the same 4,608-input tree as 6q.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --traffic
+```
+
+The notify arm borrows the existing single-port Virtio console at SPI 35 (Virtio 1.3 §5.3). After the guest opens hvc0 and sends READY, the owner can deliver one newline-terminated letter per generation, A through V, or ! for cancellation. The listener reads the same driver pipe as 6q with a 25 ms poll interval. It publishes one pending byte and interrupts the vCPU. Only the owner touches the console, interrupt level and guest buffers. The listener joins before VM teardown. The driver waits for verified confirmation before starting another generation. The console message prompts a direct marker check. The batch generation and content key remain authoritative.
+
+Recovery exercises duplicate delivery on the pipe. The guest waits for console readiness, stalls for 10 ms and requires immediate readiness again before reading generation 21. The final cancellation prompt precedes a 10 ms delay and pipe closure. The guest must observe cancellation and power off. The two-second guest poll, existing VM alarm and driver watchdog bound failures.
+
+Each edit starts a guest reader on the unchanged pkg2/part0. It sleeps 2 ms between attempts, validates every direct 128-byte read and stops after 48 reads or a stop request. It joins before the build. Guest timings cover the read syscall. The host timestamps each completion report at the UART using CLOCK_UPTIME_RAW, the same clock as the editor. The overlap count includes reports received from editor completion through detector reconciliation. UART overhead can undercount reads near the boundary. Pooled warm read p95 includes reads that finished after reconciliation. Wake latency spans marker publication start through the guest's validated marker report, before joining the peer. VM CPU and submissions span prompt through verified build. Logging and thread costs are included.
+
+**Apple Silicon ReleaseSafe results.** Twenty warm edits per boot. Values are medians except nearest-rank p95. Time units are milliseconds. The Reads column gives the sample size per arm. Overlap counts reports per edit.
+
+| Discovery | Wait | Reads | Overlap | Read p95 | Wake | Wake p95 | VM CPU | Submissions |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| directory | notify | 100 | 4 | 0.117 | 0.205 | 0.253 | 2.26 | 20 |
+| directory | wake | 20 | 0 | 11.463 | 0.199 | 0.231 | 1.21 | 16 |
+| directory | backoff | 106 | 5 | 0.124 | 0.799 | 1.160 | 2.28 | 34 |
+| scan | notify | 496 | 24 | 0.111 | 0.175 | 0.233 | 4.73 | 39.5 |
+| scan | wake | 20 | 0 | 96.387 | 0.218 | 0.233 | 1.28 | 16 |
+| scan | backoff | 569 | 27.5 | 0.110 | 0.745 | 1.186 | 10.31 | 97 |
+
+**Decision.** All six boots completed recovery, verification and shutdown. The blocking marker (`wake`) saved CPU while stalling the reader. Backoff and console notification sustained concurrent reads with similar p95 latency. Console notification cut median scan-cycle CPU and wake latency relative to backoff. Overlap counts depend on detector duration and guest scheduling. These separate boots do not establish a throughput advantage. Keep general export defaults unchanged. The fixture currently has exclusive use of the console that Wick normally owns.
+
+### 6s. Measure generation delivery alongside Wick control traffic
+
+Compare sharing the existing Wick session with an independent notification port under concurrent file reads and control requests. Use bounded message correlation and backpressure. Verify that a stalled reader, cancellation or reset cannot misroute a generation or delay unrelated control indefinitely. Measure control and notification p95, file progress, retained resources and VM CPU. Keep policy in the fixture or Wick and preserve the existing public Wisp API.

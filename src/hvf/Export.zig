@@ -1269,7 +1269,7 @@ test "fresh directory lookup after replacement cannot reopen the displaced direc
 
 // Scale fixture only. macOS 27.2 SDK poll.h and unistd.h. The worker
 // borrows a single-reader pipe until joined. EOF cancels outstanding reads.
-fn awaitGeneration(fd: c_int, previous: u8, timeout_ms: c_int) !u8 {
+pub fn awaitGeneration(fd: c_int, previous: u8, timeout_ms: c_int) !u8 {
     if (previous >= 23) return error.End;
     var event = sdk.struct_pollfd{ .fd = fd, .events = sdk.POLLIN };
     for (0..4) |_| {

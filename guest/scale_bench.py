@@ -15,10 +15,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from discovery_bench import now_ns
 
-WAITS = ("poll", "backoff", "wake")
+WAITS = ("poll", "backoff", "wake", "notify")
 CASES = ("overwrite", "atomic", "remove", "move", "create")
 MODES = ("explicit", "scan", "vnode", "directory", "recursive")
 
@@ -152,6 +153,7 @@ def measure(vm, writer, detector, root, groups, references, signal):
     step = 0
     released = False
     cancelled = False
+    samples = []
     try:
         for line in vm.stdout:
             history.append(line)
@@ -162,10 +164,22 @@ def measure(vm, writer, detector, root, groups, references, signal):
             match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=(\d+) requests=(\d+)", line)
             if match:
                 cpu, wall, requests = map(int, match.groups())
+            peer = re.search(r"peer_ns=(\d+) at_ns=(\d+)", line)
+            if peer:
+                latency, at = map(int, peer.groups())
+                if done <= at <= reconciled:
+                    row["during"] += 1
+                if step <= 20:
+                    samples.append(latency / 1e6)
+            awake = re.search(r"awake_ns=(\d+)", line)
+            if awake:
+                row["wake_ms"] = (int(awake[1]) - sent) / 1e6
             if "] cycle cancel" in line:
                 if "] cycle cancelled" in line:
                     cancelled = True
                 else:
+                    # Let the guest enter its final wait before closing the writer.
+                    time.sleep(.010)
                     vm.stdin.close()
             if "] cycle edit" in line:
                 step += 1
@@ -173,8 +187,11 @@ def measure(vm, writer, detector, root, groups, references, signal):
                 before_edit, before_requests, prompt = cpu, requests, wall
                 done = change(writer)
                 ids, full, row = reconcile(detector, writer, expected, step)
-                row["detect_ms"] = (now_ns() - done) / 1e6
+                reconciled = now_ns()
+                row["during"] = 0
+                row["detect_ms"] = (reconciled - done) / 1e6
                 publish(root, groups, step, ids, full, key)
+                sent = now_ns()
                 if os.pwrite(signal.fileno(), bytes([step]), 0) != 1:
                     raise RuntimeError("short generation write")
                 if vm.stdin:
@@ -203,13 +220,13 @@ def measure(vm, writer, detector, root, groups, references, signal):
             raise RuntimeError("incomplete trial")
         if cancelled != (vm.stdin is not None):
             raise RuntimeError("missing wake cancellation")
-        return cold, rows
+        return cold, rows, samples
     except BaseException:
         sys.stderr.write("".join(history))
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll"):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -218,7 +235,7 @@ def trial(binary, probe, image, groups, mode, policy="poll"):
                 (root / f"pkg{i // 12}").mkdir()
             name(root, i).write_bytes(source)
         signal = stack.enter_context((root / ".step").open("w+b"))
-        signal.write(bytes([0, WAITS.index(policy)]))
+        signal.write(bytes([0, WAITS.index(policy) | (128 if traffic else 0)]))
         signal.flush()
         writer = stack.enter_context(subprocess.Popen(
             [sys.executable, "-B", __file__, "--editor", root, str(len(state))],
@@ -236,9 +253,11 @@ def trial(binary, probe, image, groups, mode, policy="poll"):
         expected, key = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         publish(root, groups, 0, [], True, key)
+        pipe = policy in ("wake", "notify")
+        spin = policy + "=2048" if pipe else "2048"
         vm = stack.enter_context(subprocess.Popen(
-            [probe, root, image, "wake=2048" if policy == "wake" else "2048", "0"],
-            stdin=subprocess.PIPE if policy == "wake" else None, stdout=subprocess.PIPE,
+            [probe, root, image, spin, "0"],
+            stdin=subprocess.PIPE if pipe else None, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True))
         stack.callback(vm.kill)
 
@@ -250,7 +269,7 @@ def trial(binary, probe, image, groups, mode, policy="poll"):
         timer = threading.Timer(40, stop)
         timer.start()
         try:
-            cold, rows = measure(vm, writer, detector, root, groups, references, signal)
+            cold, rows, samples = measure(vm, writer, detector, root, groups, references, signal)
             if detector:
                 # End with a pending event, without issuing another generation.
                 name(root, 0).write_bytes(data(0, 99))
@@ -263,6 +282,13 @@ def trial(binary, probe, image, groups, mode, policy="poll"):
             timer.join()
         warm = rows[:20]
         stats = {k: round(median(r[k] for r in warm), 4) for k in warm[0]}
+        if traffic:
+            if not samples or any("wake_ms" not in r for r in warm):
+                raise RuntimeError("missing traffic measurements")
+            stats["peer_p95_ms"] = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
+            stats["peer_max_ms"] = max(samples)
+            stats["peer_count"] = len(samples)
+            stats["wake_p95_ms"] = sorted(r["wake_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
         if mode == "recursive":
             stats["stream_edits"] = sum(r["streams"] for r in warm)
             stats["scan_edits"] = sum(r["dirty"] >= groups for r in warm)
@@ -276,9 +302,14 @@ def trial(binary, probe, image, groups, mode, policy="poll"):
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--traffic":
+        for mode in ("directory", "scan"):
+            for policy in ("notify", "wake", "backoff"):
+                trial(binary, probe, image, 384, mode, policy, True)
+        return
     if experiment == "--wait":
         for mode in ("explicit", "directory", "scan"):
-            for policy in WAITS:
+            for policy in WAITS[:3]:
                 trial(binary, probe, image, 384, mode, policy)
         return
     if experiment is not None:

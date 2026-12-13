@@ -74,7 +74,62 @@ fn update(io: Io, root: Io.Dir, state: *State, batch: *const Batch, plan: Plan) 
     if (!std.mem.eql(u8, &key, batch[4 + slots * 2 ..])) return error.WrongIndex;
 }
 
-const Wait = enum(u8) { poll, backoff, wake };
+const Wait = enum(u8) { poll, backoff, wake, notify };
+const linux = std.os.linux;
+
+// Linux v6.8 include/uapi/asm-generic/{ioctls,termbits}.h and poll(2).
+fn connect() !i32 {
+    const raw = linux.openat(linux.AT.FDCWD, "/dev/hvc0", .{ .ACCMODE = .RDWR }, 0);
+    if (raw > std.math.maxInt(i32)) return error.NoConsole;
+    const fd: i32 = @intCast(raw);
+    errdefer _ = linux.close(fd);
+    var settings: linux.termios = undefined;
+    if (linux.ioctl(fd, linux.T.CGETS, @intFromPtr(&settings)) != 0) return error.Terminal;
+    settings.lflag.ECHO = false;
+    settings.lflag.ICANON = true;
+    if (linux.ioctl(fd, linux.T.CSETS, @intFromPtr(&settings)) != 0) return error.Terminal;
+    if (linux.write(fd, "READY\n", 6) != 6) return error.Handshake;
+    return fd;
+}
+
+fn receive(io: Io, fd: i32, expected: u8, stall: bool) !void {
+    var events = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    if (linux.poll(&events, 1, 2000) != 1) return error.NotifyTimeout;
+    if (stall) {
+        // The generation arrived before the delayed read. No second kick
+        // may be required to observe the queued frame.
+        try Io.sleep(io, .fromMilliseconds(10), .awake);
+        if (linux.poll(&events, 1, 0) != 1) return error.LostNotification;
+    }
+    var buf: [2]u8 = undefined;
+    if (linux.read(fd, &buf, 2) != 2 or buf[0] != expected or buf[1] != '\n')
+        return error.Notification;
+}
+
+const Peer = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    result: anyerror!void = undefined,
+
+    fn run(self: *Peer, file: Io.File, log: Io.File) void {
+        var threaded: Io.Threaded = .init_single_threaded;
+        self.result = self.reads(threaded.io(), file, log);
+    }
+
+    fn reads(self: *Peer, io: Io, file: Io.File, log: Io.File) !void {
+        const expected: [16][8]u8 = @splat(.{ 24, 0, 0, 0, 0, 0, 0, 0 });
+        for (0..48) |_| {
+            try Io.sleep(io, .fromMilliseconds(2), .awake);
+            if (self.stop.load(.acquire)) return;
+            var buf: [128]u8 = undefined;
+            const start = Io.Clock.awake.now(io);
+            if (try file.readPositional(io, &.{&buf}, 0) != buf.len) return error.ShortPeer;
+            const ns = start.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
+            if (!std.mem.eql(u8, &buf, std.mem.asBytes(&expected))) return error.BadPeer;
+            var msg: [48]u8 = undefined;
+            try log.writeStreamingAll(io, try std.fmt.bufPrint(&msg, "peer {d}\n", .{ns}));
+        }
+    }
+};
 
 fn wait(io: Io, marker: Io.File, policy: Wait, step: u8) !void {
     if (policy == .poll) return @import("journal.zig").wait(io, marker, step);
@@ -83,7 +138,7 @@ fn wait(io: Io, marker: Io.File, policy: Wait, step: u8) !void {
         var byte: [1]u8 = undefined;
         if (try marker.readPositional(io, &.{&byte}, 0) != 1) return error.BadMarker;
         if (byte[0] == step) return;
-        if (policy == .wake or byte[0] != step - 1) return error.BadMarker;
+        if (policy == .wake or policy == .notify or byte[0] != step - 1) return error.BadMarker;
         try Io.sleep(io, .fromNanoseconds(delay_ns), .awake);
         delay_ns = @min(delay_ns * 2, std.time.ns_per_ms);
     }
@@ -97,13 +152,33 @@ pub fn run(io: Io, log: Io.File) !void {
     defer signal.close(io);
     var config: [1]u8 = undefined;
     if (try signal.readPositional(io, &.{&config}, 1) != 1) return error.BadMarker;
-    const policy = std.enums.fromInt(Wait, config[0]) orelse return error.BadMarker;
+    const traffic = config[0] & 128 != 0;
+    const peer_file = if (traffic) try root.openFile(io, "pkg2/part0", .{ .follow_symlinks = false }) else null;
+    defer if (peer_file) |file| file.close(io);
+    const policy = std.enums.fromInt(Wait, config[0] & 127) orelse return error.BadMarker;
+    const fd = if (policy == .notify) try connect() else -1;
+    defer if (fd >= 0) {
+        _ = linux.close(fd);
+    };
     var state = State{};
     var groups: usize = 0;
     for (0..steps + 1) |step| {
         if (step > 0) {
             try log.writeStreamingAll(io, "cycle edit\n");
-            try wait(io, signal, policy, @intCast(step));
+            var peer = Peer{};
+            const worker = if (peer_file) |f| try std.Thread.spawn(.{}, Peer.run, .{ &peer, f, log }) else null;
+            {
+                defer if (worker) |thread| {
+                    peer.stop.store(true, .release);
+                    thread.join();
+                };
+                if (policy == .notify) {
+                    try receive(io, fd, @intCast('A' + step - 1), step == 21);
+                }
+                try wait(io, signal, policy, @intCast(step));
+                if (traffic) try log.writeStreamingAll(io, "cycle awake\n");
+            }
+            if (worker != null) try peer.result;
         }
         try log.writeStreamingAll(io, "cycle begin\n");
         const start = Io.Clock.awake.now(io);
@@ -121,10 +196,14 @@ pub fn run(io: Io, log: Io.File) !void {
             step, ns,
         }));
     }
-    if (policy == .wake) {
+    if (policy == .wake or policy == .notify) {
         try log.writeStreamingAll(io, "cycle cancel\n");
         var byte: [1]u8 = undefined;
-        if (try signal.readPositional(io, &.{&byte}, 0) != 0) return error.ExpectedCancellation;
+        if (policy == .notify) {
+            try receive(io, fd, '!', false);
+        } else if (try signal.readPositional(io, &.{&byte}, 0) != 0) {
+            return error.ExpectedCancellation;
+        }
         try log.writeStreamingAll(io, "cycle cancelled\n");
     }
 }
