@@ -5,13 +5,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var buf: [32]u8 = undefined;
     if (!std.mem.eql(u8, try cwd.readFile(io, "data", &buf), "upper")) return error.BadData;
     if (!std.mem.eql(u8, try cwd.readFile(io, "opaque/upper", &buf), "keep")) return error.Opaque;
+    var args = std.process.Args.Iterator.init(init.args);
+    _ = args.next();
+    const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "exec")) {
+        const marker = try cwd.readFile(io, "marker", &buf);
+        if (!std.mem.eql(u8, marker, "written")) return error.NoMarker;
+        try std.Io.File.stdout().writeStreamingAll(io, "written\x00\n");
+        try std.Io.File.stderr().writeStreamingAll(io, "diagnostic");
+        std.process.exit(9);
+    }
     for ([_][]const u8{ "removed", "marker", "opaque/lower", "/fixture" }) |name| {
         if (cwd.access(io, name, .{})) return error.Leak else |err| if (err != error.FileNotFound) return err;
     }
     try cwd.writeFile(io, .{ .sub_path = "marker", .data = "written" });
-    var args = std.process.Args.Iterator.init(init.args);
-    _ = args.next();
-    const arg = args.next() orelse return error.NoArg;
     if (std.mem.eql(u8, arg, "service")) {
         try std.Io.File.stdout().writeStreamingAll(io, "service started\nsecond line\n");
         try std.Io.File.stderr().writeStreamingAll(io, "diagnostic\n");

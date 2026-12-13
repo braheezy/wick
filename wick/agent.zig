@@ -44,11 +44,15 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
     var previous_service: ?u8 = null;
     for (0..protocol.runs_max + 1) |index| {
         var size = linux.read(fd, &frame, frame.len);
-        // A single stop can cross a natural exit in the opposite direction.
+        // One exec and one stop can cross a natural exit.
         if (previous_service) |id| {
-            if (size >= 8 and size <= 9 and frame[4] == id and frame[5] == ' ' and
-                frame[size - 1] == '\n' and
-                std.mem.startsWith(u8, &frame, "1 K ")) size = linux.read(fd, &frame, frame.len);
+            for (0..2) |_| {
+                if (size < 8 or size > 9 or frame[4] != id or frame[5] != ' ' or
+                    frame[size - 1] != '\n') break;
+                if (!std.mem.startsWith(u8, &frame, "1 K ") and
+                    !std.mem.startsWith(u8, &frame, "1 J ")) break;
+                size = linux.read(fd, &frame, frame.len);
+            }
             previous_service = null;
         }
         if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "3 ")) {

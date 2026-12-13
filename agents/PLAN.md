@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost. Exec and persistent volumes remain open. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
+**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost and execute commands inside it. Persistent named volumes are next. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -40,7 +40,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Networking verified in the probe.** [Opt-in IPv4 networking](NETWORK.md) passed DNS resolution, outbound HTTP and a second run with no network route. Two detached Alpine services returned different HTTP responses on the same published loopback TCP port. Docker reported the mapping and an occupied listener failed cleanly before a successful retry.
 
-Extend Wick to sustained service operation, image inspection, richer container inspection and logs, exec, additional signals and persistent named volumes. Enforce namespace, capability, cgroup and seccomp policy. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
+**Exec verified in the probe.** [Non-interactive exec](DETACHED.md#running-commands-inside-a-service) runs in the service's namespaces and writable root. The stock CLI passed environment and working directory overrides, independent stdout, stderr and status, client loss and stop during an active command. An exec child reached the published service through guest loopback.
+
+Extend Wick to persistent named volumes, sustained service operation, image inspection, richer container inspection and logs, interactive exec and additional signals. Enforce namespace, capability, cgroup and seccomp policy. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 

@@ -18,6 +18,7 @@ const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, ed
 
 listener: i32,
 detached: Detached = .{},
+execution: @import("Exec.zig") = .{},
 nat: ?*Nat = null,
 online: bool = false,
 binding: ?publish.Binding = null,
@@ -94,6 +95,7 @@ fn removeDir(path: [*:0]const u8) void {
 }
 
 pub fn deinit(self: *Server) void {
+    self.execution.finish(self, 125);
     self.clearStage();
     close(self.attached);
     close(self.waiting);
@@ -287,6 +289,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             .{self.job_id orelse (next - '0')},
         );
         try respond(fd, "201 Created", body);
+        self.execution = .{};
         self.detached = detached;
         self.online = online;
         self.binding = binding;
@@ -302,6 +305,8 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         return;
     }
 
+    if (self.detached.enabled and self.state != .empty and std.mem.startsWith(u8, path, "/exec/"))
+        return self.execution.handle(self, fd, request, path);
     var buffer: [128]u8 = undefined;
     const id = self.job_id orelse (self.number - '0');
     const base = try std.fmt.bufPrint(&buffer, "/containers/{d:0>64}", .{id});
@@ -311,6 +316,8 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         self.detached.matches(path);
     if (self.state != .empty and suffix != null) {
         const action = suffix.?;
+        if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))
+            return self.execution.create(self, fd, request.body);
         if (self.detached.enabled and
             try self.detached.handle(self, fd, request, base["/containers/".len..], action)) return;
         if (post and std.mem.eql(u8, action, "/attach") and
@@ -433,7 +440,8 @@ pub fn nonblocking(fd: i32) !void {
 pub fn acceptRequest(self: *Server) !void {
     const fd = try self.connection();
     defer if (self.attached != fd and self.waiting != fd and
-        self.detached.stop_fd != fd and self.detached.wait_fd != fd) close(fd);
+        self.detached.stop_fd != fd and self.detached.wait_fd != fd and
+        self.execution.fd != fd) close(fd);
     var buffer: [32768]u8 = undefined;
     const request = Request.read(fd, self.cancel, &buffer) catch |err| {
         if (err == error.Cancelled or self.replay) return err;
@@ -513,6 +521,11 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             return error.BadGuestFrame;
         const data = line[6..];
         switch (line[2]) {
+            'o', 'e', 'x' => {
+                try self.execution.frame(self, line[2], data);
+                output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                return 6;
+            },
             'O', 'E' => {
                 if (self.detached.enabled) {
                     try self.detached.append(line[2], data);
@@ -808,6 +821,7 @@ fn finishClients(self: *Server) !void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    self.execution.finish(self, 125);
     if (Nat != void) {
         if (self.nat) |nat| nat.stop();
     }

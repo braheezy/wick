@@ -14,7 +14,8 @@ done
 ```
 
 - `--publish` starts two successive Alpine shell services using BusyBox nc,
-  verifies `docker port` and distinct HTTP 200 bodies, stops each with a TCP
+  verifies `docker port` and distinct HTTP 200 bodies, fetches each response
+  again from `docker exec` over guest loopback, stops each with a TCP
   connection open and checks that the listener disappears.
 - `--port-conflict` holds the selected port open on macOS during start.
   The failed attempt retires its ID. A second run reuses the name and port.

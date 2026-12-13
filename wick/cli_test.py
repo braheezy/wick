@@ -197,6 +197,86 @@ def detached_runs(docker, env, stage, live, limits):
         raise RuntimeError("stale launch file")
 
 
+def exec_runs(docker, env, stage, live):
+    def cli(*args, status=0):
+        result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=25)
+        if result.returncode != status:
+            raise RuntimeError(result)
+        return result.stdout, result.stderr
+
+    for generation in ("one", "two"):
+        service = ("wick-test", "service")
+        if live:
+            service = ("alpine", "sh", "-c", "echo ready; exec sleep 60")
+        cli("run", "-d", "--name", "svc", *service)
+        if live:
+            script = ('kill -0 1 && test "$$" != 1 && test "$(id -u)" = 65534 || exit 19; '
+                      'pwd; printf "%s" "$VALUE" > marker; printf "error" >&2; exit 17')
+            streams = cli("exec", "-w", "/tmp", "-e", f"VALUE={generation}", "svc",
+                          "sh", "-c", script, status=17)
+            if streams != (b"/tmp\n", b"error"):
+                raise RuntimeError(streams)
+            if cli("exec", "svc", "cat", "/tmp/marker") != (generation.encode(), b""):
+                raise RuntimeError("missing exec write")
+            cli("exec", "svc", "/missing", status=127)
+            expected = (b"ready\n", b"")
+        else:
+            streams = cli("exec", "svc", "check", "exec", status=9)
+            if streams != (b"written\x00\n", b"diagnostic"):
+                raise RuntimeError(streams)
+            expected = (b"service started\nsecond line\n", b"diagnostic\n")
+        if cli("logs", "svc") != expected:
+            raise RuntimeError("exec polluted service logs")
+        if list(Path(stage).glob("exec-*")):
+            raise RuntimeError("leaked exec record")
+        if live and generation == "one":
+            # Exec output is independent of the service log quota.
+            output = cli("exec", "svc", "sh", "-c", "printf '%05000d' 0", status=125)
+            if output != (b"0" * 4096, b""):
+                raise RuntimeError(("exec output cap", len(output[0]), output[1][:100]))
+            if cli("exec", "svc", "echo", "ok") != (b"ok\n", b""):
+                raise RuntimeError("exec did not recover from overflow")
+            # Closing Docker must not retry or cancel a command with side effects.
+            script = "echo busy; sleep 1; echo once >> /tmp/proof; echo gone"
+            with subprocess.Popen([docker, "exec", "svc", "sh", "-c", script],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as lost:
+                try:
+                    ready = select.select([lost.stdout], [], [], 5)[0]
+                    if not ready or lost.stdout.readline() != b"busy\n":
+                        raise RuntimeError("missing exec before disconnect")
+                finally:
+                    if lost.poll() is None:
+                        lost.kill()
+            for _ in range(100):
+                if not list(Path(stage).glob("exec-*")):
+                    break
+                time.sleep(0.05)
+            if cli("exec", "svc", "cat", "/tmp/proof") != (b"once\n", b""):
+                raise RuntimeError("lost or replayed exec after disconnect")
+        if live and generation == "two":
+            with subprocess.Popen([docker, "exec", "svc", "sh", "-c", "echo busy; exec sleep 30"],
+                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as pending:
+                try:
+                    ready = select.select([pending.stdout], [], [], 5)[0]
+                    if not ready or pending.stdout.readline() != b"busy\n":
+                        raise RuntimeError("missing live exec stream")
+                    rejected = subprocess.run([docker, "exec", "svc", "echo", "overlap"],
+                                              env=env, capture_output=True, timeout=5)
+                    if rejected.returncode == 0 or b"exec unavailable" not in rejected.stderr:
+                        raise RuntimeError(rejected)
+                    cli("stop", "-t", "0", "svc")
+                    if pending.wait(timeout=5) not in (125, 137):
+                        raise RuntimeError("exec survived stop")
+                finally:
+                    if pending.poll() is None:
+                        pending.kill()
+        else:
+            cli("stop", "-t", "0", "svc")
+        if list(Path(stage).glob("exec-*")):
+            raise RuntimeError("stop leaked exec record")
+        cli("rm", "svc")
+
+
 def network_runs(docker, env, mode):
     def cli(*args, success=True):
         result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=30)
@@ -257,6 +337,10 @@ def network_runs(docker, env, mode):
                 client.close()
         else:
             raise RuntimeError("HTTP service unavailable")
+        # Resolve the service over guest loopback from an exec child.
+        url = "http://127.0.0.1:8080/"
+        if cli("exec", "web", "wget", "-qO-", url) != (generation + "\n").encode():
+            raise RuntimeError("exec could not reach the running service")
         with socket.create_connection(("127.0.0.1", port), timeout=2) as pending:
             pending.sendall(b"GET / HTTP/1.0")
             cli("stop", "-t", "0", "web")
@@ -278,11 +362,12 @@ def run(probe, image, *options):
     if not program and mode not in (None, "--pull"):
         raise ValueError("this check requires the image test")
     networking = mode in ("--publish", "--egress", "--port-conflict")
-    detached = networking or mode in ("--detached", "--detached-pull", "--detached-limits")
+    executing = mode in ("--exec", "--exec-pull")
+    detached = executing or networking or mode in ("--detached", "--detached-pull", "--detached-limits")
     if detached and "--connected" in options:
         raise ValueError("detached clients require a named socket")
     cases = () if detached else commands(program, mode)
-    live_pull = networking or mode in ("--pull", "--detached-pull")
+    live_pull = networking or mode in ("--pull", "--detached-pull", "--exec-pull")
     disconnect = mode == "--disconnect"
     docker = shutil.which("docker")
     if not docker:
@@ -330,7 +415,9 @@ def run(probe, image, *options):
         output = reader.submit(vm.stdout.read, 1024 * 1024)
         if detached:
             try:
-                if networking:
+                if executing:
+                    exec_runs(docker, env, stage, live_pull)
+                elif networking:
                     network_runs(docker, env, mode)
                 else:
                     detached_runs(docker, env, stage, live_pull, mode == "--detached-limits")

@@ -30,6 +30,7 @@ cancel: i32 = -1,
 // accepts Docker requests. Only the owner touches detached and signal_frame.
 notify: [2]i32 = .{ -1, -1 },
 detached: bool = false,
+exec_request: std.atomic.Value(u8) = .init(0),
 stop_request: std.atomic.Value(u8) = .init(0),
 failed: std.atomic.Value(bool) = .init(false),
 signal_frame: [16]u8 = undefined,
@@ -96,9 +97,13 @@ fn work(self: *Session) void {
         self.submit.waitUncancelable(self.io);
         self.submit.reset();
         if (self.closing.load(.acquire)) return;
-        // Retire a pending stop before accepting a new generation.
+        // Retire unsent control requests before accepting a new generation.
         if (self.notify[0] >= 0 and self.count == 1 and self.lengths[0] >= 3 and
-            self.frames[0][2] == 'X') self.stop_request.store(0, .release);
+            self.frames[0][2] == 'X')
+        {
+            self.stop_request.store(0, .release);
+            self.exec_request.store(0, .release);
+        }
         self.result = self.process();
         const listen = self.notify[0] >= 0 and self.server.detached.enabled and
             self.server.state == .running;
@@ -132,6 +137,11 @@ fn waitDetached(self: *Session) !void {
             return;
         }
         try server.acceptRequest();
+        if (server.execution.pending) {
+            server.execution.pending = false;
+            self.exec_request.store(server.execution.serial, .release);
+            self.wake(self.context);
+        }
         if (server.detached.grace) |seconds| {
             server.detached.grace = null;
             self.stop_request.store(seconds + 1, .release);
@@ -145,6 +155,14 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
     if (self.failed.load(.acquire)) return error.DetachedWorkerFailed;
     if (!writable) return null;
     if (!self.detached or self.phase != .running) return self.poll();
+    if (self.exec_request.load(.acquire) != 0) {
+        const serial = self.exec_request.swap(0, .acquire);
+        if (serial != 0) return try std.fmt.bufPrint(
+            &self.signal_frame,
+            "1 J {c} {x:0>2}\n",
+            .{ self.number, serial },
+        );
+    }
     if (self.stop_request.load(.acquire) == 0) return null;
     const encoded = self.stop_request.swap(0, .acquire);
     if (encoded == 0) return null;
@@ -282,7 +300,11 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
             }
             if (line.len < 7 or !std.mem.startsWith(u8, line, "1 ") or
                 line[3] != ' ' or line[4] != self.number or line[5] != ' ') return error.BadGuestFrame;
-            if (line[2] != 'X' and line[2] != 'O' and line[2] != 'E') return error.BadGuestFrame;
+            switch (line[2]) {
+                'X', 'O', 'E' => {},
+                'x', 'o', 'e' => if (!self.detached) return error.BadGuestFrame,
+                else => return error.BadGuestFrame,
+            }
         },
     }
     if (line.len > self.frames[0].len or self.count >= self.frames.len) return error.ControlOverflow;

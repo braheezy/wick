@@ -153,3 +153,49 @@ test "v2 correlates generations and bounds payloads" {
         if (Frame.decode(line)) |_| return error.AcceptedInvalidFrame else |_| {}
     }
 }
+
+// v1 J carries the run ID and two hex digits naming a staged ExecCreate.
+// Lowercase o/e/x replies echo both tags. Each is acknowledged like a log.
+pub const exec_max = 8192;
+pub const exec_chunk = 10;
+comptime {
+    std.debug.assert(9 + exec_chunk * 2 + 2 <= 32);
+}
+
+pub fn execPath(run: u8, serial: u8) [9]u8 {
+    var path: [9]u8 = undefined;
+    _ = std.fmt.bufPrint(&path, "exec-{c}-{x:0>2}", .{ run, serial }) catch unreachable;
+    return path;
+}
+
+// Docker Engine API v1.52 ExecConfig. Revalidate in the guest.
+pub const ExecConfig = struct {
+    Cmd: []const []const u8,
+    WorkingDir: []const u8 = "",
+    Env: ?[]const []const u8 = null,
+    User: []const u8 = "",
+    Privileged: bool = false,
+    AttachStdin: bool = false,
+    AttachStdout: bool = false,
+    AttachStderr: bool = false,
+    Tty: bool = false,
+    Detach: bool = false,
+
+    pub fn validate(self: ExecConfig) !void {
+        if (self.Cmd.len == 0 or self.Cmd.len > 32 or self.Cmd[0].len == 0 or
+            self.Privileged or self.User.len != 0 or self.AttachStdin or self.Tty or
+            self.Detach or !self.AttachStdout or !self.AttachStderr) return error.UnsupportedExec;
+        if (self.WorkingDir.len != 0 and self.WorkingDir[0] != '/') return error.InvalidDirectory;
+        if (std.mem.indexOfScalar(u8, self.WorkingDir, 0) != null) return error.InvalidDirectory;
+        for (self.Cmd) |arg| {
+            if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArgument;
+        }
+        const env = self.Env orelse return;
+        if (env.len > 64) return error.InvalidEnvironment;
+        for (env) |entry| {
+            const key = std.mem.sliceTo(entry, '=');
+            if (key.len == 0 or key.len == entry.len or std.mem.indexOfScalar(u8, entry, 0) != null)
+                return error.InvalidEnvironment;
+        }
+    }
+};

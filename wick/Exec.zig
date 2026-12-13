@@ -1,0 +1,204 @@
+// Docker Engine API v1.52 ExecCreate, ExecStart, ExecInspect and the
+// non-TTY multiplexed stream. The session worker owns the upgraded fd.
+const Exec = @This();
+const std = @import("std");
+const Server = @import("server.zig");
+const protocol = @import("protocol.zig");
+
+state: enum { empty, created, running, exited } = .empty,
+serial: u8 = 0,
+pending: bool = false,
+fd: i32 = -1,
+// A later create must not race the previous client's final inspect.
+codes: [256]u8 = @splat(0),
+sent: usize = 0,
+staged: bool = false,
+
+fn id(run: u8, serial: u8, buffer: *[64]u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "e{c}{x:0>62}", .{ run, serial }) catch unreachable;
+}
+
+pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
+    if (server.state != .running or server.detached.stop_fd >= 0 or
+        self.state == .running or self.serial == 255)
+        return Server.respond(fd, "409 Conflict", "{\"message\":\"exec unavailable\"}");
+    if (body.len > protocol.exec_max) return error.ExecTooLarge;
+    const parsed = try std.json.parseFromSlice(
+        protocol.ExecConfig,
+        std.heap.page_allocator,
+        body,
+        .{ .ignore_unknown_fields = true },
+    );
+    defer parsed.deinit();
+    try parsed.value.validate();
+
+    const io = server.image_store.?.io;
+    // Abandon an unstarted request if its client never returned for start.
+    if (self.state == .created) self.finish(server, 125);
+    self.serial += 1;
+    self.sent = 0;
+    self.state = .created;
+    errdefer self.finish(server, 125);
+    const path = protocol.execPath(server.number, self.serial);
+    {
+        const file = try server.image_stage.?.createFile(io, &path, .{
+            .exclusive = true,
+            .permissions = .fromMode(0o600),
+        });
+        defer file.close(io);
+        self.staged = true;
+        try file.writeStreamingAll(io, body);
+    }
+    var buffer: [64]u8 = undefined;
+    var response: [96]u8 = undefined;
+    const key = id(server.number, self.serial, &buffer);
+    const result = try std.fmt.bufPrint(&response, "{{\"Id\":\"{s}\"}}", .{key});
+    try Server.respond(fd, "201 Created", result);
+}
+
+fn lookup(self: *const Exec, run: u8, rest: []const u8) ?u8 {
+    if (rest.len < 64) return null;
+    var tag: [1]u8 = undefined;
+    _ = std.fmt.hexToBytes(&tag, rest[62..64]) catch return null;
+    if (tag[0] == 0 or tag[0] > self.serial) return null;
+    var buffer: [64]u8 = undefined;
+    if (!std.mem.eql(u8, rest[0..64], id(run, tag[0], &buffer))) return null;
+    return tag[0];
+}
+
+pub fn handle(
+    self: *Exec,
+    server: *Server,
+    fd: i32,
+    request: Server.Request,
+    path: []const u8,
+) !void {
+    const rest = path["/exec/".len..];
+    const tag = self.lookup(server.number, rest) orelse
+        return Server.respond(fd, "404 Not Found", "{\"message\":\"unknown exec\"}");
+    const action = rest[64..];
+    if (std.mem.eql(u8, request.method, "GET") and std.mem.eql(u8, action, "/json")) {
+        var result: [256]u8 = undefined;
+        const running = self.state == .running and tag == self.serial;
+        const data = try std.fmt.bufPrint(
+            &result,
+            "{{\"ID\":\"{s}\",\"ContainerID\":\"{d:0>64}\",\"Running\":{},\"ExitCode\":{d}}}",
+            .{ rest[0..64], server.number - '0', running, self.codes[tag] },
+        );
+        return Server.respond(fd, "200 OK", data);
+    }
+    if (!std.mem.eql(u8, request.method, "POST") or !std.mem.eql(u8, action, "/start"))
+        return Server.respond(fd, "404 Not Found", "{}");
+    if (tag != self.serial or self.state != .created or
+        server.state != .running or server.detached.stop_fd >= 0)
+        return Server.respond(fd, "409 Conflict", "{\"message\":\"cannot start exec\"}");
+    const Start = struct { Detach: bool = false, Tty: bool = false };
+    errdefer self.finish(server, 125);
+    const start = try std.json.parseFromSlice(
+        Start,
+        std.heap.page_allocator,
+        request.body,
+        .{ .ignore_unknown_fields = true },
+    );
+    defer start.deinit();
+    if (start.value.Tty or start.value.Detach) return error.UnsupportedExec;
+    try Server.send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
+        "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
+    self.fd = fd;
+    self.state = .running;
+    self.pending = true;
+}
+
+pub fn frame(self: *Exec, server: *Server, kind: u8, data: []const u8) !void {
+    if (self.state != .running or data.len < 4 or data[2] != ' ') return error.BadExecFrame;
+    var tag: [1]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&tag, data[0..2]);
+    if (tag[0] != self.serial) return error.StaleExec;
+    const payload = data[3..];
+    if (kind == 'x') {
+        if (payload.len > 3) return error.BadExecFrame;
+        for (payload) |ch| if (!std.ascii.isDigit(ch)) return error.BadExecFrame;
+        const code = std.fmt.parseInt(u8, payload, 10) catch return error.BadExecFrame;
+        self.finish(server, code);
+        return;
+    }
+    if (kind != 'o' and kind != 'e') return error.BadExecFrame;
+    if (payload.len == 0 or payload.len > 2 * protocol.exec_chunk or payload.len % 2 != 0)
+        return error.BadExecFrame;
+    var packet: [8 + protocol.exec_chunk]u8 = @splat(0);
+    const bytes = try std.fmt.hexToBytes(packet[8..], payload);
+    if (bytes.len > protocol.log_limit - self.sent) return error.OutputLimit;
+    self.sent += bytes.len;
+    packet[0] = if (kind == 'o') 1 else 2;
+    std.mem.writeInt(u32, packet[4..8], @intCast(bytes.len), .big);
+    if (self.fd >= 0) Server.send(self.fd, packet[0 .. 8 + bytes.len]) catch {
+        Server.close(self.fd);
+        self.fd = -1;
+    };
+}
+
+pub fn finish(self: *Exec, server: *Server, code: u8) void {
+    if (self.state == .empty) return;
+    if (self.staged) {
+        const path = protocol.execPath(server.number, self.serial);
+        server.image_stage.?.deleteFile(server.image_store.?.io, &path) catch |err| {
+            std.log.warn("exec staging cleanup failed: {s}", .{@errorName(err)});
+        };
+        self.staged = false;
+    }
+    Server.close(self.fd);
+    self.fd = -1;
+    self.pending = false;
+    if (self.state != .exited) self.codes[self.serial] = code;
+    self.state = .exited;
+}
+
+test "exec scope rejects stale replies and retains status across later serials" {
+    var server = Server{ .listener = -1 };
+    const exec = &server.execution;
+    exec.state = .running;
+    exec.serial = 10;
+    var buffer: [64]u8 = undefined;
+    const key = id('2', 10, &buffer);
+    try std.testing.expectEqual(10, exec.lookup('2', key).?);
+    try std.testing.expect(exec.lookup('1', key) == null);
+    try std.testing.expect(exec.lookup('2', key[1..]) == null);
+    try std.testing.expectError(error.StaleExec, exec.frame(&server, 'x', "09 0"));
+    try std.testing.expectError(error.BadExecFrame, exec.frame(&server, 'x', "0a 256"));
+    try std.testing.expectError(error.BadExecFrame, exec.frame(&server, 'o', "0a f"));
+    try exec.frame(&server, 'o', "0a 000aff");
+    try std.testing.expectEqual(3, exec.sent);
+    exec.sent = protocol.log_limit;
+    try std.testing.expectError(error.OutputLimit, exec.frame(&server, 'e', "0a 00"));
+    try exec.frame(&server, 'x', "0a 17");
+    try std.testing.expectError(error.BadExecFrame, exec.frame(&server, 'x', "0a 0"));
+    exec.serial += 1;
+    exec.state = .running;
+    exec.finish(&server, 125);
+    try std.testing.expectEqual(17, exec.codes[exec.lookup('2', key).?]);
+    try std.testing.expectEqual(125, exec.codes[11]);
+}
+
+test "reject unsupported exec options and invalid arguments before staging" {
+    const valid = protocol.ExecConfig{
+        .Cmd = &.{ "echo", "hi" },
+        .AttachStdout = true,
+        .AttachStderr = true,
+    };
+    try valid.validate();
+    inline for (.{ "Tty", "AttachStdin", "Detach", "Privileged" }) |name| {
+        var invalid = valid;
+        @field(invalid, name) = true;
+        try std.testing.expectError(error.UnsupportedExec, invalid.validate());
+    }
+    var cfg = valid;
+    cfg.Env = &.{"MISSING_EQUALS"};
+    try std.testing.expectError(error.InvalidEnvironment, cfg.validate());
+    cfg = valid;
+    cfg.Cmd = &.{"a\x00b"};
+    try std.testing.expectError(error.InvalidArgument, cfg.validate());
+    cfg = valid;
+    cfg.WorkingDir = "relative";
+    try std.testing.expectError(error.InvalidDirectory, cfg.validate());
+    try std.testing.expectEqualStrings("exec-3-ff", &protocol.execPath('3', 255));
+}

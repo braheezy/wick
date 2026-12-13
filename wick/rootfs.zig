@@ -196,3 +196,67 @@ test "reject traversal and whiteouts targeting parent directories" {
     try std.testing.expectError(error.BadPath, remove(std.testing.io, tmp.dir, "foo/.wh..."));
     try std.testing.expectError(error.BadPath, remove(std.testing.io, tmp.dir, "foo/.wh."));
 }
+
+// Read only the original image settings. The exec child shares the live
+// tmpfs mount and must never extract layers or change its parent's root.
+pub fn execExisting(io: Io, run_id: u8, serial: u8) !noreturn {
+    const protocol = @import("protocol.zig");
+    const dir = try Io.Dir.cwd().openDir(io, "/image/src", .{});
+    const file = try dir.openFile(io, launch.path, .{ .follow_symlinks = false });
+    var offset: u64 = launch.magic.len;
+    const data = try record(io, file, &offset, launch.settings_max);
+    file.close(io);
+    var buf: [protocol.exec_max + 1]u8 = undefined;
+    const path = protocol.execPath(run_id, serial);
+    const body = try dir.readFile(io, &path, &buf);
+    dir.close(io);
+    if (body.len > protocol.exec_max) return error.ExecTooLarge;
+    var scratch: [196608]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const a = fixed.allocator();
+    const config = try std.json.parseFromSliceLeaky(
+        protocol.ExecConfig,
+        a,
+        body,
+        .{ .ignore_unknown_fields = true },
+    );
+    try config.validate();
+    var settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
+    settings.argv = config.Cmd;
+    if (config.WorkingDir.len > 0) settings.cwd = config.WorkingDir;
+    var env: [64]Str = undefined;
+    settings.env = try mergeEnv(&env, settings.env, config.Env orelse &.{});
+    if (linux.chroot("/mnt") != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
+    return execute(a, settings);
+}
+
+fn mergeEnv(buffer: *[64]Str, base: []const Str, overrides: []const Str) ![]const Str {
+    if (base.len > buffer.len or overrides.len > buffer.len) return error.InvalidEnvironment;
+    var count = base.len;
+    @memcpy(buffer[0..count], base);
+    for (overrides) |entry| {
+        const key = std.mem.sliceTo(entry, '=');
+        for (buffer[0..count]) |*existing| {
+            if (std.mem.eql(u8, std.mem.sliceTo(existing.*, '='), key)) {
+                existing.* = entry;
+                break;
+            }
+        } else {
+            if (count == buffer.len) return error.InvalidEnvironment;
+            buffer[count] = entry;
+            count += 1;
+        }
+    }
+    return buffer[0..count];
+}
+
+test "exec environment overrides exact keys and rejects excess variables" {
+    var env: [64]Str = undefined;
+    const merged = try mergeEnv(&env, &.{ "AB=keep", "A=old" }, &.{ "A=a=b", "NEW=yes" });
+    try std.testing.expectEqual(3, merged.len);
+    try std.testing.expectEqualStrings("AB=keep", merged[0]);
+    try std.testing.expectEqualStrings("A=a=b", merged[1]);
+    try std.testing.expectEqualStrings("NEW=yes", merged[2]);
+    const full: [64]Str = @splat("A=old");
+    try std.testing.expectError(error.InvalidEnvironment, mergeEnv(&env, &full, &.{"B=2"}));
+}
