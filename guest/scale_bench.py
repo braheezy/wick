@@ -20,7 +20,8 @@ import time
 from discovery_bench import now_ns
 
 PREEMPT = ("small", "large", "adaptive")
-CANCEL_POLICIES = PREEMPT + ("fragmented",)
+FRAMED = ("fragmented", "batch4", "batch16")
+CANCEL_POLICIES = PREEMPT + FRAMED
 WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
 CASES = ("overwrite", "atomic", "remove", "move", "create")
 MODES = ("explicit", "scan", "vnode", "directory", "recursive")
@@ -181,9 +182,9 @@ def measure(vm, writer, detector, root, groups, references, signal, policy):
                 requested = row.pop("requested")
                 if not requested <= arrived <= end:
                     raise RuntimeError("invalid cancellation timestamps")
-                if policy != "fragmented" and (step % 2 == 1) != (full_at == 0):
+                if policy not in FRAMED and (step % 2 == 1) != (full_at == 0):
                     raise RuntimeError("wrong cancellation arm")
-                if policy == "fragmented" and step % 2 and full_at:
+                if policy in FRAMED and step % 2 and full_at:
                     raise RuntimeError("paused fragment unexpectedly complete")
                 # A live sender can finish after revocation switches to discard mode.
                 row["in_flight"] = int(step % 2 == 0 and (not full_at or arrived < full_at))
@@ -197,12 +198,18 @@ def measure(vm, writer, detector, root, groups, references, signal, policy):
             resident = re.search(r"stream_resident=(\d+)", line)
             if resident:
                 resources["resident_mib"] = int(resident[1]) / (1 << 20)
-            fragment = re.search(r"fragment_bytes=(\d+) stale=(\d+) stalls=(\d+)", line)
+            tx = re.search(r"stream_tx writes=(\d+) bytes=(\d+) peak=(\d+) scratch=(\d+)", line)
+            if tx:
+                writes, size, peak_write, scratch = map(int, tx.groups())
+                if not writes or not 0 < peak_write <= scratch:
+                    raise RuntimeError("invalid console write counters")
+                resources.update(writes=writes, wire_bytes=size, peak_write=peak_write, scratch=scratch)
+            fragment = re.search(r"fragment_bytes=(\d+) stale=(\d+) stalls=(\d+) rx=(\d+) chunks=(\d+)", line)
             if fragment:
-                extra, stale, stalls = map(int, fragment.groups())
+                extra, stale, stalls, rx, chunks = map(int, fragment.groups())
                 if stale != 19 or stalls != 20:
                     raise RuntimeError("missing stale record or interrupted header")
-                resources.update(fragment_bytes=extra, stale=stale, stalls=stalls)
+                resources.update(rx=rx, chunks=chunks, fragment_bytes=extra, stale=stale, stalls=stalls)
             peak = re.search(r"build_peak=(\d+) retained=(\d+)", line)
             if peak:
                 resources.update(peak_bytes=int(peak[1]), receiver_bytes=int(peak[2]))
@@ -359,13 +366,22 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             stats["overall_mib_s"] = 250 * len(warm) / sum(r["total_ms"] for r in warm)
         if policy in CANCEL_POLICIES:
             expected = (16384 if policy == "small" else 65536) + 8192
-            if policy == "fragmented":
+            if policy in FRAMED:
                 if "fragment_bytes" not in resources:
                     raise RuntimeError("missing framing counters")
+                if resources.get("wire_bytes") != resources["rx"]:
+                    raise RuntimeError("console byte counts disagree: " + str(resources))
                 expected = 12288
             if any(r.get("discarded_bytes") != expected for r in warm):
                 raise RuntimeError("wrong discard count")
             stats["in_flight"] = sum(r["in_flight"] for r in warm)
+            continuing = warm[1::2]
+            for kind, subset in (("paused", warm[::2]),
+                                 ("flight", [r for r in continuing if r["in_flight"]]),
+                                 ("buffered", [r for r in continuing if not r["in_flight"]])):
+                times = sorted(r["request_ms"] for r in subset)
+                stats[kind + "_count"] = len(times)
+                stats[kind + "_request_p95_ms"] = times[-1] if times else None  # at most ten samples
             for metric in ("request", "arrival"):
                 stats[metric + "_p95_ms"] = sorted(r[metric + "_ms"] for r in warm)[18]
             for kind, rows_for_kind in (("partial", warm[::2]), ("full", warm[1::2])):
@@ -392,9 +408,18 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
         print(json.dumps(dict(files=len(state), mode=mode, wait=policy, cold_ms=cold,
                               baseline_cpu_ms=baseline["cpu_ms"],
                               recovery_ms=[r["verified_ms"] for r in rows[-2:]], **stats)), flush=True)
+        return stats
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment in ("--writes", "--writes-reverse"):
+        sizes = set()
+        for policy in FRAMED if experiment == "--writes" else reversed(FRAMED):
+            stats = trial(binary, probe, image, 384, "explicit", policy)
+            sizes.add(stats["wire_bytes"])
+        if len(sizes) != 1:
+            raise RuntimeError("wire byte totals differ across write policies")
+        return
     if experiment == "--fragment":
         for policy in ("fragmented", *PREEMPT):
             trial(binary, probe, image, 384, "explicit", policy)

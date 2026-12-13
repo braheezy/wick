@@ -160,6 +160,8 @@ test "revoke drains one granted frame and rejects stale or late fragments" {
 // Owner-only decoder. A retired tail is never fed to the line parser.
 // At most one stale record from the preceding generation can be skipped.
 pub const Framing = struct {
+    wire_bytes: usize = 0,
+    chunks: usize = 0,
     decoder: wire.Fragment = .{},
     draining: bool = false,
     remaining: usize = 0,
@@ -177,6 +179,8 @@ pub const Framing = struct {
 
 pub fn fragment(self: *Stream, input: []const u8) !?[]const u8 {
     const f = self.framing.?;
+    f.wire_bytes +|= input.len;
+    f.chunks +|= 1;
     var pos: usize = 0;
     while (pos < input.len) {
         if (self.phase == .killed and f.draining) {
@@ -278,4 +282,31 @@ test "only one retired record can precede the new job and no bytes enter the gra
     try std.testing.expect(try stream.fragment(stale) == null);
     try std.testing.expectEqual(0, stream.receiver.used);
     try std.testing.expectError(error.StaleStream, stream.fragment(stale));
+}
+
+test "coalesced records complete exactly one grant even across a split header" {
+    var bytes: [4 * wire.Fragment.maximum_bytes + 1]u8 = undefined;
+    var used: usize = 0;
+    for (0..4) |i| {
+        var payload: [wire.record]u8 = undefined;
+        wire.fill(&payload, ('A' << 16) + @as(u32, @intCast(i)));
+        used += wire.Fragment.encode(bytes[used..][0..wire.Fragment.maximum_bytes], 'A', @intCast(i), &payload).len;
+    }
+    bytes[used] = 'F';
+    for ([_]bool{ false, true }) |excess| {
+        var framing = Framing{};
+        var stream = Stream{ .burst = false, .adaptive = true, .framing = &framing };
+        stream.begin('A');
+        try std.testing.expect(try stream.fragment(bytes[0..3]) == null);
+        if (excess) {
+            try std.testing.expectError(error.ExcessBytes, stream.fragment(bytes[3 .. used + 1]));
+            continue;
+        }
+        try std.testing.expectEqualStrings("", (try stream.fragment(bytes[3..used])).?);
+        try std.testing.expectEqual(used, framing.wire_bytes);
+        try std.testing.expectEqual(2, framing.chunks);
+        var reply: [32]u8 = undefined;
+        const len = try stream.accept(&reply);
+        try std.testing.expectEqualStrings("1 B A 4\n", reply[0..len]);
+    }
 }

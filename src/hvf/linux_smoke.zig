@@ -74,12 +74,12 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, prefix, "demand")) {
                 trial.demand_only = true;
             } else if (@import("options").scale) {
-                const Policy = enum { wake, notify, shared, second, quiet, output, single, burst, small, large, adaptive, fragmented };
+                const Policy = enum { wake, notify, shared, second, quiet, output, single, burst, small, large, adaptive, fragmented, batch4, batch16 };
                 const wait_policy = std.meta.stringToEnum(Policy, prefix) orelse return error.UnknownTrial;
                 wake_marker = wait_policy == .wake;
                 trial.notify = !wake_marker;
                 if (wait_policy == .quiet or wait_policy == .output) trial.build_output = wait_policy == .output;
-                trial.fragmented = wait_policy == .fragmented;
+                trial.fragmented = wait_policy == .fragmented or wait_policy == .batch4 or wait_policy == .batch16;
                 trial.preempt = trial.fragmented or wait_policy == .small or wait_policy == .large or wait_policy == .adaptive;
                 trial.adaptive = trial.fragmented or wait_policy == .adaptive;
                 if (wait_policy == .single or wait_policy == .burst or trial.preempt) {
@@ -482,7 +482,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
         devices.control.handler = null;
         devices.control.sink = null;
         devices.session.stop();
-        if (framing) |f| std.log.info("fragment_bytes={d} stale={d} stalls={d}", .{ @sizeOf(Session.BuildStream.Framing), f.skipped, f.stalls });
+        if (framing) |f| std.log.info("fragment_bytes={d} stale={d} stalls={d} rx={d} chunks={d}", .{ @sizeOf(Session.BuildStream.Framing), f.skipped, f.stalls, f.wire_bytes, f.chunks });
         if (stream) |s| std.log.info("build_peak={d} retained={d}", .{ s.peak, @sizeOf(Session.BuildStream) });
     };
     var notifier = Notifier{ .vm = vm, .preempt = devices.trial.preempt, .build = devices.trial.build_output != null, .opened = coexist and !separate };

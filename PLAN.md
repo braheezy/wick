@@ -1356,3 +1356,42 @@ The new arm keeps the adaptive 16/64 KiB credit schedule. The guest stages one 4
 ### 6x. Recover throughput while retaining bounded cancellation
 
 Compare the 6w escaped records with a path that batches writes or avoids payload scanning. Use equal stall, cancellation and stale replay schedules. Report actual console writes, wire bytes, useful throughput, VM CPU and peak storage. Separate cancellation latency for paused, in-flight and already buffered data. Require independent build progress, exact generation keys and bounded retirement with a shared console and the NIC slot free.
+
+**Experiment.** Keep 6w's 4,608 inputs, explicit discovery, adaptive grants and escaped 4 KiB records. Change only how many whole records the guest stages for a console write. Flush before the next grant or when a worst-case record would no longer fit. The extra record offered for cancellation still uses the same ten cuts, each once paused and once continuing. The interrupted prefix, independent result, retirement and stale replay each remain separate writes.
+
+```sh
+for order in --writes --writes-reverse; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$order"
+done
+```
+
+Count successful guest writes including short writes for the framed stream, from the first competing record through the final retirement. Cross-check against bytes entering the host decoder. Exclude setup, edit notifications, reverse traffic and teardown. Each boot delivered 5 MiB of useful output in 5,419,225 wire bytes with 20 interrupted headers, 19 stale replays and 12 KiB discarded per cancellation. Both jobs' keys, independent progress during stalls, restart and teardown passed on the shared console with the NIC slot free.
+
+| Records per write limit | Writes | Decoder chunks | Peak staged B | Guest scratch B |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,389 | 4,006 | 4,136 | 8,197 |
+| 4 | 429 | 3,046 | 16,538 | 24,581 |
+| 16 | 249 | 2,866 | 66,144 | 73,733 |
+
+Scratch counts requested encoding capacity. Each arm also uses a 4,096-byte input record. Peak VM process residency ranged from 84.4 to 84.8 MiB. Host payload and header peaked at 65,552 bytes within a 65,632-byte receiver plus 4,160 bytes of framing state.
+
+**Hardware results.** Three rounds in forward, reverse and forward order. Useful throughput includes replacement. CPU is median VM process time per edit. Latencies are p95 in ms. Cancellation starts at external request and ends at verified exit. Subgroups show p95 (sample count), which is the maximum at these sizes. Continuing requests are in flight if the listener received them before the decoder completed the record.
+
+| Round | Limit | MiB/s | CPU ms | Verified | Cancel | Paused | In flight | Buffered |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 62.2 | 4.37 | 2.003 | 0.108 | 0.108 (10) | 0.136 (8) | 0.076 (2) |
+| 1 | 4 | 69.1 | 4.06 | 1.849 | 0.086 | 0.086 (10) | 0.133 (7) | 0.061 (3) |
+| 1 | 16 | 64.3 | 4.25 | 2.078 | 0.085 | 0.123 (10) | 0.069 (7) | 0.073 (3) |
+| 2 | 16 | 67.9 | 4.14 | 1.922 | 0.091 | 0.126 (10) | 0.091 (7) | 0.087 (3) |
+| 2 | 4 | 64.3 | 4.26 | 2.054 | 0.093 | 0.088 (10) | 0.080 (5) | 0.107 (5) |
+| 2 | 1 | 62.2 | 4.49 | 2.015 | 0.093 | 0.093 (10) | 0.076 (6) | 0.147 (4) |
+| 3 | 1 | 58.2 | 4.76 | 1.989 | 0.169 | 0.170 (10) | 0.094 (8) | 0.074 (2) |
+| 3 | 4 | 53.0 | 5.01 | 2.762 | 0.163 | 0.163 (10) | — (0) | 0.216 (10) |
+| 3 | 16 | 57.7 | 4.69 | 2.509 | 0.118 | 0.118 (10) | 0.092 (1) | 0.137 (9) |
+
+**Decision.** Batching reduced guest writes by 69% or 82%, but decoder chunks fell only 24% or 28%. Both limits improved throughput and CPU in the first two rounds. Neither improved throughput in round three, when almost all continuing cancellations in the grouped arms arrived after buffering. Retain both as experiments. The single extra cancellation record leaves the cost of revoking a grouped write unmeasured.
+
+### 6y. Retire a stream during an ordinary grouped write
+
+Move cancellation into an active grant. Compare one, four and sixteen records per write with the same offered bytes and cuts inside the first, middle and last records. Exercise partial writes, blocked producers and buffered suffixes. Bound how many bytes can still arrive after revocation and prevent any from entering the replacement generation. Require unrelated build progress, exact keys, stale replay rejection and clean teardown on the shared console. Report useful throughput, CPU, peak storage, observed and worst-case discard, and request-to-exit latency by arrival state.
