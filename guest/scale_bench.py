@@ -39,7 +39,8 @@ def data(index, version):
     return struct.pack("<II", index, version) * 16
 
 
-STRESS_MODES = ("stress", "rollback", "selective")
+BATCH_MODES = ("batched", "faults")
+STRESS_MODES = ("stress", "rollback", "selective") + BATCH_MODES
 
 
 def editor(root, count, build=False, hints=True, graph=False, recovery=False, snapshot=None):
@@ -50,8 +51,9 @@ def editor(root, count, build=False, hints=True, graph=False, recovery=False, sn
             for attempt in range(assembly.conflicts(step - 1)):
                 if command != "inject\n":
                     raise RuntimeError("missing injection")
-                assembly.inject(root, step - 1, attempt, revert=snapshot == "rollback")
-                print(now_ns(), flush=True)
+                batch = snapshot if snapshot in BATCH_MODES else None
+                work = assembly.inject(root, step - 1, attempt, revert=snapshot != "stress", batch=batch)
+                print(now_ns(), *work, flush=True)
                 command = sys.stdin.readline()
         if command != "edit\n":
             break
@@ -122,12 +124,17 @@ def reference(state, step):
     return ids, hashlib.sha256(b"".join(packages)).digest(), packages[0].hex()
 
 
-def change(child, changes=None, command=b"edit\n"):
+def change(child, changes=None, command=b"edit\n", work=None):
     start = now_ns()
     child.stdin.write(command)
     child.stdin.flush()
     result = child.stdout.readline().split()
-    if changes is not None:
+    if work is not None:
+        size, elapsed, cpu = map(int, result[1:])
+        work["batch_bytes"] += size
+        work["prepare_ms"] += elapsed / 1e6
+        work["prepare_cpu_ms"] += cpu / 1e6
+    elif changes is not None:
         if len(result) != 2 or int(result[1]) not in (0, 1, 2, 4, 8):
             raise RuntimeError("bad assembly edit")
         changes.append(int(result[1]))
@@ -187,7 +194,7 @@ def publish(root, groups, step, ids, full, key):
 
 def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph, reuse, snapshot):
     stress = snapshot in STRESS_MODES
-    selective = snapshot == "selective"
+    selective = snapshot == "selective" or snapshot in BATCH_MODES
     history = deque(maxlen=16)
     rows = []
     cpu = None
@@ -326,6 +333,8 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 if build:
                     helper_cpu = observer.cpu_ns if observer is not None else 0
                     row["detection_cpu_ms"] = (time.thread_time_ns() - started + helper_cpu) / 1e6
+                if snapshot:
+                    row.update(batch_bytes=0, prepare_ms=0, prepare_cpu_ms=0, hits=0, fallbacks=0)
                 reconciled = now_ns()
                 row["during"] = 0
                 row["detect_ms"] = (reconciled - done) / 1e6
@@ -341,8 +350,14 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 if "] inject " in line:
                     if not stress or line.split()[-1] != assembly.HOOKS.get(step) or injected != discarded:
                         raise RuntimeError("unexpected snapshot hook")
-                    change(writer, command=b"inject\n")
+                    change(writer, command=b"inject\n", work=row)
                     injected += 1
+                if "] retry batch " in line:
+                    fallback = snapshot == "faults" and step in assembly.BATCH_FAULTS
+                    result = "fallback" if fallback else "hit"
+                    if snapshot not in BATCH_MODES or not discarded or line.split()[-1] != result:
+                        raise RuntimeError("unexpected batch outcome")
+                    row[result + "s"] += 1
                 discard = re.search(r"cycle discard (\d+) runs=(\d+) units=(\d+) mask=(\d+)", line)
                 if discard:
                     if not stress or int(discard[1]) != step or injected != discarded + 1:
@@ -406,6 +421,9 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 start_cpu, first = cpu, requests
             match = re.search(r"\] cycle built (\d+) (\d+)", line)
             if match:
+                if step and snapshot in BATCH_MODES:
+                    if row["hits"] + row["fallbacks"] != min(discarded, 2):
+                        raise RuntimeError("missing retry batch result")
                 if stress and (injected != discarded or discarded != assembly.conflicts(step)):
                     raise RuntimeError("missing snapshot conflict")
                 if int(match[1]) != step or (build and (verified != step or checked != step or source_start is None)):
@@ -492,7 +510,9 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         expected, key, _ = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         if graph:
-            tag = {"steady": b"S", "stress": b"T", "rollback": b"T", "selective": b"U"}.get(snapshot, b"R" if reuse else b"G")
+            tags = {"steady": b"S", "stress": b"T", "rollback": b"T", "selective": b"U",
+                    "batched": b"B", "faults": b"B", "idle": b"C"}
+            tag = tags.get(snapshot, b"R" if reuse else b"G")
             key = tag + bytes(31)
         publish(root, groups, 0, [], True, key)
         pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
@@ -614,6 +634,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                                           for i in (4, 5, 10, 14, 15, 20)}
             if snapshot:
                 stats["snapshot"] = snapshot
+                metrics += ("batch_bytes", "prepare_ms", "prepare_cpu_ms", "hits", "fallbacks")
             if snapshot in STRESS_MODES:
                 stats["discarded_runs"] = sum(r.get("rejected_runs", 0) for r in warm)
                 stats["conflicts"] = {str(i): {key: warm[i-1][key] for key in metrics}
@@ -674,16 +695,18 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 
 def main(binary, probe, image, experiment=None):
-    if experiment in ("--concurrent", "--snapshot", "--selective"):
-        stress = experiment != "--snapshot"
+    if experiment in ("--concurrent", "--snapshot", "--selective", "--retry-batch",
+                      "--retry-faults", "--retry-idle"):
+        stress = experiment not in ("--snapshot", "--retry-idle")
         modes = {"--concurrent": ("stress",), "--snapshot": (None, "steady"),
-                 "--selective": ("rollback", "selective")}[experiment]
+                 "--selective": ("rollback", "selective"), "--retry-batch": ("selective", "batched"),
+                 "--retry-idle": ("steady", "idle"), "--retry-faults": ("faults",)}[experiment]
         arms = [(policy, mode) for order in (modes, modes[::-1])
                 for policy in ("quiet", "stop4") for mode in order]
         assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
                                              build=build, delta=True, native=True, retained=True,
                                              directory=True, graph=True, reuse=True, snapshot=arm[1]),
-                     arms, graph=True, recovery=True, stress=stress, revert=experiment == "--selective")
+                     arms, graph=True, recovery=True, stress=stress, revert=experiment in ("--selective", "--retry-batch", "--retry-faults"))
         return
     if experiment == "--recovery":
         arms = [(policy, reuse) for order in (False, True)
@@ -803,7 +826,8 @@ def main(binary, probe, image, experiment=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] in ("--stress-editor", "--steady-editor", "--rollback-editor"):
+    if sys.argv[1] in ("--stress-editor", "--steady-editor", "--rollback-editor",
+                       "--batched-editor", "--faults-editor", "--idle-editor"):
         editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False, graph=True, recovery=True,
                snapshot=sys.argv[1][2:-7])
     elif sys.argv[1] == "--recovery-editor":

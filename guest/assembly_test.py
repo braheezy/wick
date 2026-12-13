@@ -1,6 +1,7 @@
 """Host-only workload checks. Run with python3 -B guest/assembly_test.py."""
 from pathlib import Path
 import tempfile
+import assembly_bench as assembly
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,41 @@ from assembly_bench import discarded_units, conflicts, edit, inject, expected_ma
 
 
 class AssemblyTests(unittest.TestCase):
+    def test_retry_batch_rejects_write_during_preparation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            edit(root, 0, graph=True)
+            assembly.epoch(root, 17)
+            read = assembly.read_input
+
+            def concurrent_read(path):
+                if path.name == "extra48.s":
+                    (root / "a.s").write_text("changed after packing")
+                    assembly.epoch(root, 19)
+                return read(path)
+
+            with patch.object(assembly, "read_input", concurrent_read):
+                with self.assertRaisesRegex(RuntimeError, "writer changed"):
+                    assembly.prepare_batch(root, 18)
+            self.assertFalse((root / ".retry").exists())
+            self.assertEqual((root / ".epoch").read_bytes(), bytes([19]))
+
+    def test_retry_batch_bound_and_missing_header(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            edit(root, 0, graph=True)
+            assembly.epoch(root, 17)
+            (root / "value.h").unlink()
+            (root / "b.s").rename(root / "moved.s")
+            key, size = assembly.prepare_batch(root, 18)
+            data = (root / ".retry").read_bytes()
+            self.assertEqual(data[:4], b"B1\x12\x01")
+            self.assertEqual(len(key), 32)
+            self.assertEqual(size, len(data))
+            for name in ("extra0.s", "extra1.s"):
+                (root / name).write_bytes(b"x" * 8192)
+            self.assertEqual(assembly.prepare_batch(root, 18), (b"", 0))
+
     def test_selective_retries_and_reverted_inputs(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

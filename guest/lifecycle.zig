@@ -128,6 +128,13 @@ fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !void {
         var report: assembler.Report = undefined;
         if (linux.read(job.child.out, &report, report.len) != report.len or report[0] != code)
             return error.BadAssemblyReport;
+        if (report[56] != 0) {
+            if (report[56] > 2) return error.BadAssemblyReport;
+            try log.writeStreamingAll(io, if (report[56] == 1)
+                "retry batch hit\n"
+            else
+                "retry batch fallback\n");
+        }
         const rebuilt = std.mem.readInt(u128, report[36..52], .little);
         if (report[1] == assembler.conflict) {
             if (!std.mem.allEqual(u8, report[3..35], 0)) return error.SpeculativeDigest;

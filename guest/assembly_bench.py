@@ -2,6 +2,8 @@
 import hashlib
 import os
 import re
+import stat
+import time
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -29,13 +31,76 @@ def conflicts(step):
     return 3 if step == 16 else int(step in HOOKS)
 
 
-def epoch(root, value):
+BATCH_MAX = 16 * 1024
+BATCH_FAULTS = {2: "missing", 5: "stale", 8: "malformed", 9: "corrupt"}
+
+
+def read_input(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 8192:
+            raise ValueError("invalid batch input")
+        data = os.read(fd, 8193)
+        if len(data) != info.st_size:
+            raise ValueError("short batch input")
+        return data
+    finally:
+        os.close(fd)
+
+
+def prepare_batch(root, version, fault=None):
+    # Only the single editor packs, inside its odd (uncommitted) epoch.
+    marker = bytes([version - 1])
+    if version % 2 or read_input(root / ".epoch") != marker:
+        raise RuntimeError("no active batch edit")
+    moved = not (root / "b.s").exists()
+    names = ["a.s", "moved.s" if moved else "b.s", "c.s", "value.h"]
+    names.extend(f"extra{i}.s" for i in range(EXTRA))
+    data = bytearray(b"B1")
+    data.extend((version, moved))
+    for name in names:
+        try:
+            source_bytes = read_input(root / name)
+        except FileNotFoundError:
+            if name != "value.h":
+                raise
+            source_bytes = b""
+        size = len(source_bytes)
+        if len(data) + 2 + size > BATCH_MAX:
+            data.clear()
+            break
+        data.extend(size.to_bytes(2, "little"))
+        data.extend(source_bytes)
+    if read_input(root / ".epoch") != marker:
+        raise RuntimeError("writer changed during batch preparation")
+    if not data:
+        # An empty commitment cannot authorize an older file left on disk.
+        return b"", 0
+    if fault == "stale":
+        data[2] -= 2
+    elif fault == "malformed":
+        data.pop()
+    digest = hashlib.sha256(data).digest()
+    if fault == "corrupt":
+        data[-1] ^= 1
+    path = root / ".retry"
+    if fault == "missing":
+        path.unlink(missing_ok=True)
+        return digest, 0
+    tmp = root / ".retry.next"
+    tmp.write_bytes(data)
+    tmp.replace(path)
+    return digest, len(data)
+
+
+def epoch(root, value, digest=b""):
     tmp = root / ".epoch.next"
-    tmp.write_bytes(bytes([value]))
+    tmp.write_bytes(bytes([value]) + digest)
     tmp.replace(root / ".epoch")
 
 
-def inject(root, step, attempt, revert=False):
+def inject(root, step, attempt, revert=False, batch=None):
     if not 0 <= attempt < conflicts(step):
         raise RuntimeError("unexpected concurrent edit")
     version = step * 8 + 2 * attempt
@@ -56,7 +121,14 @@ def inject(root, step, attempt, revert=False):
             value = 14 if revert and step == 16 and attempt == 2 else step + 30 + attempt
             f.write(source("a", value).encode())
             f.truncate()
+    if batch and attempt + 1 < 3:
+        start, cpu = time.monotonic_ns(), time.thread_time_ns()
+        fault = BATCH_FAULTS.get(step) if batch == "faults" else None
+        digest, size = prepare_batch(root, version + 2, fault)
+        epoch(root, version + 2, digest)
+        return size, time.monotonic_ns() - start, time.thread_time_ns() - cpu
     epoch(root, version + 2)
+    return 0, 0, 0
 
 
 def edit(root, step, graph=False, recovery=False, stress=False):

@@ -327,7 +327,9 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Concurrent edit validation](PLAN.md#7h-validate-source-snapshots-across-concurrent-edits) used a cooperating editor and a final version check. Four stress boots rejected all 44 injected conflicts, withheld results at the retry limit and recovered against clean builds. Without conflicts, validation added about 4.6% more filesystem requests and increased contended latency by 8.6%. Keep the experiment private. Ordinary host writers can bypass the version file.
 
-[Selective retry invalidation](PLAN.md#7i-bound-recompilation-after-a-rejected-snapshot) retains only untouched objects whose keys still match after a complete source rehash. In the controlled conflict schedule, discarded assembler invocations fell from 234 to 38 and mean verified latency fell by 64%. Exhaustion still forces a cold rebuild. Hashing accounts for about 78% of remaining source submissions. Measure batched input reads next, including host preparation cost.
+[Selective retry invalidation](PLAN.md#7i-bound-recompilation-after-a-rejected-snapshot) retains only untouched objects whose keys still match after a complete source rehash. In the controlled conflict schedule, discarded assembler invocations fell from 234 to 38 and mean verified latency fell by 64%. Exhaustion still forces a cold rebuild. Hashing accounts for about 78% of remaining source submissions.
+
+[Batched retry reads](PLAN.md#7j-batch-input-reads-for-full-retry-verification) reduced source submissions by 32% on the same conflict schedule. Verified latency fell by 5% quiet and 7% contended including about 24 ms of host preparation per schedule. All 16 invalid or missing batches fell back to full scans. The experiment depends on the cooperating editor and showed no conflict-free gain. Isolate the cost of polling during publication next.
 
 Potential design:
 

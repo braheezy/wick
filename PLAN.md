@@ -1839,3 +1839,37 @@ All 16 boots rejected 11 attempts each, exhausted once and verified 22 accepted 
 ### 7j. Batch input reads for full retry verification
 
 Compare the per-file retry scan with a bounded, generation-bound batch of source bytes for the same graph. Keep guest hashing of every input, the final version check and the 7i object rules. Account for host preparation, transfer bytes, guest memory and all additional copies. Exercise malformed, missing and stale batches and writes during preparation or consumption. Require identical accepted digests, retry limits and cold recovery. Measure quiet and contended end-to-end latency, CPU and requests including the cost of preparing the batch, and check the overhead on conflict-free builds.
+
+**Experiment.** Use the 7i graph and kernel setup. Compare per-file verification with batched reads on the same reversion schedule, exercise bad frames separately and run the guarded 7g schedule without conflicts. Both orders use the same observer and the same three-attempt limit.
+
+```sh
+for experiment in --retry-batch --retry-faults --retry-idle; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$experiment"
+done
+```
+
+**Private fixture protocol.** B enables batched retries with selective invalidation and C enables the same read path without injected writes. The cooperating editor prepares a frame under its odd version only when a retry remains. It checks the marker before and after collecting inputs, atomically replaces .retry and commits the even version with the SHA-256 of the frame in .epoch. A single-byte commit carries no batch. The guest binds the digest from the rejecting attempt to the next full scan. It retains the final version check, recomputes all 100 source hashes and checks each object key as in 7i. The assembler still reads live files. Version changes during key preparation or compilation invalidate the attempt.
+
+**Layout and limits.** A frame starts with ASCII B1, the even version and a one-byte b.s/moved.s selector. The 100 ordered slots are a.s, b.s or moved.s, c.s, value.h and extra0.s through extra95.s. Each has a little-endian 16-bit length followed by at most 8,192 bytes. Only value.h can be absent (length zero). The 16 KiB aggregate limit includes framing. Oversized graphs get no digest. Missing, stale, corrupt, truncated or malformed frames cannot supply keys and trigger the ordinary full scan. A bad commit record aborts the worker.
+
+**Copy and resource accounting.** The host opens one source at a time, reads it into a bounded Python bytes object, copies each payload into one bytearray and writes the frame to a disposable file. Host preparation time includes opens, stat checks, hashing, temporary files, renames and commit publication. Each stress run publishes ten frames totaling 47,244 bytes including 2,040 framing bytes, plus 320 digest bytes across ten commits. Physical FUSE traffic also includes version polling and metadata. The guest reads through the usual VirtioFS staging and guest kernel buffers into a 16,385-byte stack buffer including an oversize sentinel. The decoder hashes slices directly, then installs a complete candidate containing 3,200 hash bytes and a spelling flag. It retains no payload between attempts. The frame checksum adds one full pass on each side. The 1 MiB object cache and three-descriptor observer bound are unchanged.
+
+**Hardware results.** Two runs of `--retry-batch` gave four trials per row. Medians of warm totals include all 19 generations, rejected attempts and exhaustion. Verified latency is the median trial mean over 18 generations with results. The editor works inside the timed conflict window, so preparation is already included in latency. Detector CPU, editor preparation CPU and VM process CPU are separate. Times are milliseconds. Hash bytes count successful FUSE READ payloads in the hashing phase, including batch and marker reads that fall in that interval.
+
+| Schedule | Retry path | Source requests | Hash requests | Hash bytes | Prep wall | Prep CPU | Detector CPU | VM CPU | Verified |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Quiet | Per-file | 11,485.5 | 8,953.5 | 64,724 | 0 | 0 | 15.79 | 445.10 | 18.42 |
+| Quiet | Batch | 7,782.5 | 4,334.5 | 67,668.5 | 23.97 | 23.81 | 16.01 | 393.39 | 17.51 |
+| Early stop | Per-file | 11,459 | 8,939 | 64,724.5 | 0 | 0 | 15.97 | 468.33 | 18.98 |
+| Early stop | Batch | 7,803.5 | 4,392.5 | 65,151.5 | 23.71 | 23.60 | 15.89 | 412.77 | 17.64 |
+
+The eight batch boots used all 80 expected frames. Four additional fault boots rejected 16 frames (missing, stale with matching checksum, truncated with matching checksum and corrupted after hashing) and used the other 24. Every stress boot had 11 rejections, ten retries, 198 accepted assembler invocations and 38 discarded invocations. All 22 accepted reports per boot matched the reference including the 99-unit recovery after exhaustion. The host-only race test changed an already copied source and advanced the marker during collection. Publication stopped. Generation 16 changed a.s while the guest was deriving keys from each of two batches. Neither speculative report was accepted.
+
+**Conflict-free control.** A build check overlapped part of the first idle rotation, so these numbers use a separate eight-boot rotation with two trials per row. No batch was prepared or consumed. Hashing read 15,041 bytes in every trial. Quiet per-file versus batch-enabled measured 2,947 versus 2,943.5 requests, 160.54 versus 162.31 ms VM CPU and 7.67 versus 7.82 ms verified latency. Early stop measured 2,920.5 versus 2,923 requests, 203.61 versus 213.89 ms VM CPU and 9.09 versus 9.54 ms verified latency. The sample is too small to resolve the cause of those differences.
+
+**Decision.** Batched retries cut source submissions by about 32% and median verified latency by 5% quiet and 7% contended. The contended pair with 38.57 and 33.16 ms trial means is included. Preparation spent about 24 ms of additional editor CPU per schedule. The guest still polls the marker during preparation. Keep this experimental and limited to cooperating writers. The checksum binds a frame to an editor commit but cannot detect an unrelated writer bypassing that editor.
+
+### 7k. Measure and reduce polling during retry preparation
+
+Separate marker probes and their payloads from source requests during the deterministic edit barriers. Compare the 7j polling control with a bounded wait that avoids repeated filesystem work during slow publication. Include immediate, delayed and abandoned edits, cancellation and teardown under contention. Preserve the final version read, fallback rules, exact rebuild sets and cold recovery. Account for CPU across editor, detector and VM, plus verified latency and tail delays. Keep harness synchronization costs separate from conclusions about normal filesystem operations.

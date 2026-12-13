@@ -79,7 +79,8 @@ fn dirtyMask(previous: ?u8, step: u8, notice: *const Key) u8 {
 
 // Worker pipe record: token, status, attempts, SHA-256, source mask,
 // then a little-endian bitmap in object digest order and verified byte count.
-pub const Report = [56]u8;
+// Last byte records ordinary scan, batch hit or fallback.
+pub const Report = [57]u8;
 const extra_count = @bitSizeOf(u96);
 const unit_count = outputs.len + extra_count;
 
@@ -136,12 +137,19 @@ pub const conflict = 2;
 pub const hash_hook = 1;
 pub const asm_hook = 2;
 
-fn epoch(io: Io) !u8 {
+const Commit = struct {
+    version: u8,
+    batch: ?Key = null,
+};
+
+fn epoch(io: Io) !Commit {
     const file = try Io.Dir.cwd().openFile(io, "/src/.epoch", .{ .follow_symlinks = false });
     defer file.close(io);
-    var bytes: [2]u8 = undefined;
-    if (try file.readPositionalAll(io, &bytes, 0) != 1) return error.InvalidEpoch;
-    return bytes[0];
+    var bytes: [34]u8 = undefined;
+    const len = try file.readPositionalAll(io, &bytes, 0);
+    if (len == 1) return .{ .version = bytes[0] };
+    if (len != 33 or bytes[0] & 1 != 0) return error.InvalidEpoch;
+    return .{ .version = bytes[0], .batch = bytes[1..33].* };
 }
 
 fn stable(start: u8, end: u8) bool {
@@ -152,12 +160,56 @@ fn inject(io: Io, hook: u8, start: u8) !void {
     try boundary(hook);
     // Wait for the deterministic mid-pass edit, independent of the final check.
     for (0..1024) |_| {
-        if (try epoch(io) == start + 2) return;
+        if ((try epoch(io)).version == start + 2) return;
     }
     return error.EditorTimeout;
 }
 
+// Private 7j fixture. Fixed slots a, b/moved, c, header, extra0..95.
+// Each little-endian length precedes the bytes. Only the header may be absent.
+const batch_max = 16 * 1024;
+
+fn decodeBatch(bytes: []const u8, version: u8, expected: Key) !Sources {
+    if (bytes.len < 4 or bytes.len > batch_max) return error.BadBatch;
+    if (!std.mem.eql(u8, bytes[0..2], "B1") or bytes[2] != version or
+        version & 1 != 0 or bytes[3] > 1) return error.BadBatch;
+    var digest_batch: Key = undefined;
+    Hash.hash(bytes, &digest_batch, .{});
+    if (!std.mem.eql(u8, &expected, &digest_batch)) return error.BadBatch;
+    var sources = Sources{ .moved = bytes[3] == 1 };
+    var rest = bytes[4..];
+    for (0..unit_count + 1) |slot| {
+        if (rest.len < 2) return error.BadBatch;
+        const len = std.mem.readInt(u16, rest[0..2], .little);
+        rest = rest[2..];
+        if (len > 8192 or len > rest.len or (len == 0 and slot != 3))
+            return error.BadBatch;
+        const key = if (slot < 4) &sources.hashes[slot] else &sources.extra[slot - 4];
+        if (len == 0) {
+            key.* = @splat(0);
+        } else {
+            Hash.hash(rest[0..len], key, .{});
+        }
+        rest = rest[len..];
+    }
+    if (rest.len != 0) return error.BadBatch;
+    return sources;
+}
+
+fn readBatch(io: Io, version: u8, expected: ?Key) !?Sources {
+    const key = expected orelse return null;
+    const file = Io.Dir.cwd().openFile(io, "/src/.retry", .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.FileNotFound) return null;
+        return err;
+    };
+    defer file.close(io);
+    var bytes: [batch_max + 1]u8 = undefined;
+    const len = try file.readPositionalAll(io, &bytes, 0);
+    return decodeBatch(bytes[0..len], version, key) catch return null;
+}
+
 pub const Cache = struct {
+    batch_enabled: bool = false,
     guarded: bool = false,
     stress: bool = false,
     selective: bool = false,
@@ -242,21 +294,28 @@ pub const Cache = struct {
         const step = code - '@';
         if (step == 0) {
             const valid = std.mem.allEqual(u8, notice[1..], 0);
-            self.selective = valid and notice[0] == 'U';
+            self.batch_enabled = valid and (notice[0] == 'B' or notice[0] == 'C');
+            self.selective = valid and (notice[0] == 'U' or notice[0] == 'B');
             self.stress = self.selective or (valid and notice[0] == 'T');
-            self.guarded = self.stress or (valid and notice[0] == 'S');
+            self.guarded = self.stress or self.batch_enabled or (valid and notice[0] == 'S');
             self.reuse_after_failure = self.guarded or (valid and notice[0] == 'R');
             self.graph = self.reuse_after_failure or notice[0] == 'G';
         }
         self.start = step * 8;
+        var batch_key: ?Key = null;
         for (0..attempts_max) |attempt| {
             self.hook = if (self.stress and (attempt == 0 or step == 16)) switch (step) {
                 2, 9, 12, 14, 16 => hash_hook,
                 5, 8, 13, 20 => asm_hook,
                 else => 0,
             } else 0;
-            var report = try self.buildAttempt(io, code, notice, full);
-            const end = if (self.guarded) try epoch(io) else self.start;
+            const retry_batch = self.batch_enabled and attempt != 0;
+            const batch = if (retry_batch) try readBatch(io, self.start, batch_key) else null;
+            if (batch) |sources| self.sources = sources;
+            var report = try self.buildAttempt(io, code, notice, full, batch != null);
+            if (retry_batch) report[56] = if (batch != null) 1 else 2;
+            const commit = if (self.guarded) try epoch(io) else Commit{ .version = self.start };
+            const end = commit.version;
             if (stable(self.start, end)) {
                 if (report[1] == 0 or self.reuse_after_failure) self.previous = step;
                 return sendReport(&report);
@@ -268,6 +327,7 @@ pub const Cache = struct {
             if (attempt + 1 == attempts_max) return;
             if (end <= self.start or end / 8 != step or end & 1 != 0) return error.InvalidEpoch;
             self.start = end;
+            batch_key = commit.batch;
         }
         unreachable;
     }
@@ -293,7 +353,14 @@ pub const Cache = struct {
         if (linux.write(1, report, report.len) != report.len) return error.Report;
     }
 
-    fn buildAttempt(self: *Cache, io: Io, code: u8, notice: *const Key, full: bool) !Report {
+    fn buildAttempt(
+        self: *Cache,
+        io: Io,
+        code: u8,
+        notice: *const Key,
+        full: bool,
+        batched: bool,
+    ) !Report {
         const step = code - '@';
         const previous = if (full) null else self.previous;
         const mask = if (self.graph)
@@ -301,8 +368,14 @@ pub const Cache = struct {
         else
             dirtyMask(previous, step, notice);
         self.previous = null;
-        try self.sources.refresh(io, mask);
-        const changed = if (mask == all)
+        if (batched) {
+            std.debug.assert(mask == all and self.graph);
+        } else {
+            try self.sources.refresh(io, mask);
+        }
+        const changed: u96 = if (batched)
+            0
+        else if (mask == all)
             std.math.maxInt(u96)
         else
             std.mem.readInt(u96, notice[4..16], .little);
@@ -394,4 +467,36 @@ test "rejection removes overwritten keys across retries and exhaustion clears al
     cache.selective = false;
     cache.reject(0, false);
     try std.testing.expect(cache.keys[1] == null);
+}
+
+fn fixtureDigest(bytes: []const u8) Key {
+    var key: Key = undefined;
+    Hash.hash(bytes, &key, .{});
+    return key;
+}
+
+test "retry batches bind the epoch, spelling, every slot and exact frame length" {
+    var frame: [304]u8 = undefined;
+    frame[0..4].* = "B1\x12\x01".*;
+    for (0..3) |i| frame[4 + i * 3 ..][0..3].* = "\x01\x00a".*;
+    frame[13..15].* = .{ 0, 0 };
+    for (0..96) |i| frame[15 + i * 3 ..][0..3].* = "\x01\x00b".*;
+    frame[303] = '!';
+    const bytes = frame[0 .. frame.len - 1];
+    const key = fixtureDigest(bytes);
+    const inputs = try decodeBatch(bytes, 18, key);
+    try std.testing.expect(inputs.moved);
+    try std.testing.expectEqual(fixtureDigest("a"), inputs.hashes[2]);
+    try std.testing.expectEqual(@as(Key, @splat(0)), inputs.hashes[3]);
+    try std.testing.expectEqual(fixtureDigest("b"), inputs.extra[95]);
+    try std.testing.expectError(error.BadBatch, decodeBatch(bytes, 20, key));
+    try std.testing.expectError(error.BadBatch, decodeBatch(&frame, 18, fixtureDigest(&frame)));
+    const short = bytes[0 .. bytes.len - 1];
+    try std.testing.expectError(error.BadBatch, decodeBatch(short, 18, fixtureDigest(short)));
+    frame[6] = 'x';
+    try std.testing.expectError(error.BadBatch, decodeBatch(bytes, 18, key));
+    frame[4] = 0;
+    try std.testing.expectError(error.BadBatch, decodeBatch(bytes, 18, fixtureDigest(bytes)));
+    frame[5] = 0xff;
+    try std.testing.expectError(error.BadBatch, decodeBatch(bytes, 18, fixtureDigest(bytes)));
 }
