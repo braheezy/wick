@@ -125,7 +125,9 @@ pub fn main(init: std.process.Init) !void {
         }
         try bootOnce(init.io, image, &.{}, 0, root, trial);
         if (@import("options").tree and !@import("options").tree_watch and !wick_enabled) {
-            root.?.report(treeVisits());
+            if (@import("options").incremental) {
+                root.?.reportVisibility();
+            } else root.?.report(treeVisits());
         }
         return;
     }
@@ -519,6 +521,8 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                     if (!wick_enabled and !devices.fs.did_read) return error.MissingFixtureRead;
                     if (wick_enabled and (cache_enabled or !@import("options").replay or @import("options").fail_start)) {
                         std.log.info("Wick filesystem submissions={d}", .{vm.fs.?.submissions});
+                    } else if (@import("options").incremental) {
+                        std.log.info("cycle submissions={d}", .{vm.fs.?.submissions});
                     } else if (@import("options").tree_watch) {
                         std.log.info("VirtioFS live edits verified", .{});
                     } else if (@import("options").tree) {
@@ -687,6 +691,13 @@ const Console = struct {
                 }
             }
             if (byte == '\r' and self.line_len < self.line.len) return;
+            if (@import("options").incremental and std.mem.indexOf(u8, line, "cycle ") != null) {
+                const cpu = std.Io.Clock.cpu_process.now(io);
+                const now = std.Io.Clock.awake.now(io);
+                std.log.info("cycle_cpu_ns={d} wall_ns={d} requests={d}", .{
+                    cpu.nanoseconds, now.nanoseconds, self.vm.fs.?.submissions,
+                });
+            }
             try std.Io.File.stdout().writeStreamingAll(io, line);
             self.line_len = 0;
         }

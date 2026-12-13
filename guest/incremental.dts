@@ -1,0 +1,9 @@
+/include/ "platform.dts"
+
+/ {
+    chosen {
+        // Linux v6.8 kernel/printk/printk.c, devkmsg_write. Only this
+        // disposable benchmark needs more than ten progress lines per boot.
+        bootargs = "console=ttyS0,115200 earlycon=uart8250,mmio,0x09000000 rdinit=/init printk.devkmsg=on";
+    };
+};

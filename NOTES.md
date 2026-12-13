@@ -311,6 +311,8 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Fresh path lookups](PLAN.md#6k-reduce-the-cost-of-fresh-path-lookups) keep the root-relative confined open and identity check. With zero name validity, the Wick stream fixture uses plain READDIR to avoid speculative opens and their FORGET traffic. A lookup starts a bounded worker polling window for the following file operations. The vCPU still owns queue publication. General exports stay parked. Retain the parked control for CPU-sensitive workloads and compare intermittent builds before expanding the policy.
 
+[Intermittent builds](PLAN.md#6l-compare-realistic-edit-and-build-cycles-against-a-guest-local-tree) favor bounded polling after every request for the measured Wick configuration. On two six-round runs this reduced p95 relative to parking and lookup bursts at the cost of higher active CPU than parking. A one-file change still read all 104 inputs and took roughly 22 times as long as a guest-local rebuild on the synthetic leaf workload. The next experiment should reduce crossings per edit while retaining a verified fallback for missed changes.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

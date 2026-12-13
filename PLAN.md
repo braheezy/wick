@@ -951,3 +951,45 @@ The large workload kept all 32,000 warm demand opens and eliminated 16,640 specu
 ### 6l. Compare realistic edit and build cycles against a guest-local tree
 
 Measure repeated small edits followed by dependency discovery and incremental work on identical shared and guest-local source trees. Include an idle interval, a competing reader and a larger changed file. Compare parked, continuous post-request polling and lookup bursts at equal cache settings. Report latency distributions, CPU during idle and active phases, file operations and bytes transferred. Verify outputs and cache keys against a clean rebuild before selecting a default for intermittent work.
+
+**Implemented.** Run the following with the disposable kernel and matching guest module from 5h. The driver creates its own temporary exports and requires no Wick seed. Each round rotates three policies on one signed probe. The benchmark-only device tree enables progress messages beyond the kernel's default userspace log rate limit (Linux v6.8 `kernel/printk/printk.c`).
+
+```sh
+zig build incremental-bench -Doptimize=ReleaseSafe -Dincremental=true \
+  -Dfs-module="$MODULE" -Dbulk-rounds=6 -- "$IMAGE"
+```
+
+Each guest builds identical eight-package trees on initramfs and read-only VirtioFS. Each one-byte manifest names an earlier package or a root. A BLAKE3 key covers the manifest, parent key and twelve fixed-length inputs. A miss builds a byte-frequency table including the parent's output. Cached tables live in guest memory. This fixture models dependency discovery and invalidation without invoking a compiler. It deliberately rereads all inputs for content keys.
+
+After warming both caches, the driver performs four passes. Each pass edits a 128-byte leaf, edits the root, edits the root again with a concurrent uncached reader, then replaces an entire 64 KiB leaf. The host atomically replaces a single input and signals completion through an already open marker outside the packages. Mount order alternates by pass. Each leaf must rebuild one package and each root all eight. Both caches must match a clean guest-local rebuild on every key and all 256 counters per package after each pair. The concurrent reader must independently agree. Pure tests also cover partial fan-out, cache corruption, invalid dependencies and short or long manifests.
+
+**Measurement boundaries.** Guest latency starts after the edit handshake and ends at foreground build completion. It includes thread creation when competing. Active process CPU includes both readers through join, their comparison and progress signaling. Idle CPU covers the following 50 ms sleep including marker overhead. Host CPU clocks and VirtioFS submission counts are sampled on the vCPU at serial markers. Host editing, clean verification and initial warmup are outside those intervals. Counts may include trailing asynchronous releases. Each reader opens 104 files and consumes 77,704 payload bytes, including the manifests. With competition these figures double. Wire headers and reads to check EOF are excluded from payload bytes. The driver also prints per-boot backend counters including synchronization reads.
+
+**Apple Silicon results.** Six ReleaseSafe rounds, 18 disposable boots and 576 timed foreground builds. Every shared row has 24 samples. Local rows pool 72 samples across the same boots. All shared runs use plain directories, zero name validity and 1 ms attribute validity. Continuous polls up to 2,048 iterations after each request. Burst applies the same cap within the 6k lookup window. Neither polls indefinitely. P95 is nearest rank. CPU and requests are medians per interval.
+
+| Edit | Policy | Median ms | P95 ms | Active CPU ms | Idle CPU ms | Requests |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Leaf | Local | 0.50 | 0.57 | 0.54 | 0.116 | 0 |
+| Leaf | Parked | 15.17 | 28.98 | 16.80 | 0.189 | 839 |
+| Leaf | Continuous | 11.48 | 14.37 | 19.35 | 0.196 | 837 |
+| Leaf | Burst | 10.97 | 35.30 | 18.48 | 0.183 | 837 |
+| Root | Local | 0.60 | 0.71 | 0.63 | 0.114 | 0 |
+| Root | Parked | 15.02 | 28.50 | 16.67 | 0.169 | 839 |
+| Root | Continuous | 11.61 | 16.86 | 19.67 | 0.199 | 837 |
+| Root | Burst | 12.15 | 28.43 | 19.12 | 0.172 | 838 |
+| Competing | Local | 0.78 | 1.58 | 1.51 | 0.162 | 0 |
+| Competing | Parked | 22.53 | 43.48 | 29.27 | 0.178 | 1385.5 |
+| Competing | Continuous | 16.95 | 21.94 | 30.05 | 0.166 | 1402.5 |
+| Competing | Burst | 17.95 | 40.26 | 30.99 | 0.158 | 1404 |
+| Large | Local | 0.61 | 0.71 | 0.65 | 0.147 | 0 |
+| Large | Parked | 16.19 | 27.07 | 17.60 | 0.192 | 839.5 |
+| Large | Continuous | 11.64 | 14.67 | 19.42 | 0.231 | 837 |
+| Large | Burst | 11.61 | 30.77 | 19.21 | 0.199 | 837.5 |
+
+**Repeat and decision.** A second six-round run on the same binary verified another 576 timed builds. For leaf, root, competing and large edits respectively, continuous p95 was 12.65, 13.79, 19.19 and 14.83 ms. Burst p95 was 18.36, 23.88, 35.55 and 27.51 ms. The continuous policy had the lowest shared p95 in every case in both runs. The small samples establish a direction for this fixture, with no tail guarantee. It also used more active CPU than parking. Idle CPU was small relative to 50 ms in all modes and includes UART overhead. No energy result is implied.
+
+Default to the bounded 2,048 polls after every request for `-Dwick-intermittent=true -Dtree-attrs=true` with plain directories and zero name TTL. Explicit `-Dtree-spin=0` still parks. The general export and 6k streaming defaults remain unchanged. These timings cover synthetic incremental work on a single vCPU. They exclude editor latency and real compilation. Even with polling, a shared leaf build took about 22 times as long as local. One changed leaf still forced opening all 104 files.
+
+### 6m. Avoid full source rereads for a single edit
+
+Prototype a bounded change journal for the controlled edit fixture. Stage a guest-local copy from the confined read-only export, transfer only changed inputs on warm cycles and invalidate downstream package keys. Compare against direct VirtioFS and local controls, accounting for initial sync, resident memory, transferred bytes, idle and active CPU, median and tail latency. Detect missing or out-of-order generations, directory replacement and journal overflow. Rescan before acknowledging a build when completeness is uncertain. Verify every result against a clean rebuild, including a change during sync and teardown with work pending. Keep the explicit fixture journal separate from any future macOS watcher guarantee.

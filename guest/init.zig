@@ -203,6 +203,12 @@ fn checkTree() !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const log = try std.Io.Dir.cwd().openFile(io, "/dev/kmsg", .{ .mode = .write_only });
     defer log.close(io);
+    if (@import("options").incremental) {
+        if (linux.mount("wisp", "/mnt", "virtiofs", 1, 0) != 0) return error.MountFailed;
+        try @import("incremental.zig").run(io, log);
+        if (linux.umount2("/mnt", 0) != 0) return error.UnmountFailed;
+        return;
+    }
     const watch = @import("options").tree_watch;
     const parallel = @import("options").tree_parallel;
     if (!watch and !parallel) {

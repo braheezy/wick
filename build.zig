@@ -230,9 +230,13 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "cache", seed != null);
     options.addOption(bool, "block", block);
     const root = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory");
-    const fs = (b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false) or root != null or seed != null;
-    const tree = b.option(bool, "tree", "Run the developer tree workload") orelse false;
-    if (tree and root == null) {
+    const incremental = b.option(bool, "incremental", "Enable the edit/build benchmark") orelse false;
+    options.addOption(bool, "incremental", incremental);
+    const mount_fs = b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false;
+    const fs = incremental or mount_fs or root != null or seed != null;
+    const walk_tree = b.option(bool, "tree", "Run the developer tree workload") orelse false;
+    const tree = incremental or walk_tree;
+    if (tree and root == null and !incremental) {
         linux_smoke.dependOn(&b.addFail("Pass -Dfs-root pointing to a tree-host fixture").step);
     }
     const attrs = b.option(bool, "tree-attrs", "Trial 1 ms attribute validity during tree walks");
@@ -253,7 +257,11 @@ pub fn build(b: *std.Build) void {
     const filter = b.option(bool, "tree-filter", "Check cached paths before speculative opens under pressure") orelse plus;
     if (filter and !plus) linux_smoke.dependOn(&b.addFail("tree-filter requires tree-plus").step);
     const handoff = b.option(bool, "tree-handoff", "Measure VirtioFS handoff by opcode") orelse false;
-    const spin = b.option(u12, "tree-spin", "Worker polling iterations after wake (0..4095)") orelse 0;
+    const intermittent = b.option(bool, "wick-intermittent", "Pause 50 ms between walks") orelse false;
+    // The 6l comparison covers only fresh names with short-lived attributes.
+    const poll_after_request = intermittent and !entries and !plus and (attrs orelse false);
+    const spin = b.option(u12, "tree-spin", "Worker polling iterations after wake (0..4095)") orelse
+        @as(u12, if (poll_after_request) 2048 else 0);
     if ((handoff or spin != 0) and !tree) linux_smoke.dependOn(&b.addFail("worker trials require tree").step);
     options.addOption(bool, "tree_handoff", handoff);
     options.addOption(u12, "tree_spin", spin);
@@ -269,7 +277,6 @@ pub fn build(b: *std.Build) void {
     if (fail_start and (!replay or !tree or watch)) linux_smoke.dependOn(&b.addFail("wick-fail-start requires wick-replay and a timed tree").step);
     if (network and fail_start) linux_smoke.dependOn(&b.addFail("wick-net requires a successful cache start").step);
     options.addOption(bool, "fail_start", fail_start);
-    const intermittent = b.option(bool, "wick-intermittent", "Wait 50 ms between container tree walks") orelse false;
     if ((wick or replay) and fs and (!tree or parallel)) linux_smoke.dependOn(&b.addFail("Wick exports require a serial tree").step);
     if (intermittent and (!(wick or replay) or !tree or watch)) linux_smoke.dependOn(&b.addFail("wick-intermittent requires a timed Wick tree").step);
     if (seed != null and (!replay or !tree or intermittent or parallel or profile)) {
@@ -280,9 +287,9 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "tree_plus", plus);
     options.addOption(bool, "tree_entries", entries);
     options.addOption(bool, "tree_watch", watch);
-    options.addOption(bool, "tree_attrs", tree and (attrs orelse false));
+    options.addOption(bool, "tree_attrs", tree and (attrs orelse incremental));
     options.addOption(bool, "tree", tree);
-    options.addOption(bool, "host_fs", root != null or seed != null);
+    options.addOption(bool, "host_fs", incremental or root != null or seed != null);
     options.addOption(bool, "fs", fs);
     const init = b.addExecutable(.{
         .name = "init",
@@ -344,7 +351,8 @@ pub fn build(b: *std.Build) void {
 
     const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
     const dtb = dtc.addOutputFileArg("wisp.dtb");
-    dtc.addFileArg(b.path("guest/platform.dts"));
+    dtc.addFileArg(b.path(if (incremental) "guest/incremental.dts" else "guest/platform.dts"));
+    if (incremental) dtc.addFileInput(b.path("guest/platform.dts"));
     const ring_dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
     const ring_dtb = ring_dtc.addOutputFileArg("ring.dtb");
     ring_dtc.addFileArg(b.path("guest/ring.dts"));
@@ -493,6 +501,22 @@ pub fn build(b: *std.Build) void {
         edits.dependOn(&b.addFail(msg).step);
         schedule.dependOn(&b.addFail(msg).step);
         schedule_timing.dependOn(&b.addFail(msg).step);
+    }
+
+    const cycles = b.step("incremental-bench", "Compare local and shared incremental builds");
+    if (incremental and groups == 8 and !wick and !replay and !block and !parallel and
+        !watch and !plus and !entries and !profile and !handoff and (attrs orelse true) and
+        root == null and !network and !recovery and !idle and pins == 0)
+    {
+        const compare = b.addSystemCommand(&.{ "python3", "-B" });
+        compare.addFileArg(b.path("guest/incremental_bench.py"));
+        compare.addFileArg(signed_linux);
+        compare.addArg(b.fmt("{d}", .{rounds}));
+        compare.addPassthruArgs();
+        compare.stdio = .inherit;
+        cycles.dependOn(&compare.step);
+    } else {
+        cycles.dependOn(&b.addFail("Use -Dincremental=true with default tree and VM settings").step);
     }
 
     const lookup_bench = b.step("lookup-bench", "Compare fresh path lookup policies");

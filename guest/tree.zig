@@ -243,3 +243,7 @@ fn parallelPeer(path: []const u8, result: *anyerror!void) void {
 fn repeated(io: Io, path: []const u8) !void {
     for (0..rounds + 1) |_| try walk(io, path);
 }
+
+test {
+    _ = @import("incremental.zig");
+}
