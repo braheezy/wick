@@ -2,6 +2,7 @@ const std = @import("std");
 const wisp = @import("wisp");
 const config = @import("config");
 const Vm = wisp.Vm;
+const boots = @import("host").boots;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
@@ -10,12 +11,17 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != (if (config.disk) 3 else 2)) return error.ExpectedKernelAndConfiguredDisk;
     const layout = try Vm.boot.calculate(config.ram_mib);
     const images: Vm.Images = .{
+        .cpu_count = config.cpus,
         .ram_mib = config.ram_mib,
         .kernel = try std.Io.Dir.cwd().readFileAlloc(io, args[1], allocator, .limited(layout.dtb_offset)),
         .dtb = @embedFile("dtb"),
         .initramfs = @embedFile("initramfs"),
     };
-    if (config.recovery) try @import("recovery").verify(io, images);
+    if (config.recovery) {
+        const recovery = @import("recovery");
+        try recovery.verify(io, images);
+        if (config.disk) try recovery.verifyLinuxStop(io, images);
+    }
     if (config.disk) {
         const file = try std.Io.Dir.cwd().createFile(io, args[2], .{
             .read = true,
@@ -25,13 +31,14 @@ pub fn main(init: std.process.Init) !void {
         defer file.close(io);
         try file.setLength(io, 4 * 1024 * 1024);
         try boot(io, images, file, "WISP_WROTE");
-        try boot(io, images, file, "WISP_RESTORED");
+        for (1..boots) |_| try boot(io, images, file, "WISP_RESTORED");
     } else {
-        for (0..2) |_| try boot(io, images, null, "WISP_READY");
+        for (0..boots) |_| try boot(io, images, null, "WISP_READY");
     }
 }
 
 fn boot(io: std.Io, images: Vm.Images, file: ?std.Io.File, expected: []const u8) !void {
+    const start = std.Io.Clock.awake.now(io);
     const vm = try Vm.init(std.heap.page_allocator, images);
     var disk: ?wisp.FileDisk = null;
     const result = run(io, vm, file, &disk, expected);
@@ -45,7 +52,22 @@ fn boot(io: std.Io, images: Vm.Images, file: ?std.Io.File, expected: []const u8)
     try stopped;
     try result;
     if (std.mem.eql(u8, expected, "WISP_WROTE") and flushes == 0) return error.MissingFlush;
-    std.log.info("{s} powered off and released {d} MiB", .{ expected, images.ram_mib });
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(io));
+    std.log.info("{s} cpus={d} ram_mib={d} lifecycle_ms={d}", .{
+        expected, images.cpu_count, images.ram_mib, elapsed.toMilliseconds(),
+    });
+    if (boots > 2) try reportMemory();
+}
+
+// macOS 27.2 SDK mach/task_info.h. Sample after teardown, in the same
+// process, so repeated boots expose accumulated mappings or resident RAM.
+fn reportMemory() !void {
+    const c = std.c;
+    var info: c.mach_task_basic_info = undefined;
+    var count = c.MACH.TASK.BASIC.INFO_COUNT;
+    const status = c.task_info(c.mach_task_self(), c.MACH.TASK.BASIC.INFO, @ptrCast(&info), &count);
+    if (status != 0 or count != c.MACH.TASK.BASIC.INFO_COUNT) return error.TaskInfo;
+    std.log.info("resident_bytes={d} virtual_bytes={d}", .{ info.resident_size, info.virtual_size });
 }
 
 fn run(io: std.Io, vm: *Vm, file: ?std.Io.File, disk: *?wisp.FileDisk, expected: []const u8) !void {

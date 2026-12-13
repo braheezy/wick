@@ -3,6 +3,12 @@
 // Boot protocol: Linux v6.8 Documentation/arch/arm64/booting.rst.
 // Addresses and IRQ assignments match guest/platform.dts.
 const Vm = @This();
+const vcpu = @import("cpu.zig");
+const Trap = vcpu.Trap;
+const check = vcpu.check;
+const wake = vcpu.wake;
+pub const Access = vcpu.Access;
+const Secondary = @import("Secondary.zig");
 const std = @import("std");
 const hvf = @import("hvf");
 const linux = @import("../linux_image.zig");
@@ -21,6 +27,7 @@ const permissions = hvf.HV_MEMORY_READ | hvf.HV_MEMORY_WRITE | hvf.HV_MEMORY_EXE
 /// Supply an uncompressed ARM64 Image, a DTB matching this board and
 /// an initramfs. Wisp checks placement. The caller owns DTB contents.
 pub const Images = struct {
+    cpu_count: u8 = 1,
     ram_mib: usize = boot.default_mib,
     kernel: []const u8,
     dtb: []const u8,
@@ -33,14 +40,6 @@ pub const Devices = struct {
     handoff: ?*FsWorker.Handoff = null,
     spin_limit: u12 = 0,
     lookup_bursts: bool = false,
-};
-
-/// A null write denotes a load. The caller handles the selected width
-/// and must call complete exactly once before resuming execution.
-pub const Access = struct {
-    address: u64,
-    width_bytes: u8,
-    write: ?u64,
 };
 
 pub const Exit = union(enum) { progress, power_off, mmio: Access };
@@ -57,7 +56,11 @@ mapped: bool = false,
 stop_requested: std.atomic.Value(bool) = .init(false),
 cpu: ?hvf.hv_vcpu_t = null,
 info: [*c]hvf.hv_vcpu_exit_t = null,
-read_reg: ?u5 = null,
+secondaries: [boot.max_cpus - 1]Secondary = undefined,
+secondary_count: u8 = 0,
+cpu_count: u8,
+mmio_cpu: ?*Secondary = null,
+mmio_trap: Trap = undefined,
 owner: std.Thread.Id,
 
 /// Copies the guest images. The allocator owns runtime and worker metadata
@@ -65,6 +68,7 @@ owner: std.Thread.Id,
 /// Keep lifecycle calls on this thread until deinit. Other threads may
 /// borrow interrupt and requestStop only while the vCPU is alive.
 pub fn init(allocator: std.mem.Allocator, images: Images) !*Vm {
+    if (images.cpu_count == 0 or images.cpu_count > boot.max_cpus) return error.InvalidCpuCount;
     const memory = try boot.calculate(images.ram_mib);
     const layout = try linux.layout(images.kernel, memory.dtb_offset);
     if (images.dtb.len == 0 or images.dtb.len > boot.region_bytes)
@@ -79,6 +83,7 @@ pub fn init(allocator: std.mem.Allocator, images: Images) !*Vm {
     const ptr: [*]u8 = @ptrCast(mapping orelse return error.NullHostMapping);
     self.* = .{
         .ram = ptr[0..memory.ram_bytes],
+        .cpu_count = images.cpu_count,
         .dtb_address = ram_base + memory.dtb_offset,
         .allocator = allocator,
         .entry = ram_base + layout.offset,
@@ -108,18 +113,18 @@ fn setup(self: *Vm, io: std.Io, devices: Devices) !void {
     self.created = true;
     try check("hv_vm_map", hvf.hv_vm_map(self.ram.ptr, ram_base, self.ram.len, permissions));
     self.mapped = true;
-    try createGic();
+    try createGic(self.cpu_count);
     var id: hvf.hv_vcpu_t = 0;
     try check("hv_vcpu_create", hvf.hv_vcpu_create(&id, &self.info, null));
     self.cpu = id;
-    if (self.info == null) return error.MissingVcpuExitInfo;
-    try check("MPIDR_EL1", hvf.hv_vcpu_set_sys_reg(id, hvf.HV_SYS_REG_MPIDR_EL1, 1 << 31));
-    try set(id, hvf.HV_REG_CPSR, 0x3c5);
-    try set(id, hvf.HV_REG_PC, self.entry);
-    try set(id, hvf.HV_REG_X0, self.dtb_address);
-    try set(id, hvf.HV_REG_X1, 0);
-    try set(id, hvf.HV_REG_X2, 0);
-    try set(id, hvf.HV_REG_X3, 0);
+    try vcpu.configureCpu(id, self.info, 0);
+    try vcpu.bootCpu(id, self.entry, self.dtb_address);
+    for (1..self.cpu_count) |index| {
+        const cpu = &self.secondaries[index - 1];
+        cpu.* = .{ .io = io, .primary = id, .index = @intCast(index) };
+        self.secondary_count += 1;
+        try cpu.create();
+    }
     if (devices.block) |device| {
         try self.validateRam(device.transport.ram, device.transport.ram_base);
         const worker = try self.allocator.create(BlockWorker);
@@ -154,7 +159,13 @@ fn validateRam(self: *Vm, bytes: []u8, base: u64) !void {
         return error.DeviceRamMismatch;
 }
 
-fn createGic() !void {
+fn createGic(count: u8) !void {
+    var limit: u32 = 0;
+    var bytes: usize = 0;
+    try check("maximum CPUs", hvf.hv_vm_get_max_vcpu_count(&limit));
+    try check("GIC capacity", hvf.hv_gic_get_redistributor_region_size(&bytes));
+    if (count > limit or bytes < @as(usize, count) * boot.redistributor_bytes)
+        return error.InsufficientCpuCapacity;
     const gic = hvf.hv_gic_config_create() orelse return error.GicConfigurationFailed;
     defer hvf.os_release(gic);
     try check("GIC distributor", hvf.hv_gic_config_set_distributor_base(gic, 0x0800_0000));
@@ -177,19 +188,18 @@ pub fn requestStop(self: *Vm) void {
     self.interrupt();
 }
 
-fn wake(id: u64) void {
-    var target: hvf.hv_vcpu_t = id;
-    check("hv_vcpus_exit", hvf.hv_vcpus_exit(&target, 1)) catch |failure| {
-        std.log.err("worker wake failed: {s}", .{@errorName(failure)});
-    };
-}
-
 /// Join every worker before destroying its wake target. Preserve the RAM
 /// mapping on failure until HVF confirms VM destruction. Safe to retry.
 pub fn stop(self: *Vm) !void {
     self.assertOwner();
     self.state = .stopped;
     var failure: ?anyerror = null;
+    while (self.secondary_count > 0) {
+        self.secondary_count -= 1;
+        self.secondaries[self.secondary_count].destroy() catch |err| {
+            failure = err;
+        };
+    }
     if (self.fs) |worker| {
         worker.shutdown() catch |err| {
             failure = err;
@@ -237,6 +247,16 @@ pub fn setInterrupt(self: *Vm, spi: u32, level: bool) !void {
     self.assertOwner();
     if (self.state != .running and self.state != .mmio) return error.InvalidVmState;
     try check("hv_gic_set_spi", hvf.hv_gic_set_spi(spi, level));
+}
+
+/// CPUs released for execution by PSCI, including the primary.
+pub fn onlineCpuCount(self: *const Vm) u8 {
+    self.assertOwner();
+    var count: u8 = @intFromBool(self.cpu != null);
+    for (self.secondaries[0..self.secondary_count]) |*cpu| {
+        if (cpu.online) count += 1;
+    }
+    return count;
 }
 
 pub fn busy(self: *const Vm) bool {
@@ -300,92 +320,71 @@ pub fn next(self: *Vm) !Exit {
     // Give the owner a chance to reclaim memory once the last borrow
     // retires, even when the driver suppresses completion interrupts.
     if (pending and !self.busy()) return .progress;
-    const id = self.cpu.?;
     errdefer self.state = .halted;
-    try check("hv_vcpu_run", hvf.hv_vcpu_run(id));
-    switch (self.info.*.reason) {
-        hvf.HV_EXIT_REASON_EXCEPTION => {},
-        hvf.HV_EXIT_REASON_CANCELED => return .progress,
-        else => return error.UnexpectedLinuxExit,
+    const others = self.secondaries[0..self.secondary_count];
+    // Drain simultaneous exits before allowing any CPU to resume.
+    for (others) |*cpu| {
+        if (cpu.pending) |trap| {
+            cpu.pending = null;
+            return self.dispatch(cpu, trap);
+        }
     }
-    const exception = self.info.*.exception;
-    const syndrome = exception.syndrome;
-    const class: u6 = @truncate(syndrome >> 26);
-    switch (class) {
-        0x16 => if (try psci(id)) {
+    for (others) |*cpu| if (cpu.online) cpu.releaseCpu();
+    const primary = vcpu.runCpu(self.cpu.?, self.info);
+    // No guest can mutate a descriptor or payload while the host validates
+    // it. Kick every peer before waiting for any one of them.
+    for (others) |*cpu| if (cpu.online) cpu.park();
+    for (others) |*cpu| if (cpu.online) cpu.wait();
+    for (others) |*cpu| if (cpu.failure) |err| return err;
+    return self.dispatch(null, try primary);
+}
+
+fn cpuOn(self: *Vm, target: u64, pc: u64, context: u64) i64 {
+    if (target >= self.cpu_count) return -2;
+    if (target == 0) return -4;
+    const cpu = &self.secondaries[target - 1];
+    if (cpu.online) return -4;
+    if (pc % 4 != 0 or pc < ram_base or pc - ram_base >= self.ram.len) return -2;
+    cpu.launch = .{ .pc = pc, .context = context };
+    cpu.online = true;
+    return 0;
+}
+
+fn dispatch(self: *Vm, cpu: ?*Secondary, trap: Trap) !Exit {
+    switch (trap) {
+        .canceled, .progress => return .progress,
+        .power_off => {
             self.state = .halted;
             return .power_off;
         },
-        0x18 => try systemRegister(id, syndrome),
-        0x24 => {
-            if (syndrome & (1 << 24) == 0) return error.MissingDataAbortSyndrome;
-            const reg: u5 = @truncate(syndrome >> 16);
-            const writing = syndrome & 64 != 0;
-            self.read_reg = if (!writing and reg != 31) reg else null;
-            self.state = .mmio;
-            return .{ .mmio = .{
-                .address = exception.physical_address,
-                .width_bytes = @as(u8, 1) << @as(u3, @intCast((syndrome >> 22) & 3)),
-                .write = if (!writing) null else if (reg == 31) 0 else try get(id, reg),
-            } };
+        .cpu_on => |call| {
+            const status = self.cpuOn(call.target, call.pc, call.context);
+            try self.reply(cpu, trap, @bitCast(status));
+            return .progress;
         },
-        else => return error.UnhandledLinuxException,
+        .mmio => |op| {
+            self.mmio_cpu = cpu;
+            self.mmio_trap = trap;
+            self.state = .mmio;
+            return .{ .mmio = op.access };
+        },
     }
-    return .progress;
+}
+
+fn reply(self: *Vm, cpu: ?*Secondary, trap: Trap, value: u64) !void {
+    if (cpu) |other| {
+        std.debug.assert(other.reply == null);
+        other.reply = .{ .trap = trap, .value = value };
+    } else try vcpu.replyCpu(self.cpu.?, trap, value);
 }
 
 /// Supply the load result or zero for a store and advance the guest PC.
 pub fn complete(self: *Vm, value: u64) !void {
     self.assertOwner();
     if (self.state != .mmio) return error.InvalidVmState;
-    const id = self.cpu.?;
     errdefer self.state = .halted;
-    if (self.read_reg) |reg| try set(id, reg, value);
-    try advancePc(id);
+    try self.reply(self.mmio_cpu, self.mmio_trap, value);
     self.state = .running;
-}
-
-fn systemRegister(vcpu: hvf.hv_vcpu_t, syndrome: u64) !void {
-    // Linux clears OSLAR_EL1 and OSDLR_EL1. This VM exposes no guest debug resources.
-    const iss = syndrome & 0x1ff_ffff;
-    const register_encoding = iss & ~@as(u64, 0x3e0);
-    if (register_encoding != 0x28_0400 and register_encoding != 0x28_0406) {
-        std.log.err("unhandled system register access ESR=0x{x}", .{syndrome});
-        return error.UnhandledSystemRegister;
-    }
-    try advancePc(vcpu);
-}
-
-// PSCI 0.2 function IDs and return values are defined by Arm DEN0022.
-fn psci(vcpu: hvf.hv_vcpu_t) !bool {
-    const call = try get(vcpu, hvf.HV_REG_X0);
-    switch (call) {
-        0x8400_0000 => try set(vcpu, hvf.HV_REG_X0, 2),
-        0x8400_0008 => return true,
-        else => try set(vcpu, hvf.HV_REG_X0, std.math.maxInt(u64)),
-    }
-    return false;
-}
-
-fn advancePc(vcpu: hvf.hv_vcpu_t) !void {
-    const pc = try get(vcpu, hvf.HV_REG_PC);
-    try set(vcpu, hvf.HV_REG_PC, pc +% 4);
-}
-
-fn get(vcpu: hvf.hv_vcpu_t, register: hvf.hv_reg_t) !u64 {
-    var value: u64 = 0;
-    try check("hv_vcpu_get_reg", hvf.hv_vcpu_get_reg(vcpu, register, &value));
-    return value;
-}
-
-fn set(vcpu: hvf.hv_vcpu_t, register: hvf.hv_reg_t, value: u64) !void {
-    try check("hv_vcpu_set_reg", hvf.hv_vcpu_set_reg(vcpu, register, value));
-}
-
-fn check(operation: []const u8, status: hvf.hv_return_t) error{HypervisorCallFailed}!void {
-    if (status == hvf.HV_SUCCESS) return;
-    std.log.err("{s} failed with status {d}", .{ operation, status });
-    return error.HypervisorCallFailed;
 }
 
 test "prepare copies images, rejects invalid transitions and releases unstarted RAM" {
@@ -435,5 +434,70 @@ test "custom RAM moves both boot regions and bounds residency sampling" {
         try t.expectEqualStrings("tree", vm.ram[offset..][0..4]);
         try t.expectEqualStrings("init", vm.ram[(size - 2) * boot.mib ..][0..4]);
         try t.expect(try vm.residentBytes() <= vm.ram.len);
+    }
+}
+
+test "CPU topology and PSCI CPU_ON validate affinity and entry before launch" {
+    const t = std.testing;
+    for ([_]u8{ 0, boot.max_cpus + 1, 255 }) |count| {
+        try t.expectError(error.InvalidCpuCount, init(t.failing_allocator, .{
+            .cpu_count = count,
+            .kernel = "",
+            .dtb = "",
+            .initramfs = "",
+        }));
+    }
+    var ram: [4096]u8 = undefined;
+    var vm: Vm = undefined;
+    vm.ram = &ram;
+    vm.cpu_count = 2;
+    vm.secondaries[0] = .{ .io = t.io, .primary = 0, .index = 1 };
+    try t.expectEqual(-4, vm.cpuOn(0, ram_base, 0));
+    for ([_]u64{ 2, 0x101, std.math.maxInt(u64) }) |target| {
+        try t.expectEqual(-2, vm.cpuOn(target, ram_base, 0));
+    }
+    for ([_]u64{ 0, ram_base - 4, ram_base + 1, ram_base + ram.len }) |pc| {
+        try t.expectEqual(-2, vm.cpuOn(1, pc, 0));
+    }
+    const cpu = &vm.secondaries[0];
+    try t.expect(!cpu.online and cpu.launch == null);
+    try t.expectEqual(0, vm.cpuOn(1, ram_base + ram.len - 4, 42));
+    try t.expectEqual(-4, vm.cpuOn(1, ram_base, 0));
+    try t.expect(cpu.online);
+    try t.expectEqual(42, cpu.launch.?.context);
+    try t.expectEqual(ram_base + ram.len - 4, cpu.launch.?.pc);
+}
+
+test "simultaneous peer exits preserve the issuing CPU and drain before reentry" {
+    const t = std.testing;
+    var vm = Vm{
+        .allocator = t.allocator,
+        .ram = &.{},
+        .entry = 0,
+        .dtb_address = 0,
+        .cpu_count = 3,
+        .secondary_count = 2,
+        .state = .running,
+        .owner = std.Thread.getCurrentId(),
+    };
+    for (vm.secondaries[0..2], 1..) |*cpu, i| {
+        cpu.* = .{
+            .io = t.io,
+            .primary = 0,
+            .index = @intCast(i),
+            .online = true,
+            .pending = .{ .mmio = .{
+                .access = .{ .address = i * 4, .width_bytes = 4, .write = null },
+                .read_reg = @intCast(i),
+            } },
+        };
+    }
+    for (vm.secondaries[0..2], 1..) |*cpu, i| {
+        try t.expectEqual(i * 4, (try vm.next()).mmio.address);
+        try t.expectError(error.InvalidVmState, vm.next());
+        try vm.complete(100 + i);
+        try t.expectEqual(100 + i, cpu.reply.?.value);
+        try t.expectEqual(i, cpu.reply.?.trap.mmio.read_reg.?);
+        try t.expectError(error.InvalidVmState, vm.complete(0));
     }
 }

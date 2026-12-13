@@ -685,10 +685,19 @@ fn addEmbedExample(
     recovery: bool,
 ) void {
     const boot = @import("src/boot_layout.zig");
-    const step = b.step("embed", "Boot standalone Linux twice with an optional new disk");
+    const step = b.step("embed", "Boot standalone Linux repeatedly with an optional new disk");
+    const boots = b.option(u8, "embed-boots", "VM lifecycles in one process (2-255)") orelse 2;
+
     const artifacts = b.step("embed-artifacts", "Install the standalone device tree and initramfs");
     const ram = b.option(u16, "embed-ram-mib", "Even guest RAM size in MiB (128-1024)") orelse boot.default_mib;
     const disk = b.option(bool, "embed-disk", "Require a fresh raw disk path") orelse true;
+    const cpus = b.option(u8, "embed-cpus", "Guest vCPU count (1-4)") orelse 1;
+    if (cpus == 0 or cpus > boot.max_cpus) {
+        const fail = b.addFail("embed-cpus must be between 1 and 4");
+        step.dependOn(&fail.step);
+        artifacts.dependOn(&fail.step);
+        return;
+    }
     const memory = boot.calculate(ram) catch {
         const fail = b.addFail("embed-ram-mib must be even and between 128 and 1024");
         step.dependOn(&fail.step);
@@ -696,6 +705,7 @@ fn addEmbedExample(
         return;
     };
     const config = b.addOptions();
+    config.addOption(u8, "cpus", cpus);
     config.addOption(u16, "ram_mib", ram);
     config.addOption(bool, "disk", disk);
     config.addOption(bool, "recovery", recovery);
@@ -714,23 +724,50 @@ fn addEmbedExample(
     const initramfs = pack.captureStdOut(.{ .basename = "embed.cpio" });
     const files = b.addWriteFiles();
     _ = files.addCopyFile(b.path("guest/platform.dts"), "platform.dts");
+    // Linux v6.8 Documentation/devicetree/bindings/arm/cpus.yaml and
+    // interrupt-controller/arm,gic-v3.yaml. Aff0 equals the CPU index.
+    var nodes: []const u8 = "";
+    for (1..cpus) |index| {
+        nodes = b.fmt(
+            \\{s}
+            \\cpu@{x} {{
+            \\    compatible = "arm,arm-v8";
+            \\    device_type = "cpu";
+            \\    enable-method = "psci";
+            \\    reg = <{d}>;
+            \\}};
+        , .{ nodes, index, index });
+    }
     const dts = files.add("embed.dts", b.fmt(
         \\/include/ "platform.dts"
         \\/ {{
         \\    compatible = "wisp,embedded";
+        \\    cpus {{ cpu@0 {{ enable-method = "psci"; }}; {s} }};
+        \\    interrupt-controller@8000000 {{
+        \\        reg = <0 0x08000000 0 0x10000>, <0 0x080a0000 0 0x{x}>;
+        \\    }};
         \\    chosen {{
+        \\        bootargs = "console=ttyS0,115200 rdinit=/init quiet";
         \\        linux,initrd-start = <0 0x{x}>;
         \\        linux,initrd-end = <0 0x{x}>;
         \\    }};
         \\    memory@40000000 {{ reg = <0 0x40000000 0 0x{x}>; }};
         \\}};
-    , .{ boot.base + memory.initrd_offset, boot.base + memory.ram_bytes, memory.ram_bytes }));
+    , .{
+        nodes,                            @as(usize, cpus) * boot.redistributor_bytes,
+        boot.base + memory.initrd_offset, boot.base + memory.ram_bytes,
+        memory.ram_bytes,
+    }));
     const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
     const dtb = dtc.addOutputFileArg("embed.dtb");
     dtc.addFileArg(dts);
     artifacts.dependOn(&b.addInstallFile(dtb, "embed.dtb").step);
     artifacts.dependOn(&b.addInstallFile(initramfs, "embed.cpio").step);
 
+    if (boots < 2) {
+        step.dependOn(&b.addFail("embed-boots must be at least two").step);
+        return;
+    }
     const example = b.addExecutable(.{
         .name = "wisp-embed",
         .root_module = b.createModule(.{
@@ -740,6 +777,9 @@ fn addEmbedExample(
             .imports = &.{.{ .name = "wisp", .module = wisp }},
         }),
     });
+    const host = b.addOptions();
+    host.addOption(u8, "boots", boots);
+    example.root_module.addOptions("host", host);
     example.root_module.addOptions("config", config);
     example.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
     example.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });

@@ -1,5 +1,5 @@
-// Signed integration check using only the public Wisp module. No guest
-// code runs in these two VMs. The normal Linux boot follows in-process.
+// Signed integration checks using only the public Wisp module. The first
+// pair exercises synthetic queues. The optional third VM runs Linux.
 const std = @import("std");
 const wisp = @import("wisp");
 const Vm = wisp.Vm;
@@ -28,7 +28,8 @@ fn exercise(vm: *Vm, io: std.Io, devices: Vm.Devices, fail: bool) !void {
         if (vm.start(io, devices)) |_| return error.ExpectedStartFailure else |err| {
             if (err != error.DeviceRamMismatch) return err;
         }
-        if (vm.block != null or vm.fs != null or vm.created) return error.PartialRollback;
+        if (vm.block != null or vm.fs != null or vm.created or vm.onlineCpuCount() != 0)
+            return error.PartialRollback;
         return;
     }
     try vm.start(io, devices);
@@ -41,12 +42,7 @@ fn exercise(vm: *Vm, io: std.Io, devices: Vm.Devices, fail: bool) !void {
     if (worker.busy or vm.ram[768] != 0 or worker.device.disk[0] != 42 or
         worker.device.transport.queues[0].active != null) return error.ResetNotDrained;
     try submit(vm.ram, worker, 43);
-    const stopper = try std.Thread.spawn(.{}, Vm.requestStop, .{vm});
-    stopper.join();
-    if (vm.next()) |_| return error.MissedStop else |err| {
-        if (err != error.ShutdownRequested) return err;
-    }
-    try vm.stop();
+    try stopPending(vm);
     if (vm.ram[768] != 0 or vm.ram[82] != 1) return error.WriteNotPublished;
     try vm.stop();
 }
@@ -78,4 +74,59 @@ fn submit(ram: []u8, worker: *wisp.BlockWorker, byte: u8) !void {
     try worker.write(.queue_notify, 0);
     ram[256] = 99;
     if (!worker.busy or ram[768] != 0xff) return error.NoPendingWrite;
+}
+
+fn stopPending(vm: *Vm) !void {
+    if (!vm.busy()) return error.MissingPendingIo;
+    const stopper = try std.Thread.spawn(.{}, Vm.requestStop, .{vm});
+    stopper.join();
+    if (vm.next()) |_| return error.MissedStop else |err| {
+        if (err != error.ShutdownRequested) return err;
+    }
+    try vm.stop();
+    if (vm.onlineCpuCount() != 0 or vm.busy() or vm.created) return error.IncompleteStop;
+}
+
+/// Interrupt a live guest at the first block submission with all CPUs
+/// released. Use disposable RAM so a partial boot cannot touch the test file.
+pub fn verifyLinuxStop(io: std.Io, images: Vm.Images) !void {
+    const allocator = std.heap.page_allocator;
+    const disk = try allocator.alloc(u8, 4 * 1024 * 1024);
+    defer allocator.free(disk);
+    @memset(disk, 0);
+    const vm = try Vm.init(allocator, images);
+    var device = wisp.block.Device.init(.{
+        .ram = vm.ram,
+        .base = Vm.ram_base,
+        .disk = disk,
+    });
+    const result = runUntilBusy(io, vm, &device);
+    try vm.deinit();
+    try result;
+    std.log.info("Linux stop with pending disk I/O verified on {d} CPUs", .{images.cpu_count});
+}
+
+fn runUntilBusy(io: std.Io, vm: *Vm, device: *wisp.block.Device) !void {
+    try vm.start(io, .{ .block = device });
+    {
+        var timer = try io.concurrent(timeout, .{ io, vm });
+        defer timer.cancel(io);
+        var board = wisp.Board{};
+        for (0..1_000_000) |_| switch (try vm.next()) {
+            .progress => continue,
+            .power_off => return error.MissingPendingIo,
+            .mmio => |op| {
+                const result = try board.access(vm, op);
+                try vm.complete(result.value);
+                if (vm.busy() and vm.onlineCpuCount() == vm.cpu_count) break;
+            },
+        } else return error.ExitBudgetExceeded;
+    }
+    // Join the watchdog before destroying its vCPU wake target.
+    try stopPending(vm);
+}
+
+fn timeout(io: std.Io, vm: *Vm) void {
+    std.Io.sleep(io, .fromSeconds(10), .awake) catch return;
+    vm.requestStop();
 }

@@ -28,7 +28,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Verified on Apple Silicon.** The [standalone example](EMBED.md) boots Linux twice without Wick. Diskless boots passed at 192 MiB. File-backed writes and flushes survived VM and disk remapping at 384 MiB in Debug and 256 MiB in ReleaseSafe. Startup rollback, device reset and shutdown with a pending write passed. Separate builds produced identical DTB and initramfs bytes. Wisp now owns board dispatch for both the example and the existing probes.
 
-**Remaining.** Build the kernel reproducibly from pinned inputs. Add configurable CPU count, secondary vCPU startup, interrupt delivery and coordinated shutdown. Repeat the lifecycle and pending I/O checks with multiple vCPUs and measure resource use across sustained restart cycles.
+**Multi-vCPU verification.** Standalone Linux booted with one through four CPUs. PID 1 ran on each CPU before issuing I/O and powering off from the last CPU. A four-CPU run recovered from partial startup and shutdown with pending disk I/O, then completed 20 file-backed lifecycles in one process. Post-teardown virtual size stayed constant. See [EMBED.md](EMBED.md) for timing, resident memory and the synchronization cost.
+
+**Remaining.** Build the kernel reproducibly from pinned inputs and repeat the standalone checks with that kernel.
 
 **Done when** a standalone caller boots Linux without Wick on one and multiple vCPUs, persists disk writes across restart, recovers from partial startup and shuts down with I/O pending. Verify resource release over repeated cycles.
 

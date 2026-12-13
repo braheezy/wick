@@ -24,3 +24,8 @@ pub fn calculate(ram_mib: usize) !Layout {
 }
 
 pub const default = calculate(default_mib) catch unreachable;
+
+// Flat Aff0 topology. macOS 27.2 SDK hv_gic_parameters.h specifies two
+// contiguous 64 KiB redistributor frames per vCPU.
+pub const max_cpus = 4;
+pub const redistributor_bytes = 0x20000;
