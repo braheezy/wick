@@ -299,6 +299,8 @@ The [6d fixture](PLAN.md#6d-drive-cancellation-from-independent-wick-clients) ac
 
 The [6e scheduler](PLAN.md#6e-serve-independently-scheduled-jobs-through-a-persistent-wick-socket) keeps two jobs in one warm guest. A single worker outside the vCPU thread polls nonblocking HTTP streams and owns lifecycle state. Wick assigns the guest generation at start so creation order does not constrain execution order. Each job holds at most one undelivered batch. A full attach socket stalls credit for that job alone. The worker checks cancellation between grants and rotates among runnable jobs. Shutdown stops admission and reaps children even if neither reader drains.
 
+The [6f mixed workload](PLAN.md#6f-run-mixed-workloads-under-the-persistent-wick-scheduler) reserves the guest-native build volume when Wick accepts a start and holds it until PID 1 reports exit. A conflict leaves the second job available for retry. PID 1 independently checks the writer limit. Wick v3 command `W` mounts source and cache in a fresh network namespace. Only an explicit `wick-local` build on a network-enabled guest gets `X` and access to the in-process UDP peer. Neither the host export path nor the volume name crosses the console.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

@@ -198,7 +198,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
         const plan = try mounts.select(value.HostConfig, self.source, self.cache);
-        if (self.scheduled and plan != .source) return error.BadMount;
+        if (self.scheduled and plan == .empty) return error.BadMount;
         if (connected and (!self.network or plan != .build)) return error.UnsupportedNetwork;
         const next = self.number + 1;
         var result: [128]u8 = undefined;

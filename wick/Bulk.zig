@@ -311,6 +311,7 @@ fn advance(
     const server = try self.lookup(event.id);
     const window = &self.windows[event.id % 2];
     switch (self.pending.op) {
+        .cache => return error.BadStart,
         .shared, .separate, .coalesced, .ring, .start, .mixed, .paused, .silent => {
             if (event.kind != .started or event.value != 0) return error.BadStart;
             if (event.id % 2 == 1) return self.start(base, event.id + 1);

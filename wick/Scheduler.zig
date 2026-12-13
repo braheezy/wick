@@ -76,12 +76,23 @@ cursor: usize = 0,
 shutdown: i32 = -1,
 opened: std.Io.Timestamp = .zero,
 closing: bool = false,
+network_started: usize = 0,
+network_finished: usize = 0,
 
 pub fn deinit(self: *Self) void {
     for (&self.clients) |*client| client.release();
     for (&self.jobs) |*job| job.release();
     Server.close(self.shutdown);
     self.shutdown = -1;
+}
+
+// Reserve on accepting start, including the time before dispatch and
+// while kill is pending. Only guest exit releases the reservation.
+fn writerBusy(self: *const Self) bool {
+    for (&self.jobs) |*job| {
+        if (job.api.state == .running and job.api.plan == .build) return true;
+    }
+    return false;
 }
 
 fn find(self: *Self, generation: u32) !*Job {
@@ -107,7 +118,7 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
     const window = &job.window;
     const payload = bulk.receiver.bytes[wire.header..];
     switch (cmd.op) {
-        .start, .ring => {
+        .start, .ring, .cache, .mixed => {
             if (event.kind != .started or event.value != 0) return error.BadStart;
             Server.respond(job.start, "204 No Content", "") catch |err| {
                 if (err != error.ClientDisconnected) return err;
@@ -130,6 +141,7 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
             if (event.kind != .exited or event.value > 255) return error.BadExit;
             if (event.value != 7 and !(cmd.op == .kill and event.value == 137))
                 return error.ChildFailed;
+            if (job.api.connected and event.value == 7) self.network_finished += 1;
             try job.complete(@intCast(event.value));
         },
         else => return error.UnexpectedEvent,
@@ -147,6 +159,8 @@ fn create(self: *Self, base: *Server, fd: i32, request: Request) !void {
     for (&self.jobs) |*job| {
         if (job.api.state != .empty) continue;
         job.api.source = base.source;
+        job.api.cache = base.cache;
+        job.api.network = base.network;
         job.api.job_id = self.created + 1;
         try job.api.handle(fd, request);
         if (job.api.state == .created) self.created += 1;
@@ -183,6 +197,7 @@ fn route(self: *Self, base: *Server, client: *Client, request: Request) !void {
         const action = path[prefix.len..];
         if (post and std.mem.eql(u8, action, "/start")) {
             if (api.state != .created) return reject(fd, "409 Conflict");
+            if (api.plan == .build and self.writerBusy()) return reject(fd, "409 Conflict");
             api.state = .running;
             job.start = fd;
             client.fd = -1;
@@ -311,6 +326,10 @@ fn choose(self: *Self) !?Command {
             if (self.last % 2 != i) self.last += 1;
             job.generation = self.last;
             self.cursor = 1 - i;
+            if (job.api.plan == .build) {
+                if (job.api.connected) self.network_started += 1;
+                return .{ .op = if (job.api.connected) .mixed else .cache, .id = job.generation };
+            }
             return .{ .op = if (first) .ring else .start, .id = job.generation };
         }
         if (job.window.state != .ready) continue;
@@ -409,4 +428,37 @@ test "partial clients have a deadline and newly accepted streams are nonblocking
     client.opened = .zero;
     try scheduler.service(io, &base, false);
     try std.testing.expect(client.fd == -1);
+}
+
+test "writer reservation survives pending cancellation and releases on reap" {
+    var scheduler = Self{};
+    defer scheduler.deinit();
+    var bulk = Server.Bulk{ .port = .ring };
+    const writer = &scheduler.jobs[0];
+    writer.api.plan = .build;
+    writer.api.state = .running;
+    try std.testing.expect(scheduler.writerBusy());
+    const start = (try scheduler.choose()).?;
+    try std.testing.expectEqual(.cache, start.op);
+    var pair: [2]i32 = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) == 0);
+    defer Server.close(pair[1]);
+    writer.kill = pair[0];
+    bulk.pending = (try scheduler.choose()).?;
+    try std.testing.expectEqual(.kill, bulk.pending.op);
+    try std.testing.expect(scheduler.writerBusy());
+    const exit = wire.Event{ .kind = .exited, .id = start.id, .value = 137 };
+    exit.encode(bulk.receiver.bytes[0..wire.header]);
+    try scheduler.consume(&bulk);
+    try std.testing.expect(!scheduler.writerBusy());
+
+    const retry = &scheduler.jobs[1];
+    retry.api.state = .running;
+    retry.api.plan = .build;
+    retry.api.connected = true;
+    const next = (try scheduler.choose()).?;
+    try std.testing.expectEqual(.mixed, next.op);
+    try std.testing.expect(next.id > start.id);
+    try std.testing.expectEqual(1, scheduler.network_started);
+    try std.testing.expectEqual(0, scheduler.network_finished);
 }

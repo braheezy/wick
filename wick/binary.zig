@@ -27,6 +27,7 @@ pub const Command = struct {
         separate = 'S',
         start = 'H',
         mixed = 'X',
+        cache = 'W',
         grant = 'G',
         burst = 'B',
         live = 'L',

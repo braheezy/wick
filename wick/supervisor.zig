@@ -8,6 +8,7 @@ pub const Job = struct {
     id: u32 = 0,
     child: agent.Child = undefined,
     writer: bool = false,
+    mixed_report: bool = false,
     streams: [2]Stream = .{ .{}, .{} },
 
     fn kill(self: *Job) !void {

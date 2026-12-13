@@ -18,6 +18,7 @@ fn open(path: [*:0]const u8, flags: linux.O) !i32 {
         .SUCCESS => @intCast(raw),
         .NOENT => error.Missing,
         .NOSPC => error.Full,
+        .EXIST => error.Exists,
         else => error.Open,
     };
 }
@@ -71,13 +72,33 @@ fn generate(bytes: *Artifact, input: Source) void {
     Hash.hash(bytes[64..], bytes[32..64], .{});
 }
 
+const tmp = "/cache/table.tmp";
+
+fn stage() !i32 {
+    const flags: linux.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true };
+    return open(tmp, flags) catch |err| {
+        // Only one writer owns this volume. SIGKILL skips errdefer.
+        // unlinkat removes the stale name without following symlinks.
+        if (err != error.Exists) return err;
+        if (linux.unlinkat(cwd, tmp, 0) != 0) return error.RemoveStaging;
+        return open(tmp, flags);
+    };
+}
+
+// Fault fixture. Leave a partial replacement beside the valid artifact
+// while the cache-only producer stalls on its first output window.
+pub fn interruptReplacement() !void {
+    const fd = try stage();
+    defer close(fd);
+    if (linux.write(fd, "partial", 7) != 7) return error.Write;
+}
+
 // Linux 6.8 fsync(2), renameat(2). A failed staging write leaves the old
 // generation in place. Flush the new file before publishing its directory entry.
 fn publish(io: std.Io, bytes: *const Artifact) !u64 {
     const dir = try open("/cache", .{ .DIRECTORY = true });
     defer close(dir);
-    const tmp = "/cache/table.tmp";
-    const fd = try open(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true });
+    const fd = try stage();
     defer close(fd);
     errdefer _ = linux.unlinkat(cwd, tmp, 0);
     const rc = linux.fallocate(fd, 0, 0, bytes.len);

@@ -16,7 +16,7 @@ from cache_bench import seed_hash, source_state
 from client_bench import body, expected_stream, headers, receive
 
 
-def exercise(connect, root, path):
+def exercise(connect, root, path, mixed):
     expected = expected_stream()
 
     def request(route, method="POST", payload=b""):
@@ -27,11 +27,15 @@ def exercise(connect, root, path):
         conn.sendall(wire + payload)
         return conn
 
-    def create(full=False):
+    def create(full=False, cache=False, network=False, invalid=False):
         mount = dict(Type="bind", Source=str(root), Target="/src", ReadOnly=True)
-        host = dict(NetworkMode="none", Mounts=[mount])
+        host = dict(NetworkMode="wick-local" if network else "none", Mounts=[mount])
+        if cache:
+            host["Mounts"].append(dict(Type="volume", Source="wick-build", Target="/cache"))
         data = json.dumps(dict(Image="wick-fixture:latest", HostConfig=host)).encode()
         conn = request("containers/create", payload=data)
+        if invalid:
+            return headers(conn, 400)
         headers(conn, 409 if full else 201)
         if not full:
             return "containers/" + json.loads(body(conn))["Id"]
@@ -56,10 +60,52 @@ def exercise(connect, root, path):
         if output != expected or stream.recv(1):
             raise RuntimeError("bad multiplexed output")
 
+    create(network=True, invalid=True, cache=not mixed)
+    if mixed:
+        writer = create(cache=True)
+        retry = create(cache=True, network=True)
+        blocked = attach(writer)
+        headers(request(writer + "/start"), 204)
+        if not blocked.recv(1, socket.MSG_PEEK):
+            raise RuntimeError("writer did not publish")
+        headers(request(retry + "/start"), 409)
+        headers(request(writer + "/kill"), 204)
+        status(wait(writer), 137)
+        blocked.close()
+        headers(request(writer, "DELETE"), 204)
+        peer = create()
+        stalled = attach(peer)
+        headers(request(peer + "/start"), 204)
+        peer_wait = wait(peer)
+        stream = attach(retry)
+        headers(request(retry + "/start"), 204)
+        output = bytearray(len(expected))
+        view = memoryview(output)
+        cut = 12 * (4096 + 8)
+        receive(stream, view[:cut])
+        time.sleep(0.010)
+        issued = time.monotonic_ns()
+        kill = request(peer + "/kill")
+        duplicate = request(peer + "/kill")
+        status(peer_wait, 137)
+        end = time.monotonic_ns()
+        latency_us = (end - issued) / 1000
+        headers(kill, 204)
+        receive(stream, view[cut:])
+        rate = (len(output) - cut) * 1e9 / (time.monotonic_ns() - end) / 2**20
+        headers(duplicate, 409)
+        if output != expected or stream.recv(1):
+            raise RuntimeError("bad mixed output")
+        status(wait(retry), 7)
+        stalled.close()
+        for job in (peer, retry):
+            headers(request(job, "DELETE"), 204)
+        print(f"mixed reader {rate:.1f} MiB/s, kill and wait {latency_us:.1f} us")
+
     idle = connect()
     partial = connect()
     partial.sendall(b"GET /v1.52/_pi")
-    first, second = create(), create()
+    first, second = create(cache=mixed, network=mixed), create()
     create(full=True)
     slow = attach(second)
     headers(request(second + "/start"), 204)
@@ -128,7 +174,8 @@ def exercise(connect, root, path):
     return (time.monotonic_ns() - began) / 1e6
 
 
-def main(probe, seed, mode, kernel):
+def main(probe, seed, mode, workload, kernel):
+    mixed = workload == "mixed"
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
         (root / "pkg0").mkdir()
@@ -178,15 +225,19 @@ def main(probe, seed, mode, kernel):
                 conn.settimeout(10)
                 return conn
 
-            shutdown_ms = exercise(connect, root, path)
+            shutdown_ms = exercise(connect, root, path, mixed)
             if proc.wait(timeout=10):
                 raise RuntimeError("probe failure")
             reader.join()
             if "".join(logs).count("VM resources released") != 1:
                 raise RuntimeError("expected one clean shutdown")
+            if mixed:
+                log = "".join(logs)
+                if log.count("hits=16 cache_ns=") != 2 or "net udp=2048 " not in log:
+                    raise RuntimeError("expected two warm cache trials and 2048 UDP replies")
             if before != (source_state(root), seed_hash(seed)):
                 raise RuntimeError("fixture modified")
-            print(f"scheduled {mode}, six jobs, one guest, verified stream and exits, "
+            print(f"scheduled {mode}, {9 if mixed else 6} jobs, one guest, verified stream and exits, "
                   f"shutdown {shutdown_ms:.3f} ms")
         except BaseException:
             proc.kill()

@@ -20,7 +20,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (std.mem.eql(u8, arg, "PAUSE_OUT")) return pauseRecord(false);
             if (std.mem.eql(u8, arg, "PAUSE_ERR")) return pauseRecord(true);
             if (std.mem.eql(u8, arg, "BINARY")) return produce(false, null);
-            if (std.mem.eql(u8, arg, "TAIL")) return produce(true, null);
+            const writer = std.mem.eql(u8, arg, "CACHE");
+            if (writer or std.mem.eql(u8, arg, "TAIL")) {
+                if (@import("options").network) @import("network.zig").isolated() catch return 118;
+                if (!writer) return produce(true, null);
+                var progress = CacheProgress{ .io = io, .stage_partial = true };
+                return produce(true, &progress);
+            }
         }
         if (argument) |arg| hold = std.mem.eql(u8, arg, "HOLD");
         if (argument != null and !hold) {
@@ -83,6 +89,7 @@ fn checkSource(io: std.Io) !void {
 const CacheProgress = struct {
     io: std.Io,
     hits: u64 = 0,
+    stage_partial: bool = false,
     elapsed: u64 = 0,
 };
 
@@ -95,6 +102,9 @@ fn produce(tail: bool, progress: ?*CacheProgress) u8 {
                 const start = std.Io.Clock.awake.now(cache.io);
                 const refresh = @import("cache.zig").refresh;
                 const hit = refresh(cache.io, index % 512 == 0) catch return 114;
+                if (index == 0 and cache.stage_partial) {
+                    @import("cache.zig").interruptReplacement() catch return 114;
+                }
                 cache.hits += @intFromBool(hit);
                 const end = std.Io.Clock.awake.now(cache.io);
                 cache.elapsed += @intCast(start.durationTo(end).toNanoseconds());

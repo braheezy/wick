@@ -37,7 +37,8 @@ fn batch(job: *Job, buf: []u8) !void {
 
 pub fn serve(fd: i32, first: []const u8, network: bool) !void {
     var initial = try wire.Command.decode(first);
-    if (initial.op == .ring or initial.op == .paused or initial.op == .silent)
+    if (initial.op == .ring or initial.op == .paused or initial.op == .silent or
+        initial.op == .mixed or initial.op == .cache)
         return error.MissingOffer;
     try rawOutput(fd);
     var buf: [wire.maximum]u8 = undefined;
@@ -55,6 +56,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         if (raw > std.math.maxInt(i32)) return error.OpenConsole;
         data = @intCast(raw);
     } else if (initial.op != .shared and initial.op != .ring and
+        initial.op != .cache and initial.op != .mixed and
         initial.op != .paused and initial.op != .silent and initial.op != .done and
         initial.op != .coalesced)
         return error.BadNegotiation;
@@ -82,12 +84,18 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         const index = cmd.id % 2;
         const job = &jobs[index];
         const seq = &sequence[index];
-        if (iteration == 0 or cmd.op == .start or cmd.op == .mixed or cmd.op == .paused) {
+        const writer = cmd.op == .cache or cmd.op == .mixed;
+        if (iteration == 0 or cmd.op == .start or writer or cmd.op == .paused) {
             if (cmd.id <= last or job.id != 0) return error.BadGeneration;
             last = cmd.id;
             const mixed = cmd.op == .mixed;
-            if (mixed and (!network or (cmd.id != 2 and cmd.id != 3))) return error.BadNetworkJob;
-            if (mixed and (jobs[0].writer or jobs[1].writer)) return error.CacheBusy;
+            if (mixed and !network) return error.BadNetworkJob;
+            if (cmd.op == .cache and region == null) return error.NoRegion;
+            if (writer) {
+                for (&jobs) |*active| {
+                    if (active.id != 0 and active.writer) return error.CacheBusy;
+                }
+            }
             const paused = cmd.op == .paused;
             if (paused and (region == null or (cmd.id != 1 and cmd.id != 4))) return error.BadPause;
             if (cmd.op == .silent and cmd.id != 1) return error.BadGeneration;
@@ -95,13 +103,18 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
                 (if (cmd.id == 1) "PAUSE_OUT" else "PAUSE_ERR")
             else if (mixed)
                 (if (region != null) "MIXTAIL" else "MIX")
-            else if (region != null) "TAIL" else "BINARY";
-            const mode: @import("protocol.zig").Mode = if (mixed) .NET else .SRC;
+            else if (writer) "CACHE" else if (region != null) "TAIL" else "BINARY";
+            const mode: @import("protocol.zig").Mode = switch (cmd.op) {
+                .mixed => .NET,
+                .cache => .BLD,
+                else => .SRC,
+            };
             const child = try @import("agent.zig").spawnFixture(fd, mode, true, name);
             job.* = .{
                 .id = cmd.id,
                 .child = child,
-                .writer = mixed,
+                .writer = writer,
+                .mixed_report = mixed,
                 .streams = .{ .{ .fd = child.out }, .{ .fd = child.err } },
             };
             seq.* = 0;
@@ -131,10 +144,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
                 const code = if (cmd.op == .kill) job.abort() else code: {
                     const goal = wire.batches + @as(u32, @intFromBool(region != null));
                     if (seq.* != goal) return error.PendingData;
-                    if (job.writer) {
-                        try reportMixed(job.child.out);
-                        job.writer = false;
-                    }
+                    if (job.mixed_report) try reportMixed(job.child.out);
                     for (&job.streams) |*stream| stream.close();
                     break :code try job.reap();
                 };
@@ -179,7 +189,7 @@ fn negotiate(
     if (n > bytes.len) return error.Disconnected;
     cmd.* = try wire.Command.decode(bytes[0..n]);
     if (region != null and cmd.op != .ring and cmd.op != .paused and
-        cmd.op != .silent and cmd.op != .done)
+        cmd.op != .silent and cmd.op != .cache and cmd.op != .mixed and cmd.op != .done)
         return error.BadNegotiation;
     if (region == null and cmd.op != .coalesced) return error.BadNegotiation;
     return region;

@@ -28,7 +28,7 @@ pub fn main(init: std.process.Init) !void {
             return error.ConflictingProbeModes;
         trial.port = std.meta.stringToEnum(@import("wick").Port, args[expected]);
         if (policy) |value| {
-            if (value == .scheduled and (net_enabled or @import("options").vm_recovery))
+            if (value == .scheduled and @import("options").vm_recovery)
                 return error.ConflictingProbeModes;
             trial.policy = value;
             trial.port = .ring;
@@ -321,6 +321,11 @@ fn bootGuest(
             const delivered = if (trial.windowed) broker.cursor else broker.consumed.load(.acquire);
             if (trial.loss and peer.loss != .done) return error.MissingLossInjection;
             if (delivered != Echo.chunks) return error.IncompleteArtifact;
+        } else if (scheduler) |s| {
+            // Cancelled jobs may have completed any prefix of the UDP trial.
+            if (peer.replies < s.network_finished * Echo.rounds or
+                peer.replies > s.network_started * Echo.rounds)
+                return error.UnexpectedNetworkTraffic;
         } else if (peer.replies != expected) return error.UnexpectedNetworkTraffic;
     }
     if (cache_enabled) {

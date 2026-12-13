@@ -818,3 +818,19 @@ Omit `-Dsocket-pairs=true` to exercise bind, listen, accept and Docker 29.10.2 (
 ### 6f. Run mixed workloads under the persistent Wick scheduler
 
 Allow independent jobs to combine read-only sources, a guest-native writable cache and opt-in wick-local networking. Enforce per-job policy and reject conflicting writers before launch. Verify cache contents after cancellation and reuse, network isolation, and control progress under simultaneous filesystem activity and output backpressure. Measure throughput and cancellation latency against equivalent 6c and 6d workloads. Retain the connected regression and verify the named Docker CLI workflow on a host that permits binding.
+
+**Implemented for the fixture.** Add `-Dwick-net=true` to the 6e command. The nine-job run starts a cache-only writer before any source-only job. After publishing a valid artifact the writer stages a partial replacement and stalls on an unread socket. The client checks HTTP 409 on a competing start, kills the writer, then retries the same container. The successor validates the source and artifact digests, removes the abandoned staging name and publishes with exclusive creation, file sync, rename and directory sync. Two connected builds must each report 16 cache hits and together complete 2,048 UDP exchanges. Isolated jobs check for absent eth0 and no route to the peer. The test also rejects a network request without the build volume and checks the original source and seed after teardown.
+
+**ReleaseSafe measurements.** Six connected runs each booted one guest. The client read 12 framed records, paused 10 ms, sent duplicate kill requests against the stalled peer and timed the first request through wait status 137. Reader throughput covers the remaining framed bytes after that wait. The 6c and 6d controls used the same kernel, modules, seed, tree settings and network option with `bulk-bench -Dbulk-policy=connected -Dbulk-rounds=3` in place of `schedule-test -Dsocket-pairs=true`.
+
+| Mixed workload | Host steady MiB/s | Reader MiB/s | Host cancel µs | Client wait µs |
+| --- | ---: | ---: | ---: | ---: |
+| 6c silent | 314.5 | — | 201 | — |
+| 6d connected | 296.0 | 296.7 | 226 | 304 |
+| 6f scheduled | — | 155.9 | — | 306 |
+
+These are medians. Scheduled client waits ranged from 150 to 503 µs. The 6d control rotates victims across two boots per probe. The scheduled timing samples one warm-cache retry per boot with the victim still attached. Inherited streams add polling work for future connections. The reader gap warrants investigation before changing defaults. A three-run trial widening grants from 16 to 64 KiB yielded 154.0 versus 171.5 MiB/s for the original size. Keep one 16 KiB batch per job. The named socket still failed at bind with EPERM before the pinned CLI could connect.
+
+### 6g. Recover scheduled throughput while keeping cancellation responsive
+
+Measure time spent polling, handing off to the worker, snapshotting and draining attach data. Separate inherited descriptor costs from the named listener. Match cache state, victim order and measurement boundaries across scheduled and 6d clients. Compare a bounded readiness strategy against the current poll loop with both readers active, one saturated, and partial headers outstanding. Keep the lower-memory path unless repeatable measurements justify a change. Report throughput, CPU time, memory and tail cancellation latency, and exercise the named Docker CLI workflow where binding is permitted.
