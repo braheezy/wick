@@ -5,6 +5,7 @@ const c = @import("c");
 const Server = @import("server.zig");
 const Request = @import("protocol.zig").Request;
 const Session = @This();
+pub const BuildStream = @import("BuildStream.zig");
 
 // Optional scale fixture. One numbered round trip borrows the same worker
 // and response slot as an ordinary Wick exchange.
@@ -128,7 +129,8 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.ready.reset();
     self.count = 0;
     const bytes = self.response[0..try self.result];
-    if (self.build != null) {
+    if (self.build) |build| {
+        if (build.stream) |stream| stream.receiver.used = 0;
         self.phase = if (std.mem.eql(u8, bytes, "1 STOP\n")) .done else .running;
         return bytes;
     }
@@ -165,6 +167,13 @@ pub fn poll(self: *Session) !?[]const u8 {
         self.phase = .running;
     }
     return bytes;
+}
+
+pub fn consumeBuild(context: *anyopaque, bytes: []const u8) !void {
+    const self: *Session = @ptrCast(@alignCast(context));
+    if (self.phase != .running) return error.ControlBusy;
+    const stream = self.build.?.stream.?;
+    if (try stream.receiver.append(bytes)) _ = try submitFixture(context, "", &.{});
 }
 
 pub fn submitFixture(context: *anyopaque, line: []const u8, _: []u8) !usize {

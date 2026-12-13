@@ -19,7 +19,7 @@ import time
 
 from discovery_bench import now_ns
 
-WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output")
+WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output", "single", "burst")
 CASES = ("overwrite", "atomic", "remove", "move", "create")
 MODES = ("explicit", "scan", "vnode", "directory", "recursive")
 
@@ -87,7 +87,7 @@ def reference(state, step):
             state[23] = data(23, step)
     keys = [hashlib.sha256(x).digest() if x is not None else bytes(32) for x in state]
     packages = [hashlib.sha256(b"".join(keys[i:i + 12])).digest() for i in range(0, len(keys), 12)]
-    return ids, hashlib.sha256(b"".join(packages)).digest()
+    return ids, hashlib.sha256(b"".join(packages)).digest(), packages[0].hex()
 
 
 def change(child):
@@ -166,6 +166,25 @@ def measure(vm, writer, detector, root, groups, references, signal):
             match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=(\d+) requests=(\d+)", line)
             if match:
                 cpu, wall, requests = map(int, match.groups())
+            retired = re.search(r"retired=([A-T]) kill_ns=(\d+) package=([0-9a-f]{64})", line)
+            if retired:
+                if ord(retired[1]) - 64 != step or retired[3] != package or "kill_ms" in row:
+                    raise RuntimeError("stale producer or wrong package digest")
+                row["kill_ms"] = int(retired[2]) / 1e6
+            resident = re.search(r"stream_resident=(\d+)", line)
+            if resident:
+                resources["resident_mib"] = int(resident[1]) / (1 << 20)
+            peak = re.search(r"build_peak=(\d+) retained=(\d+)", line)
+            if peak:
+                resources.update(peak_bytes=int(peak[1]), receiver_bytes=int(peak[2]))
+            stream = re.search(r"\] cycle stream (\d+) (\d+) (\d+)", line)
+            if stream:
+                index, transfer, cancel = map(int, stream.groups())
+                if index != step or not 1 <= index <= 20 or not transfer or "cancel_ms" in row:
+                    raise RuntimeError("unexpected stream completion")
+                row.update(cancel_ms=cancel / 1e6, transfer_ms=transfer / 1e6,
+                           total_cpu_ms=(cpu - before_edit) / 1e6,
+                           total_ms=(wall - prompt) / 1e6)
             sizes = re.search(r"probe_session_bytes=(\d+) console_bytes=(\d+)", line)
             if sizes:
                 resources = dict(session_bytes=int(sizes[1]), console_bytes=int(sizes[2]))
@@ -192,7 +211,7 @@ def measure(vm, writer, detector, root, groups, references, signal):
                     vm.stdin.close()
             if "] cycle edit" in line:
                 step += 1
-                expected, key = references[step]
+                expected, key, package = references[step]
                 before_edit, before_requests, prompt = cpu, requests, wall
                 done = change(writer)
                 ids, full, row = reconcile(detector, writer, expected, step)
@@ -262,10 +281,10 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
             stack.callback(detector.kill)
         references = [reference(state, step) for step in range(23)]
-        expected, key = references[0]
+        expected, key, _ = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         publish(root, groups, 0, [], True, key)
-        pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output")
+        pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst")
         spin = policy + "=2048" if pipe else "2048"
         vm = stack.enter_context(subprocess.Popen(
             [probe, root, image, spin, "0"],
@@ -294,11 +313,21 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             timer.join()
         warm = rows[:20]
         stats = {k: round(median(r[k] for r in warm), 4) for k in warm[0]}
-        if policy in ("quiet", "output"):
+        if policy in ("quiet", "output", "single", "burst"):
             if any("ack_ms" not in r or "wake_ms" not in r for r in warm):
                 raise RuntimeError("missing build acknowledgements")
             for metric in ("ack", "wake"):
                 stats[metric + "_p95_ms"] = sorted(r[metric + "_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
+        if policy in ("single", "burst"):
+            if resources.get("peak_bytes") != (16384 if policy == "single" else 65536) + 16:
+                raise RuntimeError("missing receiver high water mark")
+            if "resident_mib" not in resources or any("kill_ms" not in r for r in warm):
+                raise RuntimeError("missing stream retirement")
+            stats.update(resources)
+            stats["kill_p95_ms"] = sorted(r["kill_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
+            stats["cancel_p95_ms"] = sorted(r["cancel_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
+            stats["stream_mib_s"] = 250 * len(warm) / sum(r["transfer_ms"] for r in warm)
+            stats["overall_mib_s"] = 250 * len(warm) / sum(r["total_ms"] for r in warm)
         if policy in ("shared", "second"):
             if not resources or any(not r.get("probes") for r in warm):
                 raise RuntimeError("missing Wick replies")
@@ -324,6 +353,10 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--sustain":
+        for policy in ("single", "burst"):
+            trial(binary, probe, image, 384, "explicit", policy)
+        return
     if experiment == "--lifecycle":
         for mode in ("explicit", "directory"):
             for policy in ("quiet", "output"):

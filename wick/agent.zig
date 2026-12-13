@@ -3,6 +3,7 @@ const linux = std.os.linux;
 
 const protocol = @import("protocol.zig");
 const Mode = protocol.Mode;
+pub const binary = @import("binary.zig");
 
 // Fault in a repeatable working set without keeping a live reference
 // across the idle interval. Verify newly allocated anonymous pages are zero.

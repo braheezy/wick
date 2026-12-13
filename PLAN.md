@@ -1259,3 +1259,31 @@ Both arms return a generation-tagged stdout result and await a correlated acknow
 ### 6u. Keep shared build control responsive under sustained output
 
 Compare the single-credit lifecycle with bounded stream batches from a live build child. Exercise stdout and stderr beyond pipe capacity, a stalled consumer, cancellation before the final result and restart while old output remains queued. Require correlated results and progress for another active job. Measure edit-to-result and cancellation p95, output throughput, VM CPU, queue high-water marks and retained memory. Keep the NIC slot free and verify the same independent generation keys.
+
+**Experiment.** Run the 4,608-file fixture with explicit edit discovery. Each invocation boots once per arm.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --sustain
+```
+
+Keep the 6t persistent index child and its independent generation keys. For each of twenty warm edits, a second Wick namespace child reads the same generation and hashes package zero. Its first stdout record carries that digest, checked by the driver against the clean reference. The child writes alternating 4 KiB stdout and stderr records tagged with the job and sequence. The agent sets each pipe to one record using Linux v6.8 F_SETPIPE_SZ. It transmits one Wick v3 data event (16 KiB) or burst event (64 KiB) per credit on hvc0, with terminal output processing disabled. Only the owner appends to the receiver. Wick's worker checks the complete event before the owner resets the slot. There is one outstanding credit in either arm.
+
+After the first event the agent stops draining output and checks FIONREAD on both pipes. The independent index job must verify the edit while both pipes hold 4 KiB each. The agent checks occupancy again before forwarding that result. It then resumes the stream up to 64 records (128 KiB per pipe), kills and reaps the blocked producer before a final result, and requires a correlated exit-137 acknowledgement. For the first nineteen edits it starts the next producer before closing the old pipes and confirms both retired queues still hold data. The last edit releases both pipes before loss and overwrite recovery. The NIC slot stays free.
+
+**Apple Silicon ReleaseSafe results.** Two invocations, twenty warm samples per row. Times in ms. Verified runs from editor completion through driver receipt of the persistent job's result. Kill p95 spans host dispatch of K through worker validation of the exit. CPU is median VM process CPU from edit prompt through stream teardown and replacement. Active MiB/s divides delivered payload by the sum of guest batch intervals, including initial package work and reply waits. Overall MiB/s uses complete prompt-to-stream-report cycles. Each row delivers 5 MiB.
+
+| Run | Credit | Verified median | Verified p95 | Kill p95 | CPU | Active MiB/s | Overall MiB/s | Resident MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 KiB | 1.929 | 2.249 | 0.095 | 4.40 | 104.5 | 64.4 | 84.70 |
+| 1 | 64 KiB | 2.035 | 2.348 | 0.091 | 4.07 | 114.4 | 69.7 | 84.64 |
+| 2 | 16 KiB | 1.730 | 2.057 | 0.098 | 4.18 | 109.6 | 69.6 | 84.81 |
+| 2 | 64 KiB | 2.121 | 2.372 | 0.108 | 4.23 | 113.8 | 67.4 | 84.62 |
+
+Both arms retain a 65,608-byte host stream object and reserve a 65,552-byte guest transfer buffer. Receiver high-water marks including headers were 16,400 and 65,552 bytes. Resident MiB samples guest RAM via mincore at the twentieth retirement. It excludes host allocations and does not isolate kernel pipe memory.
+
+**Decision.** Keep the small first credit as the latency control. The larger credit consistently improved active throughput and delayed the competing verified result. Overall throughput and CPU rankings reversed. Keep defaults unchanged. Cancellation here starts at a predetermined event boundary with the producer blocked. This does not establish latency for an independent cancellation arriving during transmission.
+
+### 6v. Bound mid-transfer cancellation and test adaptive credits
+
+Compare fixed-size credits with a small initial credit and larger follow-up batches when no other work is ready. Inject independent cancellations during partial records and full batches. Check that retired bytes cannot be attributed to the replacement and that the competing verified build can progress without waiting for a stalled producer. Measure cancellation from request arrival, discarded bytes, verified p95, overall throughput and VM CPU. Preserve bounded storage and single-owner guest memory access.

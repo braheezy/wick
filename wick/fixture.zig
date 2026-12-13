@@ -11,6 +11,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = args.next();
         const argument = args.next();
         if (argument) |arg| {
+            if (@import("options").scale and std.mem.eql(u8, arg, "STREAM_BUILD")) {
+                streamBuild(io) catch return 121;
+                return 122; // The agent must cancel before publication.
+            }
             if (@import("options").scale and std.mem.startsWith(u8, arg, "INDEX")) {
                 @import("tree").buildChild(io, arg) catch return 121;
                 return 0;
@@ -184,4 +188,24 @@ fn pauseRecord(stderr: bool) u8 {
     if (linux.write(if (stderr) 2 else 1, &bytes, binary.tail) != binary.tail) return 126;
     if (linux.nanosleep(&.{ .sec = 2, .nsec = 0 }, null) != 0) return 118;
     return 117;
+}
+
+// A disposable second job starts an index and emits ordered diagnostics.
+// The agent revokes it after 64 records, while both pipes still hold data.
+fn streamBuild(io: std.Io) !void {
+    const wire = @import("binary.zig");
+    var token: [1]u8 = undefined;
+    if (linux.read(0, &token, 1) != 1 or token[0] < 'A' or token[0] > 'T') return error.BadJob;
+    const file = try std.Io.Dir.cwd().openFile(io, "/src/.batch", .{ .follow_symlinks = false });
+    defer file.close(io);
+    var step: [1]u8 = undefined;
+    if (try file.readPositional(io, &.{&step}, 2) != 1 or step[0] != token[0] - '@') return error.StaleBatch;
+    const digest = try @import("tree").firstPackage(io);
+    var bytes: [wire.record]u8 = undefined;
+    for (0..68) |index| {
+        wire.fill(&bytes, (@as(u32, token[0]) << 16) | @as(u32, @intCast(index)));
+        if (index == 0) bytes[4..36].* = digest;
+        const fd: i32 = if (index % 2 == 0) 1 else 2;
+        if (linux.write(fd, &bytes, bytes.len) != bytes.len) return error.StreamWrite;
+    }
 }

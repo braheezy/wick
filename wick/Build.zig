@@ -3,10 +3,23 @@
 const std = @import("std");
 const Build = @This();
 output: bool,
+stream: ?*@import("BuildStream.zig") = null,
 phase: enum { hello, cancelling, killed, progress, result, exit, done } = .hello,
 generation: u8 = '@',
 
 pub fn exchange(self: *Build, line: []const u8, reply: []u8) !usize {
+    if (self.stream) |s| {
+        if (s.phase == .sending) return s.accept(reply);
+        if (s.phase == .killed) {
+            var exit = "1 X A 137".*;
+            exit[4] = s.generation;
+            if (!std.mem.eql(u8, line, &exit)) return error.ExpectedKill;
+            s.phase = .idle;
+            const retired = s.generation;
+            if (self.generation <= 'T') s.begin(self.generation);
+            return (try std.fmt.bufPrint(reply, "1 D {c}\n", .{retired})).len;
+        }
+    }
     const text: []const u8 = switch (self.phase) {
         .hello => blk: {
             if (!std.mem.eql(u8, line, "1 HELLO")) return error.ExpectedHello;
@@ -34,6 +47,10 @@ pub fn exchange(self: *Build, line: []const u8, reply: []u8) !usize {
             } else if (self.generation == 'V') {
                 self.phase = .exit;
             } else {
+                if (self.stream) |s| {
+                    if (s.phase == .result) s.phase = .sending;
+                    if (self.generation == '@') s.begin('A');
+                }
                 self.generation += 1;
                 self.phase = if (self.output) .progress else .result;
             }

@@ -250,3 +250,4 @@ test {
 }
 
 pub const buildChild = @import("scale.zig").buildChild;
+pub const firstPackage = @import("scale.zig").firstPackage;

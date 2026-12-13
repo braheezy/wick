@@ -74,11 +74,15 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, prefix, "demand")) {
                 trial.demand_only = true;
             } else if (@import("options").scale) {
-                const Policy = enum { wake, notify, shared, second, quiet, output };
+                const Policy = enum { wake, notify, shared, second, quiet, output, single, burst };
                 const wait_policy = std.meta.stringToEnum(Policy, prefix) orelse return error.UnknownTrial;
                 wake_marker = wait_policy == .wake;
                 trial.notify = !wake_marker;
                 if (wait_policy == .quiet or wait_policy == .output) trial.build_output = wait_policy == .output;
+                if (wait_policy == .single or wait_policy == .burst) {
+                    trial.build_output = false;
+                    trial.burst = wait_policy == .burst;
+                }
                 trial.coexist = wait_policy == .shared or wait_policy == .second or trial.build_output != null;
                 if (wait_policy == .second) trial.port = .separate;
             } else return error.UnknownTrial;
@@ -209,6 +213,7 @@ const Trial = struct {
     notify: bool = false,
     coexist: bool = false,
     build_output: ?bool = null,
+    burst: ?bool = null,
     measure: ?@import("wick").Scheduler.Readiness = null,
     persistent: bool = false,
     inputs: ?*@import("wick").Inputs = null,
@@ -448,11 +453,14 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const separate = coexist and devices.trial.port == .separate;
     const channel = if (separate) &devices.data else &devices.control;
     var server = @import("wick"){ .listener = -1 };
+    const stream = if (devices.trial.burst != null) try std.heap.page_allocator.create(Session.BuildStream) else null;
+    defer if (stream) |s| std.heap.page_allocator.destroy(s);
+    if (stream) |s| s.* = .{ .burst = devices.trial.burst.? };
     if (coexist) {
         devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm, .probe = 0 };
         if (devices.trial.build_output) |output| {
             devices.session.probe = null;
-            devices.session.build = .{ .output = output };
+            devices.session.build = .{ .output = output, .stream = stream };
         }
         try devices.session.start();
         devices.control.handler = .{ .context = &devices.session, .exchange = Session.submitFixture };
@@ -460,7 +468,9 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     }
     defer if (coexist) {
         devices.control.handler = null;
+        devices.control.sink = null;
         devices.session.stop();
+        if (stream) |s| std.log.info("build_peak={d} retained={d}", .{ s.peak, @sizeOf(Session.BuildStream) });
     };
     var notifier = Notifier{ .vm = vm, .build = devices.trial.build_output != null, .opened = coexist and !separate };
     const listener = if (@import("options").scale and devices.trial.notify) blk: {
@@ -488,12 +498,31 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
         4_000_000
     else if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
     var bulk_start: ?usize = null;
+    var cancel_at: ?std.Io.Timestamp = null;
     var profile = @import("ExitProfile.zig"){};
     for (0..exit_count_max) |exit_index| {
         // Never overwrite a partially sent frame. One outstanding probe
         // gets first service, then the pending generation can use the port.
         if (coexist and devices.control.state == .waiting and devices.control.length == 0) {
             if (try devices.session.poll()) |bytes| {
+                if (stream) |s| {
+                    if (std.mem.startsWith(u8, bytes, "1 K ") and s.phase == .killed) {
+                        cancel_at = std.Io.Clock.awake.now(io);
+                    }
+                    if (std.mem.startsWith(u8, bytes, "1 D ")) {
+                        const sent = cancel_at orelse return error.UnexpectedExit;
+                        const latency = sent.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+                        cancel_at = null;
+                        std.log.info("retired={c} kill_ns={d} package={s}", .{
+                            bytes[4], latency, std.fmt.bytesToHex(s.package, .lower),
+                        });
+                        if (bytes[4] == 'T') std.log.info("stream_resident={d}", .{try vm.residentBytes()});
+                    }
+                    devices.control.sink = if (s.phase == .sending)
+                        .{ .context = &devices.session, .consume = Session.consumeBuild }
+                    else
+                        null;
+                }
                 try devices.control.respond(bytes);
                 try vm.setInterrupt(35, devices.control.transport.interruptAsserted());
             }
