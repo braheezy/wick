@@ -356,7 +356,9 @@ pub fn buildChild(io: Io, arg: []const u8) !void {
             return error.MissedKill;
         }
         if (assembly) {
-            try cache.build(io, code);
+            const empty: Key = @splat(0);
+            const notice = if (plan.full) &empty else batch[4 + slots * 2 ..][0..32];
+            try cache.build(io, code, notice);
             continue;
         }
         if (output and linux.write(2, &token, 1) != 1) return error.Progress;

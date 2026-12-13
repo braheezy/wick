@@ -251,3 +251,7 @@ test {
 
 pub const buildChild = @import("scale.zig").buildChild;
 pub const firstPackage = @import("scale.zig").firstPackage;
+
+test {
+    _ = @import("assembly.zig");
+}

@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from assembly_bench import edit, verify
+from assembly_bench import edit, expected_mask, notification, verify
 
 
 class AssemblyTests(unittest.TestCase):
@@ -27,6 +27,32 @@ class AssemblyTests(unittest.TestCase):
                 edit(root, step)
             self.assertEqual(original["b.s"], (root / "b.s").read_bytes())
             self.assertFalse((root / "moved.s").exists())
+
+    def test_timestamp_preserving_and_atomic_edits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            edit(root, 0)
+            path = root / "a.s"
+            before = path.stat()
+            original = path.read_bytes()
+            self.assertEqual(1, edit(root, 2))
+            after = path.stat()
+            self.assertEqual(before.st_mtime_ns, after.st_mtime_ns)
+            self.assertEqual(before.st_size, after.st_size)
+            self.assertEqual(before.st_ino, after.st_ino)
+            self.assertNotEqual(original, path.read_bytes())
+            self.assertEqual(1, edit(root, 7))
+            self.assertNotEqual(after.st_ino, path.stat().st_ino)
+
+    def test_notice_layout_and_faults(self):
+        empty = bytes(32)
+        self.assertEqual(b"D\x02\x03\x03" + bytes(28), notification(3, [1, 2, 1], empty))
+        self.assertEqual(empty, notification(12, [1], empty))
+        previous = notification(17, [1], empty)
+        self.assertEqual(previous, notification(18, [2], previous))
+        self.assertEqual(0, expected_mask(6, True))
+        for step in (0, 1, 5, 10, 12, 15, 18, 20, 21, 22):
+            self.assertEqual(15, expected_mask(step, True))
 
     def test_generation_status_attempts_and_output_are_all_required(self):
         digest = "a" * 64

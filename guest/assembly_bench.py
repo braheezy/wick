@@ -11,7 +11,8 @@ TOOL = "a65bea74daac99f7683f282b6384550bbb1c90c716b461ab00527e94375b165b"
 
 
 def source(symbol, value):
-    return f"TEXT ·{symbol}(SB),4,$0-0\n MOVD ${value}, R0\n RET\n"
+    padding = " " if len(str(value)) == 1 else ""
+    return f"TEXT ·{symbol}(SB),4,$0-0\n MOVD ${value}, R0{padding}\n RET\n"
 
 
 def edit(root, step):
@@ -23,17 +24,49 @@ def edit(root, step):
         return
     case = CASES[(step - 1) % len(CASES)]
     if case == "edit":
-        (root / "a.s").write_text(source("a", step))
+        path = root / "a.s"
+        if step in (7, 17):
+            tmp = path.with_suffix(".saving")
+            tmp.write_text(source("a", step))
+            tmp.replace(path)
+        else:
+            old = path.stat()
+            path.write_text(source("a", step))
+            os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        return 1
     elif case == "rename":
         first, second = root / "b.s", root / "moved.s"
         if first.exists():
             first.rename(second)
         else:
             second.rename(first)
+        return 2
     elif case == "delete":
         (root / "value.h").unlink()
+        return 8
     elif case == "recover":
         (root / "value.h").write_text(f"#define VALUE {step}\n")
+        return 8
+    return 0
+
+
+def notification(step, changes, previous):
+    # Keep the independent lifecycle wake even when the dependency
+    # notification is dropped or repeated. A zero slot requests a rescan.
+    if step == 12:
+        return bytes(32)
+    if step == 18:
+        return previous
+    mask = 0
+    for change in changes:
+        mask |= change
+    return bytes((ord("D"), step - 1, step, mask)) + bytes(28)
+
+
+def expected_mask(step, delta):
+    if not delta or step in (0, 1, 12, 18, 21, 22) or step % 5 == 0:
+        return 15
+    return (0, 1, 2, 8, 8)[(step - 1) % 5]
 
 
 def clean(root, env, asm):

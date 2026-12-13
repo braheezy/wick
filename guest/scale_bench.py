@@ -46,7 +46,9 @@ def editor(root, count, build=False):
             break
         case = (step - 1) % 5
         if build:
-            assembly.edit(root, step)
+            mask = assembly.edit(root, step)
+            print(now_ns(), mask, flush=True)
+            continue
         elif step == 23:
             tmp = root / "pkg0/.saving"
             tmp.write_bytes(data(0, step))
@@ -99,11 +101,16 @@ def reference(state, step):
     return ids, hashlib.sha256(b"".join(packages)).digest(), packages[0].hex()
 
 
-def change(child):
+def change(child, changes=None):
     start = now_ns()
     child.stdin.write(b"edit\n")
     child.stdin.flush()
-    done = int(child.stdout.readline())
+    result = child.stdout.readline().split()
+    if changes is not None:
+        if len(result) != 2 or int(result[1]) not in (0, 1, 2, 4, 8):
+            raise RuntimeError("bad assembly edit")
+        changes.append(int(result[1]))
+    done = int(result[0])
     if not start <= done <= now_ns():
         raise RuntimeError("invalid editor completion time")
     return done
@@ -115,10 +122,10 @@ def send(detector, cmd):
     return detector.stdout.readline().split()
 
 
-def reconcile(detector, writer, expected, step):
+def reconcile(detector, writer, expected, step, changes=None):
     if detector is None:
         if step == 22:
-            change(writer)
+            change(writer, changes)
         return expected, step in (0, 21, 22), dict(cpu_ms=0, rss=0, watches=0, meta=0, hashed=0,
                                                   dirty=0)
     report = send(detector, {21: b"l", 22: b"r"}.get(step, b"s"))
@@ -155,12 +162,13 @@ def publish(root, groups, step, ids, full, key):
     tmp.replace(root / ".batch")
 
 
-def measure(vm, writer, detector, root, groups, references, signal, policy, build):
+def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta):
     history = deque(maxlen=16)
     rows = []
     cpu = None
     step = 0
     verified = None
+    previous = bytes(32)
     released = False
     cancelled = False
     samples = []
@@ -265,8 +273,12 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 step += 1
                 expected, key, package = references[step]
                 before_edit, before_requests, prompt = cpu, requests, wall
-                done = change(writer)
-                ids, full, row = reconcile(detector, writer, expected, step)
+                changes = [] if build else None
+                done = change(writer, changes)
+                ids, full, row = reconcile(detector, writer, expected, step, changes)
+                if delta:
+                    key = assembly.notification(step, changes, previous)
+                    previous = key
                 reconciled = now_ns()
                 row["during"] = 0
                 row["detect_ms"] = (reconciled - done) / 1e6
@@ -279,6 +291,13 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     vm.stdin.buffer.write(bytes([step]) * (2 if step == 21 else 1))
                     vm.stdin.flush()
             if build:
+                if "] cycle source" in line:
+                    source_start = requests
+                mask = re.search(r"source_mask=(\d+)", line)
+                if mask:
+                    if int(mask[1]) != assembly.expected_mask(step, delta):
+                        raise RuntimeError(f"unexpected dependency mask at generation {step}")
+                    checked = step
                 if "] object " in line:
                     if verified is not None:
                         raise RuntimeError("duplicate object report")
@@ -287,11 +306,11 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     if step:
                         row["assembler_runs"] = attempts
             if "] cycle begin" in line:
-                verified = None
+                verified = checked = source_start = None
                 start_cpu, first = cpu, requests
             match = re.search(r"\] cycle built (\d+) (\d+)", line)
             if match:
-                if int(match[1]) != step or (build and verified != step):
+                if int(match[1]) != step or (build and (verified != step or checked != step or source_start is None)):
                     raise RuntimeError("wrong generation")
                 if step == 0:
                     cold = int(match[2]) / 1e6
@@ -302,6 +321,9 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     ack = re.search(r"ack=(\d+)", line)
                     if ack:
                         row["ack_ms"] = int(ack[1]) / 1e6
+                    if build:
+                        row.update(source_requests=requests - source_start,
+                                   peer_requests=source_start - first)
                     row.update(verified_ms=(end - done) / 1e6,
                                cycle_ms=(wall - prompt) / 1e6,
                                wait_requests=first - before_requests,
@@ -320,7 +342,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -347,7 +369,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
             stack.callback(detector.kill)
         if build:
-            references = [([0], *reference(state, 0)[1:])] * 23
+            references = [([0], bytes(32), reference(state, 0)[2])] * 23
         else:
             references = [reference(state, step) for step in range(23)]
         expected, key, _ = references[0]
@@ -369,7 +391,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         timer = threading.Timer(40, stop)
         timer.start()
         try:
-            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build)
+            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build, delta)
             if detector:
                 # End with a pending event, without issuing another generation.
                 name(root, 0).write_bytes(data(0, 99))
@@ -448,11 +470,18 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
             stats.update(resources)
             stats["attempts"] = sum(r["assembler_runs"] for r in warm[1:])
             stats["cache_hits"] = 3 * (len(warm) - 1) - stats["attempts"]
-            stats["empty_cache"] = {key: warm[0][key] for key in
-                                    ("verified_ms", "vm_cycle_ms", "cycle_requests")}
-            stats["assembly"] = {case: {key: median(r[key] for r in warm[i or 5::5])
-                                        for key in ("verified_ms", "vm_cycle_ms", "cycle_requests")}
-                                 for i, case in enumerate(assembly.CASES)}
+            metrics = ("verified_ms", "vm_cycle_ms", "source_requests", "peer_requests", "cycle_requests")
+            stats["validation"] = "delta" if delta else "full"
+            stats["empty_cache"] = {key: warm[0][key] for key in metrics}
+            stats["assembly"] = {}
+            for i, case in enumerate(assembly.CASES):
+                # Generation A is the empty-cache rebuild, not a no-op.
+                samples_case = warm[i::len(assembly.CASES)]
+                if i == 0:
+                    samples_case = samples_case[1:]
+                stats["assembly"][case] = {key: median(r[key] for r in samples_case) for key in metrics}
+            stats["faults"] = {str(i): {key: warm[i - 1][key] for key in metrics} for i in (12, 18)}
+            stats["warm_totals"] = {key: sum(r[key] for r in warm[1:]) for key in metrics}
         if policy in ("shared", "second"):
             if not resources or any(not r.get("probes") for r in warm):
                 raise RuntimeError("missing Wick replies")
@@ -480,6 +509,12 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment in ("--delta", "--delta-reverse"):
+        arms = [(policy, delta) for policy in ("quiet", "stop4") for delta in (False, True)]
+        assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
+                                             build=build, delta=arm[1]),
+                     reversed(arms) if experiment.endswith("-reverse") else arms)
+        return
     if experiment in ("--assemble", "--assemble-reverse"):
         policies = ("quiet", "retire4", "stop4")
         assembly.run(lambda policy, build: trial(binary, probe, image, 1, "explicit", policy, build=build),

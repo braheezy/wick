@@ -1512,3 +1512,40 @@ External cancellation through verified exit, p95 ms (sample count). Subgroups ar
 ### 7a. Reduce source revalidation without losing edits
 
 Compare full content revalidation with an explicit generation-bound dependency delta on the same real assembler workload, quiet and under early-stop contention. Exercise timestamp-preserving changes, an atomic replacement, rename, header deletion, failed compilation, recovery and missing or duplicated notifications. Fall back to full verification on gaps. Require clean-reference equivalence and report source requests separately from competing work, along with CPU, cache reuse and verified latency.
+
+**Experiment.** Use the pinned assembler, private object cache and clean reference from milestone 7. Compare full reads and explicit dependency notifications in quiet and four-record early-stop trials. The writer reports changes only after each completed edit. Generations 2 and 12 preserve size and mtime, 7 and 17 atomically replace the source, and each five-generation cycle includes a rename, missing header, failed assembly and recovery. The driver drops the dependency notification at generation 12 and repeats generation 17 at 18, when a different file changes. The independent lifecycle wake still arrives in both cases.
+
+```sh
+python3 -B guest/assembly_test.py
+for order in --delta-reverse --delta; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$order"
+done
+```
+
+For assembly only, the 32-byte key slot of the existing generation batch carries `D`, base generation, target generation and four dirty bits followed by zero padding. Bits 0–3 select a.s, b.s or its renamed path, c.s and value.h. A valid empty mask authorizes a no-op. Absent or malformed notices, discontinuities, explicit full requests, empty caches and a previous failed compile force all four inputs to be checked. Each build still hashes the actual objects. The child appends its applied mask to the milestone 7 report. The driver independently checks that mask, invocation count, status and digest.
+
+**Accounting.** The first 19 warm builds after the empty-cache reset include three no-ops and four of each other operation, including injected faults. Count VirtioFS submissions from cycle start until the competitor stalls as peer requests. Count the subsequent interval through verified build acknowledgement as source requests, including the batch and assembler reads. The separate wake marker and work after acknowledgement are outside both intervals. Attribution is by phase and can include delayed filesystem cleanup. CPU covers the VM process from edit prompt to acknowledgement. Latency starts at edit completion. Later cancellation and final recovery checks remain enabled.
+
+**Hardware results.** Three rounds in reverse, forward and reverse order. All 276 generation reports across 12 boots matched the clean oracle, including 48 expected failures. Each boot reused 41 of 57 warm object opportunities. In each delta boot the dropped edit and repeated notification both forced full reads (37 source requests quiet, 36 under contention). The table gives totals over 19 warm builds, mean verified latency and median no-op source requests.
+
+| Round | Peer | Reads | Source | Peer requests | CPU ms | Mean ms | No-op requests |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Quiet | Full | 702 | 0 | 36.93 | 1.774 | 32 |
+| 1 | Quiet | Delta | 443 | 0 | 32.43 | 1.622 | 7 |
+| 1 | Stop | Full | 683 | 1900 | 77.56 | 3.085 | 30 |
+| 1 | Stop | Delta | 424 | 1900 | 68.50 | 2.714 | 5 |
+| 2 | Quiet | Full | 702 | 0 | 37.37 | 1.787 | 31 |
+| 2 | Quiet | Delta | 442 | 0 | 31.26 | 1.565 | 6 |
+| 2 | Stop | Full | 682 | 1900 | 77.32 | 3.033 | 30 |
+| 2 | Stop | Delta | 424 | 1902 | 90.17 | 3.797 | 5 |
+| 3 | Quiet | Full | 703 | 0 | 38.71 | 1.877 | 32 |
+| 3 | Quiet | Delta | 444 | 0 | 35.59 | 1.822 | 7 |
+| 3 | Stop | Full | 682 | 1900 | 78.40 | 3.087 | 30 |
+| 3 | Stop | Delta | 422 | 1903 | 85.18 | 3.530 | 5 |
+
+**Decision.** Delta validation reduced source submissions by 37–38% and improved quiet mean latency in all three rounds. Under contention, the peer accounted for about 100 submissions per generation. CPU and latency regressed in two rounds. Keep full validation as the default. The explicit writer is trusted to report every change within a valid generation. A correctly sequenced but incomplete mask can still miss edits.
+
+### 7b. Verify dependency changes from an independent editor
+
+Compare writer-supplied masks and full verification with native macOS observation of the same real assembly workload. Remove edit hints from the independent writer. Include a same-size timestamp-preserving overwrite, atomic save, rename, failed compile, dropped event history and an edit during reconciliation. Require a stable generation or bounded retry before publishing, rescan after gaps and verify every result against a clean build. Separate detection CPU and latency, source and peer requests, and total edit latency. Alternate policies under contention to investigate the 7a timing regressions.

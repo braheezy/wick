@@ -154,6 +154,8 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, outpu
                 try tx.send(prefix[0..3]);
             }
         }
+        // The competing producer is stalled and has finished its source reads.
+        if (assembly) try log.writeStreamingAll(io, "cycle source\n");
         try writeToken(job.input, code);
         if (output) {
             try readToken(job.child.err, code);
@@ -167,10 +169,11 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, outpu
         }
         if (assembly) {
             try ready(job.child.out);
-            var report: [35]u8 = undefined;
+            var report: [36]u8 = undefined;
             if (linux.read(job.child.out, &report, report.len) != report.len or report[0] != code)
                 return error.BadAssemblyReport;
             var line: [128]u8 = undefined;
+            try log.writeStreamingAll(io, try std.fmt.bufPrint(&line, "source_mask={d}\n", .{report[35]}));
             try log.writeStreamingAll(io, try std.fmt.bufPrint(&line, "object {d} {d} {d} {s}\n", .{ step, report[1], report[2], std.fmt.bytesToHex(report[3..35].*, .lower) }));
         } else try readToken(job.child.out, code);
         if (!preempt) {
