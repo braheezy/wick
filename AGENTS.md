@@ -1,10 +1,12 @@
-Read [NOTES.md](NOTES.md) for the architecture and [PLAN.md](PLAN.md) for implementation order and acceptance criteria.
+Read [NOTES.md](agents/NOTES.md) for the architecture and [PLAN.md](agents/PLAN.md) for implementation order and acceptance criteria. See [HISTORY.md](agents/HISTORY.md) for archived experiments and measurements.
+
+Keep agent documentation in `agents/` except for this root `AGENTS.md`.
 
 Suggest commit messages after large changes.
 
 ## Zig quality
 
-Run `zig build check` for routine Zig changes. For split-queue changes also run `zig build test --fuzz=10000`. See [README.md](README.md) for optional coverage, lint, complexity, and boot benchmark commands.
+Run `zig build check` for routine Zig changes. For split-queue changes also run `zig build test --fuzz=10000`.
 
 Load the `zig-tiger-style` skill before writing, reviewing, or refactoring Zig, including build scripts and generators. Use it to guide design and review the diff before handoff. If the skill is unavailable, apply these baseline rules:
 

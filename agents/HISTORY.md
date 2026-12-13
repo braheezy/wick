@@ -25,7 +25,7 @@ Pin a kernel revision, configuration, and initramfs build. Implement direct Imag
 
 **Done when** one diagnostic command boots the pinned guest, observes a userspace readiness marker within a timeout, and shuts it down cleanly. Record VM setup and boot-to-ready timings.
 
-Verified on the reference Mac with the Ubuntu ARM64 Image identified in [README.md](README.md). PID 1 returned from a virtual timer sleep, printed its readiness marker, and powered off. One Debug run measured 325 ms from kernel entry to readiness with verbose console output.
+Verified on the reference Mac with an Ubuntu ARM64 Image. PID 1 returned from a virtual timer sleep, printed its readiness marker, and powered off. One Debug run measured 325 ms from kernel entry to readiness with verbose console output.
 
 ## 3. Add storage and guest control
 
