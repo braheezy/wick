@@ -749,3 +749,29 @@ For the two checkpoint policies latency starts at receipt of the progress header
 ### 6c. Deliver independent cancellation across the full grant lifetime
 
 Move request arrival off fixture progress notifications. Exercise cancellation before the first byte, during an arbitrary partial read, and racing publication. Keep one bounded pending control request with generation checks, explicit completion ordering and reset teardown. Verify both surviving and cancelled producers with a stalled peer. Compare arrival-to-wait latency and throughput with 6b, including the cost when no request arrives.
+
+**Implemented.** Use the 5z command with `-Dbulk-policy=independent -Dbulk-rounds=4` replacing its round count. Repeat without `-Dwick-net=true` for isolated delivery. Run the 5z recovery command with `live` and `silent` instead of `ring` to reset with an independent kill outstanding. The replay uses the same UIO validation, console fallback and Docker stream verification as 6b.
+
+- `ring` and `polling` compare ordinary grants with polling both descriptors on every record. Both hold the two replay kills until publication, so no independent command interrupts the read loop.
+- `interrupt` and `blocked` retain the 6b guest checkpoints for comparison.
+- `live` issues a kill alongside the selected peer grant, then races a second kill against the console TX notification before reading the reply. The harness requires 0 bytes consumed in the first case and a full 65,536-byte publication in the second. It verifies the resumed stream and the retained snapshot, including a reader disconnect.
+- `silent` saturates the surviving client's socket first. A host thread sleeps 10 ms, timestamps arrival and wakes the vCPU without waiting for guest output. The victim sleeps for two seconds, either without writing or after one stdout record and 137 bytes of stderr. The harness checks offsets 0 and 4,233. The survivor drains its buffered data after verified exit. The owner joins the timer on consumption or teardown.
+
+**Ordering.** The grant stays with PID 1 until preemption or validated publication. The guest checks control before each read with a 500 ms grant deadline and a bounded resume wait. A preempted victim cannot publish. For publication first, only header bytes may follow the snapshot, even if the console combines or fragments replies. Tests cover duplicate requests, wrong generations, impossible byte counts, oversized payloads, snapshot isolation and reset during a timer wait. The replay injects requests within the VMM. External API ingress remains outside the measurement.
+
+**ReleaseSafe results.** Four rotated rounds per workload, eight boots and 16 cancellations per mode. Each row reports median verified throughput, host process CPU and maximum arrival-to-verified-wait latency. With 16 samples, nearest-rank p95 and p99 both equal the maximum.
+
+| Mode | Isolated MiB/s | CPU ms | Max µs | Mixed MiB/s | CPU ms | Max µs | Checks/s | UDP µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ring | 530.6 | 40.9 | 604 | 218.9 | 87.8 | 1449 | 437.7 | 24.4 |
+| Polling | 525.1 | 41.1 | 561 | 216.7 | 88.5 | 1425 | 433.5 | 24.2 |
+| Interrupt | 545.8 | 39.7 | 253 | 218.1 | 87.8 | 1537 | 436.1 | 23.5 |
+| Live | 514.2 | 41.7 | 306 | 213.9 | 89.9 | 550 | 427.8 | 24.2 |
+| Blocked | 507.2 | 42.1 | 721 | 214.4 | 89.1 | 1472 | 428.7 | 23.3 |
+| Silent | 257.3 | 50.4 | 586 | 191.7 | 89.2 | 315 | 383.4 | 13.3 |
+
+**Decision.** Keep independent cancellation opt-in. Polling cost about 1% of throughput in these runs. The largest mixed live samples were 529 µs before output and 550 µs racing publication. The silent case took up to 315 µs without output and 215 µs after partial stderr. The silent throughput interval includes two deliberate 10 ms sleeps, while cancellation timing begins at timer expiry. Those sleeps also change UDP overlap. Checkpoint and independent requests arrive at different positions, and the isolated live maximum exceeded the checkpoint maximum. Repeat with actual clients before drawing latency conclusions.
+
+### 6d. Drive cancellation from independent Wick clients
+
+Connect the bounded live grant path to the per-user Wick socket. Accept a Docker-compatible kill request while attach is backpressured and wait is outstanding. Route by active generation and keep HTTP parsing off the vCPU. Test stale IDs, duplicate requests, disconnect, completion racing cancellation and shutdown with a pending request. Verify client-visible stream bytes and exit status through a real socket. Measure request ingress through wait response and compare steady streaming with 6c.

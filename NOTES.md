@@ -293,6 +293,8 @@ Before opening clients, Wick offers a layout CRC covering the descriptor revisio
 
 The [6b replay](PLAN.md#6b-service-control-requests-during-a-blocked-output-grant) adds an interruptible four-slot grant (`P`). A progress header reserves a control reply without publishing data. PID 1 polls the console and the current pipe together, prioritizing control and retaining at most the remainder of one record in the granted slot. A kill retires exactly the named generation. If the producer survives, a resume command (`V`) continues that grant without new credit. Completion still requires the original sequence and validated descriptors. A paused fixture (`A`) tests cancellation of the producer itself. These are explicit replay checkpoints. Ordinary grants still wait for publication.
 
+The [6c replay](PLAN.md#6c-deliver-independent-cancellation-across-the-full-grant-lifetime) lets one kill cross a live four-slot grant (`L`) on the same console. PID 1 polls control and the current pipe together before every read. The console wins ties. A preemption event (kind 9) carries the victim generation, wait status in the high byte and unpublished byte count in the low 24 bits. The host uses that count only for validation and measurement. A surviving producer keeps its cursor in PID 1 and waits for `V`. If publication wins instead, the stopped owner validates and copies the grant once and accepts only an exit header over that snapshot. The worker verifies the exit before delivering surviving bytes. No additional ring slots or worker access to guest RAM are required. The silent fixture (`Z`) exercises cancellation before the first byte.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

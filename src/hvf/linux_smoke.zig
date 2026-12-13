@@ -431,7 +431,9 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 // Abandon a live grant with the other reader stalled.
                 if (devices.trial.reset_overlap) {
                     if (devices.session.grant) |grant| {
-                        if (grant.first == 4 and devices.trial.policy != .interrupt) {
+                        if (grant.first == 4 and devices.trial.policy != .interrupt and
+                            devices.trial.policy != .live and devices.trial.policy != .silent)
+                        {
                             try devices.control.write(.status, 0);
                             return error.MissedControlReset;
                         }
@@ -439,6 +441,8 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 }
             }
         }
+        if (wick_enabled and devices.session.arrival_armed)
+            try deliverKill(devices, false);
         if (balloon_enabled) try devices.reclaim.update(io, devices, vm.busy());
         switch (try vm.next()) {
             .progress => {
@@ -483,7 +487,13 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 return console.verified;
             },
             .mmio => |access| {
-                if (wick_enabled and devices.session.arrival_armed) devices.session.arrive();
+                if (wick_enabled and devices.session.arrival_armed) {
+                    const tx = access.address == 0x0a001050 and access.write == 1;
+                    try deliverKill(devices, tx);
+                    // Use the negotiated policy. Missing UIO downgrades
+                    // the requested live replay to ordinary console credit.
+                    if (devices.session.arrival_armed) devices.session.arrive();
+                }
                 if (bulk_start != null) profile.record(access);
                 const ipa = access.address;
                 const value = if (ipa >= 0x0a000000 and ipa < 0x0a005000 and ipa & 0xfff < 0x200)
@@ -630,3 +640,14 @@ const Console = struct {
         }
     }
 };
+
+fn deliverKill(devices: *Devices, tx: bool) !void {
+    if (devices.control.state != .waiting) return;
+    const bytes = try devices.session.independent(tx) orelse return;
+    try devices.control.respond(bytes);
+    if (devices.trial.reset_overlap) {
+        try devices.control.write(.status, 0);
+        return error.MissedControlReset;
+    }
+    try devices.vm.setInterrupt(35, devices.control.transport.interruptAsserted());
+}

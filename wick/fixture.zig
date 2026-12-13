@@ -13,6 +13,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (argument) |arg| {
             if (@import("options").network and (std.mem.eql(u8, arg, "MIX") or
                 std.mem.eql(u8, arg, "MIXTAIL"))) return mixed(io, arg.len == 7) catch 115;
+            if (std.mem.eql(u8, arg, "SILENT")) {
+                if (linux.nanosleep(&.{ .sec = 2, .nsec = 0 }, null) != 0) return 118;
+                return 117;
+            }
             if (std.mem.eql(u8, arg, "PAUSE_OUT")) return pauseRecord(false);
             if (std.mem.eql(u8, arg, "PAUSE_ERR")) return pauseRecord(true);
             if (std.mem.eql(u8, arg, "BINARY")) return produce(false, null);

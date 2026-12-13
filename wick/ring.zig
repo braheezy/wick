@@ -56,7 +56,7 @@ pub const Grant = struct {
         if (cmd.id == 0) return error.BadGeneration;
         const count: usize = switch (cmd.op) {
             .grant, .tail => 1,
-            .burst, .probe, .resume_grant => wire.depth,
+            .burst, .probe, .resume_grant, .live => wire.depth,
             else => return error.NoCredit,
         };
         if (cmd.op == .tail) {

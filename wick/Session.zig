@@ -12,6 +12,10 @@ bulk: ?*Server.Bulk = null,
 region: ?*const @import("ring.zig").Region = null,
 grant: ?@import("ring.zig").Grant = null,
 arrival_armed: bool = false,
+kill_sent: bool = false,
+timer: ?std.Thread = null,
+timer_ready: std.atomic.Value(bool) = .init(false),
+timer_at: ?std.Io.Timestamp = null,
 overlap: ?@import("Overlap.zig") = null,
 context: *anyopaque,
 wake: *const fn (*anyopaque) void,
@@ -52,6 +56,9 @@ fn revoke(self: *Session) void {
     self.phase = .done;
     self.grant = null;
     self.arrival_armed = false;
+    self.kill_sent = false;
+    if (self.timer) |thread| thread.join();
+    self.timer = null;
     self.region = null;
 }
 
@@ -101,6 +108,11 @@ pub fn poll(self: *Session) !?[]const u8 {
         if (bulk.pending.op == .kill) bulk.dispatched = std.Io.Clock.awake.now(self.io);
         bulk.receiver.used = 0;
         self.arrival_armed = bulk.armArrival(self.server.network);
+        if (self.arrival_armed and bulk.policy == .silent) {
+            std.debug.assert(self.timer == null);
+            self.timer_ready.store(false, .monotonic);
+            self.timer = try std.Thread.spawn(.{}, delayedRequest, .{self});
+        }
         if (bulk.port == .ring) {
             self.grant = try bulk.ringGrant();
         } else self.region = null;
@@ -196,7 +208,14 @@ fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
     if (self.phase != .running) return error.ControlBusy;
     const bulk = self.bulk orelse return error.UnexpectedData;
     if (data != (bulk.port == .separate and bulk.pending.op == .grant)) return error.WrongPort;
-    if (!try bulk.receiver.append(bytes)) return;
+    if (self.kill_sent) return self.acceptKill(bytes);
+    if (!try bulk.receiver.append(bytes)) {
+        // The ring has header-only replies. Never accumulate an advertised
+        // payload while a second command could arrive.
+        if (self.grant != null and bulk.receiver.used >= @import("binary.zig").header)
+            return error.BadSize;
+        return;
+    }
     if (self.grant) |grant| {
         const wire = @import("binary.zig");
         const event = try wire.Event.decode(bulk.receiver.bytes[0..wire.header]);
@@ -271,6 +290,8 @@ test "reset abandons pending grant and rejects late publication" {
 
 pub fn arrive(self: *Session) void {
     if (!self.arrival_armed) return;
+    const policy = self.bulk.?.policy;
+    if (policy == .live or policy == .silent) return;
     std.debug.assert(self.phase == .running);
     self.bulk.?.requestCancellation(std.Io.Clock.awake.now(self.io));
     self.arrival_armed = false;
@@ -319,4 +340,184 @@ test "checkpoint never snapshots guest slots and replay cannot retire the wrong 
     event.encode(&header);
     try std.testing.expect(try bulk.receiver.append(&header));
     try std.testing.expectError(error.CancelFailed, bulk.step(session.io, &server, &response));
+}
+
+// Only the timer timestamp crosses threads. The owner joins the timer
+// before reuse or vCPU teardown, including on reset with a request armed.
+fn delayedRequest(self: *Session) void {
+    self.timer_at = if (std.Io.sleep(self.io, .fromMilliseconds(10), .awake))
+        std.Io.Clock.awake.now(self.io)
+    else |_|
+        null;
+    self.timer_ready.store(true, .release);
+    self.wake(self.context);
+}
+
+// Replay chooses arrival independently of the guest. The second live
+// request races the TX kick, before the owner has inspected any reply.
+pub fn independent(self: *Session, tx: bool) !?[]const u8 {
+    if (!self.arrival_armed) return null;
+    const bulk = self.bulk.?;
+    var arrived = std.Io.Clock.awake.now(self.io);
+    switch (bulk.policy) {
+        .silent => {
+            if (!self.timer_ready.load(.acquire)) return null;
+            self.timer.?.join();
+            self.timer = null;
+            arrived = self.timer_at orelse return error.TimerFailed;
+        },
+        .live => if (bulk.round == 1 and !tx) return null,
+        else => return null,
+    }
+    const n = try bulk.issueKill(arrived, &self.response);
+    self.arrival_armed = false;
+    self.kill_sent = true;
+    bulk.dispatched = std.Io.Clock.awake.now(self.io);
+    return self.response[0..n];
+}
+
+// A TX buffer can hold a fragmented header or both publication and
+// exit. Never append a guest payload over a retained host snapshot.
+fn acceptKill(self: *Session, bytes: []const u8) !void {
+    const wire = @import("binary.zig");
+    const bulk = self.bulk.?;
+    const receiver = &bulk.receiver;
+    if (receiver.used >= wire.header) return error.BadSize;
+    var rest = bytes;
+    for (0..2) |_| {
+        const n = @min(rest.len, wire.header - receiver.used);
+        @memcpy(receiver.bytes[receiver.used..][0..n], rest[0..n]);
+        receiver.used += n;
+        rest = rest[n..];
+        if (receiver.used != wire.header) return;
+        const event = try wire.Event.decode(receiver.bytes[0..wire.header]);
+        const target = bulk.cancellation.?.target;
+        if (event.kind == .published) {
+            const grant = self.grant orelse return error.StalePublication;
+            const pages = self.region orelse return error.NoRegion;
+            const begin = std.Io.Clock.awake.now(self.io);
+            try grant.snapshot(pages, event, receiver.bytes[wire.header..]);
+            const end = std.Io.Clock.awake.now(self.io);
+            bulk.snapshot_ns += begin.durationTo(end).toNanoseconds();
+            bulk.retained = true;
+            self.grant = null;
+            receiver.used = 0;
+            if (rest.len == 0) return;
+            continue;
+        }
+        if (rest.len != 0) return error.ExcessBytes;
+        if (event.id != target) return error.StaleGeneration;
+        if (bulk.retained) {
+            if (event.kind != .exited or event.value != 137) return error.CancelFailed;
+        } else {
+            if (event.kind != .preempted or event.value >> 24 != 137)
+                return error.CancelFailed;
+            if (event.value & 0xffffff >= wire.batch * wire.depth) return error.BadSequence;
+        }
+        const used = if (bulk.retained) wire.batch * wire.depth else event.value & 0xffffff;
+        std.log.info("bulk independent target={d} bytes={d}", .{ target, used });
+        const exit = wire.Event{ .kind = .exited, .id = target, .value = 137 };
+        exit.encode(receiver.bytes[0..wire.header]);
+        bulk.pending = .{ .op = .kill, .id = target };
+        self.grant = null;
+        self.kill_sent = false;
+        self.phase = .pending;
+        self.submit.set(self.io);
+        return;
+    }
+    return error.ExcessBytes;
+}
+
+fn liveTestSession(server: *Server, bulk: *Server.Bulk) !Session {
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    bulk.* = .{ .port = .ring, .policy = .live, .pending = .{ .op = .live, .id = 2 } };
+    return .{
+        .io = std.testing.io,
+        .server = server,
+        .bulk = bulk,
+        .grant = try bulk.ringGrant(),
+        .phase = .running,
+        .arrival_armed = true,
+        .context = server,
+        .wake = Wake.notify,
+    };
+}
+
+test "publication racing kill preserves the stopped owner snapshot through split exit" {
+    const ring = @import("ring.zig");
+    const wire = @import("binary.zig");
+    var server = Server{ .listener = -1 };
+    var bulk: Server.Bulk = undefined;
+    var session = try liveTestSession(&server, &bulk);
+    var pages: ring.Region = @splat(42);
+    for (0..wire.depth) |i| ring.publish(&pages, 2, @intCast(i), wire.batch);
+    session.region = &pages;
+    var bytes: [2 * wire.header]u8 = undefined;
+    const publication = wire.Event{ .kind = .published, .id = 2, .value = 0 };
+    const exit = wire.Event{ .kind = .exited, .id = 1, .value = 137 };
+    publication.encode(bytes[0..wire.header]);
+    exit.encode(bytes[wire.header..]);
+    try consumeControl(&session, bytes[0..3]);
+    try std.testing.expect(try session.independent(false) != null);
+    try std.testing.expectError(error.ControlBusy, bulk.issueKill(.zero, &session.response));
+    try consumeControl(&session, bytes[3 .. wire.header + 5]);
+    try std.testing.expect(bulk.retained and session.grant == null);
+    try std.testing.expect(!session.submit.isSet());
+    @memset(&pages, 0);
+    try consumeControl(&session, bytes[wire.header + 5 ..]);
+    try std.testing.expect(session.submit.isSet() and bulk.pending.op == .kill);
+    try std.testing.expect(std.mem.allEqual(u8, bulk.receiver.bytes[wire.header..], 42));
+    try std.testing.expectError(error.ControlBusy, consumeControl(&session, &bytes));
+}
+
+test "live reply rejects an oversized payload, stale victim, impossible offset and late exit" {
+    const wire = @import("binary.zig");
+    var server = Server{ .listener = -1 };
+    var bulk: Server.Bulk = undefined;
+    var session = try liveTestSession(&server, &bulk);
+    var bytes: [wire.header]u8 = undefined;
+    var event = wire.Event{ .kind = .data, .id = 2, .value = 0 };
+    event.encode(&bytes);
+    try std.testing.expectError(error.BadSize, consumeControl(&session, &bytes));
+    session = try liveTestSession(&server, &bulk);
+    _ = try session.independent(false);
+    event = .{ .kind = .preempted, .id = 3, .value = 137 << 24 };
+    event.encode(&bytes);
+    try std.testing.expectError(error.StaleGeneration, consumeControl(&session, &bytes));
+    session = try liveTestSession(&server, &bulk);
+    _ = try session.independent(false);
+    event.id = 1;
+    event.value |= wire.depth * wire.batch;
+    event.encode(&bytes);
+    try std.testing.expectError(error.BadSequence, consumeControl(&session, &bytes));
+    session.revoke();
+    try std.testing.expectError(error.ControlBusy, consumeControl(&session, &bytes));
+}
+
+test "reset joins timer before releasing the owner" {
+    var server = Server{ .listener = -1 };
+    var bulk: Server.Bulk = undefined;
+    var session = try liveTestSession(&server, &bulk);
+    session.timer = try std.Thread.spawn(.{}, delayedRequest, .{&session});
+    session.revoke();
+    try std.testing.expect(session.timer == null and session.timer_ready.load(.acquire));
+    try std.testing.expect(try session.independent(false) == null);
+}
+
+test "only the negotiated policy can defer a console cancellation" {
+    var server = Server{ .listener = -1 };
+    var bulk: Server.Bulk = undefined;
+    var session = try liveTestSession(&server, &bulk);
+    for ([_]Server.Bulk.Policy{ .silent, .live }) |policy| {
+        bulk.policy = policy;
+        session.arrive();
+        try std.testing.expect(session.arrival_armed and bulk.cancellation == null);
+    }
+    bulk.policy = .baseline;
+    bulk.port = .coalesced;
+    bulk.pending.op = .burst;
+    session.arrive();
+    try std.testing.expect(!session.arrival_armed and bulk.cancellation.?.target == 1);
 }

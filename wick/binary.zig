@@ -28,6 +28,8 @@ pub const Command = struct {
         mixed = 'X',
         grant = 'G',
         burst = 'B',
+        live = 'L',
+        silent = 'Z',
         probe = 'P',
         resume_grant = 'V',
         paused = 'A',
@@ -70,6 +72,8 @@ pub const Event = struct {
         published = 6,
         capability = 7,
         progress = 8,
+        // High byte is wait status, low 24 bits count unpublished bytes.
+        preempted = 9,
     },
     id: u32,
     value: u32,

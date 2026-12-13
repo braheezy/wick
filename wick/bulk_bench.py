@@ -33,7 +33,8 @@ def workload(log, boot, elapsed, mmio, mixed):
     return result
 
 
-POLICIES = ("ring", "ring16", "priority", "large_reads", "adaptive", "interrupt", "blocked")
+POLICIES = ("ring", "ring16", "priority", "large_reads", "adaptive", "interrupt", "blocked",
+            "polling", "live", "silent")
 
 
 def replay(probe, seed, kernel, root, port, mixed):
@@ -87,6 +88,13 @@ def replay(probe, seed, kernel, root, port, mixed):
         }
         if checkpoints != expected.get(port, []):
             raise RuntimeError("missing or unexpected interruption")
+        independent = re.findall(r"bulk independent target=(\d+) bytes=(\d+)", log)
+        expected_bytes = {
+            "live": [("1", "0"), ("4", "65536")],
+            "silent": [("1", "0"), ("4", "4233")],
+        }
+        if independent != expected_bytes.get(port, []):
+            raise RuntimeError(f"unexpected cancellation ordering in {port}: {independent}")
         if list(map(sum, phases)) != latency:
             raise RuntimeError("cancellation phases do not balance")
         offer, snapshot = map(int, timing[0])
@@ -118,6 +126,8 @@ def main(probe, seed, kind, suite, rounds, kernel):
         modes = ("ring", "adaptive")
     elif suite == "interrupt":
         modes = ("adaptive", "interrupt", "blocked")
+    elif suite == "independent":
+        modes = ("ring", "polling", "interrupt", "live", "blocked", "silent")
     elif suite != "ports":
         raise ValueError("unknown suite")
     rows = []
