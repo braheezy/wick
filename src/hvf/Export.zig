@@ -1270,6 +1270,10 @@ test "fresh directory lookup after replacement cannot reopen the displaced direc
 // Scale fixture only. macOS 27.2 SDK poll.h and unistd.h. The worker
 // borrows a single-reader pipe until joined. EOF cancels outstanding reads.
 pub fn awaitGeneration(fd: c_int, previous: u8, timeout_ms: c_int) !u8 {
+    return awaitSignal(fd, previous, timeout_ms, false);
+}
+
+pub fn awaitSignal(fd: c_int, previous: u8, timeout_ms: c_int, allow_cancel: bool) !u8 {
     if (previous >= 23) return error.End;
     var event = sdk.struct_pollfd{ .fd = fd, .events = sdk.POLLIN };
     for (0..4) |_| {
@@ -1281,6 +1285,7 @@ pub fn awaitGeneration(fd: c_int, previous: u8, timeout_ms: c_int) !u8 {
         if (count == 0) return error.Cancelled;
         if (count != 1) return error.Read;
         const byte = bytes[0];
+        if (allow_cancel and previous >= 1 and previous <= 20 and byte == previous + 128) return byte;
         if (byte == previous and previous != 0) continue;
         if (byte != previous + 1) return error.OutOfOrder;
         return byte;
@@ -1303,4 +1308,18 @@ test "scale notification survives early delivery, bounds duplicates and cancels 
         try std.testing.expectError(error.TooManySignals, awaitGeneration(fds[0], 2, 0));
     }
     try std.testing.expectError(error.Cancelled, awaitGeneration(fds[0], 2, 0));
+}
+
+test "cancellation tags require the active edit and explicit stream mode" {
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(0, c.pipe(&fds));
+    defer _ = c.close(fds[0]);
+    defer _ = c.close(fds[1]);
+    const tags = [_]u8{ 129, 129, 130, 131, 149 };
+    try std.testing.expectEqual(@as(isize, tags.len), c.write(fds[1], &tags, tags.len));
+    try std.testing.expectError(error.OutOfOrder, awaitGeneration(fds[0], 1, 0));
+    try std.testing.expectError(error.OutOfOrder, awaitSignal(fds[0], 2, 0, true));
+    try std.testing.expectEqual(130, try awaitSignal(fds[0], 2, 0, true));
+    try std.testing.expectError(error.OutOfOrder, awaitSignal(fds[0], 2, 0, true));
+    try std.testing.expectError(error.OutOfOrder, awaitSignal(fds[0], 21, 0, true));
 }

@@ -11,8 +11,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = args.next();
         const argument = args.next();
         if (argument) |arg| {
-            if (@import("options").scale and std.mem.eql(u8, arg, "STREAM_BUILD")) {
-                streamBuild(io) catch return 121;
+            if (@import("options").scale and (std.mem.eql(u8, arg, "STREAM_BUILD") or
+                std.mem.eql(u8, arg, "STALL_SMALL") or std.mem.eql(u8, arg, "STALL_LARGE")))
+            {
+                const stall: ?usize = if (std.mem.eql(u8, arg, "STREAM_BUILD")) null else if (std.mem.eql(u8, arg, "STALL_SMALL")) 4 else 16;
+                streamBuild(io, stall) catch return 121;
                 return 122; // The agent must cancel before publication.
             }
             if (@import("options").scale and std.mem.startsWith(u8, arg, "INDEX")) {
@@ -192,7 +195,7 @@ fn pauseRecord(stderr: bool) u8 {
 
 // A disposable second job starts an index and emits ordered diagnostics.
 // The agent revokes it after 64 records, while both pipes still hold data.
-fn streamBuild(io: std.Io) !void {
+fn streamBuild(io: std.Io, stall: ?usize) !void {
     const wire = @import("binary.zig");
     var token: [1]u8 = undefined;
     if (linux.read(0, &token, 1) != 1 or token[0] < 'A' or token[0] > 'T') return error.BadJob;
@@ -202,7 +205,11 @@ fn streamBuild(io: std.Io) !void {
     if (try file.readPositional(io, &.{&step}, 2) != 1 or step[0] != token[0] - '@') return error.StaleBatch;
     const digest = try @import("tree").firstPackage(io);
     var bytes: [wire.record]u8 = undefined;
-    for (0..68) |index| {
+    for (0..84) |index| {
+        if (stall == index) {
+            var release: [1]u8 = undefined;
+            if (linux.read(0, &release, 1) != 1 or release[0] != token[0]) return error.BadCredit;
+        }
         wire.fill(&bytes, (@as(u32, token[0]) << 16) | @as(u32, @intCast(index)));
         if (index == 0) bytes[4..36].* = digest;
         const fd: i32 = if (index % 2 == 0) 1 else 2;

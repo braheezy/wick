@@ -74,14 +74,16 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, prefix, "demand")) {
                 trial.demand_only = true;
             } else if (@import("options").scale) {
-                const Policy = enum { wake, notify, shared, second, quiet, output, single, burst };
+                const Policy = enum { wake, notify, shared, second, quiet, output, single, burst, small, large, adaptive };
                 const wait_policy = std.meta.stringToEnum(Policy, prefix) orelse return error.UnknownTrial;
                 wake_marker = wait_policy == .wake;
                 trial.notify = !wake_marker;
                 if (wait_policy == .quiet or wait_policy == .output) trial.build_output = wait_policy == .output;
-                if (wait_policy == .single or wait_policy == .burst) {
+                trial.preempt = wait_policy == .small or wait_policy == .large or wait_policy == .adaptive;
+                trial.adaptive = wait_policy == .adaptive;
+                if (wait_policy == .single or wait_policy == .burst or trial.preempt) {
                     trial.build_output = false;
-                    trial.burst = wait_policy == .burst;
+                    trial.burst = wait_policy == .burst or wait_policy == .large;
                 }
                 trial.coexist = wait_policy == .shared or wait_policy == .second or trial.build_output != null;
                 if (wait_policy == .second) trial.port = .separate;
@@ -214,6 +216,8 @@ const Trial = struct {
     coexist: bool = false,
     build_output: ?bool = null,
     burst: ?bool = null,
+    preempt: bool = false,
+    adaptive: bool = false,
     measure: ?@import("wick").Scheduler.Readiness = null,
     persistent: bool = false,
     inputs: ?*@import("wick").Inputs = null,
@@ -455,7 +459,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     var server = @import("wick"){ .listener = -1 };
     const stream = if (devices.trial.burst != null) try std.heap.page_allocator.create(Session.BuildStream) else null;
     defer if (stream) |s| std.heap.page_allocator.destroy(s);
-    if (stream) |s| s.* = .{ .burst = devices.trial.burst.? };
+    if (stream) |s| s.* = .{ .burst = devices.trial.burst.?, .preempt = devices.trial.preempt, .adaptive = devices.trial.adaptive };
     if (coexist) {
         devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm, .probe = 0 };
         if (devices.trial.build_output) |output| {
@@ -472,7 +476,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
         devices.session.stop();
         if (stream) |s| std.log.info("build_peak={d} retained={d}", .{ s.peak, @sizeOf(Session.BuildStream) });
     };
-    var notifier = Notifier{ .vm = vm, .build = devices.trial.build_output != null, .opened = coexist and !separate };
+    var notifier = Notifier{ .vm = vm, .preempt = devices.trial.preempt, .build = devices.trial.build_output != null, .opened = coexist and !separate };
     const listener = if (@import("options").scale and devices.trial.notify) blk: {
         if (!notifier.opened) channel.handler = .{ .context = &notifier, .exchange = Notifier.open };
         break :blk try std.Thread.spawn(.{}, Notifier.listen, .{&notifier});
@@ -499,6 +503,9 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     else if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
     var bulk_start: ?usize = null;
     var cancel_at: ?std.Io.Timestamp = null;
+    var arrival: u64 = 0;
+    var discarded: usize = 0;
+    var full_at: u64 = 0;
     var profile = @import("ExitProfile.zig"){};
     for (0..exit_count_max) |exit_index| {
         // Never overwrite a partially sent frame. One outstanding probe
@@ -512,6 +519,10 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                     if (std.mem.startsWith(u8, bytes, "1 D ")) {
                         const sent = cancel_at orelse return error.UnexpectedExit;
                         const latency = sent.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+                        if (s.preempt) {
+                            const end = hvf.clock_gettime_nsec_np(hvf.CLOCK_UPTIME_RAW);
+                            std.log.info("cancel_end={d} arrival={d} discarded={d} full_at={d}", .{ end, arrival, discarded, full_at });
+                        }
                         cancel_at = null;
                         std.log.info("retired={c} kill_ns={d} package={s}", .{
                             bytes[4], latency, std.fmt.bytesToHex(s.package, .lower),
@@ -527,7 +538,24 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 try vm.setInterrupt(35, devices.control.transport.interruptAsserted());
             }
         }
-        if (listener != null) try notifier.deliver(channel, if (separate) 37 else 35);
+        if (listener != null) {
+            const pending = notifier.pending.load(.acquire);
+            if (pending >= 129 and pending <= 148) {
+                if (devices.session.phase != .running) return error.UnexpectedCancel;
+                const s = stream orelse return error.UnexpectedCancel;
+                const id = pending - 128 + '@';
+                if (channel.state == .waiting and try s.revoke(id)) {
+                    arrival = notifier.arrived.load(.acquire);
+                    discarded = s.discardedBytes();
+                    full_at = s.full_at;
+                    if (notifier.pending.swap(0, .acquire) != pending) return error.UnexpectedCancel;
+                    channel.sink = null;
+                    cancel_at = std.Io.Clock.awake.now(io);
+                    try channel.respond(&.{ '1', ' ', 'K', ' ', id, ' ', '6', '4', '\n' });
+                    try vm.setInterrupt(35, channel.transport.interruptAsserted());
+                }
+            } else if (pending != 0) try notifier.deliver(channel, if (separate) 37 else 35);
+        }
         if (devices.trial.interrupt_idle and console.ready_at != null and stopper == null) {
             stopper = try std.Thread.spawn(.{}, IdleStop.interrupt, .{&idle});
         }
@@ -825,6 +853,8 @@ const Notifier = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     opened: bool = false,
     build: bool = false,
+    preempt: bool = false,
+    arrived: std.atomic.Value(u64) = .init(0),
 
     fn open(context: *anyopaque, line: []const u8, _: []u8) !usize {
         const self: *Notifier = @ptrCast(@alignCast(context));
@@ -838,11 +868,24 @@ const Notifier = struct {
         // The VM alarm bounds total lifetime. Short polls also bound join
         // when the run fails with the pipe writer still open.
         while (!self.stopping.load(.acquire)) {
-            const next = Export.awaitGeneration(0, last, 25) catch |err| switch (err) {
-                error.Timeout => continue,
+            const next = Export.awaitSignal(0, last, 25, self.preempt) catch |err| switch (err) {
+                error.Timeout => {
+                    // A producer that promised a complete frame may stop
+                    // sending. Fail closed after one idle poll. Never treat
+                    // the remaining binary bytes as a control line.
+                    const held = self.pending.load(.acquire);
+                    if (held >= 129 and held <= 148 and
+                        self.pending.cmpxchgStrong(held, 254, .acq_rel, .acquire) == null)
+                    {
+                        self.vm.interrupt();
+                        return;
+                    }
+                    continue;
+                },
                 error.Cancelled => @as(u8, 255),
                 else => @as(u8, 254),
             };
+            if (next >= 129 and next <= 148) self.arrived.store(hvf.clock_gettime_nsec_np(hvf.CLOCK_UPTIME_RAW), .release);
             if (self.pending.cmpxchgStrong(0, next, .release, .monotonic) != null) {
                 self.pending.store(254, .release);
                 self.vm.interrupt();
@@ -850,7 +893,7 @@ const Notifier = struct {
             }
             self.vm.interrupt();
             if (next >= 254) return;
-            last = next;
+            if (next < 128) last = next;
         }
     }
 

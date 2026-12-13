@@ -13,6 +13,25 @@ pub const header = 16;
 pub const depth = 4;
 pub const tail = 137;
 pub const maximum = header + depth * batch;
+// 6v data/burst events reserve bit 31 of the record index to declare
+// a producer paused after the first 137 payload bytes of the last credit.
+pub const pause_flag: u32 = 1 << 31;
+
+// 6v fixture. One small first credit while the index result is pending.
+// Use full bursts after it retires, except for a short tail at 64 records.
+pub const Credits = enum {
+    small,
+    large,
+    adaptive,
+
+    pub fn records(self: Credits, first: usize) usize {
+        std.debug.assert(first <= 64 and first % 4 == 0);
+        if (self == .small) return 4;
+        if (self == .adaptive and (first == 0 or (first > 48 and first < 64))) return 4;
+        return 16;
+    }
+};
+
 pub const Port = enum { shared, separate, coalesced, ring };
 
 comptime {
@@ -225,4 +244,13 @@ test "interrupt offsets stay inside both stdout and stderr records" {
         try std.testing.expect(offset < depth * batch and offset % record == tail);
     }
     try std.testing.expectError(error.BadGeneration, checkpoint(5));
+}
+
+test "adaptive credits yield after one batch and exactly fill the remaining budget" {
+    var first: usize = 0;
+    for ([_]usize{ 4, 16, 16, 16, 4, 4, 4 }) |records| {
+        try std.testing.expectEqual(records, Credits.adaptive.records(first));
+        first += records;
+    }
+    try std.testing.expectEqual(64, first);
 }

@@ -19,7 +19,8 @@ import time
 
 from discovery_bench import now_ns
 
-WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output", "single", "burst")
+PREEMPT = ("small", "large", "adaptive")
+WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + PREEMPT
 CASES = ("overwrite", "atomic", "remove", "move", "create")
 MODES = ("explicit", "scan", "vnode", "directory", "recursive")
 
@@ -166,6 +167,24 @@ def measure(vm, writer, detector, root, groups, references, signal):
             match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=(\d+) requests=(\d+)", line)
             if match:
                 cpu, wall, requests = map(int, match.groups())
+            window = re.search(r"cancel_window=([A-T])", line)
+            if window:
+                if ord(window[1]) - 64 != step or "requested" in row:
+                    raise RuntimeError("stale cancel window")
+                row["requested"] = now_ns()
+                vm.stdin.buffer.write(bytes([128 + step]))
+                vm.stdin.flush()
+            end_cancel = re.search(r"cancel_end=(\d+) arrival=(\d+) discarded=(\d+) full_at=(\d+)", line)
+            if end_cancel:
+                end, arrived, discarded, full_at = map(int, end_cancel.groups())
+                requested = row.pop("requested")
+                if not requested <= arrived <= end:
+                    raise RuntimeError("invalid cancellation timestamps")
+                if (step % 2 == 1) != (full_at == 0):
+                    raise RuntimeError("wrong cancellation arm")
+                row["in_flight"] = int(arrived < full_at)
+                row.update(arrival_ms=(end - arrived) / 1e6, request_ms=(end - requested) / 1e6,
+                           discarded_bytes=discarded)
             retired = re.search(r"retired=([A-T]) kill_ns=(\d+) package=([0-9a-f]{64})", line)
             if retired:
                 if ord(retired[1]) - 64 != step or retired[3] != package or "kill_ms" in row:
@@ -284,7 +303,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
         expected, key, _ = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         publish(root, groups, 0, [], True, key)
-        pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst")
+        pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + PREEMPT
         spin = policy + "=2048" if pipe else "2048"
         vm = stack.enter_context(subprocess.Popen(
             [probe, root, image, spin, "0"],
@@ -313,13 +332,13 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             timer.join()
         warm = rows[:20]
         stats = {k: round(median(r[k] for r in warm), 4) for k in warm[0]}
-        if policy in ("quiet", "output", "single", "burst"):
+        if policy in ("quiet", "output", "single", "burst") + PREEMPT:
             if any("ack_ms" not in r or "wake_ms" not in r for r in warm):
                 raise RuntimeError("missing build acknowledgements")
             for metric in ("ack", "wake"):
                 stats[metric + "_p95_ms"] = sorted(r[metric + "_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
-        if policy in ("single", "burst"):
-            if resources.get("peak_bytes") != (16384 if policy == "single" else 65536) + 16:
+        if policy in ("single", "burst") + PREEMPT:
+            if resources.get("peak_bytes") != (16384 if policy in ("single", "small") else 65536) + 16:
                 raise RuntimeError("missing receiver high water mark")
             if "resident_mib" not in resources or any("kill_ms" not in r for r in warm):
                 raise RuntimeError("missing stream retirement")
@@ -328,6 +347,15 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             stats["cancel_p95_ms"] = sorted(r["cancel_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
             stats["stream_mib_s"] = 250 * len(warm) / sum(r["transfer_ms"] for r in warm)
             stats["overall_mib_s"] = 250 * len(warm) / sum(r["total_ms"] for r in warm)
+        if policy in PREEMPT:
+            expected = (16384 if policy == "small" else 65536) + 8192
+            if any(r.get("discarded_bytes") != expected for r in warm):
+                raise RuntimeError("wrong discard count")
+            stats["in_flight"] = sum(r["in_flight"] for r in warm)
+            for metric in ("request", "arrival"):
+                stats[metric + "_p95_ms"] = sorted(r[metric + "_ms"] for r in warm)[18]
+            for kind, rows_for_kind in (("partial", warm[::2]), ("full", warm[1::2])):
+                stats[kind + "_p95_ms"] = max(r["arrival_ms"] for r in rows_for_kind)
         if policy in ("shared", "second"):
             if not resources or any(not r.get("probes") for r in warm):
                 raise RuntimeError("missing Wick replies")
@@ -353,6 +381,10 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--preempt":
+        for policy in PREEMPT:
+            trial(binary, probe, image, 384, "explicit", policy)
+        return
     if experiment == "--sustain":
         for policy in ("single", "burst"):
             trial(binary, probe, image, 384, "explicit", policy)

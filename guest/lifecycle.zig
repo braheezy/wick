@@ -88,7 +88,7 @@ fn generation(io: Io, signal: Io.File, fd: i32, step: u8) !void {
         return error.StaleGeneration;
 }
 
-pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, burst: ?bool) !void {
+pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits: ?wire.Credits, preempt: bool) !void {
     try exchange(fd, "1 HELLO\n", "1 SRC 1\n");
     {
         var first = try Job.start(fd, "INDEX_CANCEL");
@@ -103,14 +103,14 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, burst: 
     defer job.close();
     var other: ?Job = null;
     defer if (other) |*active| active.close();
-    if (burst != null) {
+    if (credits != null) {
         var tty: linux.termios = undefined;
         if (linux.ioctl(fd, linux.T.CGETS, @intFromPtr(&tty)) != 0) return error.Terminal;
         tty.oflag.OPOST = false;
         if (linux.ioctl(fd, linux.T.CSETS, @intFromPtr(&tty)) != 0) return error.Terminal;
     }
     for (0..23) |step| {
-        if (step == 1 and burst != null) other = try producer(fd);
+        if (step == 1 and credits != null) other = try producer(fd, credits.?, preempt);
         const code: u8 = @intCast('@' + step);
         if (step != 0) {
             try log.writeStreamingAll(io, "cycle edit\n");
@@ -122,8 +122,8 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, burst: 
         var transfer: i128 = 0;
         if (other) |*active| {
             try writeToken(active.input, code);
-            transfer += try batch(io, fd, active, code, 0, burst.?);
-            try saturated(active);
+            transfer += try batch(io, fd, active, code, 0, credits.?, preempt);
+            if (!preempt) try saturated(active);
         }
         try writeToken(job.input, code);
         if (output) {
@@ -137,7 +137,9 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, burst: 
             try writeToken(job.input, code);
         }
         try readToken(job.child.out, code);
-        if (other) |*active| try saturated(active);
+        if (!preempt) {
+            if (other) |*active| try saturated(active);
+        }
         const result = Io.Clock.awake.now(io);
         try forward(fd, 'O', code);
         const end = Io.Clock.awake.now(io);
@@ -146,10 +148,13 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, burst: 
             step, start.durationTo(end).toNanoseconds(), result.durationTo(end).toNanoseconds(),
         }));
         if (other) |*active| {
-            const stride: usize = if (burst.?) 16 else 4;
-            var index = stride;
-            while (index < 64) : (index += stride)
-                transfer += try batch(io, fd, active, code, index, burst.?);
+            // A stalled producer cannot resume until the independent build
+            // has both verified the key and received its acknowledgement.
+            if (preempt) try writeToken(active.input, code);
+            var index = credits.?.records(0);
+            while (index < 64) : (index += credits.?.records(index))
+                transfer += try batch(io, fd, active, code, index, credits.?, preempt);
+            if (preempt) _ = try batch(io, fd, active, code, 64, credits.?, true);
             try saturated(active);
             const kill = Io.Clock.awake.now(io);
             try active.reap(true);
@@ -161,7 +166,7 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, burst: 
             const elapsed = kill.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
             // Keep the old descriptors open across replacement. No old
             // bytes can be consumed via the new job's pipes.
-            const replacement = if (step < 20) try producer(fd) else null;
+            const replacement = if (step < 20) try producer(fd, credits.?, preempt) else null;
             var old = active.*;
             other = replacement;
             defer old.close();
@@ -179,8 +184,9 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, burst: 
 const wire = agent.binary;
 
 // Linux v6.8 include/uapi/linux/fcntl.h and asm-generic/ioctls.h.
-fn producer(fd: i32) !Job {
-    var job = try Job.start(fd, "STREAM_BUILD");
+fn producer(fd: i32, credits: wire.Credits, preempt: bool) !Job {
+    const name: [*:0]const u8 = if (!preempt) "STREAM_BUILD" else if (credits == .large) "STALL_LARGE" else "STALL_SMALL";
+    var job = try Job.start(fd, name);
     errdefer job.close();
     for ([_]i32{ job.child.out, job.child.err }) |pipe| {
         if (linux.fcntl(pipe, linux.F.SETPIPE_SZ, wire.record) != wire.record) return error.PipeCapacity;
@@ -197,9 +203,15 @@ fn saturated(job: *const Job) !void {
     }
 }
 
-fn batch(io: Io, fd: i32, job: *const Job, code: u8, first: usize, burst: bool) !i128 {
+fn batch(io: Io, fd: i32, job: *const Job, code: u8, first: usize, credits: wire.Credits, preempt: bool) !i128 {
     const start = Io.Clock.awake.now(io);
-    const event = wire.Event{ .kind = if (burst) .burst else .data, .id = code, .value = @intCast(first) };
+    const revoke = preempt and first == 64;
+    const paused = revoke and code % 2 == 1;
+    const event = wire.Event{
+        .kind = if (credits.records(first) == 16) .burst else .data,
+        .id = code,
+        .value = @as(u32, @intCast(first)) | (if (paused) wire.pause_flag else 0),
+    };
     var buf: [wire.maximum]u8 = undefined;
     event.encode(buf[0..wire.header]);
     const records = event.payload() / wire.record;
@@ -209,16 +221,23 @@ fn batch(io: Io, fd: i32, job: *const Job, code: u8, first: usize, burst: bool) 
         const offset = wire.header + i * wire.record;
         if (linux.read(pipe, buf[offset..].ptr, wire.record) != wire.record) return error.ShortRecord;
     }
-    const len = wire.header + event.payload();
+    const len = wire.header + (if (paused) wire.tail else event.payload());
     var sent: usize = 0;
     for (0..256) |_| {
-        const n = linux.write(fd, buf[sent..].ptr, len - sent);
+        // Both cancellation arms expose the same initial prefix. The live
+        // sender keeps writing without waiting for the driver's request.
+        const limit = if (revoke and sent == 0) wire.header + wire.tail else len - sent;
+        const n = linux.write(fd, buf[sent..].ptr, limit);
         if (n == 0 or n > len - sent) return error.StreamSend;
         sent += n;
         if (sent == len) break;
     } else return error.SendLimit;
     var reply: [32]u8 = undefined;
-    const op: u8 = if (first + records == 64) 'K' else 'B';
+    if (revoke) {
+        try expect(fd, try std.fmt.bufPrint(&reply, "1 K {c} 64\n", .{code}));
+        return 0;
+    }
+    const op: u8 = if (!preempt and first + records == 64) 'K' else 'B';
     try expect(fd, try std.fmt.bufPrint(&reply, "1 {c} {c} {d}\n", .{ op, code, first + records }));
     return start.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
 }

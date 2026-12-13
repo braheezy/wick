@@ -1287,3 +1287,38 @@ Both arms retain a 65,608-byte host stream object and reserve a 65,552-byte gues
 ### 6v. Bound mid-transfer cancellation and test adaptive credits
 
 Compare fixed-size credits with a small initial credit and larger follow-up batches when no other work is ready. Inject independent cancellations during partial records and full batches. Check that retired bytes cannot be attributed to the replacement and that the competing verified build can progress without waiting for a stalled producer. Measure cancellation from request arrival, discarded bytes, verified p95, overall throughput and VM CPU. Preserve bounded storage and single-owner guest memory access.
+
+**Experiment.** Run three boots with the 6u explicit editor and 4,608 inputs.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --preempt
+```
+
+Fixed credits deliver 16 or 64 KiB. The adaptive fixture grants 16 KiB first, yields to the pending verified build, then grants 64 KiB while a full burst fits. Three 16 KiB credits finish the 256 KiB useful payload. The producer blocks on its input pipe after the first credit. The agent withholds release until the independent index job has verified the generation and Wick has acknowledged its result. This schedule uses a known pending job and a fixed output budget. It does not infer readiness from arbitrary application traffic.
+
+**Cancellation protocol.** One further credit is staged for cancellation. The owner announces the first 137 payload bytes and the external driver sends a generation-tagged cancellation on the notification pipe. The driver timing includes pipe delivery. The arrival timing starts when the listener reads the tag, before interrupting the vCPU. Both end when the owner observes the worker's validated exit 137. The listener uses only atomics and the existing wake operation. The owner drains or revokes the current credit without submitting it to the worker.
+
+On odd generations the fixture sets bit 31 of the final Wick v3 event sequence and pauses at the declared prefix. On even generations it sends the full frame without waiting. The owner keeps binary framing until the declared boundary. A still-pending cancellation after a 25 ms idle pipe poll fails the trial instead of interpreting a partial binary tail as control. This is a failure guard, not a real-time scheduling guarantee. The guest retains the old pipes across replacement. Tests cover stale IDs, revoked fragments, incorrect cancellation tags and the adaptive grant sequence.
+
+Discarded bytes count one staged payload, including any unsent suffix, and two full 4 KiB pipes. The host copy is not counted twice. The adaptive cancellation credit is 64 KiB because the other job has already finished. Each host stream reserves 65,624 bytes. The guest reuses the existing bounded buffer. Overall throughput counts only the 256 KiB validated per edit and includes cancellation and restart time.
+
+**Apple Silicon ReleaseSafe measurements.** Each row covers twenty warm edits, alternating paused and full transfers. Verified p95 ends at receipt of the independent build confirmation. Cancellation p95 starts at listener arrival. CPU is median VM process time per full cycle. All times are milliseconds. The in-flight column counts full transfers where the request arrived before the final byte, out of ten. The driver records the two timestamps on CLOCK_UPTIME_RAW.
+
+| Run | Credits | Verified p95 | Cancel p95 | Discard KiB | MiB/s | CPU | In flight |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 16 KiB | 1.989 | 0.131 | 24 | 67.2 | 4.30 | 10 |
+| 1 | 64 KiB | 2.200 | 0.213 | 72 | 69.5 | 4.12 | 10 |
+| 1 | adaptive | 2.015 | 0.222 | 72 | 67.6 | 4.29 | 10 |
+| 2 | 16 KiB | 1.898 | 0.096 | 24 | 70.2 | 4.15 | 10 |
+| 2 | 64 KiB | 2.100 | 0.211 | 72 | 70.9 | 4.08 | 10 |
+| 2 | adaptive | 1.910 | 0.266 | 72 | 71.8 | 4.00 | 10 |
+| 3 | 16 KiB | 2.511 | 0.196 | 24 | 59.1 | 4.78 | 10 |
+| 3 | 64 KiB | 2.281 | 0.230 | 72 | 67.2 | 4.20 | 10 |
+| 3 | adaptive | 2.080 | 0.280 | 72 | 66.6 | 4.31 | 10 |
+
+**Decision.** All 90 full-transfer cancellations arrived in flight. All 90 paused transfers retired without requiring the unsent suffix. The final run included the idle-poll failure guard. Adaptive credits kept verified p95 below fixed 64 KiB in each run but discarded the same 72 KiB and had higher cancellation p95. Fixed 16 KiB minimized cancellation latency and waste. No policy consistently won overall throughput. Retain the controls and existing defaults. The driver deliberately targets a final credit and the paused sender declares its boundary. These measurements do not cover arbitrary stalls at unknown byte offsets.
+
+### 6w. Decouple cancellation granularity from stream batch size
+
+Test independently framed fragments inside a larger output grant. Compare cancellation at arbitrary offsets with the 6v controls, including an undeclared stall, a fragmented header and stale data after restart. Require unrelated generation progress during a stall. Measure useful throughput, discarded bytes, cancellation from external request through verified exit, CPU and storage overhead. Keep ownership on the vCPU thread and preserve the NIC slot.
