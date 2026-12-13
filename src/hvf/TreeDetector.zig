@@ -7,7 +7,7 @@ const sdk = @import("hvf");
 const max_groups = 384;
 const parts = 12;
 const max_files = max_groups * parts;
-const Mode = enum { scan, vnode, directory };
+const Mode = enum { scan, vnode, directory, recursive };
 const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 const attributes: u32 = sdk.ATTR_CMN_RETURNED_ATTRS | sdk.ATTR_CMN_NAME |
@@ -45,6 +45,8 @@ directories: [max_groups]c_int = @splat(-1),
 slots: [max_files]Slot = @splat(.{}),
 retained: usize = 0,
 ready: bool = false,
+feed: ?*Feed = null,
+sink: Sink = undefined,
 
 comptime {
     std.debug.assert(@sizeOf(sdk.attribute_set_t) == 20);
@@ -111,6 +113,8 @@ fn close(fd: c_int) void {
 }
 
 fn clear(self: *Self) void {
+    if (self.feed) |feed| feed_close(feed);
+    self.feed = null;
     close(self.queue);
     self.queue = -1;
     for (self.directories[0..self.groups]) |*fd| {
@@ -140,6 +144,12 @@ fn watch(self: *Self, fd: c_int, id: usize) !void {
 
 const Dirty = std.bit_set.Static(max_groups);
 fn drain(self: *Self, dirty: *Dirty) !bool {
+    if (self.feed) |feed| {
+        var snapshot = Snapshot{ .sink = &self.sink };
+        feed_flush(feed, &snapshot, take);
+        dirty.* = snapshot.pending.dirty;
+        return snapshot.pending.lost;
+    }
     if (self.queue < 0) return false;
     var events: [64]c.Kevent = undefined;
     const zero = c.timespec{ .sec = 0, .nsec = 0 };
@@ -162,6 +172,11 @@ fn drain(self: *Self, dirty: *Dirty) !bool {
 
 fn initialize(self: *Self) !void {
     if (self.mode == .scan) return;
+    if (self.mode == .recursive) {
+        self.sink = .{ .root = self.path, .groups = self.groups };
+        self.feed = feed_open(self.path.ptr, &self.sink);
+        return;
+    }
     self.queue = c.kqueue();
     if (self.queue < 0) return error.Queue;
     for (0..self.groups) |group| {
@@ -232,6 +247,7 @@ fn checkRoot(self: *Self) !void {
 fn pass(self: *Self, dirty: Dirty, result: *Result, race: bool) !void {
     for (0..self.groups) |group| {
         const invalid = !self.ready or dirty.isSet(group) or self.mode == .scan;
+        if (!invalid and self.mode == .recursive and !race) continue;
         if (invalid) result.dirty += 1;
         const stamps = if (!invalid and self.mode == .directory)
             try bulk(self.directories[group], result)
@@ -265,6 +281,10 @@ fn reconcile(self: *Self, command: u8) !Result {
     try self.checkRoot();
     var dirty = Dirty.empty;
     if (command == 'l' or try self.drain(&dirty)) self.clear();
+    // Every warm command follows an acknowledged edit in this fixture.
+    // Empty delivery cannot justify an unchanged generation.
+    if (self.mode == .recursive and self.ready and (self.feed == null or dirty.count() == 0))
+        dirty = Dirty.full;
     var result = Result{};
     for (0..3) |attempt| {
         if (!self.ready) {
@@ -276,7 +296,7 @@ fn reconcile(self: *Self, command: u8) !Result {
         var late = Dirty.empty;
         // An unwatched scan needs the writer's explicit invalidation.
         // Watch modes must independently observe the late atomic save.
-        const invalidated = self.mode == .scan and command == 'r' and attempt == 0;
+        const invalidated = (self.mode == .scan or (self.mode == .recursive and self.feed == null)) and command == 'r' and attempt == 0;
         if (try self.drain(&late) or late.count() != 0 or invalidated) {
             self.clear();
             continue;
@@ -324,9 +344,9 @@ pub fn main(init: std.process.Init) !void {
         var usage: c.rusage = undefined;
         if (c.getrusage(0, &usage) != 0) return error.Rusage;
         var buf: [512]u8 = undefined;
-        const line = try std.fmt.bufPrint(&buf, "{d} {d} {d} {d} {d} {d} {d}", .{
-            cpu,          usage.maxrss,              self.retained, result.metadata, result.hashed,
-            result.dirty, @intFromBool(result.full),
+        const line = try std.fmt.bufPrint(&buf, "{d} {d} {d} {d} {d} {d} {d} {d}", .{
+            cpu,          usage.maxrss,              self.retained,                   result.metadata, result.hashed,
+            result.dirty, @intFromBool(result.full), @intFromBool(self.feed != null),
         });
         try send(line);
         if (!result.full) for (result.ids[0..result.count]) |id| {
@@ -410,4 +430,110 @@ test "failed watch setup and symlink escape cannot publish a baseline" {
     tree.groups = 1;
     try std.testing.expectError(error.Open, tree.reconcile('s'));
     try std.testing.expect(!tree.ready);
+}
+
+const Feed = opaque {};
+extern fn feed_open(path: [*:0]const u8, sink: *Sink) ?*Feed;
+extern fn feed_close(feed: *Feed) void;
+extern fn feed_flush(feed: *Feed, snapshot: *Snapshot, callback: *const fn (*Snapshot) callconv(.c) void) void;
+
+const Pending = struct { dirty: Dirty = .empty, lost: bool = false };
+const Sink = struct {
+    root: []const u8,
+    groups: usize,
+    pending: Pending = .{},
+
+    fn record(self: *Sink, path: []const u8) !void {
+        if (!std.mem.startsWith(u8, path, self.root)) return error.Outside;
+        const relative = path[self.root.len..];
+        for ([_][]const u8{ "/.batch", "/.pending", "/.step" }) |control| {
+            if (std.mem.eql(u8, relative, control)) return;
+        }
+        if (!std.mem.startsWith(u8, relative, "/pkg")) return error.Unknown;
+        const name = std.mem.sliceTo(relative[4..], '/');
+        if (name.len == 0 or name.len > 3) return error.Unknown;
+        if (name.len > 1 and name[0] == '0') return error.Unknown;
+        for (name) |digit| if (!std.ascii.isDigit(digit)) return error.Unknown;
+        const group = try std.fmt.parseInt(usize, name, 10);
+        if (group >= self.groups) return error.Unknown;
+        self.pending.dirty.set(group);
+    }
+};
+const Snapshot = struct { sink: *Sink, pending: Pending = undefined };
+
+// Both operations run exclusively on the stream's serial queue. Only a
+// copied bitset crosses back to the owner after dispatch_sync_f returns.
+export fn tree_event(sink: *Sink, path: ?[*]const u8, len: usize) void {
+    if (path == null or len >= 1024) {
+        sink.pending.lost = true;
+        return;
+    }
+    sink.record(path.?[0..len]) catch {
+        sink.pending.lost = true;
+    };
+}
+
+fn take(snapshot: *Snapshot) callconv(.c) void {
+    snapshot.pending = snapshot.sink.pending;
+    snapshot.sink.pending = .{};
+}
+
+test "recursive delivery coalesces packages and preserves loss until drain" {
+    var sink = Sink{ .root = "/tmp/tree", .groups = 384 };
+    var snapshot = Snapshot{ .sink = &sink };
+    for ([_][]const u8{ "/tmp/tree/pkg383/part1", "/tmp/tree/pkg383", "/tmp/tree/.step" }) |path|
+        tree_event(&sink, path.ptr, path.len);
+    take(&snapshot);
+    try std.testing.expectEqual(1, snapshot.pending.dirty.count());
+    try std.testing.expect(snapshot.pending.dirty.isSet(383));
+    for ([_][]const u8{ "/tmp/trees/pkg0", "/tmp/tree/pkg384", "/tmp/tree/pkg00", "/tmp/tree" }) |path| {
+        tree_event(&sink, path.ptr, path.len);
+        take(&snapshot);
+        try std.testing.expect(snapshot.pending.lost);
+    }
+    tree_event(&sink, null, 0);
+    try sink.record("/tmp/tree/pkg1/x");
+    take(&snapshot);
+    try std.testing.expect(snapshot.pending.lost);
+    try std.testing.expect(!sink.pending.lost);
+}
+
+extern fn feed_test_cancel(sink: *Sink) bool;
+
+test "closing a serial feed joins pending delivery before the sink expires" {
+    for (0..8) |_| {
+        var sink = Sink{ .root = "/tree", .groups = 2 };
+        try std.testing.expect(feed_test_cancel(&sink));
+        try std.testing.expect(sink.pending.lost);
+        try std.testing.expectEqual(1, sink.pending.dirty.count());
+        try std.testing.expect(sink.pending.dirty.isSet(1));
+    }
+}
+
+test "one recursive package hint limits hashing to twelve inputs at maximum scale" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pkg383");
+    const bytes: [128]u8 = @splat(1);
+    for (0..parts) |part| {
+        var buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buf, "pkg383/part{d}", .{part});
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &bytes });
+    }
+    const tree = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(tree);
+    tree.* = .{ .path = "/tree", .groups = max_groups, .mode = .recursive, .ready = true, .root = tmp.dir.handle };
+    var sink = Sink{ .root = tree.path, .groups = max_groups };
+    try sink.record("/tree/pkg383/part0");
+    var baseline = Result{};
+    try tree.pass(sink.pending.dirty, &baseline, false);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg383/part0", .data = &@as([128]u8, @splat(2)) });
+    var delta = Result{};
+    try tree.pass(sink.pending.dirty, &delta, false);
+    try std.testing.expectEqual(12, delta.hashed);
+    try std.testing.expectEqual(0, delta.metadata);
+    try std.testing.expectEqual(1, delta.dirty);
+    try std.testing.expectEqual(1, delta.count);
+    try std.testing.expectEqual(383 * parts, delta.ids[0]);
 }

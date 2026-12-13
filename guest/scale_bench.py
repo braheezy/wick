@@ -19,7 +19,7 @@ import threading
 from discovery_bench import now_ns
 
 CASES = ("overwrite", "atomic", "remove", "move", "create")
-MODES = ("explicit", "scan", "vnode", "directory")
+MODES = ("explicit", "scan", "vnode", "directory", "recursive")
 
 
 def name(root, index):
@@ -116,11 +116,24 @@ def reconcile(detector, writer, expected, step):
             raise RuntimeError("missing mid-scan barrier")
         change(writer)
         report = send(detector, b"a")
-    cpu, rss, watches, meta, hashed, dirty, full, *ids = map(int, report)
-    if bool(full) != (step in (0, 21, 22)) or (not full and ids != expected):
+    cpu, rss, watches, meta, hashed, dirty, full, streams, *ids = map(int, report)
+    required = step in (0, 21, 22)
+    recursive = detector.args[-1] == "recursive"
+    if recursive and not full and (required or ids != expected):
+        # Independent fixture oracle caught incomplete delivery. Rebuild before publishing.
+        retry = list(map(int, send(detector, b"l")))
+        cpu += retry[0]
+        rss, watches, streams = retry[1], retry[2], retry[7]
+        meta += retry[3]
+        hashed += retry[4]
+        dirty += retry[5]
+        full, ids = retry[6], retry[8:]
+        if not full:
+            raise RuntimeError("missing recovery baseline")
+    if (required and not full) or (full and not required and not recursive) or (not full and ids != expected):
         raise RuntimeError(f"unexpected detector reply {report}, expected {expected}")
-    return ids, bool(full), dict(cpu_ms=cpu / 1e6, rss=rss, watches=watches, meta=meta,
-                                hashed=hashed, dirty=dirty)
+    return ids, bool(full), dict(cpu_ms=cpu / 1e6, rss=rss, streams=streams, watches=watches, meta=meta,
+                                hashed=hashed, dirty=dirty, rebuilt=full)
 
 
 def publish(root, groups, step, ids, full, key):
@@ -232,6 +245,10 @@ def trial(binary, probe, image, groups, mode):
             timer.join()
         warm = rows[:20]
         stats = {k: round(median(r[k] for r in warm), 4) for k in warm[0]}
+        if mode == "recursive":
+            stats["stream_edits"] = sum(r["streams"] for r in warm)
+            stats["scan_edits"] = sum(r["dirty"] >= groups for r in warm)
+            stats["full_edits"] = sum(r["rebuilt"] for r in warm)
         stats["p95_ms"] = sorted(r["verified_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
         stats["overwrite_ms"] = median(r["verified_ms"] for r in warm[0::5])
         print(json.dumps(dict(files=len(state), mode=mode, cold_ms=cold,

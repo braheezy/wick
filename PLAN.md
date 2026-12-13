@@ -1119,3 +1119,24 @@ All native modes reported the same 2.61 MiB median process peak RSS via `getrusa
 ### 6p. Measure a bounded recursive change feed and a build barrier
 
 Compare a native macOS recursive event stream against the 6o per-file and directory controls. Determine how to establish a reliable build boundary despite event delivery delay, coalescing, lost history and writes during reconciliation. Preserve an explicit fallback when the boundary cannot be verified. Test large trees, same-name replacement, in-place edits with restored timestamps, namespace changes and cancellation during callback delivery. Report the work needed for one changed package, latency including any flush or barrier, retained resources and VM CPU while waiting. Keep asynchronous callbacks isolated from guest memory and join before releasing the export.
+
+**Implementation and verification limits.** Run the 6o command above. The fifth arm adds one recursive file-event stream to the separate host detector. The macOS 27.2 SDK CoreServices/FSEvents.h defines the flags and FlushSync contract. The C bridge uses the selected SDK directly. A serial dispatch queue owns a 384-bit package set and sticky loss indicator. It accepts at most 256 events per callback, ignores the three fixture control files and never opens event paths. The owner stops and invalidates the stream, releases it and joins the queue before reclaiming callback state or closing the root.
+
+Subscribe before indexing. Flush after the independent editor acknowledges completion and copy the accumulated hints on the serial queue. Rehash all twelve slots of every affected package, then flush again. Late changes, malformed paths or lost history invalidate the pass and force a new baseline, with three attempts maximum. An empty first delivery after an acknowledged edit or a failed subscription forces a complete content scan. Without a stream, the mid-pass test uses explicit writer invalidation. The driver checks the proposed IDs against the fixture oracle and requests a full recovery on a mismatch. The guest still verifies the resulting generation key. This boundary depends on quiescent writers after the final flush. It cannot provide an atomic snapshot of arbitrary host writes.
+
+A standalone SDK probe reproduced a false return from FSEventStreamStart on this host. All sixty warm recursive edits used the scan fallback. Live delivery, flush latency and actual stream resource use remain unmeasured. Injected delivery tests cover coalescing, kernel loss and joining the serial queue during teardown. A separate maximum-index test verifies twelve hashes, zero unrelated metadata probes and one delta for a hint in package 383.
+
+**ReleaseSafe results.** All 15 guest boots verified baseline, twenty warm edits, forced loss and mid-pass replacement. At 4,608 files, medians and nearest-rank p95 in milliseconds follow the 6o definitions. The recursive fallback retained zero source watches and peaked at 6.55 MiB process RSS. It scanned the host tree while preserving incremental guest updates.
+
+| Policy | Watches | Hashed | Detect | Verified | P95 | Detector CPU | VM CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| vnode | 4992 | 12 | 3.87 | 4.99 | 6.36 | 3.75 | 8.36 |
+| directory | 384 | 12 | 13.59 | 14.41 | 16.58 | 13.22 | 26.13 |
+| scan | 0 | 4608 | 65.58 | 66.64 | 73.47 | 64.69 | 117.75 |
+| recursive fallback | 0 | 4608 | 69.91 | 70.78 | 107.86 | 68.15 | 122.94 |
+
+Keep the recursive detector experimental. Repeat on a host where the stream starts and check stream_edits, scan_edits and full_edits before attributing any speedup to FSEvents.
+
+### 6q. Reduce guest CPU while waiting for a verified generation
+
+Compare the current VirtioFS marker loop with bounded backoff and a host-triggered guest wakeup. Measure prompt-to-confirmation VM CPU, request counts, median and p95 across immediate, directory and scan delays. Preserve the guest key check, bound waiting and exercise notification before sleep, repeated signals, cancellation and shutdown. Keep polling as a control and avoid changing general export defaults without measurements.

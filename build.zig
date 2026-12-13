@@ -515,6 +515,12 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "hvf", .module = bindings }},
     });
+    const bridge = b.addSystemCommand(&.{ "/usr/bin/xcrun", "clang", "-arch", "arm64", "-O2", "-c" });
+    bridge.addFileArg(b.path("src/hvf/feed.c"));
+    bridge.addArg("-o");
+    detector_module.addObjectFile(bridge.addOutputFileArg("feed.o"));
+    detector_module.linkFramework("CoreServices", .{});
+    detector_module.linkFramework("CoreFoundation", .{});
     const detector = b.addExecutable(.{ .name = "tree-detector", .root_module = detector_module });
     check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = detector_module })).step);
     const scaling = b.step("scale-bench", "Compare bounded native tree detectors");
