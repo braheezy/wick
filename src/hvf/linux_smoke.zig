@@ -40,6 +40,9 @@ pub fn main(init: std.process.Init) !void {
         trial.overlap = trial.port == null;
         if (net_enabled and (trial.overlap or trial.port == .separate or balloon_enabled))
             return error.ConflictingProbeModes;
+    } else if (wick_enabled and !@import("options").replay and inherited and !cache_enabled) {
+        // Foreground CLI fixture uses the same HTTP handler as the named listener.
+        std.debug.assert(trial.inputs != null);
     } else if (wick_enabled and !@import("options").replay and args.len == expected + 1 and
         std.mem.eql(u8, args[expected], "persistent"))
     {

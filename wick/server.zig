@@ -177,6 +177,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const post = std.mem.eql(u8, request.method, "POST");
     std.log.info("Wick {s} {s}", .{ request.method, request.path });
     if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
+    // Docker CLI 29.10.2 retries a missing Image via Engine v1.52 ImageCreate.
+    if (post and std.mem.eql(u8, path, "/images/create")) {
+        return respond(fd, "501 Not Implemented", "{\"message\":\"Image pulls are not implemented\"}");
+    }
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
         const Config = struct {
             Image: []const u8,
@@ -199,9 +203,16 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             std.meta.stringToEnum(Fixture, args[0])
         else
             null;
-        if (!std.mem.eql(u8, value.Image, "wick-fixture:latest") or
-            (!std.mem.eql(u8, value.HostConfig.NetworkMode, "none") and !connected) or
-            value.Volumes != null or value.Tty or (args.len != 0 and fixture == null))
+        // Engine API v1.52 ContainerCreate returns 404 for a missing local image.
+        if (!std.mem.eql(u8, value.Image, "wick-fixture:latest")) {
+            return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
+        }
+        const has_volumes = if (value.Volumes) |volumes|
+            volumes != .object or volumes.object.count() != 0
+        else
+            false;
+        if ((!std.mem.eql(u8, value.HostConfig.NetworkMode, "none") and !connected) or
+            has_volumes or value.Tty or (args.len != 0 and fixture == null))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
@@ -829,4 +840,34 @@ test "edit fixture requires the read-only export and exclusive build volume" {
     ;
     try server.handle(pair[0], request);
     try std.testing.expect(server.fixture == .edits and server.plan == .build);
+}
+
+test "Docker CLI create accepts empty Volumes and keeps rejected requests stateless" {
+    var server = Server{ .listener = -1 };
+    const cases = .{
+        .{ "alpine:latest", "{}", "404 Not Found" },
+        .{ "wick-fixture:latest", "{\"/data\":{}}", "400 Bad Request" },
+        .{ "wick-fixture:latest", "[]", "400 Bad Request" },
+        .{ "wick-fixture:latest", "{}", "201 Created" },
+    };
+    inline for (cases, 0..) |case, index| {
+        try std.testing.expect(server.state == .empty and server.number == '0');
+        var pair: [2]i32 = undefined;
+        try std.testing.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer close(pair[0]);
+        defer close(pair[1]);
+        try server.handle(pair[0], .{
+            .method = "POST",
+            .path = "/containers/create",
+            .body = "{\"Image\":\"" ++ case[0] ++ "\",\"Volumes\":" ++ case[1] ++
+                ",\"HostConfig\":{\"NetworkMode\":\"none\",\"AutoRemove\":true}}",
+        });
+        const prefix = "HTTP/1.1 " ++ case[2] ++ "\r\n";
+        var received: [prefix.len]u8 = undefined;
+        const count = c.recv(pair[1], &received, prefix.len, c.MSG_DONTWAIT);
+        try std.testing.expect(count == prefix.len);
+        try std.testing.expectEqualStrings(prefix, &received);
+        if (index == cases.len - 1) try std.testing.expect(server.automatic);
+    }
+    try std.testing.expect(server.state == .created and server.number == '1');
 }

@@ -395,6 +395,18 @@ pub fn build(b: *std.Build) void {
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);
 
+    const cli = b.step("wick-cli", "Exercise foreground runs with the installed Docker CLI");
+    if (wick and !replay and !fs and !block and seed == null) {
+        const test_cli = b.addSystemCommand(&.{ "python3", "-B" });
+        test_cli.addFileArg(b.path("wick/cli_test.py"));
+        test_cli.addFileArg(signed_linux);
+        test_cli.addPassthruArgs();
+        test_cli.stdio = .inherit;
+        cli.dependOn(&test_cli.step);
+    } else {
+        cli.dependOn(&b.addFail("Use -Dwick=true with default VM settings").step);
+    }
+
     const cache_bench = b.step("cache-bench", "Verify cold, warm, restarted and edited Wick cache workloads");
     if (seed != null and root == null and replay and !wick and tree and watch and
         !profile and !handoff and !parallel and !intermittent and !fail_start)
