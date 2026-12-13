@@ -193,6 +193,14 @@ pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, inp
             const ro = linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
             if (linux.mount("wisp", "/image/src", "virtiofs", ro, 0) != 0) std.process.exit(38);
         }
+        // Linux v6.8 Documentation/filesystems/tmpfs.rst. Only the assembly
+        // worker sees these objects. Namespace teardown drops the entire cache.
+        if (arg) |name| {
+            if (std.mem.eql(u8, std.mem.span(name), "INDEX_ASM")) {
+                const flags_cache = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+                if (linux.mount("tmpfs", "/image/cache", "tmpfs", flags_cache, @intFromPtr("size=1m,mode=0700,uid=65534,gid=65534")) != 0) std.process.exit(41);
+            }
+        }
         if (volume and linux.mount("/mnt/wick-build", "/image/cache", null, linux.MS.BIND, 0) != 0)
             std.process.exit(39);
         if (mode.connected()) {

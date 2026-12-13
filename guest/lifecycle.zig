@@ -104,7 +104,7 @@ fn generation(io: Io, signal: Io.File, fd: i32, step: u8) !void {
         return error.StaleGeneration;
 }
 
-pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits: ?wire.Credits, preempt: bool, group: usize, retire: bool, check: Check) !void {
+pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, output: bool, credits: ?wire.Credits, preempt: bool, group: usize, retire: bool, check: Check) !void {
     try exchange(fd, "1 HELLO\n", "1 SRC 1\n");
     {
         var first = try Job.start(fd, "INDEX_CANCEL");
@@ -115,7 +115,7 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
         try first.reap(true);
     }
     try exchange(fd, "1 X 1 137\n", "1 SRC 2\n");
-    var job = try Job.start(fd, if (output) "INDEX_OUTPUT" else "INDEX");
+    var job = try Job.start(fd, if (assembly) "INDEX_ASM" else if (output) "INDEX_OUTPUT" else "INDEX");
     defer job.close();
     const fragmented = credits == .fragmented;
     std.debug.assert(group == 1 or group == 4 or group == 16);
@@ -165,7 +165,14 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
             }
             try writeToken(job.input, code);
         }
-        try readToken(job.child.out, code);
+        if (assembly) {
+            try ready(job.child.out);
+            var report: [35]u8 = undefined;
+            if (linux.read(job.child.out, &report, report.len) != report.len or report[0] != code)
+                return error.BadAssemblyReport;
+            var line: [128]u8 = undefined;
+            try log.writeStreamingAll(io, try std.fmt.bufPrint(&line, "object {d} {d} {d} {s}\n", .{ step, report[1], report[2], std.fmt.bytesToHex(report[3..35].*, .lower) }));
+        } else try readToken(job.child.out, code);
         if (!preempt) {
             if (other) |*active| try saturated(active);
         }

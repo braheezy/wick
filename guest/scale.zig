@@ -224,14 +224,16 @@ pub fn run(io: Io, log: Io.File) !void {
     const traffic = config[0] & 128 != 0;
     const peer_file = if (traffic) try root.openFile(io, "pkg2/part0", .{ .follow_symlinks = false }) else null;
     defer if (peer_file) |file| file.close(io);
-    const policy = std.enums.fromInt(Wait, config[0] & 127) orelse return error.BadMarker;
+    const assembly = config[0] & 64 != 0;
+    if (assembly) try @import("assembly.zig").install(io, root);
+    const policy = std.enums.fromInt(Wait, config[0] & 63) orelse return error.BadMarker;
     const retire = policy == .stop4 or policy == .observe4 or policy == .retire1 or policy == .retire4 or policy == .retire16;
     const preempt = retire or policy == .small or policy == .large or policy == .adaptive or policy == .fragmented or policy == .batch4 or policy == .batch16;
     const sustained = policy == .single or policy == .burst or preempt;
     if (policy == .quiet or policy == .output or sustained) {
         const port = try connect(false, false);
         defer _ = linux.close(port);
-        return @import("lifecycle.zig").run(io, log, signal, port, policy == .output, switch (policy) {
+        return @import("lifecycle.zig").run(io, log, signal, port, assembly, policy == .output, switch (policy) {
             .single, .small => .small,
             .burst, .large => .large,
             .adaptive => .adaptive,
@@ -329,6 +331,8 @@ test "index batches require a full baseline and sorted bounded IDs" {
 pub fn buildChild(io: Io, arg: []const u8) !void {
     const root = try Io.Dir.openDirAbsolute(io, "/src", .{});
     defer root.close(io);
+    const assembly = std.mem.eql(u8, arg, "INDEX_ASM");
+    var cache = @import("assembly.zig").Cache{};
     const cancel = std.mem.eql(u8, arg, "INDEX_CANCEL");
     const output = std.mem.eql(u8, arg, "INDEX_OUTPUT");
     var state = State{};
@@ -350,6 +354,10 @@ pub fn buildChild(io: Io, arg: []const u8) !void {
             if (linux.write(2, &token, 1) != 1) return error.Progress;
             _ = linux.read(0, &token, 1);
             return error.MissedKill;
+        }
+        if (assembly) {
+            try cache.build(io, code);
+            continue;
         }
         if (output and linux.write(2, &token, 1) != 1) return error.Progress;
         try update(io, root, &state, batch, plan);

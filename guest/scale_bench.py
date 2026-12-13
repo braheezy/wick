@@ -18,6 +18,7 @@ import threading
 import time
 
 from discovery_bench import now_ns
+import assembly_bench as assembly
 
 PREEMPT = ("small", "large", "adaptive")
 WRITES = ("fragmented", "batch4", "batch16")
@@ -38,13 +39,15 @@ def data(index, version):
     return struct.pack("<II", index, version) * 16
 
 
-def editor(root, count):
+def editor(root, count, build=False):
     # No detector, journal, or expected keys are visible to the writer.
     for step in range(1, 24):
         if sys.stdin.readline() != "edit\n":
             break
         case = (step - 1) % 5
-        if step == 23:
+        if build:
+            assembly.edit(root, step)
+        elif step == 23:
             tmp = root / "pkg0/.saving"
             tmp.write_bytes(data(0, step))
             tmp.replace(name(root, 0))
@@ -152,11 +155,12 @@ def publish(root, groups, step, ids, full, key):
     tmp.replace(root / ".batch")
 
 
-def measure(vm, writer, detector, root, groups, references, signal, policy):
+def measure(vm, writer, detector, root, groups, references, signal, policy, build):
     history = deque(maxlen=16)
     rows = []
     cpu = None
     step = 0
+    verified = None
     released = False
     cancelled = False
     samples = []
@@ -274,14 +278,25 @@ def measure(vm, writer, detector, root, groups, references, signal, policy):
                     # Duplicate the recovery signal to exercise stale delivery.
                     vm.stdin.buffer.write(bytes([step]) * (2 if step == 21 else 1))
                     vm.stdin.flush()
+            if build:
+                if "] object " in line:
+                    if verified is not None:
+                        raise RuntimeError("duplicate object report")
+                    attempts = assembly.verify(line, step, build[1][step])
+                    verified = step
+                    if step:
+                        row["assembler_runs"] = attempts
             if "] cycle begin" in line:
+                verified = None
                 start_cpu, first = cpu, requests
             match = re.search(r"\] cycle built (\d+) (\d+)", line)
             if match:
-                if int(match[1]) != step:
+                if int(match[1]) != step or (build and verified != step):
                     raise RuntimeError("wrong generation")
                 if step == 0:
                     cold = int(match[2]) / 1e6
+                    if build:
+                        resources.update(cold_cpu_ms=(cpu-start_cpu)/1e6, cold_requests=requests-first)
                 else:
                     end = now_ns()
                     ack = re.search(r"ack=(\d+)", line)
@@ -305,7 +320,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy):
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -313,11 +328,14 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             if i % 12 == 0:
                 (root / f"pkg{i // 12}").mkdir()
             name(root, i).write_bytes(source)
+        if build:
+            assembly.edit(root, 0)
+            (root / ".assembler").write_bytes(build[0].read_bytes())
         signal = stack.enter_context((root / ".step").open("w+b"))
-        signal.write(bytes([0, WAITS.index(policy) | (128 if traffic else 0)]))
+        signal.write(bytes([0, WAITS.index(policy) | (64 if build else 0) | (128 if traffic else 0)]))
         signal.flush()
         writer = stack.enter_context(subprocess.Popen(
-            [sys.executable, "-B", __file__, "--editor", root, str(len(state))],
+            [sys.executable, "-B", __file__, "--assembly-editor" if build else "--editor", root, str(len(state))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(writer.kill)
         detector = None
@@ -328,7 +346,10 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             detector = stack.enter_context(subprocess.Popen(
                 args, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
             stack.callback(detector.kill)
-        references = [reference(state, step) for step in range(23)]
+        if build:
+            references = [([0], *reference(state, 0)[1:])] * 23
+        else:
+            references = [reference(state, step) for step in range(23)]
         expected, key, _ = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         publish(root, groups, 0, [], True, key)
@@ -348,7 +369,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
         timer = threading.Timer(40, stop)
         timer.start()
         try:
-            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy)
+            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build)
             if detector:
                 # End with a pending event, without issuing another generation.
                 name(root, 0).write_bytes(data(0, 99))
@@ -423,6 +444,15 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
                 stats[metric + "_p95_ms"] = sorted(r[metric + "_ms"] for r in warm)[18]
             for kind, rows_for_kind in (("partial", warm[::2]), ("full", warm[1::2])):
                 stats[kind + "_p95_ms"] = max(r["arrival_ms"] for r in rows_for_kind)
+        if build:
+            stats.update(resources)
+            stats["attempts"] = sum(r["assembler_runs"] for r in warm[1:])
+            stats["cache_hits"] = 3 * (len(warm) - 1) - stats["attempts"]
+            stats["empty_cache"] = {key: warm[0][key] for key in
+                                    ("verified_ms", "vm_cycle_ms", "cycle_requests")}
+            stats["assembly"] = {case: {key: median(r[key] for r in warm[i or 5::5])
+                                        for key in ("verified_ms", "vm_cycle_ms", "cycle_requests")}
+                                 for i, case in enumerate(assembly.CASES)}
         if policy in ("shared", "second"):
             if not resources or any(not r.get("probes") for r in warm):
                 raise RuntimeError("missing Wick replies")
@@ -441,14 +471,20 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             stats["full_edits"] = sum(r["rebuilt"] for r in warm)
         stats["cycle_p95_ms"] = sorted(r["cycle_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
         stats["p95_ms"] = sorted(r["verified_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
-        stats["overwrite_ms"] = median(r["verified_ms"] for r in warm[0::5])
-        print(json.dumps(dict(files=len(state), mode=mode, wait=policy, cold_ms=cold,
+        if not build:
+            stats["overwrite_ms"] = median(r["verified_ms"] for r in warm[0::5])
+        print(json.dumps(dict(files=4 if build else len(state), mode=mode, wait=policy, cold_ms=cold,
                               baseline_cpu_ms=baseline["cpu_ms"],
                               recovery_ms=[r["verified_ms"] for r in rows[-2:]], **stats)), flush=True)
         return stats
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment in ("--assemble", "--assemble-reverse"):
+        policies = ("quiet", "retire4", "stop4")
+        assembly.run(lambda policy, build: trial(binary, probe, image, 1, "explicit", policy, build=build),
+                     reversed(policies) if experiment.endswith("-reverse") else policies)
+        return
     if experiment in ("--stop", "--stop-reverse"):
         policies = ("retire4", *CHECKED)
         runs = {}
@@ -506,7 +542,9 @@ def main(binary, probe, image, experiment=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--editor":
+    if sys.argv[1] == "--assembly-editor":
+        editor(Path(sys.argv[2]), int(sys.argv[3]), True)
+    elif sys.argv[1] == "--editor":
         editor(Path(sys.argv[2]), int(sys.argv[3]))
     elif sys.argv[1] == "--vnode":
         # Only the disposable per-file control needs more than 4096 descriptors.

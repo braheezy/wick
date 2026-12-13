@@ -1459,3 +1459,56 @@ Paused and buffered discard averaged 38.4 and 72 KiB respectively in every arm. 
 ## 7. Exercise shared control with a real incremental build
 
 Run a pinned ARM64 Linux build tool in a disposable Wick workload against an explicit host source tree. Reuse a guest-local dependency and output cache. Compare cold build, no-op, single-file edit, rename, deletion and recovery with and without a competing output-heavy job. Verify the actual build output against a clean reference, propagate failures and retire the competing job during output. Compare four-record early stop and finish on the shared console. Report edit-to-verified-output latency, VM CPU, filesystem operations, cache reuse and cancellation by arrival state. Keep the NIC slot free and distinguish fixture results from Docker client compatibility.
+
+**Experiment.** Use the installed Go 1.27.5 toolchain on Apple Silicon. The optional driver cross-builds Go's `src/cmd/asm` for Linux ARM64 with CGO and module downloads disabled. Both host and guest check the stripped executable against SHA-256 `a65bea74daac99f7683f282b6384550bbb1c90c716b461ab00527e94375b165b`. Installation copies the tool from the disposable share to the guest ramdisk before timing. A different toolchain or binary fails the run. Routine Zig builds do not require Go.
+
+```sh
+python3 -B guest/assembly_test.py
+for order in --assemble --assemble-reverse; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$order"
+done
+```
+
+The unprivileged Wick fixture assembles three Go assembly files from read-only VirtioFS. One includes a required header. The guest tracks fixed dependencies by path and content in memory and keeps object files on a private 1 MiB no-exec tmpfs. Rename invalidates the affected object because it embeds source paths. Deleting the header must produce assembler exit 1, invalidate the affected cache entry and return no output digest. Restoring the header must produce a new verified object. A final generation coalesces an edit and a rename.
+
+The host prepares independent clean objects outside timing using the native assembler targeting Linux ARM64 with paths normalized to `/src`. Each generation rereads all successful guest objects, even hits. A 35-byte child report carries generation, exit status, invocation count and SHA-256 over the three ordered object digests. The agent emits that report on the benchmark UART. The host checks all fields before accepting the shared-console lifecycle acknowledgement. Unexpected failures abort the trial. Explicit generation delivery bypasses change discovery. This measures a fixed dependency graph and real assembler subprocesses, without claiming Docker client or general Go build support.
+
+The initial baseline runs before contention. Generation A drops both object and dependency caches and rebuilds after the competing job starts. This is an empty application cache with warm OS pages. The next 19 measured generations include three no-ops and four each of edit, rename, missing header and recovery. The competing fixture uses a separate twelve-file package, sends its initial grant, stalls through the independent build, then resumes and is cancelled during output. Quiet uses the same console without that job. The NIC slot remains free.
+
+**Hardware results.** Six boots in two opposite orders passed all 138 generation checks, including 24 expected failures. Each boot reused 41 of 57 warm object opportunities, with 12 successful rebuilds and four failed invocations. The first uncontended baseline took 3.93–4.10 ms of guest build time. Below are host edit completion to verified result in ms, one empty-cache observation per boot and medians for each subsequent operation. Delete measures time to the verified failure.
+
+| Round | Policy | Empty | No-op | Edit | Rename | Delete | Recover |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Quiet | 3.91 | 0.84 | 1.74 | 1.77 | 1.65 | 1.74 |
+| 1 | Finish | 5.23 | 1.96 | 2.89 | 2.82 | 2.73 | 2.85 |
+| 1 | Stop | 5.25 | 1.99 | 2.97 | 2.88 | 2.79 | 2.99 |
+| 2 | Stop | 5.14 | 1.90 | 2.82 | 2.80 | 2.72 | 2.82 |
+| 2 | Finish | 5.23 | 1.89 | 2.88 | 2.85 | 2.75 | 2.85 |
+| 2 | Quiet | 3.97 | 0.84 | 1.74 | 1.75 | 1.64 | 1.77 |
+
+VM process CPU ms and VirtioFS submissions from edit prompt through acknowledged result, including competing work. Each cell shows CPU / requests, with medians for repeated operations.
+
+| Round | Policy | Empty | No-op | Edit | Rename | Delete | Recover |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Quiet | 4.24 / 57 | 0.96 / 32 | 1.97 / 38.5 | 1.98 / 38.5 | 1.82 / 34.5 | 2.02 / 44.5 |
+| 1 | Finish | 6.68 / 156 | 2.99 / 131 | 3.89 / 137.5 | 3.88 / 137.5 | 3.75 / 133.5 | 3.93 / 143.5 |
+| 1 | Stop | 6.67 / 156 | 2.77 / 131 | 4.07 / 137.5 | 3.96 / 137.5 | 3.78 / 133.5 | 4.13 / 143.5 |
+| 2 | Stop | 6.41 / 155 | 2.79 / 132 | 3.85 / 137.5 | 3.85 / 137.5 | 3.69 / 133.5 | 3.95 / 143.5 |
+| 2 | Finish | 6.63 / 156 | 2.92 / 131 | 3.98 / 137.5 | 3.89 / 137.5 | 3.74 / 133.5 | 3.89 / 143.5 |
+| 2 | Quiet | 4.30 / 57 | 0.97 / 33 | 2.00 / 38 | 1.98 / 38.5 | 1.80 / 33.5 | 2.08 / 44.5 |
+
+External cancellation through verified exit, p95 ms (sample count). Subgroups are small enough that p95 is the maximum.
+
+| Round | Policy | All | Paused | In flight | Buffered |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | Finish | 0.343 | 0.082 (10) | 0.388 (7) | 0.114 (3) |
+| 1 | Stop | 0.127 | 0.101 (10) | 0.131 (6) | 0.075 (4) |
+| 2 | Stop | 0.144 | 0.150 (10) | 0.144 (6) | 0.075 (4) |
+| 2 | Finish | 0.357 | 0.097 (10) | 0.368 (5) | 0.071 (5) |
+
+**Decision.** Retain early stop for this workload. It improved cancellation p95 in both rounds and showed no consistent edit latency advantage. The competitor added roughly 99 filesystem submissions per edit. Even a quiet no-op needed 32–33 requests despite reusing all three objects. Measure the cost of revalidating known dependencies next.
+
+### 7a. Reduce source revalidation without losing edits
+
+Compare full content revalidation with an explicit generation-bound dependency delta on the same real assembler workload, quiet and under early-stop contention. Exercise timestamp-preserving changes, an atomic replacement, rename, header deletion, failed compilation, recovery and missing or duplicated notifications. Fall back to full verification on gaps. Require clean-reference equivalence and report source requests separately from competing work, along with CPU, cache reuse and verified latency.
