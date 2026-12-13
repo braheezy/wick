@@ -168,13 +168,30 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, outpu
             try writeToken(job.input, code);
         }
         if (assembly) {
+            // Acknowledge each boundary after sampling the host counters.
+            for ([_][]const u8{ "cycle assemble\n", "cycle verify\n" }) |marker| {
+                try readToken(job.child.out, code);
+                try log.writeStreamingAll(io, marker);
+                try writeToken(job.input, code);
+            }
             try ready(job.child.out);
             var report: @import("assembly.zig").Report = undefined;
             if (linux.read(job.child.out, &report, report.len) != report.len or report[0] != code)
                 return error.BadAssemblyReport;
             var line: [128]u8 = undefined;
-            try log.writeStreamingAll(io, try std.fmt.bufPrint(&line, "source_mask={d} rebuilt={d}\n", .{ report[35], std.mem.readInt(u128, report[36..52], .little) }));
-            try log.writeStreamingAll(io, try std.fmt.bufPrint(&line, "object {d} {d} {d} {s}\n", .{ step, report[1], report[2], std.fmt.bytesToHex(report[3..35].*, .lower) }));
+            const rebuilt = std.mem.readInt(u128, report[36..52], .little);
+            const object_bytes = std.mem.readInt(u32, report[52..56], .little);
+            try log.writeStreamingAll(io, try std.fmt.bufPrint(
+                &line,
+                "source_mask={d} rebuilt={d} object_bytes={d}\n",
+                .{ report[35], rebuilt, object_bytes },
+            ));
+            const digest = std.fmt.bytesToHex(report[3..35].*, .lower);
+            try log.writeStreamingAll(io, try std.fmt.bufPrint(
+                &line,
+                "object {d} {d} {d} {s}\n",
+                .{ step, report[1], report[2], digest },
+            ));
         } else try readToken(job.child.out, code);
         if (!preempt) {
             if (other) |*active| try saturated(active);

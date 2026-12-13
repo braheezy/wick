@@ -1740,3 +1740,37 @@ The disposable fixture uses the existing 32-byte batch slot. A G baseline select
 ### 7g. Reduce full source reads during recovery
 
 Measure the contribution of forced rescans to the roughly 4,500 warm source requests in 7f. Separate guest source hashing, assembler reads and object verification. Compare full rereads against a bounded recovery path that reuses demonstrably unchanged source content after an assembly failure. Preserve full fallback on lost or ambiguous history. Require identical rebuild sets and clean output digests through repeated failures, edits to unrelated units during failure, header restoration, duplicate delivery and reconciliation races. Report source requests, bytes, CPU and verified latency for quiet and contended runs with equivalent cache and descriptor budgets.
+
+**Experiment.** Re-run the 7f schedule with phase counters, then compare recovery policies with a per-path directory observer on the same dense graph. Use the milestone 7 tool and kernel setup. Each recovery invocation runs both orders under quiet and four-record early stop.
+
+```sh
+for experiment in --graph --recovery; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$experiment"
+done
+```
+
+**Ownership.** Only the disposable worker owns the source hashes and object keys. An R baseline with zero padding enables source reuse after assembler failure. Subsequent notifications use the same G validation as 7f. The worker finishes hashing every changed source before launching any assembler. It clears a stale object key before attempting the unit and restores it only on success. After auditing all surviving objects, it can advance the source generation even if some objects failed. A failed unit therefore retries on the next generation even when its inputs have no new changes. G baselines retain the original full reread after failure. Both policies keep the 1 MiB cache, sequential assembler, 99-unit bound and three observer descriptors.
+
+**Schedule.** In the recovery comparison, generations 3 and 13 remove the shared header early. Generations 4 and 14 edit a.s while the header is still missing. Eight consumers fail again while the independent edit must compile successfully. Both restorations rebuild exactly eight consumers. Drop observer history at 15 to force a full reread even with reuse enabled. Retain the original losses at 12 and 18, duplicate wake at 21 and mid-pass rename at 22.
+
+**Accounting.** Two acknowledged pipe boundaries separate source hashing (including the generation batch), assembly and local object verification. The vCPU samples cumulative submissions and completed successful FUSE READ payload bytes at console markers. Outstanding releases can cross a marker. Verification includes reporting and can overlap deferred filesystem work even though the object bytes come from guest tmpfs. VM CPU is process CPU, including device work. The additional barriers apply to both arms, so compare latency within this experiment.
+
+**Original graph.** Across 16 boots of the instrumented 7f schedule, six full hashing passes (four restorations and two history losses) accounted for about 81% of warm source submissions. Median full-pass submissions totaled 3,646.5 of 4,487.5 quiet and 3,642 of 4,465 contended. Full passes read 27,455 of 28,562 hashing-phase bytes. The assembler read another 5,051 bytes and object verification audited 1,926,219 local bytes.
+
+**Recovery results.** Four trials per row, 16 boots total. Medians of totals over 19 warm generations except verified latency, which is the median trial mean. Phase CPU and VM process CPU are milliseconds. Phase totals exclude peer preparation and medians need not add up.
+
+| Schedule | After failure | Source requests | Hash requests | Hash bytes | Hash CPU | Assembler CPU | Verify CPU | VM CPU | Verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Quiet | Reread | 5,798 | 4,958 | 37,498 | 93.77 | 100.92 | 21.92 | 221.35 | 9.67 |
+| Quiet | Reuse | 2,815 | 1,978 | 15,041 | 36.15 | 90.03 | 20.94 | 151.75 | 7.26 |
+| Early stop | Reread | 5,766 | 4,941.5 | 37,498 | 86.56 | 87.57 | 19.29 | 239.44 | 9.84 |
+| Early stop | Reuse | 2,794.5 | 1,966 | 15,041 | 36.64 | 92.72 | 20.13 | 197.18 | 8.83 |
+
+Across all 368 recovery generations, the attempted unit sets and ordered audit digests matched the clean references. Both arms used 88 warm assembler attempts, read 6,097 bytes during assembly and verified 1,909,583 local object bytes. The loss at generation 15 still cost 607–609 hash-phase requests. Reuse eliminated five of eight full hashing passes, reduced warm source requests by 51–52% and reduced verified latency by 25% quiet and 10% contended.
+
+**Decision.** Retain the source snapshot independently of object validity in the experimental recovery path. The controlled editor waits for acknowledgement before editing again. These results depend on that ordering and a complete observer delta, so keep full guest verification as the default for general workloads.
+
+### 7h. Validate source snapshots across concurrent edits
+
+Exercise the interval between host reconciliation and guest compilation. Inject in-place changes, atomic replacement, header deletion and restoration during hashing and assembly. Detect mixed generations before accepting results or reusing their source and object state. Bound retries, fail closed under sustained churn and verify recovery against a clean build after edits stop. Compare steady-state overhead, retry counts, source traffic, CPU and verified latency with 7g under quiet and contended schedules. Keep the protocol private to the fixture.

@@ -11,6 +11,20 @@ from assembly_bench import edit, expected_mask, notification, rebuilt, verify
 
 
 class AssemblyTests(unittest.TestCase):
+    def test_repeated_failure_and_loss(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for step in range(16):
+                edit(root, step, graph=True, recovery=True)
+                self.assertEqual((root / "value.h").exists(), step not in (3, 4, 9, 13, 14))
+                if step in (4, 14):
+                    self.assertIn(f"${step},", (root / "a.s").read_text())
+                    self.assertEqual(rebuilt(5) | 1, rebuilt(step, recovery=True))
+                    self.assertEqual(1, expected_mask(step, True, True, True))
+                    self.assertEqual(15, expected_mask(step, True, True, False))
+            self.assertEqual(8, expected_mask(5, True, True, True))
+            self.assertEqual(15, expected_mask(15, True, True, True))
+
     def test_shared_graph(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

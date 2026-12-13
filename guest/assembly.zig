@@ -48,11 +48,17 @@ fn assemble(input: [*:0]const u8, output: [*:0]const u8) !u8 {
 }
 
 fn digest(io: Io, path: []const u8) !Key {
+    var bytes: u32 = 0;
+    return countedDigest(io, path, &bytes);
+}
+
+fn countedDigest(io: Io, path: []const u8, total: *u32) !Key {
     const file = try Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
     defer file.close(io);
     var bytes: [8193]u8 = undefined;
     const len = try file.readPositionalAll(io, &bytes, 0);
     if (len == 0 or len == bytes.len) return error.BadSize;
+    total.* += @intCast(len);
     var key: Key = undefined;
     Hash.hash(bytes[0..len], &key, .{});
     return key;
@@ -72,8 +78,8 @@ fn dirtyMask(previous: ?u8, step: u8, notice: *const Key) u8 {
 }
 
 // Worker pipe record: token, status, attempts, SHA-256, source mask,
-// then a little-endian bitmap in object digest order.
-pub const Report = [52]u8;
+// then a little-endian bitmap in object digest order and verified byte count.
+pub const Report = [56]u8;
 const extra_count = @bitSizeOf(u96);
 const unit_count = outputs.len + extra_count;
 
@@ -112,7 +118,19 @@ const Sources = struct {
     }
 };
 
+fn boundary(code: u8) !void {
+    var token = [1]u8{code};
+    if (linux.write(1, &token, 1) != 1) return error.Progress;
+    if (linux.read(0, &token, 1) != 1 or token[0] != code) return error.StaleGeneration;
+}
+
+fn outputPath(i: usize, buf: *[32]u8) ![:0]const u8 {
+    if (i < outputs.len) return outputs[i];
+    return std.fmt.bufPrintSentinel(buf, "/cache/extra{d}.o", .{i - outputs.len}, 0);
+}
+
 pub const Cache = struct {
+    reuse_after_failure: bool = false,
     graph: bool = false,
     keys: [unit_count]?Key = @splat(null),
     sources: Sources = .{},
@@ -134,37 +152,25 @@ pub const Cache = struct {
         return inputs.finalResult();
     }
 
-    // The baseline fixes the graph size for the worker's lifetime.
-    pub fn build(self: *Cache, io: Io, code: u8, notice: *const Key, full: bool) !void {
-        const step = code - '@';
-        if (step == 0) self.graph = notice[0] == 'G';
-        const previous = if (full) null else self.previous;
-        const mask = if (self.graph) graphMask(previous, step, notice) else dirtyMask(previous, step, notice);
-        self.previous = null;
-        try self.sources.refresh(io, mask);
-        const changed = if (mask == all) std.math.maxInt(u96) else std.mem.readInt(u96, notice[4..16], .little);
-        var report: Report = @splat(0);
-        report[0] = code;
-        report[35] = mask;
+    fn compileUnits(
+        self: *Cache,
+        step: u8,
+        inputs: []const [:0]const u8,
+        keys: []const Key,
+        report: *Report,
+    ) !void {
+        std.debug.assert(inputs.len == keys.len);
+        std.debug.assert(inputs.len <= unit_count);
         var rebuilt: u128 = 0;
-        var combined = Hash.init(.{});
-        const names = [_][:0]const u8{
-            "/src/a.s",
-            if (self.sources.moved) "/src/moved.s" else "/src/b.s",
-            "/src/c.s",
-        };
-        const count: usize = if (self.graph) unit_count else names.len;
-        for (0..count) |i| {
-            var src: [32]u8 = undefined;
+        for (inputs, 0..) |name, i| {
             var obj: [32]u8 = undefined;
-            const name = if (i < names.len) names[i] else try std.fmt.bufPrintSentinel(&src, "/src/extra{d}.s", .{i - names.len}, 0);
-            const out = if (i < outputs.len) outputs[i] else try std.fmt.bufPrintSentinel(&obj, "/cache/extra{d}.o", .{i - outputs.len}, 0);
+            const out = try outputPath(i, &obj);
             // Empty the cache again for the first contested generation.
             if (step == 1) {
                 if (linux.unlinkat(linux.AT.FDCWD, out.ptr, 0) != 0) return error.ClearObject;
                 self.keys[i] = null;
             }
-            const key = try self.unitKey(io, i, name, changed);
+            const key = keys[i];
             if (self.keys[i] == null or !std.mem.eql(u8, &self.keys[i].?, &key)) {
                 self.keys[i] = null;
                 report[2] += 1;
@@ -173,17 +179,76 @@ pub const Cache = struct {
                 if (status != 0) {
                     if (status != 1) return error.Assembler;
                     report[1] = status;
-                    // Audit surviving objects even when a shared include is missing.
-                    combined.update(&@as(Key, @splat(0)));
                     continue;
                 }
                 self.keys[i] = key;
             }
-            combined.update(&try digest(io, out));
         }
         std.mem.writeInt(u128, report[36..52], rebuilt, .little);
+    }
+
+    fn verifyObjects(self: *const Cache, io: Io, count: usize, report: *Report) !void {
+        var combined = Hash.init(.{});
+        var object_bytes: u32 = 0;
+        for (self.keys[0..count], 0..) |key, i| {
+            if (key == null) {
+                combined.update(&@as(Key, @splat(0)));
+                continue;
+            }
+            var obj: [32]u8 = undefined;
+            combined.update(&try countedDigest(io, try outputPath(i, &obj), &object_bytes));
+        }
+        std.mem.writeInt(u32, report[52..56], object_bytes, .little);
         if (report[1] == 0 or self.graph) combined.final(report[3..35]);
-        if (report[1] == 0) self.previous = step;
+    }
+
+    // The baseline fixes the graph size for the worker's lifetime.
+    pub fn build(self: *Cache, io: Io, code: u8, notice: *const Key, full: bool) !void {
+        const step = code - '@';
+        if (step == 0) {
+            self.reuse_after_failure = notice[0] == 'R' and std.mem.allEqual(u8, notice[1..], 0);
+            self.graph = self.reuse_after_failure or notice[0] == 'G';
+        }
+        const previous = if (full) null else self.previous;
+        const mask = if (self.graph)
+            graphMask(previous, step, notice)
+        else
+            dirtyMask(previous, step, notice);
+        self.previous = null;
+        try self.sources.refresh(io, mask);
+        const changed = if (mask == all)
+            std.math.maxInt(u96)
+        else
+            std.mem.readInt(u96, notice[4..16], .little);
+        var report: Report = @splat(0);
+        report[0] = code;
+        report[35] = mask;
+        var keys: [unit_count]Key = undefined;
+        const names = [_][:0]const u8{
+            "/src/a.s",
+            if (self.sources.moved) "/src/moved.s" else "/src/b.s",
+            "/src/c.s",
+        };
+        const count: usize = if (self.graph) unit_count else names.len;
+        var paths: [unit_count][32]u8 = undefined;
+        var inputs: [unit_count][:0]const u8 = undefined;
+        for (0..count) |i| {
+            const src = &paths[i];
+            inputs[i] = if (i < names.len) names[i] else try std.fmt.bufPrintSentinel(
+                src,
+                "/src/extra{d}.s",
+                .{i - names.len},
+                0,
+            );
+            keys[i] = try self.unitKey(io, i, inputs[i], changed);
+        }
+        try boundary(code);
+        try self.compileUnits(step, inputs[0..count], keys[0..count], &report);
+        try boundary(code);
+        try self.verifyObjects(io, count, &report);
+        // A completed source snapshot can survive an assembler error. Failed
+        // outputs remain unkeyed and must be attempted even on an empty delta.
+        if (report[1] == 0 or self.reuse_after_failure) self.previous = step;
         if (linux.write(1, &report, report.len) != report.len) return error.Report;
     }
 };

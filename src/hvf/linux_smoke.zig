@@ -841,8 +841,8 @@ const Console = struct {
                 }
                 const cpu = std.Io.Clock.cpu_process.now(io);
                 const now = std.Io.Clock.awake.now(io);
-                std.log.info("cycle_cpu_ns={d} wall_ns={d} requests={d}", .{
-                    cpu.nanoseconds, now.nanoseconds, self.vm.fs.?.submissions,
+                std.log.info("cycle_cpu_ns={d} wall_ns={d} requests={d} read_bytes={d}", .{
+                    cpu.nanoseconds, now.nanoseconds, self.vm.fs.?.submissions, self.vm.fs.?.read_bytes,
                 });
             }
             try std.Io.File.stdout().writeStreamingAll(io, line);

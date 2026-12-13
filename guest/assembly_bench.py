@@ -19,7 +19,13 @@ EXTRA = 96
 EDIT_IDS = (0, 31, 55, 88, 17)
 
 
-def edit(root, step, graph=False):
+def edit(root, step, graph=False, recovery=False):
+    if recovery and step in (3, 13):
+        (root / "value.h").unlink()
+        return 8
+    if recovery and step in (4, 14):
+        (root / "a.s").write_text(source("a", step))
+        return 1
     if step == 0:
         if graph:
             for i in range(EXTRA):
@@ -75,7 +81,14 @@ def notification(step, changes, previous):
     return bytes((ord("D"), step - 1, step, mask)) + bytes(28)
 
 
-def expected_mask(step, delta, graph=False):
+def expected_mask(step, delta, graph=False, reuse=None):
+    if reuse is not None:
+        if step in (3, 13):
+            return 8
+        if step in (4, 14):
+            return 1 if reuse else 15
+        if reuse and step in (5, 10, 20):
+            return 8
     if not delta or step in (0, 1, 12, 18, 21, 22) or step % 5 == 0:
         return 15
     return (0, 4 if graph else 1, 2, 8, 8)[(step - 1) % 5]
@@ -106,7 +119,9 @@ def clean(root, env, asm, graph=False):
     return int(bool(failed)), digest.hexdigest()
 
 
-def rebuilt(step):
+def rebuilt(step, recovery=False):
+    if recovery and step in (3, 4, 13, 14):
+        return rebuilt(5) | int(step in (4, 14))
     if step <= 1:
         return (1 << (3 + EXTRA)) - 1
     if step % 5 == 2:
@@ -128,7 +143,7 @@ def verify(line, step, expected):
     return actual[1]
 
 
-def run(trial, policies, graph=False):
+def run(trial, policies, graph=False, recovery=False):
     env = dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0", GOTOOLCHAIN="local",
                GOFLAGS="", GOENV="off", GOPROXY="off")
     with TemporaryDirectory() as folder:
@@ -145,15 +160,15 @@ def run(trial, policies, graph=False):
             raise RuntimeError("unexpected ARM64 assembler digest")
         references = []
         for step in range(23):
-            edit(root, step, graph)
+            edit(root, step, graph, recovery)
             # The lifecycle harness coalesces one extra edit into its last
             # recovery generation before publishing the notification.
             if step == 22:
                 edit(root, 23, graph)
             status, digest = clean(root, env, Path(tools) / "asm", graph)
-            if status != int(step % 5 == 4):
+            if status != int(step % 5 == 4 or (recovery and step in (3, 13))):
                 raise RuntimeError("unexpected reference failure")
             misses = {0: 3, 1: 3, 22: 2}.get(step, int(step % 5 != 1))
-            references.append((status, bin(rebuilt(step)).count("1") if graph else misses, digest))
+            references.append((status, bin(rebuilt(step, recovery)).count("1") if graph else misses, digest))
         for policy in policies:
             trial(policy, (tool, references))

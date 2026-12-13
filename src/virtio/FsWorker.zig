@@ -29,6 +29,8 @@ length: usize = 0,
 capacity: usize = 0,
 written: u32 = 0,
 submissions: u64 = 0,
+// Only the vCPU reads this snapshot while the worker owns the backend.
+read_bytes: u64 = 0,
 
 pub fn start(self: *Worker) !void {
     std.debug.assert(self.thread == null);
@@ -176,6 +178,7 @@ fn publish(self: *Worker) !void {
         if (offset == self.written) break;
     }
     std.debug.assert(offset == self.written);
+    self.read_bytes = self.device.read_bytes;
     self.busy = false;
     self.finished.reset();
     try self.device.transport.complete(.{ .index = self.index, .written_bytes = self.written });

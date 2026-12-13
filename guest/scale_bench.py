@@ -39,14 +39,14 @@ def data(index, version):
     return struct.pack("<II", index, version) * 16
 
 
-def editor(root, count, build=False, hints=True, graph=False):
+def editor(root, count, build=False, hints=True, graph=False, recovery=False):
     # No detector, journal, or expected keys are visible to the writer.
     for step in range(1, 24):
         if sys.stdin.readline() != "edit\n":
             break
         case = (step - 1) % 5
         if build:
-            mask = assembly.edit(root, step, graph)
+            mask = assembly.edit(root, step, graph, recovery)
             if hints:
                 print(now_ns(), mask, flush=True)
             else:
@@ -167,7 +167,7 @@ def publish(root, groups, step, ids, full, key):
     tmp.replace(root / ".batch")
 
 
-def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph):
+def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph, reuse):
     history = deque(maxlen=16)
     rows = []
     cpu = None
@@ -186,9 +186,9 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 raise RuntimeError("guest panic")
             if "VM resources released" in line:
                 released = True
-            match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=(\d+) requests=(\d+)", line)
+            match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=(\d+) requests=(\d+) read_bytes=(\d+)", line)
             if match:
-                cpu, wall, requests = map(int, match.groups())
+                cpu, wall, requests, read_bytes = map(int, match.groups())
             window = re.search(r"cancel_window=([A-T])", line)
             if window:
                 if ord(window[1]) - 64 != step or "requested" in row:
@@ -282,7 +282,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 done = change(writer, changes)
                 started = time.thread_time_ns()
                 if observer is not None:
-                    if step in (12, 18):
+                    if step in (12, 18) or (reuse is not None and step == 15):
                         observer.drop()
                     barrier = (lambda: change(writer)) if step == 22 else None
                     bits, full, retries = observer.reconcile(barrier)
@@ -320,12 +320,22 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
             if build:
                 if "] cycle source" in line:
                     source_start = requests
-                mask = re.search(r"source_mask=(\d+) rebuilt=(\d+)", line)
+                    phase_start = (requests, read_bytes, cpu)
+                if "] cycle assemble" in line or "] cycle verify" in line:
+                    phase = "hash" if "] cycle assemble" in line else "asm"
+                    if step:
+                        row[phase + "_requests"] = requests - phase_start[0]
+                        row[phase + "_bytes"] = read_bytes - phase_start[1]
+                        row[phase + "_cpu_ms"] = (cpu - phase_start[2]) / 1e6
+                    phase_start = (requests, read_bytes, cpu)
+                mask = re.search(r"source_mask=(\d+) rebuilt=(\d+) object_bytes=(\d+)", line)
                 if mask:
-                    if int(mask[1]) != assembly.expected_mask(step, delta, graph):
+                    if int(mask[1]) != assembly.expected_mask(step, delta, graph, reuse):
                         raise RuntimeError(f"unexpected dependency mask at generation {step}")
-                    if graph and int(mask[2]) != assembly.rebuilt(step):
+                    if graph and int(mask[2]) != assembly.rebuilt(step, reuse is not None):
                         raise RuntimeError(f"wrong rebuilt units at generation {step}: {mask[2]}")
+                    if step:
+                        row["object_bytes"] = int(mask[3])
                     checked = step
                 if "] object " in line:
                     if verified is not None:
@@ -352,6 +362,8 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                         row["ack_ms"] = int(ack[1]) / 1e6
                     if build:
                         row.update(source_requests=requests - source_start,
+                                   verify_requests=requests - phase_start[0],
+                                   verify_cpu_ms=(cpu - phase_start[2]) / 1e6,
                                    peer_requests=source_start - first)
                     row.update(verified_ms=(end - done) / 1e6,
                                cycle_ms=(wall - prompt) / 1e6,
@@ -371,7 +383,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False, directory=False, bulk=False, graph=False, unrelated=0):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False, directory=False, bulk=False, graph=False, unrelated=0, reuse=None):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -397,7 +409,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         if build:
             writer_mode = "--assembly-editor" if delta and not native else "--independent-editor"
         if graph:
-            writer_mode = "--graph-editor"
+            writer_mode = "--recovery-editor" if reuse is not None else "--graph-editor"
         writer = stack.enter_context(subprocess.Popen(
             [sys.executable, "-B", __file__, writer_mode, root, str(len(state))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE))
@@ -416,7 +428,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
             references = [reference(state, step) for step in range(23)]
         expected, key, _ = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
-        publish(root, groups, 0, [], True, b"G" + bytes(31) if graph else key)
+        publish(root, groups, 0, [], True, (b"R" if reuse else b"G") + bytes(31) if graph else key)
         pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
         spin = policy + "=2048" if pipe else "2048"
         vm = stack.enter_context(subprocess.Popen(
@@ -433,7 +445,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         timer = threading.Timer(40, stop)
         timer.start()
         try:
-            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph)
+            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph, reuse)
             if detector:
                 # End with a pending event, without issuing another generation.
                 name(root, 0).write_bytes(data(0, 99))
@@ -528,6 +540,12 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                 metrics += ("opens", "metadata", "bytes_hashed")
                 stats["race_retries"] = rows[-1]["retries"]
                 stats["rescans"] = [i for i, r in enumerate(rows, 1) if r["rescan"]]
+            metrics += ("hash_requests", "hash_bytes", "hash_cpu_ms", "asm_requests",
+                        "asm_bytes", "asm_cpu_ms", "verify_requests", "object_bytes", "verify_cpu_ms")
+            if reuse is not None:
+                stats["reuse"] = reuse
+                stats["after_failure"] = {str(i): {k: warm[i-1][k] for k in metrics}
+                                          for i in (4, 5, 10, 14, 15, 20)}
             stats["empty_cache"] = {key: warm[0][key] for key in metrics}
             stats["assembly"] = {}
             for i, case in enumerate(assembly.CASES):
@@ -535,8 +553,17 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                 samples_case = warm[i::len(assembly.CASES)]
                 if i == 0:
                     samples_case = samples_case[1:]
+                if reuse is not None and case in ("rename", "delete"):
+                    samples_case = samples_case[1::2]
                 stats["assembly"][case] = {key: median(r[key] for r in samples_case) for key in metrics}
             stats["faults"] = {str(i): {key: warm[i - 1][key] for key in metrics} for i in (12, 18)}
+            if graph:
+                # Split the guest's full hashing passes from incremental passes.
+                full_rows = [r for i, r in enumerate(warm[1:], 2)
+                             if assembly.expected_mask(i, delta, graph, reuse) == 15]
+                stats["full_hash"] = {key: sum(r[key] for r in full_rows)
+                                      for key in ("hash_requests", "hash_bytes", "hash_cpu_ms")}
+                stats["full_hash"]["generations"] = len(full_rows)
             stats["warm_totals"] = {key: sum(r[key] for r in warm[1:]) for key in metrics}
         if policy in ("shared", "second"):
             if not resources or any(not r.get("probes") for r in warm):
@@ -565,6 +592,14 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--recovery":
+        arms = [(policy, reuse) for order in (False, True)
+                for policy in ("quiet", "stop4") for reuse in (order, not order)]
+        assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
+                                             build=build, delta=True, native=True, retained=True,
+                                             directory=True, graph=True, reuse=arm[1]),
+                     arms, graph=True, recovery=True)
+        return
     if experiment == "--graph":
         arms = [(policy, noise, bulk) for order in (False, True)
                 for policy in ("quiet", "stop4") for noise in (0, 512)
@@ -675,7 +710,9 @@ def main(binary, probe, image, experiment=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--graph-editor":
+    if sys.argv[1] == "--recovery-editor":
+        editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False, graph=True, recovery=True)
+    elif sys.argv[1] == "--graph-editor":
         editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False, graph=True)
     elif sys.argv[1] == "--independent-editor":
         editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False)

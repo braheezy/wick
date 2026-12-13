@@ -29,6 +29,7 @@ pub const Device = struct {
     initialized: bool = false,
     plus: bool = false,
     did_read: bool = false,
+    read_bytes: u64 = 0,
     backend: ?Backend = null,
 
     pub const Backend = struct {
@@ -138,7 +139,10 @@ pub const Device = struct {
                 self.initialized = false;
                 self.plus = false;
             }
-            if (header.opcode == abi.FUSE_READ) self.did_read = true;
+            if (header.opcode == abi.FUSE_READ) {
+                self.did_read = true;
+                self.read_bytes +|= reply.len - @sizeOf(Output);
+            }
         }
         return reply.len;
     }
@@ -300,10 +304,12 @@ test "read bounds, missing names, unsupported operations and forget" {
     @memset(ram[48..60], 0xff);
     try std.testing.expectEqual(@as(u32, 16), device.exchange(1, &chain));
     try std.testing.expectEqual(@as(u8, 0), ram[132]);
+    try std.testing.expectEqual(0, device.read_bytes);
     @memset(ram[48..56], 0);
     ram[48] = 6;
     try std.testing.expectEqual(@as(u32, 26), device.exchange(1, &chain));
     try std.testing.expectEqualSlices(u8, "from wisp\n", ram[144..154]);
+    try std.testing.expectEqual(10, device.read_bytes);
     ram[0] = 43;
     ram[4] = 1;
     ram[16] = 1;
