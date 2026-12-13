@@ -93,7 +93,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         const index = cmd.id % 2;
         const job = &jobs[index];
         const seq = &sequence[index];
-        const writer = cmd.op == .cache or cmd.op == .mixed or cmd.op == .build;
+        const writer = cmd.op == .cache or cmd.op == .mixed or cmd.op == .build or cmd.op == .edits;
         if (iteration == 0 or cmd.op == .start or writer or cmd.op == .paused or
             cmd.op == .silent or cooperativeFixture(cmd))
         {
@@ -114,6 +114,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
             const name: [*:0]const u8 = switch (cmd.op) {
                 .inspect => "INSPECT",
                 .build => "BUILD",
+                .edits => "EDITS",
                 .relay => "TAIL",
                 .silent => "SILENT",
                 .pause_out => "PAUSE_OUT",
@@ -126,7 +127,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
             };
             const mode: @import("protocol.zig").Mode = switch (cmd.op) {
                 .mixed => .NET,
-                .cache, .build => .BLD,
+                .cache, .build, .edits => .BLD,
                 else => .SRC,
             };
             const child = try @import("agent.zig").spawnFixture(fd, mode, true, name);
@@ -138,7 +139,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
                 .streams = .{ .{ .fd = child.out }, .{ .fd = child.err } },
             };
             transfers[index] = .{ .streaming = switch (cmd.op) {
-                .inspect, .build, .relay => true,
+                .inspect, .build, .edits, .relay => true,
                 else => false,
             } };
             seq.* = 0;
@@ -244,7 +245,7 @@ fn negotiate(
 
 fn cooperativeFixture(cmd: wire.Command) bool {
     return switch (cmd.op) {
-        .pause_out, .pause_err, .delayed, .inspect, .build, .relay => true,
+        .pause_out, .pause_err, .delayed, .inspect, .build, .edits, .relay => true,
         else => false,
     };
 }

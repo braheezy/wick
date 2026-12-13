@@ -8,7 +8,8 @@ pub fn main(init: std.process.Init) !void {
     const argument = if (args.len == expected + 1) args[expected] else "";
     const name = std.mem.sliceTo(argument, '=');
     trial.measure = std.meta.stringToEnum(@import("wick").Scheduler.Readiness, name);
-    const scheduled = trial.measure != null or std.mem.startsWith(u8, argument, "scheduled=");
+    const visibility = std.meta.stringToEnum(enum { strict, cached, attrs }, name);
+    const scheduled = visibility != null or trial.measure != null or std.mem.startsWith(u8, argument, "scheduled=");
     const inherited = args.len == expected + 1 and
         std.mem.startsWith(u8, args[expected], "clients=");
     if (inherited or (scheduled and argument.len > name.len)) {
@@ -91,6 +92,10 @@ pub fn main(init: std.process.Init) !void {
         dir.* = .{};
         if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
         if (@import("options").tree_entries) dir.entry_ns = std.time.ns_per_ms;
+        if (visibility) |v| {
+            dir.attr_ns = if (v == .strict) 0 else std.time.ns_per_ms;
+            dir.entry_ns = if (v == .cached) std.time.ns_per_ms else 0;
+        }
         dir.refresh = @import("options").tree_refresh;
         dir.reuse = @import("options").tree_reuse;
         dir.plus = @import("options").tree_plus;
@@ -153,6 +158,7 @@ pub fn main(init: std.process.Init) !void {
         if (hvf.munmap(mapped, size) != 0) return error.UnmapDiskFailed;
         try result;
     }
+    if (visibility != null) if (root) |dir| dir.reportVisibility();
 }
 
 // The seed is never mapped writable. Copy directly into the disposable

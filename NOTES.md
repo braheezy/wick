@@ -307,6 +307,8 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Source-driven streams](PLAN.md#6i-stream-variable-length-output-from-source-driven-jobs) use the same two slots per scheduler and four ring positions per job. Under Wick v3 cooperative negotiation, `d` grants one read and `b` grants up to four. PID 1 polls both pipes and alternates priority. Only the first read may wait. A frames event carries the starting sequence and actual slot count. The descriptor's high length bit selects stderr. The stopped VM owner validates every descriptor before copying any bytes, then Wick frames each chunk for Docker attach. A parked read releases the console. EOF follows both pipe closures and child reaping. An already exited child can retain buffered output after a rejected kill, so the guest keeps its exit code and never signals that PID again.
 
+[Warm edits](PLAN.md#6j-measure-and-tighten-edit-to-build-visibility-on-shared-source-trees) use zero name validity and 1 ms attribute validity in the Wick stream fixture. A fresh pathname lookup must reach the host even after READDIRPLUS. The 1 ms name trial returned stale first observations on 75 of 120 edits. Keep direct reads and content-based build keys. Open descriptors may still identify a replaced inode, and attribute caching can affect descriptor metadata. The general export defaults to zero for both TTLs. Wick v3 command `j` runs the bounded edit probe with the same mount plan, writer exclusion and stream grants as `build`.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

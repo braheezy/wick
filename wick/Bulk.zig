@@ -409,7 +409,7 @@ fn advance(
             });
             return .{ .op = .done, .id = 0 };
         },
-        .stream, .streams, .inspect, .build, .relay => return error.UnexpectedEvent,
+        .stream, .streams, .inspect, .build, .edits, .relay => return error.UnexpectedEvent,
         .probe, .offer, .done, .cooperative => return error.UnexpectedEvent,
         .pause_out, .pause_err, .delayed => return error.UnexpectedEvent,
     }

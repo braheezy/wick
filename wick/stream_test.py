@@ -107,7 +107,6 @@ def exercise(connect, root, groups, variable, expected, before):
     replacement.write_bytes(b"pub const value: u32 = 7;\n")
     replacement.replace(source)
     before[source.relative_to(root)] = (source.stat().st_mtime_ns, source.read_bytes())
-    time.sleep(0.01)  # Exceed the 1 ms entry and attribute TTL.
     built(start("build"), b"changed")
     built(start("build"), b"hit")
     # The strict tree verifier should now fail, with only stderr and a real exit code.
@@ -150,7 +149,7 @@ def main(probe, seed, mode, groups, rounds, kernel):
                 def run(connect, path):
                     return exercise(connect, root, groups, policy == "stream", expected, before)
 
-                row, log = launch(probe, seed, mode, kernel, root, run)
+                row, log = launch(probe, seed, mode, kernel, root, run, policy="attrs")
                 if original != seed_hash(seed) or before != source_state(root):
                     raise RuntimeError("unexpected fixture modification")
                 if log.count("VM resources released") != 1:

@@ -113,6 +113,14 @@ refresh: bool = false,
 plus: bool = false,
 prefetched: u64 = 0,
 
+pub fn reportVisibility(self: *const Export) void {
+    const ops = self.counts;
+    std.log.info("visibility lookup={d} getattr={d} open={d} read={d} list={d}", .{
+        ops[abi.FUSE_LOOKUP], ops[abi.FUSE_GETATTR],                             ops[abi.FUSE_OPEN],
+        ops[abi.FUSE_READ],   ops[abi.FUSE_READDIR] + ops[abi.FUSE_READDIRPLUS],
+    });
+}
+
 pub fn report(self: *const Export, visits: u64) void {
     if (profiling) if (self.profile) |profile| profile.report();
     std.log.info("tree peak_fds={d}/{d} evictions={d} reopens={d}", .{

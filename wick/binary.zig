@@ -35,6 +35,7 @@ pub const Command = struct {
         inspect = 'I',
         build = 'J',
         relay = 'u',
+        edits = 'j',
         stream = 'd',
         streams = 'b',
         coalesced = 'C',

@@ -11,6 +11,15 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = args.next();
         const argument = args.next();
         if (argument) |arg| {
+            if (@import("options").cache and std.mem.eql(u8, arg, "EDITS")) {
+                @import("edits.zig").run(io) catch |err| {
+                    var buf: [96]u8 = undefined;
+                    const line = std.fmt.bufPrint(&buf, "edit error {s}\n", .{@errorName(err)}) catch return 123;
+                    _ = linux.write(1, line.ptr, line.len);
+                    return 123;
+                };
+                return 0;
+            }
             if (std.mem.eql(u8, arg, "INSPECT")) {
                 const message = "inspecting /src\n";
                 if (linux.write(2, message, message.len) != message.len) return 126;

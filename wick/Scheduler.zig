@@ -189,6 +189,7 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
         .delayed,
         .inspect,
         .build,
+        .edits,
         .relay,
         => {
             if (event.kind != .started or event.value != 0) return error.BadStart;
@@ -482,12 +483,13 @@ fn choose(self: *Self) !?Command {
             self.cursor = 1 - i;
             if (job.api.fixture) |fixture| {
                 job.streaming = switch (fixture) {
-                    .inspect, .build, .relay => true,
+                    .inspect, .build, .edits, .relay => true,
                     else => false,
                 };
                 return .{ .id = job.generation, .op = switch (fixture) {
                     .inspect => .inspect,
                     .build => .build,
+                    .edits => .edits,
                     .relay => .relay,
                     .silent => .silent,
                     .pause_out => .pause_out,

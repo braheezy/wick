@@ -11,7 +11,7 @@ const Server = @This();
 pub const echo = @import("echo.zig");
 const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
-const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, relay };
+const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
 listener: i32,
 scheduled: bool = false,
@@ -207,7 +207,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         }
         const plan = try mounts.select(value.HostConfig, self.source, self.cache);
         if (fixture) |kind| {
-            const required: mounts.Plan = if (kind == .build) .build else .source;
+            const required: mounts.Plan = if (kind == .build or kind == .edits) .build else .source;
             if (plan != required or connected) return error.BadMount;
         }
         if (self.scheduled and plan == .empty) return error.BadMount;
@@ -809,4 +809,24 @@ test "ambiguous HTTP framing cannot issue a kill" {
         try send(pair[1], try std.fmt.bufPrint(&buf, line ++ "{s}", .{suffix}));
         try std.testing.expectError(error.BadRequest, Request.read(pair[0], -1, &buf));
     }
+}
+
+test "edit fixture requires the read-only export and exclusive build volume" {
+    var server = Server{ .listener = -1, .source = "/allowed", .cache = true, .allow_commands = true };
+    var pair: [2]i32 = undefined;
+    try std.testing.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer close(pair[0]);
+    defer close(pair[1]);
+    const prefix =
+        \\{"Image":"wick-fixture:latest","Cmd":["edits"],"HostConfig":{"NetworkMode":"none","Mounts":[
+        \\{"Type":"bind","Source":"/allowed","Target":"/src","ReadOnly":true}
+    ;
+    var request = Request{ .method = "POST", .path = "/containers/create", .body = prefix ++ "]}}" };
+    try std.testing.expectError(error.BadMount, server.handle(pair[0], request));
+    try std.testing.expect(server.state == .empty);
+    request.body = prefix ++
+        \\,{"Type":"volume","Source":"wick-build","Target":"/cache"}]}}
+    ;
+    try server.handle(pair[0], request);
+    try std.testing.expect(server.fixture == .edits and server.plan == .build);
 }

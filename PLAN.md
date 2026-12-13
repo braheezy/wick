@@ -879,7 +879,7 @@ Run a guest source-tree inspection alongside a cached build in one warm guest. A
 
 Use the 6e command with `stream-test` replacing `schedule-test`, plus `-Dwick-net=true -Dbulk-rounds=6` for the measured configuration. Networking is available to the VM but these jobs stay isolated. Each arm boots a disposable guest and runs ten jobs. Both arms verify the same source tree, cache, host edit and exit statuses. Only the blocked producer and timed bulk producer switch between fixed and variable output. The client checks the ordered bytes of each pipe independently of chunk boundaries.
 
-The first build runs alongside an inspection. The next build must hit. An atomic same-size edit changes the input constant from 0 to 7. After 10 ms, beyond the configured 1 ms metadata TTL, the next build must replace the artifact and its successor must hit. A strict inspection of the changed tree must now exit 124 with only stderr. Another inspection must finish while a bulk reader is blocked, and the blocked job's wait response must remain incomplete until cancellation.
+The first build runs alongside an inspection. The next build must hit. An atomic same-size edit changes the input constant from 0 to 7. The original trial waited 10 ms. Since 6j the client immediately requests the next build, which must replace the artifact and its successor must hit. A strict inspection of the changed tree must now exit 124 with only stderr. Another inspection must finish while a bulk reader is blocked, and the blocked job's wait response must remain incomplete until cancellation.
 
 **ReleaseSafe results.** Six alternating rounds on inherited Unix streams with 96 source files. Walk times are medians of ten warm directory, stat, open, read and content verification passes per inspection. Paired means the client started a build during the inspection, with no guarantee that it overlapped every pass. CPU covers the entire scheduled workload. Bulk throughput counts payload bytes from the start of client drain through EOF. Kill time covers request through acknowledgement and wait status 137.
 
@@ -893,3 +893,21 @@ The first build runs alongside an inspection. The next build must hit. An atomic
 ### 6j. Measure and tighten edit-to-build visibility on shared source trees
 
 Run repeated same-size overwrites, atomic replacements, creates, renames and removals while the guest stays warm. Start each inspection or build immediately after the host operation without a fixed sleep. Verify returned contents and build cache keys, including negative lookup invalidation and directory changes. Measure time to observe edits, metadata calls and CPU with the current TTLs and a strict control. Preserve read-only export confinement and exercise concurrent scans, blocked readers and shutdown. Choose a cache policy from the measured correctness and latency tradeoffs.
+
+**Implemented.** Run the 6e command with `edit-test` replacing `schedule-test` and add `-Dwick-net=true -Dbulk-rounds=6`. One signed binary rotates three TTL configurations across disposable guests, overriding the two tree TTL flags. Each guest runs two concurrent 96-file scans, then an unread relay alongside the edit job. Shutdown must terminate the blocked job with status 137 and release the VM. The client checks the seed hash and final source contents and timestamps against the expected host edits.
+
+The guest primes names and directory contents before each ready message. After a host operation the client advances one byte in a separate file already open for direct reads. The guest immediately checks the affected paths, including missing names, and enumerates the exact package contents. Source edits also check size and a controlled modification time. The probe counts failed first observations and bounds retries. Both zero-name policies must pass on the first attempt. The build runs after a matching inspection. Each source change must rebuild and unrelated edits must hit. Reopening the artifact verifies its source key, output digest and all 65,536 values.
+
+**ReleaseSafe results.** Six rounds per policy on inherited Unix streams, four cycles of five operations per guest. Counts and CPU cover the whole scheduled run including scans and marker polling. Times are medians of per-guest medians. Observation and build times run from host edit completion to receiving the corresponding guest message, including signaling and stream delivery. Build time includes inspection and mixes hits and rebuilds. Artifact verification follows the build message.
+
+| Name / attribute TTL | Stale first checks | LOOKUP | GETATTR | CPU ms | Warm scan ms | Observation ms | Build report ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 / 0 | 0/120 | 4,723 | 9,263 | 536 | 30.85 | 1.865 | 1.993 |
+| 0 / 1 ms | 0/120 | 4,723 | 290.5 | 421 | 22.37 | 0.556 | 1.528 |
+| 1 ms / 1 ms | 75/120 | 349.5 | 141 | 218 | 9.87 | 2.078 | 2.367 |
+
+**Decision.** Use zero name validity and 1 ms attributes for `stream-test`. The faster cached walks came with stale checks on 23 overwrites, 20 replacements, 13 renames and 19 removals. All creates passed. A stale check can mean stale metadata alone. Keep both TTLs zero by default for general exports. These measurements cover fresh pathname access on a small tree and a fixture build. They do not establish coherence for held descriptors or performance against Kiri.
+
+### 6k. Reduce the cost of fresh path lookups
+
+Profile zero-name-TTL walks on small and descriptor-pressure trees. Separate host path resolution, metadata syscalls, queue service and guest round trips. Implement and compare a bounded optimization for the largest measured cost. Preserve confinement and fresh lookup semantics under same-name replacement, directory replacement and eviction. Repeat the 6j correctness matrix and report warm scan latency, CPU, request counts and peak descriptors alongside the unchanged control.

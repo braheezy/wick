@@ -198,3 +198,16 @@ pub fn refresh(io: std.Io, replace: bool) !bool {
     }
     return hit;
 }
+
+// Reopen the published artifact independently of the builder's source read.
+pub fn checkValue(value: u32) !void {
+    var buf: [64]u8 = undefined;
+    const expected = try parse(try std.fmt.bufPrint(&buf, "pub const value: u32 = {d};\n", .{value}));
+    var bytes: Artifact = undefined;
+    if (!try load(&bytes)) return error.Missing;
+    if (!std.mem.eql(u8, bytes[0..32], &expected.digest)) return error.WrongSource;
+    for (0..65536) |index| {
+        const actual = std.mem.readInt(u32, bytes[64 + index * 4 ..][0..4], .little);
+        if (actual != value *% @as(u32, @intCast(index))) return error.WrongOutput;
+    }
+}

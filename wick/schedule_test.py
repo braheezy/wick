@@ -227,10 +227,10 @@ def exercise(connect, root, path, mixed, recovery, reset=False):
     return (time.monotonic_ns() - began) / 1e6
 
 
-def launch(probe, seed, mode, kernel, root, run, reset=None):
+def launch(probe, seed, mode, kernel, root, run, reset=None, policy="scheduled"):
     with ExitStack() as stack:
         clients, servers = [], []
-        arg = "scheduled"
+        arg = policy
         if mode == "connected":
             for _ in range(96):
                 left, right = socket.socketpair()
