@@ -128,18 +128,18 @@ fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !void {
         var report: assembler.Report = undefined;
         if (linux.read(job.child.out, &report, report.len) != report.len or report[0] != code)
             return error.BadAssemblyReport;
+        const rebuilt = std.mem.readInt(u128, report[36..52], .little);
         if (report[1] == assembler.conflict) {
             if (!std.mem.allEqual(u8, report[3..35], 0)) return error.SpeculativeDigest;
-            var buf: [64]u8 = undefined;
+            var buf: [96]u8 = undefined;
             try log.writeStreamingAll(io, try std.fmt.bufPrint(
                 &buf,
-                "cycle discard {d} runs={d}\n",
-                .{ step, report[2] },
+                "cycle discard {d} runs={d} units={d} mask={d}\n",
+                .{ step, report[2], rebuilt, report[35] },
             ));
             continue;
         }
         var line: [128]u8 = undefined;
-        const rebuilt = std.mem.readInt(u128, report[36..52], .little);
         const object_bytes = std.mem.readInt(u32, report[52..56], .little);
         try log.writeStreamingAll(io, try std.fmt.bufPrint(
             &line,

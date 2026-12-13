@@ -160,6 +160,7 @@ fn inject(io: Io, hook: u8, start: u8) !void {
 pub const Cache = struct {
     guarded: bool = false,
     stress: bool = false,
+    selective: bool = false,
     hook: u8 = 0,
     start: u8 = 0,
     reuse_after_failure: bool = false,
@@ -241,7 +242,8 @@ pub const Cache = struct {
         const step = code - '@';
         if (step == 0) {
             const valid = std.mem.allEqual(u8, notice[1..], 0);
-            self.stress = valid and notice[0] == 'T';
+            self.selective = valid and notice[0] == 'U';
+            self.stress = self.selective or (valid and notice[0] == 'T');
             self.guarded = self.stress or (valid and notice[0] == 'S');
             self.reuse_after_failure = self.guarded or (valid and notice[0] == 'R');
             self.graph = self.reuse_after_failure or notice[0] == 'G';
@@ -259,10 +261,7 @@ pub const Cache = struct {
                 if (report[1] == 0 or self.reuse_after_failure) self.previous = step;
                 return sendReport(&report);
             }
-            // An object may have been assembled from different bytes than its key.
-            // No speculative digest or key may cross the retry boundary.
-            self.keys = @splat(null);
-            self.previous = null;
+            self.reject(std.mem.readInt(u128, report[36..52], .little), attempt + 1 == attempts_max);
             report[1] = conflict;
             @memset(report[3..35], 0);
             try sendReport(&report);
@@ -271,6 +270,23 @@ pub const Cache = struct {
             self.start = end;
         }
         unreachable;
+    }
+
+    fn reject(self: *Cache, attempted: u128, exhausted: bool) void {
+        // Rehash every source on retry. A write can destroy the previous
+        // object even if the source later returns to its original bytes.
+        self.previous = null;
+        if (!self.selective or exhausted) {
+            self.keys = @splat(null);
+            return;
+        }
+        var touched = attempted;
+        while (touched != 0) {
+            const i = @ctz(touched);
+            std.debug.assert(i < unit_count);
+            self.keys[i] = null;
+            touched &= touched - 1;
+        }
     }
 
     fn sendReport(report: *const Report) !void {
@@ -358,4 +374,24 @@ test "accept only a stable committed editor epoch" {
     try std.testing.expect(!stable(9, 9));
     try std.testing.expect(!stable(8, 10));
     try std.testing.expect(!stable(10, 8));
+}
+
+test "rejection removes overwritten keys across retries and exhaustion clears all" {
+    const key: Key = @splat(42);
+    var cache = Cache{ .selective = true, .previous = 4, .keys = @splat(key) };
+    const last = unit_count - 1;
+    cache.reject(@as(u128, 1) << last, false);
+    try std.testing.expect(cache.previous == null);
+    try std.testing.expect(cache.keys[last] == null);
+    try std.testing.expectEqual(key, cache.keys[0].?);
+    cache.reject(1, false);
+    try std.testing.expect(cache.keys[0] == null);
+    try std.testing.expect(cache.keys[last] == null);
+    try std.testing.expectEqual(key, cache.keys[1].?);
+    cache.reject(0, true);
+    for (cache.keys) |entry| try std.testing.expect(entry == null);
+    cache.keys[1] = key;
+    cache.selective = false;
+    cache.reject(0, false);
+    try std.testing.expect(cache.keys[1] == null);
 }

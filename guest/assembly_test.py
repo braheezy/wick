@@ -7,10 +7,31 @@ from unittest.mock import patch
 from assembly_observer import Observer, MAX_ATTEMPTS
 from discovery import RootChanged
 
-from assembly_bench import conflicts, edit, inject, expected_mask, notification, rebuilt, verify
+from assembly_bench import discarded_units, conflicts, edit, inject, expected_mask, notification, rebuilt, verify
 
 
 class AssemblyTests(unittest.TestCase):
+    def test_selective_retries_and_reverted_inputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for step in range(17):
+                if step in (13, 16):
+                    path = root / ("value.h" if step == 13 else "a.s")
+                    original = path.read_bytes()
+                edit(root, step, graph=True, recovery=True, stress=True)
+                for attempt in range(conflicts(step)):
+                    inject(root, step, attempt, revert=True)
+                if step in (13, 16):
+                    self.assertEqual(original, path.read_bytes())
+            header = (1 << 2) | sum(1 << i for i in range(92, 99))
+            self.assertEqual(header, rebuilt(13, True, True, True))
+            self.assertEqual(header | 1, rebuilt(14, True, True, True))
+            self.assertEqual(header | 2, rebuilt(8, True, True, True))
+            self.assertEqual(0, discarded_units(16, 0, True))
+            self.assertEqual(1, discarded_units(16, 1, True))
+            self.assertEqual(1, discarded_units(16, 2, True))
+            self.assertEqual((1 << 99) - 1, rebuilt(17, True, True, True))
+
     def test_concurrent_graph_and_retry_limit(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

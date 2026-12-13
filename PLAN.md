@@ -1811,3 +1811,31 @@ done
 ### 7i. Bound recompilation after a rejected snapshot
 
 Compare 7h full invalidation with retaining previously verified objects untouched by any rejected attempt. Invalidate a key before overwriting its output. Rehash all inputs after conflicts and prove a retained key still matches before reuse. Exercise partial overwrites, failed consumers, edits reverted to original bytes, repeated conflicts and cold recovery after exhaustion. Require clean digests and exact unit sets. Measure wasted invocations, source requests, CPU and verified latency against 7h with the same retry, descriptor and cache limits.
+
+**Experiment.** Run twice with the milestone 7 kernel, module and Go toolchain. Each invocation alternates full and selective invalidation order for quiet and four-record early stop. Both arms use the same 7h version checks, three-attempt limit, sequential assembler, 1 MiB private tmpfs and three observer descriptors.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --selective
+```
+
+**Ownership.** The U baseline selects bounded invalidation. The T control retains the 7h behavior. Before launching the assembler the worker clears the target key and marks the attempt in the existing 128-bit unit bitmap. On rejection it clears every marked key, including any successful speculative replacements. A failed or partial write cannot restore an earlier key. Clearing the source generation forces a complete rehash before retry. A retained object must still match the recomputed input path, source and declared dependency key. The worker rereads every successful output for the audit digest. Exhausting the budget clears all keys in both arms. No second object store or additional descriptors are required.
+
+**Checks.** Both arms extend the 7h conflict schedule with two reversions. Generation 13 removes the header and restores its generation 10 bytes after c.s fails. Even though the header matches the last accepted version, all eight attempted consumers must rebuild. Generation 16 restores the original a.s on the third conflict. Its first attempt is a no-op. Selective retries must each rebuild only a.s. Neither arm can publish the exhausted generation, and both must rebuild all 99 units at 17. The driver checks the exact attempted bitmap and count on rejected attempts as well as accepted ones, the full source mask on retries and the clean reference digest on every accepted report.
+
+**Hardware results.** Four trials per row. Medians of 19 warm generation totals, including discarded work and exhaustion. Verified latency is the median trial mean for the 18 warm generations with an accepted result. The conflict schedule includes deterministic pauses and version probes.
+
+| Schedule | Invalidation | Accepted runs | Discarded runs | Source requests | Hash requests | Detector CPU ms | VM CPU ms | Verified ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Quiet | Full | 934 | 234 | 17,621 | 8,954 | 15.44 | 1,232.06 | 49.26 |
+| Quiet | Selective | 198 | 38 | 11,490.5 | 8,967.5 | 15.97 | 433.62 | 17.93 |
+| Early stop | Full | 934 | 234 | 17,628.5 | 8,935.5 | 16.79 | 1,329.81 | 52.13 |
+| Early stop | Selective | 198 | 38 | 11,490.5 | 8,978 | 15.92 | 463.70 | 18.86 |
+
+All 16 boots rejected 11 attempts each, exhausted once and verified 22 accepted results apiece. The median time to exhaustion fell from 155–166 ms to 19 ms. Cold recovery still took 80–81 ms with selective invalidation.
+
+**Decision.** Prefer selective invalidation in the cooperating-editor experiment. It cut discarded invocations by 84%, source requests by 35% and mean verified latency by 64% in both schedules. Hashing still accounts for about 78% of source submissions. Keep the full fallback on exhaustion and retain the control for regression testing. The injected conflict rate does not predict normal build latency.
+
+### 7j. Batch input reads for full retry verification
+
+Compare the per-file retry scan with a bounded, generation-bound batch of source bytes for the same graph. Keep guest hashing of every input, the final version check and the 7i object rules. Account for host preparation, transfer bytes, guest memory and all additional copies. Exercise malformed, missing and stale batches and writes during preparation or consumption. Require identical accepted digests, retry limits and cold recovery. Measure quiet and contended end-to-end latency, CPU and requests including the cost of preparing the batch, and check the overhead on conflict-free builds.

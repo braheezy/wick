@@ -325,7 +325,9 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Recovery after assembly failure](PLAN.md#7g-reduce-full-source-reads-during-recovery) separated source snapshots from object validity. Six full hashing passes accounted for 81% of warm source submissions in the 99-unit graph. With repeated failures and unrelated edits, keeping verified source hashes across assembler errors cut warm source submissions by 51–52% and verified latency by 25% quiet and 10% contended. Lost history still forces a full reread. The 7g fixture serializes edits with build acknowledgements.
 
-[Concurrent edit validation](PLAN.md#7h-validate-source-snapshots-across-concurrent-edits) used a cooperating editor and a final version check. Four stress boots rejected all 44 injected conflicts, withheld results at the retry limit and recovered against clean builds. Without conflicts, validation added about 4.6% more filesystem requests and increased contended latency by 8.6%. Keep the experiment private. Ordinary host writers can bypass the version file. Measure selective invalidation next because full retries rebuild all 99 units.
+[Concurrent edit validation](PLAN.md#7h-validate-source-snapshots-across-concurrent-edits) used a cooperating editor and a final version check. Four stress boots rejected all 44 injected conflicts, withheld results at the retry limit and recovered against clean builds. Without conflicts, validation added about 4.6% more filesystem requests and increased contended latency by 8.6%. Keep the experiment private. Ordinary host writers can bypass the version file.
+
+[Selective retry invalidation](PLAN.md#7i-bound-recompilation-after-a-rejected-snapshot) retains only untouched objects whose keys still match after a complete source rehash. In the controlled conflict schedule, discarded assembler invocations fell from 234 to 38 and mean verified latency fell by 64%. Exhaustion still forces a cold rebuild. Hashing accounts for about 78% of remaining source submissions. Measure batched input reads next, including host preparation cost.
 
 Potential design:
 

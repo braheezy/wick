@@ -16,6 +16,8 @@ def source(symbol, value):
 
 
 EXTRA = 96
+ALL_UNITS = (1 << (3 + EXTRA)) - 1
+HEADER_UNITS = 4 | (127 << (3 + EXTRA - 7))
 EDIT_IDS = (0, 31, 55, 88, 17)
 
 
@@ -33,7 +35,7 @@ def epoch(root, value):
     tmp.replace(root / ".epoch")
 
 
-def inject(root, step, attempt):
+def inject(root, step, attempt, revert=False):
     if not 0 <= attempt < conflicts(step):
         raise RuntimeError("unexpected concurrent edit")
     version = step * 8 + 2 * attempt
@@ -41,14 +43,18 @@ def inject(root, step, attempt):
     if step in (8, 14):
         (root / "value.h").unlink()
     elif step in (9, 13):
-        (root / "value.h").write_text(f"#define VALUE {step + 30}\n")
+        # Restore the exact generation 10 header after c.s has failed.
+        value = 10 if revert and step == 13 else step + 30
+        (root / "value.h").write_text(f"#define VALUE {value}\n")
     elif step in (5, 12):
         tmp = root / ".save"
         tmp.write_text(source("a", step + 30))
         tmp.replace(root / "a.s")
     else:
         with (root / "a.s").open("r+b") as f:
-            f.write(source("a", step + 30 + attempt).encode())
+            # Revert a.s on the final rejected attempt before exhaustion.
+            value = 14 if revert and step == 16 and attempt == 2 else step + 30 + attempt
+            f.write(source("a", value).encode())
             f.truncate()
     epoch(root, version + 2)
 
@@ -153,20 +159,41 @@ def clean(root, env, asm, graph=False):
     return int(bool(failed)), digest.hexdigest()
 
 
-def rebuilt(step, recovery=False, stress=False):
+def discarded_units(step, attempt, selective):
+    # Independent schedule oracle. Before the hook, step 9 still lacks
+    # value.h, step 14 edits only a.s and step 16 starts with a no-op.
+    if not 0 <= attempt < conflicts(step):
+        raise RuntimeError("unexpected discarded attempt")
+    if attempt:
+        return 1 if selective else ALL_UNITS
+    if step == 14:
+        return 1
+    return scheduled_units(step, recovery=True)
+
+
+def rebuilt(step, recovery=False, stress=False, selective=False):
+    if selective and step in HOOKS and step != 16:
+        # Include both the writes before rejection and the injected edit.
+        # At 13 the bytes revert, but all consumers were attempted.
+        injected = HEADER_UNITS if step in (8, 9, 13, 14) else 1
+        return discarded_units(step, 0, True) | injected
     if stress and (step in HOOKS or step == 17):
-        return (1 << (3 + EXTRA)) - 1
+        return ALL_UNITS
+    return scheduled_units(step, recovery)
+
+
+def scheduled_units(step, recovery):
     if recovery and step in (3, 4, 13, 14):
-        return rebuilt(5) | int(step in (4, 14))
+        return HEADER_UNITS | int(step in (4, 14))
     if step <= 1:
-        return (1 << (3 + EXTRA)) - 1
+        return ALL_UNITS
     if step % 5 == 2:
         return (1 << (3 + EDIT_IDS[step // 5])) | (2 if step == 22 else 0)
     if step % 5 == 3:
         return 2
     if step % 5 == 1:
         return 0
-    return 4 | (127 << (3 + EXTRA - 7))
+    return HEADER_UNITS
 
 
 def verify(line, step, expected):
@@ -179,7 +206,7 @@ def verify(line, step, expected):
     return actual[1]
 
 
-def run(trial, policies, graph=False, recovery=False, stress=False):
+def run(trial, policies, graph=False, recovery=False, stress=False, revert=False):
     env = dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0", GOTOOLCHAIN="local",
                GOFLAGS="", GOENV="off", GOPROXY="off")
     with TemporaryDirectory() as folder:
@@ -199,7 +226,7 @@ def run(trial, policies, graph=False, recovery=False, stress=False):
             edit(root, step, graph, recovery, stress)
             if stress:
                 for attempt in range(conflicts(step)):
-                    inject(root, step, attempt)
+                    inject(root, step, attempt, revert)
             # The lifecycle harness coalesces one extra edit into its last
             # recovery generation before publishing the notification.
             if step == 22:

@@ -39,15 +39,18 @@ def data(index, version):
     return struct.pack("<II", index, version) * 16
 
 
+STRESS_MODES = ("stress", "rollback", "selective")
+
+
 def editor(root, count, build=False, hints=True, graph=False, recovery=False, snapshot=None):
     # No detector, journal, or expected keys are visible to the writer.
     for step in range(1, 24):
         command = sys.stdin.readline()
-        if snapshot == "stress":
+        if snapshot in STRESS_MODES:
             for attempt in range(assembly.conflicts(step - 1)):
                 if command != "inject\n":
                     raise RuntimeError("missing injection")
-                assembly.inject(root, step - 1, attempt)
+                assembly.inject(root, step - 1, attempt, revert=snapshot == "rollback")
                 print(now_ns(), flush=True)
                 command = sys.stdin.readline()
         if command != "edit\n":
@@ -59,7 +62,7 @@ def editor(root, count, build=False, hints=True, graph=False, recovery=False, sn
                 # its own even version so no completed version is reused.
                 version = 174 if step == 22 else min(step, 22) * 8
                 assembly.epoch(root, version - 1)
-            mask = assembly.edit(root, step, graph, recovery, snapshot == "stress")
+            mask = assembly.edit(root, step, graph, recovery, snapshot in STRESS_MODES)
             if snapshot:
                 assembly.epoch(root, version)
             if hints:
@@ -183,7 +186,8 @@ def publish(root, groups, step, ids, full, key):
 
 
 def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph, reuse, snapshot):
-    stress = snapshot == "stress"
+    stress = snapshot in STRESS_MODES
+    selective = snapshot == "selective"
     history = deque(maxlen=16)
     rows = []
     cpu = None
@@ -339,10 +343,15 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                         raise RuntimeError("unexpected snapshot hook")
                     change(writer, command=b"inject\n")
                     injected += 1
-                discard = re.search(r"cycle discard (\d+) runs=(\d+)", line)
+                discard = re.search(r"cycle discard (\d+) runs=(\d+) units=(\d+) mask=(\d+)", line)
                 if discard:
                     if not stress or int(discard[1]) != step or injected != discarded + 1:
                         raise RuntimeError("unmatched snapshot discard")
+                    expected_units = assembly.discarded_units(step, discarded, selective)
+                    if int(discard[3]) != expected_units or int(discard[2]) != bin(expected_units).count("1"):
+                        raise RuntimeError(f"wrong discarded units at {step}/{discarded}: {discard[3]}")
+                    if discarded and int(discard[4]) != 15:
+                        raise RuntimeError("retry skipped full source hashing")
                     discarded += 1
                     row["discarded"] = discarded
                     row["rejected_runs"] = row.get("rejected_runs", 0) + int(discard[2])
@@ -374,7 +383,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                         expected_mask = 15
                     if int(mask[1]) != expected_mask:
                         raise RuntimeError(f"unexpected dependency mask at generation {step}")
-                    if graph and int(mask[2]) != assembly.rebuilt(step, reuse is not None, stress):
+                    if graph and int(mask[2]) != assembly.rebuilt(step, reuse is not None, stress, selective):
                         raise RuntimeError(f"wrong rebuilt units at generation {step}: {mask[2]}")
                     if step:
                         row["object_bytes"] = int(mask[3])
@@ -382,7 +391,12 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 if "] object " in line:
                     if verified is not None or (stress and step == 16):
                         raise RuntimeError("unexpected object report")
-                    attempts = assembly.verify(line, step, build[1][step])
+                    expected_report = build[1][step]
+                    if selective:
+                        status, _, digest = expected_report
+                        units = assembly.rebuilt(step, recovery=True, stress=True, selective=True)
+                        expected_report = (status, bin(units).count("1"), digest)
+                    attempts = assembly.verify(line, step, expected_report)
                     verified = step
                     if step:
                         row["assembler_runs"] = attempts
@@ -457,7 +471,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
             writer_mode = "--recovery-editor" if reuse is not None else "--graph-editor"
         if snapshot:
             assembly.epoch(root, 0)
-            writer_mode = "--" + snapshot + "-editor"
+            editor_kind = "rollback" if snapshot == "selective" else snapshot
+            writer_mode = "--" + editor_kind + "-editor"
         writer = stack.enter_context(subprocess.Popen(
             [sys.executable, "-B", __file__, writer_mode, root, str(len(state))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE))
@@ -477,7 +492,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         expected, key, _ = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         if graph:
-            tag = {"steady": b"S", "stress": b"T"}.get(snapshot, b"R" if reuse else b"G")
+            tag = {"steady": b"S", "stress": b"T", "rollback": b"T", "selective": b"U"}.get(snapshot, b"R" if reuse else b"G")
             key = tag + bytes(31)
         publish(root, groups, 0, [], True, key)
         pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
@@ -599,7 +614,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                                           for i in (4, 5, 10, 14, 15, 20)}
             if snapshot:
                 stats["snapshot"] = snapshot
-            if snapshot == "stress":
+            if snapshot in STRESS_MODES:
                 stats["discarded_runs"] = sum(r.get("rejected_runs", 0) for r in warm)
                 stats["conflicts"] = {str(i): {key: warm[i-1][key] for key in metrics}
                                       for i in (*assembly.HOOKS, 17)}
@@ -618,7 +633,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                     samples_case = samples_case[1::2]
                 stats["assembly"][case] = {key: median(r[key] for r in samples_case) for key in metrics}
             stats["faults"] = {str(i): {key: warm[i - 1][key] for key in metrics} for i in (12, 18)}
-            if graph and snapshot != "stress":
+            if graph and snapshot not in STRESS_MODES:
                 # Split the guest's full hashing passes from incremental passes.
                 full_rows = [r for i, r in enumerate(warm[1:], 2)
                              if assembly.expected_mask(i, delta, graph, reuse) == 15]
@@ -626,7 +641,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                                       for key in ("hash_requests", "hash_bytes", "hash_cpu_ms")}
                 stats["full_hash"]["generations"] = len(full_rows)
             stats["warm_totals"] = {key: sum(r[key] for r in warm[1:]) for key in metrics}
-            if snapshot == "stress":
+            if snapshot in STRESS_MODES:
                 # Exhaustion has a completion time but no verified result.
                 exhausted = stats["conflicts"]["16"]
                 exhausted["exhausted_ms"] = exhausted.pop("verified_ms")
@@ -659,15 +674,16 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 
 def main(binary, probe, image, experiment=None):
-    if experiment in ("--concurrent", "--snapshot"):
-        stress = experiment == "--concurrent"
-        modes = ("stress",) if stress else (None, "steady")
+    if experiment in ("--concurrent", "--snapshot", "--selective"):
+        stress = experiment != "--snapshot"
+        modes = {"--concurrent": ("stress",), "--snapshot": (None, "steady"),
+                 "--selective": ("rollback", "selective")}[experiment]
         arms = [(policy, mode) for order in (modes, modes[::-1])
                 for policy in ("quiet", "stop4") for mode in order]
         assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
                                              build=build, delta=True, native=True, retained=True,
                                              directory=True, graph=True, reuse=True, snapshot=arm[1]),
-                     arms, graph=True, recovery=True, stress=stress)
+                     arms, graph=True, recovery=True, stress=stress, revert=experiment == "--selective")
         return
     if experiment == "--recovery":
         arms = [(policy, reuse) for order in (False, True)
@@ -787,7 +803,7 @@ def main(binary, probe, image, experiment=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] in ("--stress-editor", "--steady-editor"):
+    if sys.argv[1] in ("--stress-editor", "--steady-editor", "--rollback-editor"):
         editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False, graph=True, recovery=True,
                snapshot=sys.argv[1][2:-7])
     elif sys.argv[1] == "--recovery-editor":
