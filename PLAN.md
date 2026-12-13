@@ -874,3 +874,22 @@ Use the 6e command with `-Dwick-net=true` for 13 jobs or omit networking for ten
 ### 6i. Stream variable-length output from source-driven jobs
 
 Run a guest source-tree inspection alongside a cached build in one warm guest. Allow either stdout or stderr to produce first, short writes across grants, an empty stream and natural EOF without a predetermined byte count. Preserve per-stream order, validate lengths before host snapshots and report exit only after both streams drain or cancellation is confirmed. Exercise a blocked reader, a host edit between runs, stale publications and slot reuse. Compare metadata time, control latency, CPU and bulk throughput with the fixed-record controls.
+
+**Implemented for the interruptible scheduler.** The fixture accepts three additional single-token commands. `inspect` writes a diagnostic on stderr then verifies the mounted source tree. `build` requires the writable Wick volume and emits only stdout while generating or verifying the cached table. `relay` sends the same binary workload as the fixed producer through the variable path. These commands exercise the fixture image only. A grant carries up to four chunks of 1–16,384 bytes for a lone producer or one chunk with two running jobs. Each job can publish at most 65,535 chunks, reserving the last sequence for EOF. No new payload buffer is allocated. Generation checks, sequence checks and a complete length pass precede the host snapshot.
+
+Use the 6e command with `stream-test` replacing `schedule-test`, plus `-Dwick-net=true -Dbulk-rounds=6` for the measured configuration. Networking is available to the VM but these jobs stay isolated. Each arm boots a disposable guest and runs ten jobs. Both arms verify the same source tree, cache, host edit and exit statuses. Only the blocked producer and timed bulk producer switch between fixed and variable output. The client checks the ordered bytes of each pipe independently of chunk boundaries.
+
+The first build runs alongside an inspection. The next build must hit. An atomic same-size edit changes the input constant from 0 to 7. After 10 ms, beyond the configured 1 ms metadata TTL, the next build must replace the artifact and its successor must hit. A strict inspection of the changed tree must now exit 124 with only stderr. Another inspection must finish while a bulk reader is blocked, and the blocked job's wait response must remain incomplete until cancellation.
+
+**ReleaseSafe results.** Six alternating rounds on inherited Unix streams with 96 source files. Walk times are medians of ten warm directory, stat, open, read and content verification passes per inspection. Paired means the client started a build during the inspection, with no guarantee that it overlapped every pass. CPU covers the entire scheduled workload. Bulk throughput counts payload bytes from the start of client drain through EOF. Kill time covers request through acknowledgement and wait status 137.
+
+| Bulk transport | Walk alone ms | Paired walk ms | CPU ms | Kill µs | Reader MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 8.04 | 7.33 | 344.0 | 547 | 719 |
+| Variable | 7.99 | 7.94 | 335.2 | 489 | 849 |
+
+**Decision.** Keep the bounded four-slot publication. The initial single-read prototype measured 111 MiB/s against 646 MiB/s fixed in one trial. An earlier six-round batched run measured 944 versus 936 MiB/s. The variation is large enough that these results support keeping batching without claiming a general speed advantage. Retain the fixed path for regression tests. Named-socket Docker verification remains open because bind returned EPERM.
+
+### 6j. Measure and tighten edit-to-build visibility on shared source trees
+
+Run repeated same-size overwrites, atomic replacements, creates, renames and removals while the guest stays warm. Start each inspection or build immediately after the host operation without a fixed sleep. Verify returned contents and build cache keys, including negative lookup invalidation and directory changes. Measure time to observe edits, metadata calls and CPU with the current TTLs and a strict control. Preserve read-only export confinement and exercise concurrent scans, blocked readers and shutdown. Choose a cache policy from the measured correctness and latency tradeoffs.

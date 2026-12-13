@@ -20,6 +20,7 @@ published: std.Io.Timestamp = .zero,
 dispatched: std.Io.Timestamp = .zero,
 
 receiver: wire.Receiver = .{},
+frames: Server.ring.Frames = .{},
 clients: [2]?Server = .{ null, null },
 pending: wire.Command = .{ .op = .done, .id = 0 },
 round: u32 = 0,
@@ -408,6 +409,7 @@ fn advance(
             });
             return .{ .op = .done, .id = 0 };
         },
+        .stream, .streams, .inspect, .build, .relay => return error.UnexpectedEvent,
         .probe, .offer, .done, .cooperative => return error.UnexpectedEvent,
         .pause_out, .pause_err, .delayed => return error.UnexpectedEvent,
     }
@@ -463,7 +465,7 @@ test "a retired generation cannot advance the active replay" {
 
 pub fn ringGrant(self: *Self) !?@import("ring.zig").Grant {
     switch (self.pending.op) {
-        .grant, .burst, .tail, .probe, .resume_grant, .live => {},
+        .grant, .burst, .tail, .probe, .resume_grant, .live, .stream, .streams => {},
         else => return null,
     }
     const seq = if (self.scheduler) |scheduler|

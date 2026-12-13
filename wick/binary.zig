@@ -5,6 +5,9 @@ const std = @import("std");
 pub const record = 4096;
 pub const batch = 4 * record;
 pub const batches = 512;
+// Stream events reserve the high half of value for a per-job sequence.
+// Reserve the final sequence for EOF without allowing wraparound.
+pub const stream_max = std.math.maxInt(u16);
 pub const scheduled_jobs_max = 16;
 pub const header = 16;
 pub const depth = 4;
@@ -29,6 +32,11 @@ pub const Command = struct {
         pause_out = 'O',
         pause_err = 'E',
         delayed = 'Y',
+        inspect = 'I',
+        build = 'J',
+        relay = 'u',
+        stream = 'd',
+        streams = 'b',
         coalesced = 'C',
         separate = 'S',
         start = 'H',
@@ -85,9 +93,30 @@ pub const Event = struct {
         // No publication. Upper 16 bits identify the first sequence,
         // lower 16 count bytes held privately by PID 1.
         parked = 10,
+        // First sequence in the high half, number of slots in the low
+        // half. Bit 31 of each stream descriptor length selects stderr.
+        frames = 11,
+        eof = 12,
+        draining = 13,
     },
     id: u32,
     value: u32,
+
+    pub fn streamCount(self: Event, id: u32, sequence: u32) !usize {
+        if (self.id != id or self.value >> 16 != sequence) return error.StalePublication;
+        const n = self.value & 0xffff;
+        switch (self.kind) {
+            .frames => {
+                if (n == 0 or n > depth or n > stream_max - sequence)
+                    return error.InvalidLength;
+                return n;
+            },
+            .parked => if (n != 0) return error.BadCheckpoint,
+            .eof => if (n > 255) return error.BadExit,
+            else => return error.UnexpectedEvent,
+        }
+        return 0;
+    }
 
     pub fn payload(self: Event) usize {
         return switch (self.kind) {

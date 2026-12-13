@@ -11,6 +11,18 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = args.next();
         const argument = args.next();
         if (argument) |arg| {
+            if (std.mem.eql(u8, arg, "INSPECT")) {
+                const message = "inspecting /src\n";
+                if (linux.write(2, message, message.len) != message.len) return 126;
+                checkSource(io) catch return 124;
+                return 0;
+            }
+            if (@import("options").cache and std.mem.eql(u8, arg, "BUILD")) {
+                trySource(io) catch return 124;
+                const result = @import("cache.zig").run(io, .BLD) catch return 122;
+                if (linux.write(1, result.ptr, result.len) != result.len) return 126;
+                return 0;
+            }
             if (@import("options").network and (std.mem.eql(u8, arg, "MIX") or
                 std.mem.eql(u8, arg, "MIXTAIL"))) return mixed(io, arg.len == 7) catch 115;
             if (std.mem.eql(u8, arg, "SILENT")) {

@@ -17,9 +17,7 @@ from cache_bench import seed_hash, source_state
 from client_bench import body, expected_stream, headers, receive
 
 
-def exercise(connect, root, path, mixed, recovery, reset=False):
-    expected = expected_stream()
-
+def clients(connect, root):
     def request(route, method="POST", payload=b""):
         conn = connect()
         upgrade = "Connection: Upgrade\r\nUpgrade: tcp\r\n" if "/attach?" in route else ""
@@ -57,6 +55,13 @@ def exercise(connect, root, path, mixed, recovery, reset=False):
     def status(conn, code):
         if json.loads(body(conn)) != {"StatusCode": code}:
             raise RuntimeError("wrong exit status")
+
+    return request, create, attach, wait, status
+
+
+def exercise(connect, root, path, mixed, recovery, reset=False):
+    expected = expected_stream()
+    request, create, attach, wait, status = clients(connect, root)
 
     def verify(stream):
         output = bytearray(len(expected))
@@ -222,15 +227,8 @@ def exercise(connect, root, path, mixed, recovery, reset=False):
     return (time.monotonic_ns() - began) / 1e6
 
 
-def main(probe, seed, mode, workload, trial, kernel):
-    recovery = trial == "reset"
-    mixed = workload == "mixed"
+def launch(probe, seed, mode, kernel, root, run, reset=None):
     with ExitStack() as stack:
-        root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
-        (root / "pkg0").mkdir()
-        (root / "pkg0/mod0.zig").write_bytes(b"pub const value: u32 = 3;\n")
-        seed = Path(seed)
-        before = source_state(root), seed_hash(seed)
         clients, servers = [], []
         arg = "scheduled"
         if mode == "connected":
@@ -274,38 +272,58 @@ def main(probe, seed, mode, workload, trial, kernel):
                 conn.settimeout(10)
                 return conn
 
-            if recovery:
-                exercise(connect, root, path, mixed, recovery, reset=True)
+            if reset:
+                reset(connect, path)
                 path = paths.get(timeout=10) if mode == "named" else None
-            shutdown_ms = exercise(connect, root, path, mixed, recovery)
+            result = run(connect, path)
             if proc.wait(timeout=10):
                 raise RuntimeError("probe failure")
             reader.join()
             log = "".join(logs)
-            if recovery:
-                initial, log = log.split("Wick active control reset verified", 1)
-                if "park id=2 bytes=4233" not in initial:
-                    raise RuntimeError("reset missed the stalled stderr grant")
-            parked = set(re.findall(r"park id=(\d+) bytes=(\d+)\n", log))
-            # Both the resumed and cancelled stderr generations must park.
-            for size, minimum in (("0", 1), ("137", 1), ("4233", 2)):
-                if sum(count == size for _, count in parked) < minimum:
-                    raise RuntimeError(f"missing stalled transfer at {size} bytes")
-            if log.count("VM resources released") != 1:
-                raise RuntimeError("expected one clean shutdown")
-            if mixed:
-                if log.count("hits=16 cache_ns=") != 2 or "net udp=2048 " not in log:
-                    raise RuntimeError("expected two warm cache trials and 2048 UDP replies")
-            if before != (source_state(root), seed_hash(seed)):
-                raise RuntimeError("fixture modified")
-            print(f"scheduled {mode}, {13 if mixed else 10} jobs, verified streams and exits, "
-                  f"shutdown {shutdown_ms:.3f} ms")
+            return result, log
         except BaseException:
             proc.kill()
             proc.wait()
             reader.join()
             sys.stderr.write("".join(logs[-60:]))
             raise
+
+
+def main(probe, seed, mode, workload, trial, kernel):
+    recovery = trial == "reset"
+    mixed = workload == "mixed"
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        (root / "pkg0").mkdir()
+        (root / "pkg0/mod0.zig").write_bytes(b"pub const value: u32 = 3;\n")
+        seed = Path(seed)
+        before = source_state(root), seed_hash(seed)
+
+        def run(connect, path):
+            return exercise(connect, root, path, mixed, recovery)
+
+        def reset(connect, path):
+            exercise(connect, root, path, mixed, recovery, reset=True)
+
+        shutdown_ms, log = launch(probe, seed, mode, kernel, root, run, reset if recovery else None)
+        if recovery:
+            initial, log = log.split("Wick active control reset verified", 1)
+            if "park id=2 bytes=4233" not in initial:
+                raise RuntimeError("reset missed the stalled stderr grant")
+        parked = set(re.findall(r"park id=(\d+) bytes=(\d+)\n", log))
+        # Both the resumed and cancelled stderr generations must park.
+        for size, minimum in (("0", 1), ("137", 1), ("4233", 2)):
+            if sum(count == size for _, count in parked) < minimum:
+                raise RuntimeError(f"missing stalled transfer at {size} bytes")
+        if log.count("VM resources released") != 1:
+            raise RuntimeError("expected one clean shutdown")
+        if mixed:
+            if log.count("hits=16 cache_ns=") != 2 or "net udp=2048 " not in log:
+                raise RuntimeError("expected two warm cache trials and 2048 UDP replies")
+        if before != (source_state(root), seed_hash(seed)):
+            raise RuntimeError("fixture modified")
+        print(f"scheduled {mode}, {13 if mixed else 10} jobs, verified streams and exits, "
+              f"shutdown {shutdown_ms:.3f} ms")
 
 
 if __name__ == "__main__":

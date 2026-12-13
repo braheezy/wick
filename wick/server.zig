@@ -11,11 +11,11 @@ const Server = @This();
 pub const echo = @import("echo.zig");
 const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
-const Fixture = enum { silent, pause_out, pause_err, delayed };
+const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, relay };
 
 listener: i32,
 scheduled: bool = false,
-allow_stalls: bool = false,
+allow_commands: bool = false,
 fixture: ?Fixture = null,
 inputs: ?*Inputs = null,
 job_id: ?u32 = null,
@@ -195,7 +195,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         const value = config.value;
         const connected = std.mem.eql(u8, value.HostConfig.NetworkMode, "wick-local");
         const args = value.Cmd orelse &.{};
-        const fixture = if (args.len == 1 and self.allow_stalls)
+        const fixture = if (args.len == 1 and self.allow_commands)
             std.meta.stringToEnum(Fixture, args[0])
         else
             null;
@@ -206,7 +206,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
         const plan = try mounts.select(value.HostConfig, self.source, self.cache);
-        if (fixture != null and plan != .source) return error.BadMount;
+        if (fixture) |kind| {
+            const required: mounts.Plan = if (kind == .build) .build else .source;
+            if (plan != required or connected) return error.BadMount;
+        }
         if (self.scheduled and plan == .empty) return error.BadMount;
         if (connected and (!self.network or plan != .build)) return error.UnsupportedNetwork;
         const next = self.number + 1;

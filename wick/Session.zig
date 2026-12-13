@@ -230,7 +230,14 @@ fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
     if (self.grant) |grant| {
         const wire = @import("binary.zig");
         const event = try wire.Event.decode(bulk.receiver.bytes[0..wire.header]);
-        if (event.kind == .parked) {
+        if (bulk.pending.op == .stream or bulk.pending.op == .streams) {
+            const pages = self.region orelse return error.NoRegion;
+            const begin = std.Io.Clock.awake.now(self.io);
+            const output = bulk.receiver.bytes[wire.header..];
+            bulk.frames = try grant.snapshotStream(pages, event, output);
+            const end = std.Io.Clock.awake.now(self.io);
+            bulk.snapshot_ns += begin.durationTo(end).toNanoseconds();
+        } else if (event.kind == .parked) {
             // PID 1 keeps this grant. Never snapshot a partial record.
             if (bulk.scheduler == null or event.id != grant.id or
                 event.value >> 16 != grant.first or

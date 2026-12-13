@@ -24,6 +24,8 @@ const Client = struct {
 const Job = struct {
     api: Server = .{ .listener = -1, .job_id = 0, .scheduled = true },
     generation: u32 = 0,
+    streaming: bool = false,
+    draining: ?u8 = null,
     parked: ?Command = null,
     parked_at: ?std.Io.Timestamp = null,
     partial_bytes: u32 = 0,
@@ -36,6 +38,19 @@ const Job = struct {
         Server.close(self.kill);
         Server.close(self.start);
         self.* = .{};
+    }
+
+    // Docker Engine v1.52 multiplexed attach, network byte order.
+    fn frame(self: *Job, meta: Server.ring.Frame, data: []const u8) void {
+        std.debug.assert(meta.channel == 1 or meta.channel == 2);
+        std.debug.assert(meta.length > 0 and meta.length <= wire.batch);
+        const window = &self.window;
+        std.debug.assert(window.sent == 0);
+        window.limit = 8 + meta.length;
+        window.bytes[0..4].* = .{ meta.channel, 0, 0, 0 };
+        std.mem.writeInt(u32, window.bytes[4..8], meta.length, .big);
+        @memcpy(window.bytes[8..window.limit], data[0..meta.length]);
+        window.state = .buffered;
     }
 
     fn flush(self: *Job) !void {
@@ -87,6 +102,7 @@ skipped: u8 = 0,
 spill: [(wire.depth - 1) * wire.batch]u8 = undefined,
 spill_owner: u32 = 0,
 spill_offset: usize = 0,
+spill_frames: Server.ring.Frames = .{},
 last_poll: std.Io.Timestamp = .zero,
 poll_ns: i96 = 0,
 drain_ns: i96 = 0,
@@ -123,6 +139,34 @@ pub fn sequence(self: *Self, generation: u32) !u32 {
     return (try self.find(generation)).window.sequence;
 }
 
+fn consumeStream(self: *Self, job: *Job, bulk: *Server.Bulk, event: wire.Event) !void {
+    const cmd = bulk.pending;
+    const window = &job.window;
+    const payload = bulk.receiver.bytes[wire.header..];
+    if (!job.streaming or window.state != .granted) return error.NoCredit;
+    const count = try event.streamCount(cmd.id, window.sequence);
+    if (event.kind == .eof) {
+        const code: u8 = @truncate(event.value);
+        if (job.draining) |expected| {
+            if (code != expected) return error.BadExit;
+        }
+        return job.complete(code);
+    }
+    if (count == 0 or count != bulk.frames.count) return error.InvalidLength;
+    if (count > 1) {
+        std.debug.assert(self.spill_owner == 0);
+        self.spill_frames = bulk.frames;
+        self.spill_owner = cmd.id;
+        self.spill_offset = 0;
+        for (1..count) |i| {
+            const n = bulk.frames.slots[i].length;
+            const dest = self.spill[(i - 1) * wire.batch ..][0..n];
+            @memcpy(dest, payload[i * wire.batch ..][0..n]);
+        }
+    }
+    return job.frame(bulk.frames.slots[0], payload);
+}
+
 fn consume(self: *Self, bulk: *Server.Bulk) !void {
     const cmd = bulk.pending;
     const event = try wire.Event.decode(bulk.receiver.bytes[0..wire.header]);
@@ -135,7 +179,18 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
     const window = &job.window;
     const payload = bulk.receiver.bytes[wire.header..];
     switch (cmd.op) {
-        .start, .ring, .cache, .mixed, .silent, .pause_out, .pause_err, .delayed => {
+        .start,
+        .ring,
+        .cache,
+        .mixed,
+        .silent,
+        .pause_out,
+        .pause_err,
+        .delayed,
+        .inspect,
+        .build,
+        .relay,
+        => {
             if (event.kind != .started or event.value != 0) return error.BadStart;
             Server.respond(job.start, "204 No Content", "") catch |err| {
                 if (err != error.ClientDisconnected) return err;
@@ -143,12 +198,13 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
             Server.close(job.start);
             job.start = -1;
         },
-        .grant, .burst, .tail => {
+        .grant, .burst, .tail, .stream, .streams => {
             if (event.kind == .parked) {
                 const bytes = event.value & 0xffff;
                 if (self.readiness != .interruptible or bytes < job.partial_bytes)
                     return error.BadCheckpoint;
-                if (job.api.fixture != null and (job.parked == null or bytes != job.partial_bytes))
+                if (!job.streaming and job.api.fixture != null and
+                    (job.parked == null or bytes != job.partial_bytes))
                     std.log.info("park id={d} bytes={d}", .{ cmd.id, bytes });
                 // Short cache writes often finish during the control scan.
                 // Retry once without sleeping, then back off on repeated stalls.
@@ -159,6 +215,8 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
             }
             job.parked = null;
             job.partial_bytes = 0;
+            if (cmd.op == .stream or cmd.op == .streams)
+                return self.consumeStream(job, bulk, event);
             if (event.kind != .published or event.value != window.sequence)
                 return error.StalePublication;
             if (cmd.op == .burst) {
@@ -170,15 +228,23 @@ fn consume(self: *Self, bulk: *Server.Bulk) !void {
             }
             if (cmd.op == .grant) return window.load(payload[0..wire.batch], event.value);
             if (window.sequence != wire.batches or window.state != .ready) return error.BadTail;
-            window.limit = 8 + wire.tail;
-            window.bytes[0..4].* = .{ 1, 0, 0, 0 };
-            std.mem.writeInt(u32, window.bytes[4..8], wire.tail, .big);
-            @memcpy(window.bytes[8..window.limit], payload[0..wire.tail]);
-            window.state = .buffered;
+            job.frame(.{ .channel = 1, .length = wire.tail }, payload);
         },
         .kill, .finish => {
-            if (event.kind != .exited or event.value > 255) return error.BadExit;
-            if (event.value != 7 and !(cmd.op == .kill and event.value == 137))
+            if (event.value > 255) return error.BadExit;
+            if (job.streaming and cmd.op == .kill and event.kind == .draining) {
+                if (job.draining != null) return error.BadExit;
+                job.draining = @intCast(event.value);
+                if (job.kill >= 0) {
+                    reject(job.kill, "409 Conflict");
+                    Server.close(job.kill);
+                    job.kill = -1;
+                }
+                return;
+            }
+            if (event.kind != .exited) return error.BadExit;
+            if (job.streaming and event.value != 137) return error.CancelFailed;
+            if (!job.streaming and event.value != 7 and !(cmd.op == .kill and event.value == 137))
                 return error.ChildFailed;
             if (job.api.connected and event.value == 7) self.network_finished += 1;
             if (self.spill_owner == cmd.id) self.spill_owner = 0;
@@ -200,7 +266,7 @@ fn create(self: *Self, base: *Server, fd: i32, request: Request) !void {
     for (&self.jobs) |*job| {
         if (job.api.state != .empty) continue;
         job.api.source = base.source;
-        job.api.allow_stalls = self.readiness == .interruptible;
+        job.api.allow_commands = self.readiness == .interruptible;
         job.api.cache = base.cache;
         job.api.network = base.network;
         job.api.job_id = self.created + 1;
@@ -247,7 +313,8 @@ fn route(self: *Self, base: *Server, client: *Client, request: Request) !void {
         }
         if (post and std.mem.eql(u8, action, "/kill")) {
             if (try Server.killTarget(request) != api.job_id.?) return error.BadRequest;
-            if (api.state != .running or job.kill >= 0) return reject(fd, "409 Conflict");
+            if (api.state != .running or job.kill >= 0 or job.draining != null)
+                return reject(fd, "409 Conflict");
             job.kill = fd;
             client.fd = -1;
             return;
@@ -306,11 +373,17 @@ fn drain(self: *Self, job: *Job) !void {
         try job.flush();
         if (job.window.state != .ready or self.spill_owner == 0 or
             self.spill_owner != job.generation) return;
-        const next = self.spill_offset + wire.batch;
-        _ = try job.window.credit(job.generation);
-        try job.window.load(self.spill[self.spill_offset..next], job.window.sequence);
-        self.spill_offset = next;
-        if (next == self.spill.len) self.spill_owner = 0;
+        const offset = self.spill_offset;
+        self.spill_offset += wire.batch;
+        if (job.streaming) {
+            const index = 1 + offset / wire.batch;
+            job.frame(self.spill_frames.slots[index], self.spill[offset..]);
+            if (index + 1 == self.spill_frames.count) self.spill_owner = 0;
+        } else {
+            _ = try job.window.credit(job.generation);
+            try job.window.load(self.spill[offset..][0..wire.batch], job.window.sequence);
+            if (self.spill_offset == self.spill.len) self.spill_owner = 0;
+        }
     }
     unreachable;
 }
@@ -386,6 +459,14 @@ fn service(self: *Self, io: std.Io, base: *Server, block: bool) !void {
 fn choose(self: *Self) !?Command {
     for (&self.jobs) |*job| {
         if (job.api.state != .running or job.generation == 0) continue;
+        if (job.draining != null) {
+            if (self.closing) {
+                Server.close(job.api.attached);
+                job.api.attached = -1;
+                try self.drain(job);
+            }
+            continue;
+        }
         if (self.closing or job.kill >= 0)
             return .{ .op = .kill, .id = job.generation };
     }
@@ -400,7 +481,14 @@ fn choose(self: *Self) !?Command {
             job.generation = self.last;
             self.cursor = 1 - i;
             if (job.api.fixture) |fixture| {
+                job.streaming = switch (fixture) {
+                    .inspect, .build, .relay => true,
+                    else => false,
+                };
                 return .{ .id = job.generation, .op = switch (fixture) {
+                    .inspect => .inspect,
+                    .build => .build,
+                    .relay => .relay,
                     .silent => .silent,
                     .pause_out => .pause_out,
                     .pause_err => .pause_err,
@@ -422,6 +510,11 @@ fn choose(self: *Self) !?Command {
         }
         if (job.window.state != .ready) continue;
         self.cursor = 1 - i;
+        if (job.streaming) {
+            job.window.state = .granted;
+            const wide = self.jobs[1 - i].api.state != .running and self.spill_owner == 0;
+            return .{ .op = if (wide) .streams else .stream, .id = job.generation };
+        }
         const seq = job.window.sequence;
         if (seq < wire.batches) {
             var cmd = try job.window.credit(job.generation);
@@ -434,6 +527,9 @@ fn choose(self: *Self) !?Command {
         return .{ .op = if (seq == wire.batches) .tail else .finish, .id = job.generation };
     }
     if (self.closing) {
+        for (&self.jobs) |*job| {
+            if (job.api.state == .running) return null;
+        }
         if (self.shutdown >= 0) {
             Server.respond(self.shutdown, "204 No Content", "") catch |err| {
                 if (err != error.ClientDisconnected) return err;
@@ -488,7 +584,9 @@ pub fn step(self: *Self, io: std.Io, base: *Server, bulk: *Server.Bulk, out: []u
         return bulk.pending.encode(out);
     }
     try self.consume(bulk);
-    if (bulk.pending.op == .grant and try self.fastDrain(io, bulk.pending.id)) {
+    const small = bulk.pending.op == .grant or
+        (bulk.pending.op == .stream and bulk.frames.count == 1);
+    if (small and try self.fastDrain(io, bulk.pending.id)) {
         if (try self.choose()) |command| {
             bulk.pending = command;
             return command.encode(out);
@@ -709,4 +807,92 @@ test "a parked burst resumes at its original width or yields to shutdown" {
     scheduler.closing = true;
     const kill = (try scheduler.choose()).?;
     try std.testing.expect(kill.op == .kill and kill.id == 6);
+}
+
+test "EOF retires an automatic stream before the next peer grant" {
+    var scheduler = Self{ .opened = std.Io.Clock.awake.now(std.testing.io) };
+    defer scheduler.deinit();
+    var inputs = Server.Inputs{};
+    var base = Server{ .listener = -1, .inputs = &inputs };
+    var bulk = Server.Bulk{ .port = .ring, .scheduler = &scheduler };
+    for (&scheduler.jobs, 0..) |*job, i| {
+        job.api.state = .running;
+        job.api.automatic = true;
+        job.streaming = true;
+        job.generation = @intCast(2 + i);
+    }
+    bulk.pending = (try scheduler.choose()).?;
+    try std.testing.expectEqual(.stream, bulk.pending.op);
+    const exit = wire.Event{ .kind = .eof, .id = 2, .value = 0 };
+    exit.encode(bulk.receiver.bytes[0..wire.header]);
+    bulk.receiver.used = wire.header;
+    var response: [32]u8 = undefined;
+    const n = try scheduler.step(std.testing.io, &base, &bulk, &response);
+    const next = try Command.decode(response[0..n]);
+    try std.testing.expect(next.id == 3 and next.op == .streams);
+    try std.testing.expectError(error.StaleGeneration, scheduler.sequence(2));
+}
+
+test "a short stderr frame and its buffered successor drain before EOF credit" {
+    var scheduler = Self{};
+    defer scheduler.deinit();
+    var bulk = Server.Bulk{ .port = .ring };
+    const job = &scheduler.jobs[0];
+    job.api.state = .running;
+    job.streaming = true;
+    job.generation = 2;
+    bulk.pending = (try scheduler.choose()).?;
+    const event = wire.Event{ .kind = .frames, .id = 2, .value = 2 };
+    event.encode(bulk.receiver.bytes[0..wire.header]);
+    bulk.frames.count = 2;
+    bulk.frames.slots[0] = .{ .channel = 2, .length = 1 };
+    bulk.frames.slots[1] = .{ .channel = 1, .length = 3 };
+    bulk.receiver.bytes[wire.header] = 42;
+    bulk.receiver.bytes[wire.header + wire.batch ..][0..3].* = .{ 1, 0, 2 };
+    try scheduler.consume(&bulk);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0, 0, 0, 0, 1, 42 }, job.window.bytes[0..9]);
+    try std.testing.expect(try scheduler.choose() == null);
+    bulk.frames = .{};
+    @memset(&bulk.receiver.bytes, 0);
+    try scheduler.drain(job);
+    try std.testing.expectEqual(2, job.window.sequence);
+    try std.testing.expectEqual(0, scheduler.spill_owner);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 2 }, job.window.bytes[8..11]);
+    try std.testing.expectEqual(.streams, (try scheduler.choose()).?.op);
+}
+
+test "a kill that lost to natural exit preserves buffered bytes until EOF" {
+    var scheduler = Self{};
+    defer scheduler.deinit();
+    var bulk = Server.Bulk{ .port = .ring };
+    const job = &scheduler.jobs[0];
+    job.api.state = .running;
+    job.streaming = true;
+    job.generation = 2;
+    var kill: [2]i32 = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &kill) == 0);
+    defer Server.close(kill[1]);
+    job.kill = kill[0];
+    job.frame(.{ .channel = 2, .length = 3 }, "end");
+    bulk.pending = (try scheduler.choose()).?;
+    try std.testing.expectEqual(.kill, bulk.pending.op);
+    const late = wire.Event{ .kind = .draining, .id = 2, .value = 7 };
+    late.encode(bulk.receiver.bytes[0..wire.header]);
+    try scheduler.consume(&bulk);
+    var response: [128]u8 = undefined;
+    const n = c.recv(kill[1], &response, response.len, 0);
+    try std.testing.expect(n >= 12);
+    try std.testing.expectEqualStrings("HTTP/1.1 409", response[0..12]);
+    try std.testing.expect(job.api.state == .running and job.kill == -1);
+    try std.testing.expect(try scheduler.choose() == null);
+    try std.testing.expectEqualStrings("end", job.window.bytes[8..job.window.limit]);
+    try scheduler.drain(job);
+    bulk.pending = (try scheduler.choose()).?;
+    var exit = wire.Event{ .kind = .eof, .id = 2, .value = (1 << 16) | 9 };
+    exit.encode(bulk.receiver.bytes[0..wire.header]);
+    try std.testing.expectError(error.BadExit, scheduler.consume(&bulk));
+    exit.value = (1 << 16) | 7;
+    exit.encode(bulk.receiver.bytes[0..wire.header]);
+    try scheduler.consume(&bulk);
+    try std.testing.expect(job.api.state == .exited and job.api.exit_code == 7);
 }

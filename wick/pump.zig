@@ -63,7 +63,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
     } else if (initial.op != .shared and initial.op != .ring and
         initial.op != .cache and initial.op != .mixed and
         initial.op != .paused and initial.op != .silent and initial.op != .done and
-        initial.op != .coalesced and !fault(initial))
+        initial.op != .coalesced and !cooperativeFixture(initial))
         return error.BadNegotiation;
     defer if (data != fd and linux.close(data) != 0) std.process.exit(49);
     if (data != fd) try rawOutput(data);
@@ -76,8 +76,8 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
     var last: u32 = 0;
     var cmd = initial;
     // One immediate retry per grant, then one per ms per slot for 90 s.
-    const immediate = wire.scheduled_jobs_max * (wire.batches + 1);
-    const retries: usize = if (cooperative) immediate + 2 * 90_000 else 0;
+    const immediate = wire.scheduled_jobs_max * (wire.stream_max + 1);
+    const retries: usize = if (cooperative) 2 * immediate + 2 * 90_000 else 0;
     for (0..wire.scheduled_jobs_max * (wire.batches + 4) + retries + 1) |iteration| {
         if (iteration != 0) {
             var bytes: [32]u8 = undefined;
@@ -93,9 +93,9 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         const index = cmd.id % 2;
         const job = &jobs[index];
         const seq = &sequence[index];
-        const writer = cmd.op == .cache or cmd.op == .mixed;
+        const writer = cmd.op == .cache or cmd.op == .mixed or cmd.op == .build;
         if (iteration == 0 or cmd.op == .start or writer or cmd.op == .paused or
-            cmd.op == .silent or fault(cmd))
+            cmd.op == .silent or cooperativeFixture(cmd))
         {
             if (cmd.id <= last or job.id != 0) return error.BadGeneration;
             last = cmd.id;
@@ -109,9 +109,12 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
             }
             const paused = cmd.op == .paused;
             if (paused and (region == null or (cmd.id != 1 and cmd.id != 4))) return error.BadPause;
-            if (fault(cmd) and !cooperative) return error.BadNegotiation;
+            if (cooperativeFixture(cmd) and !cooperative) return error.BadNegotiation;
             if (!cooperative and cmd.op == .silent and cmd.id != 1) return error.BadGeneration;
             const name: [*:0]const u8 = switch (cmd.op) {
+                .inspect => "INSPECT",
+                .build => "BUILD",
+                .relay => "TAIL",
                 .silent => "SILENT",
                 .pause_out => "PAUSE_OUT",
                 .pause_err => "PAUSE_ERR",
@@ -123,7 +126,7 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
             };
             const mode: @import("protocol.zig").Mode = switch (cmd.op) {
                 .mixed => .NET,
-                .cache => .BLD,
+                .cache, .build => .BLD,
                 else => .SRC,
             };
             const child = try @import("agent.zig").spawnFixture(fd, mode, true, name);
@@ -134,13 +137,26 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
                 .mixed_report = mixed,
                 .streams = .{ .{ .fd = child.out }, .{ .fd = child.err } },
             };
-            transfers[index] = .{};
+            transfers[index] = .{ .streaming = switch (cmd.op) {
+                .inspect, .build, .relay => true,
+                else => false,
+            } };
             seq.* = 0;
             try reply(fd, .{ .kind = .started, .id = cmd.id, .value = 0 }, &buf);
             continue;
         }
         if (job.id != cmd.id) return error.BadGeneration;
+        const transfer_state = &transfers[index];
+        if (transfer_state.streaming and cmd.op != .stream and cmd.op != .streams and
+            cmd.op != .kill)
+            return error.BadCommand;
         switch (cmd.op) {
+            .stream, .streams => {
+                if (!transfer_state.streaming) return error.BadCommand;
+                const width: usize = if (cmd.op == .streams) wire.depth else 1;
+                const event = try transfer_state.readStream(job, seq, region.?, width);
+                try reply(fd, event, &buf);
+            },
             .live => {
                 const pages = region orelse return error.NoRegion;
                 try liveGrant(fd, &jobs, cmd, seq, pages, &buf);
@@ -161,6 +177,16 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
                 try reply(fd, .{ .kind = .drained, .id = cmd.id, .value = jobs.len }, &buf);
             },
             .finish, .kill => {
+                if (transfer_state.streaming) {
+                    std.debug.assert(cmd.op == .kill);
+                    try job.cancelStream();
+                    try reply(fd, .{
+                        .id = cmd.id,
+                        .kind = if (job.draining == null) .exited else .draining,
+                        .value = job.draining orelse 137,
+                    }, &buf);
+                    continue;
+                }
                 const code = if (cmd.op == .kill) job.abort() else code: {
                     const goal = wire.batches + @as(u32, @intFromBool(region != null));
                     if (seq.* != goal) return error.PendingData;
@@ -210,15 +236,15 @@ fn negotiate(
     cmd.* = try wire.Command.decode(bytes[0..n]);
     if (region != null and cmd.op != .ring and cmd.op != .paused and
         cmd.op != .silent and cmd.op != .cache and cmd.op != .mixed and cmd.op != .done and
-        !fault(cmd.*))
+        !cooperativeFixture(cmd.*))
         return error.BadNegotiation;
     if (region == null and cmd.op != .coalesced) return error.BadNegotiation;
     return region;
 }
 
-fn fault(cmd: wire.Command) bool {
+fn cooperativeFixture(cmd: wire.Command) bool {
     return switch (cmd.op) {
-        .pause_out, .pause_err, .delayed => true,
+        .pause_out, .pause_err, .delayed, .inspect, .build, .relay => true,
         else => false,
     };
 }
@@ -227,8 +253,68 @@ fn fault(cmd: wire.Command) bool {
 // scheduler. Keep all bytes in this generation's ring slots until the
 // entire grant is ready. Another generation owns the other four slots.
 const Transfer = struct {
+    streaming: bool = false,
+    next_pipe: usize = 0,
     pending: ?wire.Command = null,
     used: u32 = 0,
+
+    // Linux v6.8 ppoll(2), read(2), wait4(2). POLLHUP can coexist with
+    // buffered data. Only a zero-length read retires that pipe.
+    fn readStream(
+        self: *Transfer,
+        job: *Job,
+        seq: *u32,
+        pages: *ring.Region,
+        width: usize,
+    ) !wire.Event {
+        std.debug.assert(seq.* <= wire.stream_max);
+        const id = job.id;
+        const first = seq.*;
+        const tag = first << 16;
+        const parked = wire.Event{ .kind = .parked, .id = id, .value = tag };
+        for (0..width) |i| {
+            if (job.streams[0].fd < 0 and job.streams[1].fd < 0) break;
+            if (i > 0 and seq.* == wire.stream_max) break;
+            if (!try self.readSlot(job, seq.*, pages, i == 0)) break;
+            seq.* += 1;
+        }
+        if (seq.* != first) {
+            asm volatile ("dmb sy" ::: .{ .memory = true });
+            return .{ .kind = .frames, .id = id, .value = tag | (seq.* - first) };
+        }
+        if (job.streams[0].fd >= 0 or job.streams[1].fd >= 0) return parked;
+        const code = try job.wait(true) orelse return parked;
+        return .{ .kind = .eof, .id = id, .value = tag | code };
+    }
+
+    fn readSlot(self: *Transfer, job: *Job, seq: u32, pages: *ring.Region, block: bool) !bool {
+        var polls: [2]linux.pollfd = undefined;
+        for (&job.streams, &polls) |*pipe, *entry| {
+            entry.* = .{ .fd = pipe.fd, .events = linux.POLL.IN, .revents = 0 };
+        }
+        var timeout = linux.timespec{ .sec = 0, .nsec = if (block) 250_000 else 0 };
+        const ready = linux.ppoll(&polls, polls.len, &timeout, null);
+        if (ready > polls.len) return error.ProducerPoll;
+        if (ready == 0) return false;
+        for (0..2) |offset| {
+            const index = (self.next_pipe + offset) % 2;
+            if (polls[index].revents == 0) continue;
+            const pipe = &job.streams[index];
+            const dest = ring.slot(pages, job.id, seq);
+            const n = linux.read(pipe.fd, dest, dest.len);
+            if (n > dest.len) return error.ProducerRead;
+            if (n == 0) {
+                pipe.close();
+                continue;
+            }
+            if (seq == wire.stream_max) return error.StreamLimit;
+            self.next_pipe = 1 - index;
+            const flag: u32 = if (index == 0) 0 else ring.stderr_bit;
+            ring.publish(pages, job.id, seq, flag | @as(u32, @intCast(n)));
+            return true;
+        }
+        return false;
+    }
 
     fn run(
         self: *Transfer,

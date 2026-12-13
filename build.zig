@@ -437,6 +437,7 @@ pub fn build(b: *std.Build) void {
         bulk_bench.dependOn(&b.addFail(message).step);
     }
 
+    const streams = b.step("stream-test", "Check source-driven Wick output and EOF");
     const schedule_timing = b.step("schedule-bench", "Compare Wick scheduler readiness policies");
     const schedule = b.step("schedule-test", "Drive independent jobs in a warm Wick guest");
     const pairs = b.option(bool, "socket-pairs", "Supply preconnected Unix clients") orelse false;
@@ -453,6 +454,15 @@ pub fn build(b: *std.Build) void {
         schedule_run.addPassthruArgs();
         schedule_run.stdio = .inherit;
         schedule.dependOn(&schedule_run.step);
+        const stream_run = b.addSystemCommand(&.{ "python3", "-B" });
+        stream_run.addFileArg(b.path("wick/stream_test.py"));
+        stream_run.addFileArg(signed_linux);
+        stream_run.addArg(seed.?);
+        stream_run.addArg(if (pairs) "connected" else "named");
+        stream_run.addArg(b.fmt("{d}", .{groups}));
+        stream_run.addArg(b.fmt("{d}", .{rounds}));
+        stream_run.addPassthruArgs();
+        stream_run.stdio = .inherit;
         const schedule_compare = b.addSystemCommand(&.{ "python3", "-B" });
         schedule_compare.addFileArg(b.path("wick/schedule_bench.py"));
         schedule_compare.addFileArg(signed_linux);
@@ -463,10 +473,16 @@ pub fn build(b: *std.Build) void {
         schedule_compare.addPassthruArgs();
         schedule_compare.stdio = .inherit;
         if (recovery) {
-            schedule_timing.dependOn(&b.addFail("Use schedule-test for active reset").step);
-        } else schedule_timing.dependOn(&schedule_compare.step);
+            const reset = b.addFail("Use schedule-test for active reset");
+            schedule_timing.dependOn(&reset.step);
+            streams.dependOn(&reset.step);
+        } else {
+            streams.dependOn(&stream_run.step);
+            schedule_timing.dependOn(&schedule_compare.step);
+        }
     } else {
         const msg = "schedule-test needs wick-cache, wick-replay and tree without fs-root or balloon";
+        streams.dependOn(&b.addFail(msg).step);
         schedule.dependOn(&b.addFail(msg).step);
         schedule_timing.dependOn(&b.addFail(msg).step);
     }

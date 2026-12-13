@@ -8,25 +8,57 @@ pub const Job = struct {
     id: u32 = 0,
     child: agent.Child = undefined,
     writer: bool = false,
+    // A late kill can reap a naturally exited child with unread pipe data.
+    // Keep the generation reserved, but never signal that PID again.
+    draining: ?u8 = null,
     mixed_report: bool = false,
     streams: [2]Stream = .{ .{}, .{} },
 
     fn kill(self: *Job) !void {
+        std.debug.assert(self.draining == null);
         const result = linux.kill(self.child.pid, .KILL);
         if (result != 0 and linux.errno(result) != .SRCH) return error.KillFailed;
     }
 
     pub fn reap(self: *Job) !u8 {
+        return (try self.wait(false)) orelse error.WaitFailed;
+    }
+
+    fn waitStatus(self: *Job, nonblocking: bool) !?i32 {
         var status: i32 = 0;
-        if (linux.wait4(self.child.pid, &status, 0, null) !=
-            @as(usize, @intCast(self.child.pid))) return error.WaitFailed;
-        self.id = 0;
+        const flags: u32 = if (nonblocking) linux.W.NOHANG else 0;
+        const pid = linux.wait4(self.child.pid, &status, flags, null);
+        if (nonblocking and pid == 0) return null;
+        if (pid != @as(usize, @intCast(self.child.pid))) return error.WaitFailed;
+        return status;
+    }
+
+    fn exitCode(status: i32) u8 {
         return @intCast(if (status & 127 == 0) status >> 8 else 128 + (status & 127));
+    }
+
+    pub fn wait(self: *Job, nonblocking: bool) !?u8 {
+        const code = self.draining orelse
+            exitCode(try self.waitStatus(nonblocking) orelse return null);
+        self.id = 0;
+        return code;
+    }
+
+    pub fn cancelStream(self: *Job) !void {
+        if (self.draining != null) return error.DuplicateCancellation;
+        try self.kill();
+        const status = try self.waitStatus(false) orelse return error.WaitFailed;
+        if (status & 127 != @backingInt(linux.SIG.KILL)) {
+            self.draining = exitCode(status);
+            return;
+        }
+        for (&self.streams) |*stream| stream.close();
+        self.id = 0;
     }
 
     pub fn abort(self: *Job) u8 {
         if (self.id == 0) return 0;
-        self.kill() catch std.process.exit(45);
+        if (self.draining == null) self.kill() catch std.process.exit(45);
         for (&self.streams) |*stream| stream.close();
         return self.reap() catch std.process.exit(46);
     }
