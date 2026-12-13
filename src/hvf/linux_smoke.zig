@@ -13,6 +13,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     defer if (trial.store) |dir| dir.close(init.io);
+    const lose_exit = trial.store != null and fs_enabled and args.len > expected and
+        std.mem.eql(u8, args[args.len - 1], "lose-exit");
+    if (lose_exit) args = args[0 .. args.len - 1];
     var wake_marker = false;
     var inputs = @import("wick").Inputs{};
     defer inputs.deinit();
@@ -161,6 +164,9 @@ pub fn main(init: std.process.Init) !void {
                 return error.MissedIdleStop;
             } else |err| if (err != error.ShutdownRequested) return err;
         }
+        if (wick_enabled and trial.store != null and root != null) {
+            return imageSession(init.io, image, root.?, trial, lose_exit);
+        }
         try bootOnce(init.io, image, &.{}, 0, root, trial);
         if (@import("options").tree and !@import("options").tree_watch and !wick_enabled) {
             if (@import("options").incremental) {
@@ -227,7 +233,44 @@ fn syncDisk(disk: []u8) !void {
     if (hvf.msync(disk.ptr, disk.len, hvf.MS_SYNC) != 0) return error.DiskFlushFailed;
 }
 
+// Keep client admission and the staging directory alive across one
+// replacement. Each boot owns a fresh worker, control channel and VM.
+fn imageSession(
+    io: std.Io,
+    image: []const u8,
+    root: *Export,
+    initial: Trial,
+    lose_exit: bool,
+) !void {
+    var trial = initial;
+    const stage = try std.Io.Dir.openDirAbsolute(io, trial.source.?, .{ .follow_symlinks = false });
+    defer stage.close(io);
+    var server: @import("wick") = undefined;
+    if (trial.inputs) |inputs| {
+        server = .{ .listener = -1, .inputs = inputs };
+    } else try server.open(false);
+    defer server.deinit();
+    server.image_stage = stage;
+    server.lose_exit = lose_exit;
+    trial.foreground = &server;
+    for (0..2) |attempt| {
+        bootOnce(io, image, &.{}, 0, root, trial) catch |err| {
+            if (err != error.GuestDisconnected) return err;
+            const backend = root.backend();
+            backend.reset(backend.context);
+            try server.guestLost();
+            if (attempt != 0) return err;
+            std.log.info("Wick guest lost after run {c}, starting replacement", .{server.number});
+            continue;
+        };
+        if (lose_exit and attempt == 0) return error.MissedGuestLoss;
+        return;
+    }
+    unreachable;
+}
+
 const Trial = struct {
+    foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,
     notify: bool = false,
     coexist: bool = false,
@@ -328,19 +371,16 @@ fn bootGuest(
     defer if (scheduler) |s| std.heap.page_allocator.destroy(s);
     if (scheduler) |s| s.* = .{ .readiness = trial.measure orelse .interruptible };
     var bulk: @import("wick").Bulk = undefined;
-    const stage = if (trial.store != null and trial.source != null)
-        try std.Io.Dir.openDirAbsolute(io, trial.source.?, .{ .follow_symlinks = false })
-    else
-        null;
-    defer if (stage) |dir| dir.close(io);
-    var server: @import("wick") = undefined;
+    var local_server: @import("wick") = undefined;
+    const server = trial.foreground orelse &local_server;
     if (wick_enabled) {
-        if (trial.inputs) |inputs| {
-            server = .{ .listener = -1, .inputs = inputs };
-        } else try server.open(@import("options").replay and
-            trial.policy != .clients and scheduler == null);
+        if (trial.foreground == null) {
+            if (trial.inputs) |inputs| {
+                server.* = .{ .listener = -1, .inputs = inputs };
+            } else try server.open(@import("options").replay and
+                trial.policy != .clients and scheduler == null);
+        }
         if (trial.store) |dir| {
-            server.image_stage = stage;
             server.image_store = .{ .io = io, .allocator = std.heap.page_allocator, .dir = dir };
         }
         server.source = if (trial.store == null) trial.source else null;
@@ -348,7 +388,7 @@ fn bootGuest(
         server.cache = cache_enabled;
         server.network = net_enabled;
         server.persistent = trial.persistent;
-        devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm };
+        devices.session = .{ .io = io, .server = server, .context = vm, .wake = wakeVm };
         if (trial.port) |port| {
             bulk = .{ .port = port, .policy = trial.policy, .scheduler = scheduler };
             devices.session.bulk = &bulk;
@@ -369,7 +409,7 @@ fn bootGuest(
         server.edit = cache_enabled and @import("options").tree_watch;
         devices.control.handler = .{ .context = &devices.session, .exchange = Session.exchange };
     }
-    defer if (wick_enabled) server.deinit();
+    defer if (wick_enabled and trial.foreground == null) server.deinit();
     const setup_started = std.Io.Clock.awake.now(io);
     var handoff = FsWorker.Handoff{};
     try vm.start(io, .{

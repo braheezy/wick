@@ -16,6 +16,8 @@ const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, ed
 listener: i32,
 image_stage: ?std.Io.Dir = null,
 staged: bool = false,
+lose_exit: bool = false,
+replacement: bool = false,
 image_store: ?@import("image.zig").Store = null,
 scheduled: bool = false,
 allow_commands: bool = false,
@@ -408,7 +410,22 @@ fn clearStage(self: *Server) void {
     self.staged = false;
 }
 
+// Only the foreground owner calls this, after joining the session worker
+// and destroying the VM. Never retry a command with an unknown outcome.
+pub fn guestLost(self: *Server) !void {
+    std.debug.assert(self.cancel == -1);
+    if (!self.staged or self.state != .running) return error.GuestDisconnected;
+    self.markExited(125);
+    if (self.waiting >= 0) try self.replyWait();
+    if (self.staged) return error.StagingBusy;
+    if (!self.automatic or self.number >= self.limit()) return error.GuestDisconnected;
+    self.state = .empty;
+    self.lose_exit = false;
+    self.replacement = true;
+}
+
 fn command(self: *const Server) protocol.Mode {
+    if (self.staged and self.lose_exit) return .LOS;
     if (self.staged) return .IMG;
     if (self.plan == .empty) return .RUN;
     if (self.fail_start and self.number == '1') return if (self.cache) .ERR else .BAD;
@@ -424,7 +441,9 @@ fn command(self: *const Server) protocol.Mode {
 pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
     const self: *Server = @ptrCast(@alignCast(context));
     if (std.mem.eql(u8, line, "1 HELLO")) {
-        if (self.state != .empty or self.number != '0') return error.UnexpectedGuestHello;
+        if (self.state != .empty) return error.UnexpectedGuestHello;
+        if (self.number != '0' and !self.replacement) return error.UnexpectedGuestHello;
+        self.replacement = false;
     } else {
         if (!std.mem.startsWith(u8, line, "1 ")) return error.BadGuestFrame;
         if (line.len < 7 or self.state != .running or line[4] != self.number)
@@ -921,4 +940,38 @@ test {
 }
 test {
     _ = @import("rootfs.zig");
+}
+
+test "lost guest retires staged image even after both clients disconnect" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = @import("launch.zig").path;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = path, .data = "unfinished" });
+    var server = Server{
+        .listener = -1,
+        .state = .running,
+        .number = '1',
+        .automatic = true,
+        .staged = true,
+        .image_stage = tmp.dir,
+        .image_store = .{ .io = t.io, .dir = tmp.dir, .allocator = t.allocator },
+    };
+    defer close(server.attached);
+    defer close(server.waiting);
+    for ([_]*i32{ &server.attached, &server.waiting }) |fd| {
+        var pair: [2]i32 = undefined;
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        fd.* = pair[0];
+        defer close(pair[1]);
+        var flag: c_int = 1;
+        try t.expectEqual(0, c.setsockopt(fd.*, c.SOL_SOCKET, c.SO_NOSIGPIPE, &flag, @sizeOf(c_int)));
+    }
+    try server.guestLost();
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, path, .{}));
+    try t.expect(server.attached == -1 and server.waiting == -1);
+    try t.expect(server.state == .empty and server.number == '1' and server.replacement);
+    try t.expectError(error.GuestDisconnected, server.guestLost());
+    var response: [32]u8 = undefined;
+    try t.expectError(error.BadGuestFrame, exchange(&server, "1 X 1 0", &response));
 }

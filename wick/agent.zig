@@ -57,6 +57,17 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
         const request = try protocol.Request.decode(frame[0..size]);
         if (!network and request.mode.connected()) return error.NetworkDisabled;
         if (balloon and (request.id == '1' or request.id == '2')) try idleCycle(fd);
+        if (request.mode == .LOS) {
+            // Reproduce a lost exit after side effects. PID 1 returns to its
+            // normal power-off path without replying to the outstanding run.
+            const child = try spawn(fd, .IMG, false, false);
+            defer close(child.out);
+            defer close(child.err);
+            const io = std.Io.Threaded.global_single_threaded.io();
+            var streams: [2]ImageOutput = .{ .{}, .{} };
+            if (try collect(io, child, &streams) != 0) return error.FailedLossProbe;
+            return;
+        }
         try run(fd, request.id, request.mode, cache);
     }
     return error.RunLimit;

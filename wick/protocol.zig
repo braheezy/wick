@@ -9,6 +9,7 @@ comptime {
 }
 
 pub const Mode = enum {
+    LOS, // Probe only. Power off after successful image execution, before exit delivery.
     IMG, // Verified image in the private staging export.
     RUN, // Isolated fixture.
     SRC, // Read-only source.
@@ -34,7 +35,7 @@ pub const Mode = enum {
     pub fn volume(self: Mode) bool {
         return switch (self) {
             .BLD, .ERR, .EDT, .FUL, .NET, .LOC, .GET, .WIN, .TCP => true,
-            .IMG, .RUN, .SRC, .BAD => false,
+            .LOS, .IMG, .RUN, .SRC, .BAD => false,
         };
     }
 };

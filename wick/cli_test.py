@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 LIMIT = 20
 
@@ -92,16 +93,40 @@ def bridge(client, incoming, outgoing):
             relay(request.fileno(), client.fileno(), client.fileno(), response.fileno())
 
 
+def commands(program, mode):
+    alpine = (["alpine", "echo", "hello from wisp"], (0, b"hello from wisp\n", b""))
+    if not program:
+        fixture = (["--network=none", "wick-fixture:latest"], (7, b"wick stdout\n", b"wick stderr\n"))
+        if mode == "--pull":
+            return fixture, fixture
+        return (alpine[0], None), fixture, fixture
+    default = (["wick-test"], (0, b"default\n", b""))
+    override = (["wick-test", "override"], (0, b"override\n", b""))
+    return {
+        None: (default, override),
+        "--repeat": (default, default),
+        "--pull": (alpine, alpine),
+        "--failures": ((["wick-missing"], (127, b"", b"")),
+                       (["wick-test", "fail"], (9, b"", b"diagnostic\n"))),
+        "--disconnect": ((["wick-test"], (125, b"", b"")), override),
+        "--timeout": ((["wick-test", "timeout"], (124, b"", b"")), default),
+        "--overflow": ((["wick-test", "overflow"], (125, b"", b"")), default),
+    }[mode]
+
+
 def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
-    if set(options) - {"--connected", "--pull", "--failures"}:
+    modes = set(options) - {"--connected"}
+    if len(modes) > 1:
         raise ValueError(options)
-    live_pull = "--pull" in options
-    failures = "--failures" in options
-    if failures and (not program or live_pull):
-        raise ValueError("--failures requires the offline image test")
+    mode = next(iter(modes), None)
+    if not program and mode not in (None, "--pull"):
+        raise ValueError("this check requires the image test")
+    cases = commands(program, mode)
+    live_pull = mode == "--pull"
+    disconnect = mode == "--disconnect"
     docker = shutil.which("docker")
     if not docker:
         raise RuntimeError("install Docker CLI 29.10.2")
@@ -121,10 +146,14 @@ def run(probe, image, *options):
         if live_pull or program:
             store = root / "images"
             store.mkdir(mode=0o700)
+            if disconnect:
+                args.append("lose-exit")
             args.append(f"store={store}")
             if program and not live_pull:
                 import image_fixture
                 image_fixture.seed(store, program)
+        # Drain boot logs concurrently during replacement, even while Docker waits.
+        reader = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         vm = stack.enter_context(subprocess.Popen(args, pass_fds=fds, stdout=subprocess.PIPE,
                                                   stderr=subprocess.STDOUT, text=True))
         stack.callback(vm.kill)
@@ -141,45 +170,43 @@ def run(probe, image, *options):
                 break
         else:
             raise RuntimeError("".join(lines[-10:]))
-        fixture = ["--network=none", "wick-fixture:latest"]
+        output = reader.submit(vm.stdout.read, 1024 * 1024)
         if live_pull and not program:
             pulled = subprocess.run([docker, "pull", "alpine"], env=env,
                                     capture_output=True, timeout=25)
             print(pulled, flush=True)
-        missing = ["alpine", "echo", "hello from wisp"]
-        cases = (fixture, fixture) if live_pull else (missing, fixture, fixture)
-        if program:
-            cases = (missing, missing) if live_pull else (["wick-test"], ["wick-test", "override"])
-        if failures:
-            cases = (["wick-missing"], ["wick-test", "fail"])
-        for image_args in cases:
+        for image_args, expected in cases:
+            started = time.monotonic_ns()
             result = subprocess.run([docker, "run", "--rm", *image_args], env=env,
                                     capture_output=True, timeout=25)
-            print(result, flush=True)
-            if program:
-                want = b"default" if len(image_args) == 1 else b"override"
-                expected = (0, (b"hello from wisp" if live_pull else want) + b"\n", b"")
-                if failures:
-                    expected = ((127, b"", b"") if image_args[0] == "wick-missing"
-                                else (9, b"", b"diagnostic\n"))
-                if (result.returncode, result.stdout, result.stderr) != expected:
-                    vm.kill()
-                    print(vm.stdout.read()[-1500:])
-                    raise RuntimeError("unexpected image command output")
-            elif image_args[0] == "alpine":
+            elapsed = time.monotonic_ns() - started
+            print(result, "cli_ns", elapsed, flush=True)
+            if expected is None:
                 if result.returncode != 125 or b"No image store configured" not in result.stderr:
                     raise RuntimeError("expected a missing image followed by a pull attempt")
-            elif (result.returncode, result.stdout, result.stderr) != (
-                    7, b"wick stdout\n", b"wick stderr\n"):
+            elif (result.returncode, result.stdout, result.stderr) != expected:
                 vm.kill()
-                print(vm.stdout.read()[-1500:])
-                raise RuntimeError("unexpected fixture output")
-        tail, _ = vm.communicate(timeout=15)
+                print(output.result(timeout=5)[-1500:])
+                raise RuntimeError(("unexpected command output", expected))
+            if program and (Path(stage) / "launch").exists():
+                raise RuntimeError("stale launch file")
+        vm.wait(timeout=15)
+        tail = output.result(timeout=5)
+        transcript = "".join(lines) + tail
+        boots = re.findall(r"Linux version (\S+)", transcript)
+        if len(boots) != (2 if disconnect else 1):
+            raise RuntimeError(("unexpected guest boot count", boots))
+        if disconnect and transcript.count("Wick guest lost after run 1") != 1:
+            raise RuntimeError("missing guest loss")
+        print("guest kernels", boots)
+        if program:
+            ref = "alpine" if live_pull else "wick-test"
+            print("image", (store / f"ref-{ref}@latest").read_text())
         if fds:
             for worker in workers:
                 worker.result(timeout=3)
-        print(tail[-2000:])
-        requests = re.findall(r"info: Wick ([A-Z]+ /.+)", tail)
+        print("\n".join(line for line in tail.splitlines() if line.startswith("info:")))
+        requests = re.findall(r"info: Wick ([A-Z]+ /.+)", transcript)
         pull = "POST /images/create?fromImage=docker.io%2Flibrary%2Falpine&tag=latest"
         expected = [pull] if live_pull else ["POST /containers/create", pull]
         if program:
@@ -193,8 +220,6 @@ def run(probe, image, *options):
             raise RuntimeError(("unexpected Docker API sequence", requests))
         if vm.returncode or "VM resources released" not in tail:
             raise RuntimeError("VM failed")
-        if program and (Path(stage) / "launch").exists():
-            raise RuntimeError("stale launch file")
         if live_pull and not program:
             pulled.check_returncode()
             digest = (store / "ref-alpine@latest").read_bytes()

@@ -29,6 +29,9 @@ Work through these integration steps in order. They share the Alpine acceptance 
    - Limits include one foreground command at a time, 32 MiB per expanded layer and 64 MiB total, regular files, directories and symlinks, UID/GID 65534, isolated networking, five seconds including guest extraction and a single newline-terminated line of up to 24 bytes per stream. General OCI and Docker compatibility remain open.
 4. **Prove cleanup and reuse.** Run the cold and warm commands above against Wick. Also verify a nonzero exit, separate stderr, a missing executable and guest disconnect. Check that one run cannot see another's writes and that failed starts release resources. Record the CLI, API, kernel and image versions plus first-run and warm timings.
 
+   - **Verified with the offline image.** Append one of `--repeat`, `--timeout`, `--overflow` or `--disconnect` to the image test above. The first three require one boot. After a timeout (124) or excessive output (125), the next command must succeed. The disconnect probe powers off after the command runs but before exit delivery. Wick reports 125, retires the ID and releases the staged file after VM teardown. It keeps the endpoint and boots one replacement for the next request. Never retry an interrupted command automatically.
+   - Docker CLI 29.10.2, Engine API v1.52, Ubuntu ARM64 6.8.0-117-generic, ReleaseSafe. One `--repeat` sample of `wick-test:latest` (manifest `sha256:8d615c4445026b8454ad326ff67d6d4a25b1ce1c752af46a13fc18a43b018ecc`) took 388 ms first and 260 ms warm. This times each Docker process including the connected test adapter, starting after Linux begins init. Both runs use a seeded store. Cold Alpine pull and named-socket verification remain open.
+
 Keep this path general enough to run another ARM64 image without code changes. Defer unrelated VM features and tuning until a workload needs them.
 
 ## 2. Make Wisp independently usable
