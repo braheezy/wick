@@ -88,7 +88,7 @@ fn generation(io: Io, signal: Io.File, fd: i32, step: u8) !void {
         return error.StaleGeneration;
 }
 
-pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits: ?wire.Credits, preempt: bool, group: usize) !void {
+pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits: ?wire.Credits, preempt: bool, group: usize, retire: bool) !void {
     try exchange(fd, "1 HELLO\n", "1 SRC 1\n");
     {
         var first = try Job.start(fd, "INDEX_CANCEL");
@@ -107,7 +107,7 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
     const capacity = wire.Fragment.maximum_bytes + if (group == 1) 0 else group * wire.record;
     const scratch = try std.heap.page_allocator.alloc(u8, if (fragmented) capacity else 0);
     defer std.heap.page_allocator.free(scratch);
-    var tx = Tx{ .fd = fd, .scratch = scratch, .group = group };
+    var tx = Tx{ .fd = fd, .scratch = scratch, .group = group, .retire = retire };
     var other: ?Job = null;
     defer if (other) |*active| active.close();
     if (credits != null) {
@@ -202,7 +202,7 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
                 var stale: [wire.record]u8 = undefined;
                 if (linux.read(old.child.err, &stale, stale.len) != stale.len) return error.MissingStale;
                 const encoded = scratch[0..wire.Fragment.maximum_bytes];
-                try tx.send(wire.Fragment.encode(encoded, code, 65, &stale));
+                try tx.send(wire.Fragment.encode(encoded, code, if (retire) wire.Fragment.retiredStderr(code) else 65, &stale));
             }
             try log.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "cycle stream {d} {d} {d}\n", .{ step, transfer, elapsed }));
         }
@@ -288,6 +288,7 @@ const Tx = struct {
     fd: i32,
     scratch: []u8,
     group: usize,
+    retire: bool,
     writes: usize = 0,
     bytes: usize = 0,
     peak: usize = 0,
@@ -308,22 +309,39 @@ const Tx = struct {
 };
 
 fn fragments(tx: *Tx, job: *const Job, code: u8, first: usize) !void {
-    const count = if (first == 64) 1 else wire.Credits.fragmented.records(first);
+    const count = if (first == 64 and !tx.retire) 1 else wire.Credits.fragmented.records(first);
     var record: [wire.record]u8 = undefined;
     const fd = tx.fd;
     var used: usize = 0;
     var records: usize = 0;
+    var sent: usize = 0;
     for (0..count) |i| {
         const pipe = if (i % 2 == 0) job.child.out else job.child.err;
         try ready(pipe);
         if (linux.read(pipe, &record, record.len) != record.len) return error.ShortRecord;
         if (records == tx.group or tx.scratch.len - used < wire.Fragment.maximum_bytes) {
-            try tx.send(tx.scratch[0..used]);
+            try tx.send(tx.scratch[sent..used]);
             used = 0;
+            sent = 0;
             records = 0;
         }
         const frame = wire.Fragment.encode(tx.scratch[used..][0..wire.Fragment.maximum_bytes], code, @intCast(first + i), &record);
-        if (first == 64) {
+        if (first == 64 and tx.retire and i == wire.Fragment.cutRecord(code)) {
+            // Split the current group inside the header or payload. These
+            // fixture offsets end on complete symbols, including escaped zero.
+            const cuts = [_]usize{ 1, 4, 5, 7, 8, 10, 137, 1023, 2049, 4095 };
+            const cut = cuts[(code - 'A') / 2];
+            try tx.send(tx.scratch[0 .. used + cut]);
+            if (code % 2 != 0) {
+                // Wait for revocation before terminating the partial frame.
+                used = 0;
+                break;
+            }
+            // Resume the same group at the first unsent byte.
+            sent = used + cut;
+            used += frame.len;
+            records += 1;
+        } else if (first == 64 and !tx.retire) {
             // No pause indication on wire. Sweep the header and payload,
             // including an escape pair, without telling the receiver where.
             const cuts = [_]usize{ 1, 2, 3, 4, 6, 9, 137, 1023, 2049, 4095 };
@@ -335,9 +353,10 @@ fn fragments(tx: *Tx, job: *const Job, code: u8, first: usize) !void {
             records += 1;
         }
     }
-    if (used != 0) try tx.send(tx.scratch[0..used]);
+    if (used != 0) try tx.send(tx.scratch[sent..used]);
     var reply: [32]u8 = undefined;
     const op: u8 = if (first == 64) 'K' else 'B';
     const next = if (first == 64) first else first + count;
     try expect(fd, try std.fmt.bufPrint(&reply, "1 {c} {c} {d}\n", .{ op, code, next }));
+    if (tx.retire and first == 64 and code % 2 != 0) try tx.send("\x00");
 }

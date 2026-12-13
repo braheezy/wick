@@ -24,6 +24,9 @@ pub fn begin(self: *Stream, generation: u8) void {
     self.generation = generation;
     self.sequence = 0;
     if (self.framing) |f| {
+        f.records = 0;
+        f.partial = false;
+        f.ended = false;
         f.stale = false;
         f.interrupted = false;
     }
@@ -83,7 +86,7 @@ test "stream rejects wrong run, wrong sequence, corruption and revoked credit" {
 // One uncommitted payload (including its unsent suffix) and two full
 // producer pipes. Do not double-count the host copy of the same payload.
 pub fn discardedBytes(self: *const Stream) usize {
-    if (self.framing != null) return 3 * wire.record;
+    if (self.framing) |f| return if (f.retire) (f.retired_records + 2) * wire.record else 3 * wire.record;
     return self.creditBytes() + 2 * wire.record;
 }
 
@@ -115,7 +118,9 @@ pub fn revoke(self: *Stream, id: u8) !bool {
     if (!self.preempt or !self.window or self.phase != .sending or self.generation != id or self.sequence != 64)
         return error.StaleStream;
     if (self.framing) |f| {
-        f.cancel();
+        if (f.retire) {
+            f.revoked_at = f.wire_bytes;
+        } else f.cancel();
         self.receiver.used = 0;
         self.phase = .killed;
         return true;
@@ -160,6 +165,13 @@ test "revoke drains one granted frame and rejects stale or late fragments" {
 // Owner-only decoder. A retired tail is never fed to the line parser.
 // At most one stale record from the preceding generation can be skipped.
 pub const Framing = struct {
+    retire: bool = false,
+    records: usize = 0,
+    partial: bool = false,
+    ended: bool = false,
+    revoked_at: usize = 0,
+    late_bytes: usize = 0,
+    retired_records: usize = 0,
     wire_bytes: usize = 0,
     chunks: usize = 0,
     decoder: wire.Fragment = .{},
@@ -177,12 +189,59 @@ pub const Framing = struct {
     }
 };
 
+// A grant owns the decoder until an empty frame separates its discarded
+// suffix from exit. Even after revoke, validate each remaining tag in order.
+fn retiringRecord(self: *Stream, f: *Framing, input: []const u8, pos: *usize) !void {
+    const decoded = try f.decoder.consume(input, pos);
+    // Schedule the last three continuing requests after the full grant
+    // to sample buffered arrival for each cut even on a fast listener.
+    const buffered = self.generation >= 'P' and self.generation % 2 == 0;
+    if (!buffered and self.phase == .sending and !self.window and
+        f.records == wire.Fragment.cutRecord(self.generation))
+    {
+        self.window = true;
+        std.log.info("cancel_window={c}", .{self.generation});
+    }
+    const frame = decoded orelse {
+        if (f.records == 16 or f.partial) return error.ExcessBytes;
+        return;
+    };
+    if (frame.len == 0) {
+        if (self.phase != .killed or (!f.partial and f.records != 16)) return error.BadControl;
+        f.ended = true;
+        f.retired_records = f.records;
+        f.late_bytes = f.wire_bytes - (input.len - pos.*) - f.revoked_at - 1;
+        return;
+    }
+    if (f.records == 16 or f.partial) return error.ExcessBytes;
+    const tag = wire.Fragment.tag(self.generation, @intCast(64 + f.records));
+    const prefix = @min(frame.len, tag.len);
+    if (!std.mem.eql(u8, frame[0..prefix], tag[0..prefix])) return error.StaleStream;
+    if (frame.len != wire.Fragment.prefix + wire.record) {
+        if (self.phase != .killed or f.records != wire.Fragment.cutRecord(self.generation))
+            return error.BadFragment;
+        f.partial = true;
+    }
+    f.records += 1;
+    if (f.records == 16 and !f.partial) {
+        self.full_at = c.clock_gettime_nsec_np(c.CLOCK_UPTIME_RAW);
+        if (buffered) {
+            self.window = true;
+            std.log.info("cancel_window={c}", .{self.generation});
+        }
+    }
+}
+
 pub fn fragment(self: *Stream, input: []const u8) !?[]const u8 {
     const f = self.framing.?;
     f.wire_bytes +|= input.len;
     f.chunks +|= 1;
     var pos: usize = 0;
     while (pos < input.len) {
+        if (f.retire and self.sequence == 64 and !f.ended) {
+            try self.retiringRecord(f, input, &pos);
+            continue;
+        }
         if (self.phase == .killed and f.draining) {
             if (f.remaining == 0) return error.LongFragment;
             f.remaining -= 1;
@@ -215,7 +274,7 @@ pub fn fragment(self: *Stream, input: []const u8) !?[]const u8 {
         if (self.phase != .sending or frame.len != wire.Fragment.prefix + wire.record)
             return error.BadFragment;
         if (!f.stale and self.sequence == 0 and self.receiver.used == 0 and self.generation > 'A' and
-            std.mem.eql(u8, frame[0..4], &wire.Fragment.tag(self.generation - 1, 65)))
+            std.mem.eql(u8, frame[0..4], &wire.Fragment.tag(self.generation - 1, if (f.retire) wire.Fragment.retiredStderr(self.generation - 1) else 65)))
         {
             f.stale = true;
             f.skipped += 1;
@@ -309,4 +368,40 @@ test "coalesced records complete exactly one grant even across a split header" {
         const len = try stream.accept(&reply);
         try std.testing.expectEqualStrings("1 B A 4\n", reply[0..len]);
     }
+}
+
+test "revoked grant consumes a split escape and stops after sixteen records" {
+    var f = Framing{ .retire = true };
+    var s = Stream{ .burst = false, .adaptive = true, .preempt = true, .framing = &f };
+    s.begin('A');
+    s.sequence = 64;
+    const data: [wire.record]u8 = @splat(0);
+    var buf: [wire.Fragment.maximum_bytes]u8 = undefined;
+    for (0..16) |i| {
+        const frame = wire.Fragment.encode(&buf, 'A', @intCast(64 + i), &data);
+        if (i == 0) {
+            try std.testing.expect(try s.fragment(frame[0..5]) == null);
+            try std.testing.expect(try s.revoke('A'));
+            try std.testing.expect(try s.fragment(frame[5..]) == null);
+        } else try std.testing.expect(try s.fragment(frame) == null);
+    }
+    try std.testing.expectEqual(0, s.receiver.used);
+    try std.testing.expectEqualStrings("1 X A 137", (try s.fragment("\x001 X A 137\x00")).?);
+    try std.testing.expectEqual(16 * wire.Fragment.maximum_bytes - 5, f.late_bytes);
+    try std.testing.expectEqual(18 * wire.record, s.discardedBytes());
+    s.phase = .idle;
+    s.begin('B');
+    try std.testing.expectError(error.StaleStream, s.fragment(&buf));
+}
+
+test "retired suffix rejects wrong generation, extra records and premature exit" {
+    const payload: [wire.record]u8 = @splat(1);
+    var storage: [wire.Fragment.maximum_bytes]u8 = undefined;
+    const wrong = wire.Fragment.encode(&storage, 'B', 64, &payload);
+    var f = Framing{ .retire = true };
+    var s = Stream{ .burst = false, .framing = &f, .phase = .killed, .sequence = 64, .generation = 'A' };
+    try std.testing.expectError(error.StaleStream, s.fragment(wrong));
+    try std.testing.expectError(error.BadControl, s.fragment("\x00"));
+    f.records = 16;
+    try std.testing.expectError(error.ExcessBytes, s.fragment(wrong));
 }

@@ -74,12 +74,13 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, prefix, "demand")) {
                 trial.demand_only = true;
             } else if (@import("options").scale) {
-                const Policy = enum { wake, notify, shared, second, quiet, output, single, burst, small, large, adaptive, fragmented, batch4, batch16 };
+                const Policy = enum { wake, notify, shared, second, quiet, output, single, burst, small, large, adaptive, fragmented, batch4, batch16, retire1, retire4, retire16 };
                 const wait_policy = std.meta.stringToEnum(Policy, prefix) orelse return error.UnknownTrial;
                 wake_marker = wait_policy == .wake;
                 trial.notify = !wake_marker;
                 if (wait_policy == .quiet or wait_policy == .output) trial.build_output = wait_policy == .output;
-                trial.fragmented = wait_policy == .fragmented or wait_policy == .batch4 or wait_policy == .batch16;
+                trial.retire = wait_policy == .retire1 or wait_policy == .retire4 or wait_policy == .retire16;
+                trial.fragmented = trial.retire or wait_policy == .fragmented or wait_policy == .batch4 or wait_policy == .batch16;
                 trial.preempt = trial.fragmented or wait_policy == .small or wait_policy == .large or wait_policy == .adaptive;
                 trial.adaptive = trial.fragmented or wait_policy == .adaptive;
                 if (wait_policy == .single or wait_policy == .burst or trial.preempt) {
@@ -220,6 +221,7 @@ const Trial = struct {
     preempt: bool = false,
     adaptive: bool = false,
     fragmented: bool = false,
+    retire: bool = false,
     measure: ?@import("wick").Scheduler.Readiness = null,
     persistent: bool = false,
     inputs: ?*@import("wick").Inputs = null,
@@ -465,7 +467,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const framing = if (devices.trial.fragmented) try std.heap.page_allocator.create(Session.BuildStream.Framing) else null;
     defer if (framing) |f| std.heap.page_allocator.destroy(f);
     if (framing) |f| {
-        f.* = .{};
+        f.* = .{ .retire = devices.trial.retire };
         stream.?.framing = f;
     }
     if (coexist) {
@@ -530,6 +532,10 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                         const latency = sent.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
                         if (s.preempt) {
                             const end = hvf.clock_gettime_nsec_np(hvf.CLOCK_UPTIME_RAW);
+                            if (devices.trial.retire) {
+                                discarded = s.discardedBytes();
+                                std.log.info("late_bytes={d}", .{framing.?.late_bytes});
+                            }
                             std.log.info("cancel_end={d} arrival={d} discarded={d} full_at={d}", .{ end, arrival, discarded, full_at });
                         }
                         cancel_at = null;

@@ -86,7 +86,7 @@ fn update(io: Io, root: Io.Dir, state: *State, batch: *const Batch, plan: Plan) 
     if (!std.mem.eql(u8, &key, batch[4 + slots * 2 ..])) return error.WrongIndex;
 }
 
-const Wait = enum(u8) { poll, backoff, wake, notify, shared, second, quiet, output, single, burst, small, large, adaptive, fragmented, batch4, batch16 };
+const Wait = enum(u8) { poll, backoff, wake, notify, shared, second, quiet, output, single, burst, small, large, adaptive, fragmented, batch4, batch16, retire1, retire4, retire16 };
 const linux = std.os.linux;
 
 // Linux v6.8 include/uapi/asm-generic/{ioctls,termbits}.h and poll(2).
@@ -225,7 +225,8 @@ pub fn run(io: Io, log: Io.File) !void {
     const peer_file = if (traffic) try root.openFile(io, "pkg2/part0", .{ .follow_symlinks = false }) else null;
     defer if (peer_file) |file| file.close(io);
     const policy = std.enums.fromInt(Wait, config[0] & 127) orelse return error.BadMarker;
-    const preempt = policy == .small or policy == .large or policy == .adaptive or policy == .fragmented or policy == .batch4 or policy == .batch16;
+    const retire = policy == .retire1 or policy == .retire4 or policy == .retire16;
+    const preempt = retire or policy == .small or policy == .large or policy == .adaptive or policy == .fragmented or policy == .batch4 or policy == .batch16;
     const sustained = policy == .single or policy == .burst or preempt;
     if (policy == .quiet or policy == .output or sustained) {
         const port = try connect(false, false);
@@ -234,13 +235,13 @@ pub fn run(io: Io, log: Io.File) !void {
             .single, .small => .small,
             .burst, .large => .large,
             .adaptive => .adaptive,
-            .fragmented, .batch4, .batch16 => .fragmented,
+            .fragmented, .batch4, .batch16, .retire1, .retire4, .retire16 => .fragmented,
             else => null,
         }, preempt, switch (policy) {
-            .batch4 => 4,
-            .batch16 => 16,
+            .batch4, .retire4 => 4,
+            .batch16, .retire16 => 16,
             else => 1,
-        });
+        }, retire);
     }
     const coexist = policy == .shared or policy == .second;
     const control = if (coexist) try connect(false, false) else -1;

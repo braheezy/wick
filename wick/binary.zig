@@ -266,8 +266,23 @@ pub const Fragment = struct {
     used: usize = 0,
     escaped: bool = false,
 
+    // 6y pairs a stopped prefix with a continuing sender at each cut.
+    pub fn cutRecord(job: u8) usize {
+        std.debug.assert(job >= 'A' and job <= 'T');
+        return switch (((job - 'A') / 2) % 3) {
+            0 => 0,
+            1 => 7,
+            else => 15,
+        };
+    }
+
+    pub fn retiredStderr(job: u8) u8 {
+        const read = if (job % 2 == 0) 16 else cutRecord(job) + 1;
+        return @intCast(65 + (read / 2) * 2);
+    }
+
     pub fn tag(job: u8, index: u8) [prefix]u8 {
-        std.debug.assert(index <= 65);
+        std.debug.assert(index <= 81);
         return .{ 'F', job, index + 1, if (index % 2 == 0) @as(u8, 'O') else 'E' };
     }
 

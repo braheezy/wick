@@ -1395,3 +1395,35 @@ Scratch counts requested encoding capacity. Each arm also uses a 4,096-byte inpu
 ### 6y. Retire a stream during an ordinary grouped write
 
 Move cancellation into an active grant. Compare one, four and sixteen records per write with the same offered bytes and cuts inside the first, middle and last records. Exercise partial writes, blocked producers and buffered suffixes. Bound how many bytes can still arrive after revocation and prevent any from entering the replacement generation. Require unrelated build progress, exact keys, stale replay rejection and clean teardown on the shared console. Report useful throughput, CPU, peak storage, observed and worst-case discard, and request-to-exit latency by arrival state.
+
+**Experiment.** Use 6x's 4,608 inputs and 64 useful records per edit. The next ordinary 16-record grant uses the same encoder, scratch space, pipes and write grouping. Split the guest write inside record 1, 8 or 16 at ten header and payload offsets. The split is injected at the sender, so this tests suffix handling without relying on Linux returning a short write. Each cut runs once paused and once continuing. Continuing senders finish the entire grant before reading the kill reply. Both 4 KiB pipes must be full before kill and remain full across replacement.
+
+```sh
+for order in --retire --retire-reverse; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$order"
+done
+```
+
+The host opens the cancellation window when the target record reaches the decoder. For the last three continuing cases it waits for the entire grant, guaranteeing a buffered sample at each cut position. Classify by actual listener arrival. A paused sender terminates its partial frame after receiving the kill reply. The host keeps the decoder through revocation, validates successive tags and requires an empty frame before exit. No revoked record reaches the build worker. Only the expected retired stderr record can be skipped after restart.
+
+Count whole payload records removed from the producer, including a partially transmitted record, plus both pipes. Pausing at records 1, 8 and 16 discards 12, 40 and 72 KiB respectively. Continuing always discards 72 KiB. The schedule averages 55.2 KiB. The absolute limit is 72 KiB of payload, with at most 16 × 8,197 encoded bytes in the grant. Late bytes count grant bytes entering the decoder after host revocation, excluding the empty separator and exit. The bound covers bytes, not how long a stalled peer takes to finish.
+
+**Hardware results.** Six boots passed the independent key and digest checks, 20 interrupted headers and cancellations, 19 stale replays, recovery and teardown on the shared console with the NIC slot free. Each boot delivered 5 MiB of useful payload in 6,312,189 framed bytes. Write limits 1, 4 and 16 took 1,615, 481 and 259 successful writes and reserved 8,197, 24,581 and 73,733 encoding bytes respectively, plus one 4 KiB input record. Host peak occupancy was 65,552 bytes within the 65,632-byte receiver plus 4,192 bytes of framing state. VM process residency sampled at final retirement was 84.4–84.6 MiB.
+
+CPU is median VM process ms per edit. Late is the maximum observed wire suffix in bytes. Latencies are p95 ms from external request through verified exit. Each subgroup shows its sample count in parentheses and p95 is the maximum for these small groups.
+
+| Round | Limit | Useful MiB/s | CPU ms | Late B | All | Paused | In flight | Buffered |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 | 46.7 | 5.58 | 62,010 | 0.406 | 0.152 (10) | 0.461 (5) | 0.147 (5) |
+| 1 | 4 | 55.0 | 4.85 | 66,137 | 0.371 | 0.147 (10) | 0.448 (5) | 0.145 (5) |
+| 1 | 16 | 50.4 | 5.36 | 66,143 | 0.424 | 0.166 (10) | 0.479 (5) | 0.132 (5) |
+| 2 | 16 | 48.7 | 5.41 | 66,143 | 0.346 | 0.172 (10) | 0.360 (6) | 0.215 (4) |
+| 2 | 4 | 50.5 | 5.10 | 62,047 | 0.350 | 0.198 (10) | 0.368 (5) | 0.143 (5) |
+| 2 | 1 | 43.0 | 6.05 | 59,962 | 0.445 | 0.257 (10) | 0.456 (5) | 0.143 (5) |
+
+**Decision.** Four records per write led both rounds on useful throughput and CPU. Keep it as the experimental baseline. A smaller write alone cannot limit discard while the sender finishes every outstanding grant. In-flight cancellation was the slowest subgroup across all six boots.
+
+### 6z. Stop producing revoked output between writes
+
+Compare the 6y four-record baseline with a sender that checks for revocation between writes and stops reading the producer promptly. Keep the same cuts and buffered controls. Distinguish bytes already queued from additional bytes submitted after cancellation. Bound unsent staging, pipe backlog and decoder drain. Verify split replies, interrupted writes, unrelated build progress, stale replay isolation and shutdown while blocked. Measure useful throughput, CPU, discard and request-to-exit latency by arrival state before selecting a policy.

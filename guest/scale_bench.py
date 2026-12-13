@@ -20,7 +20,9 @@ import time
 from discovery_bench import now_ns
 
 PREEMPT = ("small", "large", "adaptive")
-FRAMED = ("fragmented", "batch4", "batch16")
+WRITES = ("fragmented", "batch4", "batch16")
+RETIRE = ("retire1", "retire4", "retire16")
+FRAMED = WRITES + RETIRE
 CANCEL_POLICIES = PREEMPT + FRAMED
 WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
 CASES = ("overwrite", "atomic", "remove", "move", "create")
@@ -176,6 +178,9 @@ def measure(vm, writer, detector, root, groups, references, signal, policy):
                 row["requested"] = now_ns()
                 vm.stdin.buffer.write(bytes([128 + step]))
                 vm.stdin.flush()
+            late = re.search(r"late_bytes=(\d+)", line)
+            if late:
+                row["late_bytes"] = int(late[1])
             end_cancel = re.search(r"cancel_end=(\d+) arrival=(\d+) discarded=(\d+) full_at=(\d+)", line)
             if end_cancel:
                 end, arrived, discarded, full_at = map(int, end_cancel.groups())
@@ -372,7 +377,18 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
                 if resources.get("wire_bytes") != resources["rx"]:
                     raise RuntimeError("console byte counts disagree: " + str(resources))
                 expected = 12288
-            if any(r.get("discarded_bytes") != expected for r in warm):
+            if policy in RETIRE:
+                for i, r in enumerate(warm):
+                    records = 16 if i % 2 else (1, 8, 16)[(i // 2) % 3]
+                    if r["discarded_bytes"] != (records + 2) * 4096:
+                        raise RuntimeError("wrong retired grant size")
+                    if i in (15, 17, 19) and (r["in_flight"] or r["late_bytes"]):
+                        raise RuntimeError("missing buffered cancellation")
+                    if not 0 <= r["late_bytes"] <= 16 * 8197:
+                        raise RuntimeError("unbounded retired suffix")
+                stats["late_max"] = max(r["late_bytes"] for r in warm)
+                stats["discard_mean"] = sum(r["discarded_bytes"] for r in warm) / len(warm)
+            elif any(r.get("discarded_bytes") != expected for r in warm):
                 raise RuntimeError("wrong discard count")
             stats["in_flight"] = sum(r["in_flight"] for r in warm)
             continuing = warm[1::2]
@@ -412,9 +428,10 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
 
 
 def main(binary, probe, image, experiment=None):
-    if experiment in ("--writes", "--writes-reverse"):
+    if experiment in ("--writes", "--writes-reverse", "--retire", "--retire-reverse"):
+        policies = RETIRE if experiment.startswith("--retire") else WRITES
         sizes = set()
-        for policy in FRAMED if experiment == "--writes" else reversed(FRAMED):
+        for policy in reversed(policies) if experiment.endswith("-reverse") else policies:
             stats = trial(binary, probe, image, 384, "explicit", policy)
             sizes.add(stats["wire_bytes"])
         if len(sizes) != 1:
