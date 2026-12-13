@@ -101,6 +101,7 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
     try exchange(fd, "1 X 1 137\n", "1 SRC 2\n");
     var job = try Job.start(fd, if (output) "INDEX_OUTPUT" else "INDEX");
     defer job.close();
+    const fragmented = credits == .fragmented;
     var other: ?Job = null;
     defer if (other) |*active| active.close();
     if (credits != null) {
@@ -124,6 +125,12 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
             try writeToken(active.input, code);
             transfer += try batch(io, fd, active, code, 0, credits.?, preempt);
             if (!preempt) try saturated(active);
+            if (fragmented) {
+                // Begin a new header, then service the index while the
+                // producer cannot deliver the next record.
+                const prefix = wire.Fragment.tag(code, 4);
+                try sendBytes(fd, prefix[0..3]);
+            }
         }
         try writeToken(job.input, code);
         if (output) {
@@ -141,7 +148,13 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
             if (other) |*active| try saturated(active);
         }
         const result = Io.Clock.awake.now(io);
-        try forward(fd, 'O', code);
+        if (fragmented and other != null) {
+            var message = "\x001 O 2 @\x00".*;
+            var ack = "1 A 2 O@\n".*;
+            message[7] = code;
+            ack[7] = code;
+            try exchange(fd, &message, &ack);
+        } else try forward(fd, 'O', code);
         const end = Io.Clock.awake.now(io);
         var buf: [96]u8 = undefined;
         try log.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "cycle built {d} {d} ack={d}\n", .{
@@ -162,7 +175,11 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
             var retired = "1 D A\n".*;
             exit[4] = code;
             retired[4] = code;
-            try exchange(fd, &exit, &retired);
+            if (fragmented) {
+                var message = "\x001 X A 137\x00".*;
+                message[5] = code;
+                try exchange(fd, &message, &retired);
+            } else try exchange(fd, &exit, &retired);
             const elapsed = kill.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
             // Keep the old descriptors open across replacement. No old
             // bytes can be consumed via the new job's pipes.
@@ -171,6 +188,14 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, output: bool, credits
             other = replacement;
             defer old.close();
             try saturated(&old);
+            if (fragmented and replacement != null) {
+                // Deliberately replay a real retired stderr record after
+                // the next generation has taken ownership of the channel.
+                var stale: [wire.record]u8 = undefined;
+                if (linux.read(old.child.err, &stale, stale.len) != stale.len) return error.MissingStale;
+                var encoded: [wire.Fragment.maximum_bytes]u8 = undefined;
+                try sendBytes(fd, wire.Fragment.encode(&encoded, code, 65, &stale));
+            }
             try log.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "cycle stream {d} {d} {d}\n", .{ step, transfer, elapsed }));
         }
     }
@@ -205,6 +230,10 @@ fn saturated(job: *const Job) !void {
 
 fn batch(io: Io, fd: i32, job: *const Job, code: u8, first: usize, credits: wire.Credits, preempt: bool) !i128 {
     const start = Io.Clock.awake.now(io);
+    if (credits == .fragmented) {
+        try fragments(fd, job, code, first);
+        return start.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
+    }
     const revoke = preempt and first == 64;
     const paused = revoke and code % 2 == 1;
     const event = wire.Event{
@@ -240,4 +269,39 @@ fn batch(io: Io, fd: i32, job: *const Job, code: u8, first: usize, credits: wire
     const op: u8 = if (!preempt and first + records == 64) 'K' else 'B';
     try expect(fd, try std.fmt.bufPrint(&reply, "1 {c} {c} {d}\n", .{ op, code, first + records }));
     return start.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
+}
+
+fn sendBytes(fd: i32, data: []const u8) !void {
+    var sent: usize = 0;
+    for (0..64) |_| {
+        const n = linux.write(fd, data[sent..].ptr, data.len - sent);
+        if (n == 0 or n > data.len - sent) return error.StreamSend;
+        sent += n;
+        if (sent == data.len) return;
+    }
+    return error.SendLimit;
+}
+
+fn fragments(fd: i32, job: *const Job, code: u8, first: usize) !void {
+    const count = if (first == 64) 1 else wire.Credits.fragmented.records(first);
+    var record: [wire.record]u8 = undefined;
+    var buf: [wire.Fragment.maximum_bytes]u8 = undefined;
+    for (0..count) |i| {
+        const pipe = if (i % 2 == 0) job.child.out else job.child.err;
+        try ready(pipe);
+        if (linux.read(pipe, &record, record.len) != record.len) return error.ShortRecord;
+        const frame = wire.Fragment.encode(&buf, code, @intCast(first + i), &record);
+        if (first == 64) {
+            // No pause indication on wire. Sweep the header and payload,
+            // including an escape pair, without telling the receiver where.
+            const cuts = [_]usize{ 1, 2, 3, 4, 6, 9, 137, 1023, 2049, 4095 };
+            const cut = cuts[(code - 'A') / 2];
+            try sendBytes(fd, frame[0..cut]);
+            if (code % 2 == 0) try sendBytes(fd, frame[cut..]);
+        } else try sendBytes(fd, frame);
+    }
+    var reply: [32]u8 = undefined;
+    const op: u8 = if (first == 64) 'K' else 'B';
+    const next = if (first == 64) first else first + count;
+    try expect(fd, try std.fmt.bufPrint(&reply, "1 {c} {c} {d}\n", .{ op, code, next }));
 }

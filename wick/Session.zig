@@ -173,6 +173,10 @@ pub fn consumeBuild(context: *anyopaque, bytes: []const u8) !void {
     const self: *Session = @ptrCast(@alignCast(context));
     if (self.phase != .running) return error.ControlBusy;
     const stream = self.build.?.stream.?;
+    if (stream.framing != null) {
+        if (try stream.fragment(bytes)) |line| _ = try submitFixture(context, line, &.{});
+        return;
+    }
     if (try stream.append(bytes)) _ = try submitFixture(context, "", &.{});
 }
 

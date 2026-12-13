@@ -1322,3 +1322,37 @@ Discarded bytes count one staged payload, including any unsent suffix, and two f
 ### 6w. Decouple cancellation granularity from stream batch size
 
 Test independently framed fragments inside a larger output grant. Compare cancellation at arbitrary offsets with the 6v controls, including an undeclared stall, a fragmented header and stale data after restart. Require unrelated generation progress during a stall. Measure useful throughput, discarded bytes, cancellation from external request through verified exit, CPU and storage overhead. Keep ownership on the vCPU thread and preserve the NIC slot.
+
+**Experiment.** Run the three 6v controls and the fragmented arm on the same 4,608-input fixture with explicit discovery. Each boot checks the persistent job's generation key, the competing job's package digest, cancellation, recovery and teardown.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --fragment
+```
+
+The new arm keeps the adaptive 16/64 KiB credit schedule. The guest stages one 4 KiB pipe record at a time. Each fixture frame carries a four-byte tag with job, one-based sequence and stdout/stderr identity. Zero terminates frames. Escaped data represents both zero and the escape byte. A 16-byte scan finds spans that can be copied intact. The owner validates tags and reassembles the usual v3 event for the Wick worker. No worker borrows guest memory. The agent waits for one acknowledgement per grant.
+
+**Stall and restart checks.** The agent writes three bytes of the next header before the competing build starts. The producer remains blocked on its input pipe. The agent interrupts the prefix with a delimiter, forwards the verified result, waits for its acknowledgement and only then releases the producer. The next grant starts with a fresh header. After each replacement the agent deliberately forwards a real stderr record from the retired job. The decoder permits one such stale record before the first live grant and excludes its bytes from assembly. The driver requires 20 interrupted headers and 19 stale records per boot.
+
+**Independent cancellation.** The host announces the first bytes of the cancellation credit. The external driver sends a tagged cancellation through the notification pipe. The guest alternates between stopping without advance notice and continuing to the end of the fragment. Paused transfers stop after 1, 2, 3, 4, 6, 9, 137, 1,023, 2,049 or 4,095 encoded bytes. The six-byte case splits an escape sequence. The owner revokes immediately, discards through a bounded delimiter and requires the matching exit frame. Tests exercise every cut of a deterministic record with and without a late suffix. A stalled sender still needs a responsive agent to kill and reap the child.
+
+**Storage.** The host framing state adds 4,144 bytes to the 65,632-byte stream object. The fragmented guest transfer uses a 4,096-byte raw buffer and at most 8,197 bytes of encoded scratch per record. These are source-level buffer sizes, excluding thread stacks, transport and kernel storage. Discard counts one uncommitted source record and two 4 KiB pipe buffers. It excludes duplicate copies, headers and escape bytes. The receiver still reserves the full grant to hand off to Wick.
+
+**Apple Silicon ReleaseSafe results.** Two consecutive comparisons with twenty warm edits per row. P95 times use nearest rank in ms. Cancellation starts at the external driver request and ends at verified exit. Verified p95 measures edit completion through the independent build result. Useful throughput counts 256 KiB per edit over the entire cycle, including replacement and stale replay. CPU is median VM process time per cycle in ms. Live counts requests that reached the listener before the sender's final byte reached the decoder, out of ten continuing transfers. Paused transfers are separate from that count.
+
+| Run | Policy | Verified p95 | Cancel p95 | Discard KiB | MiB/s | CPU | Live |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | fragmented | 1.891 | 0.098 | 12 | 62.2 | 4.47 | 5 |
+| 1 | small | 2.030 | 0.100 | 24 | 68.3 | 4.30 | 10 |
+| 1 | large | 2.154 | 0.231 | 72 | 69.3 | 4.16 | 10 |
+| 1 | adaptive | 1.863 | 0.284 | 72 | 69.8 | 4.14 | 10 |
+| 2 | fragmented | 2.009 | 0.091 | 12 | 60.5 | 4.65 | 6 |
+| 2 | small | 1.878 | 0.142 | 24 | 68.4 | 4.22 | 10 |
+| 2 | large | 2.372 | 0.254 | 72 | 68.6 | 4.16 | 10 |
+| 2 | adaptive | 1.931 | 0.238 | 72 | 68.7 | 4.21 | 10 |
+
+**Decision.** Fragmentation cut discarded payload from 72 to 12 KiB relative to adaptive credits. External cancellation p95 stayed below 0.10 ms, with 11 of 20 continuing requests arriving in flight. The other nine arrived after buffering, so the combined p95 does not isolate mid-flight latency. Useful throughput fell about 11–12% and VM CPU rose. The fragmented arm also performs stale replay and header interruption absent from the controls. Keep this path experimental. The next comparison should hold those checks constant while reducing encoding and console writes.
+
+### 6x. Recover throughput while retaining bounded cancellation
+
+Compare the 6w escaped records with a path that batches writes or avoids payload scanning. Use equal stall, cancellation and stale replay schedules. Report actual console writes, wire bytes, useful throughput, VM CPU and peak storage. Separate cancellation latency for paused, in-flight and already buffered data. Require independent build progress, exact generation keys and bounded retirement with a shared console and the NIC slot free.

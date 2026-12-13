@@ -20,7 +20,8 @@ import time
 from discovery_bench import now_ns
 
 PREEMPT = ("small", "large", "adaptive")
-WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + PREEMPT
+CANCEL_POLICIES = PREEMPT + ("fragmented",)
+WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
 CASES = ("overwrite", "atomic", "remove", "move", "create")
 MODES = ("explicit", "scan", "vnode", "directory", "recursive")
 
@@ -147,7 +148,7 @@ def publish(root, groups, step, ids, full, key):
     tmp.replace(root / ".batch")
 
 
-def measure(vm, writer, detector, root, groups, references, signal):
+def measure(vm, writer, detector, root, groups, references, signal, policy):
     history = deque(maxlen=16)
     rows = []
     cpu = None
@@ -180,9 +181,12 @@ def measure(vm, writer, detector, root, groups, references, signal):
                 requested = row.pop("requested")
                 if not requested <= arrived <= end:
                     raise RuntimeError("invalid cancellation timestamps")
-                if (step % 2 == 1) != (full_at == 0):
+                if policy != "fragmented" and (step % 2 == 1) != (full_at == 0):
                     raise RuntimeError("wrong cancellation arm")
-                row["in_flight"] = int(arrived < full_at)
+                if policy == "fragmented" and step % 2 and full_at:
+                    raise RuntimeError("paused fragment unexpectedly complete")
+                # A live sender can finish after revocation switches to discard mode.
+                row["in_flight"] = int(step % 2 == 0 and (not full_at or arrived < full_at))
                 row.update(arrival_ms=(end - arrived) / 1e6, request_ms=(end - requested) / 1e6,
                            discarded_bytes=discarded)
             retired = re.search(r"retired=([A-T]) kill_ns=(\d+) package=([0-9a-f]{64})", line)
@@ -193,6 +197,12 @@ def measure(vm, writer, detector, root, groups, references, signal):
             resident = re.search(r"stream_resident=(\d+)", line)
             if resident:
                 resources["resident_mib"] = int(resident[1]) / (1 << 20)
+            fragment = re.search(r"fragment_bytes=(\d+) stale=(\d+) stalls=(\d+)", line)
+            if fragment:
+                extra, stale, stalls = map(int, fragment.groups())
+                if stale != 19 or stalls != 20:
+                    raise RuntimeError("missing stale record or interrupted header")
+                resources.update(fragment_bytes=extra, stale=stale, stalls=stalls)
             peak = re.search(r"build_peak=(\d+) retained=(\d+)", line)
             if peak:
                 resources.update(peak_bytes=int(peak[1]), receiver_bytes=int(peak[2]))
@@ -303,7 +313,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
         expected, key, _ = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         publish(root, groups, 0, [], True, key)
-        pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + PREEMPT
+        pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
         spin = policy + "=2048" if pipe else "2048"
         vm = stack.enter_context(subprocess.Popen(
             [probe, root, image, spin, "0"],
@@ -319,7 +329,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
         timer = threading.Timer(40, stop)
         timer.start()
         try:
-            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal)
+            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy)
             if detector:
                 # End with a pending event, without issuing another generation.
                 name(root, 0).write_bytes(data(0, 99))
@@ -332,12 +342,12 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             timer.join()
         warm = rows[:20]
         stats = {k: round(median(r[k] for r in warm), 4) for k in warm[0]}
-        if policy in ("quiet", "output", "single", "burst") + PREEMPT:
+        if policy in ("quiet", "output", "single", "burst") + CANCEL_POLICIES:
             if any("ack_ms" not in r or "wake_ms" not in r for r in warm):
                 raise RuntimeError("missing build acknowledgements")
             for metric in ("ack", "wake"):
                 stats[metric + "_p95_ms"] = sorted(r[metric + "_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
-        if policy in ("single", "burst") + PREEMPT:
+        if policy in ("single", "burst") + CANCEL_POLICIES:
             if resources.get("peak_bytes") != (16384 if policy in ("single", "small") else 65536) + 16:
                 raise RuntimeError("missing receiver high water mark")
             if "resident_mib" not in resources or any("kill_ms" not in r for r in warm):
@@ -347,8 +357,12 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             stats["cancel_p95_ms"] = sorted(r["cancel_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
             stats["stream_mib_s"] = 250 * len(warm) / sum(r["transfer_ms"] for r in warm)
             stats["overall_mib_s"] = 250 * len(warm) / sum(r["total_ms"] for r in warm)
-        if policy in PREEMPT:
+        if policy in CANCEL_POLICIES:
             expected = (16384 if policy == "small" else 65536) + 8192
+            if policy == "fragmented":
+                if "fragment_bytes" not in resources:
+                    raise RuntimeError("missing framing counters")
+                expected = 12288
             if any(r.get("discarded_bytes") != expected for r in warm):
                 raise RuntimeError("wrong discard count")
             stats["in_flight"] = sum(r["in_flight"] for r in warm)
@@ -381,6 +395,10 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--fragment":
+        for policy in ("fragmented", *PREEMPT):
+            trial(binary, probe, image, 384, "explicit", policy)
+        return
     if experiment == "--preempt":
         for policy in PREEMPT:
             trial(binary, probe, image, 384, "explicit", policy)

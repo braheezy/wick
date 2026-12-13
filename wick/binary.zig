@@ -23,11 +23,12 @@ pub const Credits = enum {
     small,
     large,
     adaptive,
+    fragmented,
 
     pub fn records(self: Credits, first: usize) usize {
         std.debug.assert(first <= 64 and first % 4 == 0);
         if (self == .small) return 4;
-        if (self == .adaptive and (first == 0 or (first > 48 and first < 64))) return 4;
+        if ((self == .adaptive or self == .fragmented) and (first == 0 or (first > 48 and first < 64))) return 4;
         return 16;
     }
 };
@@ -253,4 +254,111 @@ test "adaptive credits yield after one batch and exactly fill the remaining budg
         first += records;
     }
     try std.testing.expectEqual(64, first);
+}
+
+// 6w fixture. A zero ends a frame. FF 01 and FF 02 encode zero and FF.
+// The four nonzero header bytes are F, job, one-based record and stream.
+// Short control lines share this framing and cannot contain binary bytes.
+pub const Fragment = struct {
+    pub const prefix = 4;
+    pub const maximum_bytes = prefix + 2 * record + 1;
+    bytes: [prefix + record]u8 = undefined,
+    used: usize = 0,
+    escaped: bool = false,
+
+    pub fn tag(job: u8, index: u8) [prefix]u8 {
+        std.debug.assert(index <= 65);
+        return .{ 'F', job, index + 1, if (index % 2 == 0) @as(u8, 'O') else 'E' };
+    }
+
+    // Wrapping addition maps FF and 00 to the two lowest byte values.
+    // Copy spans between exceptional bytes without per-byte branching.
+    fn ordinary(input: []const u8) usize {
+        var n: usize = 0;
+        while (input.len - n >= 16) : (n += 16) {
+            const lanes: @Vector(16, u8) = input[n..][0..16].*;
+            if (@reduce(.Min, lanes +% @as(@Vector(16, u8), @splat(1))) < 2) break;
+        }
+        while (n < input.len and input[n] != 0 and input[n] != 255) n += 1;
+        return n;
+    }
+
+    pub fn encode(out: *[maximum_bytes]u8, job: u8, index: u8, data: *const [record]u8) []const u8 {
+        out[0..prefix].* = tag(job, index);
+        var n: usize = prefix;
+        var i: usize = 0;
+        while (i < data.len) {
+            const count = ordinary(data[i..]);
+            @memcpy(out[n..][0..count], data[i..][0..count]);
+            i += count;
+            n += count;
+            if (i == data.len) break;
+            out[n] = 255;
+            out[n + 1] = if (data[i] == 0) 1 else 2;
+            n += 2;
+            i += 1;
+        }
+        out[n] = 0;
+        return out[0 .. n + 1];
+    }
+
+    pub fn consume(self: *Fragment, input: []const u8, pos: *usize) !?[]const u8 {
+        while (pos.* < input.len) {
+            if (!self.escaped) {
+                const count = ordinary(input[pos.*..]);
+                if (count > self.bytes.len - self.used) return error.LongFragment;
+                @memcpy(self.bytes[self.used..][0..count], input[pos.*..][0..count]);
+                self.used += count;
+                pos.* += count;
+                if (pos.* == input.len) break;
+            }
+            const byte = input[pos.*];
+            pos.* += 1;
+            if (try self.push(byte)) |frame| return frame;
+        }
+        return null;
+    }
+
+    // The returned view expires at the next byte. No guest pointer escapes.
+    pub fn push(self: *Fragment, byte: u8) !?[]const u8 {
+        if (self.escaped) {
+            self.escaped = false;
+            if (byte != 1 and byte != 2) return error.BadEscape;
+        } else if (byte == 0) {
+            const frame = self.bytes[0..self.used];
+            self.used = 0;
+            return frame;
+        } else if (byte == 255) {
+            self.escaped = true;
+            return null;
+        } else {
+            if (self.used == self.bytes.len) return error.LongFragment;
+            self.bytes[self.used] = byte;
+            self.used += 1;
+            return null;
+        }
+        if (self.used == self.bytes.len) return error.LongFragment;
+        self.bytes[self.used] = if (byte == 1) 0 else 255;
+        self.used += 1;
+        return null;
+    }
+};
+
+test "fragment boundaries survive splits and worst-case escaping" {
+    var data: [record]u8 = @splat(0);
+    for (&data, 0..) |*b, i| if (i % 2 == 1) {
+        b.* = 255;
+    };
+    var storage: [Fragment.maximum_bytes]u8 = undefined;
+    const encoded = Fragment.encode(&storage, 'A', 0, &data);
+    try std.testing.expectEqual(storage.len, encoded.len);
+    var decoder = Fragment{};
+    for (encoded[0 .. encoded.len - 1]) |byte| try std.testing.expect(try decoder.push(byte) == null);
+    const frame = (try decoder.push(0)).?;
+    try std.testing.expectEqualStrings("FA\x01O", frame[0..4]);
+    try std.testing.expectEqualSlices(u8, &data, frame[4..]);
+    _ = try decoder.push(255);
+    try std.testing.expectError(error.BadEscape, decoder.push(0));
+    decoder.used = decoder.bytes.len;
+    try std.testing.expectError(error.LongFragment, decoder.push('x'));
 }
