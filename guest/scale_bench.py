@@ -19,7 +19,7 @@ import time
 
 from discovery_bench import now_ns
 
-WAITS = ("poll", "backoff", "wake", "notify", "shared", "second")
+WAITS = ("poll", "backoff", "wake", "notify", "shared", "second", "quiet", "output")
 CASES = ("overwrite", "atomic", "remove", "move", "create")
 MODES = ("explicit", "scan", "vnode", "directory", "recursive")
 
@@ -217,6 +217,9 @@ def measure(vm, writer, detector, root, groups, references, signal):
                     cold = int(match[2]) / 1e6
                 else:
                     end = now_ns()
+                    ack = re.search(r"ack=(\d+)", line)
+                    if ack:
+                        row["ack_ms"] = int(ack[1]) / 1e6
                     row.update(verified_ms=(end - done) / 1e6,
                                cycle_ms=(wall - prompt) / 1e6,
                                wait_requests=first - before_requests,
@@ -262,7 +265,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
         expected, key = references[0]
         _, _, baseline = reconcile(detector, writer, expected, 0)
         publish(root, groups, 0, [], True, key)
-        pipe = policy in ("wake", "notify", "shared", "second")
+        pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output")
         spin = policy + "=2048" if pipe else "2048"
         vm = stack.enter_context(subprocess.Popen(
             [probe, root, image, spin, "0"],
@@ -291,6 +294,11 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
             timer.join()
         warm = rows[:20]
         stats = {k: round(median(r[k] for r in warm), 4) for k in warm[0]}
+        if policy in ("quiet", "output"):
+            if any("ack_ms" not in r or "wake_ms" not in r for r in warm):
+                raise RuntimeError("missing build acknowledgements")
+            for metric in ("ack", "wake"):
+                stats[metric + "_p95_ms"] = sorted(r[metric + "_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
         if policy in ("shared", "second"):
             if not resources or any(not r.get("probes") for r in warm):
                 raise RuntimeError("missing Wick replies")
@@ -316,6 +324,11 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False):
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--lifecycle":
+        for mode in ("explicit", "directory"):
+            for policy in ("quiet", "output"):
+                trial(binary, probe, image, 384, mode, policy)
+        return
     if experiment == "--coexist":
         for mode in ("directory", "scan"):
             for policy in ("shared", "second"):

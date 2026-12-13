@@ -248,3 +248,5 @@ test {
     _ = @import("incremental.zig");
     _ = @import("scale.zig");
 }
+
+pub const buildChild = @import("scale.zig").buildChild;

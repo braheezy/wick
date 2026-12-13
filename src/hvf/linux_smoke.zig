@@ -74,11 +74,12 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, prefix, "demand")) {
                 trial.demand_only = true;
             } else if (@import("options").scale) {
-                const Policy = enum { wake, notify, shared, second };
+                const Policy = enum { wake, notify, shared, second, quiet, output };
                 const wait_policy = std.meta.stringToEnum(Policy, prefix) orelse return error.UnknownTrial;
                 wake_marker = wait_policy == .wake;
                 trial.notify = !wake_marker;
-                trial.coexist = wait_policy == .shared or wait_policy == .second;
+                if (wait_policy == .quiet or wait_policy == .output) trial.build_output = wait_policy == .output;
+                trial.coexist = wait_policy == .shared or wait_policy == .second or trial.build_output != null;
                 if (wait_policy == .second) trial.port = .separate;
             } else return error.UnknownTrial;
         }
@@ -207,6 +208,7 @@ fn syncDisk(disk: []u8) !void {
 const Trial = struct {
     notify: bool = false,
     coexist: bool = false,
+    build_output: ?bool = null,
     measure: ?@import("wick").Scheduler.Readiness = null,
     persistent: bool = false,
     inputs: ?*@import("wick").Inputs = null,
@@ -448,15 +450,19 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     var server = @import("wick"){ .listener = -1 };
     if (coexist) {
         devices.session = .{ .io = io, .server = &server, .context = vm, .wake = wakeVm, .probe = 0 };
+        if (devices.trial.build_output) |output| {
+            devices.session.probe = null;
+            devices.session.build = .{ .output = output };
+        }
         try devices.session.start();
-        devices.control.handler = .{ .context = &devices.session, .exchange = Session.submitProbe };
+        devices.control.handler = .{ .context = &devices.session, .exchange = Session.submitFixture };
         std.log.info("probe_session_bytes={d} console_bytes={d}", .{ @sizeOf(Session), @sizeOf(Control) });
     }
     defer if (coexist) {
         devices.control.handler = null;
         devices.session.stop();
     };
-    var notifier = Notifier{ .vm = vm, .opened = coexist and !separate };
+    var notifier = Notifier{ .vm = vm, .build = devices.trial.build_output != null, .opened = coexist and !separate };
     const listener = if (@import("options").scale and devices.trial.notify) blk: {
         if (!notifier.opened) channel.handler = .{ .context = &notifier, .exchange = Notifier.open };
         break :blk try std.Thread.spawn(.{}, Notifier.listen, .{&notifier});
@@ -556,6 +562,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 continue;
             },
             .power_off => {
+                if (devices.trial.build_output != null and devices.session.phase != .done) return error.GuestDisconnected;
                 if (@import("options").idle_sample and !console.sampled) return error.NoIdle;
                 const ready_at = console.ready_at orelse return error.GuestPoweredOffBeforeReady;
                 std.log.info("kernel entry to PID 1 ready: {d} ms", .{
@@ -788,6 +795,7 @@ const Notifier = struct {
     pending: std.atomic.Value(u8) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
     opened: bool = false,
+    build: bool = false,
 
     fn open(context: *anyopaque, line: []const u8, _: []u8) !usize {
         const self: *Notifier = @ptrCast(@alignCast(context));
@@ -822,7 +830,11 @@ const Notifier = struct {
         const next = self.pending.swap(0, .acquire);
         if (next == 254) return error.NotificationFailure;
         const code: u8 = if (next == 255) '!' else 'A' + next - 1;
-        try control.respond(&.{ code, '\n' });
+        if (self.build) {
+            var buffer: [32]u8 = undefined;
+            const stale: []const u8 = if (next == 1) "1 G 1 A\n" else "";
+            try control.respond(try std.fmt.bufPrint(&buffer, "{s}1 G 2 {c}\n", .{ stale, code }));
+        } else try control.respond(&.{ code, '\n' });
         try self.vm.setInterrupt(spi, control.transport.interruptAsserted());
     }
 };

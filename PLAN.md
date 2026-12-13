@@ -1231,3 +1231,31 @@ The recovery trial holds a readable generation, sends a control probe and stalls
 ### 6t. Carry verified generations through a real Wick build lifecycle
 
 Move from numbered probes to a running Wick build fixture. Interleave verified generation changes with actual control, output and exit frames on the shared console. Check cancellation during a build, stale delivery after restart, bounded stream backpressure and clean teardown. Compare edit-to-verified-result time, control latency and VM CPU against the same workload without concurrent output. Preserve the NIC slot and the public Wisp API.
+
+**Experiment.** Run four boots with the 4,608-input tree and the existing scale editor, detector and independent key oracle.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --lifecycle
+```
+
+The scale agent uses Wick's clone, mount namespace, chroot, privilege drop and exec path. A persistent fixture runs as UID 65534 and PID 1 in its namespace. It holds the file and package keys and opens the batch and source data through read-only /src. Its stdin receives one generation token at a time. Only the agent handles hvc0. The fixture computes the same SHA-256 index as 6o and requires the reference key before writing a success token. This measures an incremental index build, with no Docker HTTP client or compiler in the timed path.
+
+A fixture extension to Wick v1 runs through the existing Session worker. HELLO starts run 1. After the child reads its first input it reports progress and blocks. The worker requests cancellation, the agent kills and reaps the child, and exit 137 permits run 2. A retired run-1 notification precedes the first live edit. The agent discards at most one retired notification and checks the active run, generation and direct marker. The worker rejects stale output, repeated progress and premature results. It expects exit zero after the final verified generation and responds with STOP. The driver then closes the notification pipe and requires cancellation confirmation and VM teardown.
+
+Both arms return a generation-tagged stdout result and await a correlated acknowledgement. The output arm adds one stderr progress token per build. The child can hash while the agent forwards progress. It must receive the matching credit before publishing the result. On recovery generation 21 the child signals that hashing finished and the agent withholds credit for 10 ms, failing if stdout becomes readable. There is one outstanding exchange and a fixed 32-byte frame limit. The NIC slot remains free.
+
+**Apple Silicon ReleaseSafe results.** Each boot runs a baseline, twenty timed edits and two recovery builds. Times in ms are medians except nearest-rank p95. Verified spans editor completion through driver receipt of the acknowledged build confirmation. Control measures the guest's stdout result round trip through the Wick worker. Wake measures marker publication through the agent's marker check. VM CPU covers prompt through confirmation and excludes the detector.
+
+| Discovery | Output | Verified | Verified p95 | Control | Control p95 | Wake p95 | VM CPU |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| explicit | quiet | 1.208 | 1.495 | 0.031 | 0.053 | 0.192 | 1.153 |
+| explicit | output | 0.834 | 1.416 | 0.040 | 0.080 | 0.160 | 0.798 |
+| directory | quiet | 13.348 | 13.894 | 0.040 | 0.049 | 0.260 | 1.159 |
+| directory | output | 13.255 | 13.867 | 0.030 | 0.065 | 0.244 | 1.183 |
+
+**Decision.** All four boots verified their keys, cancellation, restart and teardown. Directory discovery took about 12 ms of the 13 ms median verified cycle. One progress record per build left control p95 at or below 0.080 ms in these runs. Separate boots and small samples do not establish a speedup from adding output. Keep the shared console experimental until larger streams and competing builds have been measured.
+
+### 6u. Keep shared build control responsive under sustained output
+
+Compare the single-credit lifecycle with bounded stream batches from a live build child. Exercise stdout and stderr beyond pipe capacity, a stalled consumer, cancellation before the final result and restart while old output remains queued. Require correlated results and progress for another active job. Measure edit-to-result and cancellation p95, output throughput, VM CPU, queue high-water marks and retained memory. Keep the NIC slot free and verify the same independent generation keys.

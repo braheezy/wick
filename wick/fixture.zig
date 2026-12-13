@@ -11,6 +11,10 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         _ = args.next();
         const argument = args.next();
         if (argument) |arg| {
+            if (@import("options").scale and std.mem.startsWith(u8, arg, "INDEX")) {
+                @import("tree").buildChild(io, arg) catch return 121;
+                return 0;
+            }
             if (@import("options").cache and std.mem.eql(u8, arg, "EDITS")) {
                 @import("edits.zig").run(io) catch |err| {
                     var buf: [96]u8 = undefined;

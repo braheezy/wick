@@ -337,7 +337,7 @@ pub fn build(b: *std.Build) void {
     });
     const pack = b.addRunArtifact(archive);
     pack.addArtifactArg(init);
-    if (wick or replay) {
+    if (wick or replay or scale) {
         const fixture = b.addExecutable(.{
             .name = "fixture",
             .root_module = b.createModule(.{

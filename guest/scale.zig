@@ -74,7 +74,7 @@ fn update(io: Io, root: Io.Dir, state: *State, batch: *const Batch, plan: Plan) 
     if (!std.mem.eql(u8, &key, batch[4 + slots * 2 ..])) return error.WrongIndex;
 }
 
-const Wait = enum(u8) { poll, backoff, wake, notify, shared, second };
+const Wait = enum(u8) { poll, backoff, wake, notify, shared, second, quiet, output };
 const linux = std.os.linux;
 
 // Linux v6.8 include/uapi/asm-generic/{ioctls,termbits}.h and poll(2).
@@ -213,6 +213,11 @@ pub fn run(io: Io, log: Io.File) !void {
     const peer_file = if (traffic) try root.openFile(io, "pkg2/part0", .{ .follow_symlinks = false }) else null;
     defer if (peer_file) |file| file.close(io);
     const policy = std.enums.fromInt(Wait, config[0] & 127) orelse return error.BadMarker;
+    if (policy == .quiet or policy == .output) {
+        const port = try connect(false, false);
+        defer _ = linux.close(port);
+        return @import("lifecycle.zig").run(io, log, signal, port, policy == .output);
+    }
     const coexist = policy == .shared or policy == .second;
     const control = if (coexist) try connect(false, false) else -1;
     defer if (control >= 0) {
@@ -289,4 +294,42 @@ test "index batches require a full baseline and sorted bounded IDs" {
     try std.testing.expectError(error.InvalidId, decode(&batch, 1, 8));
     batch[6] = 95;
     try std.testing.expectEqual(2, (try decode(&batch, 1, 8)).count);
+}
+
+// The namespace child sees only its read-only source and three pipes.
+pub fn buildChild(io: Io, arg: []const u8) !void {
+    const root = try Io.Dir.openDirAbsolute(io, "/src", .{});
+    defer root.close(io);
+    const cancel = std.mem.eql(u8, arg, "INDEX_CANCEL");
+    const output = std.mem.eql(u8, arg, "INDEX_OUTPUT");
+    var state = State{};
+    var groups: usize = 0;
+    for (0..steps + 1) |step| {
+        const code: u8 = @intCast('@' + step);
+        var token: [1]u8 = undefined;
+        if (linux.read(0, &token, 1) != 1 or token[0] != code) return error.StaleGeneration;
+        const file = try root.openFile(io, ".batch", .{ .follow_symlinks = false });
+        defer file.close(io);
+        var raw: [@sizeOf(Batch) + 1]u8 = undefined;
+        if (try file.readPositionalAll(io, &raw, 0) != @sizeOf(Batch)) return error.InvalidBatch;
+        const batch = raw[0..@sizeOf(Batch)];
+        const plan = try decode(batch, step, groups);
+        groups = plan.groups;
+        if (cancel) {
+            // Stop at a deterministic point after reading real input.
+            _ = try leaf(io, root, 0);
+            if (linux.write(2, &token, 1) != 1) return error.Progress;
+            _ = linux.read(0, &token, 1);
+            return error.MissedKill;
+        }
+        if (output and linux.write(2, &token, 1) != 1) return error.Progress;
+        try update(io, root, &state, batch, plan);
+        if (output) {
+            // Hashing can overlap progress delivery. Publication requires
+            // the same generation's acknowledgement from the worker.
+            if (step == 21 and linux.write(2, "#", 1) != 1) return error.Barrier;
+            if (linux.read(0, &token, 1) != 1 or token[0] != code) return error.BadCredit;
+        }
+        if (linux.write(1, &token, 1) != 1) return error.Result;
+    }
 }

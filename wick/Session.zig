@@ -9,6 +9,7 @@ const Session = @This();
 // Optional scale fixture. One numbered round trip borrows the same worker
 // and response slot as an ordinary Wick exchange.
 probe: ?u16 = null,
+build: ?@import("Build.zig") = null,
 io: std.Io,
 server: *Server,
 bulk: ?*Server.Bulk = null,
@@ -89,6 +90,7 @@ fn work(self: *Session) void {
 }
 
 fn process(self: *Session) !usize {
+    if (self.build) |*build| return build.exchange(self.frames[0][0..self.lengths[0]], &self.response);
     if (self.probe) |id| {
         if (self.count != 1 or self.lengths[0] != 5) return error.BadProbe;
         const frame = self.frames[0][0..5];
@@ -126,6 +128,10 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.ready.reset();
     self.count = 0;
     const bytes = self.response[0..try self.result];
+    if (self.build != null) {
+        self.phase = if (std.mem.eql(u8, bytes, "1 STOP\n")) .done else .running;
+        return bytes;
+    }
     if (self.probe != null) {
         self.phase = .running;
         return bytes;
@@ -161,13 +167,17 @@ pub fn poll(self: *Session) !?[]const u8 {
     return bytes;
 }
 
-pub fn submitProbe(context: *anyopaque, line: []const u8, _: []u8) !usize {
+pub fn submitFixture(context: *anyopaque, line: []const u8, _: []u8) !usize {
     const self: *Session = @ptrCast(@alignCast(context));
     if (self.phase == .pending or self.phase == .done) return error.ControlBusy;
-    const previous = self.probe orelse return error.BadProbe;
-    if (previous >= 9999 or line.len != 5) return error.BadProbe;
-    self.probe = previous + 1;
-    @memcpy(self.frames[0][0..5], line);
+    if (self.build != null) {
+        if (line.len > self.frames[0].len) return error.ControlOverflow;
+    } else {
+        const previous = self.probe orelse return error.BadProbe;
+        if (previous >= 9999 or line.len != 5) return error.BadProbe;
+        self.probe = previous + 1;
+    }
+    @memcpy(self.frames[0][0..line.len], line);
     self.lengths[0] = line.len;
     self.count = 1;
     self.phase = .pending;
@@ -666,13 +676,13 @@ test "probe session enforces one credit, correlation and revocation" {
     };
     var server = Server{ .listener = -1 };
     var session = Session{ .io = std.testing.io, .server = &server, .context = &server, .wake = Wake.notify, .probe = 0 };
-    _ = try submitProbe(&session, "P0001", &.{});
-    try std.testing.expectError(error.ControlBusy, submitProbe(&session, "P0002", &.{}));
+    _ = try submitFixture(&session, "P0001", &.{});
+    try std.testing.expectError(error.ControlBusy, submitFixture(&session, "P0002", &.{}));
     session.result = session.process();
     session.ready.set(session.io);
     try std.testing.expectEqualStrings("R0001\n", (try session.poll()).?);
-    _ = try submitProbe(&session, "P0001", &.{});
+    _ = try submitFixture(&session, "P0001", &.{});
     try std.testing.expectError(error.BadProbe, session.process());
     session.revoke();
-    try std.testing.expectError(error.ControlBusy, submitProbe(&session, "P0002", &.{}));
+    try std.testing.expectError(error.ControlBusy, submitFixture(&session, "P0002", &.{}));
 }

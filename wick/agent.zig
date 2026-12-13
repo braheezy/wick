@@ -143,6 +143,10 @@ pub fn spawn(fd: i32, mode: Mode, cache: bool, hold: bool) !Child {
 }
 
 pub fn spawnFixture(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8) !Child {
+    return spawnWithInput(fd, mode, cache, arg, null);
+}
+
+pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32) !Child {
     const mounted = mode != .RUN;
     const volume = mode.volume();
     if (volume and !cache) return error.NoCache;
@@ -173,6 +177,10 @@ pub fn spawnFixture(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8) !Chil
         close(output[0]);
         close(diagnostic[0]);
         close(0);
+        if (input) |source| {
+            if (linux.dup3(source, 0, 0) != 0) std.process.exit(32);
+            close(source);
+        }
         if (linux.dup3(output[1], 1, 0) != 1) std.process.exit(32);
         if (linux.dup3(diagnostic[1], 2, 0) != 2) std.process.exit(33);
         close(output[1]);
