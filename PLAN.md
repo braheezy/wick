@@ -855,3 +855,22 @@ Each round alternates policy order. Each probe boots twice on a disposable disk,
 ### 6h. Make scheduled cancellation interrupt a stalled guest producer
 
 Integrate the independent cancellation path with arbitrary scheduled generations. Exercise a silent child, partial stdout and stderr records, a slow reader and a healthy peer while a grant is outstanding. Preserve ownership of copied data, reject stale and duplicate kills, and verify shutdown and reset before reusing either slot. Compare tail latency, CPU and throughput with 6g under the same cache states and victim order. Keep the named Docker CLI check open until a host permits binding.
+
+**Implemented for the scheduled fixture.** PID 1 uses a 250 µs raw Linux ppoll budget and at most 16 pipe reads per attempt. A parked event carries the first sequence and unpublished byte count in the existing 16-byte header. Wick checks control before one immediate retry, then waits at least 1 ms between repeated attempts on the same grant. A ready HTTP connection can wake that wait. These are scheduling budgets. Guest execution and host wakeups can exceed them. The existing 6d independent reader remains available for comparison.
+
+Use the 6e command with `-Dwick-net=true` for 13 jobs or omit networking for ten. Add `-Dvm-recovery=true` to reset after a partial stderr transfer with kill pending, verify EOF without an acknowledgement, then boot on a fresh disk. The recovery run also shuts down with one parked and one unread stream. Only interruptible source fixtures accept the single Cmd tokens `silent`, `pause_out`, `pause_err` and `delayed`. Checkpoints at 0, 137 and 4,233 bytes exercise silence, partial stdout and partial stderr. A fourth producer resumes after a delay while the first is stalled. The reader checks every framed byte including the short tail. Other commands and cache mounts combined with those tokens are rejected.
+
+**ReleaseSafe measurements.** Repeat the 6g `schedule-bench` command. The comparison now runs bounded, interruptible, stalled and 6d clients in alternating order. Six rounds using inherited Unix streams gave 12 boots and 24 cancellations per policy. Cache states, victim order and client measurement boundaries follow 6g. Stalled uses the interruptible path with silent and partial stderr victims. CPU is per scheduled boot, including the dual-reader trial omitted by 6d.
+
+| Policy | Reader MiB/s | Dual MiB/s | CPU ms | Wait p50 µs | p95 µs | Max µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6g bounded | 367.6 | 405.8 | 133.8 | 208 | 907 | 1,009 |
+| Interruptible | 334.2 | 419.3 | 131.9 | 190 | 1,109 | 1,143 |
+| Stalled | 339.6 | 423.3 | 125.6 | 158 | 254 | 466 |
+| 6d connected | 343.3 | — | — | 236 | 339 | 648 |
+
+**Decision.** Use interruptible grants for scheduled jobs. A silent producer can now be cancelled while a healthy peer continues. The cost in this run was 9.1% lower single-reader throughput with ordinary producers and a higher p95. Keep bounded as a control. The sample is too small to establish a latency guarantee. The fixture still expects fixed record order and output length.
+
+### 6i. Stream variable-length output from source-driven jobs
+
+Run a guest source-tree inspection alongside a cached build in one warm guest. Allow either stdout or stderr to produce first, short writes across grants, an empty stream and natural EOF without a predetermined byte count. Preserve per-stream order, validate lengths before host snapshots and report exit only after both streams drain or cancellation is confirmed. Exercise a blocked reader, a host edit between runs, stale publications and slot reuse. Compare metadata time, control latency, CPU and bulk throughput with the fixed-record controls.

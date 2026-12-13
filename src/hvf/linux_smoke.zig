@@ -30,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
             return error.ConflictingProbeModes;
         trial.port = std.meta.stringToEnum(@import("wick").Port, args[expected]);
         if (policy) |value| {
-            if (value == .scheduled and @import("options").vm_recovery)
+            if (trial.measure != null and @import("options").vm_recovery)
                 return error.ConflictingProbeModes;
             trial.policy = value;
             trial.port = .ring;
@@ -260,7 +260,7 @@ fn bootGuest(
     else
         null;
     defer if (scheduler) |s| std.heap.page_allocator.destroy(s);
-    if (scheduler) |s| s.* = .{ .readiness = trial.measure orelse .bounded };
+    if (scheduler) |s| s.* = .{ .readiness = trial.measure orelse .interruptible };
     var bulk: @import("wick").Bulk = undefined;
     var server: @import("wick") = undefined;
     if (wick_enabled) {
@@ -465,7 +465,8 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 // Abandon a live grant with the other reader stalled.
                 if (devices.trial.reset_overlap) {
                     if (devices.session.grant) |grant| {
-                        if (grant.first == 4 and devices.trial.policy != .interrupt and
+                        if (grant.first == 4 and devices.trial.policy != .scheduled and
+                            devices.trial.policy != .interrupt and
                             devices.trial.policy != .live and !devices.trial.policy.paused())
                         {
                             try devices.control.write(.status, 0);

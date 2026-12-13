@@ -53,7 +53,7 @@ def receive(sock, output):
         output = output[n:]
 
 
-def exercise(connect, root, mixed, expected, reset=False, scheduled=False):
+def exercise(connect, root, mixed, expected, reset=False, scheduled=False, stalled=False):
     def post(path, payload=b""):
         upgrade = "Connection: Upgrade\r\nUpgrade: tcp\r\n" if "/attach?" in path else ""
         request = (f"POST /v1.52/containers/{path} HTTP/1.1\r\nHost: localhost\r\n"
@@ -68,7 +68,10 @@ def exercise(connect, root, mixed, expected, reset=False, scheduled=False):
         if network:
             mounts.append(dict(Type="volume", Source="wick-build", Target="/cache"))
         host = dict(AutoRemove=True, NetworkMode="wick-local" if network else "none", Mounts=mounts)
-        create = post("create", json.dumps(dict(Image="wick-fixture:latest", HostConfig=host)).encode())
+        config = dict(Image="wick-fixture:latest", HostConfig=host)
+        if stalled and i in (1, 4):
+            config["Cmd"] = ["silent" if i == 1 else "pause_err"]
+        create = post("create", json.dumps(config).encode())
         headers(create, 201)
         name = json.loads(body(create))["Id"]
         if name != f"{i:064d}":
@@ -166,7 +169,7 @@ def run(probe, root, seed, kernel, mixed, inherited, recovery=False, policy="cli
     count = 2 * (24 + 8 + 2) if scheduled else 72 + (12 if recovery else 0)
     with ExitStack() as stack:
         clients, servers = [], []
-        mode = policy
+        mode = "interruptible" if policy == "stalled" else policy
         if inherited:
             for _ in range(count):
                 client, server = socket.socketpair()
@@ -205,7 +208,8 @@ def run(probe, root, seed, kernel, mixed, inherited, recovery=False, policy="cli
                     client.settimeout(10)
                     return client
 
-                trials.append(exercise(connect, root, mixed, expected, boot < 0, scheduled))
+                trials.append(exercise(connect, root, mixed, expected, boot < 0,
+                                       scheduled, policy == "stalled"))
             if child.wait(timeout=15) or clients:
                 raise RuntimeError("unclean client shutdown")
         except BaseException:

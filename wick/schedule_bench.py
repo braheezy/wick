@@ -20,6 +20,10 @@ def scheduled(probe, root, seed, kernel, mixed, pairs, policy):
         raise RuntimeError("expected two clean shutdowns")
     for boot, (samples, dual) in enumerate(trials):
         log = logs[boot]
+        if policy == "stalled":
+            parked = set(re.findall(r"park id=(\d+) bytes=(\d+)\n", log))
+            if not {("2", "0"), ("5", "4233")} <= parked:
+                raise RuntimeError(f"missing stalled victims: {parked}")
         [(polls, poll, drain, handoff, snapshot, cpu)] = re.findall(
             r"schedule polls=(\d+) poll_ns=(\d+) drain_ns=(\d+) handoff_ns=(\d+) "
             r"snapshot_ns=(\d+) cpu_ns=(\d+)", log)
@@ -39,7 +43,7 @@ def main(probe, seed, mode, workload, rounds, kernel):
     if not 1 <= rounds <= 64:
         raise ValueError("expected 1 to 64 rounds")
     pairs, mixed = mode == "connected", workload == "mixed"
-    policies = ("poll-all", "narrow", "bounded", "connected" if pairs else "clients")
+    policies = ("bounded", "interruptible", "stalled", "connected" if pairs else "clients")
     results = {policy: [] for policy in policies}
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()

@@ -303,6 +303,8 @@ The [6f mixed workload](PLAN.md#6f-run-mixed-workloads-under-the-persistent-wick
 
 The [6g readiness policy](PLAN.md#6g-recover-scheduled-throughput-while-keeping-cancellation-responsive) keeps 16 KiB grants when two jobs run. A lone producer can use the ring's four slots together. One generation owns the remaining 48 KiB of host storage until delivery or exit. A second job can start and make progress during that interval. Attach sockets request space for one framed burst. While both readers drain, Wick can skip at most three readiness scans and checks elapsed time at each publication. A partial write, detached reader, blocked peer or full burst forces a scan. These bounds apply between guest publications. They do not impose a wall-clock deadline on guest execution.
 
+The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-guest-producer) negotiates cooperative grants with Wick v3 `Q`. PID 1 can pause a stalled transfer and return the console to Wick without publishing any slots. The host validates the generation, sequence and partial byte count before servicing clients. Only a complete publication permits a snapshot. PID 1 retains the unfinished record and the scheduler retains the original grant width. The peer can use its own slots independently. A kill takes priority over resumption and releases the slot only after guest exit. This keeps HTTP ownership on the existing worker and avoids adding a cancellation thread per job.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

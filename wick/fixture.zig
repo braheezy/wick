@@ -19,13 +19,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             }
             if (std.mem.eql(u8, arg, "PAUSE_OUT")) return pauseRecord(false);
             if (std.mem.eql(u8, arg, "PAUSE_ERR")) return pauseRecord(true);
-            if (std.mem.eql(u8, arg, "BINARY")) return produce(false, null);
+            if (std.mem.eql(u8, arg, "DELAYED")) return produce(true, null, true);
+            if (std.mem.eql(u8, arg, "BINARY")) return produce(false, null, false);
             const writer = std.mem.eql(u8, arg, "CACHE");
             if (writer or std.mem.eql(u8, arg, "TAIL")) {
                 if (@import("options").network) @import("network.zig").isolated() catch return 118;
-                if (!writer) return produce(true, null);
+                if (!writer) return produce(true, null, false);
                 var progress = CacheProgress{ .io = io, .stage_partial = true };
-                return produce(true, &progress);
+                return produce(true, &progress, false);
             }
         }
         if (argument) |arg| hold = std.mem.eql(u8, arg, "HOLD");
@@ -93,7 +94,7 @@ const CacheProgress = struct {
     elapsed: u64 = 0,
 };
 
-fn produce(tail: bool, progress: ?*CacheProgress) u8 {
+fn produce(tail: bool, progress: ?*CacheProgress, delayed: bool) u8 {
     const binary = @import("binary.zig");
     var bytes: [binary.record]u8 = undefined;
     for (0..binary.batches * 4) |index| {
@@ -112,7 +113,12 @@ fn produce(tail: bool, progress: ?*CacheProgress) u8 {
         }
         binary.fill(&bytes, @intCast(index));
         const fd: i32 = if (index % 2 == 0) 1 else 2;
-        if (linux.write(fd, &bytes, bytes.len) != bytes.len) return 126;
+        if (delayed and index == 1) {
+            if (linux.write(fd, &bytes, binary.tail) != binary.tail) return 126;
+            if (linux.nanosleep(&.{ .sec = 0, .nsec = 20_000_000 }, null) != 0) return 118;
+            const rest = bytes[binary.tail..];
+            if (linux.write(fd, rest, rest.len) != rest.len) return 126;
+        } else if (linux.write(fd, &bytes, bytes.len) != bytes.len) return 126;
     }
     if (tail) {
         binary.fill(&bytes, binary.batches * 4);
@@ -130,7 +136,7 @@ fn mixed(io: std.Io, tail: bool) !u8 {
     const thread = try std.Thread.spawn(.{}, @import("network.zig").Trial.worker, .{&trial});
     var progress = CacheProgress{ .io = io };
     const before = trial.completed.load(.monotonic);
-    const code = produce(tail, &progress);
+    const code = produce(tail, &progress, false);
     const overlap = trial.completed.load(.monotonic) - before;
     thread.join();
     if (code != 7) return code;

@@ -408,7 +408,8 @@ fn advance(
             });
             return .{ .op = .done, .id = 0 };
         },
-        .probe, .offer, .done => return error.UnexpectedEvent,
+        .probe, .offer, .done, .cooperative => return error.UnexpectedEvent,
+        .pause_out, .pause_err, .delayed => return error.UnexpectedEvent,
     }
 }
 

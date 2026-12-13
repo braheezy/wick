@@ -441,7 +441,7 @@ pub fn build(b: *std.Build) void {
     const schedule = b.step("schedule-test", "Drive independent jobs in a warm Wick guest");
     const pairs = b.option(bool, "socket-pairs", "Supply preconnected Unix clients") orelse false;
     if (seed != null and root == null and tree and replay and !wick and !balloon and
-        !watch and !parallel and !intermittent and !recovery and !fail_start)
+        !watch and !parallel and !intermittent and !fail_start)
     {
         const schedule_run = b.addSystemCommand(&.{ "python3", "-B" });
         schedule_run.addFileArg(b.path("wick/schedule_test.py"));
@@ -449,6 +449,7 @@ pub fn build(b: *std.Build) void {
         schedule_run.addArg(seed.?);
         schedule_run.addArg(if (pairs) "connected" else "named");
         schedule_run.addArg(if (network) "mixed" else "source");
+        schedule_run.addArg(if (recovery) "reset" else "normal");
         schedule_run.addPassthruArgs();
         schedule_run.stdio = .inherit;
         schedule.dependOn(&schedule_run.step);
@@ -461,7 +462,9 @@ pub fn build(b: *std.Build) void {
         schedule_compare.addArg(b.fmt("{d}", .{rounds}));
         schedule_compare.addPassthruArgs();
         schedule_compare.stdio = .inherit;
-        schedule_timing.dependOn(&schedule_compare.step);
+        if (recovery) {
+            schedule_timing.dependOn(&b.addFail("Use schedule-test for active reset").step);
+        } else schedule_timing.dependOn(&schedule_compare.step);
     } else {
         const msg = "schedule-test needs wick-cache, wick-replay and tree without fs-root or balloon";
         schedule.dependOn(&b.addFail(msg).step);

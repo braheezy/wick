@@ -230,7 +230,13 @@ fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
     if (self.grant) |grant| {
         const wire = @import("binary.zig");
         const event = try wire.Event.decode(bulk.receiver.bytes[0..wire.header]);
-        if (bulk.pending.op == .probe) {
+        if (event.kind == .parked) {
+            // PID 1 keeps this grant. Never snapshot a partial record.
+            if (bulk.scheduler == null or event.id != grant.id or
+                event.value >> 16 != grant.first or
+                event.value & 0xffff >= grant.length * grant.count)
+                return error.BadCheckpoint;
+        } else if (bulk.pending.op == .probe) {
             if (event.kind != .progress or event.id != grant.id or
                 event.value != try wire.checkpoint(grant.id)) return error.BadCheckpoint;
             // Arrival is injected only after the guest reaches the selected
@@ -569,4 +575,48 @@ test "shutdown interrupts a partial kill before joining the request reader" {
     }
     try std.testing.expect(session.timer == null and session.timer_at == null);
     try std.testing.expect(inputs.next == 1 and bulk.kill_fd == -1);
+}
+
+test "parked control validates the grant before any snapshot" {
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    const wire = @import("binary.zig");
+    var scheduler = Server.Scheduler{};
+    defer scheduler.deinit();
+    var server = Server{ .listener = -1 };
+    var bulk = Server.Bulk{
+        .port = .ring,
+        .scheduler = &scheduler,
+        .pending = .{ .op = .tail, .id = 9 },
+    };
+    var session = Session{
+        .io = std.testing.io,
+        .server = &server,
+        .context = &server,
+        .wake = Wake.notify,
+        .phase = .running,
+        .bulk = &bulk,
+        .grant = try Server.ring.Grant.init(bulk.pending, wire.batches),
+    };
+    var header: [wire.header]u8 = undefined;
+    const first = wire.batches << 16;
+    for ([_]wire.Event{
+        .{ .kind = .parked, .id = 7, .value = first },
+        .{ .kind = .parked, .id = 9, .value = first - 65536 },
+        .{ .kind = .parked, .id = 9, .value = first + wire.tail },
+    }) |invalid| {
+        invalid.encode(&header);
+        try std.testing.expectError(error.BadCheckpoint, consumeControl(&session, &header));
+        try std.testing.expect(session.grant != null and !session.submit.isSet());
+        bulk.receiver.used = 0;
+    }
+    const valid = wire.Event{ .kind = .parked, .id = 9, .value = first + wire.tail - 1 };
+    valid.encode(&header);
+    try consumeControl(&session, header[0..5]);
+    try consumeControl(&session, header[5..]);
+    try std.testing.expect(session.grant == null and session.submit.isSet());
+    try std.testing.expectEqual(0, bulk.snapshot_ns);
+    session.revoke();
+    try std.testing.expectError(error.ControlBusy, consumeControl(&session, &header));
 }

@@ -13,6 +13,8 @@ pub const maximum = header + depth * batch;
 pub const Port = enum { shared, separate, coalesced, ring };
 
 comptime {
+    std.debug.assert(depth * batch <= 1 << 16);
+    std.debug.assert(batches < 1 << 16);
     std.debug.assert(maximum <= std.math.maxInt(u32));
     std.debug.assert(batch % record == 0);
     std.debug.assert(header == 4 * @sizeOf(u32));
@@ -23,6 +25,10 @@ pub const Command = struct {
         shared = 'M',
         ring = 'R',
         offer = 'N',
+        cooperative = 'Q',
+        pause_out = 'O',
+        pause_err = 'E',
+        delayed = 'Y',
         coalesced = 'C',
         separate = 'S',
         start = 'H',
@@ -76,6 +82,9 @@ pub const Event = struct {
         progress = 8,
         // High byte is wait status, low 24 bits count unpublished bytes.
         preempted = 9,
+        // No publication. Upper 16 bits identify the first sequence,
+        // lower 16 count bytes held privately by PID 1.
+        parked = 10,
     },
     id: u32,
     value: u32,

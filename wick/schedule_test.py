@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import socket
 import subprocess
 import sys
@@ -16,7 +17,7 @@ from cache_bench import seed_hash, source_state
 from client_bench import body, expected_stream, headers, receive
 
 
-def exercise(connect, root, path, mixed):
+def exercise(connect, root, path, mixed, recovery, reset=False):
     expected = expected_stream()
 
     def request(route, method="POST", payload=b""):
@@ -27,12 +28,15 @@ def exercise(connect, root, path, mixed):
         conn.sendall(wire + payload)
         return conn
 
-    def create(full=False, cache=False, network=False, invalid=False):
+    def create(full=False, cache=False, network=False, invalid=False, fixture=None):
         mount = dict(Type="bind", Source=str(root), Target="/src", ReadOnly=True)
         host = dict(NetworkMode="wick-local" if network else "none", Mounts=[mount])
         if cache:
             host["Mounts"].append(dict(Type="volume", Source="wick-build", Target="/cache"))
-        data = json.dumps(dict(Image="wick-fixture:latest", HostConfig=host)).encode()
+        config = dict(Image="wick-fixture:latest", HostConfig=host)
+        if fixture:
+            config["Cmd"] = [fixture]
+        data = json.dumps(config).encode()
         conn = request("containers/create", payload=data)
         if invalid:
             return headers(conn, 400)
@@ -60,7 +64,20 @@ def exercise(connect, root, path, mixed):
         if output != expected or stream.recv(1):
             raise RuntimeError("bad multiplexed output")
 
+    if reset:
+        victim = create(fixture="pause_err")
+        stream = attach(victim)
+        waiter = wait(victim)
+        headers(request(victim + "/start"), 204)
+        time.sleep(0.02)
+        kill = request(victim + "/kill")
+        if kill.recv(1) or waiter.recv(1) or stream.recv(1):
+            raise RuntimeError("reset acknowledged cancellation or exposed partial bytes")
+        return
+
     create(network=True, invalid=True, cache=not mixed)
+    create(fixture="unsupported", invalid=True)
+    create(fixture="silent", cache=True, invalid=True)
     if mixed:
         writer = create(cache=True)
         retry = create(cache=True, network=True)
@@ -153,15 +170,44 @@ def exercise(connect, root, path, mixed):
     status(wait(fourth), 7)
     headers(request(fourth + "/kill"), 409)
     headers(request(fourth, "DELETE"), 204)
-    # Shutdown while two attach sockets are unread and a header is partial.
-    a, b = create(), create()
+    # Interrupt grants on recycled slots. Keep one withheld while another
+    # producer resumes in the middle of a stderr record and drains exactly.
+    stale = fourth
+    for fixture in ("silent", "pause_out", "pause_err"):
+        victim = create(fixture=fixture)
+        blocked = attach(victim)
+        waiter = wait(victim)
+        headers(request(victim + "/start"), 204)
+        if fixture == "silent":
+            healthy = create(fixture="delayed")
+            reader = attach(healthy)
+            headers(request(healthy + "/start"), 204)
+            verify(reader)
+            status(wait(healthy), 7)
+            headers(request(healthy, "DELETE"), 204)
+        time.sleep(0.01)
+        headers(request(stale + "/kill"), 404)
+        began = time.monotonic_ns()
+        kills = [request(victim + "/kill") for _ in range(2)]
+        status(waiter, 137)
+        headers(kills[0], 204)
+        elapsed_us = (time.monotonic_ns() - began) / 1000
+        headers(kills[1], 409)
+        if blocked.recv(1):
+            raise RuntimeError("incomplete record published")
+        headers(request(victim, "DELETE"), 204)
+        print(f"{fixture} cancelled in {elapsed_us:.1f} us")
+        stale = victim
+
+    # Recovery also exercises shutdown with one parked and one full stream.
+    a, b = create(), create(fixture="pause_out" if recovery else None)
     pending = connect()
     pending.sendall(b"POST /")
     streams = [attach(a), attach(b)]
     waits = [wait(b), wait(a)]
     for name in (a, b):
         headers(request(name + "/start"), 204)
-    for stream in streams:
+    for stream in streams[:1 if recovery else 2]:
         if not stream.recv(1, socket.MSG_PEEK):
             raise RuntimeError("missing attach data")
     time.sleep(0.02)
@@ -169,12 +215,15 @@ def exercise(connect, root, path, mixed):
     headers(request("wick/shutdown"), 204)
     for conn in waits:
         status(conn, 137)
+    if recovery and streams[1].recv(1):
+        raise RuntimeError("shutdown exposed a partial record")
     for stream in streams:
         stream.close()
     return (time.monotonic_ns() - began) / 1e6
 
 
-def main(probe, seed, mode, workload, kernel):
+def main(probe, seed, mode, workload, trial, kernel):
+    recovery = trial == "reset"
     mixed = workload == "mixed"
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory())).resolve()
@@ -185,7 +234,7 @@ def main(probe, seed, mode, workload, kernel):
         clients, servers = [], []
         arg = "scheduled"
         if mode == "connected":
-            for _ in range(64):
+            for _ in range(96):
                 left, right = socket.socketpair()
                 clients.append(stack.enter_context(left))
                 servers.append(stack.enter_context(right))
@@ -225,19 +274,31 @@ def main(probe, seed, mode, workload, kernel):
                 conn.settimeout(10)
                 return conn
 
-            shutdown_ms = exercise(connect, root, path, mixed)
+            if recovery:
+                exercise(connect, root, path, mixed, recovery, reset=True)
+                path = paths.get(timeout=10) if mode == "named" else None
+            shutdown_ms = exercise(connect, root, path, mixed, recovery)
             if proc.wait(timeout=10):
                 raise RuntimeError("probe failure")
             reader.join()
-            if "".join(logs).count("VM resources released") != 1:
+            log = "".join(logs)
+            if recovery:
+                initial, log = log.split("Wick active control reset verified", 1)
+                if "park id=2 bytes=4233" not in initial:
+                    raise RuntimeError("reset missed the stalled stderr grant")
+            parked = set(re.findall(r"park id=(\d+) bytes=(\d+)\n", log))
+            # Both the resumed and cancelled stderr generations must park.
+            for size, minimum in (("0", 1), ("137", 1), ("4233", 2)):
+                if sum(count == size for _, count in parked) < minimum:
+                    raise RuntimeError(f"missing stalled transfer at {size} bytes")
+            if log.count("VM resources released") != 1:
                 raise RuntimeError("expected one clean shutdown")
             if mixed:
-                log = "".join(logs)
                 if log.count("hits=16 cache_ns=") != 2 or "net udp=2048 " not in log:
                     raise RuntimeError("expected two warm cache trials and 2048 UDP replies")
             if before != (source_state(root), seed_hash(seed)):
                 raise RuntimeError("fixture modified")
-            print(f"scheduled {mode}, {9 if mixed else 6} jobs, one guest, verified stream and exits, "
+            print(f"scheduled {mode}, {13 if mixed else 10} jobs, verified streams and exits, "
                   f"shutdown {shutdown_ms:.3f} ms")
         except BaseException:
             proc.kill()
