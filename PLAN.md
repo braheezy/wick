@@ -993,3 +993,44 @@ Default to the bounded 2,048 polls after every request for `-Dwick-intermittent=
 ### 6m. Avoid full source rereads for a single edit
 
 Prototype a bounded change journal for the controlled edit fixture. Stage a guest-local copy from the confined read-only export, transfer only changed inputs on warm cycles and invalidate downstream package keys. Compare against direct VirtioFS and local controls, accounting for initial sync, resident memory, transferred bytes, idle and active CPU, median and tail latency. Detect missing or out-of-order generations, directory replacement and journal overflow. Rescan before acknowledging a build when completeness is uncertain. Verify every result against a clean rebuild, including a change during sync and teardown with work pending. Keep the explicit fixture journal separate from any future macOS watcher guarantee.
+
+**Implemented in the 6l fixture.** Use the same `incremental-bench` command. Each guest rotates three builds after each of the sixteen edit handshakes. Direct VirtioFS and the independent guest-local tree keep the 6l content scan. The third build synchronizes a private initramfs directory and tracks which packages need new content keys. Timing includes synchronization and foreground build work. The 50 ms idle intervals and clean rebuild checks follow the same boundaries as 6l. Host editing and journal publication precede the handshake.
+
+**Fixture journal v1.** One cooperating writer atomically replaces `.journal` with a busy record before editing, then publishes one stable batch and signals the guest. The fixed 26 bytes contain a little-endian u32 head generation, u8 state, u8 count and four slots of little-endian u32 generation and u8 file ID. State 0 permits deltas, 1 indicates an active writer, 2 reports a directory replacement and 3 reports overflow. File IDs select one of the 104 known inputs. No path is supplied by the journal. The export retains its pinned root, read-only permissions and confined opens.
+
+The guest accepts only a contiguous sequence following the last successful generation and coalesces duplicate file IDs. It rereads the journal after copying. A changed snapshot forces a full pass. Busy or racing writers have an eight-attempt budget. An unreadable journal, wrong input length or exhausted budget fails the run. The mirror has one owner and readers start only after synchronization. Cancellation invalidates the generation and the next attempt must copy all files. The guest tracks manifest edges and rehashes a package if its own files changed or its parent's key changed. A leaf edit reads just its manifest and twelve parts locally. The root still invalidates all eight packages.
+
+**Correctness.** After each timed trio the guest compares every key and output table to a clean build from the independent local tree. Each boot then forces a skipped generation, reversed batch, directory replacement and five edits overflowing four slots. Each must copy all 104 inputs. A second edit replaces the just-copied file during synchronization and adds a change in another package. That case must copy 105 inputs including the discarded first copy. All five recovery builds must agree with fresh direct builds. The last two-input sync is interrupted after one copy and the guest tears down without publishing it. Pure tests also cover restart after cancellation, duplicate and invalid IDs, stuck writers and dependency rewiring.
+
+**Limits.** Only the fixture writer knows all changes. The directory replacement signal is explicit. Unannounced host mutations and arbitrary new filenames are outside the protocol. The measurements do not establish macOS watcher completeness or a general bind mount implementation.
+
+**Apple Silicon ReleaseSafe results.** Six rounds per policy. The staging interval covers creation of the eight package directories, 77,704 input bytes and two 26-byte journal reads after the direct control has warmed the filesystem. VM residency is the change in resident pages of the guest RAM mapping sampled with `mincore` at serial boundaries. This coarse measure includes unrelated guest activity and excludes other host process memory.
+
+| Worker | Stage ms | Stage CPU ms | Requests | Median resident change KiB |
+| --- | ---: | ---: | ---: | ---: |
+| Parked | 15.51 | 21.87 | 852.5 | 104 |
+| Continuous | 11.25 | 24.64 | 850 | 112 |
+| Burst | 12.09 | 25.80 | 850.5 | 112 |
+
+Warm results below use the 6l continuous policy for both shared paths. The driver also prints parked and burst results. Each shared row has 24 samples and local rows pool 72. CPU and request counts are medians. Transferred bytes count the source payload and both journal reads for the mirror, including any competing reader's shared payload for direct runs. They exclude protocol framing and the edit handshake. The competing reader works entirely on the synchronized tree in the mirror arm.
+
+| Edit | Path | Median ms | P95 ms | Active CPU ms | Idle CPU ms | Requests | Transferred bytes |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Leaf | Local | 0.539 | 1.585 | 0.584 | 0.123 | 0 | 0 |
+| Leaf | Direct | 10.917 | 22.576 | 18.682 | 0.216 | 837 | 77,704 |
+| Leaf | Mirror | 0.469 | 1.110 | 0.757 | 0.202 | 20 | 180 |
+| Root | Local | 0.674 | 1.937 | 0.720 | 0.147 | 0 | 0 |
+| Root | Direct | 11.376 | 30.067 | 19.122 | 0.213 | 837 | 77,704 |
+| Root | Mirror | 1.030 | 2.927 | 1.323 | 0.219 | 20 | 180 |
+| Competing | Local | 0.856 | 4.517 | 1.599 | 0.182 | 0 | 0 |
+| Competing | Direct | 16.738 | 37.239 | 29.894 | 0.201 | 1415 | 155,408 |
+| Competing | Mirror | 1.247 | 4.212 | 2.246 | 0.168 | 21 | 180 |
+| Large | Local | 0.662 | 1.419 | 0.708 | 0.125 | 0 | 0 |
+| Large | Direct | 11.129 | 28.831 | 18.992 | 0.218 | 837 | 77,704 |
+| Large | Mirror | 0.763 | 2.361 | 1.091 | 0.203 | 20 | 65,588 |
+
+**Decision.** Keep the mirror as an experimental build path. A warm leaf dropped from 837 to 20 submissions with the continuous policy. Its median was slightly below the local control because the mirror also skipped seven clean packages while the control scanned them all. This measures the combined synchronization and invalidation strategy. The stage cost alone exceeds one direct leaf build. Keep direct mounts available for one-shot reads and workloads without a reliable change boundary. No real compiler, editor notification latency or general-purpose mount behavior has been measured.
+
+### 6n. Validate host change discovery with independent writers
+
+Replace the benchmark writer's explicit change list with a host-side detector for a disposable export. Give an independent editor no knowledge of the journal. Compare a bounded scan with macOS change notifications plus reconciliation, including elapsed time from editor completion to verified build. Exercise same-size edits with restored timestamps, atomic saves, renamed directories, coalesced events, dropped history, root replacement and edits during initial staging. Require conservative recovery when a complete generation cannot be established. Keep watcher ownership, cancellation and overflow explicit. Report detection delay, warm build latency, first sync cost, memory and active and idle CPU alongside the explicit journal control. Preserve read-only confinement and direct mount semantics.

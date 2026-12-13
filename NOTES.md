@@ -313,6 +313,8 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Intermittent builds](PLAN.md#6l-compare-realistic-edit-and-build-cycles-against-a-guest-local-tree) favor bounded polling after every request for the measured Wick configuration. On two six-round runs this reduced p95 relative to parking and lookup bursts at the cost of higher active CPU than parking. A one-file change still read all 104 inputs and took roughly 22 times as long as a guest-local rebuild on the synthetic leaf workload. The next experiment should reduce crossings per edit while retaining a verified fallback for missed changes.
 
+[Journal-driven builds](PLAN.md#6m-avoid-full-source-rereads-for-a-single-edit) prototype a guest-local mirror for repeated builds on a fixed tree. A cooperating host writer reports complete generations. The guest copies changed inputs, checks the generation again, then updates the dependency graph. Gaps, overflow, directory changes or concurrent publication force a full scan. With continuous polling a 128-byte leaf edit transferred 180 bytes including journal records and took 0.47 ms versus 10.92 ms for a direct full scan. Initial staging took 11.25 ms. The experiment combines fewer crossings with skipping clean packages. It leaves regular bind mounts unchanged. Independent host writers still need a measured change-discovery mechanism with a reliable reconciliation boundary.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

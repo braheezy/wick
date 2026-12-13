@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 from statistics import median
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -34,19 +36,65 @@ def populate(root):
     (root / ".step").write_bytes(bytes(1))
 
 
-def edit(root, step, marker):
-    if not 1 <= step <= 16:
-        raise ValueError("invalid edit sequence")
-    group, index = ((6, 0), (0, 0), (0, 0), (7, 11))[(step - 1) % 4]
-    target = root / f"pkg{group}/part{index}"
-    tmp = target.with_suffix(".tmp")
-    tmp.write_bytes(part(group, index, step))
-    tmp.replace(target)
-    if os.pwrite(marker.fileno(), bytes([step]), 0) != 1:
-        raise RuntimeError("short marker write")
+class Journal:
+    """Fixture v1. Publish busy before touching sources, then one stable batch."""
+
+    def __init__(self, root):
+        self.root = root
+        self.head = 0
+        self.publish(0, [])
+
+    def publish(self, state, records):
+        if len(records) > 4:
+            raise ValueError("oversized journal")
+        data = struct.pack("<IBB", self.head, state, len(records))
+        data += b"".join(struct.pack("<IB", generation, file) for generation, file in records)
+        tmp = self.root / ".pending"
+        tmp.write_bytes(data.ljust(26, bytes(1)))
+        tmp.replace(self.root / ".journal")
+
+    def edit(self, step, marker):
+        if not 1 <= step <= 23:
+            raise ValueError("invalid edit sequence")
+        self.publish(1, [])
+        state = 0
+        edits = [((6, 0), (0, 0), (0, 0), (7, 11))[(step - 1) % 4]]
+        if step == 17:
+            self.head += 1  # Drop a generation.
+        elif step in (18, 22, 23):
+            edits = [(6, 0), (1, 1)]
+        elif step == 19:
+            package = self.root / "pkg2"
+            replacement = self.root / "new"
+            shutil.copytree(package, replacement)
+            (replacement / "part2").write_bytes(part(2, 2, step))
+            package.rename(self.root / "old")
+            replacement.rename(package)
+            state = 2
+            edits = []
+            self.head += 1
+        elif step == 20:
+            edits = [(group, 1) for group in range(5)]
+        records = []
+        for group, index in edits:
+            target = self.root / f"pkg{group}/part{index}"
+            tmp = target.with_suffix(".tmp")
+            tmp.write_bytes(part(group, index, step))
+            tmp.replace(target)
+            self.head += 1
+            records.append((self.head, group * 13 + index))
+        if len(records) > 4:
+            state, records = 3, records[-4:]
+        if step == 18:
+            records.reverse()
+        self.publish(state, records)
+        if os.pwrite(marker.fileno(), bytes([step]), 0) != 1:
+            raise RuntimeError("short marker write")
 
 
-def collect(proc, root, marker):
+def collect(proc, journal, marker):
+    resident = []
+    staging = None
     history = deque(maxlen=20)
     rows = {}
     step = 0
@@ -59,6 +107,8 @@ def collect(proc, root, marker):
             history.append(line)
             if "Kernel panic" in line:
                 raise RuntimeError("guest panic")
+            if "mirror_resident=" in line:
+                resident.append(int(line.split("mirror_resident=")[1]))
             if "VM resources released" in line:
                 released = True
             if "visibility lookup=" in line or "cycle submissions=" in line:
@@ -75,7 +125,14 @@ def collect(proc, root, marker):
                 raise RuntimeError("missing CPU sample")
             if event == "edit":
                 step += 1
-                edit(root, step, marker)
+                journal.edit(step, marker)
+            elif event == "staging":
+                staging = cpu
+            elif event.startswith("staged "):
+                counters.update(stage_ms=int(event.split()[1]) / 1e6,
+                                stage_cpu_ms=(cpu[0] - staging[0]) / 1e6,
+                                stage_requests=cpu[2] - staging[2],
+                                resident_delta=resident[1] - resident[0])
             elif event == "verified":
                 verified = True
             elif event in ("begin", "idle", "end"):
@@ -84,15 +141,25 @@ def collect(proc, root, marker):
                 phase.append(cpu)
             else:
                 result = re.fullmatch(
-                    r"result (local|shared) (\d+) ns=(\d+) files=(\d+) bytes=(\d+) rebuilt=(\d+)",
+                    r"result (local|shared|mirror) (\d+) ns=(\d+) files=(\d+) bytes=(\d+) "
+                    r"rebuilt=(\d+) sync=(\d+) records=(\d+)",
                     event)
                 if not result or int(result[2]) != step:
                     raise RuntimeError("unexpected build report")
                 key = (result[1], step)
                 readers = 2 if step % 4 == 3 else 1
-                expected = (104, INPUT_BYTES, 8 if step % 4 in (2, 3) else 1)
+                mirrored = result[1] == "mirror"
+                changed = 65536 if step % 4 == 0 else 128
+                rebuilt = 8 if step % 4 in (2, 3) else 1
+                files, size = 104, INPUT_BYTES
+                if mirrored and rebuilt == 1:
+                    files, size = 13, 1 + 11 * 128 + changed
+                expected = (files, size, rebuilt, changed if mirrored else 0, 2 if mirrored else 0)
                 if key in rows or tuple(map(int, result.groups()[3:])) != expected:
-                    raise RuntimeError("incorrect incremental work")
+                    raise RuntimeError(f"incorrect incremental work {event}")
+                transferred = changed + 52 if mirrored else 0
+                if result[1] == "shared":
+                    transferred = INPUT_BYTES * readers
                 (begin, _, first), (idle, start_ns, last), (end, end_ns, _) = phase
                 if end_ns - start_ns < 49_000_000:
                     raise RuntimeError("short idle interval")
@@ -101,12 +168,14 @@ def collect(proc, root, marker):
                 if not begin <= idle <= end:
                     raise RuntimeError("invalid CPU samples")
                 rows[key] = dict(ms=int(result[3]) / 1e6, active_ms=(idle - begin) / 1e6,
-                                 idle_ms=(end - idle) / 1e6, requests=last - first, files=104 * readers,
-                                 bytes=INPUT_BYTES * readers)
+                                 idle_ms=(end - idle) / 1e6, requests=last - first, files=files + 104 * (readers - 1),
+                                 bytes=size + INPUT_BYTES * (readers - 1), transferred=transferred)
                 phase.clear()
             cpu = None
-        if proc.wait() or not verified or not released or step != 16 or len(rows) != 32:
+        if proc.wait() or not verified or not released or step != 23 or len(rows) != 48:
             raise RuntimeError("incomplete benchmark")
+        if len(resident) != 2 or "stage_ms" not in counters:
+            raise RuntimeError("missing stage samples")
         if not counters.get("submissions") or not counters.get("read"):
             raise RuntimeError("missing filesystem counters")
         return rows, counters
@@ -121,13 +190,14 @@ def run(probe, image, mode):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         populate(root)
+        journal = Journal(root)
         args = [probe, root, image, MODES[mode], "0"]
         with (root / ".step").open("r+b") as marker, subprocess.Popen(
                 args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
             deadline = threading.Timer(40, proc.kill)
             deadline.start()
             try:
-                return collect(proc, root, marker)
+                return collect(proc, journal, marker)
             finally:
                 deadline.cancel()
                 deadline.join()
@@ -145,7 +215,7 @@ def main(probe, rounds, image):
             rows, counters = run(probe, image, mode)
             print(json.dumps(dict(round=n, mode=mode, **counters)), flush=True)
             for (mount, step), row in rows.items():
-                policy = "local" if mount == "local" else mode
+                policy = mode if mount == "shared" else ("local" if mount == "local" else "mirror-" + mode)
                 samples[policy, CASES[(step - 1) % 4]].append(row)
     for (mode, case), rows in sorted(samples.items()):
         latency = sorted(r["ms"] for r in rows)

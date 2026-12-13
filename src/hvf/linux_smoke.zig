@@ -692,6 +692,9 @@ const Console = struct {
             }
             if (byte == '\r' and self.line_len < self.line.len) return;
             if (@import("options").incremental and std.mem.indexOf(u8, line, "cycle ") != null) {
+                if (std.mem.indexOf(u8, line, "cycle stag") != null) {
+                    std.log.info("mirror_resident={d}", .{try self.vm.residentBytes()});
+                }
                 const cpu = std.Io.Clock.cpu_process.now(io);
                 const now = std.Io.Clock.awake.now(io);
                 std.log.info("cycle_cpu_ns={d} wall_ns={d} requests={d}", .{
