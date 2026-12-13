@@ -1267,6 +1267,71 @@ test "fresh directory lookup after replacement cannot reopen the displaced direc
     try share.testRead(updated, "new");
 }
 
+// Scale-only build pipe. One subscription, scoped to the active build
+// generation. ID = (generation - 1) * 3 + zero-based attempt.
+pub const Publication = struct {
+    pub const arm = 64;
+    pub const complete = 160;
+    pub const count = 60;
+    pub const cancel = 252;
+    pub const timeout = 253;
+
+    pub fn isCompletion(byte: u8) bool {
+        return byte >= complete and byte < complete + count;
+    }
+
+    fn isArm(byte: u8) bool {
+        return byte >= arm and byte < arm + count;
+    }
+
+    armed: ?u8 = null,
+    retired: ?u8 = null,
+    deadline: u64 = 0,
+    ignored: u8 = 0,
+
+    // Owned solely by the pipe reader. The vCPU sees only the winning
+    // completion or timeout via the existing one-slot mailbox.
+    pub fn signal(self: *Publication, byte: u8, step: u8, now: u64) !?u8 {
+        if (byte == cancel) {
+            // The sole pipe writer cancels its currently armed wait. A
+            // cancellation crossing the timeout must not enqueue a second reply.
+            self.retired = self.armed orelse return null;
+            self.armed = null;
+            return cancel;
+        }
+        if (isArm(byte)) {
+            const id = byte - arm;
+            if (step != id / 3 + 1 or self.armed != null) return error.BadArm;
+            if (self.retired) |last| {
+                if (id <= last) return error.BadArm;
+            }
+            self.armed = id;
+            self.deadline = now +| 100 * std.time.ns_per_ms;
+            return null;
+        }
+        if (isCompletion(byte)) {
+            const id = byte - complete;
+            if (self.armed != id) {
+                if (self.ignored == 32) return error.TooManySignals;
+                self.ignored += 1;
+                return self.expire(now);
+            }
+            self.armed = null;
+            self.retired = id;
+            return if (now >= self.deadline) timeout else byte;
+        }
+        if (self.armed != null) return error.PendingPublication;
+        return byte;
+    }
+
+    pub fn expire(self: *Publication, now: u64) ?u8 {
+        if (self.armed == null or now < self.deadline) return null;
+        self.retired = self.armed;
+        self.armed = null;
+        return timeout;
+    }
+};
+
 // Scale fixture only. macOS 27.2 SDK poll.h and unistd.h. The worker
 // borrows a single-reader pipe until joined. EOF cancels outstanding reads.
 pub fn awaitGeneration(fd: c_int, previous: u8, timeout_ms: c_int) !u8 {
@@ -1274,6 +1339,16 @@ pub fn awaitGeneration(fd: c_int, previous: u8, timeout_ms: c_int) !u8 {
 }
 
 pub fn awaitSignal(fd: c_int, previous: u8, timeout_ms: c_int, allow_cancel: bool) !u8 {
+    return awaitFixtureSignal(fd, previous, timeout_ms, allow_cancel, false);
+}
+
+pub fn awaitFixtureSignal(
+    fd: c_int,
+    previous: u8,
+    timeout_ms: c_int,
+    allow_cancel: bool,
+    build: bool,
+) !u8 {
     if (previous >= 23) return error.End;
     var event = sdk.struct_pollfd{ .fd = fd, .events = sdk.POLLIN };
     for (0..4) |_| {
@@ -1285,6 +1360,10 @@ pub fn awaitSignal(fd: c_int, previous: u8, timeout_ms: c_int, allow_cancel: boo
         if (count == 0) return error.Cancelled;
         if (count != 1) return error.Read;
         const byte = bytes[0];
+        // Scale build pipe only: arm and completion for 20 edits x 3 attempts.
+        if (build and (Publication.isArm(byte) or Publication.isCompletion(byte) or
+            byte == Publication.cancel))
+            return byte;
         if (allow_cancel and previous >= 1 and previous <= 20 and byte == previous + 128) return byte;
         if (byte == previous and previous != 0) continue;
         if (byte != previous + 1) return error.OutOfOrder;
@@ -1322,4 +1401,43 @@ test "cancellation tags require the active edit and explicit stream mode" {
     try std.testing.expectEqual(130, try awaitSignal(fds[0], 2, 0, true));
     try std.testing.expectError(error.OutOfOrder, awaitSignal(fds[0], 2, 0, true));
     try std.testing.expectError(error.OutOfOrder, awaitSignal(fds[0], 21, 0, true));
+}
+
+test "publication tags bind to a single generation and attempt" {
+    var pub_state = Publication{};
+    try std.testing.expectError(error.BadArm, pub_state.signal(67, 1, 0));
+    try std.testing.expectEqual(null, try pub_state.signal(67, 2, 0));
+    try std.testing.expectError(error.BadArm, pub_state.signal(68, 2, 1));
+    try std.testing.expectEqual(null, try pub_state.signal(162, 2, 2));
+    try std.testing.expectEqual(163, (try pub_state.signal(163, 2, 3)).?);
+    try std.testing.expectEqual(null, try pub_state.signal(163, 2, 4));
+    try std.testing.expectError(error.BadArm, pub_state.signal(67, 2, 5));
+    try std.testing.expectEqual(null, try pub_state.signal(68, 2, 6));
+    try std.testing.expectEqual(null, try pub_state.signal(163, 2, 7));
+    try std.testing.expectEqual(164, (try pub_state.signal(164, 2, 8)).?);
+}
+
+test "timeout retires the publication and late delivery cannot wake a retry" {
+    var state = Publication{};
+    _ = try state.signal(64, 1, 0);
+    try std.testing.expectError(error.PendingPublication, state.signal(2, 1, 1));
+    try std.testing.expectEqual(null, state.expire(state.deadline - 1));
+    try std.testing.expectEqual(253, state.expire(state.deadline).?);
+    try std.testing.expectEqual(null, state.expire(state.deadline));
+    _ = try state.signal(65, 1, state.deadline);
+    try std.testing.expectEqual(null, try state.signal(160, 1, state.deadline - 1));
+    try std.testing.expectEqual(253, (try state.signal(161, 1, state.deadline)).?);
+    for (1..32) |_| try std.testing.expectEqual(null, try state.signal(161, 1, state.deadline));
+    try std.testing.expectError(error.TooManySignals, state.signal(161, 1, state.deadline));
+}
+
+test "cancelling a publication retires its ID before the next wait" {
+    var state = Publication{};
+    _ = try state.signal(67, 2, 0);
+    try std.testing.expectEqual(Publication.cancel, (try state.signal(Publication.cancel, 2, 1)).?);
+    try std.testing.expectEqual(null, state.expire(state.deadline));
+    _ = try state.signal(68, 2, 2);
+    try std.testing.expectEqual(null, try state.signal(163, 2, 3));
+    try std.testing.expectEqual(164, (try state.signal(164, 2, 4)).?);
+    try std.testing.expectEqual(null, try state.signal(Publication.cancel, 2, 5));
 }

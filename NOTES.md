@@ -333,6 +333,8 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Bounded editor waits](PLAN.md#7k-measure-and-reduce-polling-during-retry-preparation) cut marker submissions by 72–76% during delayed edits, with roughly 57% less VM CPU in those waits. Verified latency increased under both delayed schedules. Keep parking experimental. These probes synchronize injected edits in the test harness. The remaining filesystem traffic barely changed.
 
+[Publication notifications](PLAN.md#7l-wake-retry-verification-on-publication) reduced marker submissions by 73–80% in the fixture while retaining independent version checks. Ordinary notifications needed one probe each. Delayed builds showed no consistent latency gain. Keep the wake path experimental and measure ordinary live-mount operations separately from synchronization in the test harness.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

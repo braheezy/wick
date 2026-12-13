@@ -832,6 +832,8 @@ const Console = struct {
                     self.line_len = 0;
                     return;
                 }
+                if (std.mem.indexOf(u8, line, "] cycle published probes=") != null)
+                    std.log.info("published_ns={d}", .{stamp});
                 if (std.mem.indexOf(u8, line, "] cycle awake") != null)
                     std.log.info("awake_ns={d}", .{stamp});
             }
@@ -865,6 +867,7 @@ fn deliverKill(devices: *Devices, tx: bool) !void {
 // Scale-only, single outstanding generation. The pipe reader borrows only
 // Vm.interrupt. Console buffers and interrupt levels stay on the owner.
 const Notifier = struct {
+    const Publication = Export.Publication;
     vm: *Vm,
     pending: std.atomic.Value(u8) = .init(0),
     stopping: std.atomic.Value(bool) = .init(false),
@@ -882,11 +885,16 @@ const Notifier = struct {
 
     fn listen(self: *Notifier) void {
         var last: u8 = 0;
+        var publication = Publication{};
         // The VM alarm bounds total lifetime. Short polls also bound join
         // when the run fails with the pipe writer still open.
         while (!self.stopping.load(.acquire)) {
-            const next = Export.awaitSignal(0, last, 25, self.preempt) catch |err| switch (err) {
-                error.Timeout => {
+            const raw = Export.awaitFixtureSignal(0, last, 25, self.preempt, self.build) catch |err| switch (err) {
+                error.Timeout => blk: {
+                    if (publication.armed != null) {
+                        const now = hvf.clock_gettime_nsec_np(hvf.CLOCK_UPTIME_RAW);
+                        break :blk publication.expire(now) orelse continue;
+                    }
                     // A producer that promised a complete frame may stop
                     // sending. Fail closed after one idle poll. Never treat
                     // the remaining binary bytes as a control line.
@@ -901,6 +909,11 @@ const Notifier = struct {
                 },
                 error.Cancelled => @as(u8, 255),
                 else => @as(u8, 254),
+            };
+            const next = if (raw >= Publication.timeout or !self.build) raw else blk: {
+                const now = hvf.clock_gettime_nsec_np(hvf.CLOCK_UPTIME_RAW);
+                const result = publication.signal(raw, last, now) catch break :blk @as(u8, 254);
+                break :blk result orelse continue;
             };
             if (next >= 129 and next <= 148) self.arrived.store(hvf.clock_gettime_nsec_np(hvf.CLOCK_UPTIME_RAW), .release);
             if (self.pending.cmpxchgStrong(0, next, .release, .monotonic) != null) {
@@ -918,6 +931,17 @@ const Notifier = struct {
         if (!self.opened or control.state != .waiting or control.length != 0 or self.pending.load(.acquire) == 0) return;
         const next = self.pending.swap(0, .acquire);
         if (next == 254) return error.NotificationFailure;
+        if (self.build and (next == Publication.timeout or next == Publication.cancel or
+            Publication.isCompletion(next)))
+        {
+            const tag: u8 = switch (next) {
+                Publication.timeout => '~',
+                Publication.cancel => '}',
+                else => '!' + (next - Publication.complete),
+            };
+            try control.respond(&.{ '1', ' ', 'P', ' ', '2', ' ', tag, '\n' });
+            return self.vm.setInterrupt(spi, control.transport.interruptAsserted());
+        }
         const code: u8 = if (next == 255) '!' else 'A' + next - 1;
         if (self.build) {
             var buffer: [32]u8 = undefined;

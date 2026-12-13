@@ -160,6 +160,7 @@ fn stable(start: u8, end: u8) bool {
 // No next-generation command is legal until this worker returns a report.
 const Wait = enum { spin, parked, cancel_test };
 const parked_limit = 128;
+pub const notify_hook = 4;
 pub const cancel_wait = '!';
 
 fn publicationReady(start: u8, seen: u8) !bool {
@@ -191,8 +192,8 @@ fn waitForEpoch(io: Io, start: u8, mode: Wait) !u16 {
     return error.EditorTimeout;
 }
 
-fn inject(io: Io, hook: u8, start: u8, parked: bool) !void {
-    try boundary(hook);
+fn inject(io: Io, hook: u8, start: u8, parked: bool, notify: bool) !void {
+    try boundary(if (notify) hook | notify_hook else hook);
     const probes = try waitForEpoch(io, start, if (parked) .parked else .spin);
     var count: [2]u8 = undefined;
     std.mem.writeInt(u16, &count, probes, .little);
@@ -259,6 +260,7 @@ fn readBatch(io: Io, version: u8, expected: ?Key) !?Sources {
 }
 
 pub const Cache = struct {
+    notify: bool = false,
     parked: bool = false,
     batch_enabled: bool = false,
     guarded: bool = false,
@@ -300,7 +302,7 @@ pub const Cache = struct {
         std.debug.assert(inputs.len <= unit_count);
         var rebuilt: u128 = 0;
         for (inputs, 0..) |name, i| {
-            if (i == 3 and self.hook == asm_hook) try inject(io, asm_hook, self.start, self.parked);
+            if (i == 3 and self.hook == asm_hook) try inject(io, asm_hook, self.start, self.parked, self.notify);
             var obj: [32]u8 = undefined;
             const out = try outputPath(i, &obj);
             // Empty the cache again for the first contested generation.
@@ -345,7 +347,8 @@ pub const Cache = struct {
         const step = code - '@';
         if (step == 0) {
             const valid = std.mem.allEqual(u8, notice[1..], 0);
-            self.parked = valid and notice[0] == 'W';
+            self.notify = valid and notice[0] == 'N';
+            self.parked = self.notify or (valid and notice[0] == 'W');
             self.batch_enabled = self.parked or (valid and (notice[0] == 'B' or notice[0] == 'C'));
             self.selective = self.parked or (valid and (notice[0] == 'U' or notice[0] == 'B'));
             self.stress = self.selective or (valid and notice[0] == 'T');
@@ -448,7 +451,7 @@ pub const Cache = struct {
         var paths: [unit_count][32]u8 = undefined;
         var inputs: [unit_count][:0]const u8 = undefined;
         for (0..count) |i| {
-            if (i == 48 and self.hook == hash_hook) try inject(io, hash_hook, self.start, self.parked);
+            if (i == 48 and self.hook == hash_hook) try inject(io, hash_hook, self.start, self.parked, self.notify);
             const src = &paths[i];
             inputs[i] = if (i < names.len) names[i] else try std.fmt.bufPrintSentinel(
                 src,

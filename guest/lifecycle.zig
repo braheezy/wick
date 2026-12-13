@@ -127,28 +127,45 @@ fn checkWaitLifecycle(io: Io, log: Io.File, job: *Job) !void {
     ));
 }
 
-fn measureWait(io: Io, log: Io.File, job: *Job, hook: u8) !void {
-    try log.writeStreamingAll(io, if (hook == assembler.hash_hook)
+fn publication(io: Io, log: Io.File, fd: i32, id: u8) !void {
+    try ready(fd);
+    var frame: [16]u8 = undefined;
+    if (linux.read(fd, &frame, frame.len) != 8 or
+        !std.mem.eql(u8, frame[0..6], "1 P 2 ") or frame[7] != '\n')
+        return error.BadPublication;
+    // Both fallback replies release the child into its bounded version
+    // check. A completion is never authority to accept a source snapshot.
+    switch (frame[6]) {
+        '~' => try log.writeStreamingAll(io, "publication timeout\n"),
+        '}' => try log.writeStreamingAll(io, "publication cancelled\n"),
+        else => if (frame[6] != '!' + id) return error.StalePublication,
+    }
+}
+
+fn measureWait(io: Io, log: Io.File, job: *Job, hook: u8, fd: i32, id: u8) !void {
+    const phase = hook & ~@as(u8, assembler.notify_hook);
+    try log.writeStreamingAll(io, if (phase == assembler.hash_hook)
         "cycle inject hash\n"
     else
         "cycle inject asm\n");
+    if (hook != phase) try publication(io, log, fd, id);
     try writeToken(job.input, hook);
     try ready(job.child.out);
     var count: [2]u8 = undefined;
     if (linux.read(job.child.out, &count, count.len) != count.len) return error.BadProbeCount;
-    try readToken(job.child.out, hook);
+    try readToken(job.child.out, phase);
     var line: [64]u8 = undefined;
     try log.writeStreamingAll(io, try std.fmt.bufPrint(
         &line,
         "cycle published probes={d}\n",
         .{std.mem.readInt(u16, &count, .little)},
     ));
-    try writeToken(job.input, hook);
+    try writeToken(job.input, phase);
 }
 
-fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !bool {
+fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8, fd: i32) !bool {
     const step = code - '@';
-    for (0..assembler.attempts_max) |_| {
+    for (0..assembler.attempts_max) |attempt| {
         const markers = [_][]const u8{ "cycle assemble\n", "cycle verify\n" };
         for (markers, 0..) |marker, i| {
             try ready(job.child.out);
@@ -156,8 +173,11 @@ fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !bool {
             if (linux.read(job.child.out, &token, 1) != 1) return error.ChildOutput;
             if (token[0] != code) {
                 const hook = if (i == 0) @as(u8, assembler.hash_hook) else assembler.asm_hook;
-                if (token[0] != hook) return error.BadHook;
-                try measureWait(io, log, job, hook);
+                if (step == 0 or step > 20) return error.BadHook;
+                if (token[0] != hook and token[0] != hook | assembler.notify_hook)
+                    return error.BadHook;
+                const id: u8 = (step - 1) * 3 + @as(u8, @intCast(attempt));
+                try measureWait(io, log, job, token[0], fd, id);
                 try readToken(job.child.out, code);
             }
             try log.writeStreamingAll(io, marker);
@@ -272,7 +292,7 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, outpu
         }
         var check_wait = false;
         if (assembly) {
-            check_wait = try assemblyResult(io, log, &job, code);
+            check_wait = try assemblyResult(io, log, &job, code, fd);
         } else try readToken(job.child.out, code);
         if (!preempt) {
             if (other) |*active| try saturated(active);

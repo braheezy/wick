@@ -1907,3 +1907,39 @@ All 20 boots matched the 22 accepted reports, 198 accepted and 38 discarded asse
 ### 7l. Wake retry verification on publication
 
 Compare explicit editor completion notification with bounded parking under the same workload. Keep wake delivery separate from the trusted final version check. Bound pending notifications, reject stale and duplicate completions, and verify timeout, cancellation, teardown and retry recovery with delayed or missing signals. Measure wake-to-verification delay, total CPU and non-marker requests. Keep the mechanism private to the fixture.
+
+**Experiment.** Run the 7k matrix against the same 99-unit graph with bounded parking and notification, both immediate and with 8 ms of added delay on two edits. The fifth arm injects notification and batch faults. Run both orders under quiet and four-record early stop using the milestone 7 kernel and module.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --retry-wake
+```
+
+**Ownership and ordering.** Only the private N fixture asks the lifecycle parent to await publication before releasing the worker. The driver arms one wait on the existing build pipe before requesting the edit. After the editor reports its atomic commit, the driver sends completion. A tag identifies one of three attempts within one of 20 generations. The listener owns the subscription and rejects overlapping or replayed registrations. Stale or duplicate completions consume a bounded allowance of 32 per boot. Only one outcome can enter the existing atomic mailbox. The vCPU owner alone writes a control response or changes interrupt state. The worker still requires the next committed even version and repeats the independent version check after object verification.
+
+**Private framing.** Pipe byte 64 plus the zero-based tag arms a wait, 160 plus the tag completes it and 252 cancels the current subscription. The listener checks a 100 ms deadline at delivery and on its 25 ms idle polls. Timeout and cancellation retire the tag. On the build console the parent checks the eight-byte publication line with the current attempt encoded as ASCII ! plus the tag. Timeout (~) and cancellation (}) fall back to the same bounded marker check. No response supplies a key, digest or permission to accept an object.
+
+**Faults.** Suppress the generation 9 completion. Cancel the second wait at 16 and replay its completion after cancellation. Surround the remaining valid completions in that arm with a stale tag and a duplicate. Require all retries, rejections and recovery to match 7i. Retain the four invalid-batch fallbacks, unpublished-version timeout, worker pipe cancellation, subsequent builds and teardown from 7k.
+
+**Timing.** Editor completion is timestamped immediately after publication. Wake starts just before the driver writes the completion byte. Both intervals end when the vCPU owner observes the guest marker check, before compilation resumes. The host uses the macOS uptime clock for all three timestamps. The later final version check is included in end-to-end latency. Total CPU sums VM process time, driver thread time, observer work and editor work once each. Warm totals cover generations 2–20 including rejected work. Verified latency averages the 18 generations with an accepted result.
+
+**Hardware results.** One final 20-boot rotation, two trials per row. Values are medians of trial totals or latencies in milliseconds. Editor and wake columns show trial medians through the marker check. Wake max shows the median of trial maxima. Verified is the trial mean through the accepted result. Marker CPU is part of total CPU.
+
+| Schedule | Edit | Wait | Probes | Marker requests | Other requests | Marker CPU | Total CPU | Editor | Wake | Wake max | Verified |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Quiet | Immediate | Park | 43.5 | 289.5 | 5,120 | 27.55 | 963.94 | 1.36 | — | — | 53.81 |
+| Quiet | Immediate | Notify | 11 | 77 | 5,103.5 | 10.60 | 897.22 | 0.75 | 0.69 | 1.51 | 49.05 |
+| Quiet | Delayed | Park | 50.5 | 334 | 5,076 | 26.68 | 838.32 | 0.89 | — | — | 43.21 |
+| Quiet | Delayed | Notify | 11 | 75.5 | 5,092 | 10.01 | 840.57 | 0.76 | 0.71 | 1.65 | 43.48 |
+| Early stop | Immediate | Park | 42 | 278 | 5,087.5 | 23.21 | 1,019.08 | 1.06 | — | — | 61.05 |
+| Early stop | Immediate | Notify | 11 | 75.5 | 5,063.5 | 9.29 | 936.91 | 0.67 | 0.62 | 1.71 | 53.12 |
+| Early stop | Delayed | Park | 56 | 368.5 | 5,030.5 | 29.43 | 921.00 | 0.83 | — | — | 44.83 |
+| Early stop | Delayed | Notify | 11 | 75 | 5,087 | 9.54 | 979.37 | 0.69 | 0.65 | 1.39 | 54.97 |
+
+All 440 accepted reports matched clean builds. Each boot rejected 11 attempts, exhausted once and recovered cold. Each of four fault boots recovered from a missed completion and a cancelled subscription, with four invalid batch fallbacks. The missing signal raised the median worst editor-to-check delay to 101–104 ms. All workers completed the separate unpublished-marker and cancellation checks and released VM resources.
+
+**Decision.** Notification reduced marker submissions by 73–80% with one probe per ordinary edit. Other requests barely changed. Immediate builds used less total CPU in both schedules. Delayed builds showed no consistent end-to-end benefit and the contended mean regressed. Keep this an optional harness mechanism. Two trials per row and substantial run-to-run variation limit performance conclusions.
+
+## 8. Measure ordinary developer filesystem operations
+
+Return to the live mount without injected edit barriers or a cooperating editor. Establish a reproducible directory traversal and Git status workload on a disposable repository. Compare native macOS, ARM64 Linux guest-local storage and the same guest using the host export. Separate cold setup from warm clean and dirty runs. Check exact tracked, untracked, modified, renamed and deleted paths after independent host edits. Record operation counts, CPU, memory, verified latency and tail variation. Keep Git and repository policy outside Wisp and identify unsupported filesystem semantics explicitly.

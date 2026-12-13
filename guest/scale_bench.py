@@ -39,7 +39,8 @@ def data(index, version):
     return struct.pack("<II", index, version) * 16
 
 
-PARKED = ("parked", "parkdelay", "parkfault")
+NOTIFIED = ("notified", "notifydelay", "notifyfault")
+PARKED = ("parked", "parkdelay", "parkfault") + NOTIFIED
 BATCH_MODES = ("batched", "faults", "delayed") + PARKED
 STRESS_MODES = ("stress", "rollback", "selective") + BATCH_MODES
 
@@ -203,6 +204,10 @@ def publish(root, groups, step, ids, full, key):
 
 def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph, reuse, snapshot):
     pending_marker = None
+    published_at = None
+    completion_ms = []
+    wake_ms = []
+    timeouts = cancellations = 0
     waits = []
     lifecycle = None
     stress = snapshot in STRESS_MODES
@@ -318,6 +323,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 expected, key, package = references[step]
                 before_edit, before_requests, prompt = cpu, requests, wall
                 changes = [] if build and delta and observer is None else None
+                driver_start = time.thread_time_ns()
                 editor_cpu = [] if snapshot else None
                 done = change(writer, changes, editor_cpu=editor_cpu)
                 started = time.thread_time_ns()
@@ -347,6 +353,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     helper_cpu = observer.cpu_ns if observer is not None else 0
                     row["detection_cpu_ms"] = (time.thread_time_ns() - started + helper_cpu) / 1e6
                 if snapshot:
+                    observer_cpu = helper_cpu
                     row.update(editor_cpu_ms=sum(editor_cpu), marker_probes=0, marker_requests=0,
                                marker_bytes=0, marker_cpu_ms=0, marker_ms=0, batch_bytes=0,
                                prepare_ms=0, prepare_cpu_ms=0, hits=0, fallbacks=0)
@@ -367,13 +374,45 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     if step != 20 or snapshot not in PARKED or lifecycle is not None:
                         raise RuntimeError("unexpected wait lifecycle report")
                     lifecycle = [int(treatment[i]) / 1e6 for i in (1, 2)]
+                stamp = re.search(r"published_ns=(\d+)", line)
+                if stamp:
+                    published_at = int(stamp[1])
+                if "] publication cancelled" in line:
+                    if snapshot != "notifyfault" or step != 16 or discarded != 1 or cancellations:
+                        raise RuntimeError("unexpected publication cancellation")
+                    cancellations += 1
+                if "] publication timeout" in line:
+                    if snapshot != "notifyfault" or step != 9 or timeouts:
+                        raise RuntimeError("unexpected publication timeout")
+                    timeouts += 1
                 if "] cycle inject " in line:
                     if pending_marker is not None:
                         raise RuntimeError("overlapping marker probes")
                     pending_marker = requests, read_bytes, cpu, wall
                     if not stress or line.split()[-1] != assembly.HOOKS.get(step) or injected != discarded:
                         raise RuntimeError("unexpected snapshot hook")
-                    change(writer, command=b"inject\n", work=row)
+                    tag = (step - 1) * 3 + injected
+                    if snapshot in NOTIFIED:
+                        vm.stdin.buffer.write(bytes([64 + tag]))
+                        vm.stdin.flush()
+                    cancel_wait = snapshot == "notifyfault" and step == 16 and injected == 1
+                    if cancel_wait:
+                        vm.stdin.buffer.write(bytes([252]))
+                        vm.stdin.flush()
+                    completed = change(writer, command=b"inject\n", work=row)
+                    sent_wake = None
+                    if cancel_wait:
+                        # The cancelled attempt's late completion must be ignored.
+                        vm.stdin.buffer.write(bytes([160 + tag]))
+                        vm.stdin.flush()
+                    elif snapshot in NOTIFIED and not (snapshot == "notifyfault" and step == 9):
+                        # Replay stale and duplicate completions around the live one.
+                        signal_bytes = bytes([160 + tag])
+                        if snapshot == "notifyfault":
+                            signal_bytes = bytes([159 + tag]) + signal_bytes * 2
+                        sent_wake = now_ns()
+                        vm.stdin.buffer.write(signal_bytes)
+                        vm.stdin.flush()
                     injected += 1
                 published = re.search(r"cycle published probes=(\d+)", line)
                 if published:
@@ -381,6 +420,16 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     count = int(published[1])
                     if pending_marker is None or not 1 <= count <= limit:
                         raise RuntimeError("unmatched marker publication")
+                    if published_at is None:
+                        raise RuntimeError("missing verification timestamp")
+                    # An immediate polling read can beat the editor timestamp
+                    # taken just after its atomic rename.
+                    completion_ms.append((published_at - completed) / 1e6)
+                    if sent_wake is not None:
+                        if sent_wake > published_at:
+                            raise RuntimeError("verification preceded wake")
+                        wake_ms.append((published_at - sent_wake) / 1e6)
+                    published_at = None
                     req0, bytes0, cpu0, wall0 = pending_marker
                     pending_marker = None
                     elapsed = (wall - wall0) / 1e6
@@ -391,7 +440,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     row["marker_cpu_ms"] += (cpu - cpu0) / 1e6
                     row["marker_ms"] += elapsed
                 if "] retry batch " in line:
-                    fallback = snapshot in ("faults", "parkfault") and step in assembly.BATCH_FAULTS
+                    fallback = snapshot in ("faults", "parkfault", "notifyfault") and step in assembly.BATCH_FAULTS
                     result = "fallback" if fallback else "hit"
                     if snapshot not in BATCH_MODES or not discarded or line.split()[-1] != result:
                         raise RuntimeError("unexpected batch outcome")
@@ -413,6 +462,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     phase_start = (requests, read_bytes, cpu)
                     started = time.thread_time_ns()
                     observer.reconcile()
+                    observer_cpu += observer.cpu_ns
                     row["detection_cpu_ms"] += (time.thread_time_ns() - started + observer.cpu_ns) / 1e6
                 if "] snapshot exhausted" in line:
                     if not stress or step != 16 or discarded != 3 or verified is not None or checked is not None:
@@ -491,6 +541,11 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                                guest_ms=int(match[2]) / 1e6, requests=requests - first,
                                guest_cpu_ms=(cpu - start_cpu) / 1e6,
                                vm_cycle_ms=(cpu - before_edit) / 1e6)
+                    if snapshot:
+                        # Detector CPU already includes driver work. Sum each owner once.
+                        driver_cpu = time.thread_time_ns() - driver_start
+                        row["build_total_cpu_ms"] = ((driver_cpu + observer_cpu) / 1e6 +
+                                                     row["editor_cpu_ms"] + row["vm_cycle_ms"])
                     rows.append(row)
         if vm.wait() or not released or len(rows) != 22:
             raise RuntimeError("incomplete trial")
@@ -503,7 +558,16 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
         if stress:
             if len(waits) != sum(map(assembly.conflicts, assembly.HOOKS)):
                 raise RuntimeError("missing editor barrier")
-            resources.update(marker_max_ms=max(waits), marker_median_ms=median(waits))
+            resources.update(marker_max_ms=max(waits), marker_median_ms=median(waits),
+                             completion_ms=median(completion_ms), completion_max_ms=max(completion_ms))
+            if snapshot in NOTIFIED:
+                if timeouts != int(snapshot == "notifyfault") or cancellations != timeouts:
+                    raise RuntimeError("incorrect publication fallback count")
+                if len(wake_ms) + timeouts + cancellations != len(waits):
+                    raise RuntimeError("incomplete publication sequence")
+                resources.update(publication_timeouts=timeouts, publication_cancels=cancellations,
+                                 wake_verify_ms=median(wake_ms),
+                                 wake_verify_max_ms=max(wake_ms))
         return cold, rows, samples, probes, resources
     except BaseException:
         sys.stderr.write("".join(history))
@@ -540,6 +604,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         if snapshot:
             assembly.epoch(root, 0)
             editor_kind = "rollback" if snapshot == "selective" else snapshot
+            if snapshot in NOTIFIED:
+                editor_kind = ("parked", "parkdelay", "parkfault")[NOTIFIED.index(snapshot)]
             writer_mode = "--" + editor_kind + "-editor"
         writer = stack.enter_context(subprocess.Popen(
             [sys.executable, "-B", __file__, writer_mode, root, str(len(state))],
@@ -564,7 +630,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                     "batched": b"B", "faults": b"B", "idle": b"C"}
             tags["delayed"] = b"B"
             tag = b"W" if snapshot in PARKED else tags.get(snapshot, b"R" if reuse else b"G")
-            key = tag + bytes(31)
+            key = (b"N" if snapshot in NOTIFIED else tag) + bytes(31)
         publish(root, groups, 0, [], True, key)
         pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
         spin = policy + "=2048" if pipe else "2048"
@@ -685,7 +751,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                                           for i in (4, 5, 10, 14, 15, 20)}
             if snapshot:
                 stats["snapshot"] = snapshot
-                metrics += ("editor_cpu_ms", "marker_probes", "marker_requests", "marker_bytes",
+                metrics += ("build_total_cpu_ms", "editor_cpu_ms", "marker_probes", "marker_requests", "marker_bytes",
                             "marker_cpu_ms", "marker_ms", "nonmarker_requests")
                 metrics += ("batch_bytes", "prepare_ms", "prepare_cpu_ms", "hits", "fallbacks")
             if snapshot in STRESS_MODES:
@@ -751,10 +817,11 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 def main(binary, probe, image, experiment=None):
     if experiment in ("--concurrent", "--snapshot", "--selective", "--retry-batch",
-                      "--retry-faults", "--retry-idle", "--retry-wait"):
+                      "--retry-faults", "--retry-idle", "--retry-wait", "--retry-wake"):
         stress = experiment not in ("--snapshot", "--retry-idle")
         modes = {"--concurrent": ("stress",), "--snapshot": (None, "steady"),
                  "--selective": ("rollback", "selective"), "--retry-batch": ("selective", "batched"),
+                 "--retry-wake": ("parked", "notified", "parkdelay", "notifydelay", "notifyfault"),
                  "--retry-wait": ("batched", "parked", "delayed", "parkdelay", "parkfault"),
                  "--retry-idle": ("steady", "idle"), "--retry-faults": ("faults",)}[experiment]
         arms = [(policy, mode) for order in (modes, modes[::-1])
