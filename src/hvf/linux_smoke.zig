@@ -255,7 +255,9 @@ fn imageSession(
     trial.foreground = &server;
     for (0..2) |attempt| {
         bootOnce(io, image, &.{}, 0, root, trial) catch |err| {
-            if (err != error.GuestDisconnected) return err;
+            // Linux 6.12 may reset the console before PSCI poweroff. Either
+            // exit invalidates the guest. Never replay the interrupted job.
+            if (err != error.GuestDisconnected and err != error.ControlReset) return err;
             const backend = root.backend();
             backend.reset(backend.context);
             try server.guestLost();
@@ -586,6 +588,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const exit_count_max = if (@import("options").scale)
         4_000_000
     else if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
+    var answered = false;
     var bulk_start: ?usize = null;
     var cancel_at: ?std.Io.Timestamp = null;
     var arrival: u64 = 0;
@@ -715,7 +718,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                     kernel_entry.durationTo(ready_at).toMilliseconds(),
                 });
                 if (block_enabled and !cache_enabled) {
-                    try devices.control.finish();
+                    if (!answered) return error.MissingControlReply;
                     std.log.info("guest answered control request {c}", .{devices.control.id});
                 }
                 if (balloon_enabled and devices.reclaim.cycles != 2) return error.MissingCycles;
@@ -723,7 +726,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                     if (devices.session.phase != .done) return error.GuestDisconnected;
                 }
                 if (fs_enabled) {
-                    if (!wick_enabled and !devices.fs.did_read) return error.MissingFixtureRead;
+                    if (!wick_enabled and vm.fs.?.read_bytes == 0) return error.MissingFixtureRead;
                     if (wick_enabled and (cache_enabled or !@import("options").replay or @import("options").fail_start)) {
                         std.log.info("Wick filesystem submissions={d}", .{vm.fs.?.submissions});
                     } else if (@import("options").incremental) {
@@ -758,6 +761,20 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 if (bulk_start != null) profile.record(access);
                 const value = try console.mmio(io, access);
                 try vm.complete(value);
+                // Linux 6.12.121 drivers/virtio/virtio.c, virtio_dev_shutdown,
+                // resets devices before SYSTEM_OFF. Record completed work before
+                // reset and only release handlers after the last RX frame.
+                if (block_enabled and !cache_enabled and console.ready_at != null and !answered) {
+                    try devices.control.verifyReply();
+                    answered = true;
+                }
+                if (wick_enabled and devices.session.phase == .done and
+                    devices.control.state == .waiting and devices.control.length == 0)
+                {
+                    devices.control.handler = null;
+                    devices.control.sink = null;
+                    devices.data.sink = null;
+                }
             },
         }
     }

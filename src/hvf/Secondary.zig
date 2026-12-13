@@ -97,5 +97,46 @@ pub fn park(self: *Secondary) void {
 }
 
 pub fn wait(self: *Secondary) void {
+    self.waitForPark(kick);
+}
+
+fn kick(self: *Secondary) void {
+    vcpu.wake(self.id);
+}
+
+fn waitForPark(self: *Secondary, comptime retry: fn (*Secondary) void) void {
+    std.debug.assert(self.pause.load(.acquire));
+    if (self.parked.isSet()) return;
+    // A peer can still be in HVF's wait-for-interrupt path after a kick.
+    // Keep all memory borrowed until the peer acknowledges, even on cancel.
+    const previous = self.io.swapCancelProtection(.blocked);
+    defer _ = self.io.swapCancelProtection(previous);
+    const interval: std.Io.Timeout = .{ .duration = .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(10),
+    } };
+    for (0..8) |_| {
+        if (self.parked.isSet()) return;
+        self.parked.waitTimeout(self.io, interval) catch |err| switch (err) {
+            error.Timeout => if (!self.parked.isSet()) retry(self),
+            error.Canceled => unreachable, // cancellation is blocked above
+        };
+    }
+    // Never abandon a live CPU. After bounded retries a cross-thread
+    // requestStop can still interrupt every vCPU to complete the barrier.
     self.parked.waitUncancelable(self.io);
+}
+
+test "a missed peer kick is retried before returning guest memory to the owner" {
+    const Mock = struct {
+        fn acknowledge(cpu: *Secondary) void {
+            std.debug.assert(!cpu.parked.isSet());
+            cpu.parked.set(cpu.io);
+        }
+    };
+    var cpu = Secondary{ .io = std.testing.io, .primary = 0, .index = 1 };
+    cpu.pause.store(true, .release);
+    cpu.waitForPark(Mock.acknowledge);
+    try std.testing.expect(cpu.parked.isSet());
+    cpu.waitForPark(Mock.acknowledge);
 }

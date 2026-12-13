@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**In progress — make Wisp independently usable.** The first Docker workflow passed on Apple Silicon.
+**Next — support everyday Docker workflows.** Start with a detached service and its lifecycle in Wick. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -24,13 +24,13 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Scope.** Anonymous Docker Hub official images, multi-platform indexes and SHA-256 gzip layers. Wick verifies and stages layers per create. A fresh tmpfs holds each writable root. The probe supports one foreground command at a time, UID/GID 65534, isolated networking, five seconds including extraction and one newline-terminated line of up to 24 bytes per stream. General OCI and Docker compatibility remain open.
 
-## 2. Make Wisp independently usable
+## 2. Make Wisp independently usable (verified)
 
 **Verified on Apple Silicon.** The [standalone example](EMBED.md) boots Linux twice without Wick. Diskless boots passed at 192 MiB. File-backed writes and flushes survived VM and disk remapping at 384 MiB in Debug and 256 MiB in ReleaseSafe. Startup rollback, device reset and shutdown with a pending write passed. Separate builds produced identical DTB and initramfs bytes. Wisp now owns board dispatch for both the example and the existing probes.
 
 **Multi-vCPU verification.** Standalone Linux booted with one through four CPUs. PID 1 ran on each CPU before issuing I/O and powering off from the last CPU. A four-CPU run recovered from partial startup and shutdown with pending disk I/O, then completed 20 file-backed lifecycles in one process. Post-teardown virtual size stayed constant. See [EMBED.md](EMBED.md) for timing, resident memory and the synchronization cost.
 
-**Remaining.** Build the kernel reproducibly from pinned inputs and repeat the standalone checks with that kernel.
+**Pinned guest.** [Linux 6.12.121-wisp](KERNEL.md) and its expanded configuration matched their SHA-256 locks across independent compilations. The kernel passed one through four vCPUs, live I/O shutdown, rollback, disk restart, VirtioFS and a 100-boot stress run. With four CPUs and 256 MiB the median creation-to-teardown time was 17 ms across 20 boots. Wick passed the live Alpine pull, warm repeat and guest-loss replacement checks on this kernel.
 
 **Done when** a standalone caller boots Linux without Wick on one and multiple vCPUs, persists disk writes across restart, recovers from partial startup and shuts down with I/O pending. Verify resource release over repeated cycles.
 

@@ -131,6 +131,7 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
+    addKernel(b);
     const translate = b.addSystemCommand(&.{
         "/bin/sh",           "-eu",           "-c",
         \\sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
@@ -791,4 +792,35 @@ fn addEmbedExample(
     run.stdio = .inherit;
     run.addPassthruArgs();
     step.dependOn(&run.step);
+}
+
+// Keep Docker optional and send only the pinned build inputs to the builder.
+fn addKernel(b: *std.Build) void {
+    const step = b.step("kernel", "Build and verify the pinned ARM64 Linux Image with BuildKit");
+    const rebuild = b.option(bool, "kernel-rebuild", "Recompile Linux from source") orelse false;
+    const context = b.option([]const u8, "kernel-context", "Docker context for the Linux builder");
+    const inputs = b.addWriteFiles();
+    for ([_][]const u8{ "Dockerfile", "packages.sha256", "wisp.config" }) |file| {
+        _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
+    }
+    const compile = b.addSystemCommand(&.{"docker"});
+    if (context) |name| compile.addArgs(&.{ "--context", name });
+    compile.addArgs(&.{ "buildx", "build", "--platform", "linux/arm64", "--quiet" });
+    if (rebuild) {
+        compile.has_side_effects = true;
+        compile.addArgs(&.{ "--no-cache-filter", "build" });
+    }
+    compile.addArg("--output");
+    const output = compile.addOutputDirectoryArg2("kernel", .{ .prefix = "type=local,dest=" });
+    compile.addDirectoryArg2(inputs.getDirectory(), .{});
+
+    const verify = b.addSystemCommand(&.{ "/usr/bin/shasum", "-a", "256", "-c" });
+    verify.setCwd(output);
+    verify.addFileArg2(b.path("guest/kernel/artifacts.sha256"), .{ .make_absolute = true });
+    verify.has_side_effects = true;
+    for ([_][]const u8{ "Image", "config" }) |file| {
+        const install = b.addInstallFile(output.path(b, file), b.pathJoin(&.{ "kernel", file }));
+        install.step.dependOn(&verify.step);
+        step.dependOn(&install.step);
+    }
 }

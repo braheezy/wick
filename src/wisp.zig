@@ -15,6 +15,7 @@ pub const linux_image = @import("linux_image.zig");
 test {
     if (comptime supportsHostTarget(@import("builtin").target)) {
         _ = Vm;
+        _ = @import("hvf/Secondary.zig");
         _ = Board;
         _ = FileDisk;
     }

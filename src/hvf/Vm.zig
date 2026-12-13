@@ -186,6 +186,9 @@ pub fn interrupt(self: *Vm) void {
 pub fn requestStop(self: *Vm) void {
     self.stop_requested.store(true, .release);
     self.interrupt();
+    // The owner may already be waiting for peers. IDs stay fixed between
+    // start and stop. Do not inspect the owner-only online or pending state.
+    for (self.secondaries[0..self.secondary_count]) |*cpu| wake(cpu.id);
 }
 
 /// Join every worker before destroying its wake target. Preserve the RAM

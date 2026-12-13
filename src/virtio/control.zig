@@ -106,11 +106,15 @@ pub const Device = struct {
         }
     }
 
+    pub fn verifyReply(self: *const Device) !void {
+        if (self.state != .answered or self.length != 0) return error.MissingControlReply;
+    }
+
     /// Shutdown invalidates partial frames. No guest buffers survive a successful write.
     pub fn finish(self: *Device) !void {
-        const answered = self.state == .answered and self.length == 0;
+        const result = self.verifyReply();
         try self.write(.status, 0);
-        if (!answered) return error.MissingControlReply;
+        try result;
     }
 
     fn receive(self: *Device, byte: u8) !void {
@@ -226,4 +230,17 @@ test "partial TX defers notification and a stalled RX survives the next request"
     try std.testing.expectEqualStrings("A\n", device.outgoing[0..device.outgoing_len]);
     try std.testing.expectError(error.ControlReset, device.write(.status, 0));
     try std.testing.expectError(error.InvalidDeferredResponse, device.respond("R0002\n"));
+}
+
+test "a complete reply can be verified before shutdown without surviving reset" {
+    var ram: [16]u8 = @splat(0);
+    var device = Device.init(&ram, 0, '3');
+    device.state = .waiting;
+    for ("1 PONG 3\n") |byte| try device.receive(byte);
+    try device.verifyReply();
+    try device.write(.status, 0);
+    try std.testing.expectError(error.MissingControlReply, device.verifyReply());
+    device.state = .waiting;
+    for ("1 PONG 3\nx") |byte| try device.receive(byte);
+    try std.testing.expectError(error.MissingControlReply, device.verifyReply());
 }

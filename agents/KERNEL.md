@@ -1,0 +1,103 @@
+# Building Wisp's ARM64 kernel
+
+Run `zig build kernel` on Apple Silicon with Zig 0.17.0 and an ARM64 Docker
+BuildKit builder. This opt-in step produces `zig-out/kernel/Image` and
+`zig-out/kernel/config`. It checks SHA-256 for both files before installation.
+A first build needs network access and enough space for the Linux source tree,
+object files and builder layers. The compile uses six jobs. Wisp itself only
+needs the uncompressed Image. Normal builds, pure tests and VM launches never
+invoke Docker to build a kernel.
+
+To select a named builder without changing the active Docker context, use
+`-Dkernel-context=NAME`. For example, on a Mac with Colima and Docker Buildx,
+the following commands create and stop an isolated Linux builder.
+
+```sh
+colima start wisp-kernel --cpus 6 --memory 5 --disk 20 --mount none --activate=false
+zig build kernel -Dkernel-context=colima-wisp-kernel
+zig build kernel -Dkernel-context=colima-wisp-kernel -Dkernel-rebuild=true
+colima stop wisp-kernel
+```
+
+The rebuild flag bypasses Zig's compile cache and the BuildKit `build` stage
+cache. It can reuse verified tools and the extracted source. Each build must
+match [both locked outputs](../guest/kernel/artifacts.sha256). Stopping Colima
+keeps its disk cache available for future builds.
+
+## Boot and test
+
+```sh
+kernel="$PWD/zig-out/kernel/Image"
+work=$(mktemp -d)
+zig build embed -- "$kernel" "$work/one.raw"
+zig build embed -Dembed-cpus=4 -Dvm-recovery=true -Dembed-boots=20 \
+  -Doptimize=ReleaseSafe -- "$kernel" "$work/four.raw"
+zig build linux-smoke -Dfs=true -- "$kernel"
+zig build linux-smoke -Dblock=true -- "$kernel"
+zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -- "$kernel"
+```
+
+VirtioFS is built in. Omit the Ubuntu guest module. The last command uses the
+installed Docker client against Wick's private socket. Append `--pull` for
+the live Docker Hub test. See [EMBED.md](EMBED.md) for lifecycle boundaries
+and the caller's responsibilities.
+
+## Verification on Apple Silicon
+
+The 7,192,584-byte Image and expanded config matched across a candidate
+build, the Zig target and a forced recompile. The [restart measurements](EMBED.md)
+cover the complete VM lifecycle. The guest ran on one through four vCPUs.
+The block and VirtioFS probes also passed on the previous Ubuntu kernel.
+
+With the pinned kernel and Docker CLI 29.10.2, a ReleaseSafe live Alpine run
+took 2.958 seconds including the registry pull and 76 ms warm. Both printed
+`hello from wisp` and exited zero. The offline fixture and `--disconnect`
+recovery check passed. Linux 6.12.121 resets Virtio devices on shutdown
+(`drivers/virtio/virtio.c`, `virtio_dev_shutdown`). Wisp records the completed
+control exchange before reset and checks cumulative filesystem reads. A
+reset during an active foreground run follows Wick's guest-loss path.
+
+## Inputs and updates
+
+- [Dockerfile](../guest/kernel/Dockerfile) pins the Linux 6.12.121 tarball
+  from [kernel.org](https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc)
+  and the Alpine 3.22.2 base image. The toolchain uses GCC 14.2 and binutils
+  2.44. The fixed build date and identity follow Linux 6.12.121
+  `Documentation/kbuild/reproducible-builds.rst`. The displayed build date
+  is synthetic.
+- [packages.sha256](../guest/kernel/packages.sha256) locks ARM64 APK filenames
+  and contents, including transitive dependencies. The build fetches those
+  exact files from Alpine v3.22 main, verifies their hashes and uses apk's
+  signature checks. If upstream removes a package, a cold build fails.
+  Keep a copy of the verified inputs for long-term offline use.
+- [wisp.config](../guest/kernel/wisp.config) is an allnoconfig fragment.
+  Linux resolves dependencies and the build rejects any requested line that
+  is absent from the expanded configuration. The board supports four CPUs
+  and uses built-in drivers. This profile targets the tested Wisp and Wick
+  workflows. It lacks loadable modules and the optional UIO benchmark path.
+- The host passes only these three inputs to BuildKit. Source extraction,
+  configuration and compilation run with networking disabled.
+
+For an intentional upgrade, verify the new upstream release and review its
+Kconfig changes. To regenerate the APK closure in the pinned ARM64 Alpine
+base, run the following in an empty directory inside that builder.
+
+```sh
+apk fetch --no-cache --recursive gcc musl-dev binutils make perl bc bison flex \
+  openssl-dev linux-headers diffutils xz findutils coreutils bash elfutils-dev
+LC_ALL=C sha256sum *.apk
+```
+
+Review the versions and hashes before updating the lock. Build into a private
+scratch directory to inspect candidate outputs without replacing a verified
+kernel. Run this from the repository root with the desired Docker context.
+
+```sh
+candidate=$(mktemp -d)
+docker buildx build --platform linux/arm64 --output "type=local,dest=$candidate" guest/kernel
+(cd "$candidate" && shasum -a 256 Image config)
+```
+
+Review the expanded config, boot the candidate and repeat the tests above.
+Update the artifact lock only after independent compiles agree. Keep source
+archives, builder caches and binary outputs out of the repository.

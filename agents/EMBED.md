@@ -6,14 +6,17 @@ initramfs. Neither executable imports Wick. Use Zig 0.17.0, macOS 15 or newer
 with the in-kernel GIC, Xcode command line tools and `dtc`. The build signs a
 copy of the host with [the hypervisor entitlement](../src/hvf/entitlements.plist).
 
-Supply a trusted uncompressed ARM64 Linux Image with initramfs, PSCI, GICv3
-and 8250 console support. Multiple CPUs require SMP support. Disk mode also needs devtmpfs, Virtio MMIO and
-Virtio block built in. The tested Ubuntu 6.8.0-117-generic Image has SHA-256
+Use [the pinned kernel build](KERNEL.md) for Linux 6.12.121-wisp or supply
+a trusted uncompressed ARM64 Linux Image with initramfs, PSCI, GICv3 and
+8250 console support. Multiple CPUs require SMP support. Disk mode also
+needs devtmpfs, Virtio MMIO and Virtio block built in. The alternate Ubuntu
+6.8.0-117-generic Image has SHA-256
 `ce3cccafc326c6e1cf88a35e2976df1c084f5b1349abc70d0c94f7573181450e`.
-The caller supplies and verifies the kernel.
+The build verifies Wisp’s kernel. Callers verify alternate kernels.
 
 ```sh
-kernel=/absolute/path/to/Image
+zig build kernel
+kernel="$PWD/zig-out/kernel/Image"
 work=$(mktemp -d)
 zig build embed -Dembed-ram-mib=384 -Dvm-recovery=true -- "$kernel" "$work/disk.raw"
 zig build embed -Dembed-disk=false -Dembed-ram-mib=192 -Dembed-cpus=3 -- "$kernel"
@@ -54,18 +57,36 @@ all CPUs. When any CPU exits, the owner parks its peers before returning to
 the caller. Each peer can retain one pending exit and receives its own register
 result before reentry. This keeps guest RAM stable during queue validation.
 The synchronization cost grows with the number of active CPUs and exits.
+When a peer misses a wakeup, the owner retries the interrupt up to eight
+times at 10 ms intervals. A stop request interrupts every vCPU. The owner
+must still wait for acknowledgement before granting access to guest RAM.
 
 `-Dembed-boots` accepts 2 through 255 cycles and defaults to 2. Longer runs
 sample host process resident and virtual bytes after each VM teardown.
 Timing starts before VM creation and ends after disk unmap. It excludes
 compilation, kernel file loading, disk creation and recovery checks.
 
-On the reference Mac the four-CPU ReleaseSafe command above completed 20
-cycles at 256 MiB with a median of 329 ms and a range of 315–397 ms. Virtual
-size stayed constant. Resident memory was 65,814,528 bytes after boot one
-and 65,208,320 bytes after boot twenty. These samples cover this short
-restart run. They do not establish sustained workload throughput or rule
-out smaller leaks.
+On the reference Mac, the four-CPU command above ran sequentially with each
+kernel, the same executable, 256 MiB of RAM, quiet serial logging and a new
+4 MiB disk per series. The compiler VM was stopped.
+
+| Kernel | Boots | Median lifecycle | Range | Process RSS after first and last teardown |
+| --- | ---: | ---: | ---: | --- |
+| Linux 6.12.121-wisp | 20 | 17 ms | 15–31 ms | 14,008,320 → 14,319,616 bytes |
+| Ubuntu 6.8.0-117-generic | 20 | 309 ms | 300–320 ms | 65,814,528 → 66,043,904 bytes |
+
+Virtual size stayed constant within each series. RSS includes the kernel
+image retained by the caller. Kernel version and configuration both differ.
+These timings measure a complete short guest lifecycle, including PID 1
+affinity checks and disk I/O. They do not measure container startup or
+establish a comparison with Kiri.
+
+An earlier Ubuntu run stalled in the peer parking barrier after eight
+boots. After adding wake retries and interrupting all CPUs on stop, two
+Ubuntu series completed 20 boots apiece. A separate 100-boot Wisp run
+completed with resident memory up 344,064 bytes and virtual size up
+16,384 bytes between the first and last samples. This does not rule out
+small leaks or guarantee recovery from an unresponsive hypervisor.
 
 ## Caller responsibilities
 
