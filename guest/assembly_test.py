@@ -12,6 +12,20 @@ from assembly_bench import discarded_units, conflicts, edit, inject, expected_ma
 
 
 class AssemblyTests(unittest.TestCase):
+    def test_delay_keeps_publication_uncommitted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            edit(root, 0, graph=True)
+            for mode in ("delayed", "parkdelay"):
+                def during_delay(seconds):
+                    self.assertEqual(seconds, .008)
+                    self.assertEqual((root / ".epoch").read_bytes(), bytes([41]))
+
+                with patch.object(assembly.time, "sleep", side_effect=during_delay) as sleep:
+                    inject(root, 5, 0, revert=True, batch=mode)
+                    sleep.assert_called_once()
+                    self.assertEqual((root / ".epoch").read_bytes()[0], 42)
+
     def test_retry_batch_rejects_write_during_preparation(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

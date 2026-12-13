@@ -1873,3 +1873,37 @@ The eight batch boots used all 80 expected frames. Four additional fault boots r
 ### 7k. Measure and reduce polling during retry preparation
 
 Separate marker probes and their payloads from source requests during the deterministic edit barriers. Compare the 7j polling control with a bounded wait that avoids repeated filesystem work during slow publication. Include immediate, delayed and abandoned edits, cancellation and teardown under contention. Preserve the final version read, fallback rules, exact rebuild sets and cold recovery. Account for CPU across editor, detector and VM, plus verified latency and tail delays. Keep harness synchronization costs separate from conclusions about normal filesystem operations.
+
+**Experiment.** Use the milestone 7 toolchain and kernel setup. The same clean reference graph serves both wait policies, with and without extra delay, plus a parked fault arm. Run both orders under quiet and four-record early stop.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --retry-wait
+```
+
+**Wait ownership.** The 7j control probes the version file up to 1,024 times. The private W baseline probes immediately, then uses Linux poll on the existing worker input pipe with a 1 ms timeout before each subsequent probe, at most 128 probes. A miss waits for the poll timeout. The editor does not signal this pipe. The lifecycle parent is its only writer and can interrupt the wait with a cancellation byte. Unexpected input, disconnect, stale versions or skipped publications fail closed. Only the next even version releases the barrier. The assembler still performs an independent final version read before publishing any result.
+
+**Schedules.** The normal arm starts editing immediately. The delayed arm holds the marker odd for an extra 8 ms at generations 5 and 14, once during assembly and once during hashing. A separate fault arm exercises the four 7j fallback cases. After generation 20's timed result, each parked boot waits for a publication that never comes, checks timeout, then starts a second wait and cancels it after the first miss. The competing producer remains stalled during these checks in the contended arm. Generations 21 and 22 must still complete, followed by worker reap, channel cancellation and VM resource release. The cap limits probe count. Elapsed time also depends on I/O and scheduling.
+
+**Accounting.** Console markers bracket each of the 11 injected waits. The worker reports the exact number of version probes and blocks on its pipe until the host samples the end counters. Marker requests and bytes are VirtioFS submissions and successful READ payloads within those intervals. Asynchronous releases can cross a boundary. Remaining requests include source hashing, assembly, final version checks and reporting. Editor CPU includes timed ordinary edits and injected publication work, including batch preparation. Detector CPU includes reconciliation after conflicts. VM CPU includes all marker waits. The timeout and cancellation exercises occur outside the verified build interval.
+
+**Hardware results.** One 20-boot rotation, two trials per row. Values are medians of warm totals across 19 generations including exhaustion. All times are milliseconds. The last two columns are medians of the maximum barrier delay and mean verified latency per trial respectively. Verified latency excludes the exhausted generation.
+
+| Schedule | Edit | Wait | Probes | Marker requests | Marker bytes | Other requests | Marker VM CPU | Editor CPU | Detector CPU | VM CPU | Max wait | Verified |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Quiet | Immediate | Poll | 106 | 659.5 | 586 | 5,083 | 37.53 | 60.50 | 25.70 | 721.62 | 11.11 | 43.80 |
+| Quiet | Immediate | Park | 37.5 | 248 | 421.5 | 5,083.5 | 22.23 | 56.94 | 27.02 | 731.93 | 6.96 | 42.76 |
+| Quiet | Delayed | Poll | 161.5 | 1,000 | 609.5 | 5,097.5 | 56.02 | 55.76 | 26.14 | 763.56 | 13.91 | 44.72 |
+| Quiet | Delayed | Park | 42 | 278 | 426 | 5,112.5 | 24.10 | 55.04 | 26.55 | 759.47 | 15.78 | 52.51 |
+| Early stop | Immediate | Poll | 74.5 | 465.5 | 474.5 | 5,095 | 29.70 | 54.47 | 23.31 | 857.38 | 7.98 | 57.62 |
+| Early stop | Immediate | Park | 37.5 | 246 | 405.5 | 5,050 | 18.69 | 60.36 | 25.18 | 785.20 | 9.74 | 48.54 |
+| Early stop | Delayed | Poll | 201 | 1,235.5 | 601 | 5,049 | 58.44 | 52.71 | 23.74 | 812.67 | 15.16 | 46.21 |
+| Early stop | Delayed | Park | 45.5 | 300 | 429.5 | 5,056.5 | 24.99 | 53.51 | 24.90 | 808.23 | 14.88 | 50.82 |
+
+All 20 boots matched the 22 accepted reports, 198 accepted and 38 discarded assembler invocations, 11 conflicts, one exhaustion and cold recovery. Four fault boots took 16 full-scan fallbacks and 24 batch hits. All 12 parked boots timed out on an unpublished version in 191–268 ms, then acknowledged cancellation in 3.5–23.7 µs and completed teardown. Cancellation timing starts at the parent pipe write after the first miss.
+
+**Decision.** Parking reduced marker submissions by 47–62% with immediate edits and 72–76% with delayed edits. Delayed marker CPU fell about 57%, but mean verified latency increased in both delayed schedules. Keep parking opt-in. These are costs of the deterministic test barriers. Other source requests barely changed. Use within-rotation comparisons because host load and build times differed substantially from 7j.
+
+### 7l. Wake retry verification on publication
+
+Compare explicit editor completion notification with bounded parking under the same workload. Keep wake delivery separate from the trusted final version check. Bound pending notifications, reject stale and duplicate completions, and verify timeout, cancellation, teardown and retry recovery with delayed or missing signals. Measure wake-to-verification delay, total CPU and non-marker requests. Keep the mechanism private to the fixture.

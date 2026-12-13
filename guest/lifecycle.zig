@@ -106,7 +106,47 @@ fn generation(io: Io, signal: Io.File, fd: i32, step: u8) !void {
 
 const assembler = @import("assembly.zig");
 
-fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !void {
+fn checkWaitLifecycle(io: Io, log: Io.File, job: *Job) !void {
+    try readToken(job.child.out, 'W');
+    const start = Io.Clock.awake.now(io);
+    try writeToken(job.input, 'W');
+    try readToken(job.child.out, 'T');
+    const timeout = start.durationTo(Io.Clock.awake.now(io));
+    try writeToken(job.input, 'T');
+    try readToken(job.child.err, assembler.cancel_wait);
+    const cancel = Io.Clock.awake.now(io);
+    try writeToken(job.input, assembler.cancel_wait);
+    try readToken(job.child.out, 'C');
+    const elapsed = cancel.durationTo(Io.Clock.awake.now(io));
+    try writeToken(job.input, 'C');
+    var line: [96]u8 = undefined;
+    try log.writeStreamingAll(io, try std.fmt.bufPrint(
+        &line,
+        "editor timeout_ns={d} cancel_ns={d}\n",
+        .{ timeout.toNanoseconds(), elapsed.toNanoseconds() },
+    ));
+}
+
+fn measureWait(io: Io, log: Io.File, job: *Job, hook: u8) !void {
+    try log.writeStreamingAll(io, if (hook == assembler.hash_hook)
+        "cycle inject hash\n"
+    else
+        "cycle inject asm\n");
+    try writeToken(job.input, hook);
+    try ready(job.child.out);
+    var count: [2]u8 = undefined;
+    if (linux.read(job.child.out, &count, count.len) != count.len) return error.BadProbeCount;
+    try readToken(job.child.out, hook);
+    var line: [64]u8 = undefined;
+    try log.writeStreamingAll(io, try std.fmt.bufPrint(
+        &line,
+        "cycle published probes={d}\n",
+        .{std.mem.readInt(u16, &count, .little)},
+    ));
+    try writeToken(job.input, hook);
+}
+
+fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !bool {
     const step = code - '@';
     for (0..assembler.attempts_max) |_| {
         const markers = [_][]const u8{ "cycle assemble\n", "cycle verify\n" };
@@ -117,8 +157,7 @@ fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !void {
             if (token[0] != code) {
                 const hook = if (i == 0) @as(u8, assembler.hash_hook) else assembler.asm_hook;
                 if (token[0] != hook) return error.BadHook;
-                try log.writeStreamingAll(io, if (i == 0) "inject hash\n" else "inject asm\n");
-                try writeToken(job.input, hook);
+                try measureWait(io, log, job, hook);
                 try readToken(job.child.out, code);
             }
             try log.writeStreamingAll(io, marker);
@@ -159,10 +198,13 @@ fn assemblyResult(io: Io, log: Io.File, job: *Job, code: u8) !void {
             "object {d} {d} {d} {s}\n",
             .{ step, report[1], report[2], digest },
         ));
-        return;
+        if (report[57] > 1 or (report[57] == 1 and step != 20))
+            return error.BadAssemblyReport;
+        return report[57] == 1;
     }
     // The outer lifecycle acknowledges completion, never a successful object.
     try log.writeStreamingAll(io, "snapshot exhausted\n");
+    return false;
 }
 
 pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, output: bool, credits: ?wire.Credits, preempt: bool, group: usize, retire: bool, check: Check) !void {
@@ -228,8 +270,9 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, outpu
             }
             try writeToken(job.input, code);
         }
+        var check_wait = false;
         if (assembly) {
-            try assemblyResult(io, log, &job, code);
+            check_wait = try assemblyResult(io, log, &job, code);
         } else try readToken(job.child.out, code);
         if (!preempt) {
             if (other) |*active| try saturated(active);
@@ -248,6 +291,7 @@ pub fn run(io: Io, log: Io.File, signal: Io.File, fd: i32, assembly: bool, outpu
         try log.writeStreamingAll(io, try std.fmt.bufPrint(&buf, "cycle built {d} {d} ack={d}\n", .{
             step, start.durationTo(end).toNanoseconds(), result.durationTo(end).toNanoseconds(),
         }));
+        if (check_wait) try checkWaitLifecycle(io, log, &job);
         if (other) |*active| {
             // A stalled producer cannot resume until the independent build
             // has both verified the key and received its acknowledgement.

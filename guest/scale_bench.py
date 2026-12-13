@@ -39,7 +39,8 @@ def data(index, version):
     return struct.pack("<II", index, version) * 16
 
 
-BATCH_MODES = ("batched", "faults")
+PARKED = ("parked", "parkdelay", "parkfault")
+BATCH_MODES = ("batched", "faults", "delayed") + PARKED
 STRESS_MODES = ("stress", "rollback", "selective") + BATCH_MODES
 
 
@@ -52,14 +53,16 @@ def editor(root, count, build=False, hints=True, graph=False, recovery=False, sn
                 if command != "inject\n":
                     raise RuntimeError("missing injection")
                 batch = snapshot if snapshot in BATCH_MODES else None
+                cpu_start = time.thread_time_ns()
                 work = assembly.inject(root, step - 1, attempt, revert=snapshot != "stress", batch=batch)
-                print(now_ns(), *work, flush=True)
+                print(now_ns(), *work, time.thread_time_ns() - cpu_start, flush=True)
                 command = sys.stdin.readline()
         if command != "edit\n":
             break
         case = (step - 1) % 5
         if build:
             if snapshot:
+                cpu_start = time.thread_time_ns()
                 # The last generation coalesces two writes. Give the first
                 # its own even version so no completed version is reused.
                 version = 174 if step == 22 else min(step, 22) * 8
@@ -67,7 +70,9 @@ def editor(root, count, build=False, hints=True, graph=False, recovery=False, sn
             mask = assembly.edit(root, step, graph, recovery, snapshot in STRESS_MODES)
             if snapshot:
                 assembly.epoch(root, version)
-            if hints:
+            if snapshot:
+                print(now_ns(), time.thread_time_ns() - cpu_start, flush=True)
+            elif hints:
                 print(now_ns(), mask, flush=True)
             else:
                 print(now_ns(), flush=True)
@@ -124,16 +129,20 @@ def reference(state, step):
     return ids, hashlib.sha256(b"".join(packages)).digest(), packages[0].hex()
 
 
-def change(child, changes=None, command=b"edit\n", work=None):
+def change(child, changes=None, command=b"edit\n", work=None, editor_cpu=None):
     start = now_ns()
     child.stdin.write(command)
     child.stdin.flush()
     result = child.stdout.readline().split()
     if work is not None:
-        size, elapsed, cpu = map(int, result[1:])
+        size, elapsed, cpu, total_cpu = map(int, result[1:])
+        work["editor_cpu_ms"] += total_cpu / 1e6
         work["batch_bytes"] += size
         work["prepare_ms"] += elapsed / 1e6
         work["prepare_cpu_ms"] += cpu / 1e6
+    elif editor_cpu is not None:
+        _, cpu = result
+        editor_cpu.append(int(cpu) / 1e6)
     elif changes is not None:
         if len(result) != 2 or int(result[1]) not in (0, 1, 2, 4, 8):
             raise RuntimeError("bad assembly edit")
@@ -193,6 +202,9 @@ def publish(root, groups, step, ids, full, key):
 
 
 def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer, graph, reuse, snapshot):
+    pending_marker = None
+    waits = []
+    lifecycle = None
     stress = snapshot in STRESS_MODES
     selective = snapshot == "selective" or snapshot in BATCH_MODES
     history = deque(maxlen=16)
@@ -306,12 +318,13 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 expected, key, package = references[step]
                 before_edit, before_requests, prompt = cpu, requests, wall
                 changes = [] if build and delta and observer is None else None
-                done = change(writer, changes)
+                editor_cpu = [] if snapshot else None
+                done = change(writer, changes, editor_cpu=editor_cpu)
                 started = time.thread_time_ns()
                 if observer is not None:
                     if step in (12, 18) or (reuse is not None and step == 15):
                         observer.drop()
-                    barrier = (lambda: change(writer)) if step == 22 else None
+                    barrier = (lambda: change(writer, editor_cpu=editor_cpu)) if step == 22 else None
                     bits, full, retries = observer.reconcile(barrier)
                     if step == 22 and not retries:
                         raise RuntimeError("mid-pass rename was not detected")
@@ -334,7 +347,9 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     helper_cpu = observer.cpu_ns if observer is not None else 0
                     row["detection_cpu_ms"] = (time.thread_time_ns() - started + helper_cpu) / 1e6
                 if snapshot:
-                    row.update(batch_bytes=0, prepare_ms=0, prepare_cpu_ms=0, hits=0, fallbacks=0)
+                    row.update(editor_cpu_ms=sum(editor_cpu), marker_probes=0, marker_requests=0,
+                               marker_bytes=0, marker_cpu_ms=0, marker_ms=0, batch_bytes=0,
+                               prepare_ms=0, prepare_cpu_ms=0, hits=0, fallbacks=0)
                 reconciled = now_ns()
                 row["during"] = 0
                 row["detect_ms"] = (reconciled - done) / 1e6
@@ -347,13 +362,36 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     vm.stdin.buffer.write(bytes([step]) * (2 if step == 21 else 1))
                     vm.stdin.flush()
             if build:
-                if "] inject " in line:
+                treatment = re.search(r"editor timeout_ns=(\d+) cancel_ns=(\d+)", line)
+                if treatment:
+                    if step != 20 or snapshot not in PARKED or lifecycle is not None:
+                        raise RuntimeError("unexpected wait lifecycle report")
+                    lifecycle = [int(treatment[i]) / 1e6 for i in (1, 2)]
+                if "] cycle inject " in line:
+                    if pending_marker is not None:
+                        raise RuntimeError("overlapping marker probes")
+                    pending_marker = requests, read_bytes, cpu, wall
                     if not stress or line.split()[-1] != assembly.HOOKS.get(step) or injected != discarded:
                         raise RuntimeError("unexpected snapshot hook")
                     change(writer, command=b"inject\n", work=row)
                     injected += 1
+                published = re.search(r"cycle published probes=(\d+)", line)
+                if published:
+                    limit = 128 if snapshot in PARKED else 1024
+                    count = int(published[1])
+                    if pending_marker is None or not 1 <= count <= limit:
+                        raise RuntimeError("unmatched marker publication")
+                    req0, bytes0, cpu0, wall0 = pending_marker
+                    pending_marker = None
+                    elapsed = (wall - wall0) / 1e6
+                    waits.append(elapsed)
+                    row["marker_probes"] += count
+                    row["marker_requests"] += requests - req0
+                    row["marker_bytes"] += read_bytes - bytes0
+                    row["marker_cpu_ms"] += (cpu - cpu0) / 1e6
+                    row["marker_ms"] += elapsed
                 if "] retry batch " in line:
-                    fallback = snapshot == "faults" and step in assembly.BATCH_FAULTS
+                    fallback = snapshot in ("faults", "parkfault") and step in assembly.BATCH_FAULTS
                     result = "fallback" if fallback else "hit"
                     if snapshot not in BATCH_MODES or not discarded or line.split()[-1] != result:
                         raise RuntimeError("unexpected batch outcome")
@@ -421,6 +459,8 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 start_cpu, first = cpu, requests
             match = re.search(r"\] cycle built (\d+) (\d+)", line)
             if match:
+                if pending_marker is not None:
+                    raise RuntimeError("missing marker publication")
                 if step and snapshot in BATCH_MODES:
                     if row["hits"] + row["fallbacks"] != min(discarded, 2):
                         raise RuntimeError("missing retry batch result")
@@ -438,6 +478,8 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     if ack:
                         row["ack_ms"] = int(ack[1]) / 1e6
                     if build:
+                        if snapshot:
+                            row["nonmarker_requests"] = requests - source_start - row["marker_requests"]
                         row.update(source_requests=requests - source_start,
                                    verify_requests=row.get("verify_requests", 0) + requests - phase_start[0],
                                    verify_cpu_ms=row.get("verify_cpu_ms", 0) + (cpu - phase_start[2]) / 1e6,
@@ -454,6 +496,14 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
             raise RuntimeError("incomplete trial")
         if cancelled != (vm.stdin is not None):
             raise RuntimeError("missing wake cancellation")
+        if snapshot in PARKED:
+            if lifecycle is None:
+                raise RuntimeError("missing timeout or cancellation")
+            resources["abandon_ms"], resources["cancel_wait_ms"] = lifecycle
+        if stress:
+            if len(waits) != sum(map(assembly.conflicts, assembly.HOOKS)):
+                raise RuntimeError("missing editor barrier")
+            resources.update(marker_max_ms=max(waits), marker_median_ms=median(waits))
         return cold, rows, samples, probes, resources
     except BaseException:
         sys.stderr.write("".join(history))
@@ -512,7 +562,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         if graph:
             tags = {"steady": b"S", "stress": b"T", "rollback": b"T", "selective": b"U",
                     "batched": b"B", "faults": b"B", "idle": b"C"}
-            tag = tags.get(snapshot, b"R" if reuse else b"G")
+            tags["delayed"] = b"B"
+            tag = b"W" if snapshot in PARKED else tags.get(snapshot, b"R" if reuse else b"G")
             key = tag + bytes(31)
         publish(root, groups, 0, [], True, key)
         pipe = policy in ("wake", "notify", "shared", "second", "quiet", "output", "single", "burst") + CANCEL_POLICIES
@@ -634,6 +685,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                                           for i in (4, 5, 10, 14, 15, 20)}
             if snapshot:
                 stats["snapshot"] = snapshot
+                metrics += ("editor_cpu_ms", "marker_probes", "marker_requests", "marker_bytes",
+                            "marker_cpu_ms", "marker_ms", "nonmarker_requests")
                 metrics += ("batch_bytes", "prepare_ms", "prepare_cpu_ms", "hits", "fallbacks")
             if snapshot in STRESS_MODES:
                 stats["discarded_runs"] = sum(r.get("rejected_runs", 0) for r in warm)
@@ -667,6 +720,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                 exhausted = stats["conflicts"]["16"]
                 exhausted["exhausted_ms"] = exhausted.pop("verified_ms")
                 stats["warm_totals"]["verified_ms"] -= exhausted["exhausted_ms"]
+                stats["verified_max_ms"] = max(r["verified_ms"] for i, r in enumerate(warm, 1)
+                                               if i not in (1, 16))
                 del stats["assembly"], stats["after_failure"]
         if policy in ("shared", "second"):
             if not resources or any(not r.get("probes") for r in warm):
@@ -696,17 +751,18 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 def main(binary, probe, image, experiment=None):
     if experiment in ("--concurrent", "--snapshot", "--selective", "--retry-batch",
-                      "--retry-faults", "--retry-idle"):
+                      "--retry-faults", "--retry-idle", "--retry-wait"):
         stress = experiment not in ("--snapshot", "--retry-idle")
         modes = {"--concurrent": ("stress",), "--snapshot": (None, "steady"),
                  "--selective": ("rollback", "selective"), "--retry-batch": ("selective", "batched"),
+                 "--retry-wait": ("batched", "parked", "delayed", "parkdelay", "parkfault"),
                  "--retry-idle": ("steady", "idle"), "--retry-faults": ("faults",)}[experiment]
         arms = [(policy, mode) for order in (modes, modes[::-1])
                 for policy in ("quiet", "stop4") for mode in order]
         assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
                                              build=build, delta=True, native=True, retained=True,
                                              directory=True, graph=True, reuse=True, snapshot=arm[1]),
-                     arms, graph=True, recovery=True, stress=stress, revert=experiment in ("--selective", "--retry-batch", "--retry-faults"))
+                     arms, graph=True, recovery=True, stress=stress, revert=stress and experiment != "--concurrent")
         return
     if experiment == "--recovery":
         arms = [(policy, reuse) for order in (False, True)
@@ -827,7 +883,8 @@ def main(binary, probe, image, experiment=None):
 
 if __name__ == "__main__":
     if sys.argv[1] in ("--stress-editor", "--steady-editor", "--rollback-editor",
-                       "--batched-editor", "--faults-editor", "--idle-editor"):
+                       "--batched-editor", "--faults-editor", "--idle-editor", "--delayed-editor",
+                       "--parked-editor", "--parkdelay-editor", "--parkfault-editor"):
         editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False, graph=True, recovery=True,
                snapshot=sys.argv[1][2:-7])
     elif sys.argv[1] == "--recovery-editor":

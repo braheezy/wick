@@ -329,7 +329,9 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Selective retry invalidation](PLAN.md#7i-bound-recompilation-after-a-rejected-snapshot) retains only untouched objects whose keys still match after a complete source rehash. In the controlled conflict schedule, discarded assembler invocations fell from 234 to 38 and mean verified latency fell by 64%. Exhaustion still forces a cold rebuild. Hashing accounts for about 78% of remaining source submissions.
 
-[Batched retry reads](PLAN.md#7j-batch-input-reads-for-full-retry-verification) reduced source submissions by 32% on the same conflict schedule. Verified latency fell by 5% quiet and 7% contended including about 24 ms of host preparation per schedule. All 16 invalid or missing batches fell back to full scans. The experiment depends on the cooperating editor and showed no conflict-free gain. Isolate the cost of polling during publication next.
+[Batched retry reads](PLAN.md#7j-batch-input-reads-for-full-retry-verification) reduced source submissions by 32% on the same conflict schedule. Verified latency fell by 5% quiet and 7% contended including about 24 ms of host preparation per schedule. All 16 invalid or missing batches fell back to full scans. The experiment depends on the cooperating editor and showed no conflict-free gain.
+
+[Bounded editor waits](PLAN.md#7k-measure-and-reduce-polling-during-retry-preparation) cut marker submissions by 72–76% during delayed edits, with roughly 57% less VM CPU in those waits. Verified latency increased under both delayed schedules. Keep parking experimental. These probes synchronize injected edits in the test harness. The remaining filesystem traffic barely changed.
 
 Potential design:
 

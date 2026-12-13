@@ -105,6 +105,8 @@ def inject(root, step, attempt, revert=False, batch=None):
         raise RuntimeError("unexpected concurrent edit")
     version = step * 8 + 2 * attempt
     epoch(root, version + 1)
+    if batch in ("delayed", "parkdelay") and step in (5, 14):
+        time.sleep(.008)
     if step in (8, 14):
         (root / "value.h").unlink()
     elif step in (9, 13):
@@ -123,7 +125,7 @@ def inject(root, step, attempt, revert=False, batch=None):
             f.truncate()
     if batch and attempt + 1 < 3:
         start, cpu = time.monotonic_ns(), time.thread_time_ns()
-        fault = BATCH_FAULTS.get(step) if batch == "faults" else None
+        fault = BATCH_FAULTS.get(step) if batch in ("faults", "parkfault") else None
         digest, size = prepare_batch(root, version + 2, fault)
         epoch(root, version + 2, digest)
         return size, time.monotonic_ns() - start, time.thread_time_ns() - cpu

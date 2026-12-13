@@ -79,8 +79,8 @@ fn dirtyMask(previous: ?u8, step: u8, notice: *const Key) u8 {
 
 // Worker pipe record: token, status, attempts, SHA-256, source mask,
 // then a little-endian bitmap in object digest order and verified byte count.
-// Last byte records ordinary scan, batch hit or fallback.
-pub const Report = [57]u8;
+// Byte 56 records scan, hit or fallback. Byte 57 requests wait lifecycle checks.
+pub const Report = [58]u8;
 const extra_count = @bitSizeOf(u96);
 const unit_count = outputs.len + extra_count;
 
@@ -156,13 +156,63 @@ fn stable(start: u8, end: u8) bool {
     return start & 1 == 0 and start == end;
 }
 
-fn inject(io: Io, hook: u8, start: u8) !void {
-    try boundary(hook);
-    // Wait for the deterministic mid-pass edit, independent of the final check.
-    for (0..1024) |_| {
-        if ((try epoch(io)).version == start + 2) return;
+// Linux v6.8 poll(2). The lifecycle parent owns the sole stdin writer.
+// No next-generation command is legal until this worker returns a report.
+const Wait = enum { spin, parked, cancel_test };
+const parked_limit = 128;
+pub const cancel_wait = '!';
+
+fn publicationReady(start: u8, seen: u8) !bool {
+    // The worker starts from an accepted even generation. Only its odd
+    // write marker and the immediately following commit are legal here.
+    if (start & 1 != 0 or start > 252) return error.InvalidEpoch;
+    if (seen < start or seen > start + 2) return error.InvalidEpoch;
+    return seen == start + 2;
+}
+
+fn waitForEpoch(io: Io, start: u8, mode: Wait) !u16 {
+    const limit: usize = if (mode == .spin) 1024 else parked_limit;
+    for (0..limit) |index| {
+        const seen = (try epoch(io)).version;
+        if (try publicationReady(start, seen)) return @intCast(index + 1);
+        if (mode == .spin or index + 1 == limit) continue;
+        if (mode == .cancel_test and index == 0) {
+            if (linux.write(2, "!", 1) != 1) return error.Progress;
+        }
+        var event = [_]linux.pollfd{.{ .fd = 0, .events = linux.POLL.IN, .revents = 0 }};
+        const ready = linux.poll(&event, 1, 1);
+        if (ready == 0) continue;
+        if (ready != 1 or event[0].revents != linux.POLL.IN) return error.EditorDisconnected;
+        var token: [1]u8 = undefined;
+        if (linux.read(0, &token, 1) != 1 or token[0] != cancel_wait)
+            return error.StaleGeneration;
+        return error.EditorCancelled;
     }
     return error.EditorTimeout;
+}
+
+fn inject(io: Io, hook: u8, start: u8, parked: bool) !void {
+    try boundary(hook);
+    const probes = try waitForEpoch(io, start, if (parked) .parked else .spin);
+    var count: [2]u8 = undefined;
+    std.mem.writeInt(u16, &count, probes, .little);
+    if (linux.write(1, &count, count.len) != count.len) return error.Progress;
+    // Keep source work out of the interval sampled by the lifecycle parent.
+    try boundary(hook);
+}
+
+fn checkWaitLifecycle(io: Io, version: u8) !void {
+    // The editor has stopped at this version. No publication can satisfy
+    // either wait. A subsequent build checks pipe framing after cancellation.
+    try boundary('W');
+    if (waitForEpoch(io, version, .parked)) |_| {
+        return error.UnexpectedPublication;
+    } else |err| if (err != error.EditorTimeout) return err;
+    try boundary('T');
+    if (waitForEpoch(io, version, .cancel_test)) |_| {
+        return error.UnexpectedPublication;
+    } else |err| if (err != error.EditorCancelled) return err;
+    try boundary('C');
 }
 
 // Private 7j fixture. Fixed slots a, b/moved, c, header, extra0..95.
@@ -209,6 +259,7 @@ fn readBatch(io: Io, version: u8, expected: ?Key) !?Sources {
 }
 
 pub const Cache = struct {
+    parked: bool = false,
     batch_enabled: bool = false,
     guarded: bool = false,
     stress: bool = false,
@@ -249,7 +300,7 @@ pub const Cache = struct {
         std.debug.assert(inputs.len <= unit_count);
         var rebuilt: u128 = 0;
         for (inputs, 0..) |name, i| {
-            if (i == 3 and self.hook == asm_hook) try inject(io, asm_hook, self.start);
+            if (i == 3 and self.hook == asm_hook) try inject(io, asm_hook, self.start, self.parked);
             var obj: [32]u8 = undefined;
             const out = try outputPath(i, &obj);
             // Empty the cache again for the first contested generation.
@@ -294,8 +345,9 @@ pub const Cache = struct {
         const step = code - '@';
         if (step == 0) {
             const valid = std.mem.allEqual(u8, notice[1..], 0);
-            self.batch_enabled = valid and (notice[0] == 'B' or notice[0] == 'C');
-            self.selective = valid and (notice[0] == 'U' or notice[0] == 'B');
+            self.parked = valid and notice[0] == 'W';
+            self.batch_enabled = self.parked or (valid and (notice[0] == 'B' or notice[0] == 'C'));
+            self.selective = self.parked or (valid and (notice[0] == 'U' or notice[0] == 'B'));
             self.stress = self.selective or (valid and notice[0] == 'T');
             self.guarded = self.stress or self.batch_enabled or (valid and notice[0] == 'S');
             self.reuse_after_failure = self.guarded or (valid and notice[0] == 'R');
@@ -318,7 +370,11 @@ pub const Cache = struct {
             const end = commit.version;
             if (stable(self.start, end)) {
                 if (report[1] == 0 or self.reuse_after_failure) self.previous = step;
-                return sendReport(&report);
+                const check_wait = self.parked and step == 20;
+                report[57] = @intFromBool(check_wait);
+                try sendReport(&report);
+                if (check_wait) try checkWaitLifecycle(io, end);
+                return;
             }
             self.reject(std.mem.readInt(u128, report[36..52], .little), attempt + 1 == attempts_max);
             report[1] = conflict;
@@ -392,7 +448,7 @@ pub const Cache = struct {
         var paths: [unit_count][32]u8 = undefined;
         var inputs: [unit_count][:0]const u8 = undefined;
         for (0..count) |i| {
-            if (i == 48 and self.hook == hash_hook) try inject(io, hash_hook, self.start);
+            if (i == 48 and self.hook == hash_hook) try inject(io, hash_hook, self.start, self.parked);
             const src = &paths[i];
             inputs[i] = if (i < names.len) names[i] else try std.fmt.bufPrintSentinel(
                 src,
@@ -499,4 +555,14 @@ test "retry batches bind the epoch, spelling, every slot and exact frame length"
     try std.testing.expectError(error.BadBatch, decodeBatch(bytes, 18, fixtureDigest(bytes)));
     frame[5] = 0xff;
     try std.testing.expectError(error.BadBatch, decodeBatch(bytes, 18, fixtureDigest(bytes)));
+}
+
+test "editor wait accepts only the next even publication" {
+    try std.testing.expect(!try publicationReady(18, 18));
+    try std.testing.expect(!try publicationReady(18, 19));
+    try std.testing.expect(try publicationReady(18, 20));
+    try std.testing.expectError(error.InvalidEpoch, publicationReady(18, 17));
+    try std.testing.expectError(error.InvalidEpoch, publicationReady(18, 22));
+    try std.testing.expectError(error.InvalidEpoch, publicationReady(19, 20));
+    try std.testing.expectError(error.InvalidEpoch, publicationReady(254, 0));
 }
