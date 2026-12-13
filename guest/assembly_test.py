@@ -2,6 +2,10 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from assembly_observer import Observer, MAX_ATTEMPTS
+from discovery import RootChanged
 
 from assembly_bench import edit, expected_mask, notification, verify
 
@@ -71,6 +75,82 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(1, verify(line + "0" * 64, 4, expected))
         with self.assertRaises(RuntimeError):
             verify(line + "a" * 64, 4, expected)
+
+
+class ObserverTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        edit(self.root, 0)
+        self.detector = Observer(self.root)
+        self.addCleanup(self.detector.__exit__)
+        self.assertEqual((15, True, 0), self.detector.reconcile())
+
+    def test_observe_changes_without_editor_masks(self):
+        for step in range(1, 21):
+            edit(self.root, step)
+            mask, full, retries = self.detector.reconcile()
+            self.assertEqual((0, 1, 2, 8, 8)[(step - 1) % 5], mask)
+            self.assertFalse(full)
+            self.assertEqual(0, retries)
+            self.assertLessEqual(len(self.detector.watches), 5)
+            self.assertEqual((0, False, 0), self.detector.reconcile())
+            self.assertEqual(0, self.detector.hashed)
+
+    def test_lost_history_reopens_and_hashes_every_input(self):
+        edit(self.root, 2)
+        self.detector.drop()
+        self.assertEqual((1, True, 0), self.detector.reconcile())
+        self.assertEqual(4, self.detector.hashed)
+        self.assertEqual(5, len(self.detector.watches))
+
+    def test_mid_pass_rename_retries_both_edits(self):
+        edit(self.root, 2)
+        result = self.detector.reconcile(lambda: edit(self.root, 3))
+        self.assertEqual((3, True, 1), result)
+        self.assertEqual((0, False, 0), self.detector.reconcile())
+
+    def test_recreation_after_last_stat_forces_retry(self):
+        edit(self.root, 4)
+        self.detector.reconcile()
+        check = self.detector.check_root
+        checks = 0
+
+        def recreate():
+            nonlocal checks
+            check()
+            checks += 1
+            if checks == 2:
+                edit(self.root, 5)
+
+        with patch.object(self.detector, "check_root", recreate):
+            self.assertEqual((8, True, 1), self.detector.reconcile())
+
+    def test_retry_exhaustion_preserves_baseline(self):
+        before = self.detector.baseline
+        edit(self.root, 7)
+        with patch.object(self.detector, "stable", return_value=False) as check:
+            with self.assertRaisesRegex(RuntimeError, "did not stabilize"):
+                self.detector.reconcile()
+        self.assertEqual(MAX_ATTEMPTS, check.call_count)
+        self.assertIs(before, self.detector.baseline)
+        self.assertEqual({}, self.detector.watches)
+        self.assertEqual((1, True, 0), self.detector.reconcile())
+
+    def test_reject_symlink_and_root_replacement(self):
+        path = self.root / "a.s"
+        path.unlink()
+        path.symlink_to("b.s")
+        with self.assertRaises(OSError):
+            self.detector.reconcile()
+        # Move the anchored directory inside a second disposable directory.
+        with tempfile.TemporaryDirectory() as folder:
+            moved = Path(folder) / "old"
+            self.root.rename(moved)
+            self.root.mkdir()
+            with self.assertRaises(RootChanged):
+                self.detector.reconcile()
 
 
 if __name__ == "__main__":

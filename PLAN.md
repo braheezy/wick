@@ -1549,3 +1549,34 @@ For assembly only, the 32-byte key slot of the existing generation batch carries
 ### 7b. Verify dependency changes from an independent editor
 
 Compare writer-supplied masks and full verification with native macOS observation of the same real assembly workload. Remove edit hints from the independent writer. Include a same-size timestamp-preserving overwrite, atomic save, rename, failed compile, dropped event history and an edit during reconciliation. Require a stable generation or bounded retry before publishing, rescan after gaps and verify every result against a clean build. Separate detection CPU and latency, source and peer requests, and total edit latency. Alternate policies under contention to investigate the 7a timing regressions.
+
+**Experiment.** Use the Go 1.27.5 assembler and three-unit workload from milestone 7. Run three rotations of full reads, writer-supplied masks and native observation, both quiet and with four-record early stop. Each policy occupies each boot position once under each load. Only the supplied-mask writer reports changed files. The independent writer sends a completion timestamp so the driver knows when to reconcile. It supplies no paths or dirty bits.
+
+```sh
+python3 -B guest/assembly_test.py
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --observe
+```
+
+The host harness uses macOS kqueue vnode events at explicit build boundaries. It checks the five possible names relative to an anchored directory descriptor, refusing symlinks and nonregular files. It rearms replaced files before reading, hashes new, changed or signalled files and checks all path stamps again before draining events. A parent watch covers creation of missing files. Both names of the renamed unit map to one dependency bit. Each read is bounded at 8,193 bytes. The previous baseline survives failed passes. Instability triggers a fresh scan and three failed attempts abort publication.
+
+Drop native history at generations 12 and 18, matching the writer control's missing and replayed notifications. Generation 21 forces guest verification. At generation 22 the driver asks the independent writer to rename the second unit after both names have already been sampled. A retry is mandatory. The writer is otherwise idle until the acknowledged result. This protocol provides a checked build boundary for the fixture, with no atomic snapshot guarantee for arbitrary concurrent editors.
+
+**Accounting.** For each boot use the 19 warm generations from 7a. Detection wall time starts at writer completion and includes pipe delivery. CPU counts the host driver thread during reconciliation, excluding the editor and VM. Total latency runs from writer completion through the verified build acknowledgement. Source and competing requests use 7a's phase boundaries. Report per-edit mean times and per-boot request totals.
+
+**Hardware results.** All 414 reports across 18 boots matched the clean assembler reference, including 72 expected failures. Each boot reused 41 of 57 warm object opportunities. All six native boots rescanned after both losses and retried the mid-pass rename exactly once. The table uses the median of the three per-boot measurements. The last column retains mean verified latency for each round in order.
+
+| Load | Validation | Detect µs | Detect CPU µs | Source | Peer | VM CPU ms/edit | Verified ms, rounds 1 / 2 / 3 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Quiet | Full | 9.1 | 1.2 | 703 | 0 | 2.09 | 1.861 / 1.927 / 1.915 |
+| Quiet | Writer | 11.4 | 2.7 | 444 | 0 | 1.85 | 1.781 / 1.778 / 1.755 |
+| Quiet | Native | 142.0 | 122.7 | 445 | 0 | 1.85 | 1.898 / 1.952 / 1.914 |
+| Early stop | Full | 12.3 | 1.6 | 683 | 1901 | 4.45 | 3.686 / 3.283 / 3.379 |
+| Early stop | Writer | 17.6 | 3.9 | 424 | 1901 | 4.07 | 3.233 / 3.135 / 3.151 |
+| Early stop | Native | 171.1 | 148.6 | 421 | 1902 | 4.24 | 3.331 / 3.456 / 3.624 |
+
+**Decision.** Native observation saved about 37–38% of source requests. The wall time of host reconciliation largely consumed the quiet build savings. With early stop, native observation beat full reads in only one round. The writer arm improved on full reads in all three contended rotations, so these runs did not reproduce the writer timing regression from 7a or establish its cause. Keep full verification as the default and retain the native observer as a correctness control.
+
+### 7c. Reduce the cost of native source observation
+
+Compare the checked host observer with a Zig implementation that retains file descriptors and avoids reopening unchanged paths. Keep the writer independent. Measure host opens, metadata checks, bytes hashed, detection CPU and end-to-end verified latency under the same rotated quiet and contended schedules. Preserve bounded retries and revalidation after lost history, watch replacement, missing-file creation and root replacement. Include a larger source set to quantify descriptor pressure before selecting a policy.

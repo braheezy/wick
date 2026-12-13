@@ -39,7 +39,7 @@ def data(index, version):
     return struct.pack("<II", index, version) * 16
 
 
-def editor(root, count, build=False):
+def editor(root, count, build=False, hints=True):
     # No detector, journal, or expected keys are visible to the writer.
     for step in range(1, 24):
         if sys.stdin.readline() != "edit\n":
@@ -47,7 +47,10 @@ def editor(root, count, build=False):
         case = (step - 1) % 5
         if build:
             mask = assembly.edit(root, step)
-            print(now_ns(), mask, flush=True)
+            if hints:
+                print(now_ns(), mask, flush=True)
+            else:
+                print(now_ns(), flush=True)
             continue
         elif step == 23:
             tmp = root / "pkg0/.saving"
@@ -110,6 +113,8 @@ def change(child, changes=None):
         if len(result) != 2 or int(result[1]) not in (0, 1, 2, 4, 8):
             raise RuntimeError("bad assembly edit")
         changes.append(int(result[1]))
+    elif len(result) != 1:
+        raise RuntimeError("unexpected editor hints")
     done = int(result[0])
     if not start <= done <= now_ns():
         raise RuntimeError("invalid editor completion time")
@@ -162,7 +167,7 @@ def publish(root, groups, step, ids, full, key):
     tmp.replace(root / ".batch")
 
 
-def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta):
+def measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer):
     history = deque(maxlen=16)
     rows = []
     cpu = None
@@ -273,12 +278,28 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                 step += 1
                 expected, key, package = references[step]
                 before_edit, before_requests, prompt = cpu, requests, wall
-                changes = [] if build else None
+                changes = [] if build and delta and observer is None else None
                 done = change(writer, changes)
-                ids, full, row = reconcile(detector, writer, expected, step, changes)
-                if delta:
-                    key = assembly.notification(step, changes, previous)
-                    previous = key
+                started = time.thread_time_ns()
+                if observer is not None:
+                    if step in (12, 18):
+                        observer.drop()
+                    barrier = (lambda: change(writer)) if step == 22 else None
+                    bits, full, retries = observer.reconcile(barrier)
+                    if step == 22 and not retries:
+                        raise RuntimeError("mid-pass rename was not detected")
+                    full = full or step == 21
+                    ids = [0]
+                    key = bytes((ord("D"), step - 1, step, bits)) + bytes(28)
+                    row = dict(watches=len(observer.watches), hashed=observer.hashed,
+                               dirty=bits, retries=retries, rescan=int(full))
+                else:
+                    ids, full, row = reconcile(detector, writer, expected, step, changes)
+                    if delta:
+                        key = assembly.notification(step, changes, previous)
+                        previous = key
+                if build:
+                    row["detection_cpu_ms"] = (time.thread_time_ns() - started) / 1e6
                 reconciled = now_ns()
                 row["during"] = 0
                 row["detect_ms"] = (reconciled - done) / 1e6
@@ -342,7 +363,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -356,8 +377,16 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         signal = stack.enter_context((root / ".step").open("w+b"))
         signal.write(bytes([0, WAITS.index(policy) | (64 if build else 0) | (128 if traffic else 0)]))
         signal.flush()
+        observer = None
+        if native:
+            from assembly_observer import Observer
+            observer = stack.enter_context(Observer(root))
+            observer.reconcile()
+        writer_mode = "--editor"
+        if build:
+            writer_mode = "--assembly-editor" if delta and not native else "--independent-editor"
         writer = stack.enter_context(subprocess.Popen(
-            [sys.executable, "-B", __file__, "--assembly-editor" if build else "--editor", root, str(len(state))],
+            [sys.executable, "-B", __file__, writer_mode, root, str(len(state))],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE))
         stack.callback(writer.kill)
         detector = None
@@ -391,7 +420,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         timer = threading.Timer(40, stop)
         timer.start()
         try:
-            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build, delta)
+            cold, rows, samples, probes, resources = measure(vm, writer, detector, root, groups, references, signal, policy, build, delta, observer)
             if detector:
                 # End with a pending event, without issuing another generation.
                 name(root, 0).write_bytes(data(0, 99))
@@ -470,8 +499,12 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
             stats.update(resources)
             stats["attempts"] = sum(r["assembler_runs"] for r in warm[1:])
             stats["cache_hits"] = 3 * (len(warm) - 1) - stats["attempts"]
-            metrics = ("verified_ms", "vm_cycle_ms", "source_requests", "peer_requests", "cycle_requests")
-            stats["validation"] = "delta" if delta else "full"
+            metrics = ("verified_ms", "vm_cycle_ms", "source_requests", "peer_requests",
+                       "cycle_requests", "detect_ms", "detection_cpu_ms")
+            stats["validation"] = "native" if native else ("delta" if delta else "full")
+            if native:
+                stats["race_retries"] = rows[-1]["retries"]
+                stats["rescans"] = [i for i, r in enumerate(rows, 1) if r["rescan"]]
             stats["empty_cache"] = {key: warm[0][key] for key in metrics}
             stats["assembly"] = {}
             for i, case in enumerate(assembly.CASES):
@@ -509,6 +542,16 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--observe":
+        # Rotate policy position across boots with identical edit schedules.
+        arms = []
+        for i in range(3):
+            for policy in ("quiet", "stop4"):
+                for j in range(3):
+                    arms.append((policy, (i + j) % 3))
+        assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
+                                             build=build, delta=arm[1] != 0, native=arm[1] == 2), arms)
+        return
     if experiment in ("--delta", "--delta-reverse"):
         arms = [(policy, delta) for policy in ("quiet", "stop4") for delta in (False, True)]
         assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
@@ -577,7 +620,9 @@ def main(binary, probe, image, experiment=None):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--assembly-editor":
+    if sys.argv[1] == "--independent-editor":
+        editor(Path(sys.argv[2]), int(sys.argv[3]), True, hints=False)
+    elif sys.argv[1] == "--assembly-editor":
         editor(Path(sys.argv[2]), int(sys.argv[3]), True)
     elif sys.argv[1] == "--editor":
         editor(Path(sys.argv[2]), int(sys.argv[3]))
