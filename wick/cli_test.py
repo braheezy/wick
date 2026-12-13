@@ -1,6 +1,7 @@
-"""Docker CLI 29.10.2 foreground integration. No credentials or existing daemon."""
+"""Docker CLI 29.10.2 image, lifecycle and network integration. No credentials or existing daemon."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import http.client
 import os
 from pathlib import Path
 import re
@@ -196,6 +197,76 @@ def detached_runs(docker, env, stage, live, limits):
         raise RuntimeError("stale launch file")
 
 
+def network_runs(docker, env, mode):
+    def cli(*args, success=True):
+        result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=30)
+        if (result.returncode == 0) != success:
+            raise RuntimeError(result)
+        if args[0] == "logs":
+            return result.stdout + result.stderr
+        return result.stdout
+
+    if mode == "--egress":
+        for isolated in (False, True):
+            script = ("! nslookup example.com 10.73.0.3 && echo isolated" if isolated else
+                      "nslookup example.com && wget -T 5 -O /tmp/result http://example.com/ && test -s /tmp/result")
+            flags = ["--network", "none"] if isolated else []
+            cli("run", "-d", "--name", "net", *flags, "alpine", "sh", "-c", script)
+            status = cli("wait", "net")
+            logs = cli("logs", "net")
+            print("network", status, logs, flush=True)
+            marker = b"Network unreachable" if isolated else b"example.com"
+            if status != b"0\n" or marker not in logs:
+                raise RuntimeError("network probe failed")
+            cli("rm", "net")
+        return
+
+    with socket.socket() as reserve:
+        reserve.bind(("127.0.0.1", 0))
+        port = reserve.getsockname()[1]
+        mapping = f"127.0.0.1:{port}:8080"
+        if mode == "--port-conflict":
+            reserve.listen(1)
+            cli("run", "-d", "--name", "web", "-p", mapping, "alpine", "sleep", "10",
+                success=False)
+            if cli("ps", "-aq"):
+                raise RuntimeError("failed start retained a container")
+    generations = ("retry",) if mode == "--port-conflict" else ("first", "second")
+    for generation in generations:
+        script = (f"while :; do printf 'HTTP/1.0 200 OK\\r\\nContent-Length: {len(generation)+1}"
+                  f"\\r\\n\\r\\n{generation}\\n' | nc -l -p 8080 || exit 1; done")
+        cli("run", "-d", "--name", "web", "-p", mapping, "alpine", "sh", "-c", script)
+        reported = cli("port", "web", "8080/tcp")
+        if reported != f"127.0.0.1:{port}\n".encode():
+            raise RuntimeError(("wrong published address", reported))
+        for _ in range(20):
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+            try:
+                client.request("GET", "/")
+                response = client.getresponse()
+                body = response.read(128)
+                if response.status != 200 or body != (generation + "\n").encode():
+                    raise RuntimeError((response.status, body))
+                print("HTTP", response.status, body, flush=True)
+                break
+            except OSError as err:
+                if cli("inspect", "-f", "{{.State.Running}}", "web") != b"true\n":
+                    raise RuntimeError(("service exited", cli("logs", "web"))) from err
+                time.sleep(0.05)
+            finally:
+                client.close()
+        else:
+            raise RuntimeError("HTTP service unavailable")
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as pending:
+            pending.sendall(b"GET / HTTP/1.0")
+            cli("stop", "-t", "0", "web")
+        with socket.socket() as check:
+            check.settimeout(1)
+            if check.connect_ex(("127.0.0.1", port)) == 0:
+                raise RuntimeError("listener survived stop")
+        cli("rm", "web")
+
+
 def run(probe, image, *options):
     program = None
     if image == "--image-test":
@@ -206,11 +277,12 @@ def run(probe, image, *options):
     mode = next(iter(modes), None)
     if not program and mode not in (None, "--pull"):
         raise ValueError("this check requires the image test")
-    detached = mode in ("--detached", "--detached-pull", "--detached-limits")
+    networking = mode in ("--publish", "--egress", "--port-conflict")
+    detached = networking or mode in ("--detached", "--detached-pull", "--detached-limits")
     if detached and "--connected" in options:
         raise ValueError("detached clients require a named socket")
     cases = () if detached else commands(program, mode)
-    live_pull = mode in ("--pull", "--detached-pull")
+    live_pull = networking or mode in ("--pull", "--detached-pull")
     disconnect = mode == "--disconnect"
     docker = shutil.which("docker")
     if not docker:
@@ -258,7 +330,10 @@ def run(probe, image, *options):
         output = reader.submit(vm.stdout.read, 1024 * 1024)
         if detached:
             try:
-                detached_runs(docker, env, stage, live_pull, mode == "--detached-limits")
+                if networking:
+                    network_runs(docker, env, mode)
+                else:
+                    detached_runs(docker, env, stage, live_pull, mode == "--detached-limits")
             except Exception:
                 vm.kill()
                 print(output.result(timeout=5)[-2000:])

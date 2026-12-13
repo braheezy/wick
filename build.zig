@@ -132,25 +132,15 @@ pub fn build(b: *std.Build) void {
     }
 
     addKernel(b);
-    const translate = b.addSystemCommand(&.{
-        "/bin/sh",           "-eu",           "-c",
-        \\sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
-        \\export ZIG_LOCAL_CACHE_DIR="$3.translate-cache"
-        \\out="$3.tmp.$$"
-        \\trap 'rm -f "$out"' EXIT
-        \\"$1" translate-c -target aarch64-macos -lc -isystem "$sdk/usr/include" \
-        \\    -F "$sdk/System/Library/Frameworks" "$2" > "$out"
-        \\mv -f "$out" "$3"
-        ,
-        "wisp-hvf-bindings", b.graph.zig_exe,
-    });
-    translate.addFileArg(b.path("src/hvf/bindings.h"));
-    const generated_bindings = translate.addOutputFileArg("hvf.zig");
-    // SDK headers can change independently of the repository inputs.
-    translate.has_side_effects = true;
-    b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK")
-        .dependOn(&translate.step);
+    const nat = b.option(bool, "wick-nat", "Enable Wick IPv4 through libslirp") orelse false;
+    const generated_bindings = hostBindings(b, false);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
+    const wick_bindings = if (nat)
+        b.createModule(.{ .root_source_file = hostBindings(b, true) })
+    else
+        bindings;
+    const generate_hvf = b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK");
+    generated_bindings.addStepDependencies(generate_hvf);
     wisp.addImport("hvf", bindings);
     wisp.linkFramework("Hypervisor", .{});
     wisp.link_libc = true;
@@ -242,6 +232,7 @@ pub fn build(b: *std.Build) void {
     if (balloon and !network) linux_smoke.dependOn(&b.addFail("balloon requires wick-net").step);
     options.addOption(bool, "balloon", balloon);
     options.addOption(bool, "network", network);
+    options.addOption(bool, "nat", nat);
     const block = (b.option(bool, "block", "Check Virtio block across two boots") orelse false) or seed != null;
     options.addOption(bool, "cache", seed != null);
     options.addOption(bool, "block", block);
@@ -393,13 +384,21 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    if (nat) {
+        if (!wick or replay or !tree) {
+            const fail = b.addFail("wick-nat requires -Dwick=true -Dtree=true without replay");
+            linux_probe.step.dependOn(&fail.step);
+        }
+        linux_probe.root_module.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
+        linux_probe.root_module.linkSystemLibrary("slirp", .{ .use_pkg_config = .no });
+    }
     linux_probe.root_module.addOptions("options", options);
     const tree_module = b.createModule(.{ .root_source_file = b.path("guest/tree.zig") });
     tree_module.addOptions("tree_options", tree_options);
     linux_probe.root_module.addImport("tree", tree_module);
     linux_probe.root_module.addImport("wick", b.createModule(.{
         .root_source_file = b.path("wick/server.zig"),
-        .imports = &.{.{ .name = "c", .module = bindings }},
+        .imports = &.{.{ .name = "c", .module = wick_bindings }},
     }));
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
     linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_dtb });
@@ -823,4 +822,25 @@ fn addKernel(b: *std.Build) void {
         install.step.dependOn(&verify.step);
         step.dependOn(&install.step);
     }
+}
+
+fn hostBindings(b: *std.Build, nat: bool) std.Build.LazyPath {
+    const translate = b.addSystemCommand(&.{
+        "/bin/sh",           "-eu",           "-c",
+        \\sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
+        \\export ZIG_LOCAL_CACHE_DIR="$3.translate-cache"
+        \\out="$3.tmp.$$"
+        \\trap 'rm -f "$out"' EXIT
+        \\"$1" translate-c -target aarch64-macos -lc -isystem "$sdk/usr/include" \
+        \\    -F "$sdk/System/Library/Frameworks" ${4:+-isystem "$4"} "$2" > "$out"
+        \\mv -f "$out" "$3"
+        ,
+        "wisp-hvf-bindings", b.graph.zig_exe,
+    });
+    translate.addFileArg(b.path(if (nat) "wick/nat.h" else "src/hvf/bindings.h"));
+    const output = translate.addOutputFileArg(if (nat) "wick_nat.zig" else "hvf.zig");
+    if (nat) translate.addArg("/opt/homebrew/include");
+    // SDK headers can change independently of the repository inputs.
+    translate.has_side_effects = true;
+    return output;
 }

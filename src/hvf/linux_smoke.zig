@@ -414,6 +414,19 @@ fn bootGuest(
     defer if (wick_enabled and trial.foreground == null) server.deinit();
     const setup_started = std.Io.Clock.awake.now(io);
     var handoff = FsWorker.Handoff{};
+    const Nat = @import("wick").Nat;
+    const nat = if (nat_enabled) try std.heap.page_allocator.create(Nat) else {};
+    defer if (nat_enabled) std.heap.page_allocator.destroy(nat);
+    if (nat_enabled) {
+        nat.* = .{ .context = vm, .wake = wakeVm };
+        try nat.init();
+        server.nat = nat;
+        devices.net.backend = .{ .context = nat, .exchange = Nat.transmit, .queued = true };
+    }
+    defer if (nat_enabled) {
+        server.nat = null;
+        nat.deinit();
+    };
     try vm.start(io, .{
         .block = if (block_enabled) &device else null,
         .fs = if (fs_enabled) &devices.fs else null,
@@ -427,6 +440,7 @@ fn bootGuest(
     };
     const result = run(io, setup_started, &devices);
     if (wick_enabled) devices.session.stop();
+    if (nat_enabled) nat.stop();
     try vm.stop();
     if (trial.trace) handoff.report();
     const verified = try result;
@@ -469,6 +483,7 @@ const Net = @import("wisp").net.Device;
 comptime {
     std.debug.assert(Echo.window <= @import("wisp").net.burst_max);
 }
+const nat_enabled = @import("options").nat;
 const net_enabled = @import("options").network;
 const balloon_enabled = @import("options").balloon;
 const Session = @import("wick").Session;
@@ -525,7 +540,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     const vm = devices.vm;
     var console = Console{ .vm = vm, .board = .{
         .control = if (block_enabled or wick_enabled or devices.trial.notify) &devices.control else null,
-        .expansion = if (net_enabled)
+        .expansion = if (net_enabled or nat_enabled)
             .{ .network = &devices.net }
         else if (devices.trial.port == .separate)
             .{ .console = &devices.data }
@@ -596,6 +611,12 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     var full_at: u64 = 0;
     var profile = @import("ExitProfile.zig"){};
     for (0..exit_count_max) |exit_index| {
+        if (nat_enabled) {
+            const asserted = devices.net.transport.interruptAsserted();
+            try devices.session.server.nat.?.service(&devices.net);
+            if (!asserted and devices.net.transport.interruptAsserted())
+                try vm.setInterrupt(37, true);
+        }
         // Never overwrite a partially sent frame. One outstanding probe
         // gets first service, then the pending generation can use the port.
         if (coexist and devices.control.state == .waiting and devices.control.length == 0) {

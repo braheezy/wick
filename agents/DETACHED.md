@@ -46,4 +46,4 @@ and plain kill send KILL immediately. Stop completes after observed exit.
 Docker Engine API v1.52 support here covers full IDs and simple names,
 unfiltered ps and ps -a, selected inspect fields, snapshot logs, wait, stop,
 kill and removal after exit. Follow, log tail selection, forced removal,
-port publishing and restart persistence remain outside this workflow.
+and restart persistence remain outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.

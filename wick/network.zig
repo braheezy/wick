@@ -241,3 +241,27 @@ pub fn concurrent(io: std.Io, mode: Mode) ![]const u8 {
     }));
     return cache;
 }
+
+// Linux 6.12.121 include/uapi/linux/route.h struct rtentry on arm64.
+// The dedicated VM has a single Ethernet interface and one active image.
+pub fn configureNat() !void {
+    try configure(.LOC);
+    try configure(.NAT);
+    const Route = extern struct {
+        pad: usize = 0,
+        dst: Address = .{ .port = 0, .addr = 0 },
+        gateway: Address,
+        mask: Address = .{ .port = 0, .addr = 0 },
+        flags: u16 = 3, // RTF_UP | RTF_GATEWAY
+        unused: [62]u8 = @splat(0),
+    };
+    comptime {
+        std.debug.assert(@offsetOf(Route, "flags") == 56);
+        std.debug.assert(@sizeOf(Route) == 120);
+    }
+    const fd = try socket();
+    defer close(fd);
+    var route = Route{ .gateway = address(link.host, 0) };
+    const result = linux.ioctl(fd, linux.SIOCADDRT, @intFromPtr(&route));
+    if (result != 0 and linux.errno(result) != .EXIST) return error.DefaultRoute;
+}

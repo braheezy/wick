@@ -227,7 +227,7 @@ pub fn poll(self: *Session) !?[]const u8 {
         self.phase = .done;
     } else {
         const request = try Request.decode(bytes);
-        self.detached = request.mode == .DET;
+        self.detached = request.mode == .DET or request.mode == .PUB;
         self.number = request.id;
         self.connected = request.mode.connected();
         if (self.connected) self.cpu_start = std.Io.Clock.cpu_process.now(self.io);

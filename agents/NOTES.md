@@ -244,9 +244,9 @@ Investigate vectored I/O, copy-on-write backing, APFS cloning, and snapshot supp
 
 ### 7.2 Networking
 
-Implement Virtio-net with a macOS-compatible networking backend.
+Virtio-net supports synchronous replies and independent ingress on the VM owner. Wick's [optional libslirp backend](NETWORK.md) exercises real TCP, DNS and IPv4 egress. The worker owns sockets and exchanges copied frames with the VM owner through two bounded queues.
 
-Evaluate Apple's vmnet framework and userspace networking alternatives.
+Compare this baseline with Apple's vmnet framework and other userspace alternatives before selecting a default. Measure packet copies, wakeups, idle CPU, throughput and tail latency alongside the cost of forwarding and isolation.
 
 Requirements:
 

@@ -83,6 +83,10 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
         .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
         .Image = self.image[0..self.image_len],
         .Created = self.created_s,
+        .Ports = if (server.binding) |b| &[_]@import("publish.zig").ListPort{.{
+            .PublicPort = b.host,
+            .PrivatePort = b.guest,
+        }} else &[_]@import("publish.zig").ListPort{},
         .State = @tagName(server.state),
         .Status = switch (server.state) {
             .running => @as([]const u8, "Up"),
@@ -104,6 +108,9 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{ .Tty = false, .Image = self.image[0..self.image_len] },
         .HostConfig = .{ .AutoRemove = server.automatic },
+        .NetworkSettings = .{ .Ports = @import("publish.zig").Ports{
+            .binding = if (server.state == .running) server.binding else null,
+        } },
         .State = .{
             .Status = @tagName(server.state),
             .Running = server.state == .running,

@@ -65,8 +65,9 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
         const request = try protocol.Request.decode(frame[0..size]);
         if (!network and request.mode.connected()) return error.NetworkDisabled;
         if (balloon and (request.id == '1' or request.id == '2')) try idleCycle(fd);
-        if (request.mode == .DET) {
-            const code = @import("service.zig").serve(fd, request.id) catch 125;
+        if (request.mode == .DET or request.mode == .PUB) {
+            const online = request.mode == .PUB;
+            const code = @import("service.zig").serve(fd, request.id, online) catch 125;
             try reportExit(fd, request.id, code);
             previous_service = request.id;
             continue;
@@ -110,7 +111,7 @@ fn run(fd: i32, id: u8, mode: Mode, cache: bool) !void {
     defer close(child.out);
     defer close(child.err);
     const io = std.Io.Threaded.global_single_threaded.io();
-    if (mode == .IMG) return runImage(fd, id, io, child);
+    if (mode == .IMG or mode == .NAT) return runImage(fd, id, io, child);
     if (mode != .RUN) metrics(io, child.out, child.started, mode) catch |err| {
         var failed: i32 = 0;
         _ = linux.wait4(@intCast(pid), &failed, 0, null);
@@ -256,7 +257,7 @@ pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, inp
     const io = std.Io.Threaded.global_single_threaded.io();
     const started = std.Io.Clock.awake.now(io);
     // Linux 6.8 arm64 clone(2), with a private address space and SIGCHLD.
-    // Only the local-service client uses the dedicated probe VM's eth0.
+    // Only explicit connected workloads share the dedicated VM's eth0.
     const network_flags: u32 = if (mode.host()) 0 else linux.CLONE.NEWNET;
     const flags = linux.CLONE.NEWPID | linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
         linux.CLONE.NEWIPC | network_flags | @as(u32, @backingInt(linux.SIG.CHLD));
@@ -286,8 +287,9 @@ pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, inp
             const ro = linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
             if (linux.mount("wisp", "/image/src", "virtiofs", ro, 0) != 0) std.process.exit(38);
         }
-        if (mode == .IMG) {
-            @import("rootfs.zig").run(io) catch |err| {
+        if (mode == .IMG or mode == .NAT) {
+            if (mode == .NAT) @import("network.zig").configureNat() catch std.process.exit(40);
+            @import("rootfs.zig").run(io, mode == .NAT) catch |err| {
                 std.debug.print("{s}\n", .{@errorName(err)});
                 std.process.exit(126);
             };

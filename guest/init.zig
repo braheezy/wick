@@ -58,7 +58,8 @@ fn checkControl() void {
     if (linux.write(fd, hello, hello.len) != hello.len) std.process.exit(15);
     if (@import("options").wick) {
         const options = @import("options");
-        @import("agent").serve(fd, options.cache, options.network, options.balloon) catch
+        const network = options.network or options.nat;
+        @import("agent").serve(fd, options.cache, network, options.balloon) catch
             std.process.exit(20);
         if (linux.close(fd) != 0) std.process.exit(19);
         return;

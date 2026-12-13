@@ -17,6 +17,8 @@ pub const log_limit = 4096;
 pub const grace_max_s = 30;
 
 pub const Mode = enum {
+    PUB, // Detached image on the dedicated VM's NAT link.
+    NAT, // Foreground image on the same link.
     DET, // Staged image with independent exit and log delivery.
     LOS, // Probe only. Power off after successful image execution, before exit delivery.
     IMG, // Verified image in the private staging export.
@@ -38,13 +40,13 @@ pub const Mode = enum {
     }
 
     pub fn host(self: Mode) bool {
-        return self == .NET or self == .GET or self == .WIN;
+        return self == .PUB or self == .NAT or self == .NET or self == .GET or self == .WIN;
     }
 
     pub fn volume(self: Mode) bool {
         return switch (self) {
             .BLD, .ERR, .EDT, .FUL, .NET, .LOC, .GET, .WIN, .TCP => true,
-            .DET, .LOS, .IMG, .RUN, .SRC, .BAD => false,
+            .PUB, .NAT, .DET, .LOS, .IMG, .RUN, .SRC, .BAD => false,
         };
     }
 };

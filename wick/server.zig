@@ -11,11 +11,16 @@ const Server = @This();
 pub const echo = @import("echo.zig");
 const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
+const publish = @import("publish.zig");
+pub const Nat = if (@hasDecl(c, "slirp_new")) @import("Nat.zig") else void;
 const Detached = @import("Detached.zig");
 const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
 listener: i32,
 detached: Detached = .{},
+nat: ?*Nat = null,
+online: bool = false,
+binding: ?publish.Binding = null,
 image_stage: ?std.Io.Dir = null,
 staged: bool = false,
 lose_exit: bool = false,
@@ -209,6 +214,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     }
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
         if (self.staged) return error.StagingBusy;
+        if (self.image_stage != null and self.number >= self.limit()) return error.RunLimit;
         const Config = struct {
             Image: []const u8,
             Tty: bool = false,
@@ -239,21 +245,17 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             volumes != .object or volumes.object.count() != 0
         else
             false;
-        // Engine v1.52 HostConfig. Never report a successful port mapping
-        // until the host actually owns a listener.
-        const publish = if (value.HostConfig.PortBindings) |ports|
-            ports != .object or ports.object.count() != 0
-        else
-            false;
         const net = value.HostConfig.NetworkMode;
-        const isolated = std.mem.eql(u8, net, "none") or
+        const standard = std.mem.eql(u8, net, "none") or
             (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
-        if ((!isolated and !connected) or has_volumes or value.Tty or
-            publish or value.HostConfig.PublishAllPorts or
+        if ((!standard and !connected) or has_volumes or value.Tty or
             (!image_run and args.len != 0 and fixture == null))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
+        const online = self.nat != null and image_run and !std.mem.eql(u8, net, "none");
+        const binding = publish.parse(value.HostConfig, online) catch
+            return respond(fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
         const plan = try mounts.select(value.HostConfig, self.source, self.cache);
         if (fixture) |kind| {
             const required: mounts.Plan = if (kind == .build or kind == .edits) .build else .source;
@@ -286,6 +288,8 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         );
         try respond(fd, "201 Created", body);
         self.detached = detached;
+        self.online = online;
+        self.binding = binding;
         if (image_run)
             self.detached.created_s = std.Io.Clock.real.now(self.image_store.?.io).toSeconds();
         self.exit_code = 0;
@@ -336,6 +340,16 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         if (post and std.mem.eql(u8, action, "/start") and self.state == .created) {
             const detach = self.staged and self.attached < 0;
             if (detach and self.inputs != null) return error.RequiresListener;
+            if (Nat != void and self.online and !self.lose_exit) {
+                self.nat.?.start(self.number, self.binding) catch {
+                    self.markExited(125);
+                    try self.finishClients();
+                    self.state = .empty;
+                    const body = "{\"message\":\"network start failed\"}";
+                    return respond(fd, "500 Internal Server Error", body);
+                };
+            }
+            errdefer if (Nat != void and self.online) self.nat.?.stop();
             try respond(fd, "204 No Content", "");
             self.detached.enabled = detach;
             self.state = .running;
@@ -472,8 +486,9 @@ pub fn guestLost(self: *Server) !void {
 }
 
 fn command(self: *const Server) protocol.Mode {
-    if (self.staged and self.detached.enabled) return .DET;
     if (self.staged and self.lose_exit) return .LOS;
+    if (self.staged and self.online) return if (self.detached.enabled) .PUB else .NAT;
+    if (self.staged and self.detached.enabled) return .DET;
     if (self.staged) return .IMG;
     if (self.plan == .empty) return .RUN;
     if (self.fail_start and self.number == '1') return if (self.cache) .ERR else .BAD;
@@ -515,11 +530,14 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         if (self.automatic) self.state = .empty;
         while (self.state == .exited) try self.acceptRequest();
     }
-    if (self.number == self.limit()) {
-        @memcpy(output[0..7], "1 STOP\n");
-        return 7;
+    while (self.state != .running) {
+        // A rejected bind can also retire the final ID without a guest exit.
+        if (self.state == .empty and self.number == self.limit()) {
+            @memcpy(output[0..7], "1 STOP\n");
+            return 7;
+        }
+        try self.acceptRequest();
     }
-    while (self.state != .running) try self.acceptRequest();
     if (self.replay) {
         const expected: mounts.Plan = if (self.number == self.limit() or self.source == null)
             .empty
@@ -790,6 +808,9 @@ fn finishClients(self: *Server) !void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    if (Nat != void) {
+        if (self.nat) |nat| nat.stop();
+    }
     self.clearStage();
     self.exit_code = code;
     self.plan = .empty;
@@ -1003,6 +1024,7 @@ test "Docker CLI create accepts empty Volumes and keeps rejected requests statel
 
 test {
     _ = Detached;
+    _ = @import("Nat.zig");
     _ = @import("pull.zig");
 }
 test {

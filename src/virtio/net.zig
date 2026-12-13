@@ -25,6 +25,8 @@ pub const Backend = struct {
     // Optional same-size continuation, reusing the previous frame in place.
     next: ?*const fn (*anyopaque, []u8) bool = null,
     exchange: *const fn (*anyopaque, []u8) bool,
+    // A queued backend copies TX now and delivers independent RX via inject.
+    queued: bool = false,
 };
 
 pub const Device = struct {
@@ -110,10 +112,34 @@ pub const Device = struct {
         }
         if (size < header + 14 or self.packet[0] != 0 or self.packet[1] != 0) return false;
         if (!backend.exchange(backend.context, self.packet[header..size])) return false;
+        if (backend.queued) return true;
         @memset(self.packet[0..header], 0);
         self.pending = size;
         self.remaining = burst_max - 1;
         return true;
+    }
+
+    /// Owner-only ingress. Never retain a host packet across queue starvation.
+    /// The caller propagates interruptAsserted after each batch.
+    pub fn inject(self: *Device, frame: []const u8) !void {
+        if (frame.len < 14 or frame.len > max_frame) return error.InvalidEthernetFrame;
+        const backend = self.backend orelse return error.Disconnected;
+        if (!backend.queued) return error.SynchronousBackend;
+        std.debug.assert(self.pending == 0);
+        var scratch: [split.size_max]split.Buffer = undefined;
+        const chain = try self.transport.take(rx, &scratch) orelse {
+            self.dropped +|= 1;
+            return;
+        };
+        @memset(self.packet[0..header], 0);
+        @memcpy(self.packet[header..][0..frame.len], frame);
+        self.pending = header + frame.len;
+        const written = self.scatter(chain);
+        self.pending = 0;
+        if (written == 0) self.dropped +|= 1 else self.received +|= 1;
+        const previous = self.transport.interruptAsserted();
+        try self.transport.complete(.{ .index = rx, .written_bytes = written });
+        if (!previous and self.transport.interruptAsserted()) self.assertions +|= 1;
     }
 
     fn deliver(self: *Device, scratch: []split.Buffer) !void {
@@ -262,4 +288,39 @@ test "short RX drops one frame and starvation preserves the burst budget" {
     try device.write(.status, 0);
     try std.testing.expectEqual(0, device.remaining);
     try std.testing.expectEqual(0, device.pending);
+}
+
+test "queued ingress requires a live RX descriptor and completes without a guest TX kick" {
+    var ram: [512]u8 = @splat(0);
+    var context: u8 = 0;
+    var device = Device.init(&ram, 0, @splat(0), .{
+        .context = &context,
+        .exchange = reflect,
+        .queued = true,
+    });
+    const frame: [14]u8 = @splat(17);
+    try std.testing.expectError(error.InvalidEthernetFrame, device.inject(frame[0..13]));
+    try device.inject(&frame);
+    try std.testing.expectEqual(1, device.dropped);
+    device.transport.status = 15;
+    device.transport.queues[rx].active = try split.Queue.init(&ram, 0, .{
+        .size = 2,
+        .descriptors = 80,
+        .available = 112,
+        .used = 128,
+    });
+    ram[81] = 1;
+    ram[88] = 26;
+    ram[92] = 2;
+    ram[114] = 1;
+    try device.inject(&frame);
+    try std.testing.expectEqualSlices(u8, &frame, ram[268..282]);
+    try std.testing.expectEqual(26, ram[136]);
+    try std.testing.expect(device.transport.interruptAsserted());
+    try std.testing.expectEqual(1, device.received);
+    try device.inject(&frame);
+    try std.testing.expectEqual(2, device.dropped);
+    try std.testing.expectEqual(0, device.pending);
+    device.disconnect();
+    try std.testing.expectError(error.Disconnected, device.inject(&frame));
 }

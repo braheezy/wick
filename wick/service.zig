@@ -15,8 +15,8 @@ grace_ms: i64 = -1,
 stop_at: std.Io.Timestamp = .zero,
 killed: bool = false,
 
-pub fn serve(fd: i32, id: u8) !u8 {
-    const child = try agent.spawn(fd, .IMG, false, false);
+pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
+    const child = try agent.spawn(fd, if (connected) .NAT else .IMG, false, false);
     defer close(child.out);
     defer close(child.err);
     var job = Job{ .id = id, .child = child };

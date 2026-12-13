@@ -151,7 +151,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
     std.process.exit(127);
 }
 
-pub fn run(io: Io) !noreturn {
+pub fn run(io: Io, nat: bool) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
     const flags = linux.MS.NODEV | linux.MS.NOSUID;
     if (linux.mount("tmpfs", "/mnt", "tmpfs", flags, @intFromPtr("size=72m,nr_inodes=32768,mode=0755")) != 0)
@@ -175,6 +175,15 @@ pub fn run(io: Io) !noreturn {
         try apply(io, root, tar, false);
     }
     file.close(io);
+    if (nat) {
+        root.createDir(io, "etc", .default_dir) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+        };
+        const etc = try root.openDir(io, "etc", .{ .follow_symlinks = false });
+        defer etc.close(io);
+        etc.deleteFile(io, "resolv.conf") catch |err| if (err != error.FileNotFound) return err;
+        try etc.writeFile(io, .{ .sub_path = "resolv.conf", .data = "nameserver 10.73.0.3\n" });
+    }
     return execute(a, settings);
 }
 
