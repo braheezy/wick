@@ -74,17 +74,36 @@ fn update(io: Io, root: Io.Dir, state: *State, batch: *const Batch, plan: Plan) 
     if (!std.mem.eql(u8, &key, batch[4 + slots * 2 ..])) return error.WrongIndex;
 }
 
+const Wait = enum(u8) { poll, backoff, wake };
+
+fn wait(io: Io, marker: Io.File, policy: Wait, step: u8) !void {
+    if (policy == .poll) return @import("journal.zig").wait(io, marker, step);
+    var delay_ns: i64 = 50_000;
+    for (0..1024) |_| {
+        var byte: [1]u8 = undefined;
+        if (try marker.readPositional(io, &.{&byte}, 0) != 1) return error.BadMarker;
+        if (byte[0] == step) return;
+        if (policy == .wake or byte[0] != step - 1) return error.BadMarker;
+        try Io.sleep(io, .fromNanoseconds(delay_ns), .awake);
+        delay_ns = @min(delay_ns * 2, std.time.ns_per_ms);
+    }
+    return error.EditTimeout;
+}
+
 pub fn run(io: Io, log: Io.File) !void {
     const root = try Io.Dir.openDirAbsolute(io, "/mnt", .{});
     defer root.close(io);
     const signal = try root.openFile(io, ".step", .{ .follow_symlinks = false });
     defer signal.close(io);
+    var config: [1]u8 = undefined;
+    if (try signal.readPositional(io, &.{&config}, 1) != 1) return error.BadMarker;
+    const policy = std.enums.fromInt(Wait, config[0]) orelse return error.BadMarker;
     var state = State{};
     var groups: usize = 0;
     for (0..steps + 1) |step| {
         if (step > 0) {
             try log.writeStreamingAll(io, "cycle edit\n");
-            try @import("journal.zig").wait(io, signal, @intCast(step));
+            try wait(io, signal, policy, @intCast(step));
         }
         try log.writeStreamingAll(io, "cycle begin\n");
         const start = Io.Clock.awake.now(io);
@@ -101,6 +120,12 @@ pub fn run(io: Io, log: Io.File) !void {
         try log.writeStreamingAll(io, try std.fmt.bufPrint(&msg, "cycle built {d} {d}\n", .{
             step, ns,
         }));
+    }
+    if (policy == .wake) {
+        try log.writeStreamingAll(io, "cycle cancel\n");
+        var byte: [1]u8 = undefined;
+        if (try signal.readPositional(io, &.{&byte}, 0) != 0) return error.ExpectedCancellation;
+        try log.writeStreamingAll(io, "cycle cancelled\n");
     }
 }
 

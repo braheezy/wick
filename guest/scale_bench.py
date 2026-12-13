@@ -18,6 +18,7 @@ import threading
 
 from discovery_bench import now_ns
 
+WAITS = ("poll", "backoff", "wake")
 CASES = ("overwrite", "atomic", "remove", "move", "create")
 MODES = ("explicit", "scan", "vnode", "directory", "recursive")
 
@@ -150,6 +151,7 @@ def measure(vm, writer, detector, root, groups, references, signal):
     cpu = None
     step = 0
     released = False
+    cancelled = False
     try:
         for line in vm.stdout:
             history.append(line)
@@ -157,19 +159,28 @@ def measure(vm, writer, detector, root, groups, references, signal):
                 raise RuntimeError("guest panic")
             if "VM resources released" in line:
                 released = True
-            match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=\d+ requests=(\d+)", line)
+            match = re.search(r"cycle_cpu_ns=(\d+) wall_ns=(\d+) requests=(\d+)", line)
             if match:
-                cpu, requests = map(int, match.groups())
+                cpu, wall, requests = map(int, match.groups())
+            if "] cycle cancel" in line:
+                if "] cycle cancelled" in line:
+                    cancelled = True
+                else:
+                    vm.stdin.close()
             if "] cycle edit" in line:
                 step += 1
                 expected, key = references[step]
-                before_edit = cpu
+                before_edit, before_requests, prompt = cpu, requests, wall
                 done = change(writer)
                 ids, full, row = reconcile(detector, writer, expected, step)
                 row["detect_ms"] = (now_ns() - done) / 1e6
                 publish(root, groups, step, ids, full, key)
                 if os.pwrite(signal.fileno(), bytes([step]), 0) != 1:
                     raise RuntimeError("short generation write")
+                if vm.stdin:
+                    # Duplicate the recovery signal to exercise stale delivery.
+                    vm.stdin.buffer.write(bytes([step]) * (2 if step == 21 else 1))
+                    vm.stdin.flush()
             if "] cycle begin" in line:
                 start_cpu, first = cpu, requests
             match = re.search(r"\] cycle built (\d+) (\d+)", line)
@@ -179,20 +190,26 @@ def measure(vm, writer, detector, root, groups, references, signal):
                 if step == 0:
                     cold = int(match[2]) / 1e6
                 else:
-                    row.update(verified_ms=(now_ns() - done) / 1e6,
+                    end = now_ns()
+                    row.update(verified_ms=(end - done) / 1e6,
+                               cycle_ms=(wall - prompt) / 1e6,
+                               wait_requests=first - before_requests,
+                               cycle_requests=requests - before_requests,
                                guest_ms=int(match[2]) / 1e6, requests=requests - first,
                                guest_cpu_ms=(cpu - start_cpu) / 1e6,
                                vm_cycle_ms=(cpu - before_edit) / 1e6)
                     rows.append(row)
         if vm.wait() or not released or len(rows) != 22:
             raise RuntimeError("incomplete trial")
+        if cancelled != (vm.stdin is not None):
+            raise RuntimeError("missing wake cancellation")
         return cold, rows
     except BaseException:
         sys.stderr.write("".join(history))
         raise
 
 
-def trial(binary, probe, image, groups, mode):
+def trial(binary, probe, image, groups, mode, policy="poll"):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -201,7 +218,7 @@ def trial(binary, probe, image, groups, mode):
                 (root / f"pkg{i // 12}").mkdir()
             name(root, i).write_bytes(source)
         signal = stack.enter_context((root / ".step").open("w+b"))
-        signal.write(bytes(1))
+        signal.write(bytes([0, WAITS.index(policy)]))
         signal.flush()
         writer = stack.enter_context(subprocess.Popen(
             [sys.executable, "-B", __file__, "--editor", root, str(len(state))],
@@ -220,7 +237,8 @@ def trial(binary, probe, image, groups, mode):
         _, _, baseline = reconcile(detector, writer, expected, 0)
         publish(root, groups, 0, [], True, key)
         vm = stack.enter_context(subprocess.Popen(
-            [probe, root, image, "2048", "0"], stdout=subprocess.PIPE,
+            [probe, root, image, "wake=2048" if policy == "wake" else "2048", "0"],
+            stdin=subprocess.PIPE if policy == "wake" else None, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True))
         stack.callback(vm.kill)
 
@@ -249,14 +267,22 @@ def trial(binary, probe, image, groups, mode):
             stats["stream_edits"] = sum(r["streams"] for r in warm)
             stats["scan_edits"] = sum(r["dirty"] >= groups for r in warm)
             stats["full_edits"] = sum(r["rebuilt"] for r in warm)
+        stats["cycle_p95_ms"] = sorted(r["cycle_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
         stats["p95_ms"] = sorted(r["verified_ms"] for r in warm)[math.ceil(.95 * len(warm)) - 1]
         stats["overwrite_ms"] = median(r["verified_ms"] for r in warm[0::5])
-        print(json.dumps(dict(files=len(state), mode=mode, cold_ms=cold,
+        print(json.dumps(dict(files=len(state), mode=mode, wait=policy, cold_ms=cold,
                               baseline_cpu_ms=baseline["cpu_ms"],
                               recovery_ms=[r["verified_ms"] for r in rows[-2:]], **stats)), flush=True)
 
 
-def main(binary, probe, image):
+def main(binary, probe, image, experiment=None):
+    if experiment == "--wait":
+        for mode in ("explicit", "directory", "scan"):
+            for policy in WAITS:
+                trial(binary, probe, image, 384, mode, policy)
+        return
+    if experiment is not None:
+        raise ValueError(experiment)
     for groups in (8, 128, 384):
         for mode in MODES:
             trial(binary, probe, image, groups, mode)

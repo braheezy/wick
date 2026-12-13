@@ -3,6 +3,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
+    var wake_marker = false;
     var inputs = @import("wick").Inputs{};
     defer inputs.deinit();
     const argument = if (args.len == expected + 1) args[expected] else "";
@@ -67,7 +68,8 @@ pub fn main(init: std.process.Init) !void {
     } else if (@import("options").tree and args.len == expected + 2) {
         const mode = args[expected];
         trial.demand_only = std.mem.startsWith(u8, mode, "demand=");
-        const limit = if (trial.demand_only) mode["demand=".len..] else mode;
+        wake_marker = @import("options").scale and std.mem.startsWith(u8, mode, "wake=");
+        const limit = if (wake_marker) mode["wake=".len..] else if (trial.demand_only) mode["demand=".len..] else mode;
         trial.spin = try std.fmt.parseInt(u12, limit, 10);
         trial.trace = try std.fmt.parseInt(u1, args[expected + 1], 10) == 1;
     } else if (args.len != expected) {
@@ -93,6 +95,7 @@ pub fn main(init: std.process.Init) !void {
     const root: ?*Export = if (@import("options").host_fs) try gpa.create(Export) else null;
     if (root) |dir| {
         dir.* = .{};
+        if (wake_marker) dir.marker_fd = 0;
         if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
         if (@import("options").tree_entries) dir.entry_ns = std.time.ns_per_ms;
         if (visibility) |v| {

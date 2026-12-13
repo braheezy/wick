@@ -111,6 +111,7 @@ const Scan = struct {
 };
 
 pub const Profile = @import("FsProfile.zig");
+const scale_fixture = !@import("builtin").is_test and @import("options").scale;
 const profiling = @import("builtin").is_test or @import("options").tree_profile;
 profile: if (profiling) ?*Profile else void = if (profiling) null else {},
 nodes: []Node = &.{},
@@ -128,6 +129,8 @@ generation: u64 = 1,
 live: usize = 1,
 peak: usize = 1,
 counts: [64]u64 = @splat(0),
+marker_fd: ?c_int = null,
+marker_generation: u8 = 0,
 attr_ns: u32 = 0,
 entry_ns: u32 = 0,
 reuse: bool = false,
@@ -408,6 +411,15 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (node.directory or node.opens == 0 or read.fh != node.id) return reply.fail(.BADF);
             if (read.offset > std.math.maxInt(i64)) return reply.fail(.INVAL);
             const size = @min(read.size, reply.capacity, Reply.payload_max);
+            if (scale_fixture and self.marker_fd != null and size == 1 and read.offset == 0) {
+                var path: PathPool.Buffer = undefined;
+                if (std.mem.eql(u8, self.paths.load(node.path, &path), ".step")) {
+                    self.marker_generation = awaitGeneration(self.marker_fd.?, self.marker_generation, 2000) catch |err| {
+                        if (err == error.Cancelled) return; // EOF propagates to the guest.
+                        return reply.fail(.IO);
+                    };
+                }
+            }
             const started = self.begin();
             const n = c.pread(node.fd, reply.payload().ptr, size, @intCast(read.offset));
             self.end(.read, started);
@@ -1253,4 +1265,42 @@ test "fresh directory lookup after replacement cannot reopen the displaced direc
     request(&share, .{ .nodeid = updated, .opcode = abi.FUSE_OPEN }, std.mem.asBytes(&input), &reply);
     try std.testing.expectEqual(0, reply.status);
     try share.testRead(updated, "new");
+}
+
+// Scale fixture only. macOS 27.2 SDK poll.h and unistd.h. The worker
+// borrows a single-reader pipe until joined. EOF cancels outstanding reads.
+fn awaitGeneration(fd: c_int, previous: u8, timeout_ms: c_int) !u8 {
+    if (previous >= 23) return error.End;
+    var event = sdk.struct_pollfd{ .fd = fd, .events = sdk.POLLIN };
+    for (0..4) |_| {
+        const n = sdk.poll(&event, 1, timeout_ms);
+        if (n == 0) return error.Timeout;
+        if (n != 1) return error.Poll;
+        var bytes: [1]u8 = undefined;
+        const count = c.read(fd, &bytes, 1);
+        if (count == 0) return error.Cancelled;
+        if (count != 1) return error.Read;
+        const byte = bytes[0];
+        if (byte == previous and previous != 0) continue;
+        if (byte != previous + 1) return error.OutOfOrder;
+        return byte;
+    }
+    return error.TooManySignals;
+}
+
+test "scale notification survives early delivery, bounds duplicates and cancels on EOF" {
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(0, c.pipe(&fds));
+    defer _ = c.close(fds[0]);
+    {
+        defer _ = c.close(fds[1]);
+        try std.testing.expectError(error.Timeout, awaitGeneration(fds[0], 0, 0));
+        const signals = [_]u8{ 1, 1, 2, 4, 2, 2, 2, 2 };
+        try std.testing.expectEqual(@as(isize, signals.len), c.write(fds[1], &signals, signals.len));
+        try std.testing.expectEqual(1, try awaitGeneration(fds[0], 0, 0));
+        try std.testing.expectEqual(2, try awaitGeneration(fds[0], 1, 0));
+        try std.testing.expectError(error.OutOfOrder, awaitGeneration(fds[0], 2, 0));
+        try std.testing.expectError(error.TooManySignals, awaitGeneration(fds[0], 2, 0));
+    }
+    try std.testing.expectError(error.Cancelled, awaitGeneration(fds[0], 2, 0));
 }

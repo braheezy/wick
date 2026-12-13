@@ -1140,3 +1140,34 @@ Keep the recursive detector experimental. Repeat on a host where the stream star
 ### 6q. Reduce guest CPU while waiting for a verified generation
 
 Compare the current VirtioFS marker loop with bounded backoff and a host-triggered guest wakeup. Measure prompt-to-confirmation VM CPU, request counts, median and p95 across immediate, directory and scan delays. Preserve the guest key check, bound waiting and exercise notification before sleep, repeated signals, cancellation and shutdown. Keep polling as a control and avoid changing general export defaults without measurements.
+
+**Experiment.** The original scale command still selects polling. Append `--wait` after the kernel path for nine boots on 4,608 files.
+
+```sh
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --wait
+```
+
+The fixture selects the wait policy in byte one of .step at startup. Byte zero remains the generation. Polling permits 32,768 direct reads. Backoff permits 1,024 reads with sleeps starting at 50 µs and doubling to a 1 ms cap. Wake issues one direct read. Only the scale probe with an explicit wake argument gates this read on a private pipe borrowed by the filesystem worker. After publishing .batch and writing the marker, the driver sends the generation byte. The pipe retains early notifications. The worker allows four attempts with a two-second poll per attempt, ignores duplicates of the preceding nonzero generation and rejects gaps. The ordinary VirtioFS completion wakes Linux. The guest checks the actual marker, batch generation and resulting content key.
+
+The driver duplicates generation 21 before the mid-pass replacement test. After generation 22 the guest requests one final read and the driver closes the writer. EOF must reach the guest and the VM must report resource release. Pipe tests separately cover early delivery, timeout, ordering, duplicate exhaustion and EOF. No additional host thread or guest-memory borrower is needed. Holding the single filesystem worker prevents unrelated filesystem progress during the wait.
+
+**Apple Silicon ReleaseSafe results.** Each row summarizes twenty warm edits. Cycle time, VM process CPU and submissions span the guest edit prompt through verified confirmation, sampled in the VMM. Wait submissions end at guest build begin and can include deferred filesystem housekeeping. CPU excludes the separate editor, detector and driver. All values are medians except nearest-rank p95. Timing units are milliseconds.
+
+| Discovery | Wait | Cycle | P95 | VM CPU | Wait submissions | Cycle submissions |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| explicit | poll | 1.42 | 2.16 | 2.07 | 57.5 | 72.5 |
+| explicit | backoff | 0.66 | 1.08 | 0.54 | 5 | 17 |
+| explicit | wake | 0.75 | 1.17 | 0.52 | 3 | 14.5 |
+| directory | poll | 12.57 | 14.96 | 24.14 | 1581.5 | 1591.5 |
+| directory | backoff | 13.54 | 13.90 | 1.48 | 16 | 28 |
+| directory | wake | 12.58 | 13.42 | 0.72 | 3 | 15 |
+| scan | poll | 63.90 | 67.33 | 122.91 | 8051 | 8063 |
+| scan | backoff | 60.82 | 61.80 | 3.31 | 51 | 64 |
+| scan | wake | 60.31 | 61.11 | 0.77 | 3 | 15 |
+
+**Decision.** All nine boots verified the warm edits, loss and overwrite recoveries and shutdown. Waking brought median scan-cycle VM CPU from 122.91 to 0.77 ms while keeping wait traffic at three submissions across all delays. Backoff also eliminated most polling work and left the worker free between reads. Immediate delivery favored backoff in this run. Separate boots and small samples limit latency comparisons. Preserve existing defaults and pursue an independent notification path for concurrent workloads.
+
+### 6r. Deliver generation notifications alongside active filesystem traffic
+
+Compare the blocking marker control and backoff with a notification path that leaves the filesystem worker available. Measure unrelated guest reads completed during host reconciliation, their tail latency, wake latency, VM CPU and submissions. Use the same generation and content checks. Exercise early and duplicate notification, cancellation, stalled readers and teardown with an outstanding wait. Keep fixture policy outside the public Wisp API.
