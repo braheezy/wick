@@ -10,6 +10,9 @@ port: wire.Port,
 policy: Policy = .baseline,
 retained: bool = false,
 peer_send_bytes: c_int = 0,
+kill_fd: i32 = -1,
+steady_start: std.Io.Timestamp = .zero,
+steady_ns: i96 = 0,
 snapshot_ns: i96 = 0,
 offer_ns: i96 = 0,
 published: std.Io.Timestamp = .zero,
@@ -39,9 +42,16 @@ pub const Policy = enum {
     polling,
     live,
     silent,
+    clients,
+
+    pub fn paused(self: Policy) bool {
+        return self == .silent or self == .clients;
+    }
 };
 
 pub fn deinit(self: *Self) void {
+    Server.close(self.kill_fd);
+    self.kill_fd = -1;
     for (&self.clients) |*client| {
         if (client.*) |*server| server.deinit();
         client.* = null;
@@ -63,22 +73,18 @@ fn start(self: *Self, base: *Server, id: u32) !wire.Command {
         .cache = mixed,
         .network = mixed,
         .job_id = id,
-        .listener = -1,
+        .listener = base.listener,
+        .inputs = base.inputs,
         .cancel = base.cancel,
-        .replay = true,
+        .replay = self.policy != .clients,
         .source = base.source,
     };
     const server = &slot.*.?;
     try server.beginJob();
     if (server.connected != mixed) return error.UnexpectedNetwork;
-    var headers: [512]u8 = undefined;
-    const n = c.recv(server.peers[1], &headers, headers.len, c.MSG_DONTWAIT);
-    if (n <= 0) return error.MissingUpgrade;
-    const text = headers[0..@intCast(n)];
-    if (!std.mem.startsWith(u8, text, "HTTP/1.1 101 ") or !std.mem.endsWith(u8, text, "\r\n\r\n"))
-        return error.BadUpgrade;
-    if (self.policy == .silent and id == 1) return .{ .op = .silent, .id = id };
-    if (self.policy == .silent and id == 4) return .{ .op = .paused, .id = id };
+    if (server.replay) try verifyUpgrade(server);
+    if (self.policy.paused() and id == 1) return .{ .op = .silent, .id = id };
+    if (self.policy.paused() and id == 4) return .{ .op = .paused, .id = id };
     if (self.policy == .blocked and (id == 1 or id == 4)) return .{ .op = .paused, .id = id };
     if (id == 1) return .{ .op = switch (self.port) {
         .shared => .shared,
@@ -92,9 +98,12 @@ fn start(self: *Self, base: *Server, id: u32) !wire.Command {
 fn finish(self: *Self, id: u32, code: u8) !void {
     const server = try self.lookup(id);
     try server.finish(code);
-    Server.close(server.peers[1]);
-    server.peers[1] = -1;
-    try server.verifyRemaining(if (code == 7) "{\"StatusCode\":7}\n" else "{\"StatusCode\":137}\n");
+    if (server.replay) {
+        Server.close(server.peers[1]);
+        server.peers[1] = -1;
+        const expected = if (code == 7) "{\"StatusCode\":7}\n" else "{\"StatusCode\":137}\n";
+        try server.verifyRemaining(expected);
+    }
     server.deinit();
     self.clients[id % 2] = null;
 }
@@ -145,10 +154,26 @@ const Window = struct {
         if (c.setsockopt(server.attached, c.SOL_SOCKET, c.SO_SNDBUF, &size, @sizeOf(c_int)) != 0)
             return error.SocketOptionFailed;
         try self.flush(server.attached);
-        if (self.sent == 0 or self.sent == self.bytes.len) return error.MissingBackpressure;
+        if ((server.replay and self.sent == 0) or self.sent == self.bytes.len)
+            return error.MissingBackpressure;
     }
 
     fn drain(self: *Window, server: *Server, io: std.Io, owner: *Self) !void {
+        if (!server.replay) {
+            for (0..self.bytes.len + 1) |_| {
+                try self.flush(server.attached);
+                if (self.sent == self.bytes.len) break;
+                try server.waitWritable();
+            } else return error.ShortDelivery;
+            if (owner.first_ns == 0) {
+                const now = std.Io.Clock.awake.now(io);
+                owner.first_ns = owner.started.durationTo(now).toNanoseconds();
+            }
+            self.sequence += 1;
+            self.state = .ready;
+            self.sent = 0;
+            return;
+        }
         var received: [4 * stride]u8 = undefined;
         while (self.consumed < received.len) {
             try self.flush(server.attached);
@@ -196,6 +221,7 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
         if (self.pending.op == .offer) {
             self.offer_ns = self.started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
             self.port = try selectPort(event);
+            if (self.port != .ring and self.policy == .clients) return error.MissingRing;
             if (self.port != .ring) self.policy = .baseline;
             std.log.info("Wick negotiated {s}", .{@tagName(self.port)});
             self.pending = try self.start(base, 1);
@@ -226,11 +252,11 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
             const fast: u32 = if (self.round == 0) 2 else 3;
             if (self.wideCredit(fast)) {
                 self.pending.op = switch (self.policy) {
-                    .polling, .live, .silent => .live,
+                    .polling, .live, .silent, .clients => .live,
                     else => .burst,
                 };
             }
-            if (self.policy == .silent and self.round < 2 and self.pending.id != fast)
+            if (self.policy.paused() and self.round < 2 and self.pending.id != fast)
                 self.pending.op = .live;
             if (self.policy == .interrupt and self.armArrival(base.network))
                 self.pending.op = .probe;
@@ -285,7 +311,7 @@ fn advance(
             if (event.id % 2 == 1) return self.start(base, event.id + 1);
             const first: u32 = if (self.round == 2)
                 5
-            else if (self.policy == .silent) fast else slow;
+            else if (self.policy.paused()) fast else slow;
             return self.windows[first % 2].credit(first);
         },
         .grant, .burst, .live, .resume_grant => {
@@ -297,7 +323,7 @@ fn advance(
                 self.shutdown = std.Io.Clock.awake.now(io);
                 return .{ .op = .stop, .id = 6 };
             }
-            if (self.policy == .silent and event.id == fast and window.sequence == wire.depth - 1) {
+            if (self.policy.paused() and event.id == fast and window.sequence == wire.depth - 1) {
                 // Leave the final batch in the peer's window across the
                 // producer cancellation, without granting it another slot.
                 var size: c.socklen_t = @sizeOf(c_int);
@@ -320,7 +346,7 @@ fn advance(
                 const deferred = self.deferDrain(window, base.network);
                 if (!deferred) try window.drain(server, io, self);
                 if (self.policy != .interrupt and self.policy != .blocked and
-                    self.policy != .live and self.policy != .silent and
+                    self.policy != .live and !self.policy.paused() and
                     (deferred or window.sequence == cancelAt(base.network)))
                 {
                     if (self.round == 1) try self.disconnect(slow);
@@ -329,6 +355,10 @@ fn advance(
                     return .{ .op = .kill, .id = request.target };
                 }
                 if (window.sequence == wire.batches) {
+                    if (self.policy.paused()) {
+                        const end = std.Io.Clock.awake.now(io);
+                        self.steady_ns += self.steady_start.durationTo(end).toNanoseconds();
+                    }
                     const op: @FieldType(wire.Command, "op") = if (self.port == .ring)
                         .tail
                     else
@@ -362,6 +392,10 @@ fn advance(
                 self.cancellations[0], self.cancellations[1],
             });
             std.log.info("bulk offer_ns={d} snapshot_ns={d}", .{ self.offer_ns, self.snapshot_ns });
+            if (self.policy.paused()) {
+                const bytes = 2 * (wire.batches - wire.depth) * wire.batch;
+                std.log.info("bulk steady_bytes={d} steady_ns={d}", .{ bytes, self.steady_ns });
+            }
             const delivered = 2 * wire.batches * wire.batch;
             std.log.info("bulk port={s} bytes={d} ns={d} cpu_ns={d} first_ns={d} cancel_ns={d}", .{
                 @tagName(self.port), delivered, ns, cpu_ns, self.first_ns, self.cancel_ns,
@@ -434,7 +468,9 @@ fn deliverTail(server: *Server, bytes: []const u8) !void {
     packet[0] = 1;
     std.mem.writeInt(u32, packet[4..8], wire.tail, .big);
     @memcpy(packet[8..], bytes);
+    if (!server.replay) try server.waitWritable();
     try Server.send(server.attached, &packet);
+    if (!server.replay) return;
     var received: [packet.len]u8 = undefined;
     var used: usize = 0;
     while (used < received.len) {
@@ -466,7 +502,7 @@ fn cancelAt(mixed: bool) u32 {
 
 pub fn armArrival(self: *const Self, mixed: bool) bool {
     if (self.round >= 2 or self.policy == .blocked) return false;
-    if (self.policy == .silent) {
+    if (self.policy.paused()) {
         const victim: u32 = if (self.round == 0) 1 else 4;
         return self.pending.op == .live and self.pending.id == victim;
     }
@@ -589,13 +625,18 @@ fn completeKill(self: *Self, io: std.Io, event: wire.Event, slow: u32, fast: u32
     const request = self.cancellation orelse return error.MissedArrival;
     self.cancellation = null;
     const end = std.Io.Clock.awake.now(io);
+    if (self.policy == .clients) {
+        if (self.kill_fd < 0) return error.MissingClient;
+        Server.acknowledgeKill(self.kill_fd);
+        self.kill_fd = -1;
+    }
     const elapsed = request.arrived.durationTo(end).toNanoseconds();
     std.log.info("bulk grant_ns={d} dispatch_ns={d} verify_ns={d}", .{
         request.arrived.durationTo(self.published).toNanoseconds(),
         self.published.durationTo(self.dispatched).toNanoseconds(),
         self.dispatched.durationTo(end).toNanoseconds(),
     });
-    if (self.policy == .silent) {
+    if (self.policy.paused()) {
         const peer = try self.lookup(fast);
         if (self.windows[fast % 2].state != .buffered) return error.MissingDeferredBatch;
         if (c.setsockopt(
@@ -606,6 +647,7 @@ fn completeKill(self: *Self, io: std.Io, event: wire.Event, slow: u32, fast: u32
             @sizeOf(c_int),
         ) != 0) return error.SocketOptionFailed;
         try self.windows[fast % 2].drain(peer, io, self);
+        self.steady_start = std.Io.Clock.awake.now(io);
     }
     if (self.policy == .priority or self.policy == .adaptive) {
         const peer = &self.windows[fast % 2];
@@ -625,4 +667,24 @@ fn completeKill(self: *Self, io: std.Io, event: wire.Event, slow: u32, fast: u32
         return .{ .op = .resume_grant, .id = fast };
     }
     return self.windows[fast % 2].credit(fast);
+}
+
+fn verifyUpgrade(server: *Server) !void {
+    var headers: [512]u8 = undefined;
+    const n = c.recv(server.peers[1], &headers, headers.len, c.MSG_DONTWAIT);
+    if (n <= 0) return error.MissingUpgrade;
+    const text = headers[0..@intCast(n)];
+    if (!std.mem.startsWith(u8, text, "HTTP/1.1 101 ") or !std.mem.endsWith(u8, text, "\r\n\r\n"))
+        return error.BadUpgrade;
+}
+
+// Only the live producer can accept this grant's cancellation. Resolve
+// both full generations while the lifecycle worker has yielded the listener.
+pub fn awaitClientKill(self: *Self, base: *Server, io: std.Io) !Server.Kill {
+    if (self.pending.op != .live or self.round >= 2) return error.NoCredit;
+    const id = self.pending.id;
+    const producer = try self.lookup(id);
+    const peer = if (self.clients[1 - id % 2]) |*job| job else return error.StaleGeneration;
+    if (producer.state != .running or peer.state != .running) return error.StaleGeneration;
+    return base.awaitKill(io, id, peer.job_id orelse return error.StaleGeneration);
 }

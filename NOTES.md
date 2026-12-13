@@ -295,6 +295,8 @@ The [6b replay](PLAN.md#6b-service-control-requests-during-a-blocked-output-gran
 
 The [6c replay](PLAN.md#6c-deliver-independent-cancellation-across-the-full-grant-lifetime) lets one kill cross a live four-slot grant (`L`) on the same console. PID 1 polls control and the current pipe together before every read. The console wins ties. A preemption event (kind 9) carries the victim generation, wait status in the high byte and unpublished byte count in the low 24 bits. The host uses that count only for validation and measurement. A surviving producer keeps its cursor in PID 1 and waits for `V`. If publication wins instead, the stopped owner validates and copies the grant once and accepts only an exit header over that snapshot. The worker verifies the exit before delivering surviving bytes. No additional ring slots or worker access to guest RAM are required. The silent fixture (`Z`) exercises cancellation before the first byte.
 
+The [6d fixture](PLAN.md#6d-drive-cancellation-from-independent-wick-clients) accepts Docker Engine v1.52 HTTP requests from another process. Wick's lifecycle worker lends the listener to one request reader while a producer holds a live grant and its peer's attach socket is full. The reader resolves the full generation, accepts at most one SIGKILL and wakes the owner. The lifecycle worker sends the wait status and acknowledges the kill after the guest confirms exit. Shutdown closes the cancellation channel before joining either worker. Only the fixture supports this schedule. General concurrent Docker API service remains open.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

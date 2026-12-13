@@ -12,6 +12,7 @@ const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
 
 listener: i32,
+inputs: ?*Inputs = null,
 job_id: ?u32 = null,
 cancel: i32 = -1,
 persistent: bool = false,
@@ -82,6 +83,7 @@ pub fn deinit(self: *Server) void {
         for (self.peers) |peer| close(peer);
         return;
     }
+    if (self.job_id != null or self.inputs != null) return; // Borrowed listener.
     close(self.listener);
     unlink(&self.path);
     removeDir(&self.directory);
@@ -137,14 +139,23 @@ const Request = struct {
             const method = fields.next() orelse return error.BadRequest;
             var path = fields.next() orelse return error.BadRequest;
             if (std.mem.startsWith(u8, path, "/v1.52/")) path = path[6..];
+            const version = fields.next() orelse return error.BadRequest;
+            if (!std.mem.eql(u8, version, "HTTP/1.1") or fields.next() != null)
+                return error.BadRequest;
             var length: usize = 0;
+            var has_length = false;
             while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "Transfer-Encoding:"))
+                    return error.BadRequest;
                 if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
+                    if (has_length) return error.BadRequest;
+                    has_length = true;
                     length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " "), 10);
                 }
             }
             if (length > buffer.len - end - 4) return error.RequestTooLarge;
             if (count - end - 4 < length) continue;
+            if (count - end - 4 != length) return error.BadRequest;
             return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length] };
         }
         return error.RequestTooLarge;
@@ -231,14 +242,59 @@ fn handle(self: *Server, fd: i32, request: Request) !void {
     try respond(fd, "404 Not Found", "{\"message\":\"unknown fixture or endpoint\"}");
 }
 
-fn acceptRequest(self: *Server) !void {
-    if (!self.replay) try waitReadable(self.listener, self.cancel);
-    const fd = if (self.replay) try self.nextRequest() else c.accept(self.listener, null, null);
+// The lifecycle worker and the kill reader take turns owning accept.
+// The embedding probe can supply preconnected Unix streams for sandbox tests.
+pub const Inputs = struct {
+    fds: [96]i32 = undefined,
+    count: usize = 0,
+    next: usize = 0,
+
+    pub fn parse(self: *Inputs, list: []const u8) !void {
+        var parts = std.mem.splitScalar(u8, list, ',');
+        while (parts.next()) |part| {
+            if (self.count == self.fds.len) return error.TooManyClients;
+            const fd = try std.fmt.parseInt(i32, part, 10);
+            if (fd < 3 or std.mem.indexOfScalar(i32, self.fds[0..self.count], fd) != null)
+                return error.InvalidClient;
+            var kind: c_int = 0;
+            var size: c.socklen_t = @sizeOf(c_int);
+            if (c.getsockopt(fd, c.SOL_SOCKET, c.SO_TYPE, &kind, &size) != 0 or
+                kind != c.SOCK_STREAM) return error.InvalidClient;
+            var addr = std.mem.zeroes(c.struct_sockaddr_un);
+            size = @sizeOf(@TypeOf(addr));
+            if (c.getpeername(fd, @ptrCast(&addr), &size) != 0 or addr.sun_family != c.AF_UNIX)
+                return error.InvalidClient;
+            self.fds[self.count] = fd;
+            self.count += 1;
+        }
+    }
+
+    pub fn deinit(self: *Inputs) void {
+        for (self.fds[self.next..self.count]) |fd| close(fd);
+    }
+};
+
+fn connection(self: *Server) !i32 {
+    const fd = if (self.inputs) |inputs| take: {
+        if (inputs.next == inputs.count) return error.NoClient;
+        const fd = inputs.fds[inputs.next];
+        inputs.next += 1;
+        break :take fd;
+    } else if (self.replay) try self.nextRequest() else accept: {
+        try waitReadable(self.listener, self.cancel);
+        break :accept c.accept(self.listener, null, null);
+    };
     if (fd < 0) return error.AcceptFailed;
-    defer if (self.attached != fd and self.waiting != fd) close(fd);
+    errdefer close(fd);
     var flag: c_int = 1;
     if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &flag, @sizeOf(c_int)) != 0)
         return error.SocketOptionFailed;
+    return fd;
+}
+
+fn acceptRequest(self: *Server) !void {
+    const fd = try self.connection();
+    defer if (self.attached != fd and self.waiting != fd) close(fd);
     var buffer: [32768]u8 = undefined;
     // Darwin sys/fcntl.h (macOS 27.2 SDK). Keep partial stream writes
     // interruptible even when the peer has stopped reading.
@@ -572,7 +628,11 @@ pub fn finish(self: *Server, code: u8) !void {
 }
 
 pub fn beginJob(self: *Server) !void {
-    for (0..4) |_| try self.acceptRequest();
+    for (0..12) |_| {
+        try self.acceptRequest();
+        if (self.state == .running) break;
+    }
+    if (self.attached < 0 or self.waiting < 0) return error.MissingClient;
     if (self.state != .running or !self.automatic) return error.BadLifecycle;
     const expected: mounts.Plan = if (self.cache) .build else .source;
     if (self.plan != expected) return error.BadMount;
@@ -597,4 +657,115 @@ test "a stalled attach reader drops only its own stream" {
     try fast.verify();
     try slow.finish(137);
     try std.testing.expectEqual(-1, slow.waiting);
+}
+
+// Docker Engine API v1.52 POST /containers/{id}/kill. This fixture
+// supports only SIGKILL and full IDs. A reply is owed only after wait4.
+fn killTarget(request: Request) !u32 {
+    if (!std.mem.eql(u8, request.method, "POST") or request.body.len != 0)
+        return error.BadRequest;
+    const prefix = "/containers/";
+    if (!std.mem.startsWith(u8, request.path, prefix)) return error.BadRequest;
+    const rest = request.path[prefix.len..];
+    if (rest.len < 64) return error.BadRequest;
+    const action = rest[64..];
+    const allowed = [_][]const u8{
+        "/kill", "/kill?signal=KILL", "/kill?signal=SIGKILL", "/kill?signal=9",
+    };
+    for (allowed) |value| {
+        if (std.mem.eql(u8, value, action)) break;
+    } else return error.BadRequest;
+    for (rest[0..64]) |digit| if (!std.ascii.isDigit(digit)) return error.BadRequest;
+    return std.fmt.parseInt(u32, rest[0..64], 10);
+}
+
+pub const Kill = struct {
+    fd: i32,
+    arrived: std.Io.Timestamp,
+};
+
+pub fn awaitKill(self: *Server, io: std.Io, target: u32, peer: u32) !Kill {
+    for (0..8) |_| {
+        const fd = try self.connection();
+        var transfer = false;
+        defer if (!transfer) close(fd);
+        try waitReadable(fd, self.cancel);
+        const arrived = std.Io.Clock.awake.now(io);
+        var buffer: [4096]u8 = undefined;
+        const request = Request.read(fd, self.cancel, &buffer) catch |err| {
+            if (err == error.Cancelled) return err;
+            continue;
+        };
+        const id = killTarget(request) catch {
+            respond(fd, "400 Bad Request", "{\"message\":\"invalid kill\"}") catch {};
+            continue;
+        };
+        if (id != target) {
+            const status = if (id == peer) "409 Conflict" else "404 Not Found";
+            respond(fd, status, "{\"message\":\"no cancellable job\"}") catch {};
+            continue;
+        }
+        transfer = true;
+        return .{ .fd = fd, .arrived = arrived };
+    }
+    return error.KillRequestLimit;
+}
+
+pub fn acknowledgeKill(fd: i32) void {
+    defer close(fd);
+    respond(fd, "204 No Content", "") catch |err| {
+        std.log.info("kill client disconnected after acceptance: {s}", .{@errorName(err)});
+    };
+}
+
+pub fn waitWritable(self: *const Server) !void {
+    var fds = [_]std.c.pollfd{
+        .{ .fd = self.attached, .events = std.c.POLL.OUT },
+        .{ .fd = self.cancel, .events = std.c.POLL.IN },
+    };
+    if (std.c.poll(&fds, fds.len, 1000) <= 0) return error.ClientTimeout;
+    if (fds[1].revents != 0) return error.Cancelled;
+}
+
+const zero_digits = "000000000000000000000000000000000000000000000000000000000000000";
+
+test "kill requires an exact generation and a supported signal" {
+    const prefix = "/containers/" ++ zero_digits ++ "4/kill";
+    var req = Request{ .method = "POST", .body = "", .path = prefix };
+    for ([_][]const u8{ prefix, prefix ++ "?signal=9", prefix ++ "?signal=SIGKILL" }) |path| {
+        req.path = path;
+        try std.testing.expectEqual(4, try killTarget(req));
+    }
+    for ([_][]const u8{
+        "/containers/4/kill",
+        prefix ++ "?signal=TERM",
+        prefix ++ "?signal=9&signal=9",
+        prefix ++ "/",
+    }) |path| {
+        req.path = path;
+        try std.testing.expectError(error.BadRequest, killTarget(req));
+    }
+    req.path = prefix;
+    req.method = "GET";
+    try std.testing.expectError(error.BadRequest, killTarget(req));
+    req.method = "POST";
+    req.body = "x";
+    try std.testing.expectError(error.BadRequest, killTarget(req));
+}
+
+test "ambiguous HTTP framing cannot issue a kill" {
+    const line = "POST /containers/" ++ zero_digits ++ "1/kill HTTP/1.1\r\n";
+    for ([_][]const u8{
+        "Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n",
+        "Content-Length: 0\r\n\r\nPOST /",
+    }) |suffix| {
+        var pair: [2]i32 = undefined;
+        try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) == 0);
+        defer close(pair[0]);
+        defer close(pair[1]);
+        var buf: [512]u8 = undefined;
+        try send(pair[1], try std.fmt.bufPrint(&buf, line ++ "{s}", .{suffix}));
+        try std.testing.expectError(error.BadRequest, Request.read(pair[0], -1, &buf));
+    }
 }

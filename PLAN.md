@@ -775,3 +775,26 @@ Move request arrival off fixture progress notifications. Exercise cancellation b
 ### 6d. Drive cancellation from independent Wick clients
 
 Connect the bounded live grant path to the per-user Wick socket. Accept a Docker-compatible kill request while attach is backpressured and wait is outstanding. Route by active generation and keep HTTP parsing off the vCPU. Test stale IDs, duplicate requests, disconnect, completion racing cancellation and shutdown with a pending request. Verify client-visible stream bytes and exit status through a real socket. Measure request ingress through wait response and compare steady streaming with 6c.
+
+**Implemented for the two-job fixture.** Use the 5z command with `-Dbulk-policy=clients -Dbulk-rounds=6` replacing its round count. The signed probe creates a private directory and prints the Unix socket path. A separate Python process drives the HTTP clients. For environments that deny pathname binding use `-Dbulk-policy=connected`. This supplies preconnected AF_UNIX streams to the same signed probe, bypassing bind, listen and accept. Repeat without `-Dwick-net=true` for isolated delivery. Add `-Dvm-recovery=true -Dbulk-rounds=1` in place of the normal round count to interrupt a pending kill, check for EOF without a success response and boot twice from the original seed.
+
+**Contract.** Each automatically removed fixture receives create, attach, wait and start on distinct connections. The live producer is eligible for `POST /v1.52/containers/{id}/kill` with its full fixture ID and default SIGKILL, KILL, SIGKILL or 9. A different active peer returns 409, unknown IDs return 404 and unsupported signals return 400. The reader handles at most eight connections before giving up. It transfers one accepted descriptor and arrival time to the owner. The lifecycle worker checks exit 137, sends wait status and replies 204. A queued duplicate and a kill racing the survivor's final wait find retired IDs and return 404. Lifecycle acceptance remains serialized. This fixture requires a negotiated ring.
+
+**Verification.** The client stops reading after 12 records so the next batch stalls. It verifies both surviving streams including alternating Docker headers, all sequence tags and the short tail, exit 7, both cancelled waits, attach disconnect, and shutdown with two saturated sockets. Tests exercise ambiguous HTTP framing, incorrect signals, partial reads and cancellation during shutdown. This sandbox denied pathname binding with EPERM. The hardware results below use the connected suite. Named socket discovery and Docker CLI interoperability remain unverified.
+
+**Timing.** Both suites allow 10 ms before requesting cancellation. Host timing starts when the reader observes request bytes and ends after writing the wait response. Client timing starts before sending kill and ends after reading and validating the wait body. Steady throughput excludes lifecycle setup and the stalled first grant. It counts 508 batches of 16 KiB per surviving stream through the last full batch. The 6c silent replay drains and verifies locally. In the external suite the peer process reads independently, then compares the complete stream. CPU measurements cover the probe process only.
+
+**ReleaseSafe results.** Six rotated rounds per workload, 12 boots and 24 cancellations per row. Steady throughput and process CPU are boot medians. Latency p95 uses nearest rank across both requests in every boot.
+
+| Workload | Client | Steady MiB/s | Probe CPU ms | Host p95 µs | Client p50 µs | Client p95 µs | Client max µs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Isolated | 6c silent | 630.9 | 40.3 | 209 | — | — | — |
+| Isolated | External | 608.8 | 38.8 | 169 | 139 | 226 | 350 |
+| Mixed | 6c silent | 364.3 | 87.0 | 306 | — | — | — |
+| Mixed | External | 344.7 | 85.6 | 220 | 199 | 356 | 465 |
+
+**Decision.** Keep the client path opt-in. Steady output was 3.5% lower in isolation and 5.4% lower with mixed devices. The external reader measured 602.8 and 342.8 MiB/s respectively. The client process pays some verification cost outside the host measurement. The results establish working cross-process cancellation under backpressure for this fixture. They do not establish a general latency advantage.
+
+### 6e. Serve independently scheduled jobs through a persistent Wick socket
+
+Remove the prescribed order of lifecycle requests. Keep a single guest warm across arbitrary arrivals within the two-job bound. Give each active generation its own attach, wait and kill state. Service control even while a client is sending a partial header or a different stream is saturated. Test both slot orders, concurrent duplicate kills, natural completion, disconnect and generation reuse. Bound request memory and shutdown time. Run a pinned Docker CLI workflow on the named socket when available and retain the connected-stream regression suite.

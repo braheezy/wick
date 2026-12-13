@@ -410,7 +410,7 @@ pub fn build(b: *std.Build) void {
     }
 
     const bulk_bench = b.step("bulk-bench", "Compare Wick bulk and mixed workloads");
-    const Suite = enum { ports, all, adaptive, interrupt, independent };
+    const Suite = enum { ports, all, adaptive, interrupt, independent, clients, connected };
     const suite = b.option(
         Suite,
         "bulk-policy",
@@ -418,7 +418,8 @@ pub fn build(b: *std.Build) void {
     ) orelse .ports;
     const rounds = b.option(u8, "bulk-rounds", "Matched bulk benchmark rounds per mode") orelse 6;
     if (!balloon and seed != null and root == null and replay and !wick and tree and !watch and
-        !profile and !handoff and !parallel and !intermittent and !fail_start and !recovery)
+        !profile and !handoff and !parallel and !intermittent and !fail_start and
+        (!recovery or suite == .clients or suite == .connected))
     {
         const compare = b.addSystemCommand(&.{ "python3", "-B" });
         compare.addFileArg(b.path("wick/bulk_bench.py"));
@@ -426,6 +427,7 @@ pub fn build(b: *std.Build) void {
         compare.addArg(seed.?);
         compare.addArg(if (network) "mixed" else "bulk");
         compare.addArg(@tagName(suite));
+        compare.addArg(if (recovery) "reset" else "normal");
         compare.addArg(b.fmt("{d}", .{rounds}));
         compare.addPassthruArgs();
         compare.stdio = .inherit;

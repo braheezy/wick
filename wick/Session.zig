@@ -63,10 +63,10 @@ fn revoke(self: *Session) void {
 }
 
 pub fn stop(self: *Session) void {
-    self.revoke();
     self.closing.store(true, .release);
     Server.close(self.cancel); // EOF interrupts poll on a listener or partial request.
     self.cancel = -1;
+    self.revoke();
     self.submit.set(self.io);
     self.thread.join();
     if (self.overlap) |*jobs| jobs.deinit();
@@ -108,7 +108,7 @@ pub fn poll(self: *Session) !?[]const u8 {
         if (bulk.pending.op == .kill) bulk.dispatched = std.Io.Clock.awake.now(self.io);
         bulk.receiver.used = 0;
         self.arrival_armed = bulk.armArrival(self.server.network);
-        if (self.arrival_armed and bulk.policy == .silent) {
+        if (self.arrival_armed and bulk.policy.paused()) {
             std.debug.assert(self.timer == null);
             self.timer_ready.store(false, .monotonic);
             self.timer = try std.Thread.spawn(.{}, delayedRequest, .{self});
@@ -209,6 +209,9 @@ fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
     const bulk = self.bulk orelse return error.UnexpectedData;
     if (data != (bulk.port == .separate and bulk.pending.op == .grant)) return error.WrongPort;
     if (self.kill_sent) return self.acceptKill(bytes);
+    // Paused fixtures cannot publish. Keep the listener exclusively with
+    // the request thread until the owner has joined it.
+    if (self.timer != null) return error.UnexpectedPublication;
     if (!try bulk.receiver.append(bytes)) {
         // The ring has header-only replies. Never accumulate an advertised
         // payload while a second command could arrive.
@@ -291,7 +294,7 @@ test "reset abandons pending grant and rejects late publication" {
 pub fn arrive(self: *Session) void {
     if (!self.arrival_armed) return;
     const policy = self.bulk.?.policy;
-    if (policy == .live or policy == .silent) return;
+    if (policy == .live or policy.paused()) return;
     std.debug.assert(self.phase == .running);
     self.bulk.?.requestCancellation(std.Io.Clock.awake.now(self.io));
     self.arrival_armed = false;
@@ -342,15 +345,28 @@ test "checkpoint never snapshots guest slots and replay cannot retire the wrong 
     try std.testing.expectError(error.CancelFailed, bulk.step(session.io, &server, &response));
 }
 
-// Only the timer timestamp crosses threads. The owner joins the timer
-// before reuse or vCPU teardown, including on reset with a request armed.
+// The owner joins before consuming the timestamp and accepted descriptor.
+// Shutdown closes the cancellation pipe before joining a blocked reader.
 fn delayedRequest(self: *Session) void {
+    defer {
+        self.timer_ready.store(true, .release);
+        self.wake(self.context);
+    }
+    const bulk = self.bulk.?;
+    if (bulk.policy == .clients) {
+        const request = bulk.awaitClientKill(self.server, self.io) catch |err| {
+            if (err != error.Cancelled) std.log.warn("kill failed: {s}", .{@errorName(err)});
+            self.timer_at = null;
+            return;
+        };
+        bulk.kill_fd = request.fd;
+        self.timer_at = request.arrived;
+        return;
+    }
     self.timer_at = if (std.Io.sleep(self.io, .fromMilliseconds(10), .awake))
         std.Io.Clock.awake.now(self.io)
     else |_|
         null;
-    self.timer_ready.store(true, .release);
-    self.wake(self.context);
 }
 
 // Replay chooses arrival independently of the guest. The second live
@@ -360,7 +376,7 @@ pub fn independent(self: *Session, tx: bool) !?[]const u8 {
     const bulk = self.bulk.?;
     var arrived = std.Io.Clock.awake.now(self.io);
     switch (bulk.policy) {
-        .silent => {
+        .silent, .clients => {
             if (!self.timer_ready.load(.acquire)) return null;
             self.timer.?.join();
             self.timer = null;
@@ -520,4 +536,28 @@ test "only the negotiated policy can defer a console cancellation" {
     bulk.pending.op = .burst;
     session.arrive();
     try std.testing.expect(!session.arrival_armed and bulk.cancellation.?.target == 1);
+}
+
+test "shutdown interrupts a partial kill before joining the request reader" {
+    var pair: [2]i32 = undefined;
+    try std.testing.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) == 0);
+    defer Server.close(pair[1]);
+    var inputs = Server.Inputs{ .count = 1 };
+    inputs.fds[0] = pair[0];
+    defer inputs.deinit();
+    var server = Server{ .listener = -1, .inputs = &inputs };
+    var bulk: Server.Bulk = undefined;
+    var session = try liveTestSession(&server, &bulk);
+    bulk.policy = .clients;
+    bulk.pending.id = 1;
+    bulk.clients[1] = .{ .listener = -1, .job_id = 1, .state = .running };
+    bulk.clients[0] = .{ .listener = -1, .job_id = 2, .state = .running };
+    try Server.send(pair[1], "POST /v1.52/containers/");
+    try session.start();
+    {
+        defer session.stop();
+        session.timer = try std.Thread.spawn(.{}, delayedRequest, .{&session});
+    }
+    try std.testing.expect(session.timer == null and session.timer_at == null);
+    try std.testing.expect(inputs.next == 1 and bulk.kill_fd == -1);
 }

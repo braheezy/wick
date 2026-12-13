@@ -3,7 +3,17 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
-    const policy = if (args.len == expected + 1)
+    var inputs = @import("wick").Inputs{};
+    defer inputs.deinit();
+    const inherited = args.len == expected + 1 and
+        std.mem.startsWith(u8, args[expected], "clients=");
+    if (inherited) {
+        try inputs.parse(args[expected]["clients=".len..]);
+        trial.inputs = &inputs;
+    }
+    const policy: ?@import("wick").Bulk.Policy = if (inherited)
+        .clients
+    else if (args.len == expected + 1)
         std.meta.stringToEnum(@import("wick").Bulk.Policy, args[expected])
     else
         null;
@@ -156,6 +166,7 @@ fn syncDisk(disk: []u8) !void {
 
 const Trial = struct {
     persistent: bool = false,
+    inputs: ?*@import("wick").Inputs = null,
     policy: @import("wick").Bulk.Policy = .baseline,
     port: ?@import("wick").Port = null,
     overlap: bool = false,
@@ -238,7 +249,9 @@ fn bootGuest(
     var bulk: @import("wick").Bulk = undefined;
     var server: @import("wick") = undefined;
     if (wick_enabled) {
-        try server.open(@import("options").replay);
+        if (trial.inputs) |inputs| {
+            server = .{ .listener = -1, .inputs = inputs };
+        } else try server.open(@import("options").replay and trial.policy != .clients);
         server.source = trial.source;
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;
@@ -432,7 +445,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 if (devices.trial.reset_overlap) {
                     if (devices.session.grant) |grant| {
                         if (grant.first == 4 and devices.trial.policy != .interrupt and
-                            devices.trial.policy != .live and devices.trial.policy != .silent)
+                            devices.trial.policy != .live and !devices.trial.policy.paused())
                         {
                             try devices.control.write(.status, 0);
                             return error.MissedControlReset;
