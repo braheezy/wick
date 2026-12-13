@@ -56,7 +56,7 @@ pub const Grant = struct {
         if (cmd.id == 0) return error.BadGeneration;
         const count: usize = switch (cmd.op) {
             .grant, .tail => 1,
-            .burst => wire.depth,
+            .burst, .probe, .resume_grant => wire.depth,
             else => return error.NoCredit,
         };
         if (cmd.op == .tail) {
@@ -158,4 +158,20 @@ test "mapping is exactly one named Wick region at offset zero" {
         checkResource(device_name, address, size + 4096, 0),
     );
     try std.testing.expectError(error.BadLayout, checkResource(device_name, address, size, 1));
+}
+
+test "resumption only accepts the original generation and first sequence" {
+    const original = try Grant.init(.{ .op = .probe, .id = 3 }, 60);
+    const resumed = try Grant.init(.{ .op = .resume_grant, .id = 3 }, 60);
+    try std.testing.expectEqual(original, resumed);
+    var region: Region = @splat(0);
+    var out: [wire.depth * wire.batch]u8 = undefined;
+    var event = wire.Event{ .kind = .published, .id = 1, .value = 60 };
+    try std.testing.expectError(error.StalePublication, resumed.snapshot(&region, event, &out));
+    event.id = 3;
+    event.value = 56;
+    try std.testing.expectError(error.StalePublication, resumed.snapshot(&region, event, &out));
+    event.value = 60;
+    event.kind = .progress;
+    try std.testing.expectError(error.StalePublication, resumed.snapshot(&region, event, &out));
 }

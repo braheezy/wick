@@ -291,6 +291,8 @@ The opt-in ring board reserves 144 KiB of no-map RAM at `0x4fddc000`. Linux v6.8
 
 Before opening clients, Wick offers a layout CRC covering the descriptor revision and slot geometry. This detects incompatible builds. It provides no authentication. A matching capability selects the ring, explicit device absence selects coalesced console output, and malformed replies, layout mismatches or mapping errors stop startup. Reset revokes the grant and the host view. Keep the ring opt-in while measuring control latency under contention. See [mixed measurements](PLAN.md#5z-negotiate-a-restricted-bulk-transport-and-run-mixed-workloads).
 
+The [6b replay](PLAN.md#6b-service-control-requests-during-a-blocked-output-grant) adds an interruptible four-slot grant (`P`). A progress header reserves a control reply without publishing data. PID 1 polls the console and the current pipe together, prioritizing control and retaining at most the remainder of one record in the granted slot. A kill retires exactly the named generation. If the producer survives, a resume command (`V`) continues that grant without new credit. Completion still requires the original sequence and validated descriptors. A paused fixture (`A`) tests cancellation of the producer itself. These are explicit replay checkpoints. Ordinary grants still wait for publication.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

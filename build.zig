@@ -410,8 +410,12 @@ pub fn build(b: *std.Build) void {
     }
 
     const bulk_bench = b.step("bulk-bench", "Compare Wick bulk and mixed workloads");
-    const Suite = enum { ports, all, adaptive };
-    const suite = b.option(Suite, "bulk-policy", "Compare ports, all ring policies or adaptive grants") orelse .ports;
+    const Suite = enum { ports, all, adaptive, interrupt };
+    const suite = b.option(
+        Suite,
+        "bulk-policy",
+        "Compare ports, ring policies, adaptive or interruptible grants",
+    ) orelse .ports;
     const rounds = b.option(u8, "bulk-rounds", "Matched bulk benchmark rounds per mode") orelse 6;
     if (!balloon and seed != null and root == null and replay and !wick and tree and !watch and
         !profile and !handoff and !parallel and !intermittent and !fail_start and !recovery)

@@ -724,3 +724,28 @@ The isolated baseline spent 140 µs setting up UIO and 434 µs on host snapshots
 ### 6b. Service control requests during a blocked output grant
 
 Allow PID 1 to handle cancellation while waiting on a producer. Exercise partial stdout and stderr records, a producer that pauses mid-grant, peer disconnect, cancellation of either generation and reset before publication. Bound pending data and work per wakeup, retain snapshot ownership and reject stale completions. Vary request arrival across each grant and report worst-case stalls alongside 6a's matched isolated and mixed metrics.
+
+**Implemented in the Wick v3 replay.** Use the 5z benchmark command with `-Dbulk-policy=interrupt -Dbulk-rounds=8` replacing the old round count. Repeat without `-Dwick-net=true` for isolated output. Use the 5z recovery command with `interrupt` or `blocked` as the final argument. Each reset interrupts a kill before the grant is published. The next two boots exercise both job slots, verify 16 MiB, and stop under backpressure.
+
+- `adaptive` uses the 6a arrival at the first MMIO exit of a narrow grant.
+- `interrupt` requests a checkpoint in a 64 KiB peer grant. After 137 bytes of the first stdout record or 137 bytes of the last stderr record (61,577 bytes total), the owner injects cancellation of the stalled peer. The second trial disconnects that peer. The surviving job resumes the same generation and sequence, including any unread record suffix.
+- `blocked` starts the victim with a full two-second sleep after writing 137 stdout bytes or one stdout record and 137 stderr bytes. PID 1 must process control while the pipe lacks the rest of the record. Both cases cancel the producer itself and discard its incomplete grant. The other job gets its first credit after verified exit.
+
+For the two checkpoint policies latency starts at receipt of the progress header. Grant wait measures only the handoff at that point and can round to zero. The recorded times exclude reaching the checkpoint. The workloads have different arrival positions and the blocked case changes the victim's work. Treat these as responsiveness tests. The sample maxima give no deadline guarantee.
+
+**ReleaseSafe measurements.** Eight matched rounds per workload, 16 boots and 32 cancellation samples per row. Throughput, CPU, cache rate and mean UDP echo time are boot medians. Nearest-rank p99 is the sample maximum at this size.
+
+| Workload | Mode | MiB/s | CPU ms | Checks/s | UDP µs | Cancel p95 µs | Max µs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Isolated | Adaptive | 475.0 | 44.2 | — | — | 198 | 205 |
+| Isolated | Interrupt | 467.5 | 44.3 | — | — | 331 | 423 |
+| Isolated | Blocked | 470.0 | 44.0 | — | — | 338 | 432 |
+| Mixed | Adaptive | 206.2 | 92.9 | 412.5 | 23.0 | 653 | 1169 |
+| Mixed | Interrupt | 211.4 | 90.9 | 422.9 | 23.9 | 1584 | 1887 |
+| Mixed | Blocked | 212.8 | 90.0 | 425.6 | 22.8 | 1114 | 1381 |
+
+**Decision.** Keep checkpoints opt-in. The mixed sleeping-producer maxima were 1,381 µs on stdout and 1,114 µs on stderr. The peer case reached 1,887 µs early and 1,436 µs late. Its median dispatch took 16 µs and verification took 571 µs. The checkpoint permits progress with a partial record but adds a console exchange, and the mixed cancellation tail exceeded adaptive scheduling. Keep the existing defaults.
+
+### 6c. Deliver independent cancellation across the full grant lifetime
+
+Move request arrival off fixture progress notifications. Exercise cancellation before the first byte, during an arbitrary partial read, and racing publication. Keep one bounded pending control request with generation checks, explicit completion ordering and reset teardown. Verify both surviving and cancelled producers with a stalled peer. Compare arrival-to-wait latency and throughput with 6b, including the cost when no request arrives.

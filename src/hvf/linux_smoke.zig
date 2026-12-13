@@ -431,7 +431,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 // Abandon a live grant with the other reader stalled.
                 if (devices.trial.reset_overlap) {
                     if (devices.session.grant) |grant| {
-                        if (grant.first == 4) {
+                        if (grant.first == 4 and devices.trial.policy != .interrupt) {
                             try devices.control.write(.status, 0);
                             return error.MissedControlReset;
                         }

@@ -28,6 +28,9 @@ pub const Command = struct {
         mixed = 'X',
         grant = 'G',
         burst = 'B',
+        probe = 'P',
+        resume_grant = 'V',
+        paused = 'A',
         tail = 'T',
         kill = 'K',
         finish = 'F',
@@ -66,6 +69,7 @@ pub const Event = struct {
         burst = 5,
         published = 6,
         capability = 7,
+        progress = 8,
     },
     id: u32,
     value: u32,
@@ -157,4 +161,23 @@ test "v3 rejects unknown commands, invalid generations and truncated credits" {
     try std.testing.expectError(error.BadCommand, Command.decode("3 ? 00000001\n"));
     try std.testing.expectError(error.BadGeneration, Command.decode("3 G 00000000\n"));
     try std.testing.expectError(error.BadGeneration, Command.decode("3 D 00000001\n"));
+}
+
+// Replay-only Wick v3 checkpoints within a four-slot grant. The first
+// and last records exercise both streams without exposing a guest offset.
+pub fn checkpoint(id: u32) !u32 {
+    return switch (id) {
+        1, 2 => tail,
+        3 => depth * batch - record + tail,
+        4 => record + tail,
+        else => error.BadGeneration,
+    };
+}
+
+test "interrupt offsets stay inside both stdout and stderr records" {
+    for (1..5) |i| {
+        const offset = try checkpoint(@intCast(i));
+        try std.testing.expect(offset < depth * batch and offset % record == tail);
+    }
+    try std.testing.expectError(error.BadGeneration, checkpoint(5));
 }

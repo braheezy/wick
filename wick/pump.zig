@@ -37,7 +37,7 @@ fn batch(job: *Job, buf: []u8) !void {
 
 pub fn serve(fd: i32, first: []const u8, network: bool) !void {
     var initial = try wire.Command.decode(first);
-    if (initial.op == .ring) return error.MissingOffer;
+    if (initial.op == .ring or initial.op == .paused) return error.MissingOffer;
     try rawOutput(fd);
     var buf: [wire.maximum]u8 = undefined;
     var map_ns: i96 = 0;
@@ -53,7 +53,8 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         }, 0);
         if (raw > std.math.maxInt(i32)) return error.OpenConsole;
         data = @intCast(raw);
-    } else if (initial.op != .shared and initial.op != .ring and initial.op != .coalesced)
+    } else if (initial.op != .shared and initial.op != .ring and
+        initial.op != .paused and initial.op != .coalesced)
         return error.BadNegotiation;
     defer if (data != fd and linux.close(data) != 0) std.process.exit(49);
     if (data != fd) try rawOutput(data);
@@ -79,13 +80,17 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         const index = cmd.id % 2;
         const job = &jobs[index];
         const seq = &sequence[index];
-        if (iteration == 0 or cmd.op == .start or cmd.op == .mixed) {
+        if (iteration == 0 or cmd.op == .start or cmd.op == .mixed or cmd.op == .paused) {
             if (cmd.id <= last or job.id != 0) return error.BadGeneration;
             last = cmd.id;
             const mixed = cmd.op == .mixed;
             if (mixed and (!network or (cmd.id != 2 and cmd.id != 3))) return error.BadNetworkJob;
             if (mixed and (jobs[0].writer or jobs[1].writer)) return error.CacheBusy;
-            const name = if (mixed)
+            const paused = cmd.op == .paused;
+            if (paused and (region == null or (cmd.id != 1 and cmd.id != 4))) return error.BadPause;
+            const name = if (paused)
+                (if (cmd.id == 1) "PAUSE_OUT" else "PAUSE_ERR")
+            else if (mixed)
                 (if (region != null) "MIXTAIL" else "MIX")
             else if (region != null) "TAIL" else "BINARY";
             const mode: @import("protocol.zig").Mode = if (mixed) .NET else .SRC;
@@ -102,6 +107,10 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         }
         if (job.id != cmd.id) return error.BadGeneration;
         switch (cmd.op) {
+            .probe => {
+                const pages = region orelse return error.NoRegion;
+                try probeGrant(fd, &jobs, cmd, seq, pages, &buf);
+            },
             .grant, .burst, .tail => {
                 try transfer(cmd, job, seq, region, initial.op == .coalesced, data, &buf);
             },
@@ -162,7 +171,7 @@ fn negotiate(
     const n = linux.read(fd, &bytes, bytes.len);
     if (n > bytes.len) return error.Disconnected;
     cmd.* = try wire.Command.decode(bytes[0..n]);
-    if (region != null and cmd.op != .ring) return error.BadNegotiation;
+    if (region != null and cmd.op != .ring and cmd.op != .paused) return error.BadNegotiation;
     if (region == null and cmd.op != .coalesced) return error.BadNegotiation;
     return region;
 }
@@ -235,4 +244,84 @@ fn reportMixed(fd: i32) !void {
         cache_ns,
     });
     try log.writeStreamingAll(io, line);
+}
+
+// Linux v6.8 ppoll(2), canonical hvc0. A progress event reserves one
+// control response. Even an immediately readable producer cannot publish
+// ahead of it. Read at most the rest of this record while awaiting control.
+fn interruptRecord(fd: i32, pipe: i32, remaining: *[]u8) !wire.Command {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const start = std.Io.Clock.awake.now(io);
+    const rest = remaining.*;
+    var used: usize = 0;
+    for (0..rest.len + 1) |_| {
+        var fds = [_]linux.pollfd{
+            .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = if (used == rest.len) -1 else pipe, .events = linux.POLL.IN, .revents = 0 },
+        };
+        const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
+        const elapsed_ms = @divFloor(elapsed, std.time.ns_per_ms);
+        if (elapsed_ms >= 500) return error.ControlTimeout;
+        const n = linux.poll(&fds, fds.len, @intCast(500 - elapsed_ms));
+        if (n == 0 or n > fds.len) return error.ControlTimeout;
+        if (fds[0].revents != 0) {
+            var bytes: [32]u8 = undefined;
+            const count = linux.read(fd, &bytes, bytes.len);
+            if (count > bytes.len) return error.Disconnected;
+            const cmd = try wire.Command.decode(bytes[0..count]);
+            if (cmd.op != .kill) return error.BadCommand;
+            remaining.* = rest[used..];
+            return cmd;
+        }
+        const read = linux.read(pipe, rest[used..].ptr, rest.len - used);
+        if (read == 0 or read > rest.len - used) return error.ShortRecord;
+        used += read;
+    }
+    return error.ControlTimeout;
+}
+
+fn probeGrant(
+    fd: i32,
+    jobs: *[2]Job,
+    cmd: wire.Command,
+    seq: *u32,
+    region: *ring.Region,
+    buf: *[wire.maximum]u8,
+) !void {
+    const grant = try ring.Grant.init(cmd, seq.*);
+    const checkpoint = try wire.checkpoint(cmd.id);
+    const job = &jobs[cmd.id % 2];
+    for (0..grant.count) |i| {
+        const slot = ring.slot(region, cmd.id, seq.*);
+        for (0..4) |j| {
+            const dest = slot[j * wire.record ..][0..wire.record];
+            const pipe = job.streams[j % 2].fd;
+            if (i * 4 + j != checkpoint / wire.record) {
+                try readRecord(pipe, dest);
+                continue;
+            }
+            try readRecord(pipe, dest[0..wire.tail]);
+            try reply(fd, .{ .id = cmd.id, .kind = .progress, .value = checkpoint }, buf);
+            var remaining: []u8 = dest[wire.tail..];
+            const kill = try interruptRecord(fd, pipe, &remaining);
+            const victim = &jobs[kill.id % 2];
+            if (victim.id != kill.id) return error.BadGeneration;
+            if (victim.abort() != 137) return error.CancelFailed;
+            try reply(fd, .{ .id = kill.id, .kind = .exited, .value = 137 }, buf);
+            if (kill.id == cmd.id) return;
+            var poll = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+            if (linux.poll(&poll, 1, 500) != 1) return error.ResumeTimeout;
+            var bytes: [32]u8 = undefined;
+            const n = linux.read(fd, &bytes, bytes.len);
+            if (n > bytes.len) return error.Disconnected;
+            const resume_cmd = try wire.Command.decode(bytes[0..n]);
+            if (resume_cmd.op != .resume_grant or resume_cmd.id != cmd.id)
+                return error.BadResume;
+            try readRecord(pipe, remaining);
+        }
+        ring.publish(region, cmd.id, seq.*, wire.batch);
+        seq.* += 1;
+    }
+    asm volatile ("dmb sy" ::: .{ .memory = true });
+    try reply(fd, .{ .kind = .published, .id = cmd.id, .value = grant.first }, buf);
 }

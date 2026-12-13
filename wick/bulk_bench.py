@@ -33,7 +33,7 @@ def workload(log, boot, elapsed, mmio, mixed):
     return result
 
 
-POLICIES = ("ring", "ring16", "priority", "large_reads", "adaptive")
+POLICIES = ("ring", "ring16", "priority", "large_reads", "adaptive", "interrupt", "blocked")
 
 
 def replay(probe, seed, kernel, root, port, mixed):
@@ -80,6 +80,13 @@ def replay(probe, seed, kernel, root, port, mixed):
         if len(phases) != 2 or len(timing) != 1:
             raise RuntimeError("missing phase timings")
         phases = [list(map(int, row)) for row in phases]
+        checkpoints = re.findall(r"bulk interrupt id=(\d+) offset=(\d+) target=(\d+)", log)
+        expected = {
+            "interrupt": [("2", "137", "1"), ("3", "61577", "4")],
+            "blocked": [("1", "137", "1"), ("4", "4233", "4")],
+        }
+        if checkpoints != expected.get(port, []):
+            raise RuntimeError("missing or unexpected interruption")
         if list(map(sum, phases)) != latency:
             raise RuntimeError("cancellation phases do not balance")
         offer, snapshot = map(int, timing[0])
@@ -109,6 +116,8 @@ def main(probe, seed, kind, suite, rounds, kernel):
         modes = POLICIES
     elif suite == "adaptive":
         modes = ("ring", "adaptive")
+    elif suite == "interrupt":
+        modes = ("adaptive", "interrupt", "blocked")
     elif suite != "ports":
         raise ValueError("unknown suite")
     rows = []
@@ -137,7 +146,9 @@ def main(probe, seed, kind, suite, rounds, kernel):
             values[name + "_us"] = median(p[i] for r in group for p in r["phases_ns"]) / 1000
         samples = sorted(x for row in group for x in row["cancellations_us"])
         print(json.dumps(dict(requested=mode, port=selected.pop(), medians=values,
-                              cancel_samples=len(samples),
+                              cancel_samples=len(samples), cancel_max_us=max(samples),
+                              first_max_us=max(row["cancellations_us"][0] for row in group),
+                              second_max_us=max(row["cancellations_us"][1] for row in group),
                               cancel_p95_us=samples[ceil(0.95 * len(samples)) - 1],
                               cancel_p99_us=samples[ceil(0.99 * len(samples)) - 1])))
 

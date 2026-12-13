@@ -13,6 +13,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (argument) |arg| {
             if (@import("options").network and (std.mem.eql(u8, arg, "MIX") or
                 std.mem.eql(u8, arg, "MIXTAIL"))) return mixed(io, arg.len == 7) catch 115;
+            if (std.mem.eql(u8, arg, "PAUSE_OUT")) return pauseRecord(false);
+            if (std.mem.eql(u8, arg, "PAUSE_ERR")) return pauseRecord(true);
             if (std.mem.eql(u8, arg, "BINARY")) return produce(false, null);
             if (std.mem.eql(u8, arg, "TAIL")) return produce(true, null);
         }
@@ -125,4 +127,16 @@ fn mixed(io: std.Io, tail: bool) !u8 {
     std.mem.writeInt(u64, buf[24..32], progress.elapsed, .little);
     if (linux.write(1, &buf, buf.len) != buf.len) return 116;
     return 7;
+}
+
+// The probe must reap this job before the producer timeout, without
+// publishing the incomplete record or waiting for another pipe write.
+fn pauseRecord(stderr: bool) u8 {
+    const binary = @import("binary.zig");
+    var bytes: [binary.record]u8 = undefined;
+    binary.fill(&bytes, 0);
+    if (stderr and linux.write(1, &bytes, bytes.len) != bytes.len) return 126;
+    if (linux.write(if (stderr) 2 else 1, &bytes, binary.tail) != binary.tail) return 126;
+    if (linux.nanosleep(&.{ .sec = 2, .nsec = 0 }, null) != 0) return 118;
+    return 117;
 }

@@ -200,10 +200,19 @@ fn consume(context: *anyopaque, bytes: []const u8, data: bool) !void {
     if (self.grant) |grant| {
         const wire = @import("binary.zig");
         const event = try wire.Event.decode(bulk.receiver.bytes[0..wire.header]);
-        const pages = self.region orelse return error.NoRegion;
-        const snapshot_start = std.Io.Clock.awake.now(self.io);
-        try grant.snapshot(pages, event, bulk.receiver.bytes[wire.header..]);
-        bulk.snapshot_ns += snapshot_start.durationTo(std.Io.Clock.awake.now(self.io)).toNanoseconds();
+        if (bulk.pending.op == .probe) {
+            if (event.kind != .progress or event.id != grant.id or
+                event.value != try wire.checkpoint(grant.id)) return error.BadCheckpoint;
+            // Arrival is injected only after the guest reaches the selected
+            // byte. No descriptor is inspected until a resumed publication.
+            bulk.requestCancellation(std.Io.Clock.awake.now(self.io));
+        } else {
+            const pages = self.region orelse return error.NoRegion;
+            const snapshot_start = std.Io.Clock.awake.now(self.io);
+            try grant.snapshot(pages, event, bulk.receiver.bytes[wire.header..]);
+            const end = std.Io.Clock.awake.now(self.io);
+            bulk.snapshot_ns += snapshot_start.durationTo(end).toNanoseconds();
+        }
         self.grant = null;
     }
     if (bulk.cancellation != null and bulk.pending.op != .kill) {
@@ -265,4 +274,49 @@ pub fn arrive(self: *Session) void {
     std.debug.assert(self.phase == .running);
     self.bulk.?.requestCancellation(std.Io.Clock.awake.now(self.io));
     self.arrival_armed = false;
+}
+
+test "checkpoint never snapshots guest slots and replay cannot retire the wrong generation" {
+    const wire = @import("binary.zig");
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var server = Server{ .listener = -1 };
+    var bulk = Server.Bulk{
+        .port = .ring,
+        .policy = .interrupt,
+        .pending = .{ .op = .probe, .id = 2 },
+    };
+    var session = Session{
+        .io = std.testing.io,
+        .server = &server,
+        .context = &server,
+        .wake = Wake.notify,
+        .phase = .running,
+        .bulk = &bulk,
+        .grant = try bulk.ringGrant(),
+    };
+    var header: [wire.header]u8 = undefined;
+    var event = wire.Event{ .kind = .progress, .id = 2, .value = 0 };
+    event.encode(&header);
+    try std.testing.expectError(error.BadCheckpoint, consumeControl(&session, &header));
+    try std.testing.expect(bulk.cancellation == null and session.grant != null);
+    bulk.receiver.used = 0;
+    event.value = try wire.checkpoint(2);
+    event.encode(&header);
+    try consumeControl(&session, header[0..5]);
+    try std.testing.expect(bulk.cancellation == null);
+    try consumeControl(&session, header[5..]);
+    try std.testing.expect(session.grant == null and bulk.snapshot_ns == 0);
+    try std.testing.expectError(error.ControlBusy, consumeControl(&session, &header));
+    var response: [32]u8 = undefined;
+    const n = try bulk.step(session.io, &server, &response);
+    const command = try wire.Command.decode(response[0..n]);
+    try std.testing.expect(command.op == .kill and command.id == 1);
+    try std.testing.expectError(error.StaleGeneration, bulk.step(session.io, &server, &response));
+    bulk.receiver.used = 0;
+    event = .{ .kind = .published, .id = 1, .value = 0 };
+    event.encode(&header);
+    try std.testing.expect(try bulk.receiver.append(&header));
+    try std.testing.expectError(error.CancelFailed, bulk.step(session.io, &server, &response));
 }

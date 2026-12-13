@@ -26,7 +26,7 @@ cancel_ns: i96 = 0,
 cancellations: [2]i96 = @splat(0),
 first_ns: i96 = 0,
 
-pub const Policy = enum { baseline, ring16, priority, large_reads, adaptive };
+pub const Policy = enum { baseline, ring16, priority, large_reads, adaptive, interrupt, blocked };
 
 pub fn deinit(self: *Self) void {
     for (&self.clients) |*client| {
@@ -64,6 +64,7 @@ fn start(self: *Self, base: *Server, id: u32) !wire.Command {
     const text = headers[0..@intCast(n)];
     if (!std.mem.startsWith(u8, text, "HTTP/1.1 101 ") or !std.mem.endsWith(u8, text, "\r\n\r\n"))
         return error.BadUpgrade;
+    if (self.policy == .blocked and (id == 1 or id == 4)) return .{ .op = .paused, .id = id };
     if (id == 1) return .{ .op = switch (self.port) {
         .shared => .shared,
         .separate => .separate,
@@ -176,6 +177,7 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
     } else {
         const event = try wire.Event.decode(self.receiver.bytes[0..wire.header]);
         if (event.id != self.pending.id) return error.StaleGeneration;
+        if (self.pending.op == .kill and event.kind != .exited) return error.CancelFailed;
         if (self.pending.op == .offer) {
             self.offer_ns = self.started.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
             self.port = try selectPort(event);
@@ -184,7 +186,11 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
             self.pending = try self.start(base, 1);
             return self.pending.encode(out);
         }
-        const wide = self.pending.op == .burst;
+        if (self.pending.op == .probe) {
+            try self.interruptGrant(event);
+            return self.pending.encode(out);
+        }
+        const wide = self.pending.op == .burst or self.pending.op == .resume_grant;
         if (wide and self.port != .ring and event.kind != .burst) return error.BadEvent;
         const count: usize = if (wide) wire.depth else 1;
         for (0..count) |i| {
@@ -203,9 +209,24 @@ pub fn step(self: *Self, io: std.Io, base: *Server, out: []u8) !usize {
         if (self.pending.op == .grant and (self.port == .coalesced or self.port == .ring)) {
             const fast: u32 = if (self.round == 0) 2 else 3;
             if (self.wideCredit(fast)) self.pending.op = .burst;
+            if (self.policy == .interrupt and self.armArrival(base.network))
+                self.pending.op = .probe;
+            if (self.policy == .blocked and self.round < 2 and self.pending.id != fast)
+                self.pending.op = .probe;
         }
     }
     return self.pending.encode(out);
+}
+
+fn interruptGrant(self: *Self, event: wire.Event) !void {
+    const request = self.cancellation orelse return error.MissedArrival;
+    if (event.kind != .progress or event.value != try wire.checkpoint(self.pending.id))
+        return error.BadCheckpoint;
+    if (self.policy == .interrupt and self.round == 1) try self.disconnect(request.target);
+    std.log.info("bulk interrupt id={d} offset={d} target={d}", .{
+        event.id, event.value, request.target,
+    });
+    self.pending = .{ .op = .kill, .id = request.target };
 }
 
 fn wideCredit(self: *const Self, fast: u32) bool {
@@ -236,13 +257,13 @@ fn advance(
     const server = try self.lookup(event.id);
     const window = &self.windows[event.id % 2];
     switch (self.pending.op) {
-        .shared, .separate, .coalesced, .ring, .start, .mixed => {
+        .shared, .separate, .coalesced, .ring, .start, .mixed, .paused => {
             if (event.kind != .started or event.value != 0) return error.BadStart;
             if (event.id % 2 == 1) return self.start(base, event.id + 1);
             const first: u32 = if (self.round == 2) 5 else slow;
             return self.windows[first % 2].credit(first);
         },
-        .grant, .burst => {
+        .grant, .burst, .resume_grant => {
             if (event.kind != .data) return error.BadEvent;
             try window.load(payload, event.value);
             if (self.round == 2) {
@@ -258,7 +279,9 @@ fn advance(
                 // cancellation completes. No further credit can reuse it.
                 const deferred = self.deferDrain(window, base.network);
                 if (!deferred) try window.drain(server, io, self);
-                if (deferred or window.sequence == cancelAt(base.network)) {
+                if (self.policy != .interrupt and self.policy != .blocked and
+                    (deferred or window.sequence == cancelAt(base.network)))
+                {
                     if (self.round == 1) try self.disconnect(slow);
                     const request = self.cancellation orelse return error.MissedArrival;
                     if (request.target != slow) return error.StaleGeneration;
@@ -298,6 +321,10 @@ fn advance(
             }
             self.cancel_ns = @max(self.cancel_ns, elapsed);
             self.cancellations[self.round] = elapsed;
+            if (self.policy == .interrupt) {
+                if (self.windows[fast % 2].state != .granted) return error.NoCredit;
+                return .{ .op = .resume_grant, .id = fast };
+            }
             return self.windows[fast % 2].credit(fast);
         },
         .finish => {
@@ -324,7 +351,7 @@ fn advance(
             });
             return .{ .op = .done, .id = 0 };
         },
-        .offer, .done => return error.UnexpectedEvent,
+        .probe, .offer, .done => return error.UnexpectedEvent,
     }
 }
 
@@ -378,7 +405,7 @@ test "a retired generation cannot advance the active replay" {
 
 pub fn ringGrant(self: *Self) !?@import("ring.zig").Grant {
     switch (self.pending.op) {
-        .grant, .burst, .tail => {},
+        .grant, .burst, .tail, .probe, .resume_grant => {},
         else => return null,
     }
     const seq = self.windows[self.pending.id % 2].sequence;
@@ -421,7 +448,7 @@ fn cancelAt(mixed: bool) u32 {
 }
 
 pub fn armArrival(self: *const Self, mixed: bool) bool {
-    if (self.round >= 2) return false;
+    if (self.round >= 2 or self.policy == .blocked) return false;
     const width: u32 = switch (self.pending.op) {
         .grant => 1,
         .burst => wire.depth,
