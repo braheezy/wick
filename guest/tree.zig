@@ -2,7 +2,9 @@
 const std = @import("std");
 const Io = std.Io;
 const groups = @import("tree_options").groups;
+const pins = @import("tree_options").pins;
 comptime {
+    if (pins > 120 or pins > groups * files) @compileError("tree-pins exceeds 120 or the fixture size");
     if (groups == 0 or groups > 384) @compileError("tree-groups must be in 1..384");
 }
 const files = 12;
@@ -52,7 +54,25 @@ fn parse(name: []const u8, prefix: []const u8, suffix: []const u8, limit: usize)
     return index;
 }
 
+const profiling = @import("tree_options").profile;
+const Timing = struct {
+    stat_ns: u64 = 0,
+    open_ns: u64 = 0,
+    read_ns: u64 = 0,
+
+    fn lap(io: Io, start: *Io.Timestamp, total: *u64) void {
+        const now = Io.Clock.awake.now(io);
+        total.* +|= @intCast(start.durationTo(now).toNanoseconds());
+        start.* = now;
+    }
+};
+
 fn walk(io: Io, path: []const u8) !void {
+    var timing = Timing{};
+    try walkTimed(io, path, &timing);
+}
+
+fn walkTimed(io: Io, path: []const u8, timing: *Timing) !void {
     const root = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer root.close(io);
     var dirs = root.iterateAssumeFirstIteration();
@@ -67,12 +87,12 @@ fn walk(io: Io, path: []const u8) !void {
             .follow_symlinks = false,
         });
         defer dir.close(io);
-        try walkPackage(io, dir, group);
+        try walkPackage(io, dir, group, timing);
     }
     if (try dirs.next(io) != null) return error.ExtraDirectory;
 }
 
-fn walkPackage(io: Io, dir: Io.Dir, group: usize) !void {
+fn walkPackage(io: Io, dir: Io.Dir, group: usize, timing: *Timing) !void {
     var it = dir.iterateAssumeFirstIteration();
     var seen: [files]bool = @splat(false);
     for (0..files) |_| {
@@ -82,12 +102,16 @@ fn walkPackage(io: Io, dir: Io.Dir, group: usize) !void {
         seen[index] = true;
         var buf: [64]u8 = undefined;
         const expected = try source(&buf, group, index);
+        var start = if (profiling) Io.Clock.awake.now(io) else {};
         const stat = try dir.statFile(io, entry.name, .{ .follow_symlinks = false });
+        if (profiling) Timing.lap(io, &start, &timing.stat_ns);
         if (stat.kind != .file or stat.size != expected.len) return error.BadMetadata;
         const file = try dir.openFile(io, entry.name, .{ .follow_symlinks = false });
         defer file.close(io);
+        if (profiling) Timing.lap(io, &start, &timing.open_ns);
         var bytes: [64]u8 = undefined;
         const size = try file.readPositional(io, &.{&bytes}, 0);
+        if (profiling) Timing.lap(io, &start, &timing.read_ns);
         if (!std.mem.eql(u8, bytes[0..size], expected)) return error.BadContents;
     }
     if (try it.next(io) != null) return error.ExtraFile;
@@ -98,12 +122,27 @@ pub fn measure(io: Io, path: []const u8, out: Io.File, label: []const u8) !void 
 }
 
 pub fn measureSpaced(io: Io, path: []const u8, out: Io.File, label: []const u8, intermittent: bool) !void {
+    // Pin real guest handles before timing. Keep them across every walk.
+    var held: [pins]Io.File = undefined;
+    var opened: usize = 0;
+    defer for (held[0..opened]) |file| file.close(io);
+    if (pins != 0) {
+        const root = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
+        defer root.close(io);
+        for (&held, 0..) |*file, i| {
+            var buf: [48]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "pkg{d}/mod{d}.zig", .{ i / files, i % files });
+            file.* = try root.openFile(io, name, .{ .follow_symlinks = false });
+            opened += 1;
+        }
+    }
     var samples: [rounds]u64 = undefined;
     var first: u64 = 0;
+    var timing = Timing{};
     for (0..rounds + 1) |i| {
         if (i != 0 and intermittent) try Io.sleep(io, .fromMilliseconds(50), .awake);
         const start = Io.Clock.awake.now(io);
-        try walk(io, path);
+        try walkTimed(io, path, &timing);
         const ns: u64 = @intCast(start.durationTo(Io.Clock.awake.now(io)).toNanoseconds());
         if (i == 0) first = ns else samples[i - 1] = ns;
     }
@@ -116,6 +155,12 @@ pub fn measureSpaced(io: Io, path: []const u8, out: Io.File, label: []const u8, 
         .{ label, groups * files, first, median, samples[rounds - 1] },
     );
     try out.writeStreamingAll(io, line);
+    if (profiling) {
+        const report = try std.fmt.bufPrint(&msg, "tree guest {s} calls={d} stat_ns={d} open_ns={d} read_ns={d}\n", .{
+            label, visits, timing.stat_ns, timing.open_ns, timing.read_ns,
+        });
+        try out.writeStreamingAll(io, report);
+    }
 }
 
 test "walk verifies the full fixture and detects same-length edits" {

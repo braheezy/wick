@@ -149,7 +149,7 @@ def main(probe, seed, mode, groups, rounds, kernel):
                 def run(connect, path):
                     return exercise(connect, root, groups, policy == "stream", expected, before)
 
-                row, log = launch(probe, seed, mode, kernel, root, run, policy="attrs")
+                row, log = launch(probe, seed, mode, kernel, root, run, policy="fresh")
                 if original != seed_hash(seed) or before != source_state(root):
                     raise RuntimeError("unexpected fixture modification")
                 if log.count("VM resources released") != 1:

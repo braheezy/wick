@@ -29,6 +29,7 @@ pub const Devices = struct {
     fs: ?*@import("../virtio/fs.zig").Device = null,
     handoff: ?*FsWorker.Handoff = null,
     spin_limit: u12 = 0,
+    lookup_bursts: bool = false,
 };
 
 /// A null write denotes a load. The caller handles the selected width
@@ -134,6 +135,7 @@ fn setup(self: *Vm, io: std.Io, devices: Devices) !void {
             .wake = wake,
             .wake_id = id,
             .spin_limit = devices.spin_limit,
+            .lookup_bursts = devices.lookup_bursts,
             .handoff = devices.handoff,
         };
         try worker.start();

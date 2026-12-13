@@ -309,6 +309,8 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Warm edits](PLAN.md#6j-measure-and-tighten-edit-to-build-visibility-on-shared-source-trees) use zero name validity and 1 ms attribute validity in the Wick stream fixture. A fresh pathname lookup must reach the host even after READDIRPLUS. The 1 ms name trial returned stale first observations on 75 of 120 edits. Keep direct reads and content-based build keys. Open descriptors may still identify a replaced inode, and attribute caching can affect descriptor metadata. The general export defaults to zero for both TTLs. Wick v3 command `j` runs the bounded edit probe with the same mount plan, writer exclusion and stream grants as `build`.
 
+[Fresh path lookups](PLAN.md#6k-reduce-the-cost-of-fresh-path-lookups) keep the root-relative confined open and identity check. With zero name validity, the Wick stream fixture uses plain READDIR to avoid speculative opens and their FORGET traffic. A lookup starts a bounded worker polling window for the following file operations. The vCPU still owns queue publication. General exports stay parked. Retain the parked control for CPU-sensitive workloads and compare intermittent builds before expanding the policy.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.

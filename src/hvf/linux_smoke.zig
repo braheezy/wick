@@ -8,7 +8,7 @@ pub fn main(init: std.process.Init) !void {
     const argument = if (args.len == expected + 1) args[expected] else "";
     const name = std.mem.sliceTo(argument, '=');
     trial.measure = std.meta.stringToEnum(@import("wick").Scheduler.Readiness, name);
-    const visibility = std.meta.stringToEnum(enum { strict, cached, attrs }, name);
+    const visibility = std.meta.stringToEnum(enum { strict, cached, attrs, fresh }, name);
     const scheduled = visibility != null or trial.measure != null or std.mem.startsWith(u8, argument, "scheduled=");
     const inherited = args.len == expected + 1 and
         std.mem.startsWith(u8, args[expected], "clients=");
@@ -65,7 +65,10 @@ pub fn main(init: std.process.Init) !void {
         trial.persistent = mode == .persistent;
         trial.http = !trial.persistent and mode != .loopback;
     } else if (@import("options").tree and args.len == expected + 2) {
-        trial.spin = try std.fmt.parseInt(u12, args[expected], 10);
+        const mode = args[expected];
+        trial.demand_only = std.mem.startsWith(u8, mode, "demand=");
+        const limit = if (trial.demand_only) mode["demand=".len..] else mode;
+        trial.spin = try std.fmt.parseInt(u12, limit, 10);
         trial.trace = try std.fmt.parseInt(u1, args[expected + 1], 10) == 1;
     } else if (args.len != expected) {
         std.log.err("usage: zig build linux-smoke -- /path/to/ARM64/Image", .{});
@@ -93,12 +96,18 @@ pub fn main(init: std.process.Init) !void {
         if (@import("options").tree_attrs) dir.attr_ns = std.time.ns_per_ms;
         if (@import("options").tree_entries) dir.entry_ns = std.time.ns_per_ms;
         if (visibility) |v| {
+            if (v == .fresh) {
+                trial.demand_only = true;
+                trial.spin = 2048;
+            }
             dir.attr_ns = if (v == .strict) 0 else std.time.ns_per_ms;
             dir.entry_ns = if (v == .cached) std.time.ns_per_ms else 0;
         }
         dir.refresh = @import("options").tree_refresh;
         dir.reuse = @import("options").tree_reuse;
-        dir.plus = @import("options").tree_plus;
+        // With zero entry validity, speculative grants cost a confined
+        // open and FORGET before Linux revalidates the same name.
+        dir.plus = @import("options").tree_plus and !trial.demand_only;
         if (@import("options").tree_profile) {
             const profile = try gpa.create(Export.Profile);
             profile.* = .{ .io = init.io };
@@ -194,6 +203,7 @@ const Trial = struct {
     loss: bool = false,
     baseline: bool = false,
     source: ?[]const u8 = null,
+    demand_only: bool = false,
     spin: u12 = @import("options").tree_spin,
     trace: bool = @import("options").tree_handoff,
 };
@@ -308,6 +318,7 @@ fn bootGuest(
         .fs = if (fs_enabled) &devices.fs else null,
         .handoff = if (trial.trace) &handoff else null,
         .spin_limit = trial.spin,
+        .lookup_bursts = trial.demand_only,
     });
     if (wick_enabled) devices.session.start() catch |err| {
         try vm.stop();

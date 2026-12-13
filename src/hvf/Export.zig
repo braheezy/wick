@@ -79,6 +79,28 @@ const Scan = struct {
     node: u64 = 0,
     offset: u64 = 0,
     pending: ?*c.dirent = null,
+    // Linux v6.8 fs/fuse/readdir.c parse_dirfile advances ctx->pos only
+    // for entries accepted by dir_emit. Retain one plain page so a short
+    // getdents64 can resume without rewinding the host directory.
+    page: [4096]u8 = undefined,
+    ends: [128]u16 = undefined,
+    entries: usize = 0,
+
+    fn resumePage(self: *const Scan, offset: u64, bytes: []u8, reply: *Reply) void {
+        std.debug.assert(self.offset >= self.entries);
+        const base = self.offset - self.entries;
+        if (offset < base or offset >= self.offset) return reply.fail(.INVAL);
+        const index: usize = @intCast(offset - base);
+        const start = if (index == 0) 0 else self.ends[index - 1];
+        var last = start;
+        for (self.ends[index..self.entries]) |next| {
+            if (next - start > bytes.len) break;
+            last = next;
+        }
+        if (last == start) return reply.fail(.INVAL);
+        @memcpy(bytes[0 .. last - start], self.page[start..last]);
+        reply.len += last - start;
+    }
 
     fn finish(self: *Scan) void {
         if (self.stream) |stream| {
@@ -615,10 +637,15 @@ fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply, plus:
         scan.pending = null;
         scan.offset = 0;
     }
-    if (read.offset != scan.offset) return reply.fail(.INVAL);
-    const bytes = reply.payload()[0..@min(read.size, reply.capacity, Reply.payload_max)];
+    const limit = if (plus) Reply.payload_max else scan.page.len;
+    const bytes = reply.payload()[0..@min(read.size, reply.capacity, limit)];
+    if (read.offset != scan.offset) {
+        if (plus) return reply.fail(.INVAL);
+        return scan.resumePage(read.offset, bytes, reply);
+    }
+    scan.entries = 0;
     var used: usize = 0;
-    for (0..128) |_| {
+    for (0..scan.ends.len) |_| {
         c._errno().* = 0;
         const item = scan.pending orelse c.readdir(stream) orelse {
             if (c._errno().* != 0 and used == 0) return reply.fail(.IO);
@@ -657,7 +684,12 @@ fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply, plus:
         @memcpy(dest[prefix..][0..name.len], name);
         @memset(dest[prefix + name.len ..], 0);
         used += size;
+        if (!plus) {
+            scan.ends[scan.entries] = @intCast(used);
+            scan.entries += 1;
+        }
     }
+    if (!plus) @memcpy(scan.page[0..used], bytes[0..used]);
     reply.len += @intCast(used);
 }
 
@@ -1148,4 +1180,77 @@ test "verified refresh survives path pressure without admitting replacement gene
     }
     share.forget(original.nodeid, 2);
     try std.testing.expectEqual(1, share.live);
+}
+
+test "a short directory consumer resumes on whole names without moving the host cursor" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    for ([_][]const u8{ "aa", "bb", "cc", "dd" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    var share = Export{};
+    try share.open(path);
+    defer share.deinit();
+    const root = &share.nodes[0];
+    var reply = Reply{};
+    share.openDir(root, &reply);
+    try std.testing.expectEqual(0, reply.status);
+    reply = .{};
+    var read = abi.fuse_read_in{ .fh = 1, .size = 128 };
+    share.list(root, read, &reply, false);
+    try std.testing.expectEqual(144, reply.len);
+    const original = reply.payload()[0..128].*;
+    read.offset = 1;
+    read.size = 31;
+    reply = .{};
+    share.list(root, read, &reply, false);
+    try std.testing.expect(reply.status < 0);
+    read.size = 64;
+    reply = .{};
+    share.list(root, read, &reply, false);
+    try std.testing.expectEqual(80, reply.len);
+    try std.testing.expectEqualSlices(u8, original[32..96], reply.payload()[0..64]);
+    try std.testing.expectEqual(4, share.scans[0].offset);
+    read.offset = 3;
+    reply = .{};
+    share.list(root, read, &reply, false);
+    try std.testing.expectEqual(48, reply.len);
+    try std.testing.expectEqualSlices(u8, original[96..], reply.payload()[0..32]);
+    read.offset = std.math.maxInt(u64);
+    reply = .{};
+    share.list(root, read, &reply, false);
+    try std.testing.expect(reply.status < 0);
+}
+
+test "fresh directory lookup after replacement cannot reopen the displaced directory" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/file", .data = "old" });
+    var share = Export{ .attr_ns = std.time.ns_per_ms };
+    try share.open(path);
+    defer share.deinit();
+    const old = try share.testLookup(1, "pkg");
+    const original = try share.testLookup(old, "file");
+    try tmp.dir.rename("pkg", tmp.dir, "moved", io);
+    try tmp.dir.createDirPath(io, "pkg");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pkg/file", .data = "new" });
+    var reply = Reply{};
+    share.openDir(share.find(old).?, &reply);
+    try std.testing.expect(reply.status < 0);
+    const current = try share.testLookup(1, "pkg");
+    try std.testing.expect(old != current);
+    const updated = try share.testLookup(current, "file");
+    try std.testing.expect(original != updated);
+    reply = .{};
+    const input = abi.fuse_open_in{};
+    request(&share, .{ .nodeid = updated, .opcode = abi.FUSE_OPEN }, std.mem.asBytes(&input), &reply);
+    try std.testing.expectEqual(0, reply.status);
+    try share.testRead(updated, "new");
 }

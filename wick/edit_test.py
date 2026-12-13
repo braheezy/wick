@@ -133,9 +133,9 @@ def main(probe, seed, mode, groups, rounds, kernel):
     if not 1 <= groups <= 384 or not 1 <= rounds <= 64:
         raise ValueError("invalid tree or replay size")
     original = seed_hash(seed)
-    policies = ["strict", "cached", "attrs"]
+    policies = ["strict", "cached", "attrs", "fresh"]
     for n in range(rounds):
-        for policy in policies[n % 3:] + policies[:n % 3]:
+        for policy in policies[n % len(policies):] + policies[:n % len(policies)]:
             with tempfile.TemporaryDirectory() as folder:
                 root = Path(folder).resolve()
                 for group in range(groups):

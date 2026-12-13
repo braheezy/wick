@@ -21,6 +21,10 @@ pub fn build(b: *std.Build) void {
     const groups = b.option(u16, "tree-groups", "Tree packages, 12 files each (1-384)") orelse 8;
     const tree_options = b.addOptions();
     tree_options.addOption(usize, "groups", groups);
+    const pins = b.option(u8, "tree-pins", "Hold up to 120 source files open during tree walks") orelse 0;
+    tree_options.addOption(usize, "pins", pins);
+    const profile = b.option(bool, "tree-profile", "Time serial tree host and guest file operations") orelse false;
+    tree_options.addOption(bool, "profile", profile);
     const tools = b.step("tree-tools", "Build native and ARM64 Linux tree benchmarks");
     for ([_]bool{ false, true }) |linux| {
         const runner = b.addExecutable(.{
@@ -243,7 +247,6 @@ pub fn build(b: *std.Build) void {
     if (parallel and (!tree or watch)) {
         linux_smoke.dependOn(&b.addFail("tree-parallel requires tree without tree-watch").step);
     }
-    const profile = b.option(bool, "tree-profile", "Time serial tree host file operations") orelse false;
     if (profile and (!tree or parallel or watch)) {
         linux_smoke.dependOn(&b.addFail("tree-profile requires serial tree without tree-watch").step);
     }
@@ -492,6 +495,7 @@ pub fn build(b: *std.Build) void {
         schedule_timing.dependOn(&b.addFail(msg).step);
     }
 
+    const lookup_bench = b.step("lookup-bench", "Compare fresh path lookup policies");
     const tree_bench = b.step("tree-bench", "Compare parked and polling VirtioFS workers");
     if (seed == null and !wick and !fail_start and tree and root != null and !watch and !profile and !parallel and !handoff and spin != 0) {
         const compare = b.addSystemCommand(&.{"python3"});
@@ -502,7 +506,21 @@ pub fn build(b: *std.Build) void {
         compare.addPassthruArgs();
         compare.stdio = .inherit;
         tree_bench.dependOn(&compare.step);
+        if (plus and !entries and (attrs orelse false)) {
+            const lookup = b.addSystemCommand(&.{ "python3", "-B" });
+            lookup.addFileArg(b.path("guest/tree_bench.py"));
+            lookup.addFileArg(signed_linux);
+            lookup.addArg(root.?);
+            lookup.addArg(b.fmt("{d}", .{spin}));
+            lookup.addArg("lookup");
+            lookup.addPassthruArgs();
+            lookup.stdio = .inherit;
+            lookup_bench.dependOn(&lookup.step);
+        } else {
+            lookup_bench.dependOn(&b.addFail("lookup-bench requires tree-plus and tree-attrs without tree-entries").step);
+        }
     } else {
+        lookup_bench.dependOn(&b.addFail("lookup-bench requires a serial tree, fs-root and tree-spin without profiling").step);
         tree_bench.dependOn(&b.addFail("tree-bench requires a serial -Dtree=true, -Dfs-root and nonzero -Dtree-spin without profiling").step);
     }
 

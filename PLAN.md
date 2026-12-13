@@ -911,3 +911,43 @@ The guest primes names and directory contents before each ready message. After a
 ### 6k. Reduce the cost of fresh path lookups
 
 Profile zero-name-TTL walks on small and descriptor-pressure trees. Separate host path resolution, metadata syscalls, queue service and guest round trips. Implement and compare a bounded optimization for the largest measured cost. Preserve confinement and fresh lookup semantics under same-name replacement, directory replacement and eviction. Repeat the 6j correctness matrix and report warm scan latency, CPU, request counts and peak descriptors alongside the unchanged control.
+
+**Implemented and measured.** With zero name validity, Linux still issued two file lookups per visit after READDIRPLUS. Demand-only mode uses plain READDIR and keeps the confined root-relative open and identity check on every lookup. The worker can poll for a limited burst after a LOOKUP. Each subsequent LOOKUP renews an eight-request budget including itself. A missed poll window, a short header or reset ends the burst. The worker reads the staged opcode before publishing completion. Ownership of queues, buffers and shutdown stays unchanged.
+
+The large plain directory exposed a pagination failure. Linux v6.8 `fs/fuse/readdir.c` advances the directory position only for names accepted by the caller. Each of eight streams now retains at most one 4 KiB plain reply and 128 record boundaries. A partial consumer can resume on complete entries without moving the underlying directory cursor or acquiring new references. Older nonzero offsets are rejected. Tests cover short buffers, invalid offsets and replacement of a directory while an old lookup remains live.
+
+**Reproduce** with matching disposable tree-host fixtures from 5h. Use 8 groups and zero pins for the small case. The pressure case holds 120 guest files open across eleven walks. Each size uses one signed binary, three traced boots and six alternating rounds without clocks in the request path.
+
+```sh
+zig build lookup-bench -Doptimize=ReleaseSafe -Dtree=true -Dtree-groups=128 \
+  -Dtree-pins=120 -Dfs-root="$TREE" -Dfs-module="$MODULE" \
+  -Dtree-attrs=true -Dtree-plus=true -Dtree-spin=2048 -- "$IMAGE"
+```
+
+For host and guest operation profiles replace `lookup-bench` with `linux-smoke`, replace `-Dtree-spin=2048` with `-Dtree-profile=true -Dtree-handoff=true` and append either `0 1` or `demand=2048 1` after the image. Timing includes instrumentation. The guest reports elapsed stat, open and positional read calls including any associated kernel work. The host measures confined opens separately from fstat and identity matching. These intervals overlap.
+
+**Apple Silicon ReleaseSafe medians.** Warm time covers a complete verified walk. CPU is child process user plus system time for the whole boot, including the guest-local control. Submissions cover both queues. Peak descriptors count retained non-root node descriptors. All arms use zero name validity and 1 ms attributes.
+
+| Files | Directory and worker | Warm ms | CPU ms | Submissions | Peak descriptors | Evictions |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 96 | PLUS, parked | 15.08 | 542 | 9,252 | 13 | 0 |
+| 96 | Plain, parked | 13.37 | 522 | 8,071.5 | 3 | 0 |
+| 96 | Plain, burst | 10.03 | 543 | 8,025 | 3 | 0 |
+| 1,536 | PLUS, parked | 233.96 | 3,423 | 143,662.5 | 128 | 7,630 |
+| 1,536 | Plain, parked | 206.25 | 3,034 | 126,168.5 | 128 | 128.5 |
+| 1,536 | Plain, burst | 154.83 | 3,356 | 125,556.5 | 128 | 130 |
+
+**Diagnostics.** Each cell compares PLUS parked with plain burst. Queue, service and delivery are mean µs per submission from the handoff trace. Guest times are mean µs per file across eleven walks from separate profiled boots. Host totals in ms cover ten warm walks.
+
+| Files | Queue | Service | Delivery | Guest stat | Guest open | Guest read | Demand open ms | Speculative open ms | Verify ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 96 | 4.30 → 0.26 | 5.99 → 3.39 | 2.67 → 2.69 | 45.9 → 41.1 | 56.4 → 39.5 | 19.4 → 10.5 | 25.7 → 20.9 | 10.4 → 0 | 1.36 → 0.85 |
+| 1,536 | 4.63 → 0.73 | 5.60 → 4.03 | 2.84 → 3.15 | 50.7 → 38.2 | 61.4 → 35.6 | 18.5 → 9.2 | 451.6 → 339.8 | 182.3 → 0 | 23.3 → 12.6 |
+
+The large workload kept all 32,000 warm demand opens and eliminated 16,640 speculative opens. The timing change for retained opens can include CPU scheduling and filesystem cache effects. A 512-iteration pilot was slower than plain parked on the small tree. The 2,048 limit comes from 5n. This comparison measures the combined policy against 6j and plain parked. It does not isolate burst polling from continuous post-request polling.
+
+**Decision.** Use plain directories and bounded lookup polling for the Wick stream fixture. Keep general exports parked. Plain parked used the least CPU at both sizes. The 6j `edit-test` now adds a fourth arm, `fresh`. Over six connected rounds the three zero-name arms each passed 120 first checks and the cached control missed 85. Compared with 6j's attribute-only arm in the same run, median paired scan time fell from 22.28 to 17.17 ms and median host edit to build report from 1.472 to 1.150 ms. These are local fixture results.
+
+### 6l. Compare realistic edit and build cycles against a guest-local tree
+
+Measure repeated small edits followed by dependency discovery and incremental work on identical shared and guest-local source trees. Include an idle interval, a competing reader and a larger changed file. Compare parked, continuous post-request polling and lookup bursts at equal cache settings. Report latency distributions, CPU during idle and active phases, file operations and bytes transferred. Verify outputs and cache keys against a clean rebuild before selecting a default for intermittent work.

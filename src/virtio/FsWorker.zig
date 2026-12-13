@@ -9,6 +9,7 @@ const mmio = @import("mmio.zig");
 pub const Handoff = @import("FsHandoff.zig");
 handoff: ?*Handoff = null,
 spin_limit: u12 = 0,
+lookup_bursts: bool = false,
 device: *fs.Device,
 io: std.Io,
 wake: *const fn (u64) void,
@@ -35,7 +36,27 @@ pub fn start(self: *Worker) !void {
     self.thread = try std.Thread.spawn(.{}, work, .{self});
 }
 
+// A fresh stat/open walk interleaves LOOKUP with OPEN, READ, RELEASE
+// and FORGET. Stop polling after one miss or eight requests without
+// another lookup. No timers or extra synchronization on the parked path.
+const Burst = struct {
+    remaining: u4 = 0,
+
+    fn active(self: *Burst, input: []const u8) bool {
+        if (input.len < @sizeOf(fs.Input)) {
+            self.remaining = 0;
+            return false;
+        }
+        const header = fs.decode(fs.Input, input[0..@sizeOf(fs.Input)]);
+        if (header.opcode == fs.abi.FUSE_LOOKUP and header.len == input.len) self.remaining = 8;
+        if (self.remaining == 0) return false;
+        self.remaining -= 1;
+        return true;
+    }
+};
+
 fn work(self: *Worker) void {
+    var burst = Burst{};
     while (true) {
         self.submitted.waitUncancelable(self.io);
         self.submitted.reset();
@@ -43,6 +64,7 @@ fn work(self: *Worker) void {
         if (self.resetting) {
             const backend = self.device.backend.?;
             backend.reset(backend.context);
+            burst = .{};
             self.finished.set(self.io);
             continue;
         }
@@ -53,18 +75,22 @@ fn work(self: *Worker) void {
             self.capacity,
             &self.reply,
         );
+        // The input can be reused by the vCPU immediately after finished.
+        const poll_next = self.spin_limit != 0 and
+            (!self.lookup_bursts or burst.active(self.input[0..self.length]));
         if (self.handoff) |trace| trace.finished = std.Io.Clock.awake.now(self.io);
         self.finished.set(self.io);
         self.wake(self.wake_id);
         // Only the worker polls. The event remains set until the next
         // iteration consumes it, including a reset or shutdown notification.
+        if (!poll_next) continue;
         for (0..self.spin_limit) |_| {
             if (self.submitted.isSet()) {
                 if (self.handoff) |trace| trace.spin_hits +|= 1;
                 break;
             }
             std.atomic.spinLoopHint();
-        }
+        } else burst = .{};
     }
 }
 
@@ -218,4 +244,21 @@ test "reset and shutdown drain a staged request before releasing the queue" {
     var traced: u64 = 0;
     for (trace.totals) |total| traced += total.calls;
     try std.testing.expectEqual(2, traced);
+}
+
+test "lookup polling expires after a bounded run and rejects truncated headers" {
+    var burst = Burst{};
+    var header = fs.Input{ .len = @sizeOf(fs.Input), .opcode = fs.abi.FUSE_READ };
+    const input = std.mem.asBytes(&header);
+    try std.testing.expect(!burst.active(input));
+    header.opcode = fs.abi.FUSE_LOOKUP;
+    try std.testing.expect(burst.active(input));
+    header.opcode = fs.abi.FUSE_FORGET;
+    for (0..7) |_| try std.testing.expect(burst.active(input));
+    try std.testing.expect(!burst.active(input));
+    header.opcode = fs.abi.FUSE_LOOKUP;
+    try std.testing.expect(burst.active(input));
+    try std.testing.expect(!burst.active(input[0..4]));
+    header.len += 1;
+    try std.testing.expect(!burst.active(input));
 }
