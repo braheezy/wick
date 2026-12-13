@@ -1580,3 +1580,44 @@ Drop native history at generations 12 and 18, matching the writer control's miss
 ### 7c. Reduce the cost of native source observation
 
 Compare the checked host observer with a Zig implementation that retains file descriptors and avoids reopening unchanged paths. Keep the writer independent. Measure host opens, metadata checks, bytes hashed, detection CPU and end-to-end verified latency under the same rotated quiet and contended schedules. Preserve bounded retries and revalidation after lost history, watch replacement, missing-file creation and root replacement. Include a larger source set to quantify descriptor pressure before selecting a policy.
+
+**Experiment.** Run the 7b schedule with full guest reads, the checked Python observer and a retained-descriptor Zig observer in the existing tree detector executable. Both observers get only the writer completion timestamp. Rotate each policy through each boot position under both loads. Use the pinned Go 1.27.5 assembler and the same object oracle.
+
+```sh
+python3 -B guest/assembly_test.py
+python3 -B guest/discovery_test.py
+zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+  -Dfs-module="$MODULE" -- "$IMAGE" --retain
+```
+
+Zig uses a bounded table of 101 possible names. It checks each path relative to an anchored directory descriptor, opens and watches new inodes before releasing old descriptors, and reuses retained descriptors on same-inode edits. It hashes new, changed or signalled files. It checks all paths and root identity again, then drains file and parent events before committing the candidate. The parent covers creation of a missing file. History loss closes all watches and forces fresh reads. Three unstable attempts fail the run. No per-edit heap allocations are needed in the Zig helper.
+
+**Accounting.** Opens count attempted source opens, including absent names. Metadata counts stat-family checks including root validation. Byte counts cover SHA-256 input. Detection wall time includes pipe delivery and helper round trips. Detection CPU combines the Python driver thread with the Zig process time inside reconciliation. It excludes the writer, VM and the helper's command read and reply formatting. End-to-end latency includes generation delivery and verified object acknowledgement.
+
+The separate host-only pressure sweep adds 96 stable assembly sources to the original four. It runs 20 edits including two history drops, checking changed masks, equal hashing and equal peak steady watch counts. Added files are watched but never compiled. Both observers pin one file descriptor per present input. Zig uses the anchored directory itself for the parent watch, plus a kqueue and a temporary descriptor during replacement. Python duplicates its anchor for the parent. Watch counts exclude the queue and transient descriptors.
+
+**Results.** Two complete rotations of the three-round experiment produced 36 boots and 828 verified generation reports, including 144 expected failures. Every boot reused 41 of 57 warm object opportunities. All 12 observer boots per implementation rescanned on both losses and retried the mid-pass rename exactly once. Each observer hashed 613 bytes over the 19 warm builds, with 95 opens and 261 metadata checks for Python versus 17 and 301 for Zig. Below are medians across six boots per cell. Times are per-boot means per warm edit, requests are per-boot totals.
+
+| Load | Validation | Detection µs | Detection CPU µs | Source requests | Peer requests | Verified ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Quiet | Full | 11.7 | 1.4 | 704 | 0 | 2.035 |
+| Quiet | Python | 146.2 | 127.7 | 445 | 0 | 1.943 |
+| Quiet | Zig | 87.4 | 64.2 | 445 | 0 | 1.900 |
+| Early stop | Full | 17.1 | 2.1 | 681 | 1902 | 3.603 |
+| Early stop | Python | 186.2 | 162.0 | 423 | 1901 | 3.462 |
+| Early stop | Zig | 105.3 | 80.1 | 423 | 1901 | 3.440 |
+
+Host-only totals across 20 edits per sweep, with ranges over two sweeps.
+
+| Files | Observer | Peak watches | Opens | Metadata | Bytes hashed | CPU ms | Wall ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | Python | 5 | 100 | 274 | 613 | 2.15–2.21 | 2.41–2.52 |
+| 4 | Zig | 5 | 17 | 315 | 613 | 1.01–1.15 | 1.30–1.52 |
+| 100 | Python | 101 | 2020 | 4306 | 62053 | 32.04–32.06 | 32.35–32.38 |
+| 100 | Zig | 101 | 209 | 4539 | 62053 | 9.80–10.37 | 10.15–10.82 |
+
+**Decision.** Use Zig as the experimental small-tree observer. Its detection CPU roughly halved while metadata checks increased. End-to-end differences were small and inconsistent across matched rotations. Both implementations retain one descriptor per file. Keep full validation as the default. These measurements combine language, process and descriptor strategy changes and cannot isolate the effect of descriptor retention alone.
+
+### 7d. Bound descriptor pressure for larger source trees
+
+Compare retained Zig watches with a bounded directory-based Zig observer using the same process protocol. Scale the host sweep beyond the per-file descriptor budget and include changes outside the initial hot set. Verify timestamp-preserving edits, atomic replacement, deletion and recreation, history loss and stable retries. Measure descriptor high water, opens, metadata, bytes hashed and CPU as the working set changes. Run the real assembly comparison under quiet and contended schedules before selecting a crossover.

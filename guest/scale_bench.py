@@ -291,15 +291,17 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     full = full or step == 21
                     ids = [0]
                     key = bytes((ord("D"), step - 1, step, bits)) + bytes(28)
-                    row = dict(watches=len(observer.watches), hashed=observer.hashed,
-                               dirty=bits, retries=retries, rescan=int(full))
+                    row = dict(watches=observer.watch_count, hashed=observer.hashed,
+                               dirty=bits, retries=retries, rescan=int(full), opens=observer.opens,
+                               metadata=observer.metadata, bytes_hashed=observer.bytes_hashed)
                 else:
                     ids, full, row = reconcile(detector, writer, expected, step, changes)
                     if delta:
                         key = assembly.notification(step, changes, previous)
                         previous = key
                 if build:
-                    row["detection_cpu_ms"] = (time.thread_time_ns() - started) / 1e6
+                    helper_cpu = observer.cpu_ns if observer is not None else 0
+                    row["detection_cpu_ms"] = (time.thread_time_ns() - started + helper_cpu) / 1e6
                 reconciled = now_ns()
                 row["during"] = 0
                 row["detect_ms"] = (reconciled - done) / 1e6
@@ -363,7 +365,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -379,8 +381,8 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         signal.flush()
         observer = None
         if native:
-            from assembly_observer import Observer
-            observer = stack.enter_context(Observer(root))
+            from assembly_observer import Observer, Retained
+            observer = stack.enter_context(Retained(binary, root) if retained else Observer(root))
             observer.reconcile()
         writer_mode = "--editor"
         if build:
@@ -503,6 +505,9 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
                        "cycle_requests", "detect_ms", "detection_cpu_ms")
             stats["validation"] = "native" if native else ("delta" if delta else "full")
             if native:
+                if retained:
+                    stats["validation"] = "retained"
+                metrics += ("opens", "metadata", "bytes_hashed")
                 stats["race_retries"] = rows[-1]["retries"]
                 stats["rescans"] = [i for i, r in enumerate(rows, 1) if r["rescan"]]
             stats["empty_cache"] = {key: warm[0][key] for key in metrics}
@@ -542,6 +547,16 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 
 def main(binary, probe, image, experiment=None):
+    if experiment == "--retain":
+        from assembly_observer import pressure
+        with tempfile.TemporaryDirectory() as folder:
+            print(json.dumps(dict(pressure=pressure(binary, Path(folder).resolve(), assembly.edit))), flush=True)
+        arms = [(policy, (i + j) % 3) for i in range(3)
+                for policy in ("quiet", "stop4") for j in range(3)]
+        assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
+                                             build=build, delta=arm[1] != 0, native=arm[1] != 0,
+                                             retained=arm[1] == 2), arms)
+        return
     if experiment == "--observe":
         # Rotate policy position across boots with identical edit schedules.
         arms = []

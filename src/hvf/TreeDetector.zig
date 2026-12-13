@@ -8,7 +8,7 @@ const max_groups = 384;
 const parts = 12;
 const max_files = max_groups * parts;
 const Mode = enum { scan, vnode, directory, recursive };
-const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
+pub const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 const attributes: u32 = sdk.ATTR_CMN_RETURNED_ATTRS | sdk.ATTR_CMN_NAME |
     sdk.ATTR_CMN_CHGTIME | sdk.ATTR_CMN_FILEID;
@@ -108,7 +108,7 @@ fn bulk(fd: c_int, result: *Result) ![parts]?Stamp {
     return error.DirectoryOverflow;
 }
 
-fn close(fd: c_int) void {
+pub fn close(fd: c_int) void {
     if (fd >= 0 and c.close(fd) != 0) std.log.err("watch close failed", .{});
 }
 
@@ -130,6 +130,10 @@ fn clear(self: *Self) void {
 }
 
 fn watch(self: *Self, fd: c_int, id: usize) !void {
+    try watchFd(self.queue, fd, id);
+}
+
+pub fn watchFd(queue: c_int, fd: c_int, id: usize) !void {
     const change = [_]c.Kevent{.{
         .ident = @intCast(fd),
         .filter = c.EVFILT.VNODE,
@@ -139,7 +143,7 @@ fn watch(self: *Self, fd: c_int, id: usize) !void {
         .udata = id,
     }};
     var unused: [1]c.Kevent = undefined;
-    if (c.kevent(self.queue, &change, 1, &unused, 0, null) != 0) return error.Watch;
+    if (c.kevent(queue, &change, 1, &unused, 0, null) != 0) return error.Watch;
 }
 
 const Dirty = std.bit_set.Static(max_groups);
@@ -236,10 +240,14 @@ fn stamp(stat: c.Stat) Stamp {
 }
 
 fn checkRoot(self: *Self) !void {
+    try checkRootAt(self.root, self.path);
+}
+
+pub fn checkRootAt(root: c_int, path: [:0]const u8) !void {
     var pinned: c.Stat = undefined;
     var current: c.Stat = undefined;
-    if (c.fstat(self.root, &pinned) != 0) return error.RootChanged;
-    if (c.fstatat(c.AT.FDCWD, self.path.ptr, &current, c.AT.SYMLINK_NOFOLLOW) != 0)
+    if (c.fstat(root, &pinned) != 0) return error.RootChanged;
+    if (c.fstatat(c.AT.FDCWD, path.ptr, &current, c.AT.SYMLINK_NOFOLLOW) != 0)
         return error.RootChanged;
     if (current.dev != pinned.dev or current.ino != pinned.ino) return error.RootChanged;
 }
@@ -307,7 +315,7 @@ fn reconcile(self: *Self, command: u8) !Result {
     return error.Unstable;
 }
 
-fn next() !u8 {
+pub fn next() !u8 {
     var byte: [1]u8 = undefined;
     const n = c.read(0, &byte, 1);
     if (n == 0) return 'q';
@@ -315,7 +323,7 @@ fn next() !u8 {
     return byte[0];
 }
 
-fn send(text: []const u8) !void {
+pub fn send(text: []const u8) !void {
     if (c.write(1, text.ptr, text.len) != text.len) return error.Output;
 }
 
@@ -324,6 +332,8 @@ pub fn main(init: std.process.Init) !void {
     if (args.len != 4) return error.Arguments;
     const groups = try std.fmt.parseInt(usize, args[2], 10);
     if (groups == 0 or groups > max_groups) return error.InvalidGroups;
+    if (std.mem.eql(u8, args[3], "assembly"))
+        return @import("AssemblyObserver.zig").run(init.io, args[1], groups);
     const self = try init.arena.allocator().create(Self);
     self.* = .{
         .groups = groups,
@@ -536,4 +546,8 @@ test "one recursive package hint limits hashing to twelve inputs at maximum scal
     try std.testing.expectEqual(1, delta.dirty);
     try std.testing.expectEqual(1, delta.count);
     try std.testing.expectEqual(383 * parts, delta.ids[0]);
+}
+
+test {
+    _ = @import("AssemblyObserver.zig");
 }
