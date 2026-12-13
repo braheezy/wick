@@ -70,7 +70,7 @@ fn snapshot(io: Io, root: Io.Dir, stats: *Transfer) !Record {
 pub const Hook = union(enum) {
     none,
     interrupt,
-    race: struct { log: Io.File, marker: Io.File },
+    race: struct { log: Io.File, marker: Io.File, step: u8 = 22 },
 };
 
 pub fn wait(io: Io, marker: Io.File, step: u8) !void {
@@ -128,7 +128,7 @@ pub const Mirror = struct {
                     .interrupt => return error.Cancelled,
                     .race => |peer| {
                         try peer.log.writeStreamingAll(io, "cycle edit\n");
-                        try wait(io, peer.marker, 22);
+                        try wait(io, peer.marker, peer.step);
                     },
                 };
             }

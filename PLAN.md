@@ -1034,3 +1034,48 @@ Warm results below use the 6l continuous policy for both shared paths. The drive
 ### 6n. Validate host change discovery with independent writers
 
 Replace the benchmark writer's explicit change list with a host-side detector for a disposable export. Give an independent editor no knowledge of the journal. Compare a bounded scan with macOS change notifications plus reconciliation, including elapsed time from editor completion to verified build. Exercise same-size edits with restored timestamps, atomic saves, renamed directories, coalesced events, dropped history, root replacement and edits during initial staging. Require conservative recovery when a complete generation cannot be established. Keep watcher ownership, cancellation and overflow explicit. Report detection delay, warm build latency, first sync cost, memory and active and idle CPU alongside the explicit journal control. Preserve read-only confinement and direct mount semantics.
+
+**Implemented in the disposable fixture.** A separate Python editor process receives an edit prompt and returns only a completion timestamp. It neither reads nor writes the journal. A build request follows each completed edit and the editor remains quiescent until the next prompt. This gives the detector a stable boundary. It does not model continuous unsynchronized writing. The explicit control uses known fixture IDs. The scan and notification paths receive no list of changed files.
+
+```sh
+python3 -B guest/discovery_test.py
+zig build discovery-bench -Doptimize=ReleaseSafe -Ddiscovery=true \
+  -Dfs-module="$MODULE" -Dbulk-rounds=6 -- "$IMAGE"
+```
+
+**Host ownership.** The build driver owns the pinned export descriptor and all subscriptions. It consumes pending events synchronously at the build boundary. The full scan hashes all 104 fixed inputs. The notification arm uses macOS 27.2 SDK `sys/event.h` EVFILT_VNODE with EV_CLEAR on 104 inputs and eight directories. It checks every directory identity and retained file stamp, reopens candidates on file and directory events and hashes notified files even if timestamps match. Reopens start at the export root with O_RESOLVE_BENEATH and O_NOFOLLOW_ANY from `sys/fcntl.h`. It rejects nonregular inputs and unexpected lengths. Atomic replacements get new subscriptions. No hints trigger a complete content scan. A lost queue, directory replacement or journal overflow requires the guest to recopy all inputs. An export-root identity mismatch stops publication. The queue closes before watched descriptors, including after partial registration. A per-trial deadline terminates both children on a stall.
+
+**Checks.** The guest prepares an independent clean reference before each measured edit. The four cases restore timestamps after an in-place leaf write, atomically replace the root package input, issue 33 same-file writes before one build and replace a 64 KiB input. All warm cases must copy one input and match every reference key and output. Each trial next restarts initial staging and replaces the first input after it was copied. The journal must change and the guest must copy all 104 files again. A renamed package, a deliberately closed subscription before an edit and five simultaneous changed inputs then force three more full passes. Each recovery build must match a clean direct build. Finally the editor replaces the export root. The host rejects it and signals teardown through the original open marker without issuing another build.
+
+**Timing boundaries.** CLOCK_UPTIME_RAW timestamps are checked against the editor request interval in both processes. Detection runs from editor completion through the driver receiving the timestamp and reconciling the change set. Verification runs from the same origin through journal publication, marker delivery, guest sync, build, comparison and receipt of the guest's idle marker. Guest build time starts after the marker and includes sync and comparison. CPU figures are process times. Driver active CPU covers reconciliation and publication. VM cycle CPU starts before the editor runs, so it includes waiting for the marker. Idle includes marker overhead during a 50 ms guest sleep. The driver uses a fresh process per trial to separate peak RSS. Guest residency is the change in resident pages of the VM mapping during staging. These memory measures do not account for kernel watch storage.
+
+**Apple Silicon ReleaseSafe.** Six rotating rounds, 18 boots and 288 timed builds with 2,048 bounded polls after each VirtioFS request. Stage and startup values are medians across six boots per policy. Setup covers detector baseline construction and registration before the VM starts. Guest first sync covers the initial stable mirror copy after the direct control has warmed the export.
+
+| Policy | Detector setup ms | Guest first sync ms | Stage CPU ms | Guest delta KiB | Driver peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| explicit | 0.00 | 10.14 | 23.18 | 112 | 15.70 |
+| scan | 2.01 | 11.86 | 25.23 | 112 | 15.71 |
+| kqueue | 2.13 | 16.13 | 29.75 | 112 | 15.67 |
+
+Each row has 24 builds. Times are medians except for nearest-rank p95. Driver CPU is in µs and VM CPU is in ms.
+
+| Edit | Policy | Detect µs | Build ms | Verified ms | Verified p95 ms | Driver active µs | Driver idle µs | VM cycle ms | VM idle ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| restored | explicit | 20 | 0.41 | 0.87 | 1.76 | 324 | 47 | 1.81 | 0.23 |
+| restored | scan | 2349 | 0.48 | 3.46 | 5.70 | 2628 | 58 | 6.23 | 0.23 |
+| restored | kqueue | 514 | 0.46 | 1.47 | 2.53 | 825 | 54 | 3.05 | 0.23 |
+| atomic | explicit | 21 | 1.03 | 1.45 | 2.37 | 265 | 49 | 2.82 | 0.18 |
+| atomic | scan | 2207 | 1.07 | 4.16 | 5.49 | 2513 | 60 | 7.54 | 0.22 |
+| atomic | kqueue | 697 | 1.03 | 2.21 | 3.50 | 958 | 52 | 4.07 | 0.22 |
+| coalesced | explicit | 19 | 0.38 | 0.84 | 2.08 | 316 | 49 | 1.92 | 0.19 |
+| coalesced | scan | 2325 | 0.43 | 3.56 | 5.66 | 2650 | 53 | 6.30 | 0.21 |
+| coalesced | kqueue | 510 | 0.45 | 1.43 | 2.74 | 764 | 51 | 2.87 | 0.22 |
+| large | explicit | 21 | 0.70 | 1.13 | 1.99 | 262 | 50 | 2.63 | 0.22 |
+| large | scan | 2166 | 0.69 | 3.51 | 6.31 | 2430 | 52 | 6.53 | 0.25 |
+| large | kqueue | 821 | 0.70 | 2.21 | 3.21 | 1102 | 53 | 4.23 | 0.26 |
+
+**Decision.** Keep kqueue plus reconciliation as the small-tree prototype. It had lower warm medians, p95 and active CPU than the full scan across all four cases. It paid a higher first-sync median and retained 112 vnode watches, with a temporary descriptor during replacement. The driver still checks every file stamp at each build. Memory results are too coarse to estimate bytes per watch. These Python host fixtures establish correctness and cost for a fixed set of inputs with an explicit build boundary. They do not provide asynchronous watcher delivery, general tree synchronization or a new bind mount default.
+
+### 6o. Scale change discovery beyond one descriptor per input
+
+Implement a bounded native Zig host detector and compare it with the 6n controls on 96, 1,536 and 4,608 source files. Explore a directory-level change feed with dirty-subtree reconciliation and explicit resource limits. Include in-place edits that leave the directory listing unchanged, newly created and removed files, changes across directories, queue loss and edits while reconciling. Require a verified generation or a conservative retry before a build proceeds. Measure editor-to-verified-build latency, CPU, memory, retained descriptors and work per change as tree size grows. Preserve direct export confinement and cancellation with pending events.

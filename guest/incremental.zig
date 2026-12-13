@@ -232,6 +232,9 @@ pub fn run(io: Io, log: Io.File) !void {
     var replica: Cache = @splat(null);
     _ = try build(io, dir, &replica);
     try verify(&replica, &a);
+    if (@import("options").discovery) {
+        return discovery(io, log, local, marker, &mirror, &replica);
+    }
     for (1..17) |number| {
         const step: u8 = @intCast(number);
         const group: usize = switch (step % 4) {
@@ -256,6 +259,73 @@ pub fn run(io: Io, log: Io.File) !void {
         try verify(&replica, &clean);
     }
     try recover(io, log, &mirror, marker, &replica);
+    try log.writeStreamingAll(io, "cycle verified\n");
+}
+
+// The oracle is built before the editor runs. Neither its paths nor its
+// content keys are passed to the detector. A clean direct pass after each
+// fault also checks the copy against the actual edited export.
+fn discovery(
+    io: Io,
+    log: Io.File,
+    local: Io.Dir,
+    marker: Io.File,
+    mirror: *journal.Mirror,
+    replica: *Cache,
+) !void {
+    const groups = [_]usize{ 6, 0, 4, 7 };
+    for (1..17) |number| {
+        const step: u8 = @intCast(number);
+        const group = groups[(number - 1) % groups.len];
+        try write(io, local, group, if (group == 7) 11 else 0, step);
+        var oracle: Cache = @splat(null);
+        _ = try build(io, local, &oracle);
+        try log.writeStreamingAll(io, "cycle edit\n");
+        try journal.wait(io, marker, step);
+        try log.writeStreamingAll(io, "cycle begin\n");
+        const start = Io.Clock.awake.now(io);
+        const copy = try mirror.sync(io, .none);
+        const result = try rebuild(io, mirror.dir, replica, copy.dirty);
+        try verify(replica, &oracle);
+        if (result.rebuilt != @as(usize, if (group == 0) packages else 1)) {
+            return error.WrongInvalidation;
+        }
+        const elapsed = start.durationTo(Io.Clock.awake.now(io)).toNanoseconds();
+        try log.writeStreamingAll(io, "cycle idle\n");
+        try Io.sleep(io, .fromMilliseconds(50), .awake);
+        try log.writeStreamingAll(io, "cycle end\n");
+        var buf: [96]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "cycle measured {d} {d} {d}\n", .{
+            step, elapsed, copy.files,
+        });
+        try log.writeStreamingAll(io, line);
+    }
+
+    // Restart from an empty generation. Replace the very first input after
+    // it was copied. A complete second pass must precede publication.
+    mirror.generation = null;
+    for (17..21) |number| {
+        const step: u8 = @intCast(number);
+        if (step != 17) {
+            try log.writeStreamingAll(io, "cycle edit\n");
+            try journal.wait(io, marker, step);
+        }
+        const hook: journal.Hook = if (step == 17)
+            .{ .race = .{ .log = log, .marker = marker, .step = step } }
+        else
+            .none;
+        const copy = try mirror.sync(io, hook);
+        const expected: usize = if (step == 17) 208 else 104;
+        if (copy.files != expected) return error.MissedRescan;
+        _ = try rebuild(io, mirror.dir, replica, copy.dirty);
+        var clean: Cache = @splat(null);
+        _ = try build(io, mirror.source, &clean);
+        try verify(replica, &clean);
+    }
+    // The host rejects a changed root. Only the original open marker can
+    // signal teardown. No build may be issued against the replacement.
+    try log.writeStreamingAll(io, "cycle edit\n");
+    try journal.wait(io, marker, 21);
     try log.writeStreamingAll(io, "cycle verified\n");
 }
 

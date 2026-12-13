@@ -230,7 +230,10 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "cache", seed != null);
     options.addOption(bool, "block", block);
     const root = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory");
-    const incremental = b.option(bool, "incremental", "Enable the edit/build benchmark") orelse false;
+    const discovery = b.option(bool, "discovery", "Measure independent host edits") orelse false;
+    const cycles_enabled = b.option(bool, "incremental", "Enable the edit/build benchmark");
+    const incremental = discovery or (cycles_enabled orelse false);
+    options.addOption(bool, "discovery", discovery);
     options.addOption(bool, "incremental", incremental);
     const mount_fs = b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false;
     const fs = incremental or mount_fs or root != null or seed != null;
@@ -504,19 +507,25 @@ pub fn build(b: *std.Build) void {
     }
 
     const cycles = b.step("incremental-bench", "Compare local and shared incremental builds");
+    const detect = b.step("discovery-bench", "Compare host change detection policies");
+    const chosen = if (discovery) detect else cycles;
+    const other = if (discovery) cycles else detect;
+    const flags = "Use -Ddiscovery=true for discovery-bench or -Dincremental=true for incremental-bench";
+    other.dependOn(&b.addFail(flags).step);
     if (incremental and groups == 8 and !wick and !replay and !block and !parallel and
         !watch and !plus and !entries and !profile and !handoff and (attrs orelse true) and
         root == null and !network and !recovery and !idle and pins == 0)
     {
         const compare = b.addSystemCommand(&.{ "python3", "-B" });
-        compare.addFileArg(b.path("guest/incremental_bench.py"));
+        const script = if (discovery) "guest/discovery_bench.py" else "guest/incremental_bench.py";
+        compare.addFileArg(b.path(script));
         compare.addFileArg(signed_linux);
         compare.addArg(b.fmt("{d}", .{rounds}));
         compare.addPassthruArgs();
         compare.stdio = .inherit;
-        cycles.dependOn(&compare.step);
+        chosen.dependOn(&compare.step);
     } else {
-        cycles.dependOn(&b.addFail("Use -Dincremental=true with default tree and VM settings").step);
+        chosen.dependOn(&b.addFail(flags ++ " with default tree and VM settings").step);
     }
 
     const lookup_bench = b.step("lookup-bench", "Compare fresh path lookup policies");

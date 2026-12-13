@@ -44,13 +44,16 @@ class Journal:
         self.head = 0
         self.publish(0, [])
 
-    def publish(self, state, records):
+    def encode(self, state, records):
         if len(records) > 4:
             raise ValueError("oversized journal")
         data = struct.pack("<IBB", self.head, state, len(records))
         data += b"".join(struct.pack("<IB", generation, file) for generation, file in records)
+        return data.ljust(26, bytes(1))
+
+    def publish(self, state, records):
         tmp = self.root / ".pending"
-        tmp.write_bytes(data.ljust(26, bytes(1)))
+        tmp.write_bytes(self.encode(state, records))
         tmp.replace(self.root / ".journal")
 
     def edit(self, step, marker):

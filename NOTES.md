@@ -315,6 +315,8 @@ The [6h scheduler](PLAN.md#6h-make-scheduled-cancellation-interrupt-a-stalled-gu
 
 [Journal-driven builds](PLAN.md#6m-avoid-full-source-rereads-for-a-single-edit) prototype a guest-local mirror for repeated builds on a fixed tree. A cooperating host writer reports complete generations. The guest copies changed inputs, checks the generation again, then updates the dependency graph. Gaps, overflow, directory changes or concurrent publication force a full scan. With continuous polling a 128-byte leaf edit transferred 180 bytes including journal records and took 0.47 ms versus 10.92 ms for a direct full scan. Initial staging took 11.25 ms. The experiment combines fewer crossings with skipping clean packages. It leaves regular bind mounts unchanged. Independent host writers still need a measured change-discovery mechanism with a reliable reconciliation boundary.
 
+[Independent edits](PLAN.md#6n-validate-host-change-discovery-with-independent-writers) use a separate editor process with no journal access required. The macOS benchmark reconciles pending vnode events at a quiescent build boundary. For a same-size edit with restored timestamps, median editor completion to verified build was 1.47 ms with kqueue and 3.46 ms with a complete content scan. The explicit change-list control took 0.87 ms. Retaining 112 watches for 104 inputs and checking every stamp limits scalability. Keep this experiment separate from general bind mounts until larger trees and concurrent writers have a measured recovery path.
+
 Potential design:
 
 - Host-backed memory regions exposed to the guest.
