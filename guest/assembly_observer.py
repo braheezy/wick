@@ -128,9 +128,12 @@ class Observer(Detector):
 class Retained:
     """One synchronous Zig helper per root. No worker holds a guest pointer."""
 
-    def __init__(self, binary, root, extra=0, directory=False, pressure_test=False):
+    def __init__(self, binary, root, extra=0, directory=False, pressure_test=False, bulk=False):
         mode = "assembly-directory" if directory else "assembly"
-        self.directory = directory
+        self.bulk = bulk
+        if bulk:
+            mode = "assembly-bulk"
+        self.directory = directory or bulk
         command = [binary, root, str(len(INPUTS) + extra), mode]
         if pressure_test:
             command = [sys.executable, "-B", __file__, *command]
@@ -170,10 +173,10 @@ class Retained:
             reply = self.request(b"a")
         else:
             reply = self.request(b"l" if self.lost else b"s")
-        if len(reply) != 10:
+        if len(reply) != 11:
             raise RuntimeError("invalid observer result")
         (mask, full, retries, self.watch_count, self.opens, self.metadata,
-         self.bytes_hashed, self.hashed, self.cpu_ns, self.peak_fds) = map(int, reply)
+         self.bytes_hashed, self.hashed, self.cpu_ns, self.peak_fds, self.metadata_bytes) = map(int, reply)
         if self.directory and (self.watch_count != 1 or self.peak_fds > 3):
             raise RuntimeError("directory descriptor bound exceeded")
         if not (0 <= mask <= 15 and full in (0, 1) and 0 <= retries < MAX_ATTEMPTS):
@@ -241,8 +244,8 @@ def distant_edit(root, extra, step):
     return 4
 
 
-def sweep(observer, root, extra, edit, shifted):
-    totals = dict(opens=0, metadata=0, bytes_hashed=0, cpu_ns=0, wall_ns=0)
+def sweep(observer, root, extra, edit, shifted, noise):
+    totals = dict(opens=0, metadata=0, metadata_bytes=0, bytes_hashed=0, cpu_ns=0, wall_ns=0)
     for step in range(1, 21):
         expected = distant_edit(root, extra, step) if shifted else edit(root, step)
         start = time.monotonic_ns()
@@ -254,37 +257,49 @@ def sweep(observer, root, extra, edit, shifted):
         totals["wall_ns"] += time.monotonic_ns() - start
         if mask != expected or full != (step in (12, 18)) or retries:
             raise RuntimeError(f"incorrect source set at edit {step}")
-        for key in ("opens", "metadata", "bytes_hashed"):
+        for key in ("opens", "metadata", "metadata_bytes", "bytes_hashed"):
             totals[key] += getattr(observer, key)
-    return dict(files=4 + extra, shifted=shifted, directory=observer.directory,
+    return dict(files=4 + extra, shifted=shifted, directory=observer.directory, bulk=observer.bulk, noise=noise,
                 peak_fds=observer.peak_fds, **totals)
 
 
-def directory_pressure(binary, edit, reverse=False):
+def directory_pressure(binary, edit, reverse=False, bulk=False):
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
     results = []
-    for extra in (0, 96, 252, 1020):
-        for directory in (reverse, not reverse):
+    cases = [(0, 0), (96, 0), (252, 0), (1020, 0)]
+    if bulk:
+        cases += [(12, 0), (28, 0), (60, 0), (96, 512)]
+    for extra, noise in cases:
+        for candidate in (reverse, not reverse):
             with TemporaryDirectory() as folder:
                 root = Path(folder).resolve()
                 edit(root, 0)
+                if bulk:
+                    for i in range(noise):
+                        (root / f"untracked{i}").touch()
+                    (root / "other").mkdir()
+                    (root / "extra01.s").write_text("unrelated")
+                    (root / "unrelated").symlink_to("missing")
                 for i in range(extra):
                     (root / f"extra{i}.s").write_bytes(b"// 000\n" * 32)
-                with Retained(binary, root, extra, directory, pressure_test=True) as observer:
+                with Retained(binary, root, extra, directory=bulk or candidate,
+                              pressure_test=True, bulk=bulk and candidate) as observer:
                     if observer.reconcile() != (15, True, 0):
                         raise RuntimeError("missing initial source scan")
-                    results.append(sweep(observer, root, extra, edit, False))
+                    results.append(sweep(observer, root, extra, edit, False, noise))
                     if extra:
-                        results.append(sweep(observer, root, extra, edit, True))
+                        results.append(sweep(observer, root, extra, edit, True, noise))
                     edit(root, 2)
                     if observer.reconcile(lambda: edit(root, 3)) != (3, True, 1):
                         raise RuntimeError("unstable generation published")
+    kind = "bulk" if bulk else "directory"
     for result in results:
-        if result["directory"]:
-            control = next(r for r in results if not r["directory"] and
-                           r["files"] == result["files"] and r["shifted"] == result["shifted"])
+        if result[kind]:
+            control = next(r for r in results if not r[kind] and
+                           r["noise"] == result["noise"] and r["files"] == result["files"] and
+                           r["shifted"] == result["shifted"])
             if result["bytes_hashed"] != control["bytes_hashed"]:
                 raise RuntimeError("unequal hashing across descriptor policies")
     return results
@@ -293,6 +308,6 @@ if __name__ == "__main__":
     # Set limits only in disposable sweep children, before starting the timer.
     import resource
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    target = 32 if sys.argv[4] == "assembly-directory" else max(soft, int(sys.argv[3]) + 32)
+    target = 32 if sys.argv[4] in ("assembly-directory", "assembly-bulk") else max(soft, int(sys.argv[3]) + 32)
     resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
     os.execv(sys.argv[1], sys.argv[1:])

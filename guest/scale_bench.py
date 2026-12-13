@@ -294,6 +294,8 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
                     row = dict(watches=observer.watch_count, hashed=observer.hashed,
                                dirty=bits, retries=retries, rescan=int(full), opens=observer.opens,
                                metadata=observer.metadata, bytes_hashed=observer.bytes_hashed)
+                    if hasattr(observer, "metadata_bytes"):
+                        row["metadata_bytes"] = observer.metadata_bytes
                 else:
                     ids, full, row = reconcile(detector, writer, expected, step, changes)
                     if delta:
@@ -365,7 +367,7 @@ def measure(vm, writer, detector, root, groups, references, signal, policy, buil
         raise
 
 
-def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False, directory=False):
+def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, build=None, delta=False, native=False, retained=False, directory=False, bulk=False):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
         root = Path(folder).resolve()
         state = [data(i, 0) for i in range(groups * 12)]
@@ -382,7 +384,7 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
         observer = None
         if native:
             from assembly_observer import Observer, Retained
-            helper = Retained(binary, root, directory=directory) if retained else Observer(root)
+            helper = Retained(binary, root, directory=directory, bulk=bulk) if retained else Observer(root)
             observer = stack.enter_context(helper)
             observer.reconcile()
         writer_mode = "--editor"
@@ -508,7 +510,10 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
             if native:
                 if retained:
                     stats["validation"] = "directory" if directory else "retained"
+                    if bulk:
+                        stats["validation"] = "bulk"
                     stats["peak_fds"] = observer.peak_fds
+                    metrics += ("metadata_bytes",)
                 metrics += ("opens", "metadata", "bytes_hashed")
                 stats["race_retries"] = rows[-1]["retries"]
                 stats["rescans"] = [i for i, r in enumerate(rows, 1) if r["rescan"]]
@@ -549,15 +554,17 @@ def trial(binary, probe, image, groups, mode, policy="poll", traffic=False, buil
 
 
 def main(binary, probe, image, experiment=None):
-    if experiment in ("--directory", "--directory-reverse"):
+    if experiment in ("--directory", "--directory-reverse", "--enumerate", "--enumerate-reverse"):
+        bulk = experiment.startswith("--enumerate")
         reverse = experiment.endswith("-reverse")
         from assembly_observer import directory_pressure
-        print(json.dumps(dict(pressure=directory_pressure(binary, assembly.edit, reverse))), flush=True)
+        print(json.dumps(dict(pressure=directory_pressure(binary, assembly.edit, reverse, bulk))), flush=True)
         arms = [(policy, (i + j) % 3) for i in range(3)
                 for policy in ("quiet", "stop4") for j in range(3)]
         assembly.run(lambda arm, build: trial(binary, probe, image, 1, "explicit", arm[0],
                                              build=build, delta=arm[1] != 0, native=arm[1] != 0,
-                                             retained=arm[1] != 0, directory=arm[1] == 2),
+                                             retained=arm[1] != 0, directory=bulk or arm[1] == 2,
+                                             bulk=bulk and arm[1] == 2),
                      reversed(arms) if reverse else arms)
         return
     if experiment == "--retain":

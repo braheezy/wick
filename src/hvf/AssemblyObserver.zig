@@ -4,11 +4,12 @@ const std = @import("std");
 const c = std.c;
 const tree = @import("TreeDetector.zig");
 const Self = @This();
-const names = [_][:0]const u8{ "a.s", "b.s", "moved.s", "c.s", "value.h" };
+pub const Mode = enum { retained, directory, bulk };
+pub const names = [_][:0]const u8{ "a.s", "b.s", "moved.s", "c.s", "value.h" };
 // One extra name covers the alternate spelling of b.s.
 const maximum = 1024 + 1;
 const Hash = [32]u8;
-const Stamp = struct {
+pub const Stamp = struct {
     dev: i64,
     inode: u64,
     size: i64,
@@ -21,7 +22,9 @@ const Stamp = struct {
     }
 };
 const Entry = struct { stamp: Stamp, hash: Hash };
-const Metrics = struct {
+pub const Metrics = struct {
+    packed_bytes: usize = 0,
+    stats: usize = 0,
     opens: usize = 0,
     metadata: usize = 0,
     bytes: usize = 0,
@@ -31,7 +34,7 @@ path: [:0]const u8,
 root: c_int,
 count: usize,
 queue: c_int = -1,
-directory: bool = false,
+mode: Mode = .retained,
 retained: usize = 0,
 // Lifetime high water includes the root, queue and temporary replacements.
 peak_fds: usize = 1,
@@ -75,7 +78,10 @@ fn lookup(self: *Self, name: [:0]const u8) !?Stamp {
     self.metrics.metadata += 1;
     var st: c.Stat = undefined;
     const rc = c.fstatat(self.root, name.ptr, &st, c.AT.SYMLINK_NOFOLLOW);
-    if (rc == 0) return try Stamp.from(st);
+    if (rc == 0) {
+        self.metrics.stats += 1;
+        return try Stamp.from(st);
+    }
     if (c.errno(rc) == .NOENT) return null;
     return error.Lookup;
 }
@@ -91,15 +97,29 @@ fn openChecked(self: *Self, name: [:0]const u8, before: Stamp) !c_int {
     self.peak_fds = @max(self.peak_fds, self.retained + 3);
     var opened: c.Stat = undefined;
     self.metrics.metadata += 1;
+    self.metrics.stats += 1;
     if (c.fstat(fd, &opened) != 0 or !std.meta.eql(before, try Stamp.from(opened)))
         return error.Unstable;
     return fd;
 }
 
-fn sample(self: *Self, i: usize, full: bool) !?Entry {
+// A missing exact spelling can still resolve on a case-insensitive volume.
+// Never authorize reuse from an incomplete or ambiguous negative result.
+fn snapshot(self: *Self, slots: []?Stamp) !void {
+    if (self.mode != .bulk) return;
+    try @import("AssemblyBulk.zig").scan(self.root, slots, &self.metrics);
+    for (slots, 0..) |item, i| {
+        if (item != null) continue;
+        var buf: [32]u8 = undefined;
+        if (try self.lookup(try nameAt(i, &buf)) != null) return error.Unstable;
+    }
+}
+
+fn sample(self: *Self, i: usize, full: bool, slots: []const ?Stamp) !?Entry {
     var buf: [32]u8 = undefined;
     const name = try nameAt(i, &buf);
-    const before = try self.lookup(name) orelse {
+    const current = if (self.mode == .bulk) slots[i] else try self.lookup(name);
+    const before = current orelse {
         if (self.fds[i] >= 0) {
             tree.close(self.fds[i]);
             self.retained -= 1;
@@ -112,7 +132,7 @@ fn sample(self: *Self, i: usize, full: bool) !?Entry {
     // stamps including ctime on every pass, even after an empty drain.
     if (!full and !self.dirty[i] and old != null and std.meta.eql(before, old.?.stamp))
         return old;
-    if (self.directory) {
+    if (self.mode != .retained) {
         const fd = try self.openChecked(name, before);
         defer tree.close(fd);
         return try self.hashFile(fd, before);
@@ -135,7 +155,8 @@ fn hashFile(self: *Self, fd: c_int, before: Stamp) !Entry {
     const n = c.pread(fd, &bytes, bytes.len, 0);
     var st: c.Stat = undefined;
     self.metrics.metadata += 1;
-    if (n != before.size or c.fstat(fd, &st) != 0 or
+    self.metrics.stats += 1;
+    if (c.fstat(fd, &st) != 0 or n != before.size or
         !std.meta.eql(before, try Stamp.from(st))) return error.Unstable;
     var hash: Hash = undefined;
     const size: usize = @intCast(n);
@@ -147,6 +168,7 @@ fn hashFile(self: *Self, fd: c_int, before: Stamp) !Entry {
 
 fn checkRoot(self: *Self) !void {
     self.metrics.metadata += 2;
+    self.metrics.stats += 2;
     try tree.checkRootAt(self.root, self.path);
 }
 
@@ -159,10 +181,13 @@ fn pass(self: *Self, barrier: bool) !u8 {
         if (self.queue < 0) return error.Queue;
         try tree.watchFd(self.queue, self.root, self.count);
     }
+    var stamps: [maximum]?Stamp = undefined;
+    const slots = stamps[0..self.count];
+    try self.snapshot(slots);
     var candidate: [maximum]?Entry = undefined;
     var mask: u8 = 0;
     for (0..self.count) |i| {
-        candidate[i] = try self.sample(i, full);
+        candidate[i] = try self.sample(i, full, slots);
         const old = self.baseline[i];
         const new = candidate[i];
         if ((old == null) != (new == null) or
@@ -180,9 +205,10 @@ fn pass(self: *Self, barrier: bool) !u8 {
             if (try tree.next() != 'a') return error.Barrier;
         }
     }
+    try self.snapshot(slots);
     for (candidate[0..self.count], 0..) |entry, i| {
         var buf: [32]u8 = undefined;
-        const current = try self.lookup(try nameAt(i, &buf));
+        const current = if (self.mode == .bulk) slots[i] else try self.lookup(try nameAt(i, &buf));
         const saved: ?Stamp = if (entry) |item| item.stamp else null;
         if (!std.meta.eql(current, saved)) return error.Unstable;
     }
@@ -192,12 +218,12 @@ fn pass(self: *Self, barrier: bool) !u8 {
     return mask;
 }
 
-pub fn run(io: std.Io, path: [:0]const u8, count: usize, directory: bool) !void {
+pub fn run(io: std.Io, path: [:0]const u8, count: usize, mode: Mode) !void {
     if (count < names.len or count > maximum) return error.InvalidCount;
     const root = c.openat(c.AT.FDCWD, path.ptr, .{ .DIRECTORY = true, .NOFOLLOW = true });
     if (root < 0) return error.Root;
     defer tree.close(root);
-    var self = Self{ .root = root, .path = path, .count = count, .directory = directory };
+    var self = Self{ .root = root, .path = path, .count = count, .mode = mode };
     defer self.drop();
     for (0..512) |_| {
         const cmd = try tree.next();
@@ -214,14 +240,16 @@ pub fn run(io: std.Io, path: [:0]const u8, count: usize, directory: bool) !void 
                 self.drop();
                 continue;
             };
-            if (directory) std.debug.assert(self.peak_fds <= 3);
+            if (mode != .retained) std.debug.assert(self.peak_fds <= 3);
             const watches = 1 + self.retained;
             const cpu = start.durationTo(std.Io.Clock.cpu_process.now(io)).toNanoseconds();
             const m = self.metrics;
+            const metadata_bytes = m.stats * @sizeOf(c.Stat) + m.packed_bytes;
             var buf: [192]u8 = undefined;
-            try tree.send(try std.fmt.bufPrint(&buf, "{d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
-                mask,       @intFromBool(full), attempt,  watches, m.opens,
-                m.metadata, m.bytes,            m.hashed, cpu,     self.peak_fds,
+            try tree.send(try std.fmt.bufPrint(&buf, "{d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n", .{
+                mask,           @intFromBool(full), attempt,  watches, m.opens,
+                m.metadata,     m.bytes,            m.hashed, cpu,     self.peak_fds,
+                metadata_bytes,
             }));
             break;
         } else return error.Unstable;
@@ -285,7 +313,12 @@ test "assembly input cannot escape the anchored directory" {
     try std.testing.expectEqual(0, observer.metrics.bytes);
 }
 
-test "directory mode bounds live descriptors and rehashes unchanged paths after loss" {
+test "directory modes bound live descriptors and rehash unchanged paths after loss" {
+    try checkDirectory(false);
+    try checkDirectory(true);
+}
+
+fn checkDirectory(bulk: bool) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -295,7 +328,7 @@ test "directory mode bounds live descriptors and rehashes unchanged paths after 
     const root = c.openat(c.AT.FDCWD, path.ptr, .{ .DIRECTORY = true });
     try std.testing.expect(root >= 0);
     defer tree.close(root);
-    var observer = Self{ .path = path, .root = root, .count = maximum, .directory = true };
+    var observer = Self{ .path = path, .root = root, .count = maximum, .mode = if (bulk) .bulk else .directory };
     defer observer.drop();
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/a.s", .data = "old" });
     try tmp.dir.writeFile(io, .{ .sub_path = "tree/extra1019.s", .data = "far" });

@@ -1661,3 +1661,50 @@ Each row covers 20 edits, excluding startup. Paired counts are retained / direct
 ### 7e. Reduce per-path metadata work
 
 Compare the directory observer with a batched macOS directory enumeration path on the same independent edits. Validate file identity, timestamps, type and absence, bound packed record parsing and handle unrelated names. Preserve history-loss recovery, root isolation and late-edit retries. Include the shifted working set through 1,024 inputs and the real assembly rotations. Report calls, metadata bytes, CPU, descriptor use and end-to-end latency before choosing a policy.
+
+**Experiment.** Compare the 7d directory watch with two passes of macOS `getattrlistbulk` using the same anchored descriptor, source hash checks, event drain and three-attempt retry limit. Repeat the real four-input Go assembler rotations with full guest reads as a third control. Use the pinned tool and kernel setup from milestone 7.
+
+```sh
+for order in --enumerate --enumerate-reverse; do
+  zig build scale-bench -Dscale=true -Doptimize=ReleaseSafe \
+    -Dfs-module="$MODULE" -- "$IMAGE" "$order"
+done
+```
+
+The scanner reads through EOF in 32 KiB chunks, bounding each pass at 4,096 entries including unrelated names. It validates the packed record length, attribute masks, entry status, name reference and termination before mapping exact names to bounded slots. Monitored entries require regular files with a valid length and both timestamps. Device and inode must agree with any opened file. An absent spelling requires a negative lookup because the volume can resolve differently cased names. Unknown names consume enumeration budget but cannot supply monitored slots. Invalid records abort the trial. Duplicate entries or inconsistent snapshots force a retry. The original root identity, missing-file creation and history-loss checks remain in force.
+
+**Accounting.** Count stat-family calls, directory rewinds and enumeration calls including EOF. Count returned metadata as successful stat structures plus packed record lengths including padding, excluding unused buffer space. Source opens, reads, event calls and descriptor closes are separate from metadata calls. Host CPU includes the helper and the driver's reconciliation work. Host sweeps run under the same 32-descriptor soft limit and compare exact masks and hashed byte totals. Each tree includes an unrelated directory, a dangling symlink and a noncanonical source name. One 100-input case adds 512 more unrelated files. The larger trees measure observation only.
+
+**Host results.** Each row covers 20 edits with two history losses. Counts and bytes are per-path / bulk. CPU is total ms across the edits with the two orderings shown as a range. Original inputs were the hot set unless marked shifted. Both modes peaked at three descriptors in every sweep.
+
+| Inputs | Extra unrelated | Metadata calls | Metadata bytes | Per-path CPU ms | Bulk CPU ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 0 | 316 / 284 | 38,592 / 43,872 | 1.01–2.60 | 1.05–1.86 |
+| 16 | 0 | 844 / 332 | 114,624 / 100,704 | 1.96–2.18 | 1.51–1.58 |
+| 32 | 0 | 1,548 / 396 | 216,000 / 176,480 | 3.24–3.34 | 2.19–2.32 |
+| 64 | 0 | 2,956 / 524 | 418,752 / 328,032 | 5.74–5.75 | 3.49–3.58 |
+| 100 | 0 | 4,540 / 668 | 646,848 / 498,528 | 8.76–9.98 | 5.02–9.46 |
+| 100 shifted | 0 | 4,540 / 668 | 646,848 / 498,368 | 8.77–8.87 | 4.90–9.58 |
+| 100 | 512 | 4,540 / 748 | 646,848 / 2,760,288 | 8.63 | 15.22–15.92 |
+| 100 shifted | 512 | 4,540 / 748 | 646,848 / 2,760,128 | 8.62–8.64 | 14.63–15.35 |
+| 256 | 0 | 11,404 / 1,292 | 1,635,264 / 1,237,344 | 21.35–21.38 | 11.56–12.19 |
+| 256 shifted | 0 | 11,404 / 1,292 | 1,635,264 / 1,237,184 | 21.30–22.02 | 11.74–11.79 |
+| 1,024 | 0 | 45,196 / 4,484 | 6,501,312 / 4,874,592 | 84.46–85.84 | 44.97–45.40 |
+| 1,024 shifted | 0 | 45,196 / 4,484 | 6,501,312 / 4,874,432 | 85.16–86.08 | 45.12–45.60 |
+
+**Hardware results.** Three rotations in each order produced 36 boots and 828 clean-reference matches, including 144 expected failures. Each observer boot used at most three descriptors and retried the mid-pass rename once. Each boot reused 41 of 57 warm object opportunities. Over 19 warm edits, per-path observation made 302 metadata calls returning 36,864 bytes. Bulk made 272 calls returning 45,856 bytes. The table shows medians over six boots per cell, with per-boot totals for VirtioFS requests and per-edit means for time.
+
+| Load | Validation | Detect µs | Detector CPU µs | Source requests | Peer requests | Verified ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Quiet | Full | 8.8 | 1.1 | 702 | 0 | 1.802 |
+| Quiet | Per-path | 74.3 | 55.0 | 444 | 0 | 1.754 |
+| Quiet | Bulk | 84.6 | 63.9 | 444 | 0 | 1.755 |
+| Early stop | Full | 11.3 | 1.4 | 682 | 1900 | 3.124 |
+| Early stop | Per-path | 90.1 | 66.6 | 423.5 | 1900.5 | 3.097 |
+| Early stop | Bulk | 101.9 | 78.7 | 423 | 1900 | 3.163 |
+
+**Decision.** Prefer bulk enumeration experimentally for directories mostly occupied by tracked inputs at the tested 256 and 1,024 sizes. At 1,024 it removed about 90% of metadata calls and nearly halved CPU. With 100 inputs and 512 unrelated files, bulk returned over four times as many metadata bytes and CPU rose in both orders. Retain per-path checks for small or sparsely tracked directories. The four-file build showed no verified latency benefit from enumeration. Keep full guest verification as the default. The host sweep alone cannot establish a general crossover.
+
+### 7f. Verify enumeration gains on larger real builds
+
+Scale the real assembler graph beyond the four-input fixture with shared includes and independently editable units. Compare per-path and bulk observation in dense and sparsely tracked directories. Verify rebuilt units and all output digests against clean builds after edits, failed assembly, recovery and reconciliation races. Separate cold compilation, warm dependency checks, metadata calls and bytes, detector and VM CPU, and verified latency under quiet and contended schedules. Bound cache space, work per generation and descriptor use.
