@@ -157,6 +157,21 @@ pub fn build(b: *std.Build) void {
         tests.root_module.addImport("hvf", bindings);
         tests.root_module.linkFramework("Hypervisor", .{});
     }
+    const pull = b.addExecutable(.{
+        .name = "wick-pull",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wick/pull.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const download = b.addRunArtifact(pull);
+    download.addPassthruArgs();
+    download.stdio = .inherit;
+    b.step("wick-pull", "Pull a Linux ARM64 Docker Hub image into a Wick store")
+        .dependOn(&download.step);
+    check.dependOn(&pull.step);
     // The server imports the mount policy and its pure tests.
     const server_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("wick/server.zig"),

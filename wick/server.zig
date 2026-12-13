@@ -14,6 +14,7 @@ const protocol = @import("protocol.zig");
 const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
 listener: i32,
+image_store: ?@import("image.zig").Store = null,
 scheduled: bool = false,
 allow_commands: bool = false,
 fixture: ?Fixture = null,
@@ -179,7 +180,17 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
     // Docker CLI 29.10.2 retries a missing Image via Engine v1.52 ImageCreate.
     if (post and std.mem.eql(u8, path, "/images/create")) {
-        return respond(fd, "501 Not Implemented", "{\"message\":\"Image pulls are not implemented\"}");
+        const store = self.image_store orelse
+            return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
+        const ref = @import("pull.zig").fromQuery(request.path) catch
+            return respond(fd, "400 Bad Request", "{\"message\":\"Unsupported image reference\"}");
+        const digest = @import("pull.zig").download(store, ref) catch |err| {
+            std.log.warn("Wick pull failed: {s}", .{@errorName(err)});
+            return respond(fd, "502 Bad Gateway", "{\"message\":\"Image pull failed\"}");
+        };
+        var progress: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(&progress, "{{\"status\":\"Digest: sha256:{s}\"}}\n", .{&digest});
+        return respond(fd, "200 OK", body);
     }
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
         const Config = struct {
@@ -870,4 +881,8 @@ test "Docker CLI create accepts empty Volumes and keeps rejected requests statel
         if (index == cases.len - 1) try std.testing.expect(server.automatic);
     }
     try std.testing.expect(server.state == .created and server.number == '1');
+}
+
+test {
+    _ = @import("pull.zig");
 }

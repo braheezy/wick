@@ -1,0 +1,290 @@
+// OCI Image Spec v1.1.1 descriptor.md, image-index.md, manifest.md and config.md.
+// Also accept Docker distribution v2.8.3 manifest-v2-2.md media types.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+const metadata_max = 512 * 1024;
+const layer_max = 16 * 1024 * 1024;
+const layers_max = 32;
+const image_max = 128 * 1024 * 1024;
+const Digest = [64]u8;
+
+pub const Ref = struct {
+    name: Str,
+    tag: Str,
+
+    pub fn validate(self: Ref) !void {
+        // Single-component Docker Hub official images only. Never accept a path.
+        for ([_]Str{ self.name, self.tag }) |part| {
+            if (part.len == 0 or part.len > 96) return error.InvalidReference;
+            if (!std.ascii.isAlphanumeric(part[0])) return error.InvalidReference;
+            for (part) |c| {
+                if (std.ascii.isAlphanumeric(c)) continue;
+                if (c != '-' and c != '_' and c != '.') return error.InvalidReference;
+            }
+        }
+        for (self.name) |c| if (std.ascii.isUpper(c)) return error.InvalidReference;
+    }
+};
+
+const Platform = struct {
+    os: Str,
+    architecture: Str,
+    variant: ?Str = null,
+    fn supported(self: Platform) bool {
+        if (!eq(self.os, "linux") or !eq(self.architecture, "arm64")) return false;
+        return self.variant == null or eq(self.variant.?, "v8");
+    }
+};
+const Descriptor = struct {
+    mediaType: Str,
+    digest: Str,
+    size: usize,
+    platform: ?Platform = null,
+};
+const Index = struct { schemaVersion: u32, manifests: []const Descriptor };
+const Manifest = struct {
+    schemaVersion: u32,
+    config: Descriptor,
+    layers: []const Descriptor,
+};
+const Config = struct {
+    architecture: Str,
+    os: Str,
+    rootfs: struct { type: Str, diff_ids: []const Str },
+};
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn hash(data: Str) Digest {
+    var result: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &result, .{});
+    return std.fmt.bytesToHex(result, .lower);
+}
+
+fn key(raw: Str) !Digest {
+    if (raw.len != 71 or !std.mem.startsWith(u8, raw, "sha256:")) return error.InvalidDigest;
+    for (raw[7..]) |c| {
+        if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidDigest;
+    }
+    return raw[7..71].*;
+}
+
+fn select(index: Index) !Descriptor {
+    if (index.schemaVersion != 2 or index.manifests.len > 256) return error.InvalidIndex;
+    for (index.manifests) |item| {
+        const platform = item.platform orelse continue;
+        if (!platform.supported()) continue;
+        if (eq(item.mediaType, "application/vnd.oci.image.manifest.v1+json") or
+            eq(item.mediaType, "application/vnd.docker.distribution.manifest.v2+json")) return item;
+    }
+    return error.NoArm64Image;
+}
+
+pub const Store = struct {
+    io: Io,
+    dir: Io.Dir,
+    allocator: Allocator,
+
+    fn publish(self: Store, name: Str, data: Str) !void {
+        var file = try self.dir.createFileAtomic(self.io, name, .{
+            .replace = true,
+            .permissions = .fromMode(0o600),
+        });
+        defer file.deinit(self.io);
+        try file.file.writeStreamingAll(self.io, data);
+        try file.replace(self.io);
+    }
+
+    fn cached(self: Store, digest: Digest, buf: []u8) !?Str {
+        const file = self.dir.openFile(self.io, &digest, .{
+            .follow_symlinks = false,
+        }) catch |err| {
+            if (err == error.FileNotFound) return null;
+            return err;
+        };
+        defer file.close(self.io);
+        const n = try file.readPositionalAll(self.io, buf, 0);
+        if (n != buf.len - 1 or !eq(&hash(buf[0..n]), &digest)) return error.CorruptCache;
+        return buf[0..n];
+    }
+
+    // One payload buffer per descriptor, released before fetching the next layer.
+    fn obtain(self: Store, source: anytype, item: Descriptor, kind: Kind) ![]u8 {
+        const limit: usize = if (kind == .layer) layer_max else metadata_max;
+        if (item.size == 0 or item.size > limit) return error.InvalidSize;
+        const digest = try key(item.digest);
+        const buf = try self.allocator.alloc(u8, item.size + 1);
+        errdefer self.allocator.free(buf);
+        if (try self.cached(digest, buf) != null) return buf;
+        const route: Route = if (kind == .manifest) .manifests else .blobs;
+        const n = try source.get(route, item.digest, buf);
+        if (n != item.size) return error.SizeMismatch;
+        if (!eq(&hash(buf[0..n]), &digest)) return error.DigestMismatch;
+        try self.publish(&digest, buf[0..n]);
+        return buf;
+    }
+
+    fn verify(self: Store, source: anytype, manifest: Manifest, arena: Allocator) !void {
+        if (manifest.schemaVersion != 2 or manifest.layers.len > layers_max)
+            return error.InvalidManifest;
+        const media = manifest.config.mediaType;
+        if (!eq(media, "application/vnd.oci.image.config.v1+json") and
+            !eq(media, "application/vnd.docker.container.image.v1+json"))
+            return error.InvalidConfig;
+        const bytes = try self.obtain(source, manifest.config, .config);
+        defer self.allocator.free(bytes);
+        const config = try parse(Config, arena, bytes[0..manifest.config.size]);
+        if (!eq(config.os, "linux") or !eq(config.architecture, "arm64"))
+            return error.InvalidConfig;
+        if (!eq(config.rootfs.type, "layers") or config.rootfs.diff_ids.len != manifest.layers.len)
+            return error.InvalidConfig;
+        var remaining: usize = image_max;
+        for (manifest.layers, config.rootfs.diff_ids) |layer, diff_id| {
+            _ = try key(diff_id);
+            if (!eq(layer.mediaType, "application/vnd.oci.image.layer.v1.tar+gzip") and
+                !eq(layer.mediaType, "application/vnd.docker.image.rootfs.diff.tar.gzip"))
+                return error.UnsupportedLayer;
+            if (layer.size > remaining) return error.ImageTooLarge;
+            remaining -= layer.size;
+            const payload = try self.obtain(source, layer, .layer);
+            self.allocator.free(payload);
+        }
+    }
+
+    pub fn pull(self: Store, ref: Ref, source: anytype) !Digest {
+        try ref.validate();
+        const scratch = try self.allocator.alloc(u8, 8 * 1024 * 1024);
+        defer self.allocator.free(scratch);
+        var fixed = std.heap.FixedBufferAllocator.init(scratch);
+        const arena = fixed.allocator();
+        const root = try arena.alloc(u8, metadata_max);
+        const n = try source.get(.manifests, ref.tag, root);
+        const descriptor = try select(try parse(Index, arena, root[0..n]));
+        const bytes = try self.obtain(source, descriptor, .manifest);
+        defer self.allocator.free(bytes);
+        const manifest = try parse(Manifest, arena, bytes[0..descriptor.size]);
+        try self.verify(source, manifest, arena);
+        // The reference is the only commit point. Failed refreshes leave it untouched.
+        var path: [210]u8 = undefined;
+        const name = try std.fmt.bufPrint(&path, "ref-{s}@{s}", .{ ref.name, ref.tag });
+        try self.publish(name, descriptor.digest);
+        return key(descriptor.digest);
+    }
+};
+
+fn parse(comptime T: type, arena: Allocator, data: Str) !T {
+    return std.json.parseFromSliceLeaky(T, arena, data, .{ .ignore_unknown_fields = true });
+}
+
+const Kind = enum { manifest, config, layer };
+pub const Route = enum { manifests, blobs };
+
+// Independent digest fixtures for an OCI image containing an empty gzip tar layer.
+const Sample = struct {
+    const layer =
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x63\x60\x18\x05\xa3\x60" ++
+        "\x14\x8c\x54\x00\x00\x2e\xaf\xb5\xef\x00\x04\x00\x00";
+    const config =
+        "{\"architecture\":\"arm64\",\"os\":\"linux\",\"rootfs\":{\"type\":\"layers\",\"di" ++
+        "ff_ids\":[\"sha256:5f70bf18a086007016e948b04aed3b82103a36bea41755b6c" ++
+        "ddfaf10ace3c6ef\"]}}";
+    const manifest =
+        "{\"schemaVersion\":2,\"config\":{\"mediaType\":\"application/vnd.oci.imag" ++
+        "e.config.v1+json\",\"digest\":\"sha256:4c7ac54147d72582ed2ed07e970e646" ++
+        "61a5b90ef4184076228a2fc34286a2846\",\"size\":151},\"layers\":[{\"mediaTy" ++
+        "pe\":\"application/vnd.oci.image.layer.v1.tar+gzip\",\"digest\":\"sha256" ++
+        ":a1b1b81d3d1afdb8fe119b002318c12c20934713b9754a40f702adb18a2540b9\"" ++
+        ",\"size\":29}]}";
+    const index =
+        "{\"schemaVersion\":2,\"manifests\":[{\"mediaType\":\"application/vnd.oci." ++
+        "image.manifest.v1+json\",\"digest\":\"sha256:8810ad581e59f2bc3928b2617" ++
+        "07a71308f7e139eb04820366dc4d5c18d980225\",\"size\":343,\"platform\":{\"o" ++
+        "s\":\"linux\",\"architecture\":\"amd64\"}},{\"mediaType\":\"application/vnd." ++
+        "oci.image.manifest.v1+json\",\"digest\":\"sha256:d4875c6d1c518ad069de1" ++
+        "88c027186a25a04fda3c1102aa6359e77c43bd5f52f\",\"size\":343,\"platform\"" ++
+        ":{\"os\":\"linux\",\"architecture\":\"arm64\",\"variant\":\"v8\"}}]}";
+    const expected = "d4875c6d1c518ad069de188c027186a25a04fda3c1102aa6359e77c43bd5f52f";
+    calls: usize = 0,
+    fault: enum { none, short, corrupt, interrupted } = .none,
+
+    fn get(self: *Sample, route: Route, selector: Str, buf: []u8) !usize {
+        self.calls += 1;
+        const data: Str = switch (route) {
+            .manifests => if (eq(selector, "latest"))
+                index
+            else if (eq(selector, "sha256:" ++ expected))
+                manifest
+            else
+                return error.BadRequest,
+            .blobs => if (eq(&try key(selector), &hash(config)))
+                config
+            else if (eq(&try key(selector), &hash(layer)))
+                layer
+            else
+                return error.BadRequest,
+        };
+        @memcpy(buf[0..data.len], data);
+        if (eq(data, layer)) switch (self.fault) {
+            .short => return data.len - 1,
+            .corrupt => buf[0] ^= 1,
+            .interrupted => return error.Interrupted,
+            .none => {},
+        };
+        return data.len;
+    }
+};
+
+test "ARM64 pull verifies cached content and commits only after complete download" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    const ref = Ref{ .name = "alpine", .tag = "latest" };
+    const path = "ref-alpine@latest";
+    var buf: [72]u8 = undefined;
+    var sample = Sample{ .fault = .short };
+    try t.expectError(error.SizeMismatch, store.pull(ref, &sample));
+    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, path, &buf));
+    try store.publish(path, "previous");
+    sample.fault = .corrupt;
+    try t.expectError(error.DigestMismatch, store.pull(ref, &sample));
+    sample.fault = .interrupted;
+    try t.expectError(error.Interrupted, store.pull(ref, &sample));
+    try t.expectEqualStrings("previous", try tmp.dir.readFile(t.io, path, &buf));
+    sample = .{};
+    try t.expectEqualStrings(Sample.expected, &try store.pull(ref, &sample));
+    try t.expectEqual(2, sample.calls); // Index and missing layer only.
+    try t.expectEqualStrings("sha256:" ++ Sample.expected, try tmp.dir.readFile(t.io, path, &buf));
+    sample = .{};
+    _ = try store.pull(ref, &sample);
+    try t.expectEqual(1, sample.calls); // Revalidate the mutable tag.
+    try store.publish(&hash(Sample.layer), "damaged");
+    try t.expectError(error.CorruptCache, store.pull(ref, &sample));
+}
+
+test "reject paths, unsupported platforms and excessive descriptor sizes" {
+    const t = std.testing;
+    for ([_]Str{ "../etc", "a/b", "a?x", "a@b", "" }) |name| {
+        const ref = Ref{ .name = name, .tag = "latest" };
+        try t.expectError(error.InvalidReference, ref.validate());
+    }
+    try t.expectError(error.InvalidDigest, key("sha256:../bad"));
+    var item = Descriptor{
+        .mediaType = "application/vnd.oci.image.manifest.v1+json",
+        .digest = "sha256:" ++ Sample.expected,
+        .size = layer_max + 1,
+        .platform = .{ .os = "linux", .architecture = "amd64" },
+    };
+    const index = Index{ .schemaVersion = 2, .manifests = (&item)[0..1] };
+    try t.expectError(error.NoArm64Image, select(index));
+    item.platform = .{ .os = "linux", .architecture = "arm64", .variant = "v9" };
+    try t.expectError(error.NoArm64Image, select(index));
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = .cwd() };
+    var sample = Sample{};
+    try t.expectError(error.InvalidSize, store.obtain(&sample, item, .layer));
+    try t.expectEqual(0, sample.calls);
+}

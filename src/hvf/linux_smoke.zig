@@ -1,8 +1,18 @@
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
-    const args = try init.minimal.args.toSlice(gpa);
+    var args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
+    if (wick_enabled and !@import("options").replay and !fs_enabled and args.len > expected) {
+        const last = args[args.len - 1];
+        if (std.mem.startsWith(u8, last, "store=")) {
+            const path = last["store=".len..];
+            if (!std.fs.path.isAbsolute(path)) return error.ExpectedAbsoluteImageStore;
+            trial.store = try std.Io.Dir.openDirAbsolute(init.io, path, .{ .follow_symlinks = false });
+            args = args[0 .. args.len - 1];
+        }
+    }
+    defer if (trial.store) |dir| dir.close(init.io);
     var wake_marker = false;
     var inputs = @import("wick").Inputs{};
     defer inputs.deinit();
@@ -218,6 +228,7 @@ fn syncDisk(disk: []u8) !void {
 }
 
 const Trial = struct {
+    store: ?std.Io.Dir = null,
     notify: bool = false,
     coexist: bool = false,
     build_output: ?bool = null,
@@ -323,6 +334,9 @@ fn bootGuest(
             server = .{ .listener = -1, .inputs = inputs };
         } else try server.open(@import("options").replay and
             trial.policy != .clients and scheduler == null);
+        if (trial.store) |dir| {
+            server.image_store = .{ .io = io, .allocator = std.heap.page_allocator, .dir = dir };
+        }
         server.source = trial.source;
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;
