@@ -11,22 +11,26 @@ const tool_sha = "a65bea74daac99f7683f282b6384550bbb1c90c716b461ab00527e94375b16
 // Keep the 2 MiB boot archive unchanged. Only a verified copy on the guest
 // ramdisk is executable. Never execute from the host mount.
 pub fn install(io: Io, root: Io.Dir) !void {
-    const source = try root.openFile(io, ".assembler", .{ .follow_symlinks = false });
+    try installVerified(io, root, ".assembler", "/image/asm", tool_size, tool_sha);
+}
+
+pub fn installVerified(io: Io, root: Io.Dir, name: []const u8, path: [*:0]const u8, size: usize, sha: []const u8) !void {
+    const source = try root.openFile(io, name, .{ .follow_symlinks = false });
     defer source.close(io);
-    const fd = linux.openat(linux.AT.FDCWD, "/image/asm", .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o755);
+    const fd = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true }, 0o755);
     if (fd > std.math.maxInt(i32)) return error.CreateTool;
     defer _ = linux.close(@intCast(fd));
     var hash = Hash.init(.{});
     var buf: [32768]u8 = undefined;
     var offset: usize = 0;
-    while (offset < tool_size) {
-        const part = buf[0..@min(buf.len, tool_size - offset)];
+    while (offset < size) {
+        const part = buf[0..@min(buf.len, size - offset)];
         if (try source.readPositionalAll(io, part, offset) != part.len) return error.ShortTool;
         hash.update(part);
         if (linux.write(@intCast(fd), part.ptr, part.len) != part.len) return error.CopyTool;
         offset += part.len;
     }
-    if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), tool_sha))
+    if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), sha))
         return error.WrongTool;
 }
 

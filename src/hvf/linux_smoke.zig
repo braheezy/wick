@@ -838,7 +838,7 @@ const Console = struct {
                     std.log.info("awake_ns={d}", .{stamp});
             }
             if (@import("options").incremental and std.mem.indexOf(u8, line, "cycle ") != null) {
-                if (std.mem.indexOf(u8, line, "cycle stag") != null) {
+                if (std.mem.indexOf(u8, line, "cycle stag") != null or std.mem.indexOf(u8, line, "cycle repo") != null) {
                     std.log.info("mirror_resident={d}", .{try self.vm.residentBytes()});
                 }
                 const cpu = std.Io.Clock.cpu_process.now(io);

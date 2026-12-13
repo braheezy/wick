@@ -270,6 +270,8 @@ Use VirtioFS as the first live-mount candidate. Measure the cost of lookups, dir
 
 Benchmark the same repository and tool versions on native macOS, guest-local storage, and live host mounts. Include a directory walk, Git status, a package install, and incremental rebuild after a host edit. Measure cold and warm caches separately, including change visibility and tail latency.
 
+The [Git baseline](PLAN.md#8a-git-baseline-measured-on-apple-silicon) found roughly 1,950 live filesystem submissions to report a clean 128-file tree. Measure the effect of reusing a Linux-native index before changing mount caching policy. Preserve visibility of ordinary host edits.
+
 Prioritize:
 
 - Metadata-heavy operations.

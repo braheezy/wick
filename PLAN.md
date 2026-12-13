@@ -1943,3 +1943,38 @@ All 440 accepted reports matched clean builds. Each boot rejected 11 attempts, e
 ## 8. Measure ordinary developer filesystem operations
 
 Return to the live mount without injected edit barriers or a cooperating editor. Establish a reproducible directory traversal and Git status workload on a disposable repository. Compare native macOS, ARM64 Linux guest-local storage and the same guest using the host export. Separate cold setup from warm clean and dirty runs. Check exact tracked, untracked, modified, renamed and deleted paths after independent host edits. Record operation counts, CPU, memory, verified latency and tail variation. Keep Git and repository policy outside Wisp and identify unsupported filesystem semantics explicitly.
+
+### 8A. Git baseline measured on Apple Silicon
+
+Run `python3 -B guest/repository_test.py` for host checks. Hardware command:
+
+```
+zig build repository-bench -Doptimize=ReleaseSafe -Dscale=true -Dfs-module=/path/to/virtiofs.ko -- /path/to/Image /path/to/arm64-tools
+```
+
+Supply a flat directory containing Ubuntu ARM64 `git` 2.43.0, `ld-linux-aarch64.so.1`, `libc.so.6`, `libz.so.1` (1.3) and `libpcre2-8.so.0` (0.11.2). The guest checks the exact SHA-256 pins in `guest/repository.zig` before execution. These came from Colima's Ubuntu installation with Linux 6.8.0-117-generic. No downloads or binary redistribution. Native used Apple Git 2.54.0 directly. Use the two Linux arms for matched Git comparisons.
+
+Each arm creates an independent disposable repository of 128 tracked 128-byte files in eight directories. Git 2.43 git-ls-files(1) --others with a missing alternate index enumerates all worktree files. git-status(1) porcelain v1 -z reports every untracked file. Disable optional index writes in all arms. Hash complete output against independently constructed NUL-delimited path lists, including a separate --cached check per phase. Between phases the host stages one rename with git mv, overwrites a same-size file, adds one file and deletes another. A byte outside the repo starts the dirty phase after edits finish. No invalidations, per-path hints or mid-command barriers. The RAM copy receives the changed index and equivalent edits outside timing.
+
+One complete trial below. Times in ms include process launch and output hashing. First is separate from ten warm samples per cell. CPU is median child CPU on macOS or VM process CPU across console markers. Requests count only VirtioFS submissions. Guest setup from first marker through verified tool installation took 74.5 ms live and 316.5 ms including the RAM copy locally. Host repository creation took 135–192 ms. First use does not imply flushed OS caches.
+
+| Storage | Phase | Command | First | Median | Max warm | CPU | Requests |
+|---|---|---|---:|---:|---:|---:|---:|
+| macOS | clean | walk | 13.6 | 11.0 | 14.4 | 7.2 | — |
+| macOS | dirty | walk | 14.3 | 9.1 | 12.7 | 6.4 | — |
+| macOS | clean | status | 12.5 | 13.9 | 16.5 | 10.4 | — |
+| macOS | dirty | status | 16.4 | 13.9 | 17.7 | 10.3 | — |
+| RAM | clean | walk | 6.8 | 6.6 | 8.6 | 6.5 | 0 |
+| RAM | dirty | walk | 6.6 | 6.4 | 8.5 | 6.3 | 0 |
+| RAM | clean | status | 7.3 | 7.7 | 10.3 | 7.5 | 0 |
+| RAM | dirty | status | 9.2 | 7.4 | 9.2 | 7.2 | 0 |
+| live | clean | walk | 19.3 | 20.3 | 28.1 | 19.0 | 184 |
+| live | dirty | walk | 18.1 | 16.6 | 19.4 | 18.3 | 182 |
+| live | clean | status | 152.7 | 131.7 | 174.4 | 124.8 | 1961.5 |
+| live | dirty | status | 103.4 | 131.2 | 148.9 | 119.0 | 1971.5 |
+
+Peak sampled resident guest RAM was 86.5 MB local and 86.0 MB live. Native children reached 6.4 MB cumulative RSS high-water, a different measure. Live clean status read only 26,973 bytes. Across three boots its warm median ranged from 85 to 132 ms with about 1,950 submissions. The host-created index contains macOS stat data and cannot refresh on the read-only export. This may amplify repeated work. No writable checkout, symlink, executable-bit, case collision, concurrent mutation, or Kiri parity claims.
+
+## 9. Isolate Git index and worktree costs
+
+Compare the same live tree with a guest-private index refreshed once and reused across commands. Attribute requests by operation and separate index setup from warm savings. Repeat the edit checks including same-size in-place writes and atomic replacement. Reject stale clean results. Keep Git policy in the benchmark and preserve read-only export semantics.

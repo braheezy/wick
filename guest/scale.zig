@@ -221,6 +221,9 @@ pub fn run(io: Io, log: Io.File) !void {
     defer signal.close(io);
     var config: [1]u8 = undefined;
     if (try signal.readPositional(io, &.{&config}, 1) != 1) return error.BadMarker;
+    if (config[0] >= 254) {
+        return @import("repository.zig").run(io, log, root, signal, config[0] == 254);
+    }
     const traffic = config[0] & 128 != 0;
     const peer_file = if (traffic) try root.openFile(io, "pkg2/part0", .{ .follow_symlinks = false }) else null;
     defer if (peer_file) |file| file.close(io);

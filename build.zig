@@ -523,6 +523,7 @@ pub fn build(b: *std.Build) void {
     detector_module.linkFramework("CoreFoundation", .{});
     const detector = b.addExecutable(.{ .name = "tree-detector", .root_module = detector_module });
     check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = detector_module })).step);
+    const repository = b.step("repository-bench", "Compare native, guest-local and exported Git operations");
     const scaling = b.step("scale-bench", "Compare bounded native tree detectors");
     if (scale and !wick and !replay and !block and !parallel and !watch and
         !plus and !entries and !profile and !handoff and (attrs orelse true) and
@@ -535,7 +536,14 @@ pub fn build(b: *std.Build) void {
         compare.addPassthruArgs();
         compare.stdio = .inherit;
         scaling.dependOn(&compare.step);
+        const git = b.addSystemCommand(&.{ "python3", "-B" });
+        git.addFileArg(b.path("guest/repository_bench.py"));
+        git.addFileArg(signed_linux);
+        git.addPassthruArgs();
+        git.stdio = .inherit;
+        repository.dependOn(&git.step);
     } else {
+        repository.dependOn(&b.addFail("Use -Dscale=true with default VM settings").step);
         scaling.dependOn(&b.addFail("Use -Dscale=true with default VM settings").step);
     }
 
