@@ -1,0 +1,227 @@
+"""Warm architecture comparison. Only use with a disposable engine and test share."""
+from concurrent.futures import ThreadPoolExecutor
+import csv
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+now = time.perf_counter_ns
+WARMUPS = 3
+SAMPLES = 30
+
+
+def request(path, method, route, payload=None, upgrade=False, sent=None, version='1.52'):
+    # Docker Engine v1.52 (v1.47 on Kiri). Use one Unix connection per operation. Read the
+    # entire upgraded stream even when the expected command emits nothing.
+    body = json.dumps(payload).encode() if payload is not None else b""
+    connection = "Upgrade\r\nUpgrade: tcp" if upgrade else "close"
+    header = (f"{method} /v{version}{route} HTTP/1.1\r\nHost: localhost\r\n"
+              f"Connection: {connection}\r\nContent-Type: application/json\r\n"
+              f"Content-Length: {len(body)}\r\n\r\n")
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(15)
+        sock.connect(str(path))
+        sock.sendall(header.encode() + body)
+        if sent is not None:
+            sent.set()
+        with http.client.HTTPResponse(sock) as response:
+            response.begin()
+            data = (response.fp if response.status == 101 else response).read(65536)
+            if response.status != 101 and not 200 <= response.status < 300:
+                raise RuntimeError((route, response.status, data[:256]))
+            if upgrade and data:
+                raise RuntimeError(("unexpected exec output", data[:128]))
+            return json.loads(data) if data else None
+
+
+def measure(path, project, root, output, mode):
+    version = "1.47" if mode == "kiri" else "1.52"
+    prefix = "wb" + secrets.token_hex(5)
+    holder = prefix + "hold"
+    env = dict(HOME=str(root), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{path}",
+               DOCKER_CONFIG=str(root / "docker"))
+
+    def cli(*args):
+        return subprocess.check_output(["docker", *args], env=env, timeout=30)
+
+    def api(method, route, payload=None, upgrade=False):
+        return request(path, method, route, payload, upgrade, version=version)
+
+    def lifecycle(i, sent=None):
+        start = now()
+        result = request(path, "POST", f"/containers/create?name={prefix}life{i}",
+                         dict(Image="alpine", Cmd=["true"], HostConfig=dict(NetworkMode="none")),
+                         sent=sent, version=version)
+        created = now()
+        base = "/containers/" + result["Id"]
+        try:
+            api("POST", base + "/start")
+            started = now()
+            code = api("POST", base + "/wait")["StatusCode"]
+            waited = now()
+        finally:
+            api("DELETE", base + "?force=true")
+        end = now()
+        if code != 0:
+            raise RuntimeError(("lifecycle", code))
+        if sent is not None:
+            return created
+        return {"api.lifecycle": end-start, "create": created-start, "start": started-created,
+                "wait": waited-started, "remove": end-waited}
+
+    def execute():
+        start = now()
+        result = api("POST", f"/containers/{holder}/exec",
+                     dict(Cmd=["true"], AttachStdout=True, AttachStderr=True))
+        created = now()
+        base = "/exec/" + result["Id"]
+        api("POST", base + "/start", dict(Detach=False, Tty=False), True)
+        end = now()
+        # Inspect outside the timer. A fast socket close alone is insufficient.
+        for _ in range(100):
+            status = api("GET", base + "/json")
+            if not status["Running"]:
+                break
+            time.sleep(0.001)
+        if status["Running"] or status["ExitCode"] != 0:
+            raise RuntimeError(status)
+        return {"api.exec": end-start, "exec.create": created-start, "exec.start": end-created}
+
+    rows = {}
+    with open(output, "x", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(["engine", "operation", "sample", "ns"])
+
+        def record(i, timings):
+            if i < 0:
+                return
+            for label, ns in timings.items():
+                writer.writerow([mode, label, i, ns])
+                rows.setdefault(label, []).append(ns)
+            stream.flush()
+
+        def timed(i, label, expected, *args):
+            start = now()
+            actual = cli(*args)
+            elapsed = now() - start
+            if actual != expected:
+                raise RuntimeError((label, actual[:128], expected[:128]))
+            record(i, {label: elapsed})
+
+        print(cli("--version").decode().strip(), mode, flush=True)
+        # Preload and verify the image outside all timed sections.
+        cli("run", "-d", "--name", holder, "--network", "none", "alpine", "sleep", "600")
+        try:
+            print("guest", cli("exec", holder, "uname", "-rm").decode().strip(), flush=True)
+            for i in range(-WARMUPS, SAMPLES):
+                record(i, execute())
+                timed(i, "cli.exec", b"", "exec", holder, "true")
+                if mode != "serve":
+                    record(i, lifecycle(i + WARMUPS))
+            if mode != "serve":
+                # Probe head-of-line blocking. Confirm the competing request
+                # began before create returned, outside of the idle trials.
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    for i in range(-WARMUPS, SAMPLES):
+                        sent = threading.Event()
+                        pending = pool.submit(lifecycle, i + WARMUPS, sent)
+                        if not sent.wait(5):
+                            raise TimeoutError("create did not start")
+                        time.sleep(0.002)
+                        begin = now()
+                        phases = execute()
+                        created = pending.result()
+                        # Fast engines can finish create before the probe.
+                        # Classify every sample and keep the fixed delay.
+                        state = "busy." if created > begin else "after."
+                        record(i, {state+k: v for k, v in phases.items()})
+        finally:
+            cli("kill", holder)
+            cli("rm", holder)
+        if mode != "pair":
+            for i in range(-WARMUPS, SAMPLES):
+                timed(i, "cli.run", b"", "run", "--rm", "--network", "none", "alpine", "true")
+
+        # The same 256 warm files and verified checksum on both paths.
+        checksums = []
+        for i in range(256):
+            name = f"f{i:03}"
+            data = bytes([i]) * 1024
+            (project / name).write_bytes(data)
+            checksums.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
+        expected = (hashlib.sha256("".join(checksums).encode()).hexdigest() + "  -\n").encode()
+        cli("run", "-d", "--name", holder, "--network", "none",
+            "-v", f"{project}:/src:ro", "alpine", "sleep", "600")
+        try:
+            cli("exec", holder, "sh", "-ec", "mkdir /tmp/local; cp /src/f* /tmp/local/")
+            for i in range(-WARMUPS, SAMPLES):
+                for key in (("local", "bind") if i % 2 else ("bind", "local")):
+                    folder = "/src" if key == "bind" else "/tmp/local"
+                    for op, cmd, check in [
+                        ("stat", "stat -c %s f* | wc -l", b"256\n"),
+                        ("read", "sha256sum f* | sha256sum", expected),
+                    ]:
+                        timed(i, key+"."+op, check, "exec", holder, "sh", "-ec",
+                              f"cd {folder}; set -o pipefail; {cmd}")
+        finally:
+            cli("kill", holder)
+            cli("rm", holder)
+        for label, values in rows.items():
+            p95 = sorted(values)[math.ceil(len(values)*0.95)-1]
+            print(label, len(values), round(statistics.median(values)/1e6, 3),
+                  round(p95/1e6, 3), flush=True)
+
+
+def wick(probe, staging, kernel, mode, output):
+    if mode not in ("serve", "pair"):
+        raise ValueError(mode)
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
+            tempfile.TemporaryDirectory(dir=staging) as stage:
+        root = Path(name)
+        project = root / "project"
+        project.mkdir()
+        store = root / "store"
+        store.mkdir()
+        args = [probe, stage, kernel, mode, f"project-ro={project}", f"store={store}"]
+        with tempfile.TemporaryFile() as log, subprocess.Popen(args, stdout=log, stderr=log) as vm:
+            try:
+                for _ in range(300):
+                    text = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
+                    if "DOCKER_HOST=unix://" in text:
+                        path = text.split("DOCKER_HOST=unix://")[1].splitlines()[0]
+                        break
+                    if vm.poll() is not None:
+                        raise RuntimeError(text[-1000:])
+                    time.sleep(0.05)
+                else:
+                    raise TimeoutError("no Wick socket")
+                measure(path, project, root, output, mode)
+                print("manifest", (store / "ref-alpine@latest").read_text())
+                vm.terminate()
+                if vm.wait(timeout=15):
+                    raise RuntimeError("Wick shutdown failed")
+            finally:
+                if vm.poll() is None:
+                    vm.kill()
+                vm.wait()
+                log.seek(0, 2)
+                print(os.pread(log.fileno(), 420, max(0, log.tell()-420)).decode(errors="replace"))
+
+
+if __name__ == "__main__":
+    _, engine, path, share, output = sys.argv
+    if engine not in ("colima", "kiri") or not Path(path).is_socket():
+        raise ValueError("expected engine name and explicit Unix socket")
+    with tempfile.TemporaryDirectory(dir=share) as work, tempfile.TemporaryDirectory() as root:
+        measure(path, Path(work), Path(root), output, engine)

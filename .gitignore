@@ -3,3 +3,6 @@
 /boot-benchmark.json
 /*.zcov
 /zig-pkg/
+
+# Local architecture benchmark samples
+/agents/architecture-samples.csv

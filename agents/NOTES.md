@@ -485,6 +485,8 @@ The project should also provide a small diagnostic CLI for booting test guests a
 
 ## 11. Performance strategy
 
+The [first same-Mac comparison](BENCHMARKS.md) found synchronous image staging on the lifecycle worker dominates warm starts and delays sibling requests. Keep the shared VM and guest-local data paths under test. Prioritize immutable verified layers, cheap private writable roots and bounded background preparation. Preserve cache integrity checks and test concurrent startup, cancellation and layer lifetime before changing the default path.
+
 Aim to match or beat Kiri on most comparable developer operations, with host-mounted file operations also measured against Colima. Kiri's lean guest and runtime are the starting reference. Wisp's hypothesis is that direct Hypervisor.framework integration, direct Linux boot, and a narrow device model can remove measurable setup and I/O overhead. Account for the work each layer performs before removing it. [Kiri architecture](https://github.com/libracoder/kiri/blob/main/docs/development.md), [Kiri benchmark suite](https://github.com/libracoder/kiri-bench)
 
 Define a reference workload set before comparing results. Include cold boot to agent ready, warm create/run/remove, idle resource use, block and network I/O, and both guest-local and host-mounted developer workflows. Pin both runtimes and record the Mac, guest configuration, image, cache state, and networking mode. Compare API timings and stock Docker CLI timings separately. Record medians and tail latencies, and report missing capabilities alongside the results.
