@@ -3,6 +3,7 @@ const linux = std.os.linux;
 
 const protocol = @import("protocol.zig");
 const Mode = protocol.Mode;
+const cgroup = @import("cgroup.zig");
 pub const binary = @import("binary.zig");
 
 // Fault in a repeatable working set without keeping a live reference
@@ -42,6 +43,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
     var frame: [32]u8 = undefined;
     if (cache) try prepareCache();
     var previous_service: ?u8 = null;
+    var cgroup_mounted = false;
     for (0..protocol.runs_max + 1) |index| {
         var size = linux.read(fd, &frame, frame.len);
         // One exec and one stop can cross a natural exit.
@@ -76,9 +78,17 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         const request = try protocol.Request.decode(frame[0..size]);
         if (!network and request.mode.connected()) return error.NetworkDisabled;
         if (balloon and (request.id == '1' or request.id == '2')) try idleCycle(fd);
-        if (request.mode == .DET or request.mode == .PUB) {
+        const detached = request.mode == .DET or request.mode == .PUB;
+        if (!cgroup_mounted and (detached or request.mode == .IMG or request.mode == .NAT or
+            request.mode == .LOS))
+        {
+            try cgroup.init();
+            cgroup_mounted = true;
+        }
+        if (detached) {
             const online = request.mode == .PUB;
             const code = @import("service.zig").serve(fd, request.id, online) catch 125;
+            try cgroup.cleanup();
             try reportExit(fd, request.id, code);
             previous_service = request.id;
             continue;
@@ -92,6 +102,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             const io = std.Io.Threaded.global_single_threaded.io();
             var streams: [2]ImageOutput = .{ .{}, .{} };
             if (try collect(io, child, &streams) != 0) return error.FailedLossProbe;
+            try cgroup.cleanup();
             return;
         }
         try run(fd, request.id, request.mode, cache);
@@ -189,8 +200,10 @@ fn collect(io: std.Io, child: Child, streams: *[2]ImageOutput) !u8 {
 fn runImage(fd: i32, id: u8, io: std.Io, child: Child) !void {
     var streams: [2]ImageOutput = .{ .{}, .{} };
     const code = collect(io, child, &streams) catch |err| {
+        try cgroup.cleanup();
         return reportExit(fd, id, if (err == error.CommandTimeout) 124 else 125);
     };
+    try cgroup.cleanup();
     for (&streams, "OE") |*stream, kind| {
         if (stream.len == 0) continue;
         var line: [32]u8 = undefined;

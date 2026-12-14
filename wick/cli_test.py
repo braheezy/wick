@@ -105,6 +105,10 @@ def commands(program, mode):
     override = (["wick-test", "override"], (0, b"override\n", b""))
     return {
         None: (default, override),
+        "--resources-failure": ((["--pids-limit=1", "wick-missing"], (127, b"", b"")),
+                                (["--pids-limit=2", "wick-test"], default[1])),
+        "--resources-run": ((["--memory=16m", "wick-test", "pressure"], (137, b"", b"")),
+                            (["wick-test", "pressure"], (0, b"allocated\n", b""))),
         "--repeat": (default, default),
         "--pull": (alpine, alpine),
         "--failures": ((["wick-missing"], (127, b"", b"")),
@@ -195,6 +199,47 @@ def detached_runs(docker, env, stage, live, limits):
     cli("rm", name)
     if (Path(stage) / "launch").exists():
         raise RuntimeError("stale launch file")
+
+
+def resource_runs(docker, env, stage, live):
+    def cli(*args, status=0):
+        result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=25)
+        if result.returncode != status:
+            raise RuntimeError(result)
+        return result.stdout, result.stderr
+
+    service = ("alpine", "sleep", "60") if live else ("wick-test", "service")
+    for option in ("--cpu-shares=256", "--cpus=2", "--memory=129m"):
+        _, error = cli("run", "-d", option, *service, status=125)
+        if b"unsupported limits" not in error or (Path(stage) / "launch").exists():
+            raise RuntimeError(("unverified rejection", option, error))
+    cli("run", "-d", "--name", "svc", "--memory=16m", "--pids-limit=2", "--cpus=0.1",
+        *service)
+    fmt = "{{.HostConfig.Memory}} {{.HostConfig.PidsLimit}} {{.HostConfig.NanoCpus}}"
+    actual, _ = cli("inspect", "-f", fmt, "svc")
+    if actual != b"16777216 2 100000000\n":
+        raise RuntimeError(actual)
+    if live:
+        cli("exec", "svc", "true")
+        cli("exec", "svc", "awk", "BEGIN {for (i=0;i<500000;i++) a[i]=i}", status=137)
+        cli("exec", "svc", "true")
+    else:
+        started = time.monotonic()
+        cli("exec", "svc", "check", "cpu")
+        elapsed = time.monotonic() - started
+        print("80 ms CPU at 10% quota, elapsed seconds", elapsed)
+        if elapsed < 0.4:
+            raise RuntimeError("missing CPU throttle")
+        cli("exec", "svc", "check", "pressure", status=137)
+        cli("exec", "svc", "check", "pids")
+    cli("stop", "-t", "0", "svc")
+    cli("rm", "svc")
+    cli("run", "-d", "--name", "svc", "--pids-limit=1", *service)
+    _, error = cli("exec", "svc", "true" if live else "check", status=126)
+    if b"ProcessLimit" not in error:
+        raise RuntimeError(("exec bypassed PID budget", error))
+    cli("stop", "-t", "0", "svc")
+    cli("rm", "svc")
 
 
 def exec_runs(docker, env, stage, live):
@@ -318,7 +363,7 @@ def network_runs(docker, env, mode):
         mounts = []
         expected_body = (generation + "\n").encode()
         if mode == "--volumes-service":
-            mounts = ["-v", "persist:/data:ro"]
+            mounts = ["-v", "persist:/data:ro", "--pids-limit=12", "--memory=32m", "--cpus=0.5"]
             expected_body = b"from-wick\n"
             script = ("echo serving; while :; do "
                       "{ printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\n'; "
@@ -350,6 +395,9 @@ def network_runs(docker, env, mode):
         if mounts:
             name = cli("inspect", "-f", "{{(index .Mounts 0).Name}}", "web")
             logs = cli("logs", "web")
+            quota = cli("inspect", "-f", "{{.HostConfig.NanoCpus}}", "web")
+            if quota != b"500000000\n":
+                raise RuntimeError(("missing service limit", quota))
             if name != b"persist\n" or b"serving\n" not in logs:
                 raise RuntimeError(("missing volume or service logs", name, logs))
         if cli("exec", "web", "wget", "-qO-", url) != expected_body:
@@ -382,11 +430,13 @@ def run(probe, image, *options):
         raise ValueError("this check requires the image test")
     networking = mode in ("--publish", "--egress", "--port-conflict")
     executing = mode in ("--exec", "--exec-pull")
-    detached = executing or networking or mode in ("--detached", "--detached-pull", "--detached-limits")
+    resources = mode in ("--resources", "--resources-pull")
+    detached = executing or networking or resources or mode in (
+        "--detached", "--detached-pull", "--detached-limits")
     if detached and "--connected" in options:
         raise ValueError("detached clients require a named socket")
     cases = () if detached else commands(program, mode)
-    live_pull = networking or mode in ("--pull", "--detached-pull", "--exec-pull")
+    live_pull = networking or mode in ("--resources-pull", "--pull", "--detached-pull", "--exec-pull")
     disconnect = mode == "--disconnect"
     docker = shutil.which("docker")
     if not docker:
@@ -434,7 +484,9 @@ def run(probe, image, *options):
         output = reader.submit(vm.stdout.read, 1024 * 1024)
         if detached:
             try:
-                if executing:
+                if resources:
+                    resource_runs(docker, env, stage, live_pull)
+                elif executing:
                     exec_runs(docker, env, stage, live_pull)
                 elif networking:
                     network_runs(docker, env, mode)

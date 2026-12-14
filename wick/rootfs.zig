@@ -166,6 +166,7 @@ pub fn run(io: Io, nat: bool) !noreturn {
     const a = fixed.allocator();
     const settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
     if (settings.layers > 32) return error.TooManyLayers;
+    const group = try @import("cgroup.zig").prepare(settings.limits);
     const tree = if (settings.volume) |volume|
         try @import("volume_guest.zig").prepare(io, volume)
     else
@@ -195,6 +196,7 @@ pub fn run(io: Io, nat: bool) !noreturn {
         defer dir.close(io);
         try @import("volume_guest.zig").attach(io, fd, dir, volume);
     }
+    if (group) |fd| try @import("cgroup.zig").join(fd);
     return execute(a, settings);
 }
 

@@ -1,0 +1,100 @@
+// Linux 6.12.121 Documentation/admin-guide/cgroup-v2.rst, "Organizing
+// Processes", "Controlling Controllers", CPU, Memory and PID. The serial
+// image probe has one live workload. PID 1 owns the mount and reuses the
+// directory name only after reaping the service and its exec launcher.
+const std = @import("std");
+const linux = std.os.linux;
+const Limits = @import("Limits.zig");
+const root = "/wick-cgroup";
+const group = root ++ "/work";
+const control = root ++ "/cgroup.subtree_control";
+
+pub fn init() !void {
+    if (linux.mkdirat(linux.AT.FDCWD, root, 0o700) != 0) return error.CgroupRoot;
+    const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+    if (linux.mount("none", root, "cgroup2", flags, 0) != 0) return error.CgroupMount;
+}
+
+fn close(fd: i32) void {
+    if (linux.close(fd) != 0) std.process.exit(66);
+}
+
+fn open(path: [*:0]const u8) !i32 {
+    const flags = linux.O{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true };
+    const fd = linux.openat(linux.AT.FDCWD, path, flags, 0);
+    if (fd > std.math.maxInt(i32)) return error.CgroupOpen;
+    return @intCast(fd);
+}
+
+fn set(path: [*:0]const u8, comptime fmt: []const u8, args: anytype) !void {
+    const fd = try open(path);
+    defer close(fd);
+    var buffer: [32]u8 = undefined;
+    const value = try std.fmt.bufPrint(&buffer, fmt, args);
+    if (linux.write(fd, value.ptr, value.len) != value.len) return error.CgroupWrite;
+}
+
+// Open the membership file before chroot. Charge the workload after
+// staging so that tar buffers do not consume the application budget.
+pub fn prepare(limits: Limits) !?i32 {
+    try limits.validate();
+    if (!limits.enabled()) return null;
+    if (limits.pids != null) try set(control, "+pids", .{});
+    if (limits.memory_bytes != 0) try set(control, "+memory", .{});
+    if (limits.nano_cpus != 0) try set(control, "+cpu", .{});
+    if (linux.mkdirat(linux.AT.FDCWD, group, 0o700) != 0) return error.CgroupCreate;
+    if (limits.pids) |count| try set(group ++ "/pids.max", "{d}", .{count});
+    if (limits.memory_bytes != 0) {
+        try set(group ++ "/memory.max", "{d}", .{limits.memory_bytes});
+    }
+    if (limits.nano_cpus != 0) {
+        try set(group ++ "/cpu.max", "{d} {d}", .{ limits.quotaUs(), Limits.period_us });
+    }
+    return try open(group ++ "/cgroup.procs");
+}
+
+pub fn join(fd: i32) !void {
+    defer close(fd);
+    if (linux.write(fd, "0", 1) != 1) return error.CgroupJoin;
+}
+
+pub fn cleanup() !void {
+    const result = linux.unlinkat(linux.AT.FDCWD, group, linux.AT.REMOVEDIR);
+    if (result != 0 and linux.errno(result) != .NOENT) return error.CgroupBusy;
+}
+
+// Linux 6.12.121 include/uapi/linux/sched.h, struct clone_args version 2.
+// Migration via cgroup.procs can exceed pids.max. Fork directly into the
+// service group so the kernel accounts the child before it starts.
+pub fn forkExec() !i32 {
+    const flags = linux.O{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
+    const raw = linux.openat(linux.AT.FDCWD, group, flags, 0);
+    if (linux.errno(raw) == .NOENT) {
+        const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
+        if (pid > std.math.maxInt(i32)) return error.ForkFailed;
+        return @intCast(pid);
+    }
+    if (raw > std.math.maxInt(i32)) return error.CgroupOpen;
+    defer close(@intCast(raw));
+    const Args = extern struct {
+        flags: u64 = linux.CLONE.INTO_CGROUP,
+        pidfd: u64 = 0,
+        child_tid: u64 = 0,
+        parent_tid: u64 = 0,
+        exit_signal: u64 = @backingInt(linux.SIG.CHLD),
+        stack: u64 = 0,
+        stack_size: u64 = 0,
+        tls: u64 = 0,
+        set_tid: u64 = 0,
+        set_tid_size: u64 = 0,
+        cgroup: u64,
+    };
+    comptime {
+        std.debug.assert(@sizeOf(Args) == 88 and @offsetOf(Args, "cgroup") == 80);
+    }
+    const args = Args{ .cgroup = raw };
+    const pid = linux.syscall2(.clone3, @intFromPtr(&args), @sizeOf(Args));
+    if (linux.errno(pid) == .AGAIN) return error.ProcessLimit;
+    if (pid > std.math.maxInt(i32)) return error.CloneIntoGroup;
+    return @intCast(pid);
+}

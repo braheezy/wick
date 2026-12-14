@@ -278,6 +278,11 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
         const online = self.nat != null and image_run and !std.mem.eql(u8, net, "none");
+        const limits = @import("Limits.zig").parse(value.HostConfig) catch {
+            const message = "{\"message\":\"invalid or unsupported limits\"}";
+            return respond(fd, "400 Bad Request", message);
+        };
+        if (!image_run and limits.enabled()) return error.UnsupportedLimits;
         const binding = publish.parse(value.HostConfig, online) catch
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
         const named = if (image_run and self.volumes) try mounts.named(value.HostConfig) else null;
@@ -296,7 +301,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
             const dir = self.image_stage.?;
-            store.stageMounted(dir, value.Image, args, named) catch |err| {
+            store.stageMounted(dir, value.Image, args, named, limits) catch |err| {
                 if (err == error.FileNotFound)
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                 return err;
@@ -309,6 +314,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         if (!pending) try self.created(fd, next);
         self.execution = .{};
         self.detached = detached;
+        self.detached.limits = limits;
         if (named) |v| self.detached.setVolume(v);
         self.online = online;
         self.binding = binding;

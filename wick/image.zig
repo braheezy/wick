@@ -166,7 +166,7 @@ pub const Store = struct {
     };
 
     pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
-        return self.stageMounted(dir, name, cmd, null);
+        return self.stageMounted(dir, name, cmd, null, .{});
     }
 
     pub fn stageMounted(
@@ -175,6 +175,7 @@ pub const Store = struct {
         name: Str,
         cmd: []const Str,
         volume: ?@import("mount.zig").Named,
+        limits: launch.Limits,
     ) !void {
         var parts = std.mem.splitScalar(u8, name, ':');
         const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
@@ -201,7 +202,13 @@ pub const Store = struct {
             .permissions = .fromMode(0o600),
         });
         defer output.deinit(self.io);
-        var builder = launch.Builder{ .io = self.io, .file = output.file, .cmd = cmd, .volume = volume };
+        var builder = launch.Builder{
+            .io = self.io,
+            .file = output.file,
+            .cmd = cmd,
+            .volume = volume,
+            .limits = limits,
+        };
         try self.verify(Offline{}, manifest, arena, &builder);
         try output.link(self.io);
     }

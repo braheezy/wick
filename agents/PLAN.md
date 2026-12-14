@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost and execute commands inside it. Named volumes survive clean Wick restarts. Resource limits and isolation remain open. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
+**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost and execute commands inside it. Named volumes survive clean Wick restarts. Wick enforces CPU, memory and PID limits. Broader isolation and sustained operation remain open. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -44,7 +44,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Storage verified in the probe.** A detached writer saved data through exec on a [named volume](VOLUMES.md). After a clean Wick restart, two successive Alpine services served the saved bytes on the same localhost port. The CLI verified read-only mounts, inspection, in-use protection and deletion across restarts.
 
-Extend Wick to sustained service operation, image inspection, richer container inspection and logs, interactive exec and additional signals. Enforce namespace, capability, cgroup and seccomp policy. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
+**Resource limits verified in the probe.** [Cgroup v2 budgets](DETACHED.md#resource-limits) apply to foreground runs, detached services and exec children. The stock CLI verified CPU throttling, memory exhaustion, PID rejection and reuse after a failed launch. Two resource-limited Alpine services read the saved volume over HTTP after Wick restarted.
+
+Extend Wick to sustained service operation, image inspection, richer container inspection and logs, interactive exec and additional signals. Complete namespace and capability policy and enforce a seccomp profile. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 

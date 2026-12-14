@@ -26,6 +26,7 @@ Omit `-Dwick-nat=true` and use `--volumes` for the offline fixture or
 `--volumes-pull` for Alpine without the HTTP service. These run four Wick
 processes against the same disk. The service case adds a fifth process after
 the writer exits. Two successive services read the file over a read-only mount.
+Each service runs with 32 MiB of memory, half a CPU and a 12-task limit.
 Both the Mac HTTP client and guest wget via exec must receive the saved bytes.
 Checks also cover invalid disks, locking, in-use deletion, unsafe targets,
 volume recreation and cleanup. Alpine exercises deletion with a symlink
@@ -89,3 +90,9 @@ last write with `cmp`.
 The five-sample p95 is the maximum. This small overwrite includes process
 startup and guest sync. It cannot establish sustained throughput, power-loss
 durability or relative performance against Kiri.
+
+A ReleaseSafe repeat with the cgroup-enabled kernel measured 13.81 ms
+median and 14.67 ms p95 for exec, then 14.72 ms median and 15.30 ms p95
+for the synced write. The timed writer had no limits in either run. The
+subsequent HTTP services had explicit limits. These separate runs do not
+isolate the cause of the timing difference.

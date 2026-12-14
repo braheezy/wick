@@ -53,9 +53,8 @@ fn close(fd: i32) void {
     if (linux.close(fd) != 0) std.process.exit(53);
 }
 
-fn fork(pidfd: ?*i32) !i32 {
-    var flags: u32 = @backingInt(linux.SIG.CHLD);
-    if (pidfd != null) flags |= linux.CLONE.PIDFD;
+fn fork(pidfd: *i32) !i32 {
+    const flags = @as(u32, @backingInt(linux.SIG.CHLD)) | linux.CLONE.PIDFD;
     const pid = linux.syscall5(.clone, flags, 0, @intFromPtr(pidfd), 0, 0);
     if (pid > std.math.maxInt(i32)) return error.ForkFailed;
     return @intCast(pid);
@@ -65,7 +64,7 @@ fn enter(target: i32, run_id: u8, serial: u8) !u8 {
     const flags = linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWNET |
         linux.CLONE.NEWIPC | linux.CLONE.NEWUTS;
     if (linux.setns(target, flags) != 0) return error.JoinFailed;
-    const pid = try fork(null);
+    const pid = try @import("cgroup.zig").forkExec();
     if (pid == 0) {
         const io = std.Io.Threaded.global_single_threaded.io();
         try @import("rootfs.zig").execExisting(io, run_id, serial);

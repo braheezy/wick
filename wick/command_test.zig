@@ -8,6 +8,31 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "pressure")) {
+        const size = 48 * 1024 * 1024;
+        const memory = try std.heap.page_allocator.alloc(u8, size);
+        defer std.heap.page_allocator.free(memory);
+        for (0..size / 4096) |i| {
+            const byte: *volatile u8 = &memory[i * 4096];
+            byte.* = 1;
+        }
+        try std.Io.File.stdout().writeStreamingAll(io, "allocated\n");
+        return;
+    }
+    if (std.mem.eql(u8, arg, "cpu")) {
+        const start = try cpuNs();
+        for (0..10_000_000) |_| {
+            if (try cpuNs() - start >= 80 * std.time.ns_per_ms) return;
+        }
+        return error.MissingCpuTime;
+    }
+    if (std.mem.eql(u8, arg, "pids")) {
+        const linux = std.os.linux;
+        const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
+        if (pid == 0) std.process.exit(1);
+        if (linux.errno(pid) != .AGAIN) return error.ExpectedPidLimit;
+        return;
+    }
     if (std.mem.eql(u8, arg, "volume-write")) {
         try cwd.writeFile(io, .{ .sub_path = "/data/value", .data = "from-wick\n" });
         return;
@@ -61,4 +86,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     try std.Io.File.stdout().writeStreamingAll(io, arg);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");
+}
+
+// Linux 6.12.121 include/uapi/linux/time.h. Measure actual process CPU
+// time so throttled intervals cannot count toward the workload.
+fn cpuNs() !i64 {
+    const linux = std.os.linux;
+    var now: linux.timespec = undefined;
+    if (linux.clock_gettime(.PROCESS_CPUTIME_ID, &now) != 0) return error.ClockFailed;
+    return now.sec * std.time.ns_per_s + now.nsec;
 }

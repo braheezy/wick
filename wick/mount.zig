@@ -14,6 +14,18 @@ pub const Mount = struct {
 
 pub const HostConfig = struct {
     NetworkMode: []const u8,
+    Memory: i64 = 0,
+    MemorySwap: i64 = 0,
+    MemoryReservation: i64 = 0,
+    NanoCpus: i64 = 0,
+    CpuPeriod: i64 = 0,
+    CpuQuota: i64 = 0,
+    CpuShares: i64 = 0,
+    CpusetCpus: []const u8 = "",
+    CpusetMems: []const u8 = "",
+    PidsLimit: ?i64 = null,
+    CgroupParent: []const u8 = "",
+    OomKillDisable: ?bool = null,
     AutoRemove: bool = false,
     PortBindings: ?std.json.Value = null,
     PublishAllPorts: bool = false,

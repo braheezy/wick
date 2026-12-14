@@ -86,3 +86,56 @@ drained and overflow reports 125. Missing programs return 127. Closing
 Docker leaves the command running without replay. Stop can interrupt the
 command. The client sees the observed command status or 125 if the service
 exits before the command status arrives. The live check covers these cases.
+
+## Resource limits
+
+Use the [pinned kernel](KERNEL.md) with the three cgroup v2 controllers.
+The Wick image probe runs on one vCPU and 256 MiB of RAM. Example stock
+CLI invocation after setting `DOCKER_HOST` to Wick's private socket:
+
+```sh
+docker run -d --name svc --memory=32m --cpus=0.5 --pids-limit=12 alpine sleep 60
+docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.PidsLimit}}' svc
+docker exec svc true
+docker stop -t 0 svc
+docker rm svc
+```
+
+| Docker option | Supported positive values | Guest setting |
+| --- | --- | --- |
+| `--memory` | 6–128 MiB in 4 KiB increments | `memory.max` in bytes |
+| `--cpus` | 0.01–1 in 0.00001 increments | `cpu.max` with a 100,000 µs period |
+| `--pids-limit` | 1–4096 tasks including threads | `pids.max` |
+
+These ranges are Wick probe policy. Omission or zero leaves the corresponding
+controller unlimited within the VM. A PID limit of -1 also means unlimited.
+Use the three flags above. Custom CPU periods, quotas, shares, CPU sets,
+swap limits, memory reservations and cgroup parents are rejected.
+
+PID 1 mounts cgroup v2 outside the container root. Each limited workload gets
+a fresh group. The launcher joins after extraction and before dropping
+privileges. Staging memory and existing tmpfs image pages remain outside the
+workload budget. Exec uses Linux `clone3(CLONE_INTO_CGROUP)` so even the first
+task of an exec must fit. At a full PID limit, exec returns 126. The privileged
+launcher stays outside the group to reap the child. PID 1 removes the group
+before reporting exit, including after setup failures. The serial probe
+treats failed cleanup as a guest failure.
+
+Run these checks from the repository root with Docker CLI 29.10.2. Only
+the last needs registry access.
+
+```sh
+work=$(mktemp -d)
+for mode in --resources-run --resources-failure --resources --resources-pull
+do
+  zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseSafe -- \
+    zig-out/kernel/Image "$mode" || exit 1
+done
+```
+
+The foreground checks fault in 48 MiB with and without a 16 MiB limit
+and start a second container after a missing executable. The detached
+fixture checks CPU throttling, rejection of excess forks and execs, and
+service survival after an exec's memory exhaustion. Alpine repeats the
+memory and exec checks. The [volume service](VOLUMES.md) exercises budgets
+together with network publication, data persistence and clean restart.

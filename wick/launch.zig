@@ -8,7 +8,9 @@ pub const magic = "WICKIMG1";
 pub const path = "launch";
 pub const settings_max = 16384;
 pub const tar_max = 32 * 1024 * 1024;
+pub const Limits = @import("Limits.zig");
 pub const Settings = struct {
+    limits: Limits = .{},
     argv: []const Str,
     env: []const Str,
     cwd: Str,
@@ -24,6 +26,7 @@ pub const Defaults = struct {
 };
 
 pub const Builder = struct {
+    limits: Limits = .{},
     io: Io,
     file: Io.File,
     cmd: []const Str,
@@ -52,6 +55,7 @@ pub const Builder = struct {
             .env = env,
             .layers = layers,
             .volume = self.volume,
+            .limits = self.limits,
             .cwd = if (defaults.WorkingDir.len == 0) "/" else defaults.WorkingDir,
         };
         var buf: [settings_max]u8 = undefined;

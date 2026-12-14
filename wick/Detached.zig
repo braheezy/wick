@@ -6,6 +6,7 @@ const Server = @import("server.zig");
 const protocol = @import("protocol.zig");
 
 enabled: bool = false,
+limits: @import("Limits.zig") = .{},
 volume: [@import("mount.zig").name_max]u8 = undefined,
 volume_len: usize = 0,
 target: [256]u8 = undefined,
@@ -137,7 +138,12 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{ .Tty = false, .Image = self.image[0..self.image_len] },
-        .HostConfig = .{ .AutoRemove = server.automatic },
+        .HostConfig = .{
+            .AutoRemove = server.automatic,
+            .PidsLimit = self.limits.pids,
+            .Memory = self.limits.memory_bytes,
+            .NanoCpus = self.limits.nano_cpus,
+        },
         .NetworkSettings = .{ .Ports = @import("publish.zig").Ports{
             .binding = if (server.state == .running) server.binding else null,
         } },

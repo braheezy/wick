@@ -44,12 +44,19 @@ and the caller's responsibilities.
 
 ## Verification on Apple Silicon
 
-The 7,192,584-byte Image and expanded config matched across a candidate
+The 7,333,896-byte Image includes cgroup v2 memory, PID and CPU bandwidth
+controllers for [Wick resource limits](DETACHED.md#resource-limits). The Image
+and expanded config matched across two independent builds and the Zig lock
+check. A four-vCPU ReleaseSafe run with 256 MiB verified startup rollback,
+shutdown with pending disk I/O and persistence across two boots. Rebuild the
+kernel before running limited workloads with an older checkout's Image.
+
+The earlier 7,192,584-byte Image and expanded config matched across a candidate
 build, the Zig target and a forced recompile. The [restart measurements](EMBED.md)
 cover the complete VM lifecycle. The guest ran on one through four vCPUs.
 The block and VirtioFS probes also passed on the previous Ubuntu kernel.
 
-With the pinned kernel and Docker CLI 29.10.2, a ReleaseSafe live Alpine run
+With that earlier kernel and Docker CLI 29.10.2, a ReleaseSafe live Alpine run
 took 2.958 seconds including the registry pull and 76 ms warm. Both printed
 `hello from wisp` and exited zero. The offline fixture and `--disconnect`
 recovery check passed. Linux 6.12.121 resets Virtio devices on shutdown
