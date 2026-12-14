@@ -164,6 +164,24 @@ pub fn build(b: *std.Build) void {
         .dependOn(&download.step);
     check.dependOn(&pull.step);
     const xev = b.dependency("libxev", .{}).module("xev");
+    const workspace_bench = b.addExecutable(.{
+        .name = "wick-workspace-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wick/workspace_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "c", .module = bindings }},
+        }),
+    });
+    check.dependOn(&workspace_bench.step);
+    const measure_workspace = b.addSystemCommand(&.{ "python3", "-B" });
+    measure_workspace.addFileArg(b.path("wick/workspace_bench.py"));
+    measure_workspace.addArtifactArg(workspace_bench);
+    measure_workspace.stdio = .inherit;
+    b.step("workspace-bench", "Measure native discovery and WR01 processing at 100,000 files")
+        .dependOn(&measure_workspace.step);
+
     // The server imports the mount policy and its pure tests.
     const server_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("wick/server.zig"),

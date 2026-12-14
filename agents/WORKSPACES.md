@@ -195,6 +195,73 @@ next flush after a 10 ms sleep saw two callbacks each time. These are
 sampling points, not a bound on event latency. An empty flush cannot
 justify skipping reconciliation. Wick does not require a live stream.
 
+### Host benchmark at 100,000 files
+
+Run `zig build workspace-bench -Doptimize=ReleaseSafe` on Apple Silicon.
+The [driver](../wick/workspace_bench.py) creates disposable trees under
+`/private/tmp` with 96 × 48 and 1,000 × 100 distinct 1 KiB files. Each
+[Zig worker](../wick/workspace_bench.zig) uses the same metadata reader
+and WR01 codec as Wick, compiled for 101,000 entries. The runtime retains
+its 4,704-entry limit. This benchmark runs entirely on macOS. It excludes
+Docker, VM startup, transport, guest disk I/O and application execution.
+
+Every round checks a clean tree and then one changed file. Twenty rounds
+alternate in-place writes and atomic replacement with the prior mtime
+restored. Python independently constructs the sorted WR01 body and
+checks its digest against Zig after every edit. Zig requires exactly
+one changed file, verifies both generations, decodes and compares them,
+then checks the exact changed position. A final full walk rehashes every
+file and must agree with the independent digest.
+
+Two ReleaseSafe runs on the M3 Pro. Values are wall-clock milliseconds,
+median / nearest-rank p95. The smaller fixture uses fixed-width names so
+its manifest size differs slightly from the Docker fixture.
+
+| Operation | 4,608 files, run 2 | 100,000 files, run 1 | 100,000 files, run 2 |
+| --- | ---: | ---: | ---: |
+| Clean discovery | 4.19 / 5.52 | 111.92 / 114.50 | 110.35 / 121.71 |
+| Edit discovery | 4.25 / 5.34 | 111.93 / 113.39 | 110.01 / 120.34 |
+| Read, hash and patch one file | 0.020 / 0.028 | 0.033 / 0.045 | 0.031 / 0.040 |
+| Hash updated manifest | 0.07 / 0.08 | 1.60 / 1.64 | 1.59 / 1.63 |
+| Verify and decode both generations | 0.75 / 0.80 | 18.27 / 18.55 | 18.19 / 18.58 |
+| Compare indexes | 0.05 / 0.06 | 1.04 / 1.09 | 1.05 / 1.12 |
+| Manifest stages combined | 0.88 / 0.93 | 20.94 / 21.21 | 20.82 / 21.28 |
+| Edit total | 5.14 / 6.29 | 132.90 / 134.14 | 130.94 / 141.34 |
+
+Totals use the individual round times. The timed edit begins at directory
+inspection and ends at verified comparison. Saving the prior generation
+for the in-memory simulation is outside the timer. The large tree's first
+full walk took 1.64 s in both runs, followed by 26–28 ms to encode and hash
+and 8–9 ms to map slots. The writer had just populated the tree, so these
+are warm filesystem measurements.
+
+**Resource budget.** The larger WR01 generation was 4,407,036 bytes
+including its digest for ten-byte file paths. It would cross the staging
+boundary again after every changed generation. The metadata reader
+retained zero entry descriptors. The worker held the root and used at
+most one extra directory or file descriptor during incremental discovery.
+
+| Allocation at 101,000 entries | Bytes |
+| --- | ---: |
+| One Zig index | 5,656,008 |
+| Bulk metadata reader | 6,522,032 |
+| Worst-case WR01 body | 29,189,004 |
+| Benchmark state including three indexes and two body buffers | 108,532,096 |
+| Worker peak RSS from macOS getrusage | 110,772,224 |
+
+Both worker sizes reserve the same capacity. RSS excludes Python and
+does not predict the VM footprint. Extending the current fixed arrays
+would budget roughly 75 MiB on the host and 70 MiB of guest apply scratch
+before file storage. The guest uses 4 KiB pages. One page per 1 KiB file
+alone would take about 391 MiB, beyond both the 48 MiB tmpfs and the
+256 MiB test VM. A disk-backed replica is needed for the large guest test.
+
+**Decision.** Whole-tree discovery accounts for about 84% of the measured
+edit time. Even perfect discovery leaves full-manifest processing above
+the 5 ms target. Test directory-level indexes and changed-record transfers
+with a verified full rebuild on lost history before raising runtime limits.
+Keep the full walk as the correctness reference.
+
 ### Recovery and idle behavior
 
 The [pair probe](../wick/replica_test.py) replaced only the disposable
@@ -410,7 +477,7 @@ the barrier, idle CPU and initial scan time. Target warm medians within
 
 ### Gates for expanding scope
 
-- Scale from 4,608 to 100,000 files. Compare bounded directory
+- Extend the host-only 100,000-file test to guest execution. Compare bounded directory
   observation, batched scans and recursive events with verified fallback.
   Measure checkouts, package installs, dropped notifications, descriptor
   use and cold versus warm restart. Cache reuse needs a persistent,

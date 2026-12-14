@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage B in progress.** [Batched metadata discovery](WORKSPACES.md#batched-directory-metadata) cut the 4,608-file verified edit median from 121.64 ms to 9.30–11.00 ms with no retained entry watches. It remains opt-in. Recursive notifications arrived too late to establish freshness on their own. Next measure discovery separately from full-manifest processing at 100,000 files and budget the index and transfer format before raising the runtime cap. Versioned ext4 replicas and restart recovery remain open. Keep ordinary live binds on VirtioFS and Compose deferred.
+**Storage B in progress.** The [100,000-file host benchmark](WORKSPACES.md#host-benchmark-at-100000-files) measured 110–112 ms to discover one edit and another 21 ms for full-manifest processing before transport. Keep the runtime limit at 4,704 entries. Next measure a bounded incremental index and changed-record transfers against full reconciliation, with explicit recovery for lost history. Use disk-backed replicas for the large guest test. Versioned ext4 restart recovery remains open. Keep ordinary live binds on VirtioFS and Compose deferred.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"

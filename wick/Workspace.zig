@@ -5,9 +5,9 @@ const std = @import("std");
 const Io = std.Io;
 const c = std.c;
 const sdk = @import("c");
-const Bulk = @import("WorkspaceBulk.zig");
+const Bulk = @import("WorkspaceBulk.zig").For(wire.max_entries);
 const wire = @import("replica.zig");
-const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
+pub const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 
 pub const watch_default = 384;

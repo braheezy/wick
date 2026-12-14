@@ -1,7 +1,6 @@
 // macOS 27.2 SDK sys/attr.h, sys/vnode.h and getattrlistbulk(2).
 // The owner holds only one directory open during each membership check.
 // No path from an attribute record authorizes a file open.
-const Bulk = @This();
 const std = @import("std");
 const sdk = @import("c");
 const c = std.c;
@@ -11,7 +10,6 @@ const common = sdk.ATTR_CMN_RETURNED_ATTRS | sdk.ATTR_CMN_ERROR | sdk.ATTR_CMN_N
     sdk.ATTR_CMN_DEVID | sdk.ATTR_CMN_OBJTYPE | sdk.ATTR_CMN_MODTIME |
     sdk.ATTR_CMN_CHGTIME | sdk.ATTR_CMN_FILEID;
 const file = sdk.ATTR_FILE_LINKCOUNT | sdk.ATTR_FILE_DATALENGTH;
-const Bits = std.StaticBitSet(wire.max_entries);
 const Stamp = struct {
     device: i32,
     inode: u64,
@@ -29,21 +27,6 @@ const Stamp = struct {
         };
     }
 };
-
-stamps: [wire.max_entries]Stamp,
-slots: [wire.max_entries]usize,
-seen: Bits,
-changed: Bits,
-buffer: [32768]u8 align(8),
-
-pub fn record(self: *Bulk, slot: usize, stat: c.Stat) void {
-    self.stamps[slot] = Stamp.from(stat);
-}
-
-pub fn matches(self: *const Bulk, slot: usize, stat: c.Stat) bool {
-    return stat.nlink == 1 and c.S.ISREG(stat.mode) and
-        std.meta.eql(self.stamps[slot], Stamp.from(stat));
-}
 
 const Record = struct {
     length: usize,
@@ -96,60 +79,81 @@ fn decode(bytes: []const u8) !Record {
     return .{ .length = length, .name = name, .stamp = stamp };
 }
 
-fn directory(self: *Bulk, index: *const wire.Index, fd: c_int, prefix: []const u8) !void {
-    var attrs = sdk.struct_attrlist{
-        .bitmapcount = sdk.ATTR_BIT_MAP_COUNT,
-        .commonattr = common,
-        .fileattr = file,
-    };
-    for (0..index.count + 1) |_| {
-        const n = sdk.getattrlistbulk(fd, &attrs, &self.buffer, self.buffer.len, sdk.FSOPT_PACK_INVAL_ATTRS);
-        if (n == 0) return;
-        if (n < 0 or n > self.buffer.len / 88) return error.Enumeration;
-        var offset: usize = 0;
-        for (0..@intCast(n)) |_| {
-            const item = try decode(self.buffer[offset..]);
-            offset += item.length;
-            var buf: [255]u8 = undefined;
-            const path = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
-                prefix, if (prefix.len == 0) "" else "/", item.name,
-            });
-            const pos = index.position(path) orelse return error.Membership;
-            if (self.seen.isSet(pos)) return error.Membership;
-            self.seen.set(pos);
-            if ((index.entries[pos].digest == null) != (item.stamp == null))
-                return error.Membership;
-            if (item.stamp) |stamp| {
-                const slot = self.slots[pos];
-                if (!std.meta.eql(stamp, self.stamps[slot])) self.changed.set(slot);
-            }
-        }
-    }
-    return error.Enumeration;
-}
+pub fn For(comptime capacity: usize) type {
+    return struct {
+        const Bulk = @This();
+        const Bits = std.StaticBitSet(capacity);
+        stamps: [capacity]Stamp,
+        slots: [capacity]usize,
+        seen: Bits,
+        changed: Bits,
+        buffer: [32768]u8 align(8),
 
-pub fn inspect(self: *Bulk, index: *const wire.Index, root: c_int, confined: u32) !void {
-    self.seen = .empty;
-    self.changed = .empty;
-    // A fresh open gives each scan an independent directory cursor.
-    const flags: c.O = @bitCast(confined | sdk.O_DIRECTORY);
-    {
-        const fd = c.openat(root, ".", flags);
-        if (fd < 0) return error.OpenRoot;
-        defer std.debug.assert(c.close(fd) == 0);
-        try self.directory(index, fd, "");
-    }
-    for (index.items(), 0..) |entry, pos| {
-        if (entry.digest != null) continue;
-        if (!self.seen.isSet(pos)) return error.Membership;
-        var buf: [256]u8 = undefined;
-        const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{entry.path}, 0);
-        const fd = c.openat(root, path.ptr, flags);
-        if (fd < 0) return error.OpenDirectory;
-        defer std.debug.assert(c.close(fd) == 0);
-        try self.directory(index, fd, entry.path);
-    }
-    if (self.seen.count() != index.count) return error.Membership;
+        pub fn record(self: *Bulk, slot: usize, stat: c.Stat) void {
+            self.stamps[slot] = Stamp.from(stat);
+        }
+
+        pub fn matches(self: *const Bulk, slot: usize, stat: c.Stat) bool {
+            return stat.nlink == 1 and c.S.ISREG(stat.mode) and
+                std.meta.eql(self.stamps[slot], Stamp.from(stat));
+        }
+
+        fn directory(self: *Bulk, index: *const wire.IndexFor(capacity), fd: c_int, prefix: []const u8) !void {
+            var attrs = sdk.struct_attrlist{
+                .bitmapcount = sdk.ATTR_BIT_MAP_COUNT,
+                .commonattr = common,
+                .fileattr = file,
+            };
+            for (0..index.count + 1) |_| {
+                const n = sdk.getattrlistbulk(fd, &attrs, &self.buffer, self.buffer.len, sdk.FSOPT_PACK_INVAL_ATTRS);
+                if (n == 0) return;
+                if (n < 0 or n > self.buffer.len / 88) return error.Enumeration;
+                var offset: usize = 0;
+                for (0..@intCast(n)) |_| {
+                    const item = try decode(self.buffer[offset..]);
+                    offset += item.length;
+                    var buf: [255]u8 = undefined;
+                    const path = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
+                        prefix, if (prefix.len == 0) "" else "/", item.name,
+                    });
+                    const pos = index.position(path) orelse return error.Membership;
+                    if (self.seen.isSet(pos)) return error.Membership;
+                    self.seen.set(pos);
+                    if ((index.entries[pos].digest == null) != (item.stamp == null))
+                        return error.Membership;
+                    if (item.stamp) |stamp| {
+                        const slot = self.slots[pos];
+                        if (!std.meta.eql(stamp, self.stamps[slot])) self.changed.set(slot);
+                    }
+                }
+            }
+            return error.Enumeration;
+        }
+
+        pub fn inspect(self: *Bulk, index: *const wire.IndexFor(capacity), root: c_int, confined: u32) !void {
+            self.seen = .empty;
+            self.changed = .empty;
+            // A fresh open gives each scan an independent directory cursor.
+            const flags: c.O = @bitCast(confined | sdk.O_DIRECTORY);
+            {
+                const fd = c.openat(root, ".", flags);
+                if (fd < 0) return error.OpenRoot;
+                defer std.debug.assert(c.close(fd) == 0);
+                try self.directory(index, fd, "");
+            }
+            for (index.items(), 0..) |entry, pos| {
+                if (entry.digest != null) continue;
+                if (!self.seen.isSet(pos)) return error.Membership;
+                var buf: [256]u8 = undefined;
+                const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{entry.path}, 0);
+                const fd = c.openat(root, path.ptr, flags);
+                if (fd < 0) return error.OpenDirectory;
+                defer std.debug.assert(c.close(fd) == 0);
+                try self.directory(index, fd, entry.path);
+            }
+            if (self.seen.count() != index.count) return error.Membership;
+        }
+    };
 }
 
 test "arm64 packed file attributes reject invalid bounds, links and incomplete results" {

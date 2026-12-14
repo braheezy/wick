@@ -9,7 +9,11 @@ pub const depth_max = 16;
 pub const file_max = 4 * 1024 * 1024;
 pub const total_max = 16 * 1024 * 1024;
 pub const Digest = [32]u8;
-pub const manifest_max = magic.len + max_entries * (2 + 255 + 32);
+pub const manifest_max = manifestMax(max_entries);
+
+pub fn manifestMax(comptime capacity: usize) usize {
+    return magic.len + capacity * (2 + 255 + @sizeOf(Digest));
+}
 
 pub fn hash(data: []const u8) Digest {
     var result: Digest = undefined;
@@ -37,69 +41,82 @@ pub const Entry = struct {
     }
 };
 
-pub const Index = struct {
-    entries: [max_entries]Entry = undefined,
-    count: usize = 0,
+pub const Index = IndexFor(max_entries);
 
-    pub fn items(self: *const Index) []const Entry {
-        return self.entries[0..self.count];
-    }
+pub fn IndexFor(comptime capacity: usize) type {
+    return struct {
+        entries: [capacity]Entry = undefined,
+        count: usize = 0,
 
-    pub fn find(self: *const Index, path: []const u8) ?Entry {
-        const slot = self.position(path) orelse return null;
-        return self.entries[slot];
-    }
+        pub fn items(self: *const @This()) []const Entry {
+            return self.entries[0..self.count];
+        }
 
-    pub fn position(self: *const Index, path: []const u8) ?usize {
-        var low: usize = 0;
-        var high = self.count;
-        while (low < high) {
-            const mid = low + (high - low) / 2;
-            const item = self.entries[mid];
-            switch (std.mem.order(u8, path, item.path)) {
-                .eq => return mid,
-                .lt => high = mid,
-                .gt => low = mid + 1,
+        pub fn find(self: *const @This(), path: []const u8) ?Entry {
+            const slot = self.position(path) orelse return null;
+            return self.entries[slot];
+        }
+
+        pub fn position(self: *const @This(), path: []const u8) ?usize {
+            var low: usize = 0;
+            var high = self.count;
+            while (low < high) {
+                const mid = low + (high - low) / 2;
+                const item = self.entries[mid];
+                switch (std.mem.order(u8, path, item.path)) {
+                    .eq => return mid,
+                    .lt => high = mid,
+                    .gt => low = mid + 1,
+                }
+            }
+            return null;
+        }
+
+        pub fn add(self: *@This(), entry: Entry) !void {
+            if (self.count == capacity) return error.WorkspaceFull;
+            try validate(entry.path);
+            if (self.count != 0 and !Entry.less({}, self.entries[self.count - 1], entry))
+                return error.Unsorted;
+            if (std.fs.path.dirname(entry.path)) |parent| {
+                const directory = self.find(parent) orelse return error.MissingParent;
+                if (directory.digest != null) return error.MissingParent;
+            }
+            self.entries[self.count] = entry;
+            self.count += 1;
+        }
+
+        pub fn decode(self: *@This(), bytes: []const u8) !void {
+            self.count = 0;
+            if (!std.mem.startsWith(u8, bytes, magic)) return error.BadManifest;
+            var rest = bytes[magic.len..];
+            while (rest.len != 0) {
+                if (rest.len < 2 or rest[1] > 1) return error.BadManifest;
+                const end = 2 + @as(usize, rest[0]);
+                const file = rest[1] == 1;
+                const next = end + @as(usize, if (file) 32 else 0);
+                if (rest.len < next) return error.BadManifest;
+                try self.add(.{
+                    .path = rest[2..end],
+                    .digest = if (file) rest[end..][0..32].* else null,
+                });
+                rest = rest[next..];
             }
         }
-        return null;
-    }
-
-    pub fn add(self: *Index, entry: Entry) !void {
-        if (self.count == max_entries) return error.WorkspaceFull;
-        try validate(entry.path);
-        if (self.count != 0 and !Entry.less({}, self.entries[self.count - 1], entry))
-            return error.Unsorted;
-        if (std.fs.path.dirname(entry.path)) |parent| {
-            const directory = self.find(parent) orelse return error.MissingParent;
-            if (directory.digest != null) return error.MissingParent;
-        }
-        self.entries[self.count] = entry;
-        self.count += 1;
-    }
-
-    pub fn decode(self: *Index, bytes: []const u8) !void {
-        self.count = 0;
-        if (!std.mem.startsWith(u8, bytes, magic)) return error.BadManifest;
-        var rest = bytes[magic.len..];
-        while (rest.len != 0) {
-            if (rest.len < 2 or rest[1] > 1) return error.BadManifest;
-            const end = 2 + @as(usize, rest[0]);
-            const file = rest[1] == 1;
-            const next = end + @as(usize, if (file) 32 else 0);
-            if (rest.len < next) return error.BadManifest;
-            try self.add(.{
-                .path = rest[2..end],
-                .digest = if (file) rest[end..][0..32].* else null,
-            });
-            rest = rest[next..];
-        }
-    }
-};
+    };
+}
 
 pub const Offsets = [max_entries]usize;
 
 pub fn encode(index: *Index, buf: *[manifest_max]u8, offsets: *Offsets) ![]const u8 {
+    return encodeFor(max_entries, index, buf, offsets);
+}
+
+pub fn encodeFor(
+    comptime capacity: usize,
+    index: *IndexFor(capacity),
+    buf: *[manifestMax(capacity)]u8,
+    offsets: *[capacity]usize,
+) ![]const u8 {
     // Validate against the already sorted prefix in place. Avoid a second
     // large index on the preparation worker's stack.
     const entries = index.entries[0..index.count];
@@ -143,14 +160,22 @@ test "workspace v1 fixture requires sorted confined paths with explicit parents"
 
 // Bit positions in remove refer to the prior index. Keep refers to the
 // incoming index. Replacements of regular files use atomic rename.
-pub const Delta = struct {
-    remove: std.StaticBitSet(max_entries) = .empty,
-    keep: std.StaticBitSet(max_entries) = .empty,
-};
+pub const Delta = DeltaFor(max_entries);
+
+pub fn DeltaFor(comptime capacity: usize) type {
+    return struct {
+        remove: std.StaticBitSet(capacity) = .empty,
+        keep: std.StaticBitSet(capacity) = .empty,
+    };
+}
 
 pub fn diff(old: []const Entry, next: []const Entry) Delta {
-    std.debug.assert(old.len <= max_entries and next.len <= max_entries);
-    var delta = Delta{};
+    return diffFor(max_entries, old, next);
+}
+
+pub fn diffFor(comptime capacity: usize, old: []const Entry, next: []const Entry) DeltaFor(capacity) {
+    std.debug.assert(old.len <= capacity and next.len <= capacity);
+    var delta = DeltaFor(capacity){};
     var j: usize = 0;
     for (old, 0..) |prior, i| {
         while (j < next.len and Entry.less({}, next[j], prior)) j += 1;
@@ -188,4 +213,21 @@ test "sorted diff preserves unchanged files and distinguishes replacements from 
     try t.expect(result.keep.isSet(4));
     try t.expectEqual(old.len, diff(&old, &.{}).remove.count());
     try t.expectEqual(0, diff(&.{}, &next).keep.count());
+}
+
+test "capacity-specific WR01 codec enforces the receiving index limit" {
+    const t = std.testing;
+    var sender = IndexFor(2){};
+    try sender.add(.{ .path = "a", .digest = null });
+    try sender.add(.{ .path = "a/f", .digest = hash("file") });
+    var offsets: [2]usize = undefined;
+    var bytes: [manifestMax(2)]u8 = undefined;
+    const message = try encodeFor(2, &sender, &bytes, &offsets);
+    var small = IndexFor(1){};
+    try t.expectError(error.WorkspaceFull, small.decode(message));
+    var receiver = IndexFor(2){};
+    try receiver.decode(message);
+    const delta = diffFor(2, sender.items(), receiver.items());
+    try t.expectEqual(2, delta.keep.count());
+    try t.expectEqual(0, delta.remove.count());
 }
