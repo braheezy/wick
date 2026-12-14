@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage B in progress.** The [100,000-file host benchmark](WORKSPACES.md#host-benchmark-at-100000-files) measured 110–112 ms to discover one edit and another 21 ms for full-manifest processing before transport. Keep the runtime limit at 4,704 entries. Next measure a bounded incremental index and changed-record transfers against full reconciliation, with explicit recovery for lost history. Use disk-backed replicas for the large guest test. Versioned ext4 restart recovery remains open. Keep ordinary live binds on VirtioFS and Compose deferred.
+**Storage B verified for the opt-in disk workspace.** The [ext4 probe](WORKSPACES.md#persistent-disk-workspaces) mounted 100,000 files in Linux, recovered after forced VM loss and copied only the missing 1 KiB file. Single-edit latency remains well above target. Next address Storage C with bounded background reconciliation, loss detection and save-to-observation measurements. Preserve explicit command barriers, read-only replicas and ordinary live VirtioFS binds. Keep Compose deferred.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"

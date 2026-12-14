@@ -135,7 +135,7 @@ pub fn validName(name: []const u8) bool {
     return true;
 }
 
-pub const Source = enum { volume, live, replica };
+pub const Source = enum { volume, live, replica, disk };
 
 pub const Named = struct {
     name: []const u8,
@@ -147,7 +147,7 @@ pub const Named = struct {
     pub fn validate(self: Named) !void {
         if (self.source != .volume and !std.mem.eql(u8, self.name, "project"))
             return error.InvalidProject;
-        if (self.source == .replica and !self.read_only) return error.ReadOnlyProject;
+        if ((self.source == .replica or self.source == .disk) and !self.read_only) return error.ReadOnlyProject;
         if (!validName(self.name)) return error.InvalidVolumeName;
         if (self.target.len < 2 or self.target.len > 256 or self.target[0] != '/')
             return error.InvalidVolumeTarget;
@@ -166,6 +166,7 @@ pub const Project = struct {
     path: []const u8,
     writable: bool,
     replica: bool = false,
+    persistent: bool = false,
     access: *std.atomic.Value(u8),
 };
 
@@ -225,7 +226,8 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
         if (!std.mem.eql(u8, allowed.path, result.name)) return error.NoExport;
         if (!result.read_only and !allowed.writable) return error.ReadOnlyProject;
         // Host paths stay out of the guest launch record.
-        if (allowed.replica) result.source = .replica;
+        if (allowed.persistent and (!volumes or !allowed.replica)) return error.UnsupportedMount;
+        if (allowed.replica) result.source = if (allowed.persistent) .disk else .replica;
         result.name = "project";
         result.no_copy = true;
     } else if (!volumes) return error.UnsupportedMount;
@@ -286,11 +288,16 @@ test "project mounts require exact authority and keep host paths out of launch s
     var replica = allowed;
     replica.replica = true;
     try t.expectEqual(Source.replica, (try imageMount(host, replica, true)).?.source);
+    var persistent = replica;
+    persistent.persistent = true;
+    try t.expectError(error.UnsupportedMount, imageMount(host, persistent, false));
+    try t.expectEqual(Source.disk, (try imageMount(host, persistent, true)).?.source);
     try t.expectEqualStrings("/workspace", selected.target);
     try t.expectError(error.UnsupportedMount, imageMount(host, null, true));
     host.Binds = &.{"/work:/workspace"};
     try t.expectError(error.ReadOnlyProject, imageMount(host, allowed, true));
     try t.expectError(error.ReadOnlyProject, imageMount(host, replica, true));
+    try t.expectError(error.ReadOnlyProject, imageMount(host, persistent, true));
     for ([_][]const u8{ "/work2:/workspace:ro", "/work/../work:/workspace:ro", "/work/sub:/workspace:ro" }) |bind| {
         host.Binds = &.{bind};
         try t.expectError(error.NoExport, imageMount(host, allowed, true));

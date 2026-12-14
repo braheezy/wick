@@ -1346,6 +1346,7 @@ test {
 test {
     _ = @import("workspace_probe.zig");
     _ = @import("replica.zig");
+    _ = @import("disk_wire.zig");
     _ = Workspace;
     _ = @import("rootfs.zig");
     _ = @import("isolation.zig");

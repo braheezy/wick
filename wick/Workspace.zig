@@ -6,6 +6,7 @@ const Io = std.Io;
 const c = std.c;
 const sdk = @import("c");
 const Bulk = @import("WorkspaceBulk.zig").For(wire.max_entries);
+const Disk = @import("DiskWorkspace.zig");
 const wire = @import("replica.zig");
 pub const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
@@ -24,6 +25,8 @@ watch_budget: usize = watch_default,
 watched: [watch_limit]c_int = undefined,
 scan_only: bool = false,
 use_bulk: bool = false,
+persistent: bool = false,
+disk: ?*Disk = null,
 bulk: ?*Bulk = null,
 bulk_passes: usize = 0,
 bulk_reads: usize = 0,
@@ -63,6 +66,8 @@ pub fn deinit(self: *Workspace) void {
     self.reset();
     if (self.scan) |scan| std.heap.page_allocator.destroy(scan);
     self.scan = null;
+    if (self.disk) |disk| std.heap.page_allocator.destroy(disk);
+    self.disk = null;
     if (self.bulk) |bulk| std.heap.page_allocator.destroy(bulk);
     self.bulk = null;
     if (self.use_bulk and !@import("builtin").is_test) {
@@ -234,7 +239,7 @@ fn refresh(self: *Workspace, scan: *Scan) !bool {
 // The event loop consumes one bounded event batch. Keep it latched until a
 // worker has published a stable scan, even if spawning that worker fails.
 pub fn needsScan(self: *Workspace) !bool {
-    if (self.stale) return true;
+    if (self.persistent or self.stale) return true;
     self.stale = try self.dirty();
     return self.stale;
 }
@@ -307,6 +312,13 @@ fn stable(self: *Workspace, scan: *Scan, attempt: usize) !?[]const u8 {
 }
 
 pub fn publish(self: *Workspace) !void {
+    if (self.persistent) {
+        if (self.disk == null) {
+            self.disk = try std.heap.page_allocator.create(Disk);
+            self.disk.?.valid = false;
+        }
+        return self.disk.?.publish(self);
+    }
     if (self.watch_budget > watch_limit) return error.InvalidWatchBudget;
     errdefer self.reset();
     if (!try self.needsScan()) return;
@@ -506,4 +518,51 @@ test "bulk discovery drains multiple attribute buffers and matches a full rehash
     workspace.reset();
     try workspace.publish();
     try t.expectEqual(incremental, workspace.last_digest);
+}
+
+test "disk workspace bounds deltas and restores a full generation after rejected input" {
+    const disk_wire = @import("disk_wire.zig");
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    var ws = Workspace{
+        .io = t.io,
+        .root = source.dir.handle,
+        .stage = stage.dir,
+        .persistent = true,
+    };
+    defer ws.deinit();
+    var path: [16]u8 = undefined;
+    var buffer: [32768]u8 = undefined;
+    var previous: wire.Digest = @splat(0);
+    for ([_]usize{ 65, 64, 65 }, 0..) |count, turn| {
+        for (0..count) |i| {
+            const leaf = try std.fmt.bufPrint(&path, "item-{d}", .{i});
+            try source.dir.writeFile(t.io, .{ .sub_path = leaf, .data = "abc"[turn..] });
+        }
+        try ws.publish();
+        const staged = try stage.dir.readFile(t.io, wire.name, &buffer);
+        const size = try disk_wire.headerSize(staged);
+        const batch = try disk_wire.decode(staged[0..size]);
+        try t.expectEqual(previous, batch.base);
+        try t.expectEqual(wire.hash(staged[size..]), batch.target);
+        try t.expectEqual(if (turn == 1) @as(usize, 64) else 0, batch.count);
+        for (batch.changes[0..batch.count], 0..) |item, i| {
+            const offset = batch.offsets[i];
+            try t.expectEqual(item.digest.?, staged[size + offset ..][0..32].*);
+        }
+        previous = batch.target;
+    }
+    try source.dir.symLink(t.io, "../outside", "escape", .{});
+    try t.expectError(error.UnsupportedEntry, ws.publish());
+    try t.expectEqual(previous, ws.last_digest);
+    try source.dir.deleteFile(t.io, "escape");
+    try source.dir.deleteFile(t.io, "item-0");
+    try ws.publish();
+    const staged = try stage.dir.readFile(t.io, wire.name, &buffer);
+    const batch = try disk_wire.decode(staged[0..try disk_wire.headerSize(staged)]);
+    try t.expectEqual(0, batch.count);
+    try t.expect(!std.mem.eql(u8, &previous, &batch.target));
 }

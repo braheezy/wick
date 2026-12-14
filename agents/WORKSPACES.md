@@ -2,7 +2,8 @@
 
 ## Native read-only workspaces
 
-Storage milestone A now has an opt-in runtime path in Zig. Start with an
+Wick offers disposable tmpfs and [persistent ext4](#persistent-disk-workspaces)
+replicas. Both are explicit, read-only and host-authoritative. For tmpfs start with an
 empty stage, an image store and a separate disposable source directory.
 
 ```sh
@@ -52,7 +53,7 @@ apply prevents command execution. An invalidated marker forces a rebuild
 on the next refresh. The guest commits locally before exec. Docker start
 can already have returned, so callers must still check exit status.
 
-Limits are 4,704 entries including directories, depth 16, 255 relative path bytes, 4 MiB per file,
+The tmpfs limits are 4,704 entries including directories, depth 16, 255 relative path bytes, 4 MiB per file,
 16 MiB combined data and a 48 MiB tmpfs per mounted replica. Budget
 exhaustion fails closed. Crossing the watch budget or hitting the process
 descriptor limit while opening an entry releases the partial watch set.
@@ -65,7 +66,7 @@ Links and special files are unsupported. Ownership and permissions are
 synthetic. No background sync, guest writeback or persistence. Already
 running readers can observe intermediate changes across files.
 
-### Native measurements
+### Native tmpfs measurements
 
 M3 Pro, one vCPU, 256 MiB, ReleaseSafe and the Alpine digest from
 [BENCHMARKS.md](BENCHMARKS.md). Milliseconds, median / p95 including
@@ -201,7 +202,7 @@ Run `zig build workspace-bench -Doptimize=ReleaseSafe` on Apple Silicon.
 The [driver](../wick/workspace_bench.py) creates disposable trees under
 `/private/tmp` with 96 × 48 and 1,000 × 100 distinct 1 KiB files. Each
 [Zig worker](../wick/workspace_bench.zig) uses the same metadata reader
-and WR01 codec as Wick, compiled for 101,000 entries. The runtime retains
+and WR01 codec as Wick, compiled for 101,000 entries. The tmpfs runtime retains
 its 4,704-entry limit. This benchmark runs entirely on macOS. It excludes
 Docker, VM startup, transport, guest disk I/O and application execution.
 
@@ -275,7 +276,7 @@ that the rejected command had no side effect.
 In a second run within the same VM, PID 1 exited on sentinel deletion
 during a 12 MiB refresh. The exec failed and a fresh container matched
 the host. The probe then verified an edit at 512 entries. This exercises disposable
-tmpfs recovery. Persistent ext4 restart and power loss remain untested.
+tmpfs recovery. The [disk test](#persistent-disk-workspaces) also covers forced VM loss.
 
 The idle probe samples cumulative host VM process CPU time with macOS
 `ps` over separate ten-second windows after one second to settle. It
@@ -285,6 +286,123 @@ The staged manifest stayed unchanged until the next exec, which saw the
 edit. Both runs showed 0.00 CPU seconds in each window at 0.01-second
 display resolution. This measures command-boundary sync only. Continuous
 watcher delivery will need its own idle measurements.
+
+## Persistent disk workspaces
+
+Storage B adds `workspace-disk` to `serve` and `pair`. Use a trusted,
+private disk dedicated to Wick. It can also contain Wick named volumes.
+One authorized project at a time owns `/image/cache/wick-replica-v1`,
+a sibling of `wick-volumes` on the same locked ext4 disk. Selecting
+another project replaces the cached tree on the next successful start.
+The disk retains source data. Protect it like the host checkout.
+
+### Run the disk probes
+
+The [test driver](../wick/disk_test.py) needs the ARM64 kernel, Docker CLI,
+registry access, Git, npm, Python and e2fsprogs. These commands create a
+fresh seed, then run each probe on its own disposable copy.
+
+```sh
+work=$(mktemp -d /private/tmp/wick-disk.XXXXXXXX)
+mkdir "$work/stage" "$work/src" "$work/store"
+mke2fs -t ext4 -b 4096 -N 145000 -E lazy_itable_init=0,lazy_journal_init=0 \
+  "$work/seed.ext4" 196608
+for mode in --workspace-disk --workspace-disk-large; do
+  zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+    -Dwick-volumes=true -Doptimize=ReleaseSafe -- \
+    zig-out/kernel/Image "$mode" "$work/seed.ext4"
+done
+```
+
+For a manual session, keep the working disk across boots. Use the same
+Docker client commands as for tmpfs above. Stop and remove the service
+before terminating Wick for a clean shutdown.
+
+```sh
+cp "$work/seed.ext4" "$work/data.ext4"
+echo example >"$work/src/input"
+echo "$work/src"
+zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Dwick-volumes=true -Doptimize=ReleaseSafe -- zig-out/kernel/Image pair \
+  "volumes=$work/data.ext4" workspace-disk "workspace-ro=$work/src" "store=$work/store"
+```
+
+### Publication and recovery
+
+The [host index](../wick/DiskWorkspace.zig) uses the same confined opens
+and [batched metadata checks](#batched-directory-metadata) as the host
+probe. It scans the namespace at every command boundary, retains no
+entry watches and rehashes changed files. It needs a full rebuild on
+membership changes or a failed incremental inspection. Paths are limited
+to 255 bytes and 16 components. Caps are 101,000 entries including
+directories, 128 MiB of file contents, 4 MiB per file and an 8 MiB WR01
+body. Whichever limit comes first applies. Links and special files are
+rejected. The bulk metadata assumptions and quiescent writer requirement
+apply here as well.
+
+The [WD01 header](../wick/disk_wire.zig) carries the base and target
+hashes and up to 64 ordered file replacements with WR01 digest offsets.
+The coordinator atomically publishes the header followed by the complete
+WR01 fallback body. A warm guest with the matching base can read only
+the header plus changed source files. The host still hashes and stages
+the entire updated manifest locally. A ten-byte path needs a 151-byte
+header for one replacement. This is a logical read size, excluding
+filesystem framing and read-ahead.
+
+The [guest](../wick/disk_guest.zig) exposes only a read-only clone of the
+tree. It removes and syncs the old ready marker before mutation. It
+checks changed file hashes before rename and verifies the path and record
+kind before patching each index offset. It commits the filesystem before
+publishing and syncing a new marker. On every container start, missing
+marker, base mismatch or full update, it hashes the cached index against
+the desired generation, reads the recovery body when necessary and
+rehashes the actual disk tree. The sorted comparison removes obsolete
+children first and fetches only missing or changed files. A failed
+refresh blocks the command. Already-running readers can see intermediate
+file changes. There is no background propagation or guest writeback.
+
+### Guest results
+
+ReleaseSafe, M3 Pro, one ARM64 Linux 6.12.121-wisp vCPU, Docker CLI
+29.10.2, Alpine, 768 MiB ext4 seed, 1 KiB files and 96 or 1,000 source
+directories. Readiness covers Docker run through the first successful
+filesystem check in an already booted VM with the image available.
+Four single-file edits alternate in-place writes and atomic saves,
+restoring mtime. The edit row includes the Docker CLI and file read.
+
+| Measurement | 4,608 files | 100,000 files |
+| --- | ---: | ---: |
+| Initial readiness | 0.826 s | 16.692 s |
+| Fresh VM with cached disk | 0.331 s | 4.996 s |
+| Fresh VM after forced loss | 0.328 s | 5.008 s |
+| Edit range | 29.37–30.23 ms | 168.21–172.04 ms |
+| First boot project bytes including four edits | 4,722,688 | 102,404,096 |
+| Recovery project bytes | 1,024 | 1,024 |
+
+The host index allocation is 52,232,976 bytes. Compile-time checks cap
+it at 52 MiB and cap guest audit and file buffers together at 32 MiB.
+These bounds exclude the VM, kernel caches and other process allocations.
+A deep full walk holds at most the pinned root, a directory iterator at
+each level and the current file. Warm scans use one transient entry
+descriptor at a time. The first large run peaked at three project export
+nodes and two cached export descriptors, independently of the host index.
+
+The second boot injected a full generation that removed one file before
+a digest mismatch. Exec returned 126, a running reader observed the
+deletion and a named-volume create forced an ext4 journal commit. The
+driver killed the VM process and started a third VM on the same disk.
+Both sizes restored exactly one file and matched the independent sorted
+path and SHA-256 reference. This covers VM process loss after a partial
+apply. Physical host power loss was not tested.
+
+A fourth boot on the smaller fixture restored 128 modified files with
+Git checkout and installed a 128-module local package using offline npm
+with scripts disabled. Docker exec plus full tree verification took
+136.75 ms and 198.28 ms respectively. End-to-end times including the
+host operation and independent reference hashing were 289.69 ms and
+690.67 ms. These are single observations. The 5 ms edit p95 goal
+remains open. Profile discovery, local publication and durability costs
+separately before changing the default.
 
 ## Original Python-coordinated experiment
 
@@ -477,11 +595,9 @@ the barrier, idle CPU and initial scan time. Target warm medians within
 
 ### Gates for expanding scope
 
-- Extend the host-only 100,000-file test to guest execution. Compare bounded directory
-  observation, batched scans and recursive events with verified fallback.
-  Measure checkouts, package installs, dropped notifications, descriptor
-  use and cold versus warm restart. Cache reuse needs a persistent,
-  versioned manifest and recovery tests.
+- Preserve the [disk recovery checks](#persistent-disk-workspaces) at 4,608
+  and 100,000 files. Retain the full comparison after lost history and the
+  independent checksum check for checkouts and offline installs.
 - Add background propagation for long-running readers only after measuring
   real save-to-observation latency, watcher delivery and idle cost.
   Measure transfer time separately before replacing staging with shared

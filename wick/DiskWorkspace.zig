@@ -1,0 +1,131 @@
+// One pinned source per session. The pair preparation worker owns this
+// heap allocation until join. Only validated relative paths enter WD01.
+const Self = @This();
+const std = @import("std");
+const c = std.c;
+const Io = std.Io;
+const wire = @import("replica.zig");
+const disk = @import("disk_wire.zig");
+const Workspace = @import("Workspace.zig");
+const Bulk = @import("WorkspaceBulk.zig").For(disk.capacity);
+
+bulk: Bulk,
+index: disk.Index,
+paths: [disk.capacity][256]u8,
+sizes: [disk.capacity]usize,
+offsets: [disk.capacity]usize,
+body: [disk.body_max]u8,
+data: [wire.file_max + 1]u8,
+len: usize,
+total: usize,
+valid: bool,
+
+comptime {
+    std.debug.assert(@sizeOf(Self) <= 52 * 1024 * 1024);
+}
+
+fn read(self: *Self, io: Io, fd: c_int, slot: usize, stat: c.Stat) !wire.Digest {
+    if (!c.S.ISREG(stat.mode) or stat.nlink != 1) return error.UnsupportedEntry;
+    const file = Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
+    const n = try file.readPositionalAll(io, &self.data, 0);
+    if (n > wire.file_max or n > disk.bytes_max - self.total) return error.WorkspaceFull;
+    self.bulk.record(slot, stat);
+    var after: c.Stat = undefined;
+    if (c.fstat(fd, &after) != 0 or !self.bulk.matches(slot, after) or after.size != n)
+        return error.WorkspaceChanging;
+    self.total += n;
+    self.sizes[slot] = n;
+    return wire.hash(self.data[0..n]);
+}
+
+fn walk(self: *Self, ws: *Workspace, dir: Io.Dir, prefix: []const u8) !void {
+    var iter = dir.iterate();
+    while (try iter.next(ws.io)) |entry| {
+        const slot = self.index.count;
+        if (slot == disk.capacity) return error.WorkspaceFull;
+        if (entry.kind != .directory and entry.kind != .file) return error.UnsupportedEntry;
+        const path = try std.fmt.bufPrintSentinel(&self.paths[slot], "{s}{s}{s}", .{
+            prefix, if (prefix.len == 0) "" else "/", entry.name,
+        }, 0);
+        try wire.validate(path);
+        const fd = c.openat(ws.root, path.ptr, @bitCast(Workspace.confined));
+        if (fd < 0) return error.OpenEntry;
+        defer std.debug.assert(c.close(fd) == 0);
+        var stat: c.Stat = undefined;
+        if (c.fstat(fd, &stat) != 0) return error.StatEntry;
+        self.index.count += 1;
+        self.index.entries[slot] = .{ .path = path, .digest = null };
+        if (c.S.ISDIR(stat.mode)) {
+            try self.walk(ws, .{ .handle = fd }, path);
+        } else self.index.entries[slot].digest = try self.read(ws.io, fd, slot, stat);
+    }
+}
+
+fn rebuild(self: *Self, ws: *Workspace) !void {
+    self.total = 0;
+    self.index.count = 0;
+    const root = Io.Dir{ .handle = ws.root };
+    const dir = try root.openDir(ws.io, ".", .{ .iterate = true });
+    defer dir.close(ws.io);
+    try self.walk(ws, dir, "");
+    self.len = (try wire.encodeFor(disk.capacity, &self.index, &self.body, &self.offsets)).len;
+    for (self.paths[0..self.index.count], 0..) |*buf, slot| {
+        const pos = self.index.position(std.mem.sliceTo(buf, 0)) orelse return error.MissingEntry;
+        self.bulk.slots[pos] = slot;
+    }
+    try self.bulk.inspect(&self.index, ws.root, Workspace.confined);
+    if (self.bulk.changed.count() != 0) return error.WorkspaceChanging;
+}
+
+fn patch(self: *Self, ws: *Workspace, batch: *disk.Batch) !void {
+    // Subtract the whole old set first so a simultaneous shrink can fund growth.
+    var it = self.bulk.changed.iterator(.{});
+    while (it.next()) |slot| self.total -= self.sizes[slot];
+    const small = self.bulk.changed.count() <= disk.changes_max;
+    for (self.index.entries[0..self.index.count], 0..) |*item, pos| {
+        const slot = self.bulk.slots[pos];
+        if (!self.bulk.changed.isSet(slot)) continue;
+        const fd = c.openat(ws.root, self.paths[slot][0..item.path.len :0].ptr, @bitCast(Workspace.confined));
+        if (fd < 0) return error.OpenEntry;
+        defer std.debug.assert(c.close(fd) == 0);
+        var stat: c.Stat = undefined;
+        if (c.fstat(fd, &stat) != 0) return error.StatEntry;
+        const digest = try self.read(ws.io, fd, slot, stat);
+        if (std.mem.eql(u8, &item.digest.?, &digest)) continue;
+        item.digest = digest;
+        self.body[self.offsets[pos]..][0..32].* = digest;
+        if (small) try batch.add(item.*, self.offsets[pos]);
+    }
+}
+
+pub fn publish(self: *Self, ws: *Workspace) !void {
+    errdefer self.valid = false;
+    var batch = disk.Batch{ .base = if (ws.published) ws.last_digest else @splat(0), .target = undefined };
+    if (self.valid) self.bulk.inspect(&self.index, ws.root, Workspace.confined) catch {
+        self.valid = false;
+    };
+    if (self.valid) {
+        if (self.bulk.changed.count() == 0) return;
+        try self.patch(ws, &batch);
+    } else try self.rebuild(ws);
+    self.valid = true;
+    const body = self.body[0..self.len];
+    batch.target = wire.hash(body);
+    if (ws.published and std.mem.eql(u8, &batch.base, &batch.target)) return;
+
+    var header: [disk.header_max]u8 = undefined;
+    const bytes = batch.encode(&header);
+    var file = try ws.stage.createFileAtomic(ws.io, wire.name, .{
+        .permissions = .fromMode(0o400),
+        .replace = ws.published,
+    });
+    defer file.deinit(ws.io);
+    try file.file.writeStreamingAll(ws.io, bytes);
+    try file.file.writeStreamingAll(ws.io, body);
+    if (ws.published) try file.replace(ws.io) else try file.link(ws.io);
+    ws.published = true;
+    ws.last_digest = batch.target;
+    std.log.info("disk workspace entries={d} replacements={d} header={d} body={d} host_bytes={d}", .{
+        self.index.count, batch.count, bytes.len, body.len, @sizeOf(Self),
+    });
+}

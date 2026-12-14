@@ -114,7 +114,7 @@ pub fn encode(index: *Index, buf: *[manifest_max]u8, offsets: *Offsets) ![]const
 pub fn encodeFor(
     comptime capacity: usize,
     index: *IndexFor(capacity),
-    buf: *[manifestMax(capacity)]u8,
+    buf: []u8,
     offsets: *[capacity]usize,
 ) ![]const u8 {
     // Validate against the already sorted prefix in place. Avoid a second
@@ -122,10 +122,13 @@ pub fn encodeFor(
     const entries = index.entries[0..index.count];
     std.mem.sort(Entry, entries, {}, Entry.less);
     index.count = 0;
+    if (buf.len < magic.len) return error.WorkspaceFull;
     @memcpy(buf[0..magic.len], magic);
     var pos: usize = magic.len;
     for (entries) |item| {
         try index.add(item);
+        const record_len = 2 + item.path.len + @as(usize, if (item.digest == null) 0 else 32);
+        if (record_len > buf.len - pos) return error.WorkspaceFull;
         buf[pos] = @intCast(item.path.len);
         buf[pos + 1] = @intFromBool(item.digest != null);
         pos += 2;

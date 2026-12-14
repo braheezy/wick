@@ -32,7 +32,11 @@ pub fn main(init: std.process.Init) !void {
     if (trial.replica and args.len > expected) {
         const prefix = "workspace-watches=";
         const option = args[args.len - 1];
-        if (std.mem.eql(u8, option, "workspace-bulk")) {
+        if (std.mem.eql(u8, option, "workspace-disk")) {
+            if (!volumes_enabled) return error.MissingVolumeDisk;
+            trial.workspace_disk = true;
+            args = args[0 .. args.len - 1];
+        } else if (std.mem.eql(u8, option, "workspace-bulk")) {
             trial.workspace_bulk = true;
             args = args[0 .. args.len - 1];
         } else if (std.mem.startsWith(u8, option, prefix)) {
@@ -363,6 +367,7 @@ fn imageSession(
         workspace = .{ .root = root.project.?.nodes[0].fd, .stage = stage, .io = io };
         if (trial.watch_budget) |budget| workspace.watch_budget = budget;
         workspace.use_bulk = trial.workspace_bulk;
+        workspace.persistent = trial.workspace_disk;
         server.workspace = &workspace;
     }
     defer if (trial.replica) workspace.deinit();
@@ -371,6 +376,7 @@ fn imageSession(
             .path = path,
             .writable = trial.project_writable,
             .replica = trial.replica,
+            .persistent = trial.workspace_disk,
             .access = &root.project.?.access,
         };
     }
@@ -424,6 +430,7 @@ const Trial = struct {
     replica: bool = false,
     watch_budget: ?usize = null,
     workspace_bulk: bool = false,
+    workspace_disk: bool = false,
     foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,
     notify: bool = false,
