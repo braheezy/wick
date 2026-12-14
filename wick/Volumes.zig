@@ -178,7 +178,7 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     } else {
         try self.add(self.pending);
         if (self.op == .mount) {
-            server.created(self.fd, server.number) catch server.cancelCreate();
+            server.created(self.fd) catch server.cancelCreate();
         } else show(self.fd, name, "201 Created") catch return;
     }
 }

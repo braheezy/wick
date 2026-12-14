@@ -19,13 +19,66 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 - `--detached-limits` checks rejection of port publishing, drains 256 KiB of
   stdout, verifies the first 4096 bytes and kills an auto-removed service.
 
+## Sustained sessions
+
+Run the signed Linux host with `serve` before the storage arguments. Use a
+private, empty staging directory separate from the image store.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/stage" "$work/store"
+zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Doptimize=ReleaseSafe -- zig-out/kernel/Image serve "store=$work/store"
+```
+
+In another shell export the printed `DOCKER_HOST`. Run foreground commands
+with `--rm`, or use `docker run -d`, stop and remove the service, and
+reuse the name. Reuse the same store across sessions to keep images.
+[IPv4 networking](NETWORK.md) and [persistent volumes](VOLUMES.md)
+remain optional. Add `volumes=/absolute/path/to/data.ext4` between
+`serve` and `store=...` for a volume-enabled build.
+
+Use Ctrl-C, send SIGTERM to the signed host or request shutdown over its
+private socket. HTTP 202 acknowledges the request. Wait for the host to
+finish before reusing the disk.
+
+```sh
+curl --unix-socket "${DOCKER_HOST#unix://}" -X POST http://localhost/wick/shutdown
+```
+
+The worker watches a Darwin signal queue alongside client and guest events.
+It stops accepting new work, gives a running detached service one second
+after TERM before KILL unless a stop is already in progress, and waits for
+guest completion. A final exec inspection has up to one second after stream
+closure. A foreground run, image pull or staging operation already in
+progress can delay shutdown. The guest powers off and the host releases
+the VM, private socket and staged files. A hung guest can still require
+manual intervention.
+
+Use the `wick-cli` command above with these test modes in place of
+`--detached`.
+
+- `--serve` runs 21 mixed starts, crosses the 255-command exec serial
+  boundary, verifies stale IDs, then sends SIGTERM with an active exec.
+- `--serve-pull` repeats the 21 starts on Alpine and uses the HTTP shutdown
+  path. Both checks also remove an unstarted container by short ID.
+- `--serve-idle` checks a 16-second idle interval, then interrupts an
+  incomplete HTTP request with SIGINT.
+
 ## Ownership and limits
 
-The named-socket probe runs one container at a time, two starts by default.
-The smoke harness has a 120-second process alarm and a 15-second socket read
-timeout between requests outside the running service. This is still a test
-harness. A successful start acknowledges dispatch. Inspect and wait report
+One container occupies the session at a time. The default probe retains
+its two-start limit, 120-second alarm and 15-second listener timeout.
+`serve` waits indefinitely for clients and removes the probe lifetime
+budgets. Accepted clients still have a 15-second read inactivity timeout.
+A successful start acknowledges dispatch. Inspect and wait report
 subsequent failures. State and logs live in memory until removal or teardown.
+
+Each sustained create gets a random 256-bit Docker ID. Wick accepts the
+full ID, its 12-character prefix and the assigned name. Names shaped
+like either ID are reserved. The single outstanding console exchange
+reuses digits 1–9 after exit. Network queues use a separate 64-bit
+generation so an old packet cannot match a reused console digit.
 
 The session worker owns the Docker connections and retained state. During a
 detached run it blocks on the listener, guest notifications and cancellation.
@@ -69,9 +122,11 @@ and working directory. Use `-e NAME=value` and `-w /absolute/path` to override
 them. Exec runs as UID and GID 65534 with no new privileges.
 
 Wick stages up to 8 KiB of request JSON in a private file with mode 0600.
-A run ID and an exec serial identify the file. Each container can issue 255
-serials. A new create supersedes an unstarted request. A running command
-blocks another create. Completed exit codes remain inspectable until removal.
+A run digit and a serial identify the file. Only dispatched commands advance
+the serial, which cycles from 1 through 255. Docker exec IDs include a
+container-specific prefix and a 64-bit sequence. A new create supersedes
+an unstarted request. A running command blocks another create. The newest
+256 exec records remain inspectable until container removal.
 The host closes the file before signaling the guest and removes it on
 completion, container exit or teardown.
 

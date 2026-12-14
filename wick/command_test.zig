@@ -15,6 +15,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (guard_policy) try std.Io.sleep(io, .fromSeconds(60), .awake);
         return;
     }
+    if (std.mem.eql(u8, arg, "hold-exec")) {
+        try std.Io.File.stdout().writeStreamingAll(io, "busy\n");
+        try std.Io.sleep(io, .fromSeconds(30), .awake);
+        return;
+    }
     if (std.mem.eql(u8, arg, "pressure")) {
         const size = 48 * 1024 * 1024;
         const memory = try std.heap.page_allocator.alloc(u8, size);

@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost and execute commands inside it. Named volumes survive clean Wick restarts. Wick enforces CPU, memory and PID limits. Image processes run without capabilities under a fixed seccomp policy. Sustained operation and concurrent networking remain open. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
+**Next — make shared projects correct and fast.** The [milestone 3 workflow](#3-support-everyday-docker-workflows-verified) passed for one active container on Apple Silicon. Start milestone 4 with a disposable host project and explicit bind mounts. The first three milestones cover the stock CLI, standalone Wisp and sustained Wick sessions.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -34,7 +34,7 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Done when** a standalone caller boots Linux without Wick on one and multiple vCPUs, persists disk writes across restart, recovers from partial startup and shuts down with I/O pending. Verify resource release over repeated cycles.
 
-## 3. Support everyday Docker workflows
+## 3. Support everyday Docker workflows (verified)
 
 **Verified in the bounded probe.** Docker CLI 29.10.2 controlled a [detached Alpine service](DETACHED.md) on Linux 6.12.121-wisp. It stayed alive beyond the foreground deadline, appeared in `ps` and `inspect`, logged to both streams and exited zero on graceful stop. A concurrent waiter received its exit status. Removal freed the name for a second process, which exited 137 on kill.
 
@@ -48,7 +48,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Image process restrictions verified in the probe.** The [fixed ARM64 policy](DETACHED.md#image-process-policy) covers foreground commands, detached services and exec children. The offline fixture checked identity, all five capability sets, no new privileges, seccomp mode and syscall results after exec. Alpine passed the exec and persistent HTTP service workflows.
 
-Extend Wick to sustained service operation, image inspection, richer container inspection and logs, interactive exec and additional signals. Review user and cgroup namespace isolation. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
+**Sustained sessions verified.** [Serve mode](DETACHED.md#sustained-sessions) passed 21 mixed Alpine starts in one VM and over 255 execs on one offline service. In the [long volume check](VOLUMES.md), a resource-limited Alpine service returned persisted data after 125 seconds. Eleven replacements reused the same loopback port and volume. The CLI verified logs, inspection, guest loopback access via exec, stop and removal. Shutdown released the disk for a fresh Wick process. Separate tests covered idle shutdown, interrupted requests and termination during exec.
+
+**Remaining scope.** One active container and one IPv4 loopback TCP mapping per session. Image inspection, richer logs, interactive exec and more signals remain open. Review user and cgroup namespace isolation and support concurrent networked containers before the two-service stack in milestone 5.
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 

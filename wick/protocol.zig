@@ -2,7 +2,7 @@
 // Only fixed operations cross the console. Paths and volume names stay local.
 const std = @import("std");
 
-// Reserve one extra read in the agent for STOP after the final run.
+// Fixture run budget. Serial image sessions reuse the digit after exit.
 pub const runs_max = 8;
 comptime {
     std.debug.assert(runs_max <= 9);
@@ -160,6 +160,11 @@ pub const exec_max = 8192;
 pub const exec_chunk = 10;
 comptime {
     std.debug.assert(9 + exec_chunk * 2 + 2 <= 32);
+}
+
+// Only dispatched commands advance the wire serial. Zero means no command.
+pub fn nextSerial(last: u8) u8 {
+    return if (last == 255) 1 else last + 1;
 }
 
 pub fn execPath(run: u8, serial: u8) [9]u8 {

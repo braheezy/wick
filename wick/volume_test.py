@@ -10,7 +10,7 @@ import time
 import statistics
 
 
-def run(probe, staging, program, image, seed, live, service):
+def run(probe, staging, program, image, seed, live, service, mode):
     docker = shutil.which("docker")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name:
         print(subprocess.check_output([docker, "--version"], text=True, timeout=5).strip())
@@ -27,6 +27,9 @@ def run(probe, staging, program, image, seed, live, service):
         for boot in boots:
             with tempfile.TemporaryDirectory(dir=staging) as stage:
                 args = [probe, stage, image, f"volumes={disk}", f"store={store}"]
+                serving = boot == "service" and mode == "--serve-service"
+                if serving:
+                    args.insert(3, "serve")
                 if boot == 0:
                     invalid = root / "invalid.ext4"
                     with invalid.open("wb") as stream:
@@ -57,7 +60,9 @@ def run(probe, staging, program, image, seed, live, service):
                             else:
                                 raise RuntimeError("unlocked live disk")
                         if boot == "service":
-                            service(docker, env, "--volumes-service")
+                            service(docker, env, mode)
+                            if serving:
+                                vm.terminate()
                         else:
                             exercise(docker, env, boot, live)
                         vm.wait(timeout=15)

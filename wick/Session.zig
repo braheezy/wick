@@ -126,9 +126,14 @@ fn waitDetached(self: *Session) !void {
         .{ .fd = self.notify[0], .events = std.c.POLL.IN },
         .{ .fd = server.listener, .events = std.c.POLL.IN },
         .{ .fd = server.cancel, .events = std.c.POLL.IN },
+        .{ .fd = server.shutdown_fd, .events = std.c.POLL.IN },
     };
     // One iteration per client until a guest frame or shutdown.
     while (true) {
+        if (server.stopping) {
+            fds[1].fd = -1;
+            fds[3].fd = -1;
+        }
         if (std.c.poll(&fds, fds.len, -1) < 0) return error.PollFailed;
         if (fds[2].revents != 0) return error.Cancelled;
         if (fds[0].revents != 0) {
@@ -136,7 +141,13 @@ fn waitDetached(self: *Session) !void {
             if (c.recv(self.notify[0], &byte, 1, c.MSG_DONTWAIT) != 1) return error.NotifyFailed;
             return;
         }
-        try server.acceptRequest();
+        if (fds[3].revents != 0) {
+            server.stopping = true;
+        } else try server.acceptRequest();
+        if (server.stopping and server.detached.stop_fd < 0) {
+            // Give the service a short TERM grace period before guest KILL.
+            server.detached.grace = 1;
+        }
         if (server.execution.pending) {
             server.execution.pending = false;
             self.exec_request.store(server.execution.serial, .release);

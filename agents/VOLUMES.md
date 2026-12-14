@@ -58,9 +58,15 @@ Wait for VM release. Repeat the build command with the same disk, update
 `DOCKER_HOST` and run the reader again. Only orderly shutdown has been tested.
 A failed filesystem mutation can require a restart to refresh the inventory.
 
+Use [serve mode](DETACHED.md#sustained-sessions) to keep the disk mounted
+across more than two starts. For the longer HTTP check, substitute
+`--serve-service` for `--volumes-service`. It holds the first published service
+for 125 seconds, then reuses the same port and volume across eleven more
+services before SIGTERM and the remaining disk checks.
+
 ## Scope
 
-- One active container, two starts per probe and one named local volume per
+- One active container and one named local volume per
   container. Use trusted images while isolation work is pending.
 - Names are 2–24 ASCII characters starting with an alphanumeric character.
   Subsequent characters can also include dot, underscore and hyphen.

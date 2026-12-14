@@ -75,7 +75,7 @@ fn control(self: *Service, awaiting_ack: bool) !bool {
     if (n == 9 and std.mem.eql(u8, buf[0..4], "1 J ") and buf[5] == ' ') {
         var tag: [1]u8 = undefined;
         _ = try std.fmt.hexToBytes(&tag, buf[6..8]);
-        if (tag[0] <= self.last or self.execution != null or self.pending != 0)
+        if (tag[0] != protocol.nextSerial(self.last) or self.execution != null or self.pending != 0)
             return error.BadServiceCommand;
         self.pending = tag[0];
         return false;

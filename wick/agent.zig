@@ -44,7 +44,10 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
     if (cache) try prepareCache();
     var previous_service: ?u8 = null;
     var cgroup_mounted = false;
-    for (0..protocol.runs_max + 1) |index| {
+    // Each iteration blocks for a host command. A staged image session
+    // reuses this guest until STOP, while fixture protocols stay bounded.
+    var index: usize = 0;
+    while (true) : (index +|= 1) {
         var size = linux.read(fd, &frame, frame.len);
         // One exec and one stop can cross a natural exit.
         if (previous_service) |id| {
@@ -73,15 +76,15 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             return @import("supervisor.zig").serve(fd, frame[0..size]);
         }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
-        if (index == protocol.runs_max) return error.RunLimit;
         if (size > frame.len) return error.ReadRequest;
         const request = try protocol.Request.decode(frame[0..size]);
         if (!network and request.mode.connected()) return error.NetworkDisabled;
         if (balloon and (request.id == '1' or request.id == '2')) try idleCycle(fd);
         const detached = request.mode == .DET or request.mode == .PUB;
-        if (!cgroup_mounted and (detached or request.mode == .IMG or request.mode == .NAT or
-            request.mode == .LOS))
-        {
+        const image = detached or request.mode == .IMG or request.mode == .NAT or
+            request.mode == .LOS;
+        if (!image and index >= protocol.runs_max) return error.RunLimit;
+        if (!cgroup_mounted and image) {
             try cgroup.init();
             cgroup_mounted = true;
         }
@@ -107,7 +110,6 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         }
         try run(fd, request.id, request.mode, cache);
     }
-    return error.RunLimit;
 }
 
 fn close(fd: i32) void {

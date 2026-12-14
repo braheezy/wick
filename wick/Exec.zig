@@ -7,6 +7,9 @@ const protocol = @import("protocol.zig");
 
 state: enum { empty, created, running, exited } = .empty,
 serial: u8 = 0,
+last_started: u8 = 0,
+sequence: u64 = 0,
+awaiting_inspect: bool = false,
 pending: bool = false,
 fd: i32 = -1,
 // A later create must not race the previous client's final inspect.
@@ -14,13 +17,13 @@ codes: [256]u8 = @splat(0),
 sent: usize = 0,
 staged: bool = false,
 
-fn id(run: u8, serial: u8, buffer: *[64]u8) []const u8 {
-    return std.fmt.bufPrint(buffer, "e{c}{x:0>62}", .{ run, serial }) catch unreachable;
+fn id(run: *const [64]u8, sequence: u64, buffer: *[64]u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "e{s}{x:0>16}", .{ run[17..], sequence }) catch unreachable;
 }
 
 pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     if (server.state != .running or server.detached.stop_fd >= 0 or
-        self.state == .running or self.serial == 255)
+        self.state == .running or self.sequence == std.math.maxInt(u64))
         return Server.respond(fd, "409 Conflict", "{\"message\":\"exec unavailable\"}");
     if (body.len > protocol.exec_max) return error.ExecTooLarge;
     const parsed = try std.json.parseFromSlice(
@@ -35,7 +38,10 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     const io = server.image_store.?.io;
     // Abandon an unstarted request if its client never returned for start.
     if (self.state == .created) self.finish(server, 125);
-    self.serial += 1;
+    self.sequence += 1;
+    self.serial = protocol.nextSerial(self.last_started);
+    self.codes[self.sequence % self.codes.len] = 0;
+    self.awaiting_inspect = false;
     self.sent = 0;
     self.state = .created;
     errdefer self.finish(server, 125);
@@ -51,19 +57,20 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     }
     var buffer: [64]u8 = undefined;
     var response: [96]u8 = undefined;
-    const key = id(server.number, self.serial, &buffer);
+    const key = id(&server.identity, self.sequence, &buffer);
     const result = try std.fmt.bufPrint(&response, "{{\"Id\":\"{s}\"}}", .{key});
     try Server.respond(fd, "201 Created", result);
 }
 
-fn lookup(self: *const Exec, run: u8, rest: []const u8) ?u8 {
+fn lookup(self: *const Exec, run: *const [64]u8, rest: []const u8) ?u64 {
     if (rest.len < 64) return null;
-    var tag: [1]u8 = undefined;
-    _ = std.fmt.hexToBytes(&tag, rest[62..64]) catch return null;
-    if (tag[0] == 0 or tag[0] > self.serial) return null;
+    const number = std.fmt.parseInt(u64, rest[48..64], 16) catch return null;
+    if (number == 0 or number > self.sequence or self.sequence - number >= self.codes.len) {
+        return null;
+    }
     var buffer: [64]u8 = undefined;
-    if (!std.mem.eql(u8, rest[0..64], id(run, tag[0], &buffer))) return null;
-    return tag[0];
+    if (!std.mem.eql(u8, rest[0..64], id(run, number, &buffer))) return null;
+    return number;
 }
 
 pub fn handle(
@@ -74,22 +81,24 @@ pub fn handle(
     path: []const u8,
 ) !void {
     const rest = path["/exec/".len..];
-    const tag = self.lookup(server.number, rest) orelse
+    const tag = self.lookup(&server.identity, rest) orelse
         return Server.respond(fd, "404 Not Found", "{\"message\":\"unknown exec\"}");
     const action = rest[64..];
     if (std.mem.eql(u8, request.method, "GET") and std.mem.eql(u8, action, "/json")) {
         var result: [256]u8 = undefined;
-        const running = self.state == .running and tag == self.serial;
+        const running = self.state == .running and tag == self.sequence;
         const data = try std.fmt.bufPrint(
             &result,
-            "{{\"ID\":\"{s}\",\"ContainerID\":\"{d:0>64}\",\"Running\":{},\"ExitCode\":{d}}}",
-            .{ rest[0..64], server.number - '0', running, self.codes[tag] },
+            "{{\"ID\":\"{s}\",\"ContainerID\":\"{s}\",\"Running\":{},\"ExitCode\":{d}}}",
+            .{ rest[0..64], &server.identity, running, self.codes[tag % self.codes.len] },
         );
-        return Server.respond(fd, "200 OK", data);
+        try Server.respond(fd, "200 OK", data);
+        if (tag == self.sequence) self.awaiting_inspect = false;
+        return;
     }
     if (!std.mem.eql(u8, request.method, "POST") or !std.mem.eql(u8, action, "/start"))
         return Server.respond(fd, "404 Not Found", "{}");
-    if (tag != self.serial or self.state != .created or
+    if (tag != self.sequence or self.state != .created or
         server.state != .running or server.detached.stop_fd >= 0)
         return Server.respond(fd, "409 Conflict", "{\"message\":\"cannot start exec\"}");
     const Start = struct { Detach: bool = false, Tty: bool = false };
@@ -104,6 +113,7 @@ pub fn handle(
     if (start.value.Tty or start.value.Detach) return error.UnsupportedExec;
     try Server.send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
         "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
+    self.last_started = self.serial;
     self.fd = fd;
     self.state = .running;
     self.pending = true;
@@ -146,10 +156,11 @@ pub fn finish(self: *Exec, server: *Server, code: u8) void {
         };
         self.staged = false;
     }
+    if (self.fd >= 0) self.awaiting_inspect = true;
     Server.close(self.fd);
     self.fd = -1;
     self.pending = false;
-    if (self.state != .exited) self.codes[self.serial] = code;
+    if (self.state != .exited) self.codes[self.sequence % self.codes.len] = code;
     self.state = .exited;
 }
 
@@ -158,11 +169,12 @@ test "exec scope rejects stale replies and retains status across later serials" 
     const exec = &server.execution;
     exec.state = .running;
     exec.serial = 10;
+    exec.sequence = 10;
     var buffer: [64]u8 = undefined;
-    const key = id('2', 10, &buffer);
-    try std.testing.expectEqual(10, exec.lookup('2', key).?);
-    try std.testing.expect(exec.lookup('1', key) == null);
-    try std.testing.expect(exec.lookup('2', key[1..]) == null);
+    const key = id(&server.identity, 10, &buffer);
+    try std.testing.expectEqual(10, exec.lookup(&server.identity, key).?);
+    try std.testing.expect(exec.lookup(&@as([64]u8, @splat('1')), key) == null);
+    try std.testing.expect(exec.lookup(&server.identity, key[1..]) == null);
     try std.testing.expectError(error.StaleExec, exec.frame(&server, 'x', "09 0"));
     try std.testing.expectError(error.BadExecFrame, exec.frame(&server, 'x', "0a 256"));
     try std.testing.expectError(error.BadExecFrame, exec.frame(&server, 'o', "0a f"));
@@ -173,9 +185,10 @@ test "exec scope rejects stale replies and retains status across later serials" 
     try exec.frame(&server, 'x', "0a 17");
     try std.testing.expectError(error.BadExecFrame, exec.frame(&server, 'x', "0a 0"));
     exec.serial += 1;
+    exec.sequence += 1;
     exec.state = .running;
     exec.finish(&server, 125);
-    try std.testing.expectEqual(17, exec.codes[exec.lookup('2', key).?]);
+    try std.testing.expectEqual(17, exec.codes[exec.lookup(&server.identity, key).?]);
     try std.testing.expectEqual(125, exec.codes[11]);
 }
 
@@ -201,4 +214,20 @@ test "reject unsupported exec options and invalid arguments before staging" {
     cfg.WorkingDir = "relative";
     try std.testing.expectError(error.InvalidDirectory, cfg.validate());
     try std.testing.expectEqualStrings("exec-3-ff", &protocol.execPath('3', 255));
+}
+
+test "exec inspection expires exactly when the circular history slot is reused" {
+    const t = std.testing;
+    const identity: [64]u8 = @splat('b');
+    var exec = Exec{ .sequence = 256 };
+    var first: [64]u8 = undefined;
+    var next: [64]u8 = undefined;
+    const oldest = id(&identity, 1, &first);
+    const latest = id(&identity, 257, &next);
+    try t.expectEqual(1, exec.lookup(&identity, oldest).?);
+    try t.expect(exec.lookup(&identity, latest) == null);
+    exec.sequence += 1;
+    try t.expect(exec.lookup(&identity, oldest) == null);
+    try t.expectEqual(257, exec.lookup(&identity, latest).?);
+    try t.expectEqual(1, protocol.nextSerial(255));
 }

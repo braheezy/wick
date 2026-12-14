@@ -21,6 +21,12 @@ pub fn main(init: std.process.Init) !void {
         volume_path = arg["volumes=".len..];
         args = args[0 .. args.len - 1];
     }
+    if (trial.store != null and fs_enabled and args.len == expected + 1 and
+        std.mem.eql(u8, args[expected], "serve"))
+    {
+        trial.serve = true;
+        args = args[0..expected];
+    }
     const lose_exit = trial.store != null and fs_enabled and args.len > expected and
         std.mem.eql(u8, args[args.len - 1], "lose-exit");
     if (lose_exit) args = args[0 .. args.len - 1];
@@ -299,11 +305,15 @@ fn imageSession(
     var trial = initial;
     const stage = try std.Io.Dir.openDirAbsolute(io, trial.source.?, .{ .follow_symlinks = false });
     defer stage.close(io);
+    var signals: @import("Shutdown.zig") = undefined;
+    if (trial.serve) try signals.open();
+    defer if (trial.serve) signals.close();
     var server: @import("wick") = undefined;
     if (trial.inputs) |inputs| {
         server = .{ .listener = -1, .inputs = inputs };
     } else try server.open(false);
     defer server.deinit();
+    if (trial.serve) server.shutdown_fd = signals.fd;
     server.image_stage = stage;
     server.volumes = volumes_enabled;
     server.lose_exit = lose_exit;
@@ -327,6 +337,7 @@ fn imageSession(
 }
 
 const Trial = struct {
+    serve: bool = false,
     foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,
     notify: bool = false,
@@ -392,7 +403,7 @@ fn bootGuest(
     const ram = vm.ram;
 
     // A host-side alarm also bounds a vCPU run that never returns to the exit loop.
-    _ = hvf.alarm(if (wick_enabled) 120 else 30);
+    if (!trial.serve) _ = hvf.alarm(if (wick_enabled) 120 else 30);
     defer _ = hvf.alarm(0);
 
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
@@ -657,7 +668,9 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
     // Large tree walks issue several MMIO exits per FUSE request. Scale only
     // the benchmark budget with its bounded visit count. Keep the host alarm.
     const timed_tree = @import("options").tree and !@import("options").tree_watch;
-    const exit_count_max = if (@import("options").scale)
+    const exit_count_max: usize = if (devices.trial.serve)
+        std.math.maxInt(usize)
+    else if (@import("options").scale)
         4_000_000
     else if (timed_tree) @max(1_000_000, 32 * treeVisits()) else 1_000_000;
     var answered = false;

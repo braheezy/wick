@@ -43,7 +43,7 @@ The session worker creates a stack and binds the listener before reporting
 start success. One network thread owns libslirp polling and cleanup. Stop
 revokes the active ID, wakes and joins that thread before reporting exit.
 The VM owner alone touches Virtio descriptors and interrupt state. Each
-direction has 64 copied Ethernet frames tagged with the run ID. Stale frames
+direction has 64 copied Ethernet frames tagged with the 64-bit run generation. Stale frames
 are discarded. Full queues or missing RX buffers drop packets. The poll set
 has 255 socket slots plus a wake descriptor. Exhaustion fails the probe.
 

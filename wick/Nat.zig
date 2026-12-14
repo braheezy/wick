@@ -8,12 +8,12 @@ const link = @import("link.zig");
 const Binding = @import("publish.zig").Binding;
 const Atomic = std.atomic.Value;
 const Queue = struct {
-    const Frame = struct { id: u8, len: usize, bytes: [1514]u8 };
+    const Frame = struct { id: u64, len: usize, bytes: [1514]u8 };
     entries: [64]Frame = undefined,
     head: Atomic(u8) = .init(0),
     tail: Atomic(u8) = .init(0),
 
-    fn push(q: *Queue, id: u8, bytes: []const u8) bool {
+    fn push(q: *Queue, id: u64, bytes: []const u8) bool {
         const index = q.tail.load(.monotonic);
         if (index -% q.head.load(.acquire) >= q.entries.len) return false;
         const frame = &q.entries[index % q.entries.len];
@@ -40,7 +40,7 @@ context: *anyopaque,
 wake: *const fn (*anyopaque) void,
 pair: [2]i32 = undefined,
 thread: ?std.Thread = null,
-active: Atomic(u8) = .init(0),
+active: Atomic(u64) = .init(0),
 failed: Atomic(bool) = .init(false),
 tx: Queue = .{},
 rx: Queue = .{},
@@ -86,7 +86,7 @@ fn ip(bytes: [4]u8) c.struct_in_addr {
     return .{ .s_addr = @bitCast(bytes) };
 }
 
-pub fn start(self: *Nat, id: u8, binding: ?Binding) !void {
+pub fn start(self: *Nat, id: u64, binding: ?Binding) !void {
     std.debug.assert(self.thread == null and id != 0);
     comptime std.debug.assert(c.SLIRP_MAJOR_VERSION == 4 and c.SLIRP_CONFIG_VERSION_MAX >= 6);
     const config = c.SlirpConfig{
@@ -188,7 +188,7 @@ fn ready(index: i32, ctx: ?*anyopaque) callconv(.c) i32 {
     return events;
 }
 
-fn run(self: *Nat, stack: *c.Slirp, id: u8) void {
+fn run(self: *Nat, stack: *c.Slirp, id: u64) void {
     defer c.slirp_cleanup(stack);
     self.polls[0] = .{ .fd = self.pair[1], .events = c.POLLIN };
     while (self.active.load(.acquire) == id) {
@@ -228,7 +228,7 @@ test "Ethernet ring copies bytes, rejects excess and wraps without losing run id
     var queue: Queue = .{};
     var payload: [14]u8 = @splat(0);
     for (0..6) |cycle| {
-        const id: u8 = @intCast(cycle + 1);
+        const id: u64 = @intCast(cycle + 1);
         for (0..queue.entries.len) |i| {
             payload[0] = @intCast(i);
             try std.testing.expect(queue.push(id, &payload));

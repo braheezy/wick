@@ -41,7 +41,13 @@ directory: @TypeOf("/tmp/wick-XXXXXX".*) = "/tmp/wick-XXXXXX".*,
 attached: i32 = -1,
 waiting: i32 = -1,
 state: enum { empty, created, running, exited } = .empty,
+// The single outstanding v1 exchange uses a digit. Never use that digit
+// as an external identity in a long-lived session.
 number: u8 = '0',
+shutdown_fd: i32 = -1,
+stopping: bool = false,
+generation: u64 = 0,
+identity: [64]u8 = @splat('0'),
 exit_code: u8 = 0,
 automatic: bool = false,
 source: ?[]const u8 = null,
@@ -117,12 +123,20 @@ pub fn deinit(self: *Server) void {
 // macOS 27.2 SDK poll.h and sys/socket.h (MSG_DONTWAIT). Bound idle clients so a disconnect
 // can unwind the VM and socket directory before the probe alarm.
 fn waitReadable(fd: i32, cancel: i32) !void {
+    return waitFor(fd, cancel, -1, 15000);
+}
+
+fn waitFor(fd: i32, cancel: i32, shutdown: i32, timeout_ms: i32) !void {
     var fds = [_]std.c.pollfd{
         .{ .fd = fd, .events = std.c.POLL.IN },
         .{ .fd = cancel, .events = std.c.POLL.IN },
+        .{ .fd = shutdown, .events = std.c.POLL.IN },
     };
-    if (std.c.poll(&fds, fds.len, 15000) <= 0) return error.ClientTimeout;
+    const count = std.c.poll(&fds, fds.len, timeout_ms);
+    if (count < 0) return error.PollFailed;
+    if (count == 0) return error.ClientTimeout;
     if (fds[1].revents != 0) return error.Cancelled;
+    if (fds[2].revents != 0) return error.Shutdown;
 }
 
 pub fn send(fd: i32, bytes: []const u8) !void {
@@ -152,9 +166,13 @@ pub const Request = struct {
     body: []const u8,
 
     fn read(fd: i32, cancel: i32, buffer: []u8) !Request {
+        return readUntil(fd, cancel, -1, buffer);
+    }
+
+    fn readUntil(fd: i32, cancel: i32, shutdown: i32, buffer: []u8) !Request {
         var count: usize = 0;
         while (count < buffer.len) {
-            try waitReadable(fd, cancel);
+            try waitFor(fd, cancel, shutdown, 15000);
             const size = c.read(fd, buffer[count..].ptr, buffer.len - count);
             if (size <= 0) return error.ClientDisconnected;
             count += @intCast(size);
@@ -192,12 +210,38 @@ pub const Request = struct {
     }
 };
 
-pub fn created(self: *const Server, fd: i32, next: u8) !void {
+pub fn serving(self: *const Server) bool {
+    return self.shutdown_fd >= 0;
+}
+
+fn reservedName(name: []const u8) bool {
+    if (name.len != 12 and name.len != 64) return false;
+    for (name) |ch| if (!std.ascii.isHex(ch)) return false;
+    return true;
+}
+
+fn atLimit(self: *const Server) bool {
+    return !self.serving() and self.number >= self.limit();
+}
+
+fn assignId(self: *Server, next: u8) !void {
+    if (self.serving()) {
+        const store = self.image_store orelse return error.MissingStore;
+        var nonce: [32]u8 = undefined;
+        try store.io.randomSecure(&nonce);
+        self.identity = std.fmt.bytesToHex(nonce, .lower);
+    } else {
+        const id = self.job_id orelse (next - '0');
+        _ = try std.fmt.bufPrint(&self.identity, "{d:0>64}", .{id});
+    }
+}
+
+pub fn created(self: *const Server, fd: i32) !void {
     var result: [128]u8 = undefined;
     const body = try std.fmt.bufPrint(
         &result,
-        "{{\"Id\":\"{d:0>64}\",\"Warnings\":[]}}",
-        .{self.job_id orelse (next - '0')},
+        "{{\"Id\":\"{s}\",\"Warnings\":[]}}",
+        .{&self.identity},
     );
     try respond(fd, "201 Created", body);
 }
@@ -212,6 +256,11 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const path = std.mem.sliceTo(request.path, '?');
     const post = std.mem.eql(u8, request.method, "POST");
     std.log.info("Wick {s} {s}", .{ request.method, request.path });
+    if (self.serving() and post and std.mem.eql(u8, request.path, "/wick/shutdown")) {
+        if (request.body.len != 0) return error.BadRequest;
+        self.stopping = true;
+        return respond(fd, "202 Accepted", "");
+    }
     if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
     if (self.volumes and (std.mem.eql(u8, path, "/volumes") or
         std.mem.startsWith(u8, path, "/volumes/")))
@@ -220,7 +269,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         std.mem.eql(u8, path, "/containers/json"))
         return self.detached.list(self, fd, request.path);
     // Docker CLI 29.10.2 retries a missing Image via Engine v1.52 ImageCreate.
-    if (self.detached.enabled and self.state != .empty and post and
+    if ((self.serving() or self.detached.enabled) and self.state != .empty and post and
         (std.mem.eql(u8, path, "/containers/create") or std.mem.eql(u8, path, "/images/create")))
         return respond(fd, "409 Conflict", "{\"message\":\"remove the current container first\"}");
     if (post and std.mem.eql(u8, path, "/images/create")) {
@@ -238,7 +287,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     }
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
         if (self.staged) return error.StagingBusy;
-        if (self.image_stage != null and self.number >= self.limit()) return error.RunLimit;
+        if (self.image_stage != null and self.atLimit()) return error.RunLimit;
         const Config = struct {
             Image: []const u8,
             Tty: bool = false,
@@ -263,6 +312,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             null;
         // Engine API v1.52 ContainerCreate returns 404 for a missing local image.
         const image_run = !std.mem.eql(u8, value.Image, "wick-fixture:latest");
+        if (self.serving() and !image_run) return error.UnsupportedFixture;
         if (!@import("policy.zig").accepts(value.HostConfig, value.User, image_run)) {
             const message = "{\"message\":\"unsupported container security options\"}";
             return respond(fd, "400 Bad Request", message);
@@ -302,6 +352,11 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             try Detached.init(request.path, value.Image)
         else
             .{};
+        // Full IDs and the prefix printed by docker ps must never be
+        // reinterpreted as a name belonging to a later container.
+        if (self.serving() and reservedName(detached.name[0..detached.name_len])) {
+            return error.ReservedName;
+        }
         if (image_run) {
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
@@ -314,9 +369,12 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             self.staged = true;
         }
         errdefer self.clearStage();
-        const next = self.number + 1;
+        const next = if (self.number == '9') '1' else self.number + 1;
+        const generation = try std.math.add(u64, self.generation, 1);
+        try self.assignId(next);
         const pending = if (named) |v| try self.volume_store.mount(fd, v.name) else false;
-        if (!pending) try self.created(fd, next);
+        if (!pending) try self.created(fd);
+        self.generation = generation;
         self.execution = .{};
         self.detached = detached;
         self.detached.limits = limits;
@@ -338,18 +396,31 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     if (self.detached.enabled and self.state != .empty and std.mem.startsWith(u8, path, "/exec/"))
         return self.execution.handle(self, fd, request, path);
     var buffer: [128]u8 = undefined;
-    const id = self.job_id orelse (self.number - '0');
-    const base = try std.fmt.bufPrint(&buffer, "/containers/{d:0>64}", .{id});
+    const base = try std.fmt.bufPrint(&buffer, "/containers/{s}", .{&self.identity});
+    const short = base[0 .. "/containers/".len + 12];
     const suffix = if (std.mem.startsWith(u8, path, base))
         path[base.len..]
+    else if (self.serving() and std.mem.startsWith(u8, path, short) and
+        (path.len == short.len or path[short.len] == '/'))
+        path[short.len..]
     else
         self.detached.matches(path);
     if (self.state != .empty and suffix != null) {
         const action = suffix.?;
         if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))
             return self.execution.create(self, fd, request.body);
-        if (self.detached.enabled and
-            try self.detached.handle(self, fd, request, base["/containers/".len..], action)) return;
+        const lifecycle = self.detached.enabled or (self.serving() and self.state != .running);
+        if (lifecycle and try self.detached.handle(self, fd, request, &self.identity, action)) {
+            return;
+        }
+        if (self.serving() and self.state == .created and action.len == 0 and
+            std.mem.eql(u8, request.method, "DELETE"))
+        {
+            self.markExited(125);
+            try self.finishClients();
+            self.state = .empty;
+            return respond(fd, "204 No Content", "");
+        }
         if (post and std.mem.eql(u8, action, "/attach") and
             (self.state == .created or (self.scheduled and self.state == .running)) and
             self.attached < 0)
@@ -378,7 +449,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             const detach = self.staged and self.attached < 0;
             if (detach and self.inputs != null) return error.RequiresListener;
             if (Nat != void and self.online and !self.lose_exit) {
-                self.nat.?.start(self.number, self.binding) catch {
+                self.nat.?.start(self.generation, self.binding) catch {
                     self.markExited(125);
                     try self.finishClients();
                     self.state = .empty;
@@ -436,7 +507,10 @@ pub const Inputs = struct {
 };
 
 fn connection(self: *Server) !i32 {
-    if (!self.replay and self.inputs == null) try waitReadable(self.listener, self.cancel);
+    if (!self.replay and self.inputs == null) {
+        const timeout_ms: i32 = if (self.serving()) -1 else 15000;
+        try waitFor(self.listener, self.cancel, self.shutdown_fd, timeout_ms);
+    }
     return self.acceptReady();
 }
 
@@ -468,12 +542,17 @@ pub fn nonblocking(fd: i32) !void {
 }
 
 pub fn acceptRequest(self: *Server) !void {
-    const fd = try self.connection();
+    const fd = self.connection() catch |err| {
+        if (err != error.Shutdown) return err;
+        self.stopping = true;
+        return;
+    };
     defer if (self.attached != fd and self.waiting != fd and
         self.detached.stop_fd != fd and self.detached.wait_fd != fd and
         self.execution.fd != fd and self.volume_store.fd != fd) close(fd);
     var buffer: [32768]u8 = undefined;
-    const request = Request.read(fd, self.cancel, &buffer) catch |err| {
+    const request = Request.readUntil(fd, self.cancel, self.shutdown_fd, &buffer) catch |err| {
+        if (err == error.Shutdown) self.stopping = true;
         if (err == error.Cancelled or self.replay) return err;
         return;
     };
@@ -517,7 +596,7 @@ pub fn guestLost(self: *Server) !void {
     self.markExited(125);
     try self.finishClients();
     if (self.staged) return error.StagingBusy;
-    if (!self.automatic or self.number >= self.limit()) return error.GuestDisconnected;
+    if (!self.automatic or self.atLimit() or self.stopping) return error.GuestDisconnected;
     self.state = .empty;
     self.lose_exit = false;
     self.replacement = true;
@@ -578,7 +657,8 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
     while (self.state != .running) {
         if (self.volume_store.op != .idle) return self.volume_store.command(output);
         // A rejected bind can also retire the final ID without a guest exit.
-        if (self.state == .empty and self.number == self.limit()) {
+        if (self.stopping or (self.state == .empty and self.atLimit())) {
+            if (self.stopping and self.execution.awaiting_inspect) self.drainExec();
             @memcpy(output[0..7], "1 STOP\n");
             return 7;
         }
@@ -592,6 +672,38 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
     }
     const request = protocol.Request{ .mode = self.command(), .id = self.number };
     return request.encode(output);
+}
+
+// Docker reads the exit code with a separate GET after stream EOF.
+// During shutdown admit only final inspections, with a fixed total wait
+// even if an unrelated client leaves a partial request on the socket.
+fn drainExec(self: *Server) void {
+    const io = self.image_store.?.io;
+    const start = std.Io.Clock.awake.now(io);
+    for (0..4) |_| {
+        if (!self.execution.awaiting_inspect) return;
+        waitFor(self.listener, self.cancel, -1, remaining(io, start)) catch return;
+        const fd = self.acceptReady() catch return;
+        defer close(fd);
+        var buffer: [4096]u8 = undefined;
+        var count: usize = 0;
+        while (count < buffer.len) {
+            waitFor(fd, self.cancel, -1, remaining(io, start)) catch return;
+            const n = c.read(fd, buffer[count..].ptr, buffer.len - count);
+            if (n <= 0) break;
+            count += @intCast(n);
+            const req = (Request.parse(&buffer, count) catch break) orelse continue;
+            if (std.mem.eql(u8, req.method, "GET") and std.mem.startsWith(u8, req.path, "/exec/")) {
+                self.execution.handle(self, fd, req, req.path) catch break;
+            } else respond(fd, "503 Service Unavailable", "{}") catch break;
+            break;
+        }
+    }
+}
+
+fn remaining(io: std.Io, start: std.Io.Timestamp) i32 {
+    const elapsed = start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    return @intCast(@max(0, 1000 - elapsed));
 }
 
 const Arrival = struct {
@@ -839,7 +951,10 @@ pub fn finish(self: *Server, code: u8) !void {
     if (self.detached.enabled) {
         return self.finishClients();
     }
-    while (self.waiting < 0) try self.acceptRequest();
+    while (self.waiting < 0) {
+        if (self.stopping) return;
+        try self.acceptRequest();
+    }
     try self.replyWait();
 }
 
@@ -1111,4 +1226,16 @@ test "lost guest retires staged image even after both clients disconnect" {
     try t.expectError(error.GuestDisconnected, server.guestLost());
     var response: [32]u8 = undefined;
     try t.expectError(error.BadGuestFrame, exchange(&server, "1 X 1 0", &response));
+}
+
+test "serving preserves the probe budget and reserves Docker identity shapes" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .number = '2' };
+    try t.expect(server.atLimit());
+    server.shutdown_fd = 3;
+    try t.expect(!server.atLimit());
+    try t.expect(reservedName("abcdef012345"));
+    try t.expect(reservedName(&@as([64]u8, @splat('1'))));
+    try t.expect(!reservedName("abcdef01234z"));
+    try t.expect(!reservedName("web"));
 }

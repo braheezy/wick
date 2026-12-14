@@ -89,8 +89,7 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     }
     if (server.state == .empty or (!all and server.state != .running))
         return Server.respond(fd, "200 OK", "[]");
-    var id_buf: [64]u8 = undefined;
-    const id = try std.fmt.bufPrint(&id_buf, "{d:0>64}", .{server.number - '0'});
+    const id: []const u8 = &server.identity;
     var full: [65]u8 = undefined;
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var buffer: [2048]u8 = undefined;

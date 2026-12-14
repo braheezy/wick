@@ -386,18 +386,23 @@ def network_runs(docker, env, mode):
             if cli("ps", "-aq"):
                 raise RuntimeError("failed start retained a container")
     generations = ("retry",) if mode == "--port-conflict" else ("first", "second")
+    if mode == "--serve-service":
+        generations = [str(index) for index in range(12)]
     for generation in generations:
         script = (f"while :; do printf 'HTTP/1.0 200 OK\\r\\nContent-Length: {len(generation)+1}"
                   f"\\r\\n\\r\\n{generation}\\n' | nc -l -p 8080 || exit 1; done")
         mounts = []
         expected_body = (generation + "\n").encode()
-        if mode == "--volumes-service":
+        if mode in ("--volumes-service", "--serve-service"):
             mounts = ["-v", "persist:/data:ro", "--pids-limit=12", "--memory=32m", "--cpus=0.5"]
             expected_body = b"from-wick\n"
             script = ("echo serving; while :; do "
                       "{ printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\n'; "
                       "cat /data/value; } | nc -l -p 8080 || exit 1; done")
         cli("run", "-d", "--name", "web", "-p", mapping, *mounts, "alpine", "sh", "-c", script)
+        if mode == "--serve-service" and generation == "0":
+            print("holding published service beyond the probe alarm", flush=True)
+            time.sleep(125)
         reported = cli("port", "web", "8080/tcp")
         if reported != f"127.0.0.1:{port}\n".encode():
             raise RuntimeError(("wrong published address", reported))
@@ -445,12 +450,12 @@ def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
-    volume_modes = ("--volumes", "--volumes-pull", "--volumes-service")
+    volume_modes = ("--volumes", "--volumes-pull", "--volumes-service", "--serve-service")
     if program and len(options) == 2 and options[0] in volume_modes:
         import volume_test
-        service = network_runs if options[0] == "--volumes-service" else None
+        service = network_runs if options[0].endswith("-service") else None
         return volume_test.run(probe, staging, program, image, options[1],
-                               options[0] != "--volumes", service)
+                               options[0] != "--volumes", service, options[0])
     modes = set(options) - {"--connected"}
     if len(modes) > 1:
         raise ValueError(options)
@@ -460,12 +465,13 @@ def run(probe, image, *options):
     networking = mode in ("--publish", "--egress", "--port-conflict")
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
-    detached = executing or networking or resources or mode in (
+    serving = mode in ("--serve", "--serve-idle", "--serve-pull")
+    detached = serving or executing or networking or resources or mode in (
         "--detached", "--detached-pull", "--detached-limits", "--policy")
     if detached and "--connected" in options:
         raise ValueError("detached clients require a named socket")
     cases = () if detached else commands(program, mode)
-    live_pull = networking or mode in ("--resources-pull", "--pull", "--detached-pull", "--exec-pull")
+    live_pull = networking or mode in ("--serve-pull", "--resources-pull", "--pull", "--detached-pull", "--exec-pull")
     disconnect = mode == "--disconnect"
     docker = shutil.which("docker")
     if not docker:
@@ -486,6 +492,8 @@ def run(probe, image, *options):
         if live_pull or program:
             store = root / "images"
             store.mkdir(mode=0o700)
+            if serving:
+                args.append("serve")
             if disconnect:
                 args.append("lose-exit")
             args.append(f"store={store}")
@@ -513,7 +521,10 @@ def run(probe, image, *options):
         output = reader.submit(vm.stdout.read, 1024 * 1024)
         if detached:
             try:
-                if mode == "--policy":
+                if serving:
+                    import serve_test
+                    serve_test.run(vm, docker, env, stage, mode)
+                elif mode == "--policy":
                     policy_runs(docker, env, stage)
                 elif resources:
                     resource_runs(docker, env, stage, live_pull)
@@ -571,7 +582,10 @@ def run(probe, image, *options):
         print("\n".join(line for line in tail.splitlines() if line.startswith("info:")))
         requests = re.findall(r"info: Wick ([A-Z]+ /.+)", transcript)
         if detached:
-            if vm.returncode or "VM resources released" not in tail or "/attach" in tail:
+            if serving:
+                if list(Path(stage).iterdir()) or Path(env["DOCKER_HOST"][7:]).exists():
+                    raise RuntimeError("shutdown leaked socket or staged data")
+            if vm.returncode or "VM resources released" not in tail or (not serving and "/attach" in tail):
                 raise RuntimeError("detached VM failed")
             return
         pull = "POST /images/create?fromImage=docker.io%2Flibrary%2Falpine&tag=latest"
