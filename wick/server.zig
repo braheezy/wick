@@ -288,7 +288,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             const name = candidate.name[0..candidate.name_len];
             for ([_]*Server{ self, peer }) |record| {
                 if (record.state != .empty and name.len > 0 and
-                    std.mem.eql(u8, name, record.detached.name[0..record.detached.name_len]))
+                    std.ascii.eqlIgnoreCase(name, record.detached.name[0..record.detached.name_len]))
                     return respond(fd, "409 Conflict", "{\"message\":\"container name in use\"}");
             }
         }
@@ -377,7 +377,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         const net = value.HostConfig.NetworkMode;
         const standard = std.mem.eql(u8, net, "none") or
             (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
-        if ((!standard and !connected) or has_volumes or value.Tty or
+        const private = self.slot != null and image_run and std.mem.eql(u8, net, "wick");
+        if ((!standard and !connected and !private) or has_volumes or value.Tty or
             (!image_run and args.len != 0 and fixture == null))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
@@ -408,10 +409,14 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         }
         if (self.scheduled and plan == .empty) return error.BadMount;
         if (connected and (!self.network or plan != .build)) return error.UnsupportedNetwork;
-        const detached: Detached = if (image_run)
+        var detached: Detached = if (image_run)
             try Detached.init(request.path, value.Image)
         else
             .{};
+        const service_name = if (private) detached.name[0..detached.name_len] else "";
+        if (private and !@import("discovery.zig").valid(service_name))
+            return respond(fd, "400 Bad Request", "{\"message\":\"wick requires a DNS label as container name\"}");
+        detached.private = private;
         // Full IDs and the prefix printed by docker ps must never be
         // reinterpreted as a name belonging to a later container.
         if (self.serving() and reservedName(detached.name[0..detached.name_len])) {
@@ -421,7 +426,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
             const dir = self.image_stage.?;
-            store.stageMounted(dir, value.Image, args, named, limits, cwd, self.slot == '2') catch |err| {
+            store.stageMounted(dir, value.Image, args, named, limits, cwd, service_name, self.slot == '2') catch |err| {
                 if (err == error.FileNotFound)
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                 return err;

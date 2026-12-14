@@ -176,7 +176,7 @@ fn devices(io: Io, root: Io.Dir) !void {
     }
 }
 
-pub fn run(io: Io, nat: bool, second: bool) !noreturn {
+pub fn run(io: Io, nat: bool, second: bool, setup: ?i32) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, if (second) "/image/src/" ++ launch.second_path else "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
     const flags = linux.MS.NODEV | linux.MS.NOSUID;
     if (linux.mount("tmpfs", "/mnt", "tmpfs", flags, @intFromPtr("size=72m,nr_inodes=32768,mode=0755")) != 0)
@@ -206,14 +206,16 @@ pub fn run(io: Io, nat: bool, second: bool) !noreturn {
     }
     file.close(io);
     try devices(io, root);
-    if (nat) {
+    const private = settings.service_name.len != 0;
+    if (private) try @import("bridge.zig").join(setup orelse return error.NoBridge, settings.service_name, second);
+    if (nat or private) {
         root.createDir(io, "etc", .default_dir) catch |err| {
             if (err != error.PathAlreadyExists) return err;
         };
         const etc = try root.openDir(io, "etc", .{ .follow_symlinks = false });
         defer etc.close(io);
         etc.deleteFile(io, "resolv.conf") catch |err| if (err != error.FileNotFound) return err;
-        try etc.writeFile(io, .{ .sub_path = "resolv.conf", .data = "nameserver 10.73.0.3\n" });
+        try etc.writeFile(io, .{ .sub_path = "resolv.conf", .data = if (private) "nameserver 10.74.0.1\noptions attempts:1 timeout:1\n" else "nameserver 10.73.0.3\n" });
     }
     if (tree) |fd| {
         const volume = settings.volume.?;

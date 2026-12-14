@@ -1,5 +1,29 @@
 # Wick IPv4 integration
 
+## Private pair network
+
+Run the [pair probe](DETACHED.md#two-detached-services) with the pinned
+kernel. The built-in `wick` network accepts named detached services with
+one DNS label each (1–63 ASCII letters, digits or interior hyphens,
+excluding localhost). No Docker network creation, aliases, port publishing,
+default route, external DNS or libslirp are involved in this mode.
+
+PID 1 creates `wick0` at 10.74.0.1/24 on first use. A close-on-exec socket
+carries the name from the trusted launcher and the link setup result back.
+One RTM_NEWLINK creates both veth ends, attaches the outer end to the
+bridge and places eth0 in the child's network namespace. Slots use
+10.74.0.2 and 10.74.0.3 with stable MACs. Linux switches service traffic
+inside the VM. Namespace teardown removes the veth pair.
+
+PID 1 polls UDP port 53 alongside service control and handles at most one
+512-byte datagram per turn. Each lookup reads the two live slots after
+their launcher sockets close. A records have zero TTL. Reaping retires
+the name before slot reuse. Clients retaining an IP can reach a later
+occupant of that slot. The live test exercises both directions on port
+8080, isolated access denial and replacement under a new name.
+
+## Single-service checks
+
 Use Apple Silicon, the [pinned kernel](KERNEL.md), Docker CLI 29.10.2 and
 Homebrew libslirp (tested with 4.9.8 under `/opt/homebrew`). Each run uses
 a private socket and pulls ARM64 Alpine from Docker Hub. Only the egress

@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next — connect the two services in milestone 5.** The [pair probe](DETACHED.md#two-detached-services) runs two detached services in one VM on one Docker socket. Add isolated guest networking and service discovery so one can reach the other. Keep the single-service published-port and volume tests passing while integrating those features.
+**Next — integrate published ports and named volumes into the milestone 5 pair.** Publish one service on macOS loopback and let it reach the other by name. Verify that the second service retains its data across replacement, that only the published port is externally reachable and that teardown releases the listener and disk. Keep the single-service checks passing.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -72,7 +72,7 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 
 Run a pinned Compose project with two services, service discovery, a published port, a source mount and persistent data. Verify `docker compose up`, edits, restart and `docker compose down`. Track buildx separately when a selected workflow needs it.
 
-**Concurrent lifecycles verified in the [pair probe](DETACHED.md#two-detached-services).** Both services have independent image roots, cgroups, execs, logs and exit codes. A live project bind remained available while the other service was replaced. Pair mode currently has isolated network namespaces and no persistent volume disk. Compose, service discovery, published ports on the pair and comparative benchmarks remain open.
+**Concurrent lifecycles verified in the [pair probe](DETACHED.md#two-detached-services).** Both services have independent image roots, cgroups, execs, logs and exit codes. A live project bind remained available while the other service was replaced. The opt-in [wick network](NETWORK.md#private-pair-network) carried HTTP in both directions on the same port. DNS followed slot replacement and an isolated container could not connect. Compose, volumes and published ports on the pair and comparative benchmarks remain open.
 
 **Comparison method.** Pin a revision of [kiri-bench](https://github.com/libracoder/kiri-bench) and run one engine at a time on the same Mac. Follow [Kiri’s four-engine methodology](https://docs.runkiri.com/benchmarks/) with the same Docker CLI, warm images, two CPUs and 8 GB per engine where supported. Use three warmups, 30 latency samples and five I/O samples. Keep raw results and report CLI timings separately from direct Engine API timings. Measure cold boot to agent readiness and uncached pulls separately.
 

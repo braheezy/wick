@@ -39,16 +39,39 @@ const Live = struct {
     job: Job,
     polls: [8]linux.pollfd,
     ready: i32,
+    name: [63]u8 = undefined,
+    name_len: usize = 0,
+
+    fn setup(live: *Live, pair: *Pair) !void {
+        const count = linux.recvfrom(live.ready, &live.name, live.name.len, linux.MSG.TRUNC, null, null);
+        if (linux.errno(count) == .INTR) return;
+        if (count == 0 or linux.errno(count) == .CONNRESET) {
+            live.polls[4].fd = -1;
+            return;
+        }
+        if (count > live.name.len or live.name_len != 0 or !@import("discovery.zig").valid(live.name[0..count])) return error.BadSetup;
+        pair.bridge.attach(live.service.pid, live.service.id == '2') catch |err| {
+            std.debug.print("bridge {s}\n", .{@errorName(err)});
+            _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
+            return;
+        };
+        if (linux.sendto(live.ready, "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
+    }
 
     fn start(fd: i32, id: u8, connected: bool, pair: ?*Pair) !Live {
         // The final writer closes on execve or startup failure. Do not join
         // the child's mount namespace while it is still assembling the root.
         var ready: [2]i32 = undefined;
-        if (linux.pipe2(&ready, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
+        if (pair != null) {
+            if (linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &ready) != 0) return error.SocketPair;
+        } else if (linux.pipe2(&ready, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
         errdefer close(ready[0]);
         const child = blk: {
             defer close(ready[1]);
-            break :blk try agent.spawnSlot(fd, if (connected) .NAT else .IMG, false, null, null, pair != null and id == '2');
+            const second = pair != null and id == '2';
+            const setup_fds = if (pair != null) ready else null;
+            const mode: protocol.Mode = if (connected) .NAT else .IMG;
+            break :blk try agent.spawnSlot(fd, mode, false, null, null, second, setup_fds);
         };
         errdefer close(child.out);
         errdefer close(child.err);
@@ -91,7 +114,9 @@ const Live = struct {
         const polls = &live.polls;
         const self = &live.service;
         if (polls[3].revents != 0) return true;
-        if (polls[4].revents != 0) polls[4].fd = -1;
+        if (polls[4].revents != 0) {
+            if (self.pair) |pair| try live.setup(pair) else polls[4].fd = -1;
+        }
         for (polls[1..3], "OE") |*pipe, kind| {
             if (pipe.revents != 0) try self.drain(pipe, kind, null);
         }
@@ -221,6 +246,7 @@ fn drain(self: *Service, pipe: *linux.pollfd, kind: u8, execution: ?*ExecChild) 
 // One console reader and one outstanding guest reply. Slot reuse is fenced
 // by the host's exit acknowledgement, including commands crossing that exit.
 const Pair = struct {
+    bridge: @import("bridge.zig") = .{},
     fd: i32,
     slots: [2]?Live = .{ null, null },
     seeded: bool = false,
@@ -267,8 +293,9 @@ const Pair = struct {
     }
 
     fn cycle(self: *Pair) !bool {
-        var polls: [17]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+        var polls: [18]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
         polls[0].fd = self.fd;
+        polls[17].fd = self.bridge.fd;
         var delay: i32 = -1;
         for (&self.slots, 0..) |*slot, i| {
             const live = if (slot.*) |*live| live else continue;
@@ -280,6 +307,14 @@ const Pair = struct {
         if (linux.errno(count) == .INTR) return false;
         if (count > polls.len) return error.ServicePoll;
         if (polls[0].revents != 0 and try self.receive(null)) return true;
+        if (polls[17].revents != 0) {
+            var names: [2][]const u8 = .{ "", "" };
+            for (&self.slots, 0..) |*slot, i| {
+                const live = if (slot.*) |*live| live else continue;
+                if (live.polls[4].fd < 0) names[i] = live.name[0..live.name_len];
+            }
+            self.bridge.respond(names);
+        }
         for (&self.slots, 0..) |*slot, i| {
             const live = if (slot.*) |*live| live else continue;
             for (&live.polls, polls[1 + 8 * i ..][0..8]) |*item, event| item.revents = event.revents;
@@ -299,6 +334,7 @@ const Pair = struct {
 pub fn servePair(fd: i32) !void {
     try @import("cgroup.zig").init();
     var pair = Pair{ .fd = fd };
+    defer if (pair.bridge.fd >= 0) close(pair.bridge.fd);
     defer for (&pair.slots) |*slot| {
         if (slot.*) |*live| live.deinit();
     };

@@ -22,22 +22,26 @@ fn close(fd: i32) void {
     if (linux.close(fd) != 0) std.process.exit(119);
 }
 
-fn address(ip: [4]u8, port: u16) Address {
+pub fn address(ip: [4]u8, port: u16) Address {
     return .{ .addr = @bitCast(ip), .port = std.mem.nativeToBig(u16, port) };
 }
 
-fn interface(name: []const u8) linux.ifreq {
+pub fn interface(name: []const u8) linux.ifreq {
     var req = std.mem.zeroes(linux.ifreq);
     @memcpy(req.ifrn.name[0..name.len], name);
     return req;
 }
 
 pub fn configure(mode: Mode) !void {
+    try configureLink(if (mode.host()) "eth0" else "lo", if (mode.host()) link.guest else null);
+}
+
+pub fn configureLink(name: []const u8, ip: ?[4]u8) !void {
     const fd = try socket();
     defer close(fd);
-    var req = interface(if (mode.host()) "eth0" else "lo");
-    if (mode.host()) {
-        @memcpy(std.mem.asBytes(&req.ifru.addr), std.mem.asBytes(&address(link.guest, 0)));
+    var req = interface(name);
+    if (ip) |local| {
+        @memcpy(std.mem.asBytes(&req.ifru.addr), std.mem.asBytes(&address(local, 0)));
         if (linux.ioctl(fd, linux.SIOCSIFADDR, @intFromPtr(&req)) != 0) return error.AssignAddress;
         @memcpy(std.mem.asBytes(&req.ifru.netmask), std.mem.asBytes(&address(.{ 255, 255, 255, 0 }, 0)));
         if (linux.ioctl(fd, linux.SIOCSIFNETMASK, @intFromPtr(&req)) != 0) return error.Netmask;

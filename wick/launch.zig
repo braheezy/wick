@@ -11,6 +11,7 @@ pub const settings_max = 16384;
 pub const tar_max = 32 * 1024 * 1024;
 pub const Limits = @import("Limits.zig");
 pub const Settings = struct {
+    service_name: Str = "",
     limits: Limits = .{},
     argv: []const Str,
     env: []const Str,
@@ -27,6 +28,7 @@ pub const Defaults = struct {
 };
 
 pub const Builder = struct {
+    service_name: Str = "",
     cwd: Str = "",
     limits: Limits = .{},
     io: Io,
@@ -54,6 +56,7 @@ pub const Builder = struct {
         @memcpy(argv[entry.len..count], args);
         const cwd = if (self.cwd.len > 0) self.cwd else defaults.WorkingDir;
         const settings = Settings{
+            .service_name = self.service_name,
             .argv = argv[0..count],
             .env = env,
             .layers = layers,

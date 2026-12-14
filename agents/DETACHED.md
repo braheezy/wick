@@ -265,7 +265,8 @@ Use the opt-in `pair` session for two simultaneous image workloads on one
 Docker socket in one ARM64 VM. The normal `serve` session still handles
 foreground commands, published ports and persistent volumes. Pair mode
 accepts detached starts only. Each service has a private network namespace.
-They cannot reach each other yet. Use trusted images and disposable data.
+Choose `--network wick` on both to enable the [private bridge and DNS](NETWORK.md#private-pair-network).
+Default and `none` stay isolated. Use trusted images and disposable data.
 
 Run the live Alpine test or start a manual session with a separate private
 store and an optional [project grant](PROJECTS.md).
@@ -283,8 +284,10 @@ zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
 Export the printed DOCKER_HOST in a second terminal.
 
 ```sh
-docker run -d --name alpha --pids-limit 8 alpine sleep 300
-docker run -d --name beta --pids-limit 6 alpine sleep 300
+docker run -d --network wick --name alpha --pids-limit 8 alpine sleep 300
+docker run -d --network wick --name beta --pids-limit 6 alpine sh -c \
+  'printf "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nbeta\n" | nc -l -p 8080 >/dev/null; sleep 300'
+docker exec alpha wget -qO- http://beta:8080/
 docker ps
 docker exec alpha sh -c 'echo alpha >/tmp/name'
 docker exec beta test ! -e /tmp/name
@@ -294,7 +297,7 @@ docker exec alpha cat /tmp/name
 ```
 
 - Created and exited containers hold their slots until removal. Duplicate
-  names and a third create return HTTP 409. Only one live service can hold
+  names (case-insensitive in pair mode) and a third create return HTTP 409. Only one live service can hold
   the project grant. Read-only and writable grants remain host-enforced.
 - Each slot has its own atomic launch record, exec sequence, private tmpfs
   root, process namespace, cgroup directory and retained client descriptors.

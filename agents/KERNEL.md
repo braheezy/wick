@@ -37,6 +37,8 @@ zig build linux-smoke -Dblock=true -- "$kernel"
 zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -- "$kernel"
 ```
 
+The pair network requires built-in `CONFIG_BRIDGE` and `CONFIG_VETH`.
+Rebuild older images with the updated fragment and artifact lock.
 VirtioFS is built in. Omit the Ubuntu guest module. The last command uses the
 installed Docker client against Wick's private socket. Append `--pull` for
 the live Docker Hub test. See [EMBED.md](EMBED.md) for lifecycle boundaries

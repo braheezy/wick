@@ -288,10 +288,10 @@ pub fn spawnFixture(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8) !Chil
 }
 
 pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32) !Child {
-    return spawnSlot(fd, mode, cache, arg, input, false);
+    return spawnSlot(fd, mode, cache, arg, input, false, null);
 }
 
-pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32, second: bool) !Child {
+pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32, second: bool, setup: ?[2]i32) !Child {
     const mounted = mode != .RUN;
     const volume = mode.volume();
     if (volume and !cache) return error.NoCache;
@@ -319,6 +319,7 @@ pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?
     }
     if (pid == 0) {
         close(fd);
+        if (setup) |ends| close(ends[0]);
         close(output[0]);
         close(diagnostic[0]);
         close(0);
@@ -342,7 +343,7 @@ pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?
         }
         if (mode == .IMG or mode == .NAT) {
             if (mode == .NAT) @import("network.zig").configureNat() catch std.process.exit(40);
-            @import("rootfs.zig").run(io, mode == .NAT, second) catch |err| {
+            @import("rootfs.zig").run(io, mode == .NAT, second, if (setup) |ends| ends[1] else null) catch |err| {
                 std.debug.print("{s}\n", .{@errorName(err)});
                 std.process.exit(126);
             };

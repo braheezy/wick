@@ -126,8 +126,21 @@ def run(vm, docker, env, stage, mode):
 
 def pair(cli, request, docker, env, work):
     def start(name, *options):
-        return cli("run", "-d", "--name", name, *options, "alpine", "sh", "-ec",
-                   f"echo {name} >/tmp/name; echo {name}; exec sleep 90").decode().strip()
+        return cli("run", "-d", "--network", "wick", "--name", name, *options, "alpine", "sh", "-ec",
+                   f"echo {name} >/tmp/name; echo {name}; "
+                   f"while :; do printf 'HTTP/1.0 200 OK\\r\\nContent-Length: {len(name)+1}"
+                   f"\\r\\n\\r\\n{name}\\n' | nc -l -p 8080 >/dev/null || exit 1; done").decode().strip()
+
+    def fetch(source, target):
+        data = cli("exec", source, "wget", "-T", "2", "-qO-", f"http://{target}:8080/name")
+        if data != f"{target}\n".encode():
+            raise RuntimeError(("wrong service", source, target, data))
+
+    def unreachable(source, target):
+        result = subprocess.run([docker, "exec", source, "wget", "-T", "2", "-qO-",
+                                 f"http://{target}:8080/name"], env=env, capture_output=True, timeout=6)
+        if result.returncode != 1:
+            raise RuntimeError(("unexpected connectivity", source, target, result))
 
     @contextmanager
     def busy(name):
@@ -176,6 +189,13 @@ def pair(cli, request, docker, env, work):
                 raise RuntimeError(("client lost at capacity", response.status))
     print("verified partial requests, capacity and concurrent exec", flush=True)
     request("POST", "/v1.52/containers/create?name=alpha", 409, {"Image": "alpine"})
+    request("POST", "/v1.52/containers/create?name=ALPHA", 409, {"Image": "alpine"})
+    request("POST", "/v1.52/containers/create?name=bad_name", 400,
+            {"Image": "alpine", "HostConfig": {"NetworkMode": "wick"}})
+    cli("run", "-d", "--network", "none", "--name", "solo", "alpine", "sleep", "60")
+    unreachable("solo", "10.74.0.2")
+    cli("kill", "solo")
+    cli("rm", "solo")
     cli("run", "-d", "--name", "limited", "--pids-limit=1", "alpine", "sleep", "60")
     denied = subprocess.run([docker, "exec", "limited", "true"], env=env, capture_output=True, timeout=5)
     if denied.returncode not in (125, 126):
@@ -191,6 +211,10 @@ def pair(cli, request, docker, env, work):
     b = start("beta", "--pids-limit=6", "--cpus=0.5", "-w", "/tmp")
     if cli("exec", "beta", "pwd") != b"/tmp\n" or cli("exec", "alpha", "pwd") != b"/\n":
         raise RuntimeError("exec crossed launch records")
+    fetch("alpha", "beta")
+    fetch("beta", "alpha")
+    if json.loads(cli("inspect", "alpha"))[0]["HostConfig"]["NetworkMode"] != "wick":
+        raise RuntimeError("missing network mode")
     request("POST", "/v1.52/containers/create?name=overflow", 409, {"Image": "alpine"})
     if set(cli("ps", "-q").decode().splitlines()) != {a[:12], b[:12]}:
         raise RuntimeError("service list")
@@ -215,7 +239,7 @@ def pair(cli, request, docker, env, work):
 
     for turn in range(12):
         cmd = ("missing-program",) if turn == 0 else ("sh", "-c", f"exit {turn}")
-        key = cli("run", "-d", "--name", "beta", "alpine", *cmd).decode().strip()
+        key = cli("run", "-d", "--network", "wick", "--name", "beta", "alpine", *cmd).decode().strip()
         if key == b:
             raise RuntimeError("stale identity")
         code = cli("wait", "beta")
@@ -223,6 +247,7 @@ def pair(cli, request, docker, env, work):
             raise RuntimeError(("exit mismatch", turn, code))
         cli("rm", key[:12])
         request("GET", f"/v1.52/containers/{key}/json", 404)
+    unreachable("alpha", "beta")
     print("verified failed startup and repeated independent exits", flush=True)
     start("beta", "--pids-limit=8")
     cli("stop", "-t", "0", "alpha")
@@ -230,6 +255,10 @@ def pair(cli, request, docker, env, work):
     if cli("exec", "beta", "cat", "/tmp/name") != b"beta\n":
         raise RuntimeError("sibling lost")
     start("gamma", "--pids-limit=8", "-v", f"{work}:/src")
+    fetch("beta", "gamma")
+    unreachable("beta", "alpha")
+    fetch("gamma", "beta")
+    print("verified isolated networking, bidirectional HTTP, DNS and slot reuse", flush=True)
     cli("exec", "gamma", "sh", "-ec", "echo guest >/src/source")
     if source.read_bytes() != b"guest\n":
         raise RuntimeError("replacement lost writable grant")
