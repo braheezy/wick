@@ -351,6 +351,75 @@ def exec_runs(docker, env, stage, live):
         cli("rm", "svc")
 
 
+def pair_service(cli, port, mapping):
+    def front():
+        cli("run", "-d", "--network", "wick", "--name", "web", "-p", mapping, "alpine",
+            "sh", "-ec", "while :; do nc -l -p 8080 -e nc db 8080; done")
+        if cli("port", "web", "8080/tcp") != f"127.0.0.1:{port}\n".encode():
+            raise RuntimeError("wrong publication")
+
+    def backend(write):
+        setup = "echo kept >/data/value; " if write else ""
+        serve = ("while :; do { printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 5\\r\\n\\r\\n'; "
+                 "cat /data/value; } | nc -l -p 8080 >/dev/null; done")
+        cli("run", "-d", "--network", "wick", "--name", "db", "-v",
+            "records:/data" + ("" if write else ":ro"), "alpine", "sh", "-ec", setup + serve)
+        if cli("port", "db") or cli("exec", "db", "cat", "/data/value") != b"kept\n":
+            raise RuntimeError("private service volume or port mismatch")
+
+    def fetch():
+        for _ in range(10):
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+            try:
+                client.request("GET", "/")
+                response = client.getresponse()
+                body = response.read(128)
+                if response.status != 200 or body != b"kept\n":
+                    raise RuntimeError((response.status, body))
+                return
+            except (OSError, http.client.HTTPException):
+                time.sleep(0.05)
+            finally:
+                client.close()
+        raise RuntimeError(("pair HTTP failed", cli("logs", "web"), cli("logs", "db")))
+
+    def remove(name):
+        cli("stop", "-t", "0", name)
+        cli("rm", name)
+
+    if cli("volume", "ls", "-q") != b"persist\n":
+        raise RuntimeError("pair lost disk inventory")
+    front()
+    cli("run", "-d", "--network", "wick", "--name", "conflict", "-p", mapping,
+        "alpine", "sleep", "60", success=False)
+    backend(True)
+    fetch()
+    cli("volume", "rm", "records", success=False)
+    remove("db")
+    backend(False)
+    fetch()
+    remove("web")
+    with socket.socket() as check:
+        check.settimeout(1)
+        if check.connect_ex(("127.0.0.1", port)) == 0:
+            raise RuntimeError("published listener survived stop")
+    front()
+    fetch()
+    remove("web")
+    remove("db")
+    cli("volume", "rm", "records")
+    # Swap the published slot, then leave a live listener for shutdown.
+    backend(True)
+    front()
+    fetch()
+    remove("web")
+    remove("db")
+    cli("volume", "rm", "records")
+    front()
+    print("verified pair HTTP, private backend replacement, volume and listener reuse", flush=True)
+    return port
+
+
 def network_runs(docker, env, mode):
     def cli(*args, success=True):
         result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=30)
@@ -385,6 +454,8 @@ def network_runs(docker, env, mode):
                 success=False)
             if cli("ps", "-aq"):
                 raise RuntimeError("failed start retained a container")
+    if mode == "--pair-service":
+        return pair_service(cli, port, mapping)
     generations = ("retry",) if mode == "--port-conflict" else ("first", "second")
     if mode == "--serve-service":
         generations = [str(index) for index in range(12)]
@@ -450,7 +521,7 @@ def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
-    volume_modes = ("--volumes", "--volumes-pull", "--volumes-service", "--serve-service")
+    volume_modes = ("--volumes", "--volumes-pull", "--volumes-service", "--serve-service", "--pair-service")
     if program and len(options) == 2 and options[0] in volume_modes:
         import volume_test
         service = network_runs if options[0].endswith("-service") else None

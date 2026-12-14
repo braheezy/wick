@@ -27,9 +27,9 @@ def run(probe, staging, program, image, seed, live, service, mode):
         for boot in boots:
             with tempfile.TemporaryDirectory(dir=staging) as stage:
                 args = [probe, stage, image, f"volumes={disk}", f"store={store}"]
-                serving = boot == "service" and mode == "--serve-service"
+                serving = boot == "service" and mode in ("--serve-service", "--pair-service")
                 if serving:
-                    args.insert(3, "serve")
+                    args.insert(3, "pair" if mode == "--pair-service" else "serve")
                 if boot == 0:
                     invalid = root / "invalid.ext4"
                     with invalid.open("wb") as stream:
@@ -60,12 +60,20 @@ def run(probe, staging, program, image, seed, live, service, mode):
                             else:
                                 raise RuntimeError("unlocked live disk")
                         if boot == "service":
-                            service(docker, env, mode)
+                            port = service(docker, env, mode)
                             if serving:
                                 vm.terminate()
                         else:
                             exercise(docker, env, boot, live)
                         vm.wait(timeout=15)
+                        if serving and mode == "--pair-service":
+                            import socket
+                            with socket.socket() as check:
+                                check.settimeout(1)
+                                if check.connect_ex(("127.0.0.1", port)) == 0:
+                                    raise RuntimeError("listener survived shutdown")
+                            with disk.open("r+b") as released:
+                                fcntl.flock(released, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         tail = output.result(timeout=5)
                         if vm.returncode or "VM resources released" not in tail or "flushes=" not in tail:
                             raise RuntimeError(tail[-1800:])

@@ -32,6 +32,30 @@ Checks also cover invalid disks, locking, in-use deletion, unsafe targets,
 volume recreation and cleanup. Alpine exercises deletion with a symlink
 pointing at another volume.
 
+## Two-service check
+
+Use the same seed and directories from the stock CLI checks.
+
+```sh
+zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Dwick-volumes=true -Dwick-nat=true -Doptimize=ReleaseSafe -- \
+  zig-out/kernel/Image --pair-service "$work/empty.ext4"
+```
+
+The service phase boots a [pair](DETACHED.md#two-detached-services) and
+reads the earlier inventory. The published frontend relays requests to
+`db:8080`. The backend creates a volume on first use and writes a file.
+Its replacement mounts the volume read-only. The test checks the HTTP body
+after replacing each service, swaps the publishing slot, rejects a second
+publisher and checks listener and disk release after shutdown.
+
+The primary owns one inventory and one pending mutation. PID 1 scans
+before PAIR. During the session it defers a crossing mutation until the
+outstanding service frame is acknowledged. The host routes completion to
+the requesting slot and responds with `1 A V` or final STOP. During a
+mutation, ping and container list remain available. Other requests can
+receive HTTP 409 until the guest confirms the change.
+
 ## Keep a disk between manual runs
 
 Copy the seed **once** to a new path outside the staging and image directories.
@@ -66,7 +90,7 @@ services before SIGTERM and the remaining disk checks.
 
 ## Scope
 
-- One active container and one named local volume per
+- One active container in serve mode or two in pair mode. One named local volume per
   container. Use trusted images while isolation work is pending.
 - Names are 2–24 ASCII characters starting with an alphanumeric character.
   Subsequent characters can also include dot, underscore and hyphen.
@@ -77,8 +101,9 @@ services before SIGTERM and the remaining disk checks.
 - New volume roots belong to guest UID and GID 65534. Mounts disable device
   nodes, setuid and execution. Read-only mounts also reject writes.
 - Use `docker volume create`, unfiltered `ls`, `inspect` and `rm`. First use
-  can create a missing volume. Mutations require an idle guest. Remove a
-  stopped container before deleting its volume.
+  can create a missing volume. Pair mode also supports creation while a sibling
+  runs. Deletion requires idle services and removal of every container
+  referencing the volume.
 
 ## Adapted Wick baseline
 

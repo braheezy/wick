@@ -75,12 +75,12 @@ pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named) !void {
 
 // Wick v1 volume exchange. L grants one inventory entry. '-' ends the
 // scan. C and D make a named directory or remove its tree, then return
-// '+' or '!'. There is no guest workload running during a mutation.
+// '+' or '!'. Deletion requires idle services. Creation may run alongside a sibling.
 pub fn control(fd: i32, frame: []const u8) !void {
-    const io = Io.Threaded.global_single_threaded.io();
-    const dir = try root(io);
-    defer dir.close(io);
     if (std.mem.eql(u8, frame, "1 V L\n")) {
+        const io = Io.Threaded.global_single_threaded.io();
+        const dir = try root(io);
+        defer dir.close(io);
         var iter = dir.iterate();
         for (0..mounts.volumes_max + 1) |_| {
             const entry = try iter.next(io) orelse return send(fd, "-");
@@ -92,10 +92,17 @@ pub fn control(fd: i32, frame: []const u8) !void {
         }
         return error.VolumeLimit;
     }
+    try send(fd, if (try change(frame)) "+" else "!");
+}
+
+pub fn change(frame: []const u8) !bool {
+    const io = Io.Threaded.global_single_threaded.io();
+    const dir = try root(io);
+    defer dir.close(io);
     if (frame.len < 9 or frame[5] != ' ' or frame[frame.len - 1] != '\n')
         return error.InvalidVolumeRequest;
-    mutate(io, dir, frame[4], frame[6 .. frame.len - 1]) catch return send(fd, "!");
-    try send(fd, "+");
+    mutate(io, dir, frame[4], frame[6 .. frame.len - 1]) catch return false;
+    return true;
 }
 
 fn mutate(io: Io, dir: Io.Dir, action: u8, name: []const u8) !void {

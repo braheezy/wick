@@ -40,6 +40,7 @@ context: *anyopaque,
 wake: *const fn (*anyopaque) void,
 pair: [2]i32 = undefined,
 thread: ?std.Thread = null,
+generation: u64 = 0,
 active: Atomic(u64) = .init(0),
 failed: Atomic(bool) = .init(false),
 tx: Queue = .{},
@@ -86,8 +87,11 @@ fn ip(bytes: [4]u8) c.struct_in_addr {
     return .{ .s_addr = @bitCast(bytes) };
 }
 
-pub fn start(self: *Nat, id: u64, binding: ?Binding) !void {
-    std.debug.assert(self.thread == null and id != 0);
+pub fn start(self: *Nat, binding: ?Binding) !void {
+    std.debug.assert(self.thread == null);
+    // Both slots reuse the same rings. Never reuse a frame generation.
+    const id = try std.math.add(u64, self.generation, 1);
+    self.generation = id;
     comptime std.debug.assert(c.SLIRP_MAJOR_VERSION == 4 and c.SLIRP_CONFIG_VERSION_MAX >= 6);
     const config = c.SlirpConfig{
         .version = 6,

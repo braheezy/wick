@@ -5,13 +5,13 @@
 Run the [pair probe](DETACHED.md#two-detached-services) with the pinned
 kernel. The built-in `wick` network accepts named detached services with
 one DNS label each (1–63 ASCII letters, digits or interior hyphens,
-excluding localhost). No Docker network creation, aliases, port publishing,
-default route, external DNS or libslirp are involved in this mode.
+excluding localhost). Pair mode has no default route, external DNS, network
+creation endpoint or aliases. Private communication works without libslirp.
 
 PID 1 creates `wick0` at 10.74.0.1/24 on first use. A close-on-exec socket
 carries the name from the trusted launcher and the link setup result back.
 One RTM_NEWLINK creates both veth ends, attaches the outer end to the
-bridge and places eth0 in the child's network namespace. Slots use
+bridge and places svc0 in the child's network namespace. Slots use
 10.74.0.2 and 10.74.0.3 with stable MACs. Linux switches service traffic
 inside the VM. Namespace teardown removes the veth pair.
 
@@ -21,6 +21,19 @@ their launcher sockets close. A records have zero TTL. Reaping retires
 the name before slot reuse. Clients retaining an IP can reach a later
 occupant of that slot. The live test exercises both directions on port
 8080, isolated access denial and replacement under a new name.
+
+### Publish one service
+
+With `-Dwick-nat=true` one named service on `--network wick` can request
+one explicit `-p 127.0.0.1:HOST:CONTAINER` TCP mapping. Either slot may own
+it. A second publisher receives HTTP 409. The host starts libslirp for the
+owner and tags queued frames with a generation shared across both slots.
+PID 1 moves the virtio NIC into that service's namespace. Its eth0 has a
+connected route to the forwarder at 10.73.0.1. Only svc0 carries private
+traffic. Linux returns eth0 to PID 1 on namespace teardown. A fixed bridge
+MAC keeps the DNS neighbor address valid when a sibling is replaced.
+
+See the [integrated test](VOLUMES.md#two-service-check) for the invocation.
 
 ## Single-service checks
 

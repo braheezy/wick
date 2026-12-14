@@ -39,6 +39,7 @@ const View = struct {
 
 names: [mounts.volumes_max]Name = undefined,
 count: usize = 0,
+second: bool = false,
 op: enum { idle, scan, create, mount, remove } = .idle,
 fd: i32 = -1,
 pending: Name = .{},
@@ -120,7 +121,7 @@ pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, pat
             return error.UnsupportedVolumeOptions;
         if (self.index(v.Name) != null) return show(fd, v.Name, "201 Created");
         if (self.count == self.names.len) return error.VolumeLimit;
-        if (server.state == .running) return busy(fd);
+        if (server.peer == null and server.state == .running) return busy(fd);
         self.pending = try Name.init(v.Name);
         self.op = .create;
     } else {
@@ -130,6 +131,10 @@ pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, pat
         if (!std.mem.eql(u8, req.method, "DELETE")) return error.BadMethod;
         if (server.state == .running or (server.state != .empty and
             std.mem.eql(u8, server.detached.volumeName(), name))) return busy(fd);
+        if (server.peer) |peer| {
+            if (peer.state == .running or (peer.state != .empty and
+                std.mem.eql(u8, peer.detached.volumeName(), name))) return busy(fd);
+        }
         self.pending = try Name.init(name);
         self.op = .remove;
     }
@@ -161,6 +166,7 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     defer {
         Server.close(self.fd);
         self.fd = -1;
+        self.second = false;
         self.op = .idle;
     }
     if (std.mem.eql(u8, data, "!")) {

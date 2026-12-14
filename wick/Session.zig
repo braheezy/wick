@@ -34,6 +34,10 @@ detached: bool = false,
 failed: std.atomic.Value(bool) = .init(false),
 signal_frame: [32]u8 = undefined,
 commands: [2]Commands = @splat(.{}),
+// Worker owns the buffer until publication. Only a guest reply permits reuse.
+volume_command: [32]u8 = undefined,
+volume_len: std.atomic.Value(usize) = .init(0),
+volume_pending: bool = false,
 pair_done: std.atomic.Value(bool) = .init(false),
 host_loop: ?*HostLoop = null,
 submit: std.Io.Event = .unset,
@@ -112,7 +116,7 @@ fn work(self: *Session) void {
             self.commands[0].retire();
         }
         self.result = self.process();
-        const listen = self.server.peer != null or (self.notify[0] >= 0 and
+        const listen = (self.server.peer != null and self.server.volume_store.op != .scan) or (self.notify[0] >= 0 and
             self.server.detached.enabled and self.server.state == .running);
         self.ready.set(self.io);
         self.wake(self.context);
@@ -154,7 +158,13 @@ fn waitDetached(self: *Session) !void {
         var pending = try self.commands[0].publish(server, server.stopping, self.io);
         if (server.peer) |peer| {
             if (try self.commands[1].publish(peer, server.stopping, self.io)) pending = true;
-            if (server.stopping and server.state != .running and peer.state != .running) {
+            if (!self.volume_pending and server.volume_store.op != .idle) {
+                const len = try server.volume_store.command(&self.volume_command);
+                self.volume_pending = true;
+                self.volume_len.store(len, .release);
+                pending = true;
+            }
+            if (!self.volume_pending and server.stopping and server.state != .running and peer.state != .running) {
                 self.pair_done.store(true, .release);
                 pending = true;
             }
@@ -177,6 +187,11 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
         if (self.pair_done.load(.acquire)) {
             self.phase = .done;
             return "1 STOP\n";
+        }
+        const len = self.volume_len.swap(0, .acquire);
+        if (len != 0) {
+            @memcpy(self.signal_frame[0..len], self.volume_command[0..len]);
+            return self.signal_frame[0..len];
         }
         for (&self.commands, "12") |*commands, id| {
             if (try commands.take(id, &self.signal_frame)) |bytes| return bytes;
@@ -213,7 +228,25 @@ fn process(self: *Session) !usize {
         if (self.overlap) |*jobs| return jobs.step(self.io, self.server, line, &self.response);
         var server = self.server;
         if (server.peer) |peer| {
-            if (std.mem.eql(u8, line, "1 HELLO")) {
+            const hello = std.mem.eql(u8, line, "1 HELLO");
+            if (hello or std.mem.startsWith(u8, line, "1 V ")) {
+                const catalog = &server.volume_store;
+                if (hello) {
+                    if (server.volumes) catalog.begin();
+                } else {
+                    if (catalog.op != .scan and (!self.volume_pending or self.volume_len.load(.acquire) != 0))
+                        return error.UnexpectedVolumeReply;
+                    const target = if (catalog.second) peer else server;
+                    try catalog.reply(target, line[4..]);
+                    if (self.volume_pending) {
+                        self.volume_pending = false;
+                        const stopping = server.stopping and server.state != .running and peer.state != .running;
+                        const reply: []const u8 = if (stopping) "1 STOP\n" else "1 A V\n";
+                        @memcpy(self.response[0..reply.len], reply);
+                        return reply.len;
+                    }
+                }
+                if (catalog.op == .scan) return catalog.command(&self.response);
                 @memcpy(self.response[0..7], "1 PAIR\n");
                 return 7;
             }
@@ -225,7 +258,7 @@ fn process(self: *Session) !usize {
         }
         const size = try Server.exchange(server, line, &self.response);
         if (self.server.peer) |peer| {
-            if (self.server.stopping and self.server.state != .running and peer.state != .running) {
+            if (!self.volume_pending and self.server.stopping and self.server.state != .running and peer.state != .running) {
                 self.server.drainExec();
                 @memcpy(self.response[0..7], "1 STOP\n");
                 return 7;
@@ -245,6 +278,10 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.count = 0;
     const bytes = self.response[0..try self.result];
     if (self.server.peer != null) {
+        if (std.mem.startsWith(u8, bytes, "1 V ")) {
+            self.phase = .volume;
+            return bytes;
+        }
         self.detached = true;
         self.phase = if (std.mem.eql(u8, bytes, "1 STOP\n")) .done else .running;
         return bytes;
@@ -334,7 +371,8 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
         .pending, .done => return error.ControlBusy,
         .volume => if (!std.mem.startsWith(u8, line, "1 V ")) return error.BadGuestFrame,
         .opening => if (!std.mem.eql(u8, line, "1 HELLO")) return error.ExpectedHello,
-        .running => if (self.overlap == null) {
+        .running => if (self.overlap == null) frames: {
+            if (self.server.peer != null and self.server.volumes and (std.mem.eql(u8, line, "1 V +") or std.mem.eql(u8, line, "1 V !"))) break :frames;
             if (self.memory == .ready and std.mem.eql(u8, line, "1 IDLE")) {
                 self.memory = .idle;
                 return 0;
@@ -877,7 +915,9 @@ const Commands = struct {
         if (record.start_pending) {
             record.start_pending = false;
             const ns = std.Io.Clock.real.now(io).nanoseconds;
-            self.start.store(std.math.cast(u63, ns) orelse return error.InvalidHostTime, .release);
+            const timestamp = std.math.cast(u63, ns) orelse return error.InvalidHostTime;
+            const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
+            self.start.store(publish_bit | timestamp, .release);
             pending = true;
         }
         if (record.execution.pending) {
@@ -904,7 +944,7 @@ const Commands = struct {
         const executing = self.exec.load(.acquire) != 0;
         if (self.start.load(.acquire) != 0) {
             const ns = self.start.swap(0, .acquire);
-            const request = Request{ .mode = .DET, .id = id, .unix_ns = @intCast(ns) };
+            const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
             return output[0..try request.encode(output)];
         }
         if (executing) {
@@ -946,6 +986,11 @@ test "pair commands preserve start before exec and stop across backpressure" {
     try t.expectEqualStrings("1 J 2 07\n", (try session.pollControl(true)).?);
     try t.expectEqualStrings("1 K 2 0\n", (try session.pollControl(true)).?);
     try t.expect(try session.pollControl(true) == null);
+    peer.online = true;
+    peer.start_pending = true;
+    try t.expect(try session.commands[1].publish(&peer, false, t.io));
+    const published = try Request.decode((try session.pollControl(true)).?);
+    try t.expect(published.mode == .PUB and published.id == '2' and published.unix_ns != null);
     try t.expectError(error.UnknownService, exchange(&session, "1 X 0 0", &.{}));
     try t.expectError(error.UnknownService, exchange(&session, "1 o 3 01 fa", &.{}));
     try t.expect(session.phase == .running and session.count == 0);
@@ -979,4 +1024,46 @@ test "pair exit acknowledges only the exiting slot and retires its unsent contro
     try t.expect(try session.commands[1].take('2', &session.signal_frame) == null);
     try t.expectEqualStrings("1 K 1 0\n", (try session.commands[0].take('1', &session.signal_frame)).?);
     try t.expectError(error.BadGuestFrame, session.process());
+}
+
+test "pair volume scan precedes service starts and failed create only cancels its slot" {
+    const t = std.testing;
+    const Harness = struct {
+        fn wake(_: *anyopaque) void {}
+        fn frame(session: *Session, line: []const u8) ![]const u8 {
+            @memcpy(session.frames[0][0..line.len], line);
+            session.lengths[0] = line.len;
+            return session.response[0..try session.process()];
+        }
+    };
+    var peer = Server{ .listener = -1, .slot = '2' };
+    var primary = Server{ .listener = -1, .slot = '1', .peer = &peer, .volumes = true };
+    var session = Session{
+        .io = t.io,
+        .server = &primary,
+        .context = &primary,
+        .wake = Harness.wake,
+        .count = 1,
+        .notify = .{ 0, -1 },
+    };
+    try t.expectEqualStrings("1 V L\n", try Harness.frame(&session, "1 HELLO"));
+    try t.expectEqualStrings("1 V L\n", try Harness.frame(&session, "1 V saved"));
+    try t.expectEqualStrings("1 PAIR\n", try Harness.frame(&session, "1 V -"));
+    primary.state = .running;
+    peer.state = .created;
+    const catalog = &primary.volume_store;
+    try t.expect(try catalog.mount(-1, "fresh"));
+    catalog.second = true;
+    session.phase = .running;
+    session.detached = true;
+    session.volume_pending = true;
+    session.volume_len.store(try catalog.command(&session.volume_command), .release);
+    try t.expectError(error.UnexpectedVolumeReply, Harness.frame(&session, "1 V +"));
+    try t.expect(try session.pollControl(false) == null);
+    try t.expectEqualStrings("1 V C fresh\n", (try session.pollControl(true)).?);
+    try t.expect(try session.pollControl(true) == null);
+    try t.expectEqualStrings("1 A V\n", try Harness.frame(&session, "1 V !"));
+    try t.expect(primary.state == .running and peer.state == .empty);
+    try t.expect(!catalog.second and catalog.count == 1 and !session.volume_pending);
+    try t.expectError(error.UnexpectedVolumeReply, Harness.frame(&session, "1 V +"));
 }

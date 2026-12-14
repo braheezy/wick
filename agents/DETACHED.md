@@ -266,7 +266,9 @@ Docker socket in one ARM64 VM. The normal `serve` session still handles
 foreground commands, published ports and persistent volumes. Pair mode
 accepts detached starts only. Each service has a private network namespace.
 Choose `--network wick` on both to enable the [private bridge and DNS](NETWORK.md#private-pair-network).
-Default and `none` stay isolated. Use trusted images and disposable data.
+Default and `none` stay isolated. Enable [pair publishing and volumes](VOLUMES.md#two-service-check)
+to expose one service on loopback and attach persistent data. Use trusted
+images and disposable data.
 
 Run the live Alpine test or start a manual session with a separate private
 store and an optional [project grant](PROJECTS.md).
@@ -303,8 +305,8 @@ docker exec alpha cat /tmp/name
   root, process namespace, cgroup directory and retained client descriptors.
   The listener and image store belong to the primary session. One lifecycle
   worker serializes Docker requests while both services run in the guest.
-- Wick v1 replies to HELLO with PAIR. PID 1 polls the console and both
-  services in a single loop. The VM owner sends DET, exec and stop in
+- Wick v1 replies to HELLO with PAIR after any volume inventory scan. PID 1 polls the console and both
+  services in a single loop. The VM owner sends DET or PUB, exec and stop in
   order per slot. The console digits 1 and 2 identify slots. Random Docker
   IDs identify container generations. The guest reaps the service and exec
   launcher and removes the cgroup before reporting exit. It waits for ACK

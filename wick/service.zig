@@ -39,6 +39,7 @@ const Live = struct {
     job: Job,
     polls: [8]linux.pollfd,
     ready: i32,
+    published: bool,
     name: [63]u8 = undefined,
     name_len: usize = 0,
 
@@ -50,12 +51,12 @@ const Live = struct {
             return;
         }
         if (count > live.name.len or live.name_len != 0 or !@import("discovery.zig").valid(live.name[0..count])) return error.BadSetup;
-        pair.bridge.attach(live.service.pid, live.service.id == '2') catch |err| {
+        pair.bridge.attach(live.service.pid, live.service.id == '2', live.published) catch |err| {
             std.debug.print("bridge {s}\n", .{@errorName(err)});
             _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
             return;
         };
-        if (linux.sendto(live.ready, "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
+        if (linux.sendto(live.ready, if (live.published) "P" else "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
     }
 
     fn start(fd: i32, id: u8, connected: bool, pair: ?*Pair) !Live {
@@ -70,7 +71,7 @@ const Live = struct {
             defer close(ready[1]);
             const second = pair != null and id == '2';
             const setup_fds = if (pair != null) ready else null;
-            const mode: protocol.Mode = if (connected) .NAT else .IMG;
+            const mode: protocol.Mode = if (connected and pair == null) .NAT else .IMG;
             break :blk try agent.spawnSlot(fd, mode, false, null, null, second, setup_fds);
         };
         errdefer close(child.out);
@@ -88,6 +89,7 @@ const Live = struct {
         return .{
             .job = job,
             .ready = ready[0],
+            .published = connected and pair != null,
             .polls = polls,
             .service = .{ .fd = fd, .id = id, .pid = child.pid, .target = pidfd, .pair = pair },
         };
@@ -246,6 +248,10 @@ fn drain(self: *Service, pipe: *linux.pollfd, kind: u8, execution: ?*ExecChild) 
 // One console reader and one outstanding guest reply. Slot reuse is fenced
 // by the host's exit acknowledgement, including commands crossing that exit.
 const Pair = struct {
+    volumes: bool,
+    network: bool,
+    mutation: [32]u8 = undefined,
+    mutation_len: usize = 0,
     bridge: @import("bridge.zig") = .{},
     fd: i32,
     slots: [2]?Live = .{ null, null },
@@ -266,16 +272,24 @@ const Pair = struct {
             if (awaiting == null or awaiting.? != line[4]) return error.BadAck;
             return true;
         }
+        // A volume request may cross an outstanding service ACK. Delay
+        // its reply until the console is free again.
+        if (self.volumes and std.mem.startsWith(u8, line, "1 V ")) {
+            if (self.mutation_len != 0) return error.DuplicateMutation;
+            @memcpy(self.mutation[0..n], line);
+            self.mutation_len = n;
+            return false;
+        }
         if (n == 25) {
             const request = try protocol.Request.decode(line);
-            if (request.mode != .DET) return error.BadServiceCommand;
+            if (request.mode != .DET and !(self.network and request.mode == .PUB)) return error.BadServiceCommand;
             const slot = &self.slots[try protocol.slotIndex(request.id)];
             if (slot.* != null) return error.DuplicateStart;
             if (!self.seeded) {
                 try agent.seedClock(request.unix_ns.?);
                 self.seeded = true;
             }
-            slot.* = try Live.start(self.fd, request.id, false, self);
+            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self);
             return false;
         }
         const slot = &self.slots[try protocol.slotIndex(line[4])];
@@ -288,11 +302,18 @@ const Pair = struct {
     fn send(self: *Pair, id: u8, line: []const u8) !void {
         if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
         // Each slot admits at most one start, one exec and one stop before ACK.
-        for (0..7) |_| if (try self.receive(id)) return;
+        // One shared volume mutation may also cross the acknowledgement.
+        for (0..8) |_| if (try self.receive(id)) return;
         return error.MissingAck;
     }
 
     fn cycle(self: *Pair) !bool {
+        if (self.mutation_len != 0) {
+            const ok = try @import("volume_guest.zig").change(self.mutation[0..self.mutation_len]);
+            self.mutation_len = 0;
+            try self.send('V', if (ok) "1 V +\n" else "1 V !\n");
+            return self.done;
+        }
         var polls: [18]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
         polls[0].fd = self.fd;
         polls[17].fd = self.bridge.fd;
@@ -331,9 +352,9 @@ const Pair = struct {
     }
 };
 
-pub fn servePair(fd: i32) !void {
+pub fn servePair(fd: i32, volumes: bool, network: bool) !void {
     try @import("cgroup.zig").init();
-    var pair = Pair{ .fd = fd };
+    var pair = Pair{ .fd = fd, .volumes = volumes, .network = network };
     defer if (pair.bridge.fd >= 0) close(pair.bridge.fd);
     defer for (&pair.slots) |*slot| {
         if (slot.*) |*live| live.deinit();

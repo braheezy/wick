@@ -20,6 +20,7 @@ listener: i32,
 // The primary owns the listener. Only its lifecycle worker touches the
 // sibling record, which borrows the listener, store and shutdown descriptor.
 peer: ?*Server = null,
+primary: ?*Server = null,
 slot: ?u8 = null,
 start_pending: bool = false,
 detached: Detached = .{},
@@ -52,7 +53,6 @@ state: enum { empty, created, running, exited } = .empty,
 number: u8 = '0',
 shutdown_fd: i32 = -1,
 stopping: bool = false,
-generation: u64 = 0,
 identity: [64]u8 = @splat('0'),
 exit_code: u8 = 0,
 automatic: bool = false,
@@ -281,6 +281,8 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         std.mem.eql(u8, path, "/containers/json"))
         return self.detached.list(self, fd, request.path);
     if (self.peer) |peer| {
+        if (self.volume_store.op != .idle and !std.mem.eql(u8, path, "/_ping"))
+            return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
         const create = post and std.mem.eql(u8, path, "/containers/create");
         const pull = post and std.mem.eql(u8, path, "/images/create");
         if (create) {
@@ -383,14 +385,20 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
-        const online = self.nat != null and image_run and !std.mem.eql(u8, net, "none");
+        const can_publish = self.nat != null and image_run and (if (self.slot != null) private else !std.mem.eql(u8, net, "none"));
         const limits = @import("Limits.zig").parse(value.HostConfig) catch {
             const message = "{\"message\":\"invalid or unsupported limits\"}";
             return respond(fd, "400 Bad Request", message);
         };
         if (!image_run and limits.enabled()) return error.UnsupportedLimits;
-        const binding = publish.parse(value.HostConfig, online) catch
+        const binding = publish.parse(value.HostConfig, can_publish) catch
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
+        const online = can_publish and (self.slot == null or binding != null);
+        if (online and self.slot != null) {
+            const sibling = self.primary orelse self.peer.?;
+            if (sibling.online and (sibling.state == .running or sibling.state == .created))
+                return respond(fd, "409 Conflict", "{\"message\":\"published interface in use\"}");
+        }
         const named = if (image_run)
             try mounts.imageMount(value.HostConfig, self.project, self.volumes)
         else
@@ -435,14 +443,14 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         }
         errdefer self.clearStage();
         const next = self.slot orelse if (self.number == '9') '1' else self.number + 1;
-        const generation = try std.math.add(u64, self.generation, 1);
         try self.assignId(next);
         const pending = if (named != null and !bind)
-            try self.volume_store.mount(fd, named.?.name)
+            try (self.primary orelse self).volume_store.mount(fd, named.?.name)
         else
             false;
-        if (!pending) try self.created(fd);
-        self.generation = generation;
+        if (pending) {
+            (self.primary orelse self).volume_store.second = self.slot == '2';
+        } else try self.created(fd);
         self.execution = .{};
         self.detached = detached;
         self.detached.limits = limits;
@@ -520,7 +528,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
             if (detach and self.inputs != null) return error.RequiresListener;
             if (Nat != void and self.online and !self.lose_exit) {
-                self.nat.?.start(self.generation, self.binding) catch {
+                self.nat.?.start(self.binding) catch {
                     self.markExited(125);
                     try self.finishClients();
                     self.state = .empty;
@@ -1064,7 +1072,7 @@ pub fn markExited(self: *Server, code: u8) void {
     if (self.state == .running and self.detached.project)
         self.project.?.access.store(0, .release);
     self.execution.finish(self, 125);
-    if (Nat != void) {
+    if (Nat != void and self.online and self.state == .running) {
         if (self.nat) |nat| nat.stop();
     }
     self.clearStage();

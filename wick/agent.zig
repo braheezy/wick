@@ -84,8 +84,8 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             return @import("supervisor.zig").serve(fd, frame[0..size]);
         }
         if (index == 0 and size == 7 and std.mem.eql(u8, frame[0..7], "1 PAIR\n")) {
-            if (volumes or cache or network or balloon) return error.UnsupportedSession;
-            return @import("service.zig").servePair(fd);
+            if (cache or balloon) return error.UnsupportedSession;
+            return @import("service.zig").servePair(fd, volumes, network);
         }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
         if (size > frame.len) return error.ReadRequest;

@@ -36,7 +36,7 @@ pub fn main(init: std.process.Init) !void {
         (std.mem.eql(u8, args[expected], "serve") or std.mem.eql(u8, args[expected], "pair")))
     {
         trial.pair = std.mem.eql(u8, args[expected], "pair");
-        if (trial.pair and (volumes_enabled or nat_enabled or net_enabled or balloon_enabled))
+        if (trial.pair and (net_enabled or balloon_enabled))
             return error.UnsupportedPairOptions;
         trial.serve = true;
         args = args[0..expected];
@@ -349,6 +349,8 @@ fn imageSession(
             .listener = server.listener,
             .shutdown_fd = signals.fd,
             .slot = '2',
+            .primary = &server,
+            .volumes = volumes_enabled,
             .image_stage = stage,
             .project = server.project,
         };
@@ -533,10 +535,12 @@ fn bootGuest(
         nat.* = .{ .context = vm, .wake = wakeVm };
         try nat.init();
         server.nat = nat;
+        if (server.peer) |sibling| sibling.nat = nat;
         devices.net.backend = .{ .context = nat, .exchange = Nat.transmit, .queued = true };
     }
     defer if (nat_enabled) {
         server.nat = null;
+        if (server.peer) |sibling| sibling.nat = null;
         nat.deinit();
     };
     try vm.start(io, .{
