@@ -27,10 +27,22 @@ fn ensure(io: Io, dir: Io.Dir, name: []const u8) !Io.Dir {
 
 pub fn prepare(io: Io, volume: mounts.Named) !i32 {
     try volume.validate();
+    if (volume.project) {
+        const project = try Io.Dir.openDirAbsolute(io, "/image/src/project", .{
+            .follow_symlinks = false,
+            .iterate = true,
+        });
+        defer project.close(io);
+        return cloneTree(project);
+    }
     const dir = try root(io);
     defer dir.close(io);
     const selected = try dir.openDir(io, volume.name, .{ .follow_symlinks = false, .iterate = true });
     defer selected.close(io);
+    return cloneTree(selected);
+}
+
+fn cloneTree(selected: Io.Dir) !i32 {
     const open_tree_clone = 1;
     const flags = open_tree_clone | linux.AT.EMPTY_PATH | @as(u32, @bitCast(linux.O{ .CLOEXEC = true }));
     const raw = linux.syscall3(.open_tree, @intCast(selected.handle), @intFromPtr(""), flags);

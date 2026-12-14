@@ -21,8 +21,9 @@ comptime {
     std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
 }
 
-// One header plus a batch of forget records covering the entire export table.
-pub const input_max = 4096;
+// Include both wire headers so a full negotiated WRITE fits the worker snapshot.
+pub const max_write = 4096;
+pub const input_max = @sizeOf(Input) + @sizeOf(abi.fuse_write_in) + max_write;
 
 pub const Device = struct {
     transport: mmio.Transport,
@@ -160,7 +161,7 @@ pub const Device = struct {
             return reply.put(abi.fuse_init_out{
                 .major = 7,
                 .minor = 31,
-                .max_write = 4096,
+                .max_write = max_write,
                 .flags = request.flags & supported,
             });
         }

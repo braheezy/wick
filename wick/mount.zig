@@ -140,8 +140,10 @@ pub const Named = struct {
     target: []const u8,
     read_only: bool = false,
     no_copy: bool = false,
+    project: bool = false,
 
     pub fn validate(self: Named) !void {
+        if (self.project and !std.mem.eql(u8, self.name, "project")) return error.InvalidProject;
         if (!validName(self.name)) return error.InvalidVolumeName;
         if (self.target.len < 2 or self.target.len > 256 or self.target[0] != '/')
             return error.InvalidVolumeTarget;
@@ -156,7 +158,17 @@ pub const Named = struct {
     }
 };
 
+pub const Project = struct {
+    path: []const u8,
+    writable: bool,
+    access: *std.atomic.Value(u8),
+};
+
 pub fn named(host: HostConfig) !?Named {
+    return imageMount(host, null, true);
+}
+
+pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
     const binds: []const []const u8 = host.Binds orelse &.{};
     const mounts: []const Mount = host.Mounts orelse &.{};
     if ((host.VolumesFrom != null and host.VolumesFrom.?.len != 0) or host.Tmpfs != null)
@@ -172,12 +184,27 @@ pub fn named(host: HostConfig) !?Named {
         const ro = std.mem.eql(u8, mode, "ro");
         if ((!ro and !std.mem.eql(u8, mode, "rw")) or fields.next() != null)
             return error.UnsupportedMount;
-        result = .{ .name = name, .target = target, .read_only = ro };
+        result = .{
+            .name = name,
+            .target = target,
+            .read_only = ro,
+            .project = std.fs.path.isAbsolute(name),
+        };
     } else {
         const m = mounts[0];
-        if (!std.mem.eql(u8, m.Type, "volume") or m.BindOptions != null or
-            m.TmpfsOptions != null or m.Consistency.len != 0) return error.UnsupportedMount;
-        result = .{ .name = m.Source, .target = m.Target, .read_only = m.ReadOnly };
+        const bind = std.mem.eql(u8, m.Type, "bind");
+        if (!bind and !std.mem.eql(u8, m.Type, "volume")) return error.UnsupportedMount;
+        if (m.TmpfsOptions != null or m.Consistency.len != 0) return error.UnsupportedMount;
+        if (m.BindOptions) |opts| {
+            if (!bind or opts != .object or opts.object.count() != 0) return error.UnsupportedMount;
+        }
+        if (bind and m.VolumeOptions != null) return error.UnsupportedMount;
+        result = .{
+            .name = m.Source,
+            .target = m.Target,
+            .read_only = m.ReadOnly,
+            .project = bind,
+        };
         if (m.VolumeOptions) |opts| {
             if (opts != .object) return error.UnsupportedMount;
             if (opts.object.count() != 0) {
@@ -187,6 +214,15 @@ pub fn named(host: HostConfig) !?Named {
             }
         }
     }
+    if (result.project) {
+        if (!std.fs.path.isAbsolute(result.name)) return error.UnsupportedMount;
+        const allowed = project orelse return error.UnsupportedMount;
+        if (!std.mem.eql(u8, allowed.path, result.name)) return error.NoExport;
+        if (!result.read_only and !allowed.writable) return error.ReadOnlyProject;
+        // Host paths stay out of the guest launch record.
+        result.name = "project";
+        result.no_copy = true;
+    } else if (!volumes) return error.UnsupportedMount;
     try result.validate();
     return result;
 }
@@ -231,4 +267,25 @@ test "explicit NoCopy is distinct from an implicit volume mount" {
     defer config.deinit();
     const selected = (try named(config.value)).?;
     try t.expect(selected.no_copy and !selected.read_only);
+}
+
+test "project mounts require exact authority and keep host paths out of launch settings" {
+    const t = std.testing;
+    var access = std.atomic.Value(u8).init(0);
+    const allowed = Project{ .path = "/work", .writable = false, .access = &access };
+    var host = HostConfig{ .NetworkMode = "none", .Binds = &.{"/work:/workspace:ro"} };
+    const selected = (try imageMount(host, allowed, false)).?;
+    try t.expect(selected.project and selected.read_only and selected.no_copy);
+    try t.expectEqualStrings("project", selected.name);
+    try t.expectEqualStrings("/workspace", selected.target);
+    try t.expectError(error.UnsupportedMount, imageMount(host, null, true));
+    host.Binds = &.{"/work:/workspace"};
+    try t.expectError(error.ReadOnlyProject, imageMount(host, allowed, true));
+    for ([_][]const u8{ "/work2:/workspace:ro", "/work/../work:/workspace:ro", "/work/sub:/workspace:ro" }) |bind| {
+        host.Binds = &.{bind};
+        try t.expectError(error.NoExport, imageMount(host, allowed, true));
+    }
+    host.Binds = &.{ "/work:/workspace:ro", "cache:/cache" };
+    try t.expectError(error.ConflictingMounts, imageMount(host, allowed, true));
+    try t.expectEqual(0, access.load(.acquire));
 }

@@ -9,6 +9,9 @@ const abi = fs.abi;
 const Reply = fs.Reply;
 const PathPool = @import("PathPool.zig");
 const max_nodes = 4096;
+// The second pinned root has a separate path pool, descriptor table and
+// node ID range. The project never contains the launch or exec records.
+const project_id = 1 << 62;
 const max_fds = 128; // Excludes the root, temporary path probes and directory streams.
 const bucket_count = 2 * max_nodes;
 const Slot = u16; // Zero is the root and the end of a hash chain.
@@ -41,7 +44,8 @@ const Node = struct {
     fd: c_int = -1,
     id: u64 = 0,
     lookups: u64 = 0,
-    opens: u32 = 0,
+    opens: u16 = 0,
+    writers: u16 = 0,
     directory: bool = false,
     admitted: bool = false,
     path: PathPool.Path = .{},
@@ -114,6 +118,8 @@ pub const Profile = @import("FsProfile.zig");
 const scale_fixture = !@import("builtin").is_test and @import("options").scale;
 const profiling = @import("builtin").is_test or @import("options").tree_profile;
 profile: if (profiling) ?*Profile else void = if (profiling) null else {},
+project: ?*Export = null,
+access: std.atomic.Value(u8) = .init(0),
 nodes: []Node = &.{},
 paths: PathPool = .{},
 buckets: [bucket_count]Slot = @splat(0),
@@ -192,11 +198,46 @@ pub fn open(self: *Export, path: [:0]const u8) !void {
     self.nodes[0] = .{ .id = 1, .fd = fd, .directory = true };
 }
 
+fn contains(parent: []const u8, child: []const u8) bool {
+    return std.mem.startsWith(u8, child, parent) and
+        (parent.len == 1 or child.len == parent.len or child[parent.len] == '/');
+}
+
+pub fn openProject(
+    self: *Export,
+    io: std.Io,
+    path: [:0]const u8,
+    stage: *Export,
+    store: std.Io.Dir,
+    disk: ?[]const u8,
+) !void {
+    try self.open(path);
+    errdefer self.deinit();
+    var first: PathPool.Buffer = undefined;
+    var second: PathPool.Buffer = undefined;
+    const dir = std.Io.Dir{ .handle = self.nodes[0].fd };
+    const actual = first[0..try dir.realPath(io, &first)];
+    if (actual.len <= 1) return error.InvalidProject;
+    const staging = std.Io.Dir{ .handle = stage.nodes[0].fd };
+    for ([_]std.Io.Dir{ staging, store }) |other| {
+        const private = second[0..try other.realPath(io, &second)];
+        if (contains(actual, private) or contains(private, actual)) return error.ProjectOverlap;
+    }
+    if (disk) |file| {
+        const size = try std.Io.Dir.realPathFileAbsolute(io, file, &second);
+        if (contains(actual, second[0..size])) return error.ProjectOverlap;
+    }
+    self.nodes[0].id = project_id;
+    self.generation = project_id / max_nodes + 1;
+}
+
 pub fn backend(self: *Export) fs.Device.Backend {
     return .{ .context = self, .plus = self.plus, .request = request, .reset = reset };
 }
 
 pub fn deinit(self: *Export) void {
+    if (self.project) |tree| tree.deinit();
+    self.project = null;
     reset(self);
     close(self.nodes[0].fd);
     std.heap.page_allocator.free(self.nodes);
@@ -232,6 +273,7 @@ fn close(fd: c_int) void {
 
 fn reset(context: *anyopaque) void {
     const self: *Export = @ptrCast(@alignCast(context));
+    if (self.project) |tree| reset(tree);
     for (&self.scans) |*scan| scan.finish();
     if (self.nodes.len == 0) return;
     for (self.owners) |slot| {
@@ -261,7 +303,7 @@ fn bucket(path: []const u8) usize {
 }
 
 fn retire(self: *Export, node: *Node) void {
-    if (node.id == 1 or node.lookups != 0 or node.opens != 0) return;
+    if (node == &self.nodes[0] or node.lookups != 0 or node.opens != 0) return;
     const slot = node.id % max_nodes;
     var link = &self.buckets[node.bucket_index];
     for (0..max_nodes) |_| {
@@ -347,7 +389,30 @@ fn forget(self: *Export, id: u64, count: u64) void {
 }
 
 fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Reply) void {
-    const self: *Export = @ptrCast(@alignCast(context));
+    const owner: *Export = @ptrCast(@alignCast(context));
+    const self = if (owner.project != null and header.nodeid >= project_id)
+        owner.project.?
+    else
+        owner;
+    if (owner.project) |tree| {
+        if (header.nodeid == 1 and header.opcode == abi.FUSE_LOOKUP and
+            std.mem.eql(u8, body, "project\x00"))
+        {
+            if (tree.access.load(.acquire) == 0) return reply.fail(.ACCES);
+            var stat: c.Stat = undefined;
+            if (c.fstat(tree.nodes[0].fd, &stat) != 0) return reply.fail(.IO);
+            return reply.put(abi.fuse_entry_out{
+                .nodeid = project_id,
+                .attr = tree.attr(project_id, stat),
+            });
+        }
+        if (self == tree and tree.access.load(.acquire) == 0 and
+            header.opcode != abi.FUSE_FORGET and header.opcode != abi.FUSE_BATCH_FORGET and
+            header.opcode != abi.FUSE_RELEASE and header.opcode != abi.FUSE_RELEASEDIR)
+        {
+            return reply.fail(.ACCES);
+        }
+    }
     // The serial fixture opens the root once per traversal.
     if (profiling and header.opcode == abi.FUSE_OPENDIR and header.nodeid == 1) {
         if (self.profile) |profile| profile.nextWalk();
@@ -361,13 +426,28 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
         if (body.len - prefix != @as(usize, count) * size) return;
         for (0..count) |i| {
             const item = fs.decode(abi.fuse_forget_one, body[prefix + i * size ..][0..size]);
-            self.forget(item.nodeid, item.nlookup);
+            const target = if (item.nodeid >= project_id) owner.project orelse owner else owner;
+            target.forget(item.nodeid, item.nlookup);
         }
         return;
     }
     const node = self.find(header.nodeid) orelse return reply.fail(.NOENT);
     switch (header.opcode) {
         abi.FUSE_LOOKUP => self.lookup(node, body, reply),
+        abi.FUSE_WRITE, abi.FUSE_SETATTR, abi.FUSE_CREATE, abi.FUSE_RENAME, abi.FUSE_RENAME2, abi.FUSE_UNLINK => {
+            if (!self.writable()) return reply.fail(.ROFS);
+            switch (header.opcode) {
+                abi.FUSE_WRITE => writeData(node, body, reply),
+                abi.FUSE_SETATTR => self.resize(node, body, reply),
+                abi.FUSE_CREATE => self.create(node, body, reply),
+                else => self.changeName(node, header.opcode, body, reply),
+            }
+        },
+        abi.FUSE_FSYNC => {
+            if (body.len != @sizeOf(abi.fuse_fsync_in)) return reply.fail(.INVAL);
+            if (!validHandle(node, fs.decode(abi.fuse_fsync_in, body).fh)) return reply.fail(.BADF);
+            if (c.fsync(node.fd) != 0) return reply.fail(.IO);
+        },
         abi.FUSE_FORGET => {
             if (body.len != @sizeOf(abi.fuse_forget_in)) return;
             self.forget(node.id, fs.decode(abi.fuse_forget_in, body).nlookup);
@@ -382,16 +462,23 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (result != 0) return reply.fail(.IO);
             reply.put(abi.fuse_attr_out{
                 .attr_valid_nsec = self.attr_ns,
-                .attr = attr(node.id, stat),
+                .attr = self.attr(node.id, stat),
             });
         },
         abi.FUSE_OPEN, abi.FUSE_OPENDIR => {
             if (body.len != @sizeOf(abi.fuse_open_in)) return reply.fail(.INVAL);
             if (reply.capacity < @sizeOf(abi.fuse_open_out)) return reply.fail(.INVAL);
-            if (fs.decode(abi.fuse_open_in, body).flags & 3 != 0) return reply.fail(.ROFS);
+            const mode = fs.decode(abi.fuse_open_in, body).flags & 3;
+            if (mode != 0) {
+                if (!self.writable()) return reply.fail(.ROFS);
+                if (mode == 3 or node.directory or header.opcode != abi.FUSE_OPEN) return reply.fail(.INVAL);
+                if (node.opens == std.math.maxInt(u16)) return reply.fail(.MFILE);
+                const fd = self.openWriter(node) orelse return reply.fail(.ACCES);
+                return self.installWriter(node, fd, reply);
+            }
             if (node.directory != (header.opcode == abi.FUSE_OPENDIR)) return reply.fail(.INVAL);
             if (node.directory) return self.openDir(node, reply);
-            if (node.opens == std.math.maxInt(u32)) return reply.fail(.MFILE);
+            if (node.opens == std.math.maxInt(u16)) return reply.fail(.MFILE);
             if (!self.requireFd(node, reply)) return;
             node.opens += 1;
             if (profiling) {
@@ -408,7 +495,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (header.opcode != abi.FUSE_READ) {
                 return self.list(node, read, reply, header.opcode == abi.FUSE_READDIRPLUS);
             }
-            if (node.directory or node.opens == 0 or read.fh != node.id) return reply.fail(.BADF);
+            if (!validHandle(node, read.fh)) return reply.fail(.BADF);
             if (read.offset > std.math.maxInt(i64)) return reply.fail(.INVAL);
             const size = @min(read.size, reply.capacity, Reply.payload_max);
             if (scale_fixture and self.marker_fd != null and size == 1 and read.offset == 0) {
@@ -431,10 +518,13 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
     }
 }
 
-fn attr(id: u64, stat: c.Stat) abi.fuse_attr {
+fn attr(self: *const Export, id: u64, stat: c.Stat) abi.fuse_attr {
+    const write: u32 = if (self.access.load(.acquire) == 2) 0o200 else 0;
     return .{
+        .uid = if (id >= project_id) 65534 else 0,
+        .gid = if (id >= project_id) 65534 else 0,
         .ino = id,
-        .mode = if (c.S.ISDIR(stat.mode)) 0o040555 else 0o100444,
+        .mode = if (c.S.ISDIR(stat.mode)) 0o040555 | write else 0o100444 | write,
         .size = @intCast(@max(0, stat.size)),
         .mtime = @intCast(@max(0, stat.mtimespec.sec)),
         .mtimensec = @intCast(stat.mtimespec.nsec),
@@ -475,6 +565,9 @@ fn verify(self: *Export, fd: c_int, relative: []const u8, head: Slot, stat: *c.S
     if (c.fstat(fd, stat) != 0) return error.IO;
     if (!c.S.ISDIR(stat.mode) and !c.S.ISREG(stat.mode)) return error.ACCES;
 
+    if (self.nodes[0].id == project_id and c.S.ISREG(stat.mode) and stat.nlink != 1) {
+        return error.ACCES;
+    }
     const identity = Identity.from(stat);
     var slot = head;
     for (0..max_nodes) |_| {
@@ -502,16 +595,25 @@ fn hasPath(self: *Export, head: Slot, relative: []const u8) bool {
 }
 
 fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.fuse_entry_out {
+    var path: PathPool.Buffer = undefined;
+    const relative = try self.childPath(parent, name, &path);
+    return self.resolvePath(relative, prefetch);
+}
+
+fn childPath(self: *Export, parent: *Node, name: []const u8, path: *PathPool.Buffer) ![:0]const u8 {
+    if (!parent.directory or name.len == 0) return error.INVAL;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.INVAL;
     if (std.mem.indexOfAny(u8, name, "/\x00") != null) return error.INVAL;
-    var path: PathPool.Buffer = undefined;
-    const prefix_len = self.paths.load(parent.path, &path).len;
+    const prefix_len = self.paths.load(parent.path, path).len;
     const start = prefix_len + @as(usize, @intFromBool(prefix_len != 0));
     if (start >= path.len or name.len >= path.len - start) return error.NAMETOOLONG;
     if (prefix_len != 0) path[prefix_len] = '/';
     @memcpy(path[start..][0..name.len], name);
     path[start + name.len] = 0;
-    const relative = path[0 .. start + name.len :0];
+    return path[0 .. start + name.len :0];
+}
+
+fn resolvePath(self: *Export, relative: [:0]const u8, prefetch: bool) !abi.fuse_entry_out {
     const bucket_index = bucket(relative);
     const head = &self.buckets[bucket_index];
     const pressured = self.live >= cache_limit or self.paths.pressured(reserve);
@@ -556,11 +658,12 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
             .nodeid = node.id,
             .entry_valid_nsec = validity_ns,
             .attr_valid_nsec = self.attr_ns,
-            .attr = attr(node.id, stat),
+            .attr = self.attr(node.id, stat),
         };
     }
     if (prefetch and pressured) return error.MFILE;
-    if (self.generation > std.math.maxInt(u64) / max_nodes) return error.OVERFLOW;
+    const limit: u64 = if (self.nodes[0].id == project_id) write_bit else project_id;
+    if (self.generation >= limit / max_nodes) return error.OVERFLOW;
     const index = self.free.toggleFirstSet() orelse return error.MFILE;
     errdefer self.free.set(index);
     const stored = self.paths.store(relative) catch return error.MFILE;
@@ -587,7 +690,7 @@ fn resolve(self: *Export, parent: *Node, name: []const u8, prefetch: bool) !abi.
         .nodeid = node.id,
         .entry_valid_nsec = validity_ns,
         .attr_valid_nsec = self.attr_ns,
-        .attr = attr(node.id, stat),
+        .attr = self.attr(node.id, stat),
     };
 }
 
@@ -597,7 +700,7 @@ fn openDir(self: *Export, node: *Node, reply: *Reply) void {
         // A lookup reference can outlive a host rename. Reopen under the export
         // root and verify identity before granting a new directory stream.
         var buffer: PathPool.Buffer = undefined;
-        const path: [*:0]const u8 = if (node.id == 1)
+        const path: [*:0]const u8 = if (node == &self.nodes[0])
             "."
         else
             self.paths.load(node.path, &buffer).ptr;
@@ -605,7 +708,7 @@ fn openDir(self: *Export, node: *Node, reply: *Reply) void {
         const fd = c.openat(self.nodes[0].fd, path, @bitCast(confined | sdk.O_DIRECTORY));
         self.end(.dir_open, started);
         if (fd < 0) return reply.fail(.NOENT);
-        if (node.id != 1 and !self.matches(node, fd)) {
+        if (node != &self.nodes[0] and !self.matches(node, fd)) {
             self.drop(fd, .discard);
             return reply.fail(.STALE);
         }
@@ -636,7 +739,10 @@ fn release(self: *Export, node: *Node, opcode: u32, body: []const u8, reply: *Re
         const started = self.begin();
         scan.finish();
         self.end(.closedir, started);
-    } else if (node.directory or handle != node.id) return reply.fail(.BADF);
+    } else {
+        if (!validHandle(node, handle)) return reply.fail(.BADF);
+        if (handle != node.id) node.writers -= 1;
+    }
     node.opens -= 1;
     self.retire(node);
 }
@@ -1440,4 +1546,207 @@ test "cancelling a publication retires its ID before the next wait" {
     try std.testing.expectEqual(null, try state.signal(163, 2, 3));
     try std.testing.expectEqual(164, (try state.signal(164, 2, 4)).?);
     try std.testing.expectEqual(null, try state.signal(Publication.cancel, 2, 5));
+}
+
+// Linux v6.8 include/uapi/linux/fuse.h, protocol 7.31. Like read handles,
+// writers share the pinned inode until the last matching RELEASE.
+const write_bit: u64 = 1 << 63;
+const Created = extern struct { entry: abi.fuse_entry_out, opened: abi.fuse_open_out };
+comptime {
+    std.debug.assert(@sizeOf(Created) == 144);
+    std.debug.assert(@sizeOf(abi.fuse_write_in) == 40);
+    std.debug.assert(@offsetOf(abi.fuse_write_in, "size") == 16);
+}
+
+fn writable(self: *Export) bool {
+    return self.nodes[0].id == project_id and self.access.load(.acquire) == 2;
+}
+
+fn validHandle(node: *Node, handle: u64) bool {
+    if (node.directory) return false;
+    if (handle == node.id) return node.opens > node.writers;
+    return handle == node.id | write_bit and node.writers != 0;
+}
+
+fn openWriter(self: *Export, node: *Node) ?c_int {
+    var buffer: PathPool.Buffer = undefined;
+    const relative = self.paths.load(node.path, &buffer);
+    const fd = c.openat(self.nodes[0].fd, relative.ptr, @bitCast(confined | sdk.O_RDWR));
+    if (fd < 0) return null;
+    var stat: c.Stat = undefined;
+    if (c.fstat(fd, &stat) == 0 and c.S.ISREG(stat.mode) and stat.nlink == 1 and
+        std.meta.eql(node.identity, Identity.from(&stat))) return fd;
+    close(fd);
+    return null;
+}
+
+fn installWriter(self: *Export, node: *Node, fd: c_int, reply: *Reply) void {
+    if (node.fd >= 0) {
+        close(node.fd);
+        node.fd = fd;
+    } else if (!self.attach(node, fd)) {
+        close(fd);
+        return reply.fail(.MFILE);
+    }
+    node.opens += 1;
+    node.writers += 1;
+    reply.put(writerHandle(node));
+}
+
+fn writerHandle(node: *Node) abi.fuse_open_out {
+    return .{ .fh = node.id | write_bit, .open_flags = abi.FOPEN_DIRECT_IO };
+}
+
+fn writeData(node: *Node, body: []const u8, reply: *Reply) void {
+    const prefix = @sizeOf(abi.fuse_write_in);
+    if (body.len < prefix or reply.capacity < @sizeOf(abi.fuse_write_out)) return reply.fail(.INVAL);
+    const input = fs.decode(abi.fuse_write_in, body[0..prefix]);
+    const data = body[prefix..];
+    if (input.size != data.len or data.len > fs.max_write or
+        input.offset > std.math.maxInt(i64) - data.len) return reply.fail(.INVAL);
+    if (input.fh == node.id or !validHandle(node, input.fh)) return reply.fail(.BADF);
+    const count = c.pwrite(node.fd, data.ptr, data.len, @intCast(input.offset));
+    if (count < 0) return reply.fail(.IO);
+    reply.put(abi.fuse_write_out{ .size = @intCast(count) });
+}
+
+fn resize(self: *Export, node: *Node, body: []const u8, reply: *Reply) void {
+    if (node.directory or body.len != @sizeOf(abi.fuse_setattr_in) or
+        reply.capacity < @sizeOf(abi.fuse_attr_out)) return reply.fail(.INVAL);
+    const input = fs.decode(abi.fuse_setattr_in, body);
+    const supported: u32 = abi.FATTR_SIZE | abi.FATTR_FH | abi.FATTR_LOCKOWNER | abi.FATTR_KILL_SUIDGID;
+    if (input.valid & abi.FATTR_SIZE == 0 or input.valid & ~supported != 0) return reply.fail(.PERM);
+    if (input.size > std.math.maxInt(i64)) return reply.fail(.INVAL);
+    const handle = input.valid & abi.FATTR_FH != 0;
+    if (handle and (input.fh == node.id or !validHandle(node, input.fh))) return reply.fail(.BADF);
+    const fd = if (handle) node.fd else self.openWriter(node) orelse return reply.fail(.ACCES);
+    defer if (!handle) close(fd);
+    var stat: c.Stat = undefined;
+    if (c.ftruncate(fd, @intCast(input.size)) != 0 or c.fstat(fd, &stat) != 0) return reply.fail(.IO);
+    reply.put(abi.fuse_attr_out{ .attr = self.attr(node.id, stat) });
+}
+
+fn create(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
+    const prefix = @sizeOf(abi.fuse_create_in);
+    if (reply.capacity < @sizeOf(Created) or body.len <= prefix or body[body.len - 1] != 0)
+        return reply.fail(.INVAL);
+    const input = fs.decode(abi.fuse_create_in, body[0..prefix]);
+    if (input.flags & 3 == 3) return reply.fail(.INVAL);
+    var buffer: PathPool.Buffer = undefined;
+    const path = self.childPath(parent, body[prefix .. body.len - 1], &buffer) catch return reply.fail(.INVAL);
+    if (self.live >= cache_limit or self.paths.pressured(reserve)) return reply.fail(.MFILE);
+    const flags = confined | sdk.O_CREAT | sdk.O_EXCL | sdk.O_RDWR;
+    const fd = sdk.openat(self.nodes[0].fd, path.ptr, flags, @as(c_uint, 0o600));
+    if (fd < 0) return reply.fail(if (c._errno().* == sdk.EEXIST) .EXIST else .ACCES);
+    var installed = false;
+    defer if (!installed) close(fd);
+    const entry = self.resolvePath(path, false) catch return reply.fail(.IO);
+    const node = self.find(entry.nodeid).?;
+    if (!node.identity.matches(fd) or node.fd < 0 or node.opens == std.math.maxInt(u16)) {
+        self.forget(entry.nodeid, 1);
+        return reply.fail(.STALE);
+    }
+    const writer = input.flags & 3 != 0;
+    if (writer) {
+        close(node.fd);
+        node.fd = fd;
+        installed = true;
+        node.writers += 1;
+    }
+    node.opens += 1;
+    const opened: abi.fuse_open_out = if (writer) writerHandle(node) else .{ .fh = node.id, .open_flags = abi.FOPEN_DIRECT_IO };
+    reply.put(Created{ .entry = entry, .opened = opened });
+}
+
+// macOS 27.2 SDK sys/stdio.h and sys/fcntl.h. Both operands must be
+// resolved by the kernel beneath the pinned root, including intermediate names.
+fn changeName(self: *Export, parent: *Node, opcode: u32, body: []const u8, reply: *Reply) void {
+    if (body.len == 0 or body[body.len - 1] != 0) return reply.fail(.INVAL);
+    var first: PathPool.Buffer = undefined;
+    const root = self.nodes[0].fd;
+    if (opcode == abi.FUSE_UNLINK) {
+        const path = self.childPath(parent, body[0 .. body.len - 1], &first) catch return reply.fail(.INVAL);
+        if (sdk.unlinkat(root, path.ptr, sdk.AT_RESOLVE_BENEATH | sdk.AT_SYMLINK_NOFOLLOW_ANY) != 0)
+            return reply.fail(.ACCES);
+        return;
+    }
+    const modern = opcode == abi.FUSE_RENAME2;
+    const prefix: usize = if (modern) @sizeOf(abi.fuse_rename2_in) else @sizeOf(abi.fuse_rename_in);
+    if (body.len <= prefix) return reply.fail(.INVAL);
+    const dest = fs.decode(abi.fuse_rename_in, body[0..@sizeOf(abi.fuse_rename_in)]);
+    const target = self.find(dest.newdir) orelse return reply.fail(.NOENT);
+    var flags: c_uint = sdk.RENAME_RESOLVE_BENEATH | sdk.RENAME_NOFOLLOW_ANY;
+    if (modern) switch (fs.decode(abi.fuse_rename2_in, body[0..prefix]).flags) {
+        0 => {},
+        1 => flags |= sdk.RENAME_EXCL, // Linux v6.8 include/uapi/linux/fs.h RENAME_NOREPLACE
+        else => return reply.fail(.INVAL),
+    };
+    const names = body[prefix .. body.len - 1];
+    const separator = std.mem.indexOfScalar(u8, names, 0) orelse return reply.fail(.INVAL);
+    var second: PathPool.Buffer = undefined;
+    const from = self.childPath(parent, names[0..separator], &first) catch return reply.fail(.INVAL);
+    const to = self.childPath(target, names[separator + 1 ..], &second) catch return reply.fail(.INVAL);
+    if (sdk.renameatx_np(root, from.ptr, root, to.ptr, flags) != 0)
+        return reply.fail(if (c._errno().* == sdk.EEXIST) .EXIST else .ACCES);
+}
+
+test "project mutations require a live grant, complete input and a writer handle" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "work", .default_dir);
+    try tmp.dir.createDir(t.io, "stage", .default_dir);
+    const path = try tmp.dir.realPathFileAlloc(t.io, "work", t.allocator);
+    defer t.allocator.free(path);
+    const stage = try tmp.dir.realPathFileAlloc(t.io, "stage", t.allocator);
+    defer t.allocator.free(stage);
+    var root = Export{};
+    try root.open(stage);
+    defer root.deinit();
+    const store = std.Io.Dir{ .handle = root.nodes[0].fd };
+    var tree = Export{};
+    try t.expectError(error.ProjectOverlap, tree.openProject(t.io, stage, &root, store, null));
+    tree = .{};
+    try tree.openProject(t.io, path, &root, store, null);
+    root.project = &tree;
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "work/file", .data = "safe" });
+    try t.expectError(error.LookupFailed, root.testLookup(1, "project"));
+    tree.access.store(1, .release);
+    const parent = try root.testLookup(1, "project");
+    const id = try root.testLookup(parent, "file");
+    const open_header = fs.Input{ .nodeid = id, .opcode = abi.FUSE_OPEN };
+    const input = abi.fuse_open_in{ .flags = 2 };
+    var reply = Reply{};
+    request(&root, open_header, std.mem.asBytes(&input), &reply);
+    try t.expect(reply.status < 0);
+    tree.access.store(2, .release);
+    reply = .{};
+    request(&root, open_header, std.mem.asBytes(&input), &reply);
+    try t.expectEqual(0, reply.status);
+    const handle = std.mem.readInt(u64, reply.payload()[0..8], .little);
+    const header = fs.Input{ .nodeid = id, .opcode = abi.FUSE_WRITE };
+    var data: [41]u8 = @splat(0);
+    std.mem.writeInt(u64, data[0..8], handle, .little);
+    data[16] = 1;
+    data[40] = 'X';
+    for (0..5) |i| {
+        var bad = data;
+        reply = .{};
+        switch (i) {
+            0 => bad[16] = 2,
+            1 => reply.capacity = 7,
+            2 => std.mem.writeInt(u64, bad[0..8], id, .little),
+            3 => @memset(bad[8..16], 255),
+            4 => tree.access.store(1, .release),
+            else => unreachable,
+        }
+        request(&root, header, &bad, &reply);
+        try t.expect(reply.status < 0);
+    }
+    const contents = try tmp.dir.readFileAlloc(t.io, "work/file", t.allocator, .limited(5));
+    defer t.allocator.free(contents);
+    try t.expectEqualStrings("safe", contents);
+    reset(&root);
+    try t.expect(tree.find(id) == null);
+    try t.expectEqual(max_fds, tree.free_fds.count());
 }

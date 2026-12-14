@@ -12,6 +12,7 @@ volume_len: usize = 0,
 target: [256]u8 = undefined,
 target_len: usize = 0,
 read_only: bool = false,
+project: bool = false,
 created_s: i64 = 0,
 name: [64]u8 = undefined,
 name_len: usize = 0,
@@ -27,9 +28,10 @@ stdout: std.StaticBitSet(protocol.log_limit) = .empty,
 used: usize = 0,
 
 pub fn setVolume(self: *Detached, volume: @import("mount.zig").Named) void {
-    self.volume_len = volume.name.len;
+    self.project = volume.project;
+    self.volume_len = if (volume.project) 0 else volume.name.len;
     self.target_len = volume.target.len;
-    @memcpy(self.volume[0..self.volume_len], volume.name);
+    if (!self.project) @memcpy(self.volume[0..self.volume_len], volume.name);
     @memcpy(self.target[0..self.target_len], volume.target);
     self.read_only = volume.read_only;
 }
@@ -116,7 +118,7 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
 }
 
 fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
-    var buffer: [2048]u8 = undefined;
+    var buffer: [8192]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var full: [65]u8 = undefined;
@@ -124,16 +126,20 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         Type: []const u8 = "volume",
         Driver: []const u8 = "local",
         Name: []const u8,
+        Source: []const u8,
         Destination: []const u8,
         RW: bool,
     };
     const mounts = [_]Mount{.{
+        .Type = if (self.project) "bind" else "volume",
+        .Driver = if (self.project) "" else "local",
+        .Source = if (self.project) server.project.?.path else self.volumeName(),
         .Name = self.volumeName(),
         .Destination = self.target[0..self.target_len],
         .RW = !self.read_only,
     }};
     try std.json.Stringify.value(.{
-        .Mounts = mounts[0..@as(usize, @intFromBool(self.volume_len != 0))],
+        .Mounts = mounts[0..@as(usize, @intFromBool(self.target_len != 0))],
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{

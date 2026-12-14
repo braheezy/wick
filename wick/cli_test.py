@@ -465,13 +465,14 @@ def run(probe, image, *options):
     networking = mode in ("--publish", "--egress", "--port-conflict")
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
-    serving = mode in ("--serve", "--serve-idle", "--serve-pull")
+    project = mode in ("--project", "--project-ro")
+    serving = project or mode in ("--serve", "--serve-idle", "--serve-pull")
     detached = serving or executing or networking or resources or mode in (
         "--detached", "--detached-pull", "--detached-limits", "--policy")
     if detached and "--connected" in options:
         raise ValueError("detached clients require a named socket")
     cases = () if detached else commands(program, mode)
-    live_pull = networking or mode in ("--serve-pull", "--resources-pull", "--pull", "--detached-pull", "--exec-pull")
+    live_pull = project or networking or mode in ("--serve-pull", "--resources-pull", "--pull", "--detached-pull", "--exec-pull")
     disconnect = mode == "--disconnect"
     docker = shutil.which("docker")
     if not docker:
@@ -496,6 +497,11 @@ def run(probe, image, *options):
                 args.append("serve")
             if disconnect:
                 args.append("lose-exit")
+            if project:
+                work = root / "project"
+                work.mkdir()
+                access = "ro" if mode == "--project-ro" else "rw"
+                args.append(f"project-{access}={work}")
             args.append(f"store={store}")
             if program and not live_pull:
                 import image_fixture
@@ -521,7 +527,11 @@ def run(probe, image, *options):
         output = reader.submit(vm.stdout.read, 1024 * 1024)
         if detached:
             try:
-                if serving:
+                if project:
+                    import project_test
+                    project_test.run(docker, env, work, access == "rw")
+                    vm.terminate()
+                elif serving:
                     import serve_test
                     serve_test.run(vm, docker, env, stage, mode)
                 elif mode == "--policy":

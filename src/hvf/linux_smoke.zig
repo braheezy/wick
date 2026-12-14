@@ -13,6 +13,17 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     defer if (trial.store) |dir| dir.close(init.io);
+    if (trial.store != null and fs_enabled and args.len > expected) {
+        const option = args[args.len - 1];
+        const writable = std.mem.startsWith(u8, option, "project-rw=");
+        if (writable or std.mem.startsWith(u8, option, "project-ro=")) {
+            const project = option["project-ro=".len..];
+            if (!std.fs.path.isAbsolute(project)) return error.ExpectedAbsoluteProject;
+            trial.project = project;
+            trial.project_writable = writable;
+            args = args[0 .. args.len - 1];
+        }
+    }
     var volume_path: ?[]const u8 = null;
     if (volumes_enabled) {
         if (trial.store == null or args.len <= expected) return error.MissingVolumeDisk;
@@ -173,6 +184,13 @@ pub fn main(init: std.process.Init) !void {
         trial.source = args[1];
     }
     defer if (root) |dir| dir.deinit();
+    if (trial.project) |path| {
+        if (root == null or trial.inputs != null) return error.MissingStage;
+        const project = try gpa.create(Export);
+        project.* = .{};
+        try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
+        root.?.project = project;
+    }
     if (volume_path) |path| {
         if (root == null) return error.MissingStage;
         return volumeSession(init.io, image, root.?, trial, lose_exit, path);
@@ -314,6 +332,13 @@ fn imageSession(
     } else try server.open(false);
     defer server.deinit();
     if (trial.serve) server.shutdown_fd = signals.fd;
+    if (trial.project) |path| {
+        server.project = .{
+            .path = path,
+            .writable = trial.project_writable,
+            .access = &root.project.?.access,
+        };
+    }
     server.image_stage = stage;
     server.volumes = volumes_enabled;
     server.lose_exit = lose_exit;
@@ -338,6 +363,8 @@ fn imageSession(
 
 const Trial = struct {
     serve: bool = false,
+    project: ?[:0]const u8 = null,
+    project_writable: bool = false,
     foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,
     notify: bool = false,

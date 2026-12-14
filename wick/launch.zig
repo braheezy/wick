@@ -26,6 +26,7 @@ pub const Defaults = struct {
 };
 
 pub const Builder = struct {
+    cwd: Str = "",
     limits: Limits = .{},
     io: Io,
     file: Io.File,
@@ -50,13 +51,14 @@ pub const Builder = struct {
         if (count == 0 or count > argv.len or env.len > 64) return error.InvalidArguments;
         @memcpy(argv[0..entry.len], entry);
         @memcpy(argv[entry.len..count], args);
+        const cwd = if (self.cwd.len > 0) self.cwd else defaults.WorkingDir;
         const settings = Settings{
             .argv = argv[0..count],
             .env = env,
             .layers = layers,
             .volume = self.volume,
             .limits = self.limits,
-            .cwd = if (defaults.WorkingDir.len == 0) "/" else defaults.WorkingDir,
+            .cwd = if (cwd.len == 0) "/" else cwd,
         };
         var buf: [settings_max]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);

@@ -72,7 +72,8 @@ services before SIGTERM and the remaining disk checks.
   Subsequent characters can also include dot, underscore and hyphen.
 - Targets are absolute directory paths up to 256 bytes and 16 components.
   Symlinks are rejected. Nonempty targets require explicit `volume-nocopy`.
-  Docker image copy-up, host binds in this mode and anonymous volumes are unsupported.
+  Docker image copy-up and anonymous volumes are unsupported. An explicitly
+  authorized [project bind](PROJECTS.md) can replace the volume on a run.
 - New volume roots belong to guest UID and GID 65534. Mounts disable device
   nodes, setuid and execution. Read-only mounts also reject writes.
 - Use `docker volume create`, unfiltered `ls`, `inspect` and `rm`. First use

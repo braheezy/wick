@@ -23,6 +23,7 @@ nat: ?*Nat = null,
 online: bool = false,
 binding: ?publish.Binding = null,
 volumes: bool = false,
+project: ?mounts.Project = null,
 volume_store: @import("Volumes.zig") = .{},
 image_stage: ?std.Io.Dir = null,
 staged: bool = false,
@@ -292,6 +293,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             Image: []const u8,
             Tty: bool = false,
             User: []const u8 = "",
+            WorkingDir: []const u8 = "",
             Cmd: ?[]const []const u8 = null,
             HostConfig: @import("mount.zig").HostConfig,
             Volumes: ?std.json.Value = null,
@@ -340,8 +342,18 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         if (!image_run and limits.enabled()) return error.UnsupportedLimits;
         const binding = publish.parse(value.HostConfig, online) catch
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
-        const named = if (image_run and self.volumes) try mounts.named(value.HostConfig) else null;
-        const plan: mounts.Plan = if (named != null) .empty else try mounts.select(value.HostConfig, self.source, self.cache);
+        const named = if (image_run)
+            try mounts.imageMount(value.HostConfig, self.project, self.volumes)
+        else
+            null;
+        const bind = if (named) |v| v.project else false;
+        const plan: mounts.Plan = if (named != null)
+            .empty
+        else
+            try mounts.select(value.HostConfig, self.source, self.cache);
+        const cwd = value.WorkingDir;
+        if (cwd.len != 0 and (cwd.len > 256 or cwd[0] != '/' or
+            std.mem.indexOfScalar(u8, cwd, 0) != null)) return error.InvalidWorkingDirectory;
         if (fixture) |kind| {
             const required: mounts.Plan = if (kind == .build or kind == .edits) .build else .source;
             if (plan != required or connected) return error.BadMount;
@@ -361,7 +373,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
             const dir = self.image_stage.?;
-            store.stageMounted(dir, value.Image, args, named, limits) catch |err| {
+            store.stageMounted(dir, value.Image, args, named, limits, cwd) catch |err| {
                 if (err == error.FileNotFound)
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                 return err;
@@ -372,7 +384,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         const next = if (self.number == '9') '1' else self.number + 1;
         const generation = try std.math.add(u64, self.generation, 1);
         try self.assignId(next);
-        const pending = if (named) |v| try self.volume_store.mount(fd, v.name) else false;
+        const pending = if (named != null and !bind)
+            try self.volume_store.mount(fd, named.?.name)
+        else
+            false;
         if (!pending) try self.created(fd);
         self.generation = generation;
         self.execution = .{};
@@ -459,6 +474,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             }
             errdefer if (Nat != void and self.online) self.nat.?.stop();
             try respond(fd, "204 No Content", "");
+            if (self.detached.project) {
+                const access = self.project.?.access;
+                access.store(if (self.detached.read_only) 1 else 2, .release);
+            }
             self.detached.enabled = detach;
             self.state = .running;
             return;
@@ -969,6 +988,7 @@ fn finishClients(self: *Server) !void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    if (self.project) |project| project.access.store(0, .release);
     self.execution.finish(self, 125);
     if (Nat != void) {
         if (self.nat) |nat| nat.stop();

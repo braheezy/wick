@@ -312,8 +312,11 @@ pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, inp
         // mount. All exit paths release its namespace, including exec failure.
         if (mounted) {
             if (linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0) != 0) std.process.exit(37);
-            const ro = linux.MS.RDONLY | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
-            if (linux.mount("wisp", "/image/src", "virtiofs", ro, 0) != 0) std.process.exit(38);
+            // The host only authorizes writes to an explicitly selected project.
+            const image = mode == .IMG or mode == .NAT;
+            const ro: u32 = if (image) 0 else linux.MS.RDONLY;
+            const flags_fs = ro | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+            if (linux.mount("wisp", "/image/src", "virtiofs", flags_fs, 0) != 0) std.process.exit(38);
         }
         if (mode == .IMG or mode == .NAT) {
             if (mode == .NAT) @import("network.zig").configureNat() catch std.process.exit(40);

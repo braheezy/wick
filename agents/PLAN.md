@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next — make shared projects correct and fast.** The [milestone 3 workflow](#3-support-everyday-docker-workflows-verified) passed for one active container on Apple Silicon. Start milestone 4 with a disposable host project and explicit bind mounts. The first three milestones cover the stock CLI, standalone Wisp and sustained Wick sessions.
+**Next — make shared projects correct and fast.** The [milestone 3 workflow](#3-support-everyday-docker-workflows-verified) passed for one active container on Apple Silicon. Milestone 4 is in progress. Verify Git status and compiler builds on [live project binds](PROJECTS.md) next. The first three milestones cover the stock CLI, standalone Wisp and sustained Wick sessions.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -60,7 +60,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 ```
 
-Start with a disposable project. Support explicit read-only and writable bind mounts, directory confinement, ordinary host edits and guest writes. Keep dependency caches and build artifacts on guest-native volumes where appropriate.
+**Verified in the [project probe](PROJECTS.md).** Stock Docker CLI runs Alpine with an explicitly authorized read-only or writable bind. Host and guest changes, concurrent replacement, denied writes and path confinement passed. The 64-input synthetic incremental check matched clean output. Median exec latency was 25.37 ms on the bind and 15.44 ms on guest-local storage.
+
+**Remaining scope.** Check Git status and real compiler output against clean references. Measure the cost of metadata and file operations before changing cache policy. Keep dependency caches and build artifacts on guest-native volumes where appropriate.
 
 **Done when** both sides observe creates, same-size edits, atomic replacements, renames and deletions without editor cooperation. Test symlink escapes, denied writes and concurrent changes. Verify Git status and incremental build output against clean references. Measure latency against guest-local storage before adopting caching or synchronization changes.
 
