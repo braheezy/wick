@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage B in progress.** The [4,608-file probe](WORKSPACES.md#scaling-to-4608-files) verified exact source transfer and bounded VirtioFS use. Default fallback scans cost 114 ms per verified Engine edit. Watching every entry cut this to 5.11 ms but required 4,704 descriptors. Next test batched directory metadata and recursive invalidation with verified recovery before scaling to 100,000 files. Versioned ext4 replicas and restart recovery remain open. Keep ordinary live binds on VirtioFS and Compose deferred.
+**Storage B in progress.** [Batched metadata discovery](WORKSPACES.md#batched-directory-metadata) cut the 4,608-file verified edit median from 121.64 ms to 9.30–11.00 ms with no retained entry watches. It remains opt-in. Recursive notifications arrived too late to establish freshness on their own. Next measure discovery separately from full-manifest processing at 100,000 files and budget the index and transfer format before raising the runtime cap. Versioned ext4 replicas and restart recovery remain open. Keep ordinary live binds on VirtioFS and Compose deferred.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"

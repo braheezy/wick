@@ -1,5 +1,6 @@
 """Fault injection and idle measurements for disposable Wick pair sessions."""
 import hashlib
+import os
 import re
 import subprocess
 import time
@@ -27,8 +28,10 @@ def run(docker, env, work, stage, pid, mode):
             raise RuntimeError(("replica mismatch", result))
 
     marker = stage / "wick-workspace"
-    if mode in ("--workspace-scale", "--workspace-watched"):
+    if mode in ("--workspace-scale", "--workspace-watched", "--workspace-bulk"):
         scale(cli, start, check, work, marker, env["DOCKER_HOST"].removeprefix("unix://"))
+        if mode == "--workspace-bulk":
+            invalidate(cli, check, work, marker)
     elif mode == "--workspace-idle":
         cli("run", "-d", "--name", "peer", "alpine", "sleep", "120")
         cli("exec", "peer", "true")
@@ -147,7 +150,9 @@ def scale(cli, start, check, work, marker, socket):
                 expected = f"t{turn:04d}"
                 leaf = work / "d95/47"
                 temp = work / "d95/tmp" if turn % 2 else leaf
+                prior = leaf.stat()
                 temp.write_bytes(expected.encode().ljust(1024, b"."))
+                os.utime(temp, ns=(prior.st_atime_ns, prior.st_mtime_ns))
                 if temp != leaf:
                     temp.replace(leaf)
             before = time.monotonic_ns()
@@ -172,9 +177,15 @@ def verify_scale(transcript, mode):
     watches = 4704 if mode == "--workspace-watched" else 0
     if f"entries=4704 watches={watches} " not in transcript:
         raise RuntimeError("unexpected workspace watch count, check the descriptor limit")
+    if mode == "--workspace-bulk":
+        stats = re.search(r"bulk_passes=(\d+) bulk_reads=(\d+) bulk_fallbacks=(\d+)", transcript)
+        if not stats or int(stats[1]) < 40 or int(stats[2]) != 30 or int(stats[3]) != 4:
+            raise RuntimeError(("unexpected bulk discovery", stats))
     reads = re.findall(r"workspace source_bytes=(\d+)", transcript)
-    if reads != [str((4608 + 10 + 20) * 1024)]:
-        raise RuntimeError(("expected one full transfer and thirty changed files", reads))
+    # Renaming a directory requires transferring its 48 files under new paths.
+    renamed = 48 if mode == "--workspace-bulk" else 0
+    if reads != [str((4608 + 10 + 20 + renamed) * 1024)]:
+        raise RuntimeError(("unexpected project read volume", reads, renamed))
 
 
 def engine_edits(socket, work):
@@ -194,3 +205,29 @@ def engine_edits(socket, work):
         if status["Running"] or status["ExitCode"] != 0:
             raise RuntimeError(status)
     print("Engine verified edit ms", samples, flush=True)
+
+
+def invalidate(cli, check, work, marker):
+    # Operate at the exact entry limit. Neither attack adds a project name.
+    (work / "d1").rename(work / "moved")
+    check()
+    leaf = work / "moved/1"
+    outside = work.parent / "outside"
+    for symbolic in (False, True):
+        check()
+        prior = marker.read_bytes()
+        if symbolic:
+            leaf.rename(outside)
+            leaf.symlink_to(outside)
+        else:
+            os.link(leaf, outside)
+        cli("exec", "dev", "touch", "/tmp/ran", fails=True)
+        if marker.read_bytes() != prior:
+            raise RuntimeError("rejected link changed publication")
+        if symbolic:
+            leaf.unlink()
+            outside.rename(leaf)
+        else:
+            outside.unlink()
+        check()
+    print("verified subtree rename, hard link and symlink denial, and retry", flush=True)

@@ -56,7 +56,7 @@ Limits are 4,704 entries including directories, depth 16, 255 relative path byte
 16 MiB combined data and a 48 MiB tmpfs per mounted replica. Budget
 exhaustion fails closed. Crossing the watch budget or hitting the process
 descriptor limit while opening an entry releases the partial watch set.
-Wick then requires two matching full scans per command, with up to three
+By default Wick then requires two matching full scans per command, with up to three
 attempts. Only the directory chain and current file stay open during a
 walk. A smaller tree can regain watches on a subsequent command. This
 fallback trades command latency for bounded descriptors. Concurrent
@@ -97,6 +97,7 @@ paths and the [existing ARM64 tool set](PROJECTS.md#git-status-and-incremental-c
 - `--native-workspace` and `--native-pair` for correctness and isolation
 - `--workspace-recovery` for fault injection, cancellation and fallback at 512 entries
 - `--workspace-scale` for 4,608 files with the default descriptor budget
+- `--workspace-bulk` for the same budget with batched metadata discovery
 - `--workspace-watched` for the same fixture with 4,704 watches. Use a shell
   with enough descriptors, such as `(ulimit -Sn 8192 && zig build ...)`.
 - `--workspace-idle` for paired process CPU samples
@@ -147,6 +148,52 @@ The watched case still exceeds the 5 ms p95 goal. Retaining a descriptor
 per file is impractical at 100,000 files. Prioritize bounded change
 discovery and measure full-manifest processing before increasing the
 entry cap again. The 4,096-node export was well below capacity here.
+
+### Batched directory metadata
+
+Pass `workspace-bulk` immediately before `workspace-ro=...` on the
+`linux-smoke` command to opt in. Small workspaces retain vnode watches.
+Above 384 entries, Wick still establishes the baseline with two matching
+content scans. At subsequent command boundaries the
+[metadata reader](../wick/WorkspaceBulk.zig) opens one directory at a time
+from the pinned root, reads through EOF with macOS `getattrlistbulk` and
+checks the entire namespace against the sorted manifest. It retains no
+entry descriptors between commands. Its additional allocation is 335,008
+bytes including a reusable 32 KiB record buffer.
+
+Compare device, inode, size, mtime and ctime with the last hash. Reopen
+changed regular files through the original confined root, check the link
+count and verify the stamp again after reading. Missing attributes,
+unsupported objects, duplicate names and namespace changes invalidate the
+incremental pass. Full scans must succeed before the command can run.
+Metadata equality is a cache assumption. Filesystems or editing methods
+that can change contents without changing any of these fields can leave a
+stale replica. Use the default content fallback when this is a concern.
+Writers must be quiescent for a consistent multi-file result.
+
+ReleaseSafe on the same Mac and fixture as above. The CLI edits now
+restore the previous mtime after each same-size write or atomic save.
+Milliseconds, ten CLI samples and twenty verified Engine edits per run.
+
+| Measurement | Full scans | Bulk run 1 | Bulk run 2 |
+| --- | ---: | ---: | ---: |
+| Clean CLI exec median | 127.74 | 18.95 | 19.54 |
+| Edited CLI exec median | 132.52 | 23.24 | 24.13 |
+| Verified Engine edit median / p95 | 121.64 / 124.19 | 9.30 / 9.69 | 11.00 / 11.46 |
+
+Both bulk runs rehashed 30 files across 30 timed edits. The second run
+also checked a subtree rename and rejection of external hard links and
+symlinks. The probe counted 44 successful metadata passes and four
+fallbacks including the overflow case. Project reads totaled 4,798,464
+bytes for initial population, the edits and 48 renamed files. These
+numbers exclude manifest traffic. The 5 ms p95 goal remains open.
+
+A separate host probe used the existing [FSEvents bridge](../src/hvf/feed.c)
+on a disposable directory. In three trials a create, write and close
+followed immediately by `feed_flush` yielded zero path callbacks. The
+next flush after a 10 ms sleep saw two callbacks each time. These are
+sampling points, not a bound on event latency. An empty flush cannot
+justify skipping reconciliation. Wick does not require a live stream.
 
 ### Recovery and idle behavior
 

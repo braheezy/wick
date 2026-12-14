@@ -32,7 +32,10 @@ pub fn main(init: std.process.Init) !void {
     if (trial.replica and args.len > expected) {
         const prefix = "workspace-watches=";
         const option = args[args.len - 1];
-        if (std.mem.startsWith(u8, option, prefix)) {
+        if (std.mem.eql(u8, option, "workspace-bulk")) {
+            trial.workspace_bulk = true;
+            args = args[0 .. args.len - 1];
+        } else if (std.mem.startsWith(u8, option, prefix)) {
             const budget = try std.fmt.parseInt(usize, option[prefix.len..], 10);
             if (budget > @import("wick").Workspace.watch_limit) return error.InvalidWatchBudget;
             trial.watch_budget = budget;
@@ -359,6 +362,7 @@ fn imageSession(
         if (!trial.serve) return error.RequiresListener;
         workspace = .{ .root = root.project.?.nodes[0].fd, .stage = stage, .io = io };
         if (trial.watch_budget) |budget| workspace.watch_budget = budget;
+        workspace.use_bulk = trial.workspace_bulk;
         server.workspace = &workspace;
     }
     defer if (trial.replica) workspace.deinit();
@@ -419,6 +423,7 @@ const Trial = struct {
     project_writable: bool = false,
     replica: bool = false,
     watch_budget: ?usize = null,
+    workspace_bulk: bool = false,
     foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,
     notify: bool = false,

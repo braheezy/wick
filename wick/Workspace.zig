@@ -5,6 +5,7 @@ const std = @import("std");
 const Io = std.Io;
 const c = std.c;
 const sdk = @import("c");
+const Bulk = @import("WorkspaceBulk.zig");
 const wire = @import("replica.zig");
 const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
@@ -22,6 +23,11 @@ queue: c_int = -1,
 watch_budget: usize = watch_default,
 watched: [watch_limit]c_int = undefined,
 scan_only: bool = false,
+use_bulk: bool = false,
+bulk: ?*Bulk = null,
+bulk_passes: usize = 0,
+bulk_reads: usize = 0,
+bulk_fallbacks: usize = 0,
 count: usize = 0,
 published: bool = false,
 last_digest: wire.Digest = undefined,
@@ -57,6 +63,13 @@ pub fn deinit(self: *Workspace) void {
     self.reset();
     if (self.scan) |scan| std.heap.page_allocator.destroy(scan);
     self.scan = null;
+    if (self.bulk) |bulk| std.heap.page_allocator.destroy(bulk);
+    self.bulk = null;
+    if (self.use_bulk and !@import("builtin").is_test) {
+        std.log.info("workspace bulk_passes={d} bulk_reads={d} bulk_fallbacks={d} bulk_bytes={d}", .{
+            self.bulk_passes, self.bulk_reads, self.bulk_fallbacks, @sizeOf(Bulk),
+        });
+    }
     if (self.published) self.stage.deleteFile(self.io, wire.name) catch |err| {
         std.log.warn("workspace cleanup failed: {s}", .{@errorName(err)});
     };
@@ -148,6 +161,7 @@ fn readEntry(self: *Workspace, scan: *Scan, slot: usize, fd: c_int, stat: c.Stat
     const size = try file.readPositionalAll(self.io, &scan.data, 0);
     if (size > wire.file_max or size > scan.remaining) return error.WorkspaceFull;
     scan.remaining -= size;
+    if (self.bulk) |bulk| bulk.record(slot, stat);
     scan.sizes[slot] = size;
     scan.entries[slot].digest = wire.hash(scan.data[0..size]);
 }
@@ -189,14 +203,23 @@ fn refresh(self: *Workspace, scan: *Scan) !bool {
         const path = scan.paths[slot][0..scan.entries[slot].path.len :0];
         const fd = c.openat(self.root, path.ptr, @bitCast(confined));
         if (fd < 0) return false;
-        std.debug.assert(c.close(self.watched[slot]) == 0);
-        self.watched[slot] = fd;
-        try self.watch(fd, slot);
+        defer if (self.scan_only) {
+            std.debug.assert(c.close(fd) == 0);
+        };
+        if (!self.scan_only) {
+            std.debug.assert(c.close(self.watched[slot]) == 0);
+            self.watched[slot] = fd;
+            try self.watch(fd, slot);
+        }
         var stat: c.Stat = undefined;
         if (c.fstat(fd, &stat) != 0) return error.StatEntry;
         if (c.S.ISDIR(stat.mode)) return false;
         scan.remaining += scan.sizes[slot];
         try self.readEntry(scan, slot, fd, stat);
+        if (self.scan_only) {
+            self.bulk_reads += 1;
+            if (c.fstat(fd, &stat) != 0 or !self.bulk.?.matches(slot, stat)) return false;
+        }
         // Membership and file kind are unchanged. WR01 uses fixed-size
         // digests, so only the corresponding bytes need replacement.
         const i = scan.sorted.position(path) orelse return false;
@@ -240,10 +263,27 @@ fn encode(self: *Workspace, scan: *Scan) ![]const u8 {
     return body;
 }
 
-// With no complete watch set, require two matching independent walks at
-// each command boundary. A smaller tree can regain watches next time.
+// Inspect the complete prior membership, even with no notifications.
+// Unknown records and changes to the tree shape require two content walks.
+fn refreshBulk(self: *Workspace, scan: *Scan) !bool {
+    const bulk = self.bulk.?;
+    bulk.inspect(&scan.sorted, self.root, confined) catch return false;
+    if (bulk.changed.count() != 0) {
+        var changes = bulk.changed.iterator(.{});
+        while (changes.next()) |slot| self.changed.set(slot);
+        if (!try self.refresh(scan)) return false;
+    }
+    self.bulk_passes += 1;
+    return true;
+}
+
 fn stable(self: *Workspace, scan: *Scan, attempt: usize) !?[]const u8 {
-    if (attempt == 0 and try self.refresh(scan)) {
+    if (attempt == 0 and self.scan_only and self.count > self.watch_budget and self.bulk != null) {
+        if (try self.refreshBulk(scan)) return scan.manifest[0..scan.manifest_len];
+        self.bulk_fallbacks += 1;
+        self.changed = .empty;
+    }
+    if (attempt == 0 and !self.scan_only and try self.refresh(scan)) {
         return if (try self.dirty()) null else scan.manifest[0..scan.manifest_len];
     }
     const large = self.scan_only and self.count > self.watch_budget;
@@ -256,7 +296,14 @@ fn stable(self: *Workspace, scan: *Scan, attempt: usize) !?[]const u8 {
     const first = wire.hash(body);
     try self.fullScan(scan, true);
     const second = try self.encode(scan);
-    return if (std.mem.eql(u8, &first, &wire.hash(second))) second else null;
+    if (!std.mem.eql(u8, &first, &wire.hash(second))) return null;
+    if (self.bulk) |bulk| {
+        for (scan.entries[0..self.count], 0..) |entry, slot| {
+            const pos = scan.sorted.position(entry.path) orelse return error.MissingEntry;
+            bulk.slots[pos] = slot;
+        }
+    }
+    return second;
 }
 
 pub fn publish(self: *Workspace) !void {
@@ -265,6 +312,7 @@ pub fn publish(self: *Workspace) !void {
     if (!try self.needsScan()) return;
     const started = Io.Clock.awake.now(self.io);
     if (self.scan == null) self.scan = try std.heap.page_allocator.create(Scan);
+    if (self.use_bulk and self.bulk == null) self.bulk = try std.heap.page_allocator.create(Bulk);
     const scan = self.scan.?;
     for (0..3) |attempt| {
         const body = try self.stable(scan, attempt) orelse continue;
@@ -387,4 +435,75 @@ test "a saturated event batch reconciles edits beyond the first batch" {
         }
         try t.expect(!try workspace.needsScan());
     }
+}
+
+test "bulk discovery rehashes only the changed leaf and rebuilds after recursive invalidation" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    var workspace = Workspace{
+        .io = t.io,
+        .root = source.dir.handle,
+        .stage = stage.dir,
+        .watch_budget = 0,
+        .use_bulk = true,
+    };
+    defer workspace.deinit();
+    try source.dir.createDirPath(t.io, "a/b");
+    try source.dir.writeFile(t.io, .{ .sub_path = "a/b/file", .data = "abc" });
+    try source.dir.writeFile(t.io, .{ .sub_path = "keep", .data = "" });
+    try workspace.publish();
+    try workspace.publish();
+    try t.expectEqual(1, workspace.bulk_passes);
+    try t.expectEqual(0, workspace.bulk_reads);
+    try source.dir.writeFile(t.io, .{ .sub_path = "a/b/file", .data = "xyz" });
+    try workspace.publish();
+    try t.expectEqual(1, workspace.bulk_reads);
+    try t.expectEqual(wire.hash("xyz"), workspace.scan.?.sorted.find("a/b/file").?.digest.?);
+    try source.dir.rename("a", source.dir, "other", t.io);
+    try workspace.publish();
+    try t.expectEqual(1, workspace.bulk_fallbacks);
+    try t.expect(workspace.scan.?.sorted.find("a/b/file") == null);
+    try t.expectEqual(wire.hash("xyz"), workspace.scan.?.sorted.find("other/b/file").?.digest.?);
+    try source.dir.symLink(t.io, "../outside", "other/link", .{});
+    try t.expectError(error.UnsupportedEntry, workspace.publish());
+    try source.dir.deleteFile(t.io, "other/link");
+    try workspace.publish();
+    try workspace.publish();
+    try t.expectEqual(3, workspace.bulk_passes);
+    try t.expectEqual(-1, workspace.queue);
+}
+
+test "bulk discovery drains multiple attribute buffers and matches a full rehash" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    var workspace = Workspace{
+        .io = t.io,
+        .root = source.dir.handle,
+        .stage = stage.dir,
+        .use_bulk = true,
+    };
+    defer workspace.deinit();
+    var buf: [32]u8 = undefined;
+    for (0..512) |i| {
+        const path = try std.fmt.bufPrint(&buf, "entry-{d}", .{i});
+        try source.dir.writeFile(t.io, .{ .sub_path = path, .data = "old" });
+    }
+    try workspace.publish();
+    for (0..128) |i| {
+        const path = try std.fmt.bufPrint(&buf, "entry-{d}", .{4 * i});
+        try source.dir.writeFile(t.io, .{ .sub_path = path, .data = "new" });
+    }
+    try workspace.publish();
+    try t.expectEqual(128, workspace.bulk_reads);
+    try t.expectEqual(1, workspace.bulk_passes);
+    const incremental = workspace.last_digest;
+    workspace.reset();
+    try workspace.publish();
+    try t.expectEqual(incremental, workspace.last_digest);
 }
