@@ -276,8 +276,9 @@ pub fn build(b: *std.Build) void {
     const intermittent = b.option(bool, "wick-intermittent", "Pause 50 ms between walks") orelse false;
     // The 6l comparison covers only fresh names with short-lived attributes.
     const poll_after_request = intermittent and !entries and !plus and (attrs orelse false);
-    const spin = b.option(u12, "tree-spin", "Worker polling iterations after wake (0..4095)") orelse
-        @as(u12, if (poll_after_request) 2048 else 0);
+    const spin_override = b.option(u12, "tree-spin", "Worker polls per wake (0..4095, 0 parks)");
+    const spin = spin_override orelse @as(u12, if (poll_after_request) 2048 else 0);
+    options.addOption(u12, "project_spin", spin_override orelse 2048);
     if ((handoff or spin != 0) and !tree) linux_smoke.dependOn(&b.addFail("worker trials require tree").step);
     options.addOption(bool, "tree_handoff", handoff);
     options.addOption(u12, "tree_spin", spin);

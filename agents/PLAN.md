@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next — reduce live bind latency before Compose.** [Warm launch measurements](BENCHMARKS.md) now put the API lifecycle at 2.00 ms. Sibling exec during an actual cache miss took 1.02 ms. Mounted reads still take about 47 ms versus 17 ms guest-local. Count host round trips and bytes by operation, then test batching or coherent invalidation against the existing edit and isolation checks. Repeat the same comparison before broadening compatibility.
+**Next — reduce metadata traffic before Compose.** [Lookup polling](BENCHMARKS.md#live-project-worker) cut mounted hashing from 47.53 to 34.42 ms and clean Git status from 60.22 to 43.14 ms. The same project trace still shows about two GETATTR requests per LOOKUP. Separate directory revalidation from file attributes before testing batching or coherent invalidation. Keep zero leases as the correctness control and repeat the live edit, Git and isolation checks.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"

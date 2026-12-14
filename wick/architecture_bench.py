@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import resource
 import secrets
 import socket
 import statistics
@@ -190,6 +191,12 @@ def measure(path, project, root, output, mode, extract=False):
                 elapsed = now() - start
                 first, second = map(int, raw.split())
                 record(i, {"copyup.first": first, "copyup.second": second, "copyup.cli": elapsed})
+        # Subtract within each alternating round before computing percentiles.
+        for op in ("stat", "read"):
+            mounted, local = rows["bind." + op], rows["local." + op]
+            if len(mounted) != SAMPLES or len(local) != SAMPLES:
+                raise RuntimeError(("incomplete mount comparison", op))
+            rows["penalty." + op] = [a - b for a, b in zip(mounted, local)]
         for label, values in rows.items():
             p95 = sorted(values)[math.ceil(len(values)*0.95)-1]
             print(label, len(values), round(statistics.median(values)/1e6, 3),
@@ -228,18 +235,27 @@ def wick(probe, staging, kernel, program, mode, output):
                     raise TimeoutError("no Wick socket")
                 measure(path, project, root, output, mode, extract)
                 print("manifest", (store / "ref-alpine@latest").read_text())
+                # All CLI children are reaped. Only the VM exits in this interval.
+                before = resource.getrusage(resource.RUSAGE_CHILDREN)
                 vm.terminate()
                 if vm.wait(timeout=15):
                     raise RuntimeError("Wick shutdown failed")
+                after = resource.getrusage(resource.RUSAGE_CHILDREN)
+                cpu = after.ru_utime - before.ru_utime + after.ru_stime - before.ru_stime
+                print("VM process CPU ms", round(cpu * 1000, 2))
             finally:
                 if vm.poll() is None:
                     vm.kill()
                 vm.wait()
-                for line in os.pread(log.fileno(), 1024 * 1024, 0).splitlines():
-                    if b"prepared base slot=" in line:
-                        print(line.decode())
-                log.seek(0, 2)
-                print(os.pread(log.fileno(), 420, max(0, log.tell()-420)).decode(errors="replace"))
+                if sys.exc_info()[0] is not None:
+                    log.seek(0, 2)
+                    print(os.pread(log.fileno(), 1500, max(0, log.tell()-1500)).decode(errors="replace"))
+                log.seek(0)
+                for line in log:
+                    if line.startswith((b"info: prepared base slot=", b"info: tree handoff",
+                                        b"info: visibility lookup=", b"info: Wick filesystem",
+                                        b"info: guest powered off")):
+                        print(line.decode(errors="replace").rstrip())
 
 
 if __name__ == "__main__":

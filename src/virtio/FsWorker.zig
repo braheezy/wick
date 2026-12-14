@@ -50,7 +50,11 @@ const Burst = struct {
             return false;
         }
         const header = fs.decode(fs.Input, input[0..@sizeOf(fs.Input)]);
-        if (header.opcode == fs.abi.FUSE_LOOKUP and header.len == input.len) self.remaining = 8;
+        if (header.len != input.len or header.total_extlen != 0) {
+            self.remaining = 0;
+            return false;
+        }
+        if (header.opcode == fs.abi.FUSE_LOOKUP) self.remaining = 8;
         if (self.remaining == 0) return false;
         self.remaining -= 1;
         return true;
@@ -86,6 +90,7 @@ fn work(self: *Worker) void {
         // Only the worker polls. The event remains set until the next
         // iteration consumes it, including a reset or shutdown notification.
         if (!poll_next) continue;
+        if (self.handoff) |trace| trace.spin_attempts +|= 1;
         for (0..self.spin_limit) |_| {
             if (self.submitted.isSet()) {
                 if (self.handoff) |trace| trace.spin_hits +|= 1;
@@ -182,7 +187,9 @@ fn publish(self: *Worker) !void {
     self.busy = false;
     self.finished.reset();
     try self.device.transport.complete(.{ .index = self.index, .written_bytes = self.written });
-    if (self.handoff) |trace| trace.record(self.input[0..self.length], std.Io.Clock.awake.now(self.io));
+    if (self.handoff) |trace| {
+        trace.record(self.input[0..self.length], self.written, std.Io.Clock.awake.now(self.io));
+    }
 }
 
 test "reset and shutdown drain a staged request before releasing the queue" {
@@ -262,6 +269,13 @@ test "lookup polling expires after a bounded run and rejects truncated headers" 
     header.opcode = fs.abi.FUSE_LOOKUP;
     try std.testing.expect(burst.active(input));
     try std.testing.expect(!burst.active(input[0..4]));
+    try std.testing.expect(burst.active(input));
     header.len += 1;
+    try std.testing.expect(!burst.active(input));
+    header.len -= 1;
+    header.total_extlen = 1;
+    try std.testing.expect(!burst.active(input));
+    header.total_extlen = 0;
+    header.opcode = fs.abi.FUSE_READ;
     try std.testing.expect(!burst.active(input));
 }

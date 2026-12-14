@@ -60,6 +60,20 @@ docker run --rm --mount "type=bind,source=$PWD,target=/workspace,readonly" \
   cache data. The probe checks restored timestamps, concurrent atomic
   replacement, denied writes, traversal and reuse without a bind.
 
+## Worker scheduling
+
+Project sessions use the [lookup polling policy](BENCHMARKS.md#live-project-worker).
+It applies to the shared worker, including staging requests in the same VM.
+The worker checks for another submission up to 2,048 times after LOOKUP
+and the next seven requests. Another LOOKUP renews the budget. A miss
+ends the burst immediately. No polling runs between bursts. Sessions
+without a project keep their previous scheduling policy.
+
+Use `-Dtree-spin=0` for the parked control. For separate diagnostic runs
+add `-Dtree-handoff=true`. The handoff report includes staging and project
+traffic. The visibility line counts project operations only. Both reports
+are read after the worker joins.
+
 ## First latency measurement
 
 Docker CLI 29.10.2, ReleaseSafe, Linux 6.12.121-wisp, Alpine image

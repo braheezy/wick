@@ -1,11 +1,65 @@
 # Warm container architecture review
 
+## Live project worker
+
+Use [bounded polling after LOOKUP](PROJECTS.md#worker-scheduling) for
+sessions with an authorized project. A separate worker still handles
+every host filesystem operation. The policy reduces time spent waiting
+for that worker to resume. It retains zero entry and attribute leases,
+direct I/O, path confinement and the same number of guest requests.
+
+Run the pair command below twice with fresh CSV paths, once with
+`-Dtree-spin=0` and once with the default. Use separate runs with
+`-Dtree-handoff=true` for timing diagnostics. These measurements use
+the same ReleaseSafe M3 Pro configuration as the prepared image tests.
+Milliseconds, median / p95 over 30 samples after three warmups.
+
+| Pair workload | Parked | Lookup polling |
+| --- | ---: | ---: |
+| Stat 256 mounted files | 28.71 / 32.29 | 25.06 / 25.77 |
+| Stat penalty over guest-local | 13.19 / 17.00 | 9.68 / 10.48 |
+| Hash 256 mounted files | 47.53 / 52.38 | 34.42 / 35.68 |
+| Hash penalty over guest-local | 30.88 / 35.34 | 17.82 / 19.05 |
+
+Subtract guest-local time within each round before calculating the penalty.
+Both runs had 114,992 filesystem submissions. VM process CPU for the
+entire pair suite including boot and image work was 6.09 versus 6.11 s.
+An earlier comparison measured 5.95 versus 6.19 s. These whole-run
+samples cannot establish idle cost or CPU overhead for file operations
+alone. Polling after every request measured 33.61 ms for mounted hashing.
+Keep the narrower policy to avoid polling on unrelated runs of requests.
+
+In separate diagnostic runs, project counts were identical at 17,408
+lookups, 35,016 attribute requests, 8,704 opens, 17,664 reads and 402
+directory reads. Across the VM, mean GETATTR queue time fell from
+3.31 to 0.25 µs. The worker observed another submission during 107,221
+of 108,018 polling attempts. These are event observations, not a count
+of OS context switches. The worker still signals the vCPU per completion.
+The 36,485 GETATTR calls transferred 2,043,160 input bytes and 4,378,200
+reply bytes, including FUSE headers. READ replies totaled 466,416,827
+bytes across project and staging, including the image eviction tests.
+
+The [developer probe](PROJECTS.md#git-status-and-incremental-c-builds)
+also ran with each policy. Twenty rounds, milliseconds, median / p95.
+
+| Mounted workload | Parked | Lookup polling |
+| --- | ---: | ---: |
+| Clean Git status | 60.22 / 62.02 | 43.14 / 44.42 |
+| Dirty Git status | 60.53 / 62.09 | 43.67 / 44.58 |
+| Clean status with experimental private index | 38.70 / 40.20 | 29.79 / 31.38 |
+| Rebuild one C unit | 18.69 / 19.67 | 18.28 / 19.26 |
+
+Git matched native output and each rebuild matched a clean reference.
+The small rebuild difference is inconclusive. The earlier Kiri run
+still leads for both mounted operations. Focus next on repeated
+metadata requests and preserve same-size edits and atomic replacement.
+
 ## Prepared image results
 
 **Keep OverlayFS for sustained sessions.** Reusing the extracted lower tree
 removes nearly all warm startup work. The first write to an image file
 costs more. Data directories with frequent writes belong on guest-native
-volumes. Host project mounts still need separate work.
+volumes. See the separate live project measurements above.
 
 Apple M3 Pro, same ARM64 Alpine digest and CLI as the baseline below,
 Linux 6.12.121-wisp with OverlayFS, one vCPU, 256 MiB. ReleaseSafe,

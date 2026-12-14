@@ -19,6 +19,9 @@ pub fn main(init: std.process.Init) !void {
         if (writable or std.mem.startsWith(u8, option, "project-ro=")) {
             const project = option["project-ro=".len..];
             if (!std.fs.path.isAbsolute(project)) return error.ExpectedAbsoluteProject;
+            // Live walks interleave lookup with short metadata and read requests.
+            // Park on a miss or after eight requests including the lookup.
+            trial.spin = @import("options").project_spin;
             trial.project = project;
             trial.project_writable = writable;
             args = args[0 .. args.len - 1];
@@ -555,7 +558,7 @@ fn bootGuest(
         .fs = if (fs_enabled) &devices.fs else null,
         .handoff = if (trial.trace) &handoff else null,
         .spin_limit = trial.spin,
-        .lookup_bursts = trial.demand_only,
+        .lookup_bursts = trial.demand_only or trial.project != null,
     });
     if (wick_enabled) devices.session.start() catch |err| {
         try vm.stop();
@@ -565,7 +568,12 @@ fn bootGuest(
     if (wick_enabled) devices.session.stop();
     if (nat_enabled) nat.stop();
     try vm.stop();
-    if (trial.trace) handoff.report();
+    if (trial.trace) {
+        handoff.report();
+        if (root) |dir| {
+            if (dir.project) |project| project.reportVisibility();
+        }
+    }
     const verified = try result;
     if (net_enabled) {
         const net = &devices.net;

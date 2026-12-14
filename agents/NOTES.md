@@ -272,6 +272,11 @@ Benchmark the same repository and tool versions on native macOS, guest-local sto
 
 The [Git baseline](HISTORY.md#8a-git-baseline-measured-on-apple-silicon) found roughly 1,950 live filesystem submissions to report a clean 128-file tree. The [Wick developer probe](PROJECTS.md#releasesafe-results) measured a 35% reduction in median clean status time with a refreshed guest-local index after aligning guest wall time and exporting stable stat metadata. Preserve visibility of ordinary host edits and staged index changes before adopting this strategy.
 
+For live Wick projects, use [bounded polling after lookups](BENCHMARKS.md#live-project-worker).
+Keep host I/O on the VirtioFS worker and retain zero entry and attribute
+leases. Measure the paired mount penalty, process CPU time and host edit
+visibility together when changing this policy.
+
 Prioritize:
 
 - Metadata-heavy operations.
