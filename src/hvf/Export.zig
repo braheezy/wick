@@ -523,7 +523,11 @@ fn attr(self: *const Export, id: u64, stat: c.Stat) abi.fuse_attr {
     return .{
         .uid = if (id >= project_id) 65534 else 0,
         .gid = if (id >= project_id) 65534 else 0,
-        .ino = id,
+        // Linux v6.12 fs/fuse/inode.c fuse_change_attributes_common.
+        // A FORGET retires a protocol node, not the project's stat identity.
+        .ino = if (id >= project_id) stat.ino else id,
+        .ctime = if (id >= project_id) @intCast(@max(0, stat.ctimespec.sec)) else 0,
+        .ctimensec = if (id >= project_id) @intCast(stat.ctimespec.nsec) else 0,
         .mode = if (c.S.ISDIR(stat.mode)) 0o040555 | write else 0o100444 | write,
         .size = @intCast(@max(0, stat.size)),
         .mtime = @intCast(@max(0, stat.mtimespec.sec)),
@@ -1713,7 +1717,14 @@ test "project mutations require a live grant, complete input and a writer handle
     try t.expectError(error.LookupFailed, root.testLookup(1, "project"));
     tree.access.store(1, .release);
     const parent = try root.testLookup(1, "project");
-    const id = try root.testLookup(parent, "file");
+    try t.expectEqual(project_id, parent);
+    const first = try tree.resolve(&tree.nodes[0], "file", false);
+    tree.forget(first.nodeid, 1);
+    const second = try tree.resolve(&tree.nodes[0], "file", false);
+    try t.expect(first.nodeid != second.nodeid);
+    try t.expectEqual(first.attr.ino, second.attr.ino);
+    try t.expect(second.attr.ctime > 0);
+    const id = second.nodeid;
     const open_header = fs.Input{ .nodeid = id, .opcode = abi.FUSE_OPEN };
     const input = abi.fuse_open_in{ .flags = 2 };
     var reply = Reply{};

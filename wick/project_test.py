@@ -6,7 +6,7 @@ import time
 import subprocess
 
 
-def run(docker, env, work, writable):
+def run(docker, env, work, writable, tools=None):
     def cli(*args, ok=True):
         result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=30)
         if (result.returncode == 0) != ok:
@@ -20,6 +20,10 @@ def run(docker, env, work, writable):
         output = execute(*args)
         if output != data:
             raise RuntimeError((args, output, data))
+
+    if tools:
+        import project_dev
+        return project_dev.run(cli, execute, work, tools)
 
     secret = work.parent / "outside"
     secret.write_bytes(b"private")

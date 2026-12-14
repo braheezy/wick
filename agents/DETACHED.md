@@ -243,3 +243,18 @@ Use trusted images. This profile targets the verified probe workflows.
 Programs needing other syscalls may fail. The kernel lacks user namespaces,
 Wick shares the guest cgroup namespace, and online services use the VM's
 network namespace. The policy does not cover the legacy benchmark fixtures.
+
+### Image wall time and devices
+
+Wick v1 image starts (IMG, DET, PUB, NAT and LOS) carry host Unix time in
+nanoseconds as a space and 16 hexadecimal digits after the run ID. The
+25-byte line fits the 32-byte console frame. PID 1 seeds CLOCK_REALTIME
+before starting the first image. Later starts leave the running clock alone.
+This gives guest-local outputs a time base comparable to live source edits.
+It provides no continuous synchronization or correction after host sleep.
+The decoder still accepts the original eight-byte request.
+
+After layer extraction, the launcher mounts a private 64 KiB tmpfs at
+/dev with execution and setuid disabled. It creates null, zero, random
+and urandom only. The image root and project mounts retain NODEV. The
+offline policy check exercises null and zero in the service and exec child.

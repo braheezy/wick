@@ -1,4 +1,4 @@
-// Wick control v1. A request is "1 OPC N\n" with a single ASCII run ID.
+// Wick control v1. Requests begin with "1 OPC N" and a single ASCII run ID.
 // Only fixed operations cross the console. Paths and volume names stay local.
 const std = @import("std");
 
@@ -43,6 +43,13 @@ pub const Mode = enum {
         return self == .PUB or self == .NAT or self == .NET or self == .GET or self == .WIN;
     }
 
+    pub fn image(self: Mode) bool {
+        return switch (self) {
+            .IMG, .DET, .PUB, .NAT, .LOS => true,
+            else => false,
+        };
+    }
+
     pub fn volume(self: Mode) bool {
         return switch (self) {
             .BLD, .ERR, .EDT, .FUL, .NET, .LOC, .GET, .WIN, .TCP => true,
@@ -54,17 +61,30 @@ pub const Mode = enum {
 pub const Request = struct {
     mode: Mode,
     id: u8,
+    // Image starts append 16 hex digits of host CLOCK_REALTIME nanoseconds.
+    // This still fits a single 32-byte console frame with CRLF.
+    unix_ns: ?u63 = null,
 
     pub fn decode(frame: []const u8) !Request {
-        if (frame.len != 8 or !std.mem.eql(u8, frame[0..2], "1 ") or
-            frame[5] != ' ' or frame[7] != '\n' or !std.ascii.isDigit(frame[6]))
-            return error.InvalidRequest;
+        if (frame.len != 8 and frame.len != 25) return error.InvalidRequest;
+        if (!std.mem.eql(u8, frame[0..2], "1 ") or frame[5] != ' ' or
+            frame[frame.len - 1] != '\n' or !std.ascii.isDigit(frame[6])) return error.InvalidRequest;
         const mode = std.meta.stringToEnum(Mode, frame[2..5]) orelse return error.InvalidRequest;
-        return .{ .mode = mode, .id = frame[6] };
+        var request = Request{ .mode = mode, .id = frame[6] };
+        if (frame.len == 25) {
+            if (!mode.image() or frame[7] != ' ') return error.InvalidRequest;
+            for (frame[8..24]) |ch| if (!std.ascii.isHex(ch)) return error.InvalidRequest;
+            request.unix_ns = std.fmt.parseInt(u63, frame[8..24], 16) catch return error.InvalidRequest;
+        }
+        return request;
     }
 
     pub fn encode(self: Request, output: []u8) !usize {
         std.debug.assert(std.ascii.isDigit(self.id));
+        if (self.unix_ns) |ns| {
+            std.debug.assert(self.mode.image());
+            return (try std.fmt.bufPrint(output, "1 {s} {c} {x:0>16}\n", .{ @tagName(self.mode), self.id, ns })).len;
+        }
         return (try std.fmt.bufPrint(output, "1 {s} {c}\n", .{ @tagName(self.mode), self.id })).len;
     }
 };
@@ -83,6 +103,18 @@ test "Wick v1 operations round trip with fixed framing" {
     for ([_][]const u8{ "", "1 BLD 0", "1 XXX 3\n", "2 RUN 1\n", "1 FUL x\n", "1 RUN 11\n" }) |bad| {
         try std.testing.expectError(error.InvalidRequest, Request.decode(bad));
     }
+}
+
+test "image clock is bounded and cannot extend a fixture command" {
+    var bytes: [32]u8 = undefined;
+    const request = Request{ .mode = .DET, .id = '2', .unix_ns = 0x123456789abcdef };
+    const size = try request.encode(&bytes);
+    try std.testing.expectEqualStrings("1 DET 2 0123456789abcdef\n", bytes[0..size]);
+    try std.testing.expectEqual(request, try Request.decode(bytes[0..size]));
+    for ([_][]const u8{
+        "1 RUN 2 0123456789abcdef\n", "1 IMG 1 ffffffffffffffff\n",
+        "1 IMG 1 0123456789abcde_\n", "1 IMG 1 0\n",
+    }) |bad| try std.testing.expectError(error.InvalidRequest, Request.decode(bad));
 }
 
 // Wick v2. One command grants one event. Eight hex digits identify a job

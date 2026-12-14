@@ -76,5 +76,72 @@ VM. Elapsed time includes the Docker exec invocation and excludes the edit.
 | Guest /tmp | 15.44 | 16.04 |
 
 This synthetic workload measures end-to-end cost. Keep the raw samples
-printed by the probe for subsequent comparisons. Git and compiler workflows
-still need separate correctness and timing checks.
+printed by the probe for subsequent comparisons.
+
+## Git status and incremental C builds
+
+Use the trusted Linux ARM64 Git 2.43.0 executable, libpcre2-8.so.0 and
+libz.so.1 from the [Git baseline](HISTORY.md#8a-git-baseline-measured-on-apple-silicon).
+The probe copies only named tool files into a disposable read-only project
+and runs them from guest /tmp. Reproduce the tested runtime on macOS with
+the following commands after setting `git_tools` to the baseline directory
+and creating `work` and `stage` as above.
+
+```sh
+(
+  set -eu
+  mkdir "$work/tools"
+  cp "$git_tools"/{git,libpcre2-8.so.0,libz.so.1} "$work/tools/"
+  cd "$work"
+  curl -fsSL 'https://deb.debian.org/debian/pool/main/t/tcc/tcc_0.9.27+git20200814.62c30a4a-1_arm64.deb' -o tcc.deb
+  curl -fsSL 'https://deb.debian.org/debian/pool/main/g/glibc/libc6_2.41-12+deb13u5_arm64.deb' -o lib.deb
+  shasum -a 256 -c <<'HASHES'
+12827b480d2976979ee4b69d93f02351ebcc288a22c961d76e84f888e4d4567b  tcc.deb
+0966fc3da1a26cc57647c68b5736f791b6e7eb498173a7993f63b6c89b4ed4f5  lib.deb
+HASHES
+  tar xf tcc.deb data.tar.xz
+  tar xf data.tar.xz ./usr/bin/tcc
+  cp usr/bin/tcc tools/
+  tar xf lib.deb data.tar.xz
+  tar xf data.tar.xz ./usr/lib/aarch64-linux-gnu/{ld-linux-aarch64.so.1,libc.so.6,libdl.so.2,libm.so.6,libpthread.so.0}
+  cp usr/lib/aarch64-linux-gnu/*.so.* tools/
+)
+zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Doptimize=ReleaseSafe -- zig-out/kernel/Image --project-dev "$work/tools"
+```
+
+Git checks 128 files in eight directories. Each porcelain v1 result must
+match both native Git and the expected byte sequence, including the staged
+rename, deletion, same-size modification and untracked file. The direct
+case uses the host index. The private case seeds a Linux index once per
+state, since a host staging operation changes the source index. The probe
+also checks in-place edits and atomic replacement with restored mtime
+against the already refreshed index. Optional index writes are disabled
+during measurement. Wick never rewrites an application's Git settings.
+
+TinyCC 0.9.27 builds nine independent C translation units. The driver
+compares contents and recompiles one changed unit per iteration, alternating
+atomic saves with timestamp-preserving edits. Both variants link and run
+the executable on guest tmpfs. Every object hash, executable hash and exit
+code must match a fresh build from a separate guest-local reference.
+
+### ReleaseSafe results
+
+Same Alpine digest, guest kernel and Docker CLI as the synthetic run above.
+One warmup followed by [20 timed rounds](project-samples.csv) per case.
+All times include Docker exec, in milliseconds. Each Git index seed and
+refresh took one additional invocation (64.59 ms clean, 62.73 ms dirty).
+
+| Workload | Live median / p95 | Live with private index | Guest tmpfs |
+| --- | ---: | ---: | ---: |
+| Clean status | 62.71 / 63.82 | 41.05 / 43.57 | 15.68 / 16.08 |
+| Dirty status | 63.50 / 64.52 | 42.05 / 43.69 | 15.59 / 16.26 |
+| Incremental C | 20.52 / 21.59 | — | 18.79 / 19.22 |
+
+The original VM clock started in 1970. With stable project stat identity
+and change times but before seeding the clock, clean status using the
+private index took 62.52 ms median. After seeding it, the full probe
+issued 235,636 filesystem submissions versus 295,597 in the earlier run.
+These totals include tool setup and all workloads. The index experiment
+does not handle automatic reconciliation with host staging. Keep it opt-in
+until a correct reconciliation strategy has been measured.

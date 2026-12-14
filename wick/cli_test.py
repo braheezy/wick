@@ -456,6 +456,12 @@ def run(probe, image, *options):
         service = network_runs if options[0].endswith("-service") else None
         return volume_test.run(probe, staging, program, image, options[1],
                                options[0] != "--volumes", service, options[0])
+    tools = None
+    if "--project-dev" in options:
+        if not program or len(options) != 2 or options[0] != "--project-dev":
+            raise ValueError("--project-dev requires one ARM64 tools directory")
+        tools = Path(options[1]).resolve(strict=True)
+        options = ["--project-dev"]
     modes = set(options) - {"--connected"}
     if len(modes) > 1:
         raise ValueError(options)
@@ -465,7 +471,7 @@ def run(probe, image, *options):
     networking = mode in ("--publish", "--egress", "--port-conflict")
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
-    project = mode in ("--project", "--project-ro")
+    project = tools is not None or mode in ("--project", "--project-ro")
     serving = project or mode in ("--serve", "--serve-idle", "--serve-pull")
     detached = serving or executing or networking or resources or mode in (
         "--detached", "--detached-pull", "--detached-limits", "--policy")
@@ -500,7 +506,7 @@ def run(probe, image, *options):
             if project:
                 work = root / "project"
                 work.mkdir()
-                access = "ro" if mode == "--project-ro" else "rw"
+                access = "ro" if mode == "--project-ro" or tools else "rw"
                 args.append(f"project-{access}={work}")
             args.append(f"store={store}")
             if program and not live_pull:
@@ -529,7 +535,7 @@ def run(probe, image, *options):
             try:
                 if project:
                     import project_test
-                    project_test.run(docker, env, work, access == "rw")
+                    project_test.run(docker, env, work, access == "rw", tools)
                     vm.terminate()
                 elif serving:
                     import serve_test

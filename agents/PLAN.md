@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next — make shared projects correct and fast.** The [milestone 3 workflow](#3-support-everyday-docker-workflows-verified) passed for one active container on Apple Silicon. Milestone 4 is in progress. Verify Git status and compiler builds on [live project binds](PROJECTS.md) next. The first three milestones cover the stock CLI, standalone Wisp and sustained Wick sessions.
+**Next — validate a developer stack and compare performance.** The [shared project probe](PROJECTS.md) passed milestone 4 for the supported bind subset. Start milestone 5 with two concurrent service lifecycles on one Wick socket. The existing session has one active container slot.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -54,7 +54,7 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 
-## 4. Make shared projects correct and fast
+## 4. Make shared projects correct and fast (verified for the probe)
 
 ```sh
 docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
@@ -62,7 +62,9 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 
 **Verified in the [project probe](PROJECTS.md).** Stock Docker CLI runs Alpine with an explicitly authorized read-only or writable bind. Host and guest changes, concurrent replacement, denied writes and path confinement passed. The 64-input synthetic incremental check matched clean output. Median exec latency was 25.37 ms on the bind and 15.44 ms on guest-local storage.
 
-**Remaining scope.** Check Git status and real compiler output against clean references. Measure the cost of metadata and file operations before changing cache policy. Keep dependency caches and build artifacts on guest-native volumes where appropriate.
+**Developer workloads verified.** [Git status and incremental C builds](PROJECTS.md#git-status-and-incremental-c-builds) matched native Git and clean ARM64 builds. In 20 warm rounds, clean status took 62.71 ms median on the bind and 15.68 ms locally. A guest-private index reduced the bind median to 41.05 ms in the probe. Rebuilding one changed translation unit took 20.52 ms on the bind and 18.79 ms locally.
+
+**Remaining scope.** Git metadata overhead is still significant. The private index is a benchmark experiment. Keep outputs guest-local and preserve host edit visibility. Guest directory creation, link semantics, multiple simultaneous mounts and broader toolchains remain open.
 
 **Done when** both sides observe creates, same-size edits, atomic replacements, renames and deletions without editor cooperation. Test symlink escapes, denied writes and concurrent changes. Verify Git status and incremental build output against clean references. Measure latency against guest-local storage before adopting caching or synchronization changes.
 

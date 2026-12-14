@@ -689,7 +689,11 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         else if (self.cache) .build else .source;
         if (self.plan != expected) return error.UnexpectedMount;
     }
-    const request = protocol.Request{ .mode = self.command(), .id = self.number };
+    var request = protocol.Request{ .mode = self.command(), .id = self.number };
+    if (request.mode.image()) {
+        const now = std.Io.Clock.real.now(self.image_store.?.io);
+        request.unix_ns = std.math.cast(u63, now.nanoseconds) orelse return error.InvalidHostTime;
+    }
     return request.encode(output);
 }
 

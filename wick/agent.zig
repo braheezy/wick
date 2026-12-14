@@ -81,8 +81,18 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         if (!network and request.mode.connected()) return error.NetworkDisabled;
         if (balloon and (request.id == '1' or request.id == '2')) try idleCycle(fd);
         const detached = request.mode == .DET or request.mode == .PUB;
-        const image = detached or request.mode == .IMG or request.mode == .NAT or
-            request.mode == .LOS;
+        const image = request.mode.image();
+        // Linux v6.12 kernel/time/posix-timers.c clock_settime. Seed wall
+        // time before the first image only. Keep later starts monotonic.
+        if (!cgroup_mounted) {
+            if (request.unix_ns) |ns| {
+                const wall = linux.timespec{
+                    .sec = @intCast(ns / std.time.ns_per_s),
+                    .nsec = @intCast(ns % std.time.ns_per_s),
+                };
+                if (linux.clock_settime(.REALTIME, &wall) != 0) return error.SetClock;
+            }
+        }
         if (!image and index >= protocol.runs_max) return error.RunLimit;
         if (!cgroup_mounted and image) {
             try cgroup.init();

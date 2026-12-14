@@ -11,6 +11,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const guard_policy = std.mem.eql(u8, arg, "guard-policy");
     if (guard_policy or std.mem.eql(u8, arg, "policy")) {
         try verifyPolicy();
+        try verifyDevices(io);
         try std.Io.File.stdout().writeStreamingAll(io, "restricted\n");
         if (guard_policy) try std.Io.sleep(io, .fromSeconds(60), .awake);
         return;
@@ -98,6 +99,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     try std.Io.File.stdout().writeStreamingAll(io, arg);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");
+}
+
+fn verifyDevices(io: std.Io) !void {
+    const dir = std.Io.Dir.cwd();
+    const zero = try dir.openFile(io, "/dev/zero", .{});
+    defer zero.close(io);
+    const sink = try dir.openFile(io, "/dev/null", .{ .mode = .read_write });
+    defer sink.close(io);
+    var data: [16]u8 = @splat(1);
+    if (try zero.readStreaming(io, &.{&data}) != data.len) return error.ShortZero;
+    if (!std.mem.allEqual(u8, &data, 0)) return error.BadZero;
+    try sink.writeStreamingAll(io, &data);
+    if (sink.readStreaming(io, &.{&data})) |_| return error.BadNull else |err| {
+        if (err != error.EndOfStream) return err;
+    }
 }
 
 // Linux 6.12.121 include/uapi/linux/time.h. Measure actual process CPU

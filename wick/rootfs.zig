@@ -149,6 +149,33 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
     std.process.exit(127);
 }
 
+// Linux v6.12 Documentation/admin-guide/devices.txt, character major 1.
+// Leave NODEV on the image. Only this private tmpfs contains device nodes.
+// No image process runs between checking the mountpoint and mounting it.
+fn devices(io: Io, root: Io.Dir) !void {
+    root.createDir(io, "dev", .default_dir) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+    };
+    const target = try root.openDir(io, "dev", .{ .follow_symlinks = false, .iterate = true });
+    target.close(io);
+    const flags = linux.MS.NOSUID | linux.MS.NOEXEC;
+    if (linux.mount("tmpfs", "/dev", "tmpfs", flags, @intFromPtr("size=64k,nr_inodes=16,mode=0755")) != 0)
+        return error.DeviceMount;
+    const nodes = [_]struct { path: [:0]const u8, minor: u8 }{
+        .{ .path = "/dev/null", .minor = 3 },
+        .{ .path = "/dev/zero", .minor = 5 },
+        .{ .path = "/dev/random", .minor = 8 },
+        .{ .path = "/dev/urandom", .minor = 9 },
+    };
+    const mask = linux.syscall1(.umask, 0);
+    defer _ = linux.syscall1(.umask, mask);
+    for (nodes) |node| {
+        const dev = @as(linux.dev_t, 1 << 8) | node.minor;
+        if (linux.mknodat(linux.AT.FDCWD, node.path.ptr, linux.S.IFCHR | 0o666, dev) != 0)
+            return error.DeviceNode;
+    }
+}
+
 pub fn run(io: Io, nat: bool) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
     const flags = linux.MS.NODEV | linux.MS.NOSUID;
@@ -178,6 +205,7 @@ pub fn run(io: Io, nat: bool) !noreturn {
         try apply(io, root, tar, false);
     }
     file.close(io);
+    try devices(io, root);
     if (nat) {
         root.createDir(io, "etc", .default_dir) catch |err| {
             if (err != error.PathAlreadyExists) return err;
