@@ -1,0 +1,91 @@
+# Persistent named volumes
+
+The opt-in Wick probe uses one dedicated ext4 filesystem on a Virtio block disk.
+The guest lists directories under `/image/cache/wick-volumes` at startup. Wick
+keeps up to 64 names in memory and waits for guest confirmation before reporting
+a new volume or deletion to Docker. Container writes go directly to ext4.
+The host holds an exclusive advisory lock through VM teardown and disk sync.
+
+## Run the stock CLI checks
+
+Use an Apple Silicon Mac with the Wisp kernel, Docker CLI, Python 3 and
+e2fsprogs. The service case also needs [the NAT backend](NETWORK.md) and
+registry access. Create an empty seed once in a new private directory.
+The test copies the seed and discards its working disk on exit.
+
+```sh
+work=$(mktemp -d /private/tmp/wick-volumes.XXXXXXXX)
+mkdir "$work/stage" "$work/store"
+mke2fs -t ext4 -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$work/empty.ext4" 4096
+zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Dwick-volumes=true -Dwick-nat=true -Doptimize=ReleaseSafe -- \
+  zig-out/kernel/Image --volumes-service "$work/empty.ext4"
+```
+
+Omit `-Dwick-nat=true` and use `--volumes` for the offline fixture or
+`--volumes-pull` for Alpine without the HTTP service. These run four Wick
+processes against the same disk. The service case adds a fifth process after
+the writer exits. Two successive services read the file over a read-only mount.
+Both the Mac HTTP client and guest wget via exec must receive the saved bytes.
+Checks also cover invalid disks, locking, in-use deletion, unsafe targets,
+volume recreation and cleanup. Alpine exercises deletion with a symlink
+pointing at another volume.
+
+## Keep a disk between manual runs
+
+Copy the seed **once** to a new path outside the staging and image directories.
+Keep the working disk private. Supply a trusted, writable regular file from
+16 MiB through 8 GiB with a length divisible by 4096. Wick checks the
+superblock magic and leaves formatting and resizing to the operator.
+
+```sh
+cp -n "$work/empty.ext4" "$work/data.ext4"
+zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Dwick-volumes=true -- zig-out/kernel/Image \
+  "volumes=$work/data.ext4" "store=$work/store"
+```
+
+In a second shell export the printed `DOCKER_HOST` for this session.
+
+```sh
+docker volume create persist
+docker run --rm -v persist:/data alpine sh -c 'echo hello >/data/value'
+docker run --rm --mount type=volume,source=persist,target=/data,readonly alpine cat /data/value
+```
+
+Wait for VM release. Repeat the build command with the same disk, update
+`DOCKER_HOST` and run the reader again. Only orderly shutdown has been tested.
+A failed filesystem mutation can require a restart to refresh the inventory.
+
+## Scope
+
+- One active container, two starts per probe and one named local volume per
+  container. Use trusted images while isolation work is pending.
+- Names are 2–24 ASCII characters starting with an alphanumeric character.
+  Subsequent characters can also include dot, underscore and hyphen.
+- Targets are absolute directory paths up to 256 bytes and 16 components.
+  Symlinks are rejected. Nonempty targets require explicit `volume-nocopy`.
+  Docker image copy-up, host binds in this mode and anonymous volumes are unsupported.
+- New volume roots belong to guest UID and GID 65534. Mounts disable device
+  nodes, setuid and execution. Read-only mounts also reject writes.
+- Use `docker volume create`, unfiltered `ls`, `inspect` and `rm`. First use
+  can create a missing volume. Mutations require an idle guest. Remove a
+  stopped container before deleting its volume.
+
+## Adapted Wick baseline
+
+One ReleaseSafe service run with Docker CLI 29.10.2, Linux 6.12.121-wisp,
+a 16 MiB disk and Alpine digest
+`sha256:ca854714302d4ae20c984954864dd1e314230ddbf2164d78300429d975f9c306`
+produced these end-to-end timings. Each row includes CLI startup and exec
+after three warmups. The harness prints raw nanoseconds and checks the
+last write with `cmp`.
+
+| Command inside the warm writer | Samples | Median | p95 |
+| --- | ---: | ---: | ---: |
+| `true` | 30 | 12.70 ms | 13.27 ms |
+| `dd` copying 919,296 bytes from BusyBox with `conv=fsync` | 5 | 13.89 ms | 14.27 ms |
+
+The five-sample p95 is the maximum. This small overwrite includes process
+startup and guest sync. It cannot establish sustained throughput, power-loss
+durability or relative performance against Kiri.

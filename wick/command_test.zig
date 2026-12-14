@@ -8,6 +8,26 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "volume-write")) {
+        try cwd.writeFile(io, .{ .sub_path = "/data/value", .data = "from-wick\n" });
+        return;
+    }
+    if (std.mem.eql(u8, arg, "volume-read")) {
+        if (cwd.writeFile(io, .{ .sub_path = "/data/denied", .data = "bad" })) {
+            return error.WritableVolume;
+        } else |err| if (err != error.ReadOnlyFileSystem) return err;
+        const data = try cwd.readFile(io, "/data/value", &buf);
+        try std.Io.File.stdout().writeStreamingAll(io, data);
+        return;
+    }
+    const guard = std.mem.eql(u8, arg, "volume-guard");
+    if (guard or std.mem.eql(u8, arg, "volume-empty")) {
+        if (cwd.access(io, "/data/value", .{})) return error.Leak else |err| {
+            if (err != error.FileNotFound) return err;
+        }
+        if (guard) try cwd.writeFile(io, .{ .sub_path = "/data/value", .data = "guard\n" });
+        return;
+    }
     if (std.mem.eql(u8, arg, "exec")) {
         const marker = try cwd.readFile(io, "marker", &buf);
         if (!std.mem.eql(u8, marker, "written")) return error.NoMarker;

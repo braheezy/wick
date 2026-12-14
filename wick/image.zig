@@ -166,6 +166,16 @@ pub const Store = struct {
     };
 
     pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
+        return self.stageMounted(dir, name, cmd, null);
+    }
+
+    pub fn stageMounted(
+        self: Store,
+        dir: Io.Dir,
+        name: Str,
+        cmd: []const Str,
+        volume: ?@import("mount.zig").Named,
+    ) !void {
         var parts = std.mem.splitScalar(u8, name, ':');
         const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
         if (parts.next() != null) return error.InvalidReference;
@@ -191,7 +201,7 @@ pub const Store = struct {
             .permissions = .fromMode(0o600),
         });
         defer output.deinit(self.io);
-        var builder = launch.Builder{ .io = self.io, .file = output.file, .cmd = cmd };
+        var builder = launch.Builder{ .io = self.io, .file = output.file, .cmd = cmd, .volume = volume };
         try self.verify(Offline{}, manifest, arena, &builder);
         try output.link(self.io);
     }

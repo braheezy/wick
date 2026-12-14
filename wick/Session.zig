@@ -37,7 +37,7 @@ signal_frame: [16]u8 = undefined,
 submit: std.Io.Event = .unset,
 ready: std.Io.Event = .unset,
 closing: std.atomic.Value(bool) = .init(false),
-phase: enum { opening, pending, running, done } = .opening,
+phase: enum { opening, pending, running, volume, done } = .opening,
 number: u8 = '0',
 memory: enum { disabled, ready, idle, resuming, hot } = .disabled,
 connected: bool = false,
@@ -236,6 +236,10 @@ pub fn poll(self: *Session) !?[]const u8 {
         self.phase = if (std.mem.eql(u8, bytes, @import("protocol.zig").Frame.done)) .done else .running;
         return bytes;
     }
+    if (std.mem.startsWith(u8, bytes, "1 V ")) {
+        self.phase = .volume;
+        return bytes;
+    }
     if (self.detached and bytes.len == 6 and std.mem.startsWith(u8, bytes, "1 A ")) {
         if (bytes[4] != self.number) return error.BadGuestFrame;
         self.phase = .running;
@@ -287,6 +291,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
     const self: *Session = @ptrCast(@alignCast(context));
     switch (self.phase) {
         .pending, .done => return error.ControlBusy,
+        .volume => if (!std.mem.startsWith(u8, line, "1 V ")) return error.BadGuestFrame,
         .opening => if (!std.mem.eql(u8, line, "1 HELLO")) return error.ExpectedHello,
         .running => if (self.overlap == null) {
             if (self.memory == .ready and std.mem.eql(u8, line, "1 IDLE")) {

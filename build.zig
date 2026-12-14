@@ -233,7 +233,9 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "balloon", balloon);
     options.addOption(bool, "network", network);
     options.addOption(bool, "nat", nat);
-    const block = (b.option(bool, "block", "Check Virtio block across two boots") orelse false) or seed != null;
+    const volumes = b.option(bool, "wick-volumes", "Attach a persistent Wick ext4 disk") orelse false;
+    options.addOption(bool, "volumes", volumes);
+    const block = volumes or (b.option(bool, "block", "Check Virtio block across two boots") orelse false) or seed != null;
     options.addOption(bool, "cache", seed != null);
     options.addOption(bool, "block", block);
     const root = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory");
@@ -384,6 +386,10 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    if (volumes and (!wick or replay or !tree or seed != null or parallel or watch)) {
+        const fail = b.addFail("wick-volumes needs -Dwick=true -Dtree=true with serial image staging");
+        linux_probe.step.dependOn(&fail.step);
+    }
     if (nat) {
         if (!wick or replay or !tree) {
             const fail = b.addFail("wick-nat requires -Dwick=true -Dtree=true without replay");
@@ -412,7 +418,7 @@ pub fn build(b: *std.Build) void {
     linux_smoke.dependOn(&run_linux.step);
 
     const cli = b.step("wick-cli", "Exercise foreground and detached runs with the installed Docker CLI");
-    if (wick and !replay and (!fs or (tree and root != null)) and !block and seed == null) {
+    if (wick and !replay and (!fs or (tree and root != null)) and (!block or volumes) and seed == null) {
         const test_cli = b.addSystemCommand(&.{ "python3", "-B" });
         test_cli.addFileArg(b.path("wick/cli_test.py"));
         test_cli.addFileArg(signed_linux);

@@ -4,7 +4,7 @@ pub fn main() void {
     if (linux.nanosleep(&delay, null) != 0) std.process.exit(1);
     if (@import("options").fs) checkFs();
     // Keep the complete line within the polling UART's 16-byte transmit FIFO.
-    const marker: []const u8 = if (@import("options").block and !@import("options").cache and checkDisk())
+    const marker: []const u8 = if (@import("options").block and !@import("options").wick and checkDisk())
         "WISP_DISK_OK\n"
     else
         "WISP_PID1_READY\n";
@@ -17,17 +17,20 @@ pub fn main() void {
     }
     if (@import("options").wick) {
         if (linux.mount("devtmpfs", "/dev", "devtmpfs", 0, 0) != 0) std.process.exit(4);
-        if (@import("options").cache) {
+        const volume_disk = @import("options").volumes;
+        const disk_path = if (volume_disk) "/image/cache" else "/mnt";
+        if (@import("options").cache or volume_disk) {
             const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
-            if (linux.mount("/dev/vda", "/mnt", "ext4", flags, 0) != 0) std.process.exit(60);
+            if (linux.mount("/dev/vda", disk_path, "ext4", flags, 0) != 0) std.process.exit(60);
+            if (volume_disk) @import("agent").initVolumes() catch std.process.exit(63);
         }
         if (@import("options").uio_modules) {
             loadModule(@embedFile("uio_ko"), "");
             loadModule(@embedFile("uio_platform_ko"), "of_id=wick,bulk-v1");
         }
         checkControl();
-        if (@import("options").cache) {
-            if (linux.umount2("/mnt", 0) != 0) std.process.exit(61);
+        if (@import("options").cache or volume_disk) {
+            if (linux.umount2(disk_path, 0) != 0) std.process.exit(61);
             const done = "WISP_DISK_OK\n";
             if (linux.write(1, done.ptr, done.len) != done.len) std.process.exit(62);
         }
@@ -59,7 +62,7 @@ fn checkControl() void {
     if (@import("options").wick) {
         const options = @import("options");
         const network = options.network or options.nat;
-        @import("agent").serve(fd, options.cache, network, options.balloon) catch
+        @import("agent").serve(fd, options.cache, network, options.balloon, options.volumes) catch
             std.process.exit(20);
         if (linux.close(fd) != 0) std.process.exit(19);
         return;

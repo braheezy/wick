@@ -13,6 +13,7 @@ pub const Settings = struct {
     env: []const Str,
     cwd: Str,
     layers: usize,
+    volume: ?@import("mount.zig").Named = null,
 };
 pub const Defaults = struct {
     Entrypoint: ?[]const Str = null,
@@ -26,6 +27,7 @@ pub const Builder = struct {
     io: Io,
     file: Io.File,
     cmd: []const Str,
+    volume: ?@import("mount.zig").Named = null,
     remaining: usize = 64 * 1024 * 1024,
 
     fn record(self: *Builder, data: Str) !void {
@@ -49,6 +51,7 @@ pub const Builder = struct {
             .argv = argv[0..count],
             .env = env,
             .layers = layers,
+            .volume = self.volume,
             .cwd = if (defaults.WorkingDir.len == 0) "/" else defaults.WorkingDir,
         };
         var buf: [settings_max]u8 = undefined;

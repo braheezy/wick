@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost and execute commands inside it. Persistent named volumes are next. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
+**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost and execute commands inside it. Named volumes survive clean Wick restarts. Resource limits and isolation remain open. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -42,7 +42,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Exec verified in the probe.** [Non-interactive exec](DETACHED.md#running-commands-inside-a-service) runs in the service's namespaces and writable root. The stock CLI passed environment and working directory overrides, independent stdout, stderr and status, client loss and stop during an active command. An exec child reached the published service through guest loopback.
 
-Extend Wick to persistent named volumes, sustained service operation, image inspection, richer container inspection and logs, interactive exec and additional signals. Enforce namespace, capability, cgroup and seccomp policy. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
+**Storage verified in the probe.** A detached writer saved data through exec on a [named volume](VOLUMES.md). After a clean Wick restart, two successive Alpine services served the saved bytes on the same localhost port. The CLI verified read-only mounts, inspection, in-use protection and deletion across restarts.
+
+Extend Wick to sustained service operation, image inspection, richer container inspection and logs, interactive exec and additional signals. Enforce namespace, capability, cgroup and seccomp policy. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 
@@ -59,6 +61,10 @@ Start with a disposable project. Support explicit read-only and writable bind mo
 ## 5. Validate a developer stack and compare performance
 
 Run a pinned Compose project with two services, service discovery, a published port, a source mount and persistent data. Verify `docker compose up`, edits, restart and `docker compose down`. Track buildx separately when a selected workflow needs it.
+
+**Comparison method.** Pin a revision of [kiri-bench](https://github.com/libracoder/kiri-bench) and run one engine at a time on the same Mac. Follow [Kiri’s four-engine methodology](https://docs.runkiri.com/benchmarks/) with the same Docker CLI, warm images, two CPUs and 8 GB per engine where supported. Use three warmups, 30 latency samples and five I/O samples. Keep raw results and report CLI timings separately from direct Engine API timings. Measure cold boot to agent readiness and uncached pulls separately.
+
+Start collecting results during milestones 3 and 4. First measure `docker exec <service> true` on a warm Alpine service. Upstream keeps that service alive during container starts, so label isolated runs as adapted until Wick supports concurrent containers. Add named-volume and bind-mount tests as they land. Supplement sequential I/O with the same project tree for Git status, file walks and one-file rebuilds. Record unsupported cases explicitly.
 
 **Done when** the stack passes end to end and a reproducible comparison against Kiri and Colima covers cold boot, warm start, pull and extraction, idle CPU and memory, Git, incremental builds, networking and concurrent jobs. Match hardware, VM resources, image digests and cache states. Report medians, tail latency, failures and configuration differences. The goal is to match or beat Kiri on most agreed workloads. Report wins and regressions explicitly.
 

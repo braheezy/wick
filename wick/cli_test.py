@@ -315,7 +315,15 @@ def network_runs(docker, env, mode):
     for generation in generations:
         script = (f"while :; do printf 'HTTP/1.0 200 OK\\r\\nContent-Length: {len(generation)+1}"
                   f"\\r\\n\\r\\n{generation}\\n' | nc -l -p 8080 || exit 1; done")
-        cli("run", "-d", "--name", "web", "-p", mapping, "alpine", "sh", "-c", script)
+        mounts = []
+        expected_body = (generation + "\n").encode()
+        if mode == "--volumes-service":
+            mounts = ["-v", "persist:/data:ro"]
+            expected_body = b"from-wick\n"
+            script = ("echo serving; while :; do "
+                      "{ printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\n'; "
+                      "cat /data/value; } | nc -l -p 8080 || exit 1; done")
+        cli("run", "-d", "--name", "web", "-p", mapping, *mounts, "alpine", "sh", "-c", script)
         reported = cli("port", "web", "8080/tcp")
         if reported != f"127.0.0.1:{port}\n".encode():
             raise RuntimeError(("wrong published address", reported))
@@ -325,7 +333,7 @@ def network_runs(docker, env, mode):
                 client.request("GET", "/")
                 response = client.getresponse()
                 body = response.read(128)
-                if response.status != 200 or body != (generation + "\n").encode():
+                if response.status != 200 or body != expected_body:
                     raise RuntimeError((response.status, body))
                 print("HTTP", response.status, body, flush=True)
                 break
@@ -339,7 +347,12 @@ def network_runs(docker, env, mode):
             raise RuntimeError("HTTP service unavailable")
         # Resolve the service over guest loopback from an exec child.
         url = "http://127.0.0.1:8080/"
-        if cli("exec", "web", "wget", "-qO-", url) != (generation + "\n").encode():
+        if mounts:
+            name = cli("inspect", "-f", "{{(index .Mounts 0).Name}}", "web")
+            logs = cli("logs", "web")
+            if name != b"persist\n" or b"serving\n" not in logs:
+                raise RuntimeError(("missing volume or service logs", name, logs))
+        if cli("exec", "web", "wget", "-qO-", url) != expected_body:
             raise RuntimeError("exec could not reach the running service")
         with socket.create_connection(("127.0.0.1", port), timeout=2) as pending:
             pending.sendall(b"GET / HTTP/1.0")
@@ -355,6 +368,12 @@ def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
+    volume_modes = ("--volumes", "--volumes-pull", "--volumes-service")
+    if program and len(options) == 2 and options[0] in volume_modes:
+        import volume_test
+        service = network_runs if options[0] == "--volumes-service" else None
+        return volume_test.run(probe, staging, program, image, options[1],
+                               options[0] != "--volumes", service)
     modes = set(options) - {"--connected"}
     if len(modes) > 1:
         raise ValueError(options)

@@ -6,6 +6,11 @@ const Server = @import("server.zig");
 const protocol = @import("protocol.zig");
 
 enabled: bool = false,
+volume: [@import("mount.zig").name_max]u8 = undefined,
+volume_len: usize = 0,
+target: [256]u8 = undefined,
+target_len: usize = 0,
+read_only: bool = false,
 created_s: i64 = 0,
 name: [64]u8 = undefined,
 name_len: usize = 0,
@@ -19,6 +24,18 @@ grace: ?u8 = null,
 data: [protocol.log_limit]u8 = undefined,
 stdout: std.StaticBitSet(protocol.log_limit) = .empty,
 used: usize = 0,
+
+pub fn setVolume(self: *Detached, volume: @import("mount.zig").Named) void {
+    self.volume_len = volume.name.len;
+    self.target_len = volume.target.len;
+    @memcpy(self.volume[0..self.volume_len], volume.name);
+    @memcpy(self.target[0..self.target_len], volume.target);
+    self.read_only = volume.read_only;
+}
+
+pub fn volumeName(self: *const Detached) []const u8 {
+    return self.volume[0..self.volume_len];
+}
 
 pub fn init(path: []const u8, image: []const u8) !Detached {
     var self: Detached = .{};
@@ -103,7 +120,20 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     var writer = std.Io.Writer.fixed(&buffer);
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var full: [65]u8 = undefined;
+    const Mount = struct {
+        Type: []const u8 = "volume",
+        Driver: []const u8 = "local",
+        Name: []const u8,
+        Destination: []const u8,
+        RW: bool,
+    };
+    const mounts = [_]Mount{.{
+        .Name = self.volumeName(),
+        .Destination = self.target[0..self.target_len],
+        .RW = !self.read_only,
+    }};
     try std.json.Stringify.value(.{
+        .Mounts = mounts[0..@as(usize, @intFromBool(self.volume_len != 0))],
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{ .Tty = false, .Image = self.image[0..self.image_len] },

@@ -37,7 +37,7 @@ fn idleCycle(fd: i32) !void {
     if (linux.write(fd, hot, hot.len) != hot.len) return error.Disconnected;
 }
 
-pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
+pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) !void {
     // The fixture has bounded single-line streams. Each reply carries the request ID.
     var frame: [32]u8 = undefined;
     if (cache) try prepareCache();
@@ -54,6 +54,13 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool) !void {
                 size = linux.read(fd, &frame, frame.len);
             }
             previous_service = null;
+        }
+        if (volumes) {
+            // Volume requests never consume a container start slot.
+            while (size <= frame.len and std.mem.startsWith(u8, frame[0..size], "1 V ")) {
+                try @import("volume_guest.zig").control(fd, frame[0..size]);
+                size = linux.read(fd, &frame, frame.len);
+            }
         }
         if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "3 ")) {
             if (!cache or balloon) return error.UnsupportedSession;
@@ -98,6 +105,8 @@ fn close(fd: i32) void {
 
 // Only the agent owns the parent of the cache directory. Never follow a
 // supplied seed's symlink or expose the ext4 root to a fixture.
+pub const initVolumes = @import("volume_guest.zig").init;
+
 fn prepareCache() !void {
     const path = "/mnt/wick-build";
     const created = linux.errno(linux.mkdirat(linux.AT.FDCWD, path, 0o700));

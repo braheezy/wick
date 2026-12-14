@@ -96,3 +96,112 @@ test "cache requires explicit authorization, the named volume and a read-only so
     host.Mounts = &.{volume};
     try std.testing.expectError(error.UnsupportedMount, select(host, "/work", true));
 }
+
+// Docker Engine v1.52 ContainerCreate. Only named local volumes, never
+// arbitrary host paths. A name fits in one bounded Wick control frame.
+pub const name_max = 24;
+pub fn validName(name: []const u8) bool {
+    if (name.len < 2 or name.len > name_max or !std.ascii.isAlphanumeric(name[0])) return false;
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '.' and ch != '-') return false;
+    }
+    return true;
+}
+
+pub const Named = struct {
+    name: []const u8,
+    target: []const u8,
+    read_only: bool = false,
+    no_copy: bool = false,
+
+    pub fn validate(self: Named) !void {
+        if (!validName(self.name)) return error.InvalidVolumeName;
+        if (self.target.len < 2 or self.target.len > 256 or self.target[0] != '/')
+            return error.InvalidVolumeTarget;
+        var parts = std.mem.splitScalar(u8, self.target[1..], '/');
+        var depth: usize = 0;
+        while (parts.next()) |part| {
+            if (depth >= 16 or part.len == 0 or std.mem.eql(u8, part, ".") or
+                std.mem.eql(u8, part, "..")) return error.InvalidVolumeTarget;
+            for (part) |ch| if (ch < 32 or ch == ':') return error.InvalidVolumeTarget;
+            depth += 1;
+        }
+    }
+};
+
+pub fn named(host: HostConfig) !?Named {
+    const binds: []const []const u8 = host.Binds orelse &.{};
+    const mounts: []const Mount = host.Mounts orelse &.{};
+    if ((host.VolumesFrom != null and host.VolumesFrom.?.len != 0) or host.Tmpfs != null)
+        return error.UnsupportedMount;
+    if (binds.len + mounts.len == 0) return null;
+    if (binds.len + mounts.len != 1) return error.ConflictingMounts;
+    var result: Named = undefined;
+    if (binds.len == 1) {
+        var fields = std.mem.splitScalar(u8, binds[0], ':');
+        const name = fields.next().?;
+        const target = fields.next() orelse return error.InvalidVolumeTarget;
+        const mode = fields.next() orelse "rw";
+        const ro = std.mem.eql(u8, mode, "ro");
+        if ((!ro and !std.mem.eql(u8, mode, "rw")) or fields.next() != null)
+            return error.UnsupportedMount;
+        result = .{ .name = name, .target = target, .read_only = ro };
+    } else {
+        const m = mounts[0];
+        if (!std.mem.eql(u8, m.Type, "volume") or m.BindOptions != null or
+            m.TmpfsOptions != null or m.Consistency.len != 0) return error.UnsupportedMount;
+        result = .{ .name = m.Source, .target = m.Target, .read_only = m.ReadOnly };
+        if (m.VolumeOptions) |opts| {
+            if (opts != .object) return error.UnsupportedMount;
+            if (opts.object.count() != 0) {
+                const skip = opts.object.get("NoCopy") orelse return error.UnsupportedMount;
+                if (opts.object.count() != 1 or skip != .bool) return error.UnsupportedMount;
+                result.no_copy = skip.bool;
+            }
+        }
+    }
+    try result.validate();
+    return result;
+}
+pub const volumes_max = 64;
+
+test "image volumes reject host paths, traversal, multiple mounts and unsupported options" {
+    const invalid = [_][]const u8{
+        "/tmp:/data",     "../host:/data", "ok:relative",                         "ok:/",       "ok:/a/../b",
+        "ok:/a//b",       "ok:/a/.",       "ok:/a/",                              "ok:/a\x00b", "ok:/data:cached",
+        "ok:/data:ro:rw", "-bad:/data",    "more-than-twenty-four-letters:/data",
+    };
+    const t = std.testing;
+    for (invalid) |bind| {
+        if (named(.{ .NetworkMode = "none", .Binds = &.{bind} })) |_| {
+            return error.AcceptedInvalidVolume;
+        } else |err| switch (err) {
+            error.InvalidVolumeName, error.InvalidVolumeTarget, error.UnsupportedMount => {},
+            else => return err,
+        }
+    }
+    try t.expectError(error.ConflictingMounts, named(.{
+        .NetworkMode = "none",
+        .Binds = &.{"data:/data"},
+        .Mounts = &.{volume},
+    }));
+    try t.expectError(error.UnsupportedMount, named(.{
+        .NetworkMode = "none",
+        .Mounts = &.{.{ .Type = "bind", .Source = "data", .Target = "/cache" }},
+    }));
+    const selected = (try named(.{ .NetworkMode = "none", .Binds = &.{"data-01:/srv/data:ro"} })).?;
+    try t.expectEqualStrings("data-01", selected.name);
+    try t.expectEqualStrings("/srv/data", selected.target);
+    try t.expect(selected.read_only);
+}
+
+test "explicit NoCopy is distinct from an implicit volume mount" {
+    const t = std.testing;
+    const config = try std.json.parseFromSlice(HostConfig, t.allocator,
+        \\{"NetworkMode":"none","Mounts":[{"Type":"volume","Source":"cache",
+        \\"Target":"/data","VolumeOptions":{"NoCopy":true}}]}
+    , .{});
+    defer config.deinit();
+    const selected = (try named(config.value)).?;
+    try t.expect(selected.no_copy and !selected.read_only);
+}

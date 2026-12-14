@@ -22,6 +22,8 @@ execution: @import("Exec.zig") = .{},
 nat: ?*Nat = null,
 online: bool = false,
 binding: ?publish.Binding = null,
+volumes: bool = false,
+volume_store: @import("Volumes.zig") = .{},
 image_stage: ?std.Io.Dir = null,
 staged: bool = false,
 lose_exit: bool = false,
@@ -101,6 +103,7 @@ pub fn deinit(self: *Server) void {
     close(self.waiting);
     close(self.detached.stop_fd);
     close(self.detached.wait_fd);
+    close(self.volume_store.fd);
     if (self.replay) {
         for (self.peers) |peer| close(peer);
         return;
@@ -189,11 +192,30 @@ pub const Request = struct {
     }
 };
 
+pub fn created(self: *const Server, fd: i32, next: u8) !void {
+    var result: [128]u8 = undefined;
+    const body = try std.fmt.bufPrint(
+        &result,
+        "{{\"Id\":\"{d:0>64}\",\"Warnings\":[]}}",
+        .{self.job_id orelse (next - '0')},
+    );
+    try respond(fd, "201 Created", body);
+}
+
+pub fn cancelCreate(self: *Server) void {
+    std.debug.assert(self.state == .created);
+    self.clearStage();
+    self.state = .empty;
+}
+
 pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const path = std.mem.sliceTo(request.path, '?');
     const post = std.mem.eql(u8, request.method, "POST");
     std.log.info("Wick {s} {s}", .{ request.method, request.path });
     if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
+    if (self.volumes and (std.mem.eql(u8, path, "/volumes") or
+        std.mem.startsWith(u8, path, "/volumes/")))
+        return self.volume_store.handle(self, fd, request, path);
     if (self.image_stage != null and std.mem.eql(u8, request.method, "GET") and
         std.mem.eql(u8, path, "/containers/json"))
         return self.detached.list(self, fd, request.path);
@@ -258,7 +280,8 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         const online = self.nat != null and image_run and !std.mem.eql(u8, net, "none");
         const binding = publish.parse(value.HostConfig, online) catch
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
-        const plan = try mounts.select(value.HostConfig, self.source, self.cache);
+        const named = if (image_run and self.volumes) try mounts.named(value.HostConfig) else null;
+        const plan: mounts.Plan = if (named != null) .empty else try mounts.select(value.HostConfig, self.source, self.cache);
         if (fixture) |kind| {
             const required: mounts.Plan = if (kind == .build or kind == .edits) .build else .source;
             if (plan != required or connected) return error.BadMount;
@@ -273,7 +296,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
             const dir = self.image_stage.?;
-            store.stage(dir, value.Image, args) catch |err| {
+            store.stageMounted(dir, value.Image, args, named) catch |err| {
                 if (err == error.FileNotFound)
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                 return err;
@@ -282,15 +305,11 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         }
         errdefer self.clearStage();
         const next = self.number + 1;
-        var result: [128]u8 = undefined;
-        const body = try std.fmt.bufPrint(
-            &result,
-            "{{\"Id\":\"{d:0>64}\",\"Warnings\":[]}}",
-            .{self.job_id orelse (next - '0')},
-        );
-        try respond(fd, "201 Created", body);
+        const pending = if (named) |v| try self.volume_store.mount(fd, v.name) else false;
+        if (!pending) try self.created(fd, next);
         self.execution = .{};
         self.detached = detached;
+        if (named) |v| self.detached.setVolume(v);
         self.online = online;
         self.binding = binding;
         if (image_run)
@@ -441,7 +460,7 @@ pub fn acceptRequest(self: *Server) !void {
     const fd = try self.connection();
     defer if (self.attached != fd and self.waiting != fd and
         self.detached.stop_fd != fd and self.detached.wait_fd != fd and
-        self.execution.fd != fd) close(fd);
+        self.execution.fd != fd and self.volume_store.fd != fd) close(fd);
     var buffer: [32768]u8 = undefined;
     const request = Request.read(fd, self.cancel, &buffer) catch |err| {
         if (err == error.Cancelled or self.replay) return err;
@@ -515,6 +534,9 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         if (self.state != .empty) return error.UnexpectedGuestHello;
         if (self.number != '0' and !self.replacement) return error.UnexpectedGuestHello;
         self.replacement = false;
+        if (self.volumes) self.volume_store.begin();
+    } else if (self.volumes and std.mem.startsWith(u8, line, "1 V ")) {
+        try self.volume_store.reply(self, line[4..]);
     } else {
         if (!std.mem.startsWith(u8, line, "1 ")) return error.BadGuestFrame;
         if (line.len < 7 or self.state != .running or line[4] != self.number)
@@ -541,9 +563,9 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         try self.finish(self.exit_code);
         if (self.replay) try self.verify();
         if (self.automatic) self.state = .empty;
-        while (self.state == .exited) try self.acceptRequest();
     }
     while (self.state != .running) {
+        if (self.volume_store.op != .idle) return self.volume_store.command(output);
         // A rejected bind can also retire the final ID without a guest exit.
         if (self.state == .empty and self.number == self.limit()) {
             @memcpy(output[0..7], "1 STOP\n");

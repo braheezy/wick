@@ -13,6 +13,14 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     defer if (trial.store) |dir| dir.close(init.io);
+    var volume_path: ?[]const u8 = null;
+    if (volumes_enabled) {
+        if (trial.store == null or args.len <= expected) return error.MissingVolumeDisk;
+        const arg = args[args.len - 1];
+        if (!std.mem.startsWith(u8, arg, "volumes=")) return error.MissingVolumeDisk;
+        volume_path = arg["volumes=".len..];
+        args = args[0 .. args.len - 1];
+    }
     const lose_exit = trial.store != null and fs_enabled and args.len > expected and
         std.mem.eql(u8, args[args.len - 1], "lose-exit");
     if (lose_exit) args = args[0 .. args.len - 1];
@@ -115,8 +123,9 @@ pub fn main(init: std.process.Init) !void {
         return error.ExpectedLinuxImagePath;
     }
 
-    if (!cache_enabled and fs_enabled and block_enabled) return error.ConflictingProbeModes;
-    if (!cache_enabled and wick_enabled and block_enabled) return error.ConflictingProbeModes;
+    if (!volumes_enabled and !cache_enabled and (fs_enabled or wick_enabled) and block_enabled) {
+        return error.ConflictingProbeModes;
+    }
     const image = try std.Io.Dir.cwd().readFileAlloc(
         init.io,
         args[expected - 1],
@@ -158,6 +167,10 @@ pub fn main(init: std.process.Init) !void {
         trial.source = args[1];
     }
     defer if (root) |dir| dir.deinit();
+    if (volume_path) |path| {
+        if (root == null) return error.MissingStage;
+        return volumeSession(init.io, image, root.?, trial, lose_exit, path);
+    }
     if (!block_enabled) {
         if (@import("options").vm_recovery and @import("options").idle_sample and !wick_enabled and !fs_enabled) {
             if (bootOnce(init.io, image, &.{}, 0, null, .{ .interrupt_idle = true })) |_| {
@@ -165,7 +178,7 @@ pub fn main(init: std.process.Init) !void {
             } else |err| if (err != error.ShutdownRequested) return err;
         }
         if (wick_enabled and trial.store != null and root != null) {
-            return imageSession(init.io, image, root.?, trial, lose_exit);
+            return imageSession(init.io, image, root.?, trial, lose_exit, &.{});
         }
         try bootOnce(init.io, image, &.{}, 0, root, trial);
         if (@import("options").tree and !@import("options").tree_watch and !wick_enabled) {
@@ -233,6 +246,46 @@ fn syncDisk(disk: []u8) !void {
     if (hvf.msync(disk.ptr, disk.len, hvf.MS_SYNC) != 0) return error.DiskFlushFailed;
 }
 
+// Darwin 27.2 SDK sys/mman.h. The caller supplies a dedicated, formatted
+// image outside the staging export. Lock before mapping and hold until both
+// workers and any replacement VM have stopped. Never resize or format it.
+fn volumeSession(
+    io: std.Io,
+    image: []const u8,
+    root: *Export,
+    trial: Trial,
+    lose_exit: bool,
+    path: []const u8,
+) !void {
+    if (!std.fs.path.isAbsolute(path)) return error.ExpectedAbsoluteDisk;
+    const file = try std.Io.Dir.openFileAbsolute(io, path, .{
+        .mode = .read_write,
+        .follow_symlinks = false,
+        .lock = .exclusive,
+        .lock_nonblocking = true,
+    });
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.size < 16 * 1024 * 1024 or
+        stat.size > 8 * 1024 * 1024 * 1024 or stat.size % 4096 != 0)
+        return error.InvalidVolumeDisk;
+    // Linux 6.12.121 fs/ext4/ext4.h, s_magic at byte 56 of the superblock.
+    var magic: [2]u8 = undefined;
+    if (try file.readPositionalAll(io, &magic, 1024 + 56) != 2 or
+        std.mem.readInt(u16, &magic, .little) != 0xef53) return error.InvalidVolumeDisk;
+    const flags = hvf.PROT_READ | hvf.PROT_WRITE;
+    const mapped = hvf.mmap(null, stat.size, flags, hvf.MAP_SHARED, file.handle, 0);
+    if (mapped == hvf.MAP_FAILED) return error.MapDiskFailed;
+    const bytes: [*]u8 = @ptrCast(mapped orelse return error.NullDiskMapping);
+    const disk = bytes[0..stat.size];
+    const result = imageSession(io, image, root, trial, lose_exit, disk);
+    const flushed = syncDisk(disk);
+    if (hvf.munmap(mapped, disk.len) != 0) return error.UnmapDiskFailed;
+    try flushed;
+    try file.sync(io);
+    try result;
+}
+
 // Keep client admission and the staging directory alive across one
 // replacement. Each boot owns a fresh worker, control channel and VM.
 fn imageSession(
@@ -241,6 +294,7 @@ fn imageSession(
     root: *Export,
     initial: Trial,
     lose_exit: bool,
+    disk: []u8,
 ) !void {
     var trial = initial;
     const stage = try std.Io.Dir.openDirAbsolute(io, trial.source.?, .{ .follow_symlinks = false });
@@ -251,10 +305,11 @@ fn imageSession(
     } else try server.open(false);
     defer server.deinit();
     server.image_stage = stage;
+    server.volumes = volumes_enabled;
     server.lose_exit = lose_exit;
     trial.foreground = &server;
     for (0..2) |attempt| {
-        bootOnce(io, image, &.{}, 0, root, trial) catch |err| {
+        bootOnce(io, image, disk, 0, root, trial) catch |err| {
             // Linux 6.12 may reset the console before PSCI poweroff. Either
             // exit invalidates the guest. Never replay the interrupted job.
             if (err != error.GuestDisconnected and err != error.ControlReset) return err;
@@ -463,9 +518,10 @@ fn bootGuest(
                 return error.UnexpectedNetworkTraffic;
         } else if (peer.replies != expected) return error.UnexpectedNetworkTraffic;
     }
-    if (cache_enabled) {
+    if (cache_enabled or volumes_enabled) {
         if (!verified or device.flush_count == 0) return error.CacheNotFlushed;
-        std.log.info("cache boot={d} flushes={d}", .{ iteration + 1, device.flush_count });
+        const label = if (volumes_enabled) "volumes" else "cache";
+        std.log.info(label ++ " boot={d} flushes={d}", .{ iteration + 1, device.flush_count });
     } else if (verified != (iteration == 1)) return error.UnexpectedDiskContents;
     if (block_enabled and iteration == 0 and device.flush_count == 0) return error.MissingFlush;
 }
@@ -475,6 +531,7 @@ const FsWorker = @import("wisp").FsWorker;
 const Fs = @import("wisp").fs.Device;
 const fs_enabled = @import("options").fs;
 const wick_enabled = @import("options").wick;
+const volumes_enabled = @import("options").volumes;
 const cache_enabled = @import("options").cache;
 const block_enabled = @import("options").block;
 const Control = @import("wisp").control.Device;
@@ -739,7 +796,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 std.log.info("kernel entry to PID 1 ready: {d} ms", .{
                     kernel_entry.durationTo(ready_at).toMilliseconds(),
                 });
-                if (block_enabled and !cache_enabled) {
+                if (block_enabled and !wick_enabled) {
                     if (!answered) return error.MissingControlReply;
                     std.log.info("guest answered control request {c}", .{devices.control.id});
                 }
@@ -786,7 +843,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 // Linux 6.12.121 drivers/virtio/virtio.c, virtio_dev_shutdown,
                 // resets devices before SYSTEM_OFF. Record completed work before
                 // reset and only release handlers after the last RX frame.
-                if (block_enabled and !cache_enabled and console.ready_at != null and !answered) {
+                if (block_enabled and !wick_enabled and console.ready_at != null and !answered) {
                     try devices.control.verifyReply();
                     answered = true;
                 }
@@ -843,7 +900,7 @@ const Console = struct {
                 self.ready_at = std.Io.Clock.awake.now(io);
             }
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r\n"), "WISP_DISK_OK")) {
-                if (!cache_enabled) self.ready_at = std.Io.Clock.awake.now(io);
+                if (!wick_enabled) self.ready_at = std.Io.Clock.awake.now(io);
                 self.verified = true;
             }
             if (@import("options").idle_sample and !self.sampled) {

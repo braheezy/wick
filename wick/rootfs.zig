@@ -156,7 +156,6 @@ pub fn run(io: Io, nat: bool) !noreturn {
     const flags = linux.MS.NODEV | linux.MS.NOSUID;
     if (linux.mount("tmpfs", "/mnt", "tmpfs", flags, @intFromPtr("size=72m,nr_inodes=32768,mode=0755")) != 0)
         return error.MountFailed;
-    if (linux.chroot("/mnt") != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
     var magic: [launch.magic.len]u8 = undefined;
     if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
         return error.InvalidMagic;
@@ -167,6 +166,11 @@ pub fn run(io: Io, nat: bool) !noreturn {
     const a = fixed.allocator();
     const settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
     if (settings.layers > 32) return error.TooManyLayers;
+    const tree = if (settings.volume) |volume|
+        try @import("volume_guest.zig").prepare(io, volume)
+    else
+        null;
+    if (linux.chroot("/mnt") != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
     const root = Io.Dir.cwd();
     for (0..settings.layers) |_| {
         const tar = try record(io, file, &offset, launch.tar_max);
@@ -183,6 +187,13 @@ pub fn run(io: Io, nat: bool) !noreturn {
         defer etc.close(io);
         etc.deleteFile(io, "resolv.conf") catch |err| if (err != error.FileNotFound) return err;
         try etc.writeFile(io, .{ .sub_path = "resolv.conf", .data = "nameserver 10.73.0.3\n" });
+    }
+    if (tree) |fd| {
+        const volume = settings.volume.?;
+        const path = volume.target[1..];
+        const dir = try parent(io, root, path);
+        defer dir.close(io);
+        try @import("volume_guest.zig").attach(io, fd, dir, volume);
     }
     return execute(a, settings);
 }
