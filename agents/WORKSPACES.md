@@ -35,7 +35,7 @@ a time. There is no Python runtime dependency for the native path.
 ### What runs at each command
 
 The [host coordinator](../wick/Workspace.zig) watches the pinned root and
-up to 384 entries using macOS kqueue. It reopens changed files from the root
+up to 384 entries by default using macOS kqueue. It reopens changed files from the root
 with confined path resolution and hashes their contents. It verifies
 directory membership after atomic saves. Structural changes and uncertain
 event batches trigger a full scan. Dirty pair-session work shares the
@@ -52,8 +52,8 @@ apply prevents command execution. An invalidated marker forces a rebuild
 on the next refresh. The guest commits locally before exec. Docker start
 can already have returned, so callers must still check exit status.
 
-Limits are 512 entries, depth 16, 255 relative path bytes, 4 MiB per file,
-16 MiB combined data and a 24 MiB tmpfs per mounted replica. Budget
+Limits are 4,704 entries including directories, depth 16, 255 relative path bytes, 4 MiB per file,
+16 MiB combined data and a 48 MiB tmpfs per mounted replica. Budget
 exhaustion fails closed. Crossing the watch budget or hitting the process
 descriptor limit while opening an entry releases the partial watch set.
 Wick then requires two matching full scans per command, with up to three
@@ -95,7 +95,10 @@ following argument lists after `-- zig-out/kernel/Image`. Use fresh CSV
 paths and the [existing ARM64 tool set](PROJECTS.md#git-status-and-incremental-c-builds).
 
 - `--native-workspace` and `--native-pair` for correctness and isolation
-- `--workspace-recovery` for fault injection, cancellation and the 512-entry limit
+- `--workspace-recovery` for fault injection, cancellation and fallback at 512 entries
+- `--workspace-scale` for 4,608 files with the default descriptor budget
+- `--workspace-watched` for the same fixture with 4,704 watches. Use a shell
+  with enough descriptors, such as `(ulimit -Sn 8192 && zig build ...)`.
 - `--workspace-idle` for paired process CPU samples
 - `--native-dev "$work/tools"` for Git and TinyCC
 - `--architecture pair-workspace "$work/native.csv"` for stat, hash and edits
@@ -103,6 +106,47 @@ paths and the [existing ARM64 tool set](PROJECTS.md#git-status-and-incremental-c
 The [design below](#moving-the-coordinator-into-wick) includes later work.
 This first implementation uses a content digest and local commit marker
 instead of a sequenced transfer protocol with a separate host acknowledgement.
+
+### Scaling to 4,608 files
+
+The pair probe uses 96 directories of 48 distinct 1 KiB files. The
+default budget selects two verified walks. The second arm passes
+`workspace-watches=4704` immediately before `workspace-ro=...` to the
+probe. This is an explicit ceiling on watched entries, excluding the
+pinned root, queue and VM resources. Wick never raises the process limit.
+The test verifies which path ran and checks file paths and content before
+and after the edits. Entry 4,705 must fail without replacing the staged
+manifest. Removing it must restore successful execution.
+
+One ReleaseSafe pair on the same M3 Pro, in milliseconds. Initial publication
+includes discovery, hashing and manifest publication. Cold time starts
+after image pull and includes container startup and first Docker exec.
+Warm CLI rows use ten samples each. Edits alternate in-place writes and
+atomic replacements. The Engine row uses twenty in-place writes, timing
+exec creation through exit inspection with a guest shell content check.
+
+| Measurement | Default fallback | All entries watched |
+| --- | ---: | ---: |
+| Initial host publication | 112.62 | 55.90 |
+| Cold through first exec | 813.63 | 767.40 |
+| Clean CLI exec median | 122.81 | 13.02 |
+| Edited CLI exec median | 128.59 | 17.53 |
+| Verified Engine edit median / p95 | 114.19 / 119.77 | 5.11 / 5.26 |
+
+Both arms read exactly 4,749,312 project bytes through VirtioFS, equal
+to one tree and thirty changed files. This excludes staging traffic.
+Project export usage peaked at three nodes and two cached descriptors.
+The host scan allocation was 7,360,128 bytes and the staged manifest
+was 183,386 bytes. A watched file edit patches its existing digest slot.
+The guest compares the two sorted indexes in one linear pass. A changed
+generation still transfers the full manifest. These changes avoid a
+repeat sort and per-file searches during comparison, though this run
+showed no clear CLI latency improvement from those changes alone.
+
+The watched case still exceeds the 5 ms p95 goal. Retaining a descriptor
+per file is impractical at 100,000 files. Prioritize bounded change
+discovery and measure full-manifest processing before increasing the
+entry cap again. The 4,096-node export was well below capacity here.
 
 ### Recovery and idle behavior
 
@@ -116,8 +160,7 @@ that the rejected command had no side effect.
 
 In a second run within the same VM, PID 1 exited on sentinel deletion
 during a 12 MiB refresh. The exec failed and a fresh container matched
-the host. The probe then verified an edit at 512 entries, rejected entry
-513 and retried successfully after its removal. This exercises disposable
+the host. The probe then verified an edit at 512 entries. This exercises disposable
 tmpfs recovery. Persistent ext4 restart and power loss remain untested.
 
 The idle probe samples cumulative host VM process CPU time with macOS
@@ -320,7 +363,7 @@ the barrier, idle CPU and initial scan time. Target warm medians within
 
 ### Gates for expanding scope
 
-- Scale to 4,608 and then 100,000 files. Compare bounded directory
+- Scale from 4,608 to 100,000 files. Compare bounded directory
   observation, batched scans and recursive events with verified fallback.
   Measure checkouts, package installs, dropped notifications, descriptor
   use and cold versus warm restart. Cache reuse needs a persistent,

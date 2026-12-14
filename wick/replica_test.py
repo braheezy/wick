@@ -1,5 +1,6 @@
 """Fault injection and idle measurements for disposable Wick pair sessions."""
 import hashlib
+import re
 import subprocess
 import time
 
@@ -26,7 +27,9 @@ def run(docker, env, work, stage, pid, mode):
             raise RuntimeError(("replica mismatch", result))
 
     marker = stage / "wick-workspace"
-    if mode == "--workspace-idle":
+    if mode in ("--workspace-scale", "--workspace-watched"):
+        scale(cli, start, check, work, marker, env["DOCKER_HOST"].removeprefix("unix://"))
+    elif mode == "--workspace-idle":
         cli("run", "-d", "--name", "peer", "alpine", "sleep", "120")
         cli("exec", "peer", "true")
         measure(pid, "peer only")
@@ -96,18 +99,13 @@ def run(docker, env, work, stage, pid, mode):
         check()
         print("verified service exit during refresh and clean restart", flush=True)
 
-        # 508 nested files, one directory, z and three blocks would exceed 512.
+        # Cross the watch budget while keeping the 12 MiB payload.
         for i in range(128, 507):
             (nested / str(i)).write_text(str(i))
         check()
         (nested / "0").write_text("x")
         check()
-        overflow = nested / "507"
-        overflow.touch()
-        cli("exec", "dev", "touch", "/tmp/ran", fails=True)
-        overflow.unlink()
-        check()
-        print("verified 512-entry fallback, overflow rejection and retry", flush=True)
+        print("verified 512-entry fallback", flush=True)
     cli("stop", "-t", "0", "dev")
     cli("rm", "dev")
 
@@ -126,3 +124,73 @@ def measure(pid, label):
     elapsed = time.monotonic() - start
     print(label, "CPU seconds", round(used, 2), "wall seconds", round(elapsed, 2),
           "percent of one core", round(100 * used / elapsed, 2), flush=True)
+
+
+def scale(cli, start, check, work, marker, socket):
+    """96 directories plus 4,608 distinct 1 KiB files fill the manifest."""
+    for i in range(96):
+        directory = work / f"d{i}"
+        directory.mkdir()
+        for j in range(48):
+            (directory / str(j)).write_bytes(f"{i}/{j}".encode().ljust(1024, b"."))
+    cli("pull", "alpine")
+    before = time.monotonic_ns()
+    start("exec sleep 120")
+    cli("exec", "dev", "test", "-f", "d95/47")
+    print("cold through first exec ms", (time.monotonic_ns() - before) / 1e6, flush=True)
+    check()
+    for edit in (False, True):
+        times = []
+        for turn in range(10):
+            expected = "95/47"
+            if edit:
+                expected = f"t{turn:04d}"
+                leaf = work / "d95/47"
+                temp = work / "d95/tmp" if turn % 2 else leaf
+                temp.write_bytes(expected.encode().ljust(1024, b"."))
+                if temp != leaf:
+                    temp.replace(leaf)
+            before = time.monotonic_ns()
+            result = cli("exec", "dev", "head", "-c", "5", "d95/47")
+            times.append(round((time.monotonic_ns() - before) / 1e6, 2))
+            if result.stdout != expected.encode():
+                raise RuntimeError(result)
+        print("edit" if edit else "clean", "exec ms", times, flush=True)
+    engine_edits(socket, work)
+    prior = marker.read_bytes()
+    overflow = work / "overflow"
+    overflow.touch()
+    cli("exec", "dev", "touch", "/tmp/ran", fails=True)
+    if marker.read_bytes() != prior:
+        raise RuntimeError("overflow replaced the last valid manifest")
+    overflow.unlink()
+    check()
+    print("verified 4608 files, overflow rejection and retry", flush=True)
+
+
+def verify_scale(transcript, mode):
+    watches = 4704 if mode == "--workspace-watched" else 0
+    if f"entries=4704 watches={watches} " not in transcript:
+        raise RuntimeError("unexpected workspace watch count, check the descriptor limit")
+    reads = re.findall(r"workspace source_bytes=(\d+)", transcript)
+    if reads != [str((4608 + 10 + 20) * 1024)]:
+        raise RuntimeError(("expected one full transfer and thirty changed files", reads))
+
+
+def engine_edits(socket, work):
+    from architecture_bench import request
+    samples = []
+    for turn in range(20):
+        expected = f"x{turn:04d}"
+        (work / "d95/47").write_bytes(expected.encode().ljust(1024, b"."))
+        command = ["sh", "-ec", f'test "$(head -c 5 d95/47)" = {expected}']
+        before = time.monotonic_ns()
+        created = request(socket, "POST", "/containers/dev/exec",
+                          dict(Cmd=command, AttachStdout=True, AttachStderr=True))
+        route = "/exec/" + created["Id"]
+        request(socket, "POST", route + "/start", dict(Detach=False, Tty=False), True)
+        status = request(socket, "GET", route + "/json")
+        samples.append(round((time.monotonic_ns() - before) / 1e6, 2))
+        if status["Running"] or status["ExitCode"] != 0:
+            raise RuntimeError(status)
+    print("Engine verified edit ms", samples, flush=True)

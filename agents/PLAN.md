@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage B started.** The [native read-only path](WORKSPACES.md#native-read-only-workspaces) passed command-boundary recovery and idle checks. Five warm medians were within 3% of guest-local controls. Wick now falls back to verified scans above its watch budget. Next measure 4,608 files, including cold scan time, actual bytes transferred and pressure on the 4,096-node VirtioFS export. Keep ordinary live binds on VirtioFS and Compose deferred.
+**Storage B in progress.** The [4,608-file probe](WORKSPACES.md#scaling-to-4608-files) verified exact source transfer and bounded VirtioFS use. Default fallback scans cost 114 ms per verified Engine edit. Watching every entry cut this to 5.11 ms but required 4,704 descriptors. Next test batched directory metadata and recursive invalidation with verified recovery before scaling to 100,000 files. Versioned ext4 replicas and restart recovery remain open. Keep ordinary live binds on VirtioFS and Compose deferred.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"

@@ -549,7 +549,8 @@ def run(probe, image, *options):
     networking = mode in ("--publish", "--egress", "--port-conflict")
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
-    qualification = mode in ("--workspace-recovery", "--workspace-idle")
+    qualification = mode in ("--workspace-recovery", "--workspace-idle", "--workspace-scale",
+                             "--workspace-watched")
     native = qualification or mode in ("--native-workspace", "--native-pair", "--native-dev")
     project = native or tools is not None or mode in ("--project", "--project-ro")
     pair = qualification or mode in ("--pair", "--pair-idle", "--native-pair")
@@ -588,6 +589,8 @@ def run(probe, image, *options):
                 work = root / "project"
                 work.mkdir()
                 access = "ro" if mode == "--project-ro" or tools else "rw"
+                if mode == "--workspace-watched":
+                    args.append("workspace-watches=4704")
                 args.append(f"workspace-ro={work}" if native else f"project-{access}={work}")
             args.append(f"store={store}")
             if program and not live_pull:
@@ -685,6 +688,8 @@ def run(probe, image, *options):
                 worker.result(timeout=3)
         print("\n".join(line for line in tail.splitlines() if line.startswith("info:")))
         requests = re.findall(r"info: Wick ([A-Z]+ /.+)", transcript)
+        if mode in ("--workspace-scale", "--workspace-watched"):
+            replica_test.verify_scale(transcript, mode)
         if detached:
             if serving:
                 if list(Path(stage).iterdir()) or Path(env["DOCKER_HOST"][7:]).exists():

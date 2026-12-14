@@ -4,7 +4,7 @@
 const std = @import("std");
 pub const name = "wick-workspace";
 pub const magic = "WR01";
-pub const max_entries = 512;
+pub const max_entries = 96 * (48 + 1); // 96 directories with 48 files each.
 pub const depth_max = 16;
 pub const file_max = 4 * 1024 * 1024;
 pub const total_max = 16 * 1024 * 1024;
@@ -46,13 +46,18 @@ pub const Index = struct {
     }
 
     pub fn find(self: *const Index, path: []const u8) ?Entry {
+        const slot = self.position(path) orelse return null;
+        return self.entries[slot];
+    }
+
+    pub fn position(self: *const Index, path: []const u8) ?usize {
         var low: usize = 0;
         var high = self.count;
         while (low < high) {
             const mid = low + (high - low) / 2;
             const item = self.entries[mid];
             switch (std.mem.order(u8, path, item.path)) {
-                .eq => return item,
+                .eq => return mid,
                 .lt => high = mid,
                 .gt => low = mid + 1,
             }
@@ -92,9 +97,14 @@ pub const Index = struct {
     }
 };
 
-pub fn encode(entries: []Entry, buf: *[manifest_max]u8) ![]const u8 {
+pub const Offsets = [max_entries]usize;
+
+pub fn encode(index: *Index, buf: *[manifest_max]u8, offsets: *Offsets) ![]const u8 {
+    // Validate against the already sorted prefix in place. Avoid a second
+    // large index on the preparation worker's stack.
+    const entries = index.entries[0..index.count];
     std.mem.sort(Entry, entries, {}, Entry.less);
-    var index = Index{};
+    index.count = 0;
     @memcpy(buf[0..magic.len], magic);
     var pos: usize = magic.len;
     for (entries) |item| {
@@ -105,6 +115,7 @@ pub fn encode(entries: []Entry, buf: *[manifest_max]u8) ![]const u8 {
         @memcpy(buf[pos..][0..item.path.len], item.path);
         pos += item.path.len;
         if (item.digest) |digest| {
+            offsets[index.count - 1] = pos;
             @memcpy(buf[pos..][0..32], &digest);
             pos += 32;
         }
@@ -118,11 +129,63 @@ test "workspace v1 fixture requires sorted confined paths with explicit parents"
     const fixture = "WR01\x01\x00a\x03\x01a/b" ++ @as(Digest, @splat(7));
     try index.decode(fixture);
     try t.expectEqual(2, index.count);
-    var buf: [manifest_max]u8 = undefined;
-    try t.expectEqualSlices(u8, fixture, try encode(index.entries[0..index.count], &buf));
+    const buf = try t.allocator.create([manifest_max]u8);
+    defer t.allocator.destroy(buf);
+    var offsets: Offsets = undefined;
+    try t.expectEqualSlices(u8, fixture, try encode(&index, buf, &offsets));
+    try t.expectEqual(fixture.len - 32, offsets[1]);
     try t.expectError(error.BadManifest, index.decode(fixture[0 .. fixture.len - 1]));
     try t.expectError(error.Unsorted, index.decode("WR01\x01\x00a\x01\x00a"));
     try t.expectError(error.MissingParent, index.decode("WR01\x03\x00a/b"));
     for ([_][]const u8{ "/a", "..", "a//b", "a/../b", "a/.", "a\x00" }) |path|
         try t.expectError(error.BadPath, validate(path));
+}
+
+// Bit positions in remove refer to the prior index. Keep refers to the
+// incoming index. Replacements of regular files use atomic rename.
+pub const Delta = struct {
+    remove: std.StaticBitSet(max_entries) = .empty,
+    keep: std.StaticBitSet(max_entries) = .empty,
+};
+
+pub fn diff(old: []const Entry, next: []const Entry) Delta {
+    std.debug.assert(old.len <= max_entries and next.len <= max_entries);
+    var delta = Delta{};
+    var j: usize = 0;
+    for (old, 0..) |prior, i| {
+        while (j < next.len and Entry.less({}, next[j], prior)) j += 1;
+        if (j == next.len or !std.mem.eql(u8, prior.path, next[j].path) or
+            (prior.digest == null) != (next[j].digest == null))
+        {
+            delta.remove.set(i);
+        } else if (std.meta.eql(prior.digest, next[j].digest)) {
+            delta.keep.set(j);
+        }
+    }
+    return delta;
+}
+
+test "sorted diff preserves unchanged files and distinguishes replacements from removals" {
+    const t = std.testing;
+    const old = [_]Entry{
+        .{ .path = "a", .digest = hash("old") },
+        .{ .path = "b", .digest = null },
+        .{ .path = "b/c", .digest = hash("gone") },
+        .{ .path = "d", .digest = hash("same") },
+        .{ .path = "e", .digest = hash("gone") },
+    };
+    const next = [_]Entry{
+        .{ .path = "a", .digest = hash("new") },
+        .{ .path = "b", .digest = hash("file") },
+        .{ .path = "c", .digest = null },
+        .{ .path = "c/new", .digest = hash("added") },
+        .{ .path = "d", .digest = hash("same") },
+    };
+    const result = diff(&old, &next);
+    try t.expectEqual(3, result.remove.count());
+    for ([_]usize{ 1, 2, 4 }) |i| try t.expect(result.remove.isSet(i));
+    try t.expectEqual(1, result.keep.count());
+    try t.expect(result.keep.isSet(4));
+    try t.expectEqual(old.len, diff(&old, &.{}).remove.count());
+    try t.expectEqual(0, diff(&.{}, &next).keep.count());
 }

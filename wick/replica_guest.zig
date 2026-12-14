@@ -14,7 +14,8 @@ fn ownDirectory(io: Io, root: Io.Dir, path: []const u8) !void {
 
 pub fn init(io: Io) !void {
     const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
-    const opts = "size=24m,nr_inodes=2048,mode=0700";
+    // Allow page rounding for small files plus metadata and the pending file.
+    const opts = "size=48m,nr_inodes=5120,mode=0700";
     if (linux.mount("tmpfs", base, "tmpfs", flags, @intFromPtr(opts)) != 0)
         return error.WorkspaceMount;
     try Io.Dir.createDirAbsolute(io, base ++ "/tree", .fromMode(0o755));
@@ -25,6 +26,7 @@ pub fn init(io: Io) !void {
 const State = struct {
     old: wire.Index = .{},
     next: wire.Index = .{},
+    delta: wire.Delta,
     previous: [wire.manifest_max + 1]u8 = undefined,
     incoming: [wire.manifest_max + 1]u8 = undefined,
     data: [wire.file_max + 1]u8 = undefined,
@@ -35,9 +37,7 @@ fn removeObsolete(io: Io, tree: Io.Dir, state: *const State) !void {
     while (count != 0) {
         count -= 1;
         const old = state.old.entries[count];
-        if (state.next.find(old.path)) |new| {
-            if ((old.digest == null) == (new.digest == null)) continue;
-        }
+        if (!state.delta.remove.isSet(count)) continue;
         if (old.digest == null) {
             try tree.deleteDir(io, old.path);
         } else try tree.deleteFile(io, old.path);
@@ -59,10 +59,8 @@ fn update(io: Io, root: Io.Dir, tree: Io.Dir, state: *State) !void {
     const source = try Io.Dir.openDirAbsolute(io, "/image/src/project", .{});
     defer source.close(io);
     var remaining: usize = wire.total_max;
-    for (state.next.items()) |item| {
-        if (state.old.find(item.path)) |old| {
-            if (std.meta.eql(item.digest, old.digest)) continue;
-        }
+    for (state.next.items(), 0..) |item, index| {
+        if (state.delta.keep.isSet(index)) continue;
         const expected = item.digest orelse {
             try tree.createDir(io, item.path, .fromMode(0o755));
             try ownDirectory(io, tree, item.path);
@@ -110,9 +108,13 @@ pub fn refresh(io: Io) !void {
         const prior = try root.readFile(io, "index", &state.previous);
         if (!std.mem.eql(u8, &wire.hash(prior), previous)) return error.BadManifest;
         try state.old.decode(prior);
+        state.delta = wire.diff(state.old.items(), state.next.items());
         try root.deleteFile(io, "ready");
         try removeObsolete(io, tree, state);
-    } else try clear(io, tree);
+    } else {
+        state.delta = .{};
+        try clear(io, tree);
+    }
     try update(io, root, tree, state);
     try root.writeFile(io, .{ .sub_path = "index", .data = bytes });
     try root.writeFile(io, .{ .sub_path = "token", .data = &wanted });

@@ -29,6 +29,16 @@ pub fn main(init: std.process.Init) !void {
             args = args[0 .. args.len - 1];
         }
     }
+    if (trial.replica and args.len > expected) {
+        const prefix = "workspace-watches=";
+        const option = args[args.len - 1];
+        if (std.mem.startsWith(u8, option, prefix)) {
+            const budget = try std.fmt.parseInt(usize, option[prefix.len..], 10);
+            if (budget > @import("wick").Workspace.watch_limit) return error.InvalidWatchBudget;
+            trial.watch_budget = budget;
+            args = args[0 .. args.len - 1];
+        }
+    }
     var volume_path: ?[]const u8 = null;
     if (volumes_enabled) {
         if (trial.store == null or args.len <= expected) return error.MissingVolumeDisk;
@@ -348,6 +358,7 @@ fn imageSession(
     if (trial.replica) {
         if (!trial.serve) return error.RequiresListener;
         workspace = .{ .root = root.project.?.nodes[0].fd, .stage = stage, .io = io };
+        if (trial.watch_budget) |budget| workspace.watch_budget = budget;
         server.workspace = &workspace;
     }
     defer if (trial.replica) workspace.deinit();
@@ -407,6 +418,7 @@ const Trial = struct {
     project: ?[:0]const u8 = null,
     project_writable: bool = false,
     replica: bool = false,
+    watch_budget: ?usize = null,
     foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,
     notify: bool = false,
@@ -580,6 +592,12 @@ fn bootGuest(
     if (wick_enabled) devices.session.stop();
     if (nat_enabled) nat.stop();
     try vm.stop();
+    if (trial.replica) {
+        const project = root.?.project.?;
+        std.log.info("workspace source_bytes={d} peak_nodes={d} peak_fds={d}", .{
+            project.read_bytes, project.peak, project.peak_fds,
+        });
+    }
     if (trial.trace) {
         handoff.report();
         if (root) |dir| {

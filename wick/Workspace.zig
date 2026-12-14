@@ -9,19 +9,22 @@ const wire = @import("replica.zig");
 const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 
-const watch_max = 384;
+pub const watch_default = 384;
+pub const watch_limit = wire.max_entries;
 comptime {
-    std.debug.assert(watch_max <= wire.max_entries);
+    std.debug.assert(watch_default <= wire.max_entries);
 }
 
 root: c_int,
 stage: Io.Dir,
 io: Io,
 queue: c_int = -1,
-watched: [watch_max]c_int = undefined,
+watch_budget: usize = watch_default,
+watched: [watch_limit]c_int = undefined,
 scan_only: bool = false,
 count: usize = 0,
 published: bool = false,
+last_digest: wire.Digest = undefined,
 stale: bool = true,
 changed: std.StaticBitSet(wire.max_entries + 1) = .empty,
 scan: ?*Scan = null,
@@ -31,6 +34,8 @@ const Scan = struct {
     entries: [wire.max_entries]wire.Entry = undefined,
     data: [wire.file_max + 1]u8 = undefined,
     manifest: [wire.manifest_max]u8 = undefined,
+    offsets: wire.Offsets = undefined,
+    manifest_len: usize = 0,
     sizes: [wire.max_entries]usize = undefined,
     sorted: wire.Index = .{},
     remaining: usize = wire.total_max,
@@ -105,7 +110,7 @@ fn walk(self: *Workspace, scan: *Scan, dir: Io.Dir, prefix: []const u8) !void {
     while (try iter.next(self.io)) |entry| {
         if (self.count == wire.max_entries) return error.WorkspaceFull;
         if (entry.kind != .file and entry.kind != .directory) return error.UnsupportedEntry;
-        if (!self.scan_only and self.count == watch_max) return error.WatchBudget;
+        if (!self.scan_only and self.count == self.watch_budget) return error.WatchBudget;
         const slot = self.count;
         const separator: []const u8 = if (prefix.len == 0) "" else "/";
         const path = try std.fmt.bufPrintSentinel(&scan.paths[slot], "{s}{s}{s}", .{
@@ -192,6 +197,12 @@ fn refresh(self: *Workspace, scan: *Scan) !bool {
         if (c.S.ISDIR(stat.mode)) return false;
         scan.remaining += scan.sizes[slot];
         try self.readEntry(scan, slot, fd, stat);
+        // Membership and file kind are unchanged. WR01 uses fixed-size
+        // digests, so only the corresponding bytes need replacement.
+        const i = scan.sorted.position(path) orelse return false;
+        const digest = scan.entries[slot].digest.?;
+        scan.sorted.entries[i].digest = digest;
+        @memcpy(scan.manifest[scan.offsets[i]..][0..digest.len], &digest);
     }
     self.changed = .empty;
     return true;
@@ -224,19 +235,22 @@ fn encode(self: *Workspace, scan: *Scan) ![]const u8 {
     scan.sorted.count = self.count;
     const entries = scan.sorted.entries[0..self.count];
     @memcpy(entries, scan.entries[0..self.count]);
-    return wire.encode(entries, &scan.manifest);
+    const body = try wire.encode(&scan.sorted, &scan.manifest, &scan.offsets);
+    scan.manifest_len = body.len;
+    return body;
 }
 
 // With no complete watch set, require two matching independent walks at
 // each command boundary. A smaller tree can regain watches next time.
 fn stable(self: *Workspace, scan: *Scan, attempt: usize) !?[]const u8 {
-    if (attempt != 0 or !try self.refresh(scan)) {
-        const large = self.scan_only and self.count > watch_max;
-        self.fullScan(scan, large) catch |err| switch (err) {
-            error.WatchBudget => try self.fullScan(scan, true),
-            else => return err,
-        };
+    if (attempt == 0 and try self.refresh(scan)) {
+        return if (try self.dirty()) null else scan.manifest[0..scan.manifest_len];
     }
+    const large = self.scan_only and self.count > self.watch_budget;
+    self.fullScan(scan, large) catch |err| switch (err) {
+        error.WatchBudget => try self.fullScan(scan, true),
+        else => return err,
+    };
     const body = try self.encode(scan);
     if (!self.scan_only) return if (try self.dirty()) null else body;
     const first = wire.hash(body);
@@ -246,13 +260,19 @@ fn stable(self: *Workspace, scan: *Scan, attempt: usize) !?[]const u8 {
 }
 
 pub fn publish(self: *Workspace) !void {
+    if (self.watch_budget > watch_limit) return error.InvalidWatchBudget;
     errdefer self.reset();
     if (!try self.needsScan()) return;
+    const started = Io.Clock.awake.now(self.io);
     if (self.scan == null) self.scan = try std.heap.page_allocator.create(Scan);
     const scan = self.scan.?;
     for (0..3) |attempt| {
         const body = try self.stable(scan, attempt) orelse continue;
         const digest = wire.hash(body);
+        if (self.published and std.mem.eql(u8, &digest, &self.last_digest)) {
+            self.stale = false;
+            return;
+        }
         var file = try self.stage.createFileAtomic(self.io, wire.name, .{
             .permissions = .fromMode(0o400),
             .replace = self.published,
@@ -261,6 +281,13 @@ pub fn publish(self: *Workspace) !void {
         try file.file.writeStreamingAll(self.io, &digest);
         try file.file.writeStreamingAll(self.io, body);
         if (self.published) try file.replace(self.io) else try file.link(self.io);
+        if (!self.published and !@import("builtin").is_test) {
+            const elapsed = started.durationTo(Io.Clock.awake.now(self.io));
+            std.log.info("workspace initial_ns={d} entries={d} watches={d} scan_bytes={d} manifest_bytes={d}", .{
+                elapsed.toNanoseconds(), self.count, if (self.scan_only) @as(usize, 0) else self.count, @sizeOf(Scan), body.len + digest.len,
+            });
+        }
+        self.last_digest = digest;
         self.published = true;
         self.stale = false;
         return;
@@ -287,6 +314,10 @@ test "pinned workspace retries a rejected change and keeps unchanged watches" {
     try workspace.publish();
     try t.expectEqual(wire.hash("new"), workspace.scan.?.sorted.find("a").?.digest.?);
     try t.expectEqual(untouched, workspace.scan.?.sorted.find("b").?.digest.?);
+    const patched = workspace.last_digest;
+    workspace.reset();
+    try workspace.publish();
+    try t.expectEqual(patched, workspace.last_digest);
     try source.dir.symLink(t.io, "../outside", "escape", .{});
     try t.expectError(error.UnsupportedEntry, workspace.publish());
     try t.expectEqual(0, workspace.count);
@@ -307,7 +338,7 @@ test "scan fallback detects unwatched edits and reacquires watches after shrink"
     var workspace = Workspace{ .io = t.io, .root = source.dir.handle, .stage = stage.dir };
     defer workspace.deinit();
     var buf: [32]u8 = undefined;
-    for (0..watch_max + 1) |i| {
+    for (0..watch_default + 1) |i| {
         const name = try std.fmt.bufPrint(&buf, "{d}", .{i});
         try source.dir.writeFile(t.io, .{ .sub_path = name, .data = "old" });
     }
@@ -322,7 +353,7 @@ test "scan fallback detects unwatched edits and reacquires watches after shrink"
     try t.expectError(error.UnsupportedEntry, workspace.publish());
     try source.dir.deleteFile(t.io, "escape");
     try workspace.publish();
-    for (1..watch_max + 1) |i| {
+    for (1..watch_default + 1) |i| {
         const name = try std.fmt.bufPrint(&buf, "{d}", .{i});
         try source.dir.deleteFile(t.io, name);
     }

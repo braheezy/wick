@@ -128,6 +128,7 @@ owners: [max_fds]Slot = @splat(0),
 free_fds: FreeFds = .full,
 cursor: usize = 0,
 peak_fds: usize = 0,
+read_bytes: u64 = 0,
 evictions: u64 = 0,
 reopens: u64 = 0,
 scans: [max_dirs]Scan = @splat(.{}),
@@ -511,6 +512,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             const n = c.pread(node.fd, reply.payload().ptr, size, @intCast(read.offset));
             self.end(.read, started);
             if (n < 0) return reply.fail(.IO);
+            self.read_bytes +|= @intCast(n);
             reply.len += @intCast(n);
         },
         abi.FUSE_RELEASE, abi.FUSE_RELEASEDIR => self.release(node, header.opcode, body, reply),
