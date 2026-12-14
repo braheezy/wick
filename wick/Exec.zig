@@ -22,7 +22,7 @@ fn id(run: *const [64]u8, sequence: u64, buffer: *[64]u8) []const u8 {
 }
 
 pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
-    if (server.state != .running or server.detached.stop_fd >= 0 or
+    if (server.preparation != null or server.state != .running or server.detached.stop_fd >= 0 or
         self.state == .running or self.sequence == std.math.maxInt(u64))
         return Server.respond(fd, "409 Conflict", "{\"message\":\"exec unavailable\"}");
     if (body.len > protocol.exec_max) return error.ExecTooLarge;
@@ -101,6 +101,9 @@ pub fn handle(
     if (tag != self.sequence or self.state != .created or
         server.state != .running or server.detached.stop_fd >= 0)
         return Server.respond(fd, "409 Conflict", "{\"message\":\"cannot start exec\"}");
+    if (server.preparation) |job| {
+        if (job.fd != fd) return Server.respond(fd, "409 Conflict", "{}");
+    }
     const Start = struct { Detach: bool = false, Tty: bool = false };
     errdefer self.finish(server, 125);
     const start = try std.json.parseFromSlice(
@@ -111,6 +114,7 @@ pub fn handle(
     );
     defer start.deinit();
     if (start.value.Tty or start.value.Detach) return error.UnsupportedExec;
+    if (try server.awaitWorkspace(fd)) return;
     try Server.send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
         "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
     self.last_started = self.serial;

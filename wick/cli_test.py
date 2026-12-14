@@ -535,7 +535,7 @@ def run(probe, image, *options):
         return volume_test.run(probe, staging, program, image, options[1],
                                options[0] != "--volumes", service, options[0])
     tools = None
-    if options and options[0] in ("--project-dev", "--workspace"):
+    if options and options[0] in ("--project-dev", "--workspace", "--native-dev"):
         if not program or len(options) != 2:
             raise ValueError("expected one ARM64 tools directory")
         tools = Path(options[1]).resolve(strict=True)
@@ -549,8 +549,9 @@ def run(probe, image, *options):
     networking = mode in ("--publish", "--egress", "--port-conflict")
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
-    project = tools is not None or mode in ("--project", "--project-ro")
-    pair = mode in ("--pair", "--pair-idle")
+    native = mode in ("--native-workspace", "--native-pair", "--native-dev")
+    project = native or tools is not None or mode in ("--project", "--project-ro")
+    pair = mode in ("--pair", "--pair-idle", "--native-pair")
     serving = project or pair or mode in ("--serve", "--serve-idle", "--serve-pull")
     detached = serving or executing or networking or resources or mode in (
         "--detached", "--detached-pull", "--detached-limits", "--policy")
@@ -586,7 +587,7 @@ def run(probe, image, *options):
                 work = root / "project"
                 work.mkdir()
                 access = "ro" if mode == "--project-ro" or tools else "rw"
-                args.append(f"project-{access}={work}")
+                args.append(f"workspace-ro={work}" if native else f"project-{access}={work}")
             args.append(f"store={store}")
             if program and not live_pull:
                 import image_fixture
@@ -614,8 +615,11 @@ def run(probe, image, *options):
             try:
                 if project:
                     import project_test
-                    project_test.run(docker, env, work, access == "rw", tools,
-                                     program if mode == "--workspace" else None)
+                    if native and not tools:
+                        project_test.native(docker, env, work, pair)
+                    else:
+                        project_test.run(docker, env, work, not native and access == "rw", tools,
+                                         program if mode == "--workspace" else None)
                     vm.terminate()
                 elif serving:
                     import serve_test

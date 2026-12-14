@@ -1,11 +1,110 @@
-# Guest-native workspace experiment
+# Guest-native workspaces
+
+## Native read-only workspaces
+
+Storage milestone A now has an opt-in runtime path in Zig. Start with an
+empty stage, an image store and a separate disposable source directory.
+
+```sh
+work=$(mktemp -d /private/tmp/wick-native.XXXXXXXX)
+mkdir "$work/stage" "$work/store" "$work/src"
+echo example >"$work/src/input"
+echo "$work/src"
+zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Doptimize=ReleaseSafe -- zig-out/kernel/Image serve \
+  "workspace-ro=$work/src" "store=$work/store"
+```
+
+In a second terminal set `DOCKER_HOST` from the probe and `source_dir` to
+the absolute path printed above. Use Alpine and the stock Docker CLI.
+
+```sh
+docker run -d --name dev -v "$source_dir:/work:ro" alpine sleep 120
+docker exec dev cat /work/input
+echo changed >"$source_dir/input"
+docker exec dev cat /work/input
+docker stop -t 0 dev
+docker rm dev
+```
+
+Only the exact authorized source and a read-only request are accepted.
+Use `project-ro=` or `project-rw=` for traditional live access. Named
+volumes retain their existing driver. One project grant can be active at
+a time. There is no Python runtime dependency for the native path.
+
+### What runs at each command
+
+The [host coordinator](../wick/Workspace.zig) watches the pinned root and
+each entry using macOS kqueue. It reopens changed files from the root
+with confined path resolution and hashes their contents. It verifies
+directory membership after atomic saves. Structural changes and uncertain
+event batches trigger a full scan. Dirty pair-session work shares the
+bounded image preparation worker, leaving libxev available to a sibling.
+The single-service path scans on its session thread.
+
+The [manifest](../wick/replica.zig) identifies a complete desired tree by
+SHA-256. The guest compares its last committed digest before start and
+exec. On a match it skips the body and source reads. Otherwise the
+[guest launcher](../wick/replica_guest.zig) pulls changed files over the
+private VirtioFS export, verifies their hashes and renames them into a
+private tmpfs tree. The application sees only a read-only clone. A failed
+apply prevents command execution. An invalidated marker forces a rebuild
+on the next refresh. The guest commits locally before exec. Docker start
+can already have returned, so callers must still check exit status.
+
+Limits are 512 entries, depth 16, 255 relative path bytes, 4 MiB per file,
+16 MiB combined data and a 24 MiB tmpfs per mounted replica. Budget
+exhaustion fails closed. Allow descriptors for every entry plus the VM.
+Links and special files are unsupported. Ownership and permissions are
+synthetic. No background sync, guest writeback or persistence. Already
+running readers can observe intermediate changes across files.
+
+### Native measurements
+
+M3 Pro, one vCPU, 256 MiB, ReleaseSafe and the Alpine digest from
+[BENCHMARKS.md](BENCHMARKS.md). Milliseconds, median / p95 including
+Docker CLI exec. The first two rows used pair mode and 30 rounds. Git
+and TinyCC used serve mode and 20 rounds.
+
+| Operation | Native replica | Guest-local |
+| --- | ---: | ---: |
+| Stat 256 files | 15.43 / 16.00 | 15.42 / 16.17 |
+| Hash 256 files | 16.66 / 17.29 | 16.72 / 17.23 |
+| Clean Git status | 14.26 / 14.92 | 14.41 / 15.00 |
+| Dirty Git status | 14.32 / 14.86 | 14.32 / 14.92 |
+| Rebuild one C unit | 18.09 / 18.90 | 17.69 / 18.25 |
+
+Git measures a settled tree. The build edits the host immediately before
+the timed command. A previous ordering let a reference exec absorb the
+barrier. With corrected timing, full rehashing took 27.87 ms median.
+The table uses incremental rehashing. The pair edit probe times Engine
+exec creation through successful exit inspection including a guest shell
+content check. Thirty 1 KiB in-place edits took 1.47 / 1.66 ms and atomic
+saves took 1.76 / 2.01 ms. This includes command overhead. A separate
+12 MiB refresh allowed a sibling exec to finish in 0.88 ms with 49 ms
+remaining in the refresh request.
+
+Reproduce with `zig build wick-cli` using the flags above and one of the
+following argument lists after `-- zig-out/kernel/Image`. Use fresh CSV
+paths and the [existing ARM64 tool set](PROJECTS.md#git-status-and-incremental-c-builds).
+
+- `--native-workspace` and `--native-pair` for correctness and isolation
+- `--native-dev "$work/tools"` for Git and TinyCC
+- `--architecture pair-workspace "$work/native.csv"` for stat, hash and edits
+
+The [design below](#moving-the-coordinator-into-wick) includes later work.
+This first implementation uses a content digest and local commit marker
+instead of a sequenced transfer protocol with a separate host acknowledgement.
+Still to verify are mid-apply interruption, restart after partial publication,
+idle cost and the larger-tree fallback. Persistent ext4 belongs to milestone B.
+
+## Original Python-coordinated experiment
 
 Keep Docker bind mounts live on VirtioFS. Offer a separate synchronized
 workspace only after testing larger trees, arbitrary editors and recovery.
 This experiment gives Linux an ordinary directory in the container's
 tmpfs-backed OverlayFS upper. The guest reads files locally. The host
-checks for changes at explicit command boundaries. No production Docker
-API, VMM device or mount semantics changed.
+checks for changes at explicit command boundaries. This baseline used a Python coordinator and a fixture helper.
 
 ## Reproduce
 
@@ -104,3 +203,103 @@ concurrent writers and background visibility. Compare delta transport
 against the existing shared-memory channel once timings isolate transport
 cost. Retain the live bind control and compare equivalent visibility
 guarantees before claiming parity with Kiri or Colima.
+
+## Moving the coordinator into Wick
+
+Design targets for [the storage milestones](PLAN.md#storage-milestones). First ship an explicitly selected, host-authoritative, read-only
+workspace for commands. Keep writable binds on VirtioFS. A user opts in
+for one exact authorized host root when starting Wick. The ordinary Docker
+client still supplies a read-only bind at container creation. Reject a
+writable request against this grant. Never infer synchronization from a
+path prefix or silently change the visibility contract on error.
+
+### Mount selection
+
+Separate the Docker request, the host grant and the guest mount source.
+In [mount.zig](../wick/mount.zig), replace the internal project boolean
+with a Zig tagged union, after validating the original Docker fields.
+
+| Selected source | Owner of authoritative bytes | Guest attachment |
+| --- | --- | --- |
+| Live bind | Host | Existing VirtioFS subtree |
+| Synchronized bind | Host | Private read-only replica on guest ext4 |
+| Named volume | Guest | Existing persistent volume directory |
+
+Keep the Docker source path for inspection on the host. Only send a
+validated selector and opaque replica ID to the guest. Keep workspace
+storage outside the named-volume namespace so listing and removing
+volumes cannot expose or delete replicas. Image layers and the container's
+OverlayFS upper remain separate from mount selection. Start with one
+mount per container. Later allow a bounded list with non-overlapping
+targets so a read-only source tree can coexist with writable build caches.
+
+### First end-to-end milestone
+
+1. **Zig coordinator.** One Wick session owns a pinned root, a bounded
+   index of last acknowledged files, a watcher and at most one pending
+   publication. Start watching before scanning. Reconcile changes
+   observed during the scan. Use explicit ceilings on entries, path bytes,
+   descriptors, dirty records and transfer bytes. Exceeding the watch
+   budget selects a verified scan. Exceeding storage limits returns an
+   error. Use root-relative confined opens and reject links as for live
+   binds. Do not retain a copy of every source file in host memory.
+2. **Wire and apply.** Move batch encoding and decoding into one Zig module
+   imported by host and guest, with independent byte fixtures. Add a
+   session epoch, base and target generations, sequence numbers, lengths
+   and digest. Split large transfers into bounded chunks. Stage bytes over
+   the private existing transfer path. Use Wick's control channel for
+   commit and acknowledgement. Move the helper out of the workload into
+   the guest agent. Only the agent mutates the replica. Reuse the detached
+   mount and read-only enforcement in [volume_guest.zig](../wick/volume_guest.zig).
+   The application never sees the staging directory or control records.
+3. **Admission.** Before start and exec start, capture the requested
+   workspace generation. Wait for the guest to acknowledge it before
+   dispatching the process. Queue scans and hashing on a bounded worker
+   following [HostLoop](../wick/HostLoop.zig)'s completion model. Keep
+   the control channel on its existing owner. Apply the same rules in
+   single-service and pair sessions. Unrelated container requests must
+   continue to make progress. On timeout fail the waiting command.
+   Never run it against known-stale data or replay an application command.
+4. **Lifetime.** The coordinator owns pending bytes through acknowledgement.
+   Reject wrong epochs and gaps. A duplicate of the last committed batch
+   returns its acknowledgement only if the digest matches. On disconnect
+   drop the waiter and finish or invalidate the transfer. Stop admission,
+   cancel pending work, join the worker, then release descriptors and
+   storage. Treat a new VM or a partial publication as unverified. Rebuild
+   disposable state before reuse. Persistent bytes alone prove nothing
+   about freshness.
+
+The first contract covers commands at a synchronization boundary. An
+already-running process can observe per-file replacement and intermediate
+states across files. It has no guaranteed refresh until the next boundary.
+For a stable multi-file build, pin an immutable generation for that build
+or require quiescent writers. A successful watch drain alone cannot prove
+a globally consistent snapshot. Keep long-running watchers on live binds.
+
+**Acceptance.** Run a stock Docker container with an explicitly synchronized
+source mount using Zig alone in both runtime processes. Keep Python as an
+independent test driver. Compare the Zig path against the fixture, live
+bind and local control with identical files. Require correct Git and build
+outputs, denied guest writes, lost event and acknowledgement recovery,
+mid-transfer cancellation, bounded memory, restart after partial apply,
+and sibling exec during a rescan. Verify a no-change exec sends no source
+bytes and a single edit sends only its delta. Track median and p95 including
+the barrier, idle CPU and initial scan time. Target warm medians within
+10% of local and single-edit p95 below 5 ms on the original small fixture.
+
+### Gates for expanding scope
+
+- Scale to 4,608 and then 100,000 files. Compare bounded directory
+  observation, batched scans and recursive events with verified fallback.
+  Measure checkouts, package installs, dropped notifications, descriptor
+  use and cold versus warm restart. Cache reuse needs a persistent,
+  versioned manifest and recovery tests.
+- Add background propagation for long-running readers only after measuring
+  real save-to-observation latency, watcher delivery and idle cost.
+  Measure transfer time separately before replacing staging with shared
+  memory. Keep the same apply and acknowledgement protocol across transports.
+- Treat writeback as a separate opt-in mode. Require a durable common base,
+  explicit conflict reporting, preservation of both versions, safe host
+  publication under racing writers and recovery after crashes at either
+  endpoint. Test delete/edit, rename/edit and case collisions. Until then
+  use live binds for writable sources. No CRDT dependency is proposed.

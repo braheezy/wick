@@ -135,15 +135,19 @@ pub fn validName(name: []const u8) bool {
     return true;
 }
 
+pub const Source = enum { volume, live, replica };
+
 pub const Named = struct {
     name: []const u8,
     target: []const u8,
     read_only: bool = false,
     no_copy: bool = false,
-    project: bool = false,
+    source: Source = .volume,
 
     pub fn validate(self: Named) !void {
-        if (self.project and !std.mem.eql(u8, self.name, "project")) return error.InvalidProject;
+        if (self.source != .volume and !std.mem.eql(u8, self.name, "project"))
+            return error.InvalidProject;
+        if (self.source == .replica and !self.read_only) return error.ReadOnlyProject;
         if (!validName(self.name)) return error.InvalidVolumeName;
         if (self.target.len < 2 or self.target.len > 256 or self.target[0] != '/')
             return error.InvalidVolumeTarget;
@@ -161,6 +165,7 @@ pub const Named = struct {
 pub const Project = struct {
     path: []const u8,
     writable: bool,
+    replica: bool = false,
     access: *std.atomic.Value(u8),
 };
 
@@ -188,7 +193,7 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
             .name = name,
             .target = target,
             .read_only = ro,
-            .project = std.fs.path.isAbsolute(name),
+            .source = if (std.fs.path.isAbsolute(name)) .live else .volume,
         };
     } else {
         const m = mounts[0];
@@ -203,7 +208,7 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
             .name = m.Source,
             .target = m.Target,
             .read_only = m.ReadOnly,
-            .project = bind,
+            .source = if (bind) .live else .volume,
         };
         if (m.VolumeOptions) |opts| {
             if (opts != .object) return error.UnsupportedMount;
@@ -214,12 +219,13 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
             }
         }
     }
-    if (result.project) {
+    if (result.source == .live) {
         if (!std.fs.path.isAbsolute(result.name)) return error.UnsupportedMount;
         const allowed = project orelse return error.UnsupportedMount;
         if (!std.mem.eql(u8, allowed.path, result.name)) return error.NoExport;
         if (!result.read_only and !allowed.writable) return error.ReadOnlyProject;
         // Host paths stay out of the guest launch record.
+        if (allowed.replica) result.source = .replica;
         result.name = "project";
         result.no_copy = true;
     } else if (!volumes) return error.UnsupportedMount;
@@ -275,12 +281,16 @@ test "project mounts require exact authority and keep host paths out of launch s
     const allowed = Project{ .path = "/work", .writable = false, .access = &access };
     var host = HostConfig{ .NetworkMode = "none", .Binds = &.{"/work:/workspace:ro"} };
     const selected = (try imageMount(host, allowed, false)).?;
-    try t.expect(selected.project and selected.read_only and selected.no_copy);
+    try t.expect(selected.source == .live and selected.read_only and selected.no_copy);
     try t.expectEqualStrings("project", selected.name);
+    var replica = allowed;
+    replica.replica = true;
+    try t.expectEqual(Source.replica, (try imageMount(host, replica, true)).?.source);
     try t.expectEqualStrings("/workspace", selected.target);
     try t.expectError(error.UnsupportedMount, imageMount(host, null, true));
     host.Binds = &.{"/work:/workspace"};
     try t.expectError(error.ReadOnlyProject, imageMount(host, allowed, true));
+    try t.expectError(error.ReadOnlyProject, imageMount(host, replica, true));
     for ([_][]const u8{ "/work2:/workspace:ro", "/work/../work:/workspace:ro", "/work/sub:/workspace:ro" }) |bind| {
         host.Binds = &.{bind};
         try t.expectError(error.NoExport, imageMount(host, allowed, true));

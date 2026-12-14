@@ -16,8 +16,10 @@ pub fn main(init: std.process.Init) !void {
     if (trial.store != null and fs_enabled and args.len > expected) {
         const option = args[args.len - 1];
         const writable = std.mem.startsWith(u8, option, "project-rw=");
-        if (writable or std.mem.startsWith(u8, option, "project-ro=")) {
-            const project = option["project-ro=".len..];
+        const replica = std.mem.startsWith(u8, option, "workspace-ro=");
+        if (replica or writable or std.mem.startsWith(u8, option, "project-ro=")) {
+            const project = if (replica) option["workspace-ro=".len..] else option["project-ro=".len..];
+            trial.replica = replica;
             if (!std.fs.path.isAbsolute(project)) return error.ExpectedAbsoluteProject;
             // Live walks interleave lookup with short metadata and read requests.
             // Park on a miss or after eight requests including the lookup.
@@ -342,10 +344,18 @@ fn imageSession(
     } else try server.open(false);
     defer server.deinit();
     if (trial.serve) server.shutdown_fd = signals.fd;
+    var workspace: @import("wick").Workspace = undefined;
+    if (trial.replica) {
+        if (!trial.serve) return error.RequiresListener;
+        workspace = .{ .root = root.project.?.nodes[0].fd, .stage = stage, .io = io };
+        server.workspace = &workspace;
+    }
+    defer if (trial.replica) workspace.deinit();
     if (trial.project) |path| {
         server.project = .{
             .path = path,
             .writable = trial.project_writable,
+            .replica = trial.replica,
             .access = &root.project.?.access,
         };
     }
@@ -362,6 +372,7 @@ fn imageSession(
             .volumes = volumes_enabled,
             .image_stage = stage,
             .project = server.project,
+            .workspace = server.workspace,
         };
         server.slot = '1';
         server.peer = &peer;
@@ -395,6 +406,7 @@ const Trial = struct {
     pair: bool = false,
     project: ?[:0]const u8 = null,
     project_writable: bool = false,
+    replica: bool = false,
     foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,
     notify: bool = false,

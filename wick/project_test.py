@@ -194,3 +194,106 @@ def incremental(execute, work):
     for name, values in samples.items():
         print("incremental exec ms", name, "median", round(statistics.median(values), 2),
               "p95", sorted(values)[18], "samples", values, flush=True)
+
+
+def native(docker, env, work, pair):
+    """Stock CLI only. The runtime owns both discovery and publication."""
+    def cli(*args, ok=True):
+        result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=30)
+        if (result.returncode == 0) != ok:
+            raise RuntimeError(result)
+        return result.stdout
+
+    def check(script, expected=b""):
+        result = cli("exec", "dev", "sh", "-ec", script)
+        if result != expected:
+            raise RuntimeError((script, result, expected))
+
+    if pair:
+        cli("run", "-d", "--name", "peer", "alpine", "sleep", "120")
+    cli("run", "-d", "-v", f"{work}:/work", "alpine", "true", ok=False)
+    path = work / "src"
+    path.mkdir()
+    leaf = path / "input"
+    leaf.write_bytes(b"hello")
+    cli("run", "-d", "--name", "dev", "-v", f"{work}:/work:ro",
+        "-w", "/work", "alpine", "sleep", "120")
+    check("cat src/input", b"hello")
+    check("stat -f -c %T .", b"tmpfs\n")
+    cli("exec", "dev", "touch", "denied", ok=False)
+    stamp = leaf.stat()
+    leaf.write_bytes(b"other")
+    os.utime(leaf, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    check("cat src/input", b"other")
+    temp = work / "temp"
+    temp.write_bytes(b"third")
+    temp.replace(leaf)
+    check("cat src/input", b"third")
+    path.rename(work / "new")
+    check("test ! -e src; cat new/input", b"third")
+    (work / "new/input").unlink()
+    (work / "new").rmdir()
+    check("test ! -e new")
+    (work / "new").write_bytes(b"file")
+    check("cat new", b"file")
+    (work / "new").unlink()
+    (work / "new").mkdir()
+    check("test -d new")
+    (work / "new").rmdir()
+    (work / "new").write_bytes(b"again")
+    check("cat new", b"again")
+    link = work / "link"
+    link.symlink_to("../private")
+    cli("exec", "dev", "true", ok=False)
+    link.unlink()
+    check("test ! -e link")
+    external = work.parent / "another-name"
+    os.link(work / "new", external)
+    cli("exec", "dev", "true", ok=False)
+    external.unlink()
+    check("cat new", b"again")
+    if pair:
+        concurrent_refresh(env["DOCKER_HOST"], work)
+        cli("stop", "-t", "0", "peer")
+        cli("rm", "peer")
+    cli("stop", "-t", "0", "dev")
+    cli("rm", "dev")
+    print("verified native replica, edits, rename, deletion, rejection and recovery", flush=True)
+
+
+def concurrent_refresh(host, work):
+    """Verify a sibling exec completes while a large replica update is outstanding."""
+    import threading
+    from architecture_bench import request
+    socket = host.removeprefix("unix://")
+
+    def prepare(name, command):
+        result = request(socket, "POST", f"/containers/{name}/exec",
+                         dict(Cmd=command, AttachStdout=True, AttachStderr=True))
+        return "/exec/" + result["Id"]
+
+    def start(key, sent=None):
+        request(socket, "POST", key + "/start", dict(Detach=False, Tty=False), True, sent)
+        return time.monotonic_ns()
+
+    block = bytes(4 * 1024 * 1024)
+    for i in range(3):
+        (work / f"block{i}").write_bytes(block)
+    refresh = prepare("dev", ["sh", "-ec", 'test "$(wc -c <block2)" -eq 4194304'])
+    sibling = prepare("peer", ["true"])
+    sent = threading.Event()
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(start, refresh, sent)
+        if not sent.wait(5):
+            raise TimeoutError("missing workspace exec request")
+        time.sleep(0.002)
+        begin = time.monotonic_ns()
+        end = start(sibling)
+        done = pending.result(timeout=15)
+    for key in (refresh, sibling):
+        status = request(socket, "GET", key + "/json")
+        if status["Running"] or status["ExitCode"]:
+            raise RuntimeError(status)
+    if end >= done:
+        raise RuntimeError("no sibling progress during replica refresh")
+    print("sibling exec ms", (end-begin)/1e6, "remaining refresh ms", (done-end)/1e6, flush=True)

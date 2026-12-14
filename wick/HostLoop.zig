@@ -44,9 +44,9 @@ const Watch = struct {
     }
 };
 
-// A single bounded cold miss. The thread borrows only the store and stage
-// descriptors, and owns its copy of the cache until join. Client and slot
-// state stay on the lifecycle worker. Teardown joins before closing either.
+// One image build or workspace scan at a time. A scan exclusively borrows
+// the coordinator until join. Client and slot state stay on the lifecycle
+// worker. Teardown joins before closing the directory descriptors.
 const Preparation = struct {
     const image = @import("image.zig");
     thread: ?std.Thread = null,
@@ -54,7 +54,7 @@ const Preparation = struct {
     store: image.Store = undefined,
     dir: std.Io.Dir = undefined,
     cache: image.Prepared = .{},
-    digest: image.Digest = undefined,
+    digest: ?image.Digest = null,
     second: bool = false,
     result: anyerror!void = {},
     signal: [2]i32 = .{ -1, -1 },
@@ -64,12 +64,16 @@ const Preparation = struct {
     count: usize = 0,
 
     fn run(self: *Preparation) void {
-        self.result = self.store.prepare(self.dir, self.second, self.digest, &self.cache);
+        self.result = if (self.digest) |digest|
+            self.store.prepare(self.dir, self.second, digest, &self.cache)
+        else
+            self.target.workspace.?.publish();
         Server.close(self.signal[1]); // EOF wakes the one-shot read.
     }
 
     fn start(self: *Preparation, loop: *xev.Loop, target: *Server, bytes: []const u8) !void {
-        std.debug.assert(self.thread == null and target.state == .empty);
+        std.debug.assert(self.thread == null);
+        if (target.preparation.?.digest != null) std.debug.assert(target.state == .empty);
         self.target = target;
         self.store = target.image_store.?;
         self.dir = target.image_stage.?;
@@ -91,11 +95,21 @@ const Preparation = struct {
         Server.close(self.signal[0]);
         self.watch.ready = false;
         const target = self.target;
-        target.prepared = self.cache;
+        if (self.digest != null) target.prepared = self.cache;
         const fd = target.preparation.?.fd;
         defer server.releaseClient(fd);
         defer target.preparation = null;
         if (cancelled) return;
+        if (self.digest == null) {
+            self.result catch |err| {
+                std.log.warn("workspace scan failed: {s}", .{@errorName(err)});
+                Server.respond(fd, "409 Conflict", "{}") catch {};
+                return;
+            };
+            const request = Server.Request.parse(&self.buffer, self.count) catch unreachable;
+            server.dispatch(fd, request.?) catch {};
+            return;
+        }
         self.result catch |err| {
             std.log.warn("image preparation failed: {s}", .{@errorName(err)});
             Server.respond(fd, "400 Bad Request", "{\"message\":\"image preparation failed\"}") catch {};
@@ -284,13 +298,42 @@ test "shutdown joins outstanding base preparation before releasing the request" 
         .slot = '1',
         .image_stage = tmp.dir,
         .image_store = .{ .io = t.io, .dir = tmp.dir, .allocator = std.heap.page_allocator },
-        .preparation = .{ .fd = sockets[0], .digest = @splat('0') },
+        .preparation = .{ .fd = sockets[0], .digest = @as(@import("image.zig").Digest, @splat('0')) },
     };
     const host = try std.heap.page_allocator.create(HostLoop);
     host.* = .{ .loop = try xev.Loop.init(.{}) };
     try host.preparation.start(&host.loop, &target, "");
     host.destroy();
     try t.expect(target.preparation == null and target.state == .empty);
+    var byte: u8 = undefined;
+    try t.expectEqual(0, c.recv(sockets[1], &byte, 1, c.MSG_DONTWAIT));
+}
+
+test "shutdown joins workspace scan and releases its reserved client" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    var workspace = Server.Workspace{ .io = t.io, .root = source.dir.handle, .stage = stage.dir };
+    defer workspace.deinit();
+    var sockets: [2]i32 = undefined;
+    try t.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets) == 0);
+    defer Server.close(sockets[1]);
+    var target = Server{
+        .listener = -1,
+        .slot = '1',
+        .state = .running,
+        .image_stage = stage.dir,
+        .image_store = .{ .io = t.io, .dir = stage.dir, .allocator = std.heap.page_allocator },
+        .workspace = &workspace,
+        .preparation = .{ .fd = sockets[0], .digest = null },
+    };
+    const loop = try std.heap.page_allocator.create(HostLoop);
+    loop.* = .{ .loop = try xev.Loop.init(.{}) };
+    try loop.preparation.start(&loop.loop, &target, "");
+    loop.destroy();
+    try t.expect(target.preparation == null and target.state == .running);
     var byte: u8 = undefined;
     try t.expectEqual(0, c.recv(sockets[1], &byte, 1, c.MSG_DONTWAIT));
 }

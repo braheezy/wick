@@ -29,8 +29,8 @@ stdout: std.StaticBitSet(protocol.log_limit) = .empty,
 used: usize = 0,
 
 pub fn setVolume(self: *Detached, volume: @import("mount.zig").Named) void {
-    self.project = volume.project;
-    self.volume_len = if (volume.project) 0 else volume.name.len;
+    self.project = volume.source != .volume;
+    self.volume_len = if (self.project) 0 else volume.name.len;
     self.target_len = volume.target.len;
     if (!self.project) @memcpy(self.volume[0..self.volume_len], volume.name);
     @memcpy(self.target[0..self.target_len], volume.target);

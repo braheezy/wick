@@ -46,7 +46,7 @@ def request(path, method, route, payload=None, upgrade=False, sent=None, version
             return json.loads(data) if data else None
 
 
-def measure(path, project, root, output, mode, extract=False):
+def measure(path, project, root, output, mode, extract=False, replica=False):
     version = "1.47" if mode == "kiri" else "1.52"
     prefix = "wb" + secrets.token_hex(5)
     holder = prefix + "hold"
@@ -81,10 +81,10 @@ def measure(path, project, root, output, mode, extract=False):
         return {"api.lifecycle": end-start, "create": created-start, "start": started-created,
                 "wait": waited-started, "remove": end-waited}
 
-    def execute():
+    def execute(cmd=None):
         start = now()
         result = api("POST", f"/containers/{holder}/exec",
-                     dict(Cmd=["true"], AttachStdout=True, AttachStderr=True))
+                     dict(Cmd=cmd or ["true"], AttachStdout=True, AttachStderr=True))
         created = now()
         base = "/exec/" + result["Id"]
         api("POST", base + "/start", dict(Detach=False, Tty=False), True)
@@ -108,7 +108,8 @@ def measure(path, project, root, output, mode, extract=False):
             if i < 0:
                 return
             for label, ns in timings.items():
-                writer.writerow([mode + ("-tmpfs" if extract else ""), label, i, ns])
+                engine = mode + ("-tmpfs" if extract else "") + ("-workspace" if replica else "")
+                writer.writerow([engine, label, i, ns])
                 rows.setdefault(label, []).append(ns)
             stream.flush()
 
@@ -181,6 +182,20 @@ def measure(path, project, root, output, mode, extract=False):
                     ]:
                         timed(i, key+"."+op, check, "exec", holder, "sh", "-ec",
                               f"cd {folder}; set -o pipefail; {cmd}")
+            if replica:
+                leaf = project / "f000"
+                stamp = leaf.stat()
+                for i in range(-WARMUPS, SAMPLES):
+                    for kind in ("inplace", "replace"):
+                        value = hashlib.sha256(f"{i}/{kind}".encode()).hexdigest() * 16
+                        target = leaf if kind == "inplace" else project / "swap"
+                        target.write_text(value)
+                        os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                        if target != leaf:
+                            target.replace(leaf)
+                        start = now()
+                        execute(["sh", "-ec", f"""test "$(cat /src/f000)" = '{value}'"""])
+                        record(i, {"edit." + kind: now() - start})
         finally:
             cli("kill", holder)
             cli("rm", holder)
@@ -204,6 +219,8 @@ def measure(path, project, root, output, mode, extract=False):
 
 
 def wick(probe, staging, kernel, program, mode, output):
+    replica = mode.endswith("-workspace")
+    mode = mode.removesuffix("-workspace")
     extract = mode.endswith("-tmpfs")
     mode = mode.removesuffix("-tmpfs")
     if mode not in ("serve", "pair"):
@@ -220,7 +237,8 @@ def wick(probe, staging, kernel, program, mode, output):
         args = [probe, stage, kernel, mode]
         if extract:
             args.append("root=tmpfs")
-        args.extend([f"project-ro={project}", f"store={store}"])
+        grant = "workspace-ro" if replica else "project-ro"
+        args.extend([f"{grant}={project}", f"store={store}"])
         with tempfile.TemporaryFile() as log, subprocess.Popen(args, stdout=log, stderr=log) as vm:
             try:
                 for _ in range(300):
@@ -233,7 +251,7 @@ def wick(probe, staging, kernel, program, mode, output):
                     time.sleep(0.05)
                 else:
                     raise TimeoutError("no Wick socket")
-                measure(path, project, root, output, mode, extract)
+                measure(path, project, root, output, mode, extract, replica)
                 print("manifest", (store / "ref-alpine@latest").read_text())
                 # All CLI children are reaped. Only the VM exits in this interval.
                 before = resource.getrusage(resource.RUSAGE_CHILDREN)

@@ -134,14 +134,6 @@ def build(shell, work, mirror=None):
     for turn in range(ROUNDS + 1):
         value = 10 + turn
         data = f"int f0(void){{return {value};}}"
-        if turn % 2:
-            stamp = leaf.stat()
-            leaf.write_text(data + "\n")
-            os.utime(leaf, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        else:
-            swap = source / "swap"
-            swap.write_text(data + "\n")
-            swap.replace(leaf)
         shell(f"echo '{data}' >/tmp/src/m0.c; echo '{data}' >/tmp/ref/m0.c; mkdir /tmp/ref{turn}")
         clean = shell(BUILD, "/tmp/ref", f"/tmp/ref{turn}")
         count, hashes = clean.split(b"\n", 1)
@@ -149,7 +141,20 @@ def build(shell, work, mirror=None):
         if count != f"{MODULES + 1} {code}".encode():
             raise RuntimeError(("clean build failed", turn, clean))
         changed = 1 if turn else MODULES + 1
+        edited = False
         for root in reversed(targets) if turn % 2 else targets:
+            # Edit immediately before the first host-dependent build so a
+            # reference or guest-local exec cannot absorb a native barrier.
+            if not edited and root != "/tmp/src":
+                edited = True
+                if turn % 2:
+                    stamp = leaf.stat()
+                    leaf.write_text(data + "\n")
+                    os.utime(leaf, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                else:
+                    swap = source / "swap"
+                    swap.write_text(data + "\n")
+                    swap.replace(leaf)
             start = time.monotonic_ns()
             if root == "/tmp/replica/src":
                 output = mirror.build(shell, BUILD, root, targets[root])

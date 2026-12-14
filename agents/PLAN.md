@@ -1,12 +1,31 @@
 # Wisp and Wick product roadmap
 
-**Next — test synchronized workspaces at scale and retain live bind compatibility.** The [guest-native probe](WORKSPACES.md) brought all five warm medians within 4% of guest-local controls. Test bounded change detection, persistent storage and recovery with larger projects before exposing a workspace mode. For ordinary binds keep zero leases and [lookup polling](BENCHMARKS.md#live-project-worker). Separate directory revalidation from file attributes to target Kiri parity without sacrificing edit visibility. Compose remains deferred.
+**Storage A in progress.** The [native read-only path](WORKSPACES.md#native-read-only-workspaces) runs through Wick in Zig. Five warm medians were within 3% of guest-local controls. Finish interruption and recovery testing and measure idle cost before scaling. Keep ordinary live binds on VirtioFS and Compose deferred.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
 ```
 
 Use the stock Docker CLI pointed at Wick. The first invocation must pull a real Linux ARM64 image. The second must reuse the cached image and warm VM. Both print exactly `hello from wisp` on stdout, exit zero and leave no container behind.
+
+## Storage milestones
+
+Keep normal binds on VirtioFS, named volumes on guest ext4 and image
+writes on OverlayFS. Select the synchronized backend explicitly in Wick.
+[Design and acceptance tests](WORKSPACES.md#moving-the-coordinator-into-wick)
+apply to each stage.
+
+| Milestone | Exit criteria |
+| --- | --- |
+| A. Native workspaces | Zig host and guest coordinate read-only mounts before start and exec. Verify isolation, recovery, sibling progress, correct builds and latency. |
+| B. Scale and persistence | Bound memory and descriptors at 4,608 and 100,000 files. Recover a versioned ext4 replica after interruption and restart. |
+| C. Continuous synchronization | Verify editor saves and watcher delivery in long-running services. Measure idle CPU and save-to-observation p95. |
+| D. Bidirectional synchronization | Persist a common base. Preserve concurrent changes, report conflicts and recover both endpoints after crashes. |
+| E. Transport optimization | Profile transfer costs. Compare batching and shared memory against the same workloads and retain measured improvements. |
+
+Target warm medians within 10% of guest-local storage, single-edit
+propagation below 1 ms median and 5 ms p95, negligible idle CPU and
+no silent data loss. Compare live binds separately against Kiri.
 
 ## Starting point
 

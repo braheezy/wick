@@ -8,6 +8,7 @@ pub const Bulk = @import("Bulk.zig");
 pub const Port = @import("binary.zig").Port;
 pub const Session = @import("Session.zig");
 const Server = @This();
+pub const Workspace = @import("Workspace.zig");
 pub const echo = @import("echo.zig");
 const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
@@ -30,9 +31,11 @@ online: bool = false,
 binding: ?publish.Binding = null,
 volumes: bool = false,
 project: ?mounts.Project = null,
+workspace: ?*Workspace = null,
 volume_store: @import("Volumes.zig") = .{},
 image_stage: ?std.Io.Dir = null,
-preparation: ?struct { fd: i32, digest: @import("image.zig").Digest } = null,
+// A null digest reserves a workspace barrier instead of an image build.
+preparation: ?struct { fd: i32, digest: ?@import("image.zig").Digest } = null,
 prepared: @import("image.zig").Prepared = .{},
 staged: bool = false,
 lose_exit: bool = false,
@@ -291,7 +294,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         const pull = post and std.mem.eql(u8, path, "/images/create");
         if ((create or pull or std.mem.startsWith(u8, path, "/volumes/")) and
             (self.preparation != null or peer.preparation != null))
-            return respond(fd, "409 Conflict", "{\"message\":\"image preparation in progress\"}");
+            return respond(fd, "409 Conflict", "{\"message\":\"preparation in progress\"}");
         if (create) {
             const candidate = try Detached.init(request.path, "");
             const name = candidate.name[0..candidate.name_len];
@@ -311,11 +314,31 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     return self.handleSlot(fd, request, path, post);
 }
 
+pub fn awaitWorkspace(self: *Server, fd: i32) !bool {
+    if (!self.detached.project) return false;
+    const workspace = self.workspace orelse return false;
+    if (self.slot == null) {
+        try workspace.publish();
+        return false;
+    }
+    // Pair sessions share the coordinator. Only the reserved request may
+    // resume after join. Other slots may keep running unrelated commands.
+    if (self.preparation) |job| {
+        if (job.fd == fd and job.digest == null) return false;
+        return error.PreparationBusy;
+    }
+    const sibling = self.primary orelse self.peer.?;
+    if (sibling.preparation != null) return error.PreparationBusy;
+    if (!try workspace.needsScan()) return false;
+    self.preparation = .{ .fd = fd, .digest = null };
+    return true;
+}
+
 // The event loop resumes the validated request on its reserved slot.
 pub fn resumeCreate(self: *Server, request: Request) !void {
     const job = self.preparation.?;
     std.debug.assert(self.state == .empty);
-    std.debug.assert(self.prepared.matches(job.digest));
+    std.debug.assert(self.prepared.matches(job.digest.?));
     try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
@@ -418,7 +441,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             try mounts.imageMount(value.HostConfig, self.project, self.volumes)
         else
             null;
-        const bind = if (named) |v| v.project else false;
+        const bind = if (named) |v| v.source != .volume else false;
         const plan: mounts.Plan = if (named != null)
             .empty
         else
@@ -554,6 +577,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             const detach = self.staged and self.attached < 0;
             if (self.detached.project and self.project.?.access.load(.acquire) != 0)
                 return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
+            if (try self.awaitWorkspace(fd)) return;
             if (detach and self.inputs != null) return error.RequiresListener;
             if (Nat != void and self.online and !self.lose_exit) {
                 self.nat.?.start(self.binding) catch {
@@ -1321,6 +1345,8 @@ test {
 }
 test {
     _ = @import("workspace_probe.zig");
+    _ = @import("replica.zig");
+    _ = Workspace;
     _ = @import("rootfs.zig");
     _ = @import("isolation.zig");
 }

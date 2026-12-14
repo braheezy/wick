@@ -27,7 +27,13 @@ fn ensure(io: Io, dir: Io.Dir, name: []const u8) !Io.Dir {
 
 pub fn prepare(io: Io, volume: mounts.Named) !i32 {
     try volume.validate();
-    if (volume.project) {
+    if (volume.source == .replica) {
+        try @import("replica_guest.zig").init(io);
+        const replica = try Io.Dir.openDirAbsolute(io, "/image/cache/tree", .{});
+        defer replica.close(io);
+        return cloneTree(replica);
+    }
+    if (volume.source == .live) {
         const project = try Io.Dir.openDirAbsolute(io, "/image/src/project", .{
             .follow_symlinks = false,
             .iterate = true,

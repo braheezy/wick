@@ -385,6 +385,9 @@ pub fn execExisting(io: Io, run_id: u8, serial: u8, second: bool) !noreturn {
     );
     try config.validate();
     var settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
+    if (settings.volume) |volume| {
+        if (volume.source == .replica) try @import("replica_guest.zig").refresh(io);
+    }
     settings.argv = config.Cmd;
     if (config.WorkingDir.len > 0) settings.cwd = config.WorkingDir;
     var env: [64]Str = undefined;
