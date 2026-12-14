@@ -619,6 +619,8 @@ Wick will eventually implement:
 
 Wick should use a single shared Wisp VM for container workloads by default.
 
+Use [libxev](https://github.com/mitchellh/libxev/tree/451a2bc03644c2b70fb28a808313d12989bfa8e3) for Wick event loops. The [pair worker](DETACHED.md#host-event-loop) uses its macOS kqueue backend. Keep one owner for lifecycle state, fixed capacity for in-flight operations and explicit teardown before storage reuse. Move blocking image work off that owner before expanding concurrency. For the ARM64 Linux agent, select libxev's epoll backend explicitly when migrating PID 1 from poll. Preserve the guest's bounded dispatch and control acknowledgements. Keep the vCPU and device workers independent of this loop.
+
 Wisp must not depend on Wick or embed container-management policy in its core API.
 
 ## 15. Open technical questions

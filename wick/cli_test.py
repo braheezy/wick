@@ -472,7 +472,8 @@ def run(probe, image, *options):
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
     project = tools is not None or mode in ("--project", "--project-ro")
-    serving = project or mode in ("--serve", "--serve-idle", "--serve-pull", "--pair")
+    pair = mode in ("--pair", "--pair-idle")
+    serving = project or pair or mode in ("--serve", "--serve-idle", "--serve-pull")
     detached = serving or executing or networking or resources or mode in (
         "--detached", "--detached-pull", "--detached-limits", "--policy")
     if detached and "--connected" in options:
@@ -500,7 +501,7 @@ def run(probe, image, *options):
             store = root / "images"
             store.mkdir(mode=0o700)
             if serving:
-                args.append("pair" if mode == "--pair" else "serve")
+                args.append("pair" if pair else "serve")
             if disconnect:
                 args.append("lose-exit")
             if project or mode == "--pair":

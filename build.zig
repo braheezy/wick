@@ -163,6 +163,7 @@ pub fn build(b: *std.Build) void {
     b.step("wick-pull", "Pull a Linux ARM64 Docker Hub image into a Wick store")
         .dependOn(&download.step);
     check.dependOn(&pull.step);
+    const xev = b.dependency("libxev", .{}).module("xev");
     // The server imports the mount policy and its pure tests.
     const server_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("wick/server.zig"),
@@ -171,6 +172,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "c", .module = bindings }},
     }) });
+    server_tests.root_module.addImport("xev", xev);
     check.dependOn(&b.addRunArtifact(server_tests).step);
     const export_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -404,7 +406,10 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addImport("tree", tree_module);
     linux_probe.root_module.addImport("wick", b.createModule(.{
         .root_source_file = b.path("wick/server.zig"),
-        .imports = &.{.{ .name = "c", .module = wick_bindings }},
+        .imports = &.{
+            .{ .name = "c", .module = wick_bindings },
+            .{ .name = "xev", .module = xev },
+        },
     }));
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
     linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_dtb });

@@ -2,3 +2,4 @@
 /zig-out/
 /boot-benchmark.json
 /*.zcov
+/zig-pkg/

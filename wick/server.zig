@@ -618,13 +618,21 @@ pub fn acceptRequest(self: *Server) !void {
         self.stopping = true;
         return;
     };
-    defer if (!self.retains(fd) and (self.peer == null or !self.peer.?.retains(fd))) close(fd);
+    defer self.releaseClient(fd);
     var buffer: [32768]u8 = undefined;
     const request = Request.readUntil(fd, self.cancel, self.shutdown_fd, &buffer) catch |err| {
         if (err == error.Shutdown) self.stopping = true;
         if (err == error.Cancelled or self.replay) return err;
         return;
     };
+    try self.dispatch(fd, request);
+}
+
+pub fn releaseClient(self: *Server, fd: i32) void {
+    if (!self.retains(fd) and (self.peer == null or !self.peer.?.retains(fd))) close(fd);
+}
+
+pub fn dispatch(self: *Server, fd: i32, request: Request) !void {
     self.handle(fd, request) catch |failure| {
         if (failure == error.ClientDisconnected and !self.replay) return;
         std.log.warn("request rejected: {s}", .{@errorName(failure)});

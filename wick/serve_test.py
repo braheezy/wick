@@ -1,5 +1,5 @@
 """Long-lived named-socket sessions. Each case owns one disposable VM."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 import http.client
 import json
@@ -33,6 +33,16 @@ def run(vm, docker, env, stage, mode):
 
     if mode == "--pair":
         return pair(cli, request, docker, env, Path(env["HOME"]) / "project")
+
+    if mode == "--pair-idle":
+        with socket.socket(socket.AF_UNIX) as slow:
+            slow.connect(path)
+            slow.sendall(b"GET /_ping HTTP/1.1\r\n")
+            request("GET", "/_ping", 200)
+            vm.send_signal(signal.SIGINT)
+            vm.wait(timeout=5)
+        print("verified signal shutdown during partial request", flush=True)
+        return
 
     if mode == "--serve-idle":
         cli("ps")
@@ -139,6 +149,32 @@ def pair(cli, request, docker, env, work):
     source = work / "source"
     source.write_text("before")
     a = start("alpha", "--pids-limit=8", "--memory=32m", "-v", f"{work}:/src:ro")
+    # A slow HTTP reader must not stop another client or the guest ACK path.
+    with socket.socket(socket.AF_UNIX) as slow:
+        slow.settimeout(3)
+        slow.connect(env["DOCKER_HOST"].removeprefix("unix://"))
+        slow.sendall(b"GET /_ping HTTP/1.1\r\nHost: wick\r\n")
+        request("GET", "/_ping", 200)
+        if cli("exec", a, "echo", "ready") != b"ready\n":
+            raise RuntimeError("exec blocked by an incomplete request")
+        slow.sendall(b"\r\n")
+        with http.client.HTTPResponse(slow) as response:
+            response.begin()
+            if response.status != 200:
+                raise RuntimeError(("fragmented ping", response.status))
+    with ExitStack() as stack:
+        for _ in range(8):
+            peer = stack.enter_context(socket.socket(socket.AF_UNIX))
+            peer.settimeout(3)
+            peer.connect(env["DOCKER_HOST"].removeprefix("unix://"))
+            peer.sendall(b"GET /_ping HTTP/1.1\r\n")
+        request("GET", "/_ping", 503)
+        peer.sendall(b"Host: wick\r\n\r\n")
+        with http.client.HTTPResponse(peer) as response:
+            response.begin()
+            if response.status != 200:
+                raise RuntimeError(("client lost at capacity", response.status))
+    print("verified partial requests, capacity and concurrent exec", flush=True)
     request("POST", "/v1.52/containers/create?name=alpha", 409, {"Image": "alpine"})
     cli("run", "-d", "--name", "limited", "--pids-limit=1", "alpine", "sleep", "60")
     denied = subprocess.run([docker, "exec", "limited", "true"], env=env, capture_output=True, timeout=5)

@@ -3,7 +3,12 @@
     .version = "0.0.0",
     .fingerprint = 0xc4bdec9fc8797333,
     .minimum_zig_version = "0.17.0",
-    .dependencies = .{},
+    .dependencies = .{
+        .libxev = .{
+            .url = "https://github.com/mitchellh/libxev/archive/451a2bc03644c2b70fb28a808313d12989bfa8e3.tar.gz",
+            .hash = "libxev-0.0.0-86vtc8QQFACz0sVc7U-VDiDIgH-XfBuEY5JpABLjHNpn",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

@@ -314,3 +314,24 @@ docker exec alpha cat /tmp/name
   independent PID enforcement, concurrent exec, a failed executable,
   repeated slot reuse, stale IDs, host edits and shutdown with two active
   execs. The harness verifies one boot and no leftover socket or staged files.
+
+### Host event loop
+
+The pair worker owns one [libxev kqueue loop](https://github.com/mitchellh/libxev/blob/451a2bc03644c2b70fb28a808313d12989bfa8e3/src/backend/kqueue.zig)
+per session. Zig fetches the pinned source on the first build. No system
+installation is required. The loop handles listener readiness, cancellation,
+signals, guest notifications and eight independent 32 KiB HTTP buffers.
+Additional readers receive HTTP 503 at capacity. A 15-second inactivity
+timer shuts down idle sockets. Each slot stays reserved through the read
+completion so late EOF cannot target a reused descriptor.
+
+Callbacks record readiness. The lifecycle worker dispatches one request
+at a time and transfers retained descriptors to the existing wait, stop
+or exec state. A partial request no longer occupies the worker. Pulling
+and staging an image still run synchronously. After cancellation the owner
+joins the worker before destroying the loop and closing partial requests.
+
+The live `--pair` check holds a partial request open during Docker exec,
+fills all eight slots and checks overload and recovery. Substitute
+`--pair-idle` to test SIGINT during a partial request without a registry
+pull. Single-service sessions and the Linux agent still use poll.

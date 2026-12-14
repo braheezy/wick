@@ -5,6 +5,7 @@ const c = @import("c");
 const Server = @import("server.zig");
 const Request = @import("protocol.zig").Request;
 const Session = @This();
+const HostLoop = @import("HostLoop.zig");
 pub const BuildStream = @import("BuildStream.zig");
 
 // Optional scale fixture. One numbered round trip borrows the same worker
@@ -34,6 +35,7 @@ failed: std.atomic.Value(bool) = .init(false),
 signal_frame: [32]u8 = undefined,
 commands: [2]Commands = @splat(.{}),
 pair_done: std.atomic.Value(bool) = .init(false),
+host_loop: ?*HostLoop = null,
 submit: std.Io.Event = .unset,
 ready: std.Io.Event = .unset,
 closing: std.atomic.Value(bool) = .init(false),
@@ -58,10 +60,16 @@ pub fn start(self: *Session) !void {
         if (c.socketpair(c.AF_UNIX, c.SOCK_DGRAM, 0, &self.notify) != 0)
             return error.SocketPairFailed;
     }
+    if (self.server.peer != null) {
+        try Server.nonblocking(self.server.listener);
+        self.host_loop = try HostLoop.create(self.server, self.notify[0]);
+    }
     self.thread = try std.Thread.spawn(.{}, work, .{self});
 }
 
 fn closePair(self: *Session) void {
+    if (self.host_loop) |loop| loop.destroy();
+    self.host_loop = null;
     Server.close(self.cancel);
     Server.close(self.server.cancel);
     for (self.notify) |fd| Server.close(fd);
@@ -129,20 +137,20 @@ fn waitDetached(self: *Session) !void {
     };
     // One iteration per client until a guest frame or shutdown.
     while (true) {
-        if (server.stopping) {
-            fds[1].fd = -1;
-            fds[3].fd = -1;
+        if (self.host_loop) |loop| {
+            if (try loop.next(server) == .guest) return self.consumeNotify();
+        } else {
+            if (server.stopping) {
+                fds[1].fd = -1;
+                fds[3].fd = -1;
+            }
+            if (std.c.poll(&fds, fds.len, -1) < 0) return error.PollFailed;
+            if (fds[2].revents != 0) return error.Cancelled;
+            if (fds[0].revents != 0) return self.consumeNotify();
+            if (fds[3].revents != 0) {
+                server.stopping = true;
+            } else try server.acceptRequest();
         }
-        if (std.c.poll(&fds, fds.len, -1) < 0) return error.PollFailed;
-        if (fds[2].revents != 0) return error.Cancelled;
-        if (fds[0].revents != 0) {
-            var byte: u8 = undefined;
-            if (c.recv(self.notify[0], &byte, 1, c.MSG_DONTWAIT) != 1) return error.NotifyFailed;
-            return;
-        }
-        if (fds[3].revents != 0) {
-            server.stopping = true;
-        } else try server.acceptRequest();
         var pending = try self.commands[0].publish(server, server.stopping, self.io);
         if (server.peer) |peer| {
             if (try self.commands[1].publish(peer, server.stopping, self.io)) pending = true;
@@ -153,6 +161,11 @@ fn waitDetached(self: *Session) !void {
         }
         if (pending) self.wake(self.context);
     }
+}
+
+fn consumeNotify(self: *Session) !void {
+    var byte: u8 = undefined;
+    if (c.recv(self.notify[0], &byte, 1, c.MSG_DONTWAIT) != 1) return error.NotifyFailed;
 }
 
 pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
