@@ -45,7 +45,7 @@ def request(path, method, route, payload=None, upgrade=False, sent=None, version
             return json.loads(data) if data else None
 
 
-def measure(path, project, root, output, mode):
+def measure(path, project, root, output, mode, extract=False):
     version = "1.47" if mode == "kiri" else "1.52"
     prefix = "wb" + secrets.token_hex(5)
     holder = prefix + "hold"
@@ -58,10 +58,10 @@ def measure(path, project, root, output, mode):
     def api(method, route, payload=None, upgrade=False):
         return request(path, method, route, payload, upgrade, version=version)
 
-    def lifecycle(i, sent=None):
+    def lifecycle(i, sent=None, image='alpine'):
         start = now()
         result = request(path, "POST", f"/containers/create?name={prefix}life{i}",
-                         dict(Image="alpine", Cmd=["true"], HostConfig=dict(NetworkMode="none")),
+                         dict(Image=image, Cmd=["true"], HostConfig=dict(NetworkMode="none")),
                          sent=sent, version=version)
         created = now()
         base = "/containers/" + result["Id"]
@@ -107,7 +107,7 @@ def measure(path, project, root, output, mode):
             if i < 0:
                 return
             for label, ns in timings.items():
-                writer.writerow([mode, label, i, ns])
+                writer.writerow([mode + ("-tmpfs" if extract else ""), label, i, ns])
                 rows.setdefault(label, []).append(ns)
             stream.flush()
 
@@ -133,19 +133,25 @@ def measure(path, project, root, output, mode):
                 # Probe head-of-line blocking. Confirm the competing request
                 # began before create returned, outside of the idle trials.
                 with ThreadPoolExecutor(max_workers=1) as pool:
-                    for i in range(-WARMUPS, SAMPLES):
-                        sent = threading.Event()
-                        pending = pool.submit(lifecycle, i + WARMUPS, sent)
-                        if not sent.wait(5):
-                            raise TimeoutError("create did not start")
-                        time.sleep(0.002)
-                        begin = now()
-                        phases = execute()
-                        created = pending.result()
-                        # Fast engines can finish create before the probe.
-                        # Classify every sample and keep the fixed delay.
-                        state = "busy." if created > begin else "after."
-                        record(i, {state+k: v for k, v in phases.items()})
+                    # Alternating the other slot's image forces real cache
+                    # misses while the original Alpine service stays up.
+                    trials = ("", "miss.") if mode == "pair" else ("",)
+                    for prefix_name in trials:
+                        for i in range(-WARMUPS, SAMPLES):
+                            if prefix_name:
+                                lifecycle(i + WARMUPS, image="wick-test")
+                            sent = threading.Event()
+                            pending = pool.submit(lifecycle, i + WARMUPS, sent)
+                            if not sent.wait(5):
+                                raise TimeoutError("create did not start")
+                            time.sleep(0.002)
+                            begin = now()
+                            phases = execute()
+                            created = pending.result()
+                            # Fast engines can finish create before the probe.
+                            # Classify every sample and keep the fixed delay.
+                            state = "busy." if created > begin else "after."
+                            record(i, {prefix_name+state+k: v for k, v in phases.items()})
         finally:
             cli("kill", holder)
             cli("rm", holder)
@@ -177,13 +183,22 @@ def measure(path, project, root, output, mode):
         finally:
             cli("kill", holder)
             cli("rm", holder)
+        if mode == "serve":
+            for i in range(-WARMUPS, SAMPLES):
+                start = now()
+                raw = cli("run", "--rm", "--network", "none", "wick-test", "copyup")
+                elapsed = now() - start
+                first, second = map(int, raw.split())
+                record(i, {"copyup.first": first, "copyup.second": second, "copyup.cli": elapsed})
         for label, values in rows.items():
             p95 = sorted(values)[math.ceil(len(values)*0.95)-1]
             print(label, len(values), round(statistics.median(values)/1e6, 3),
                   round(p95/1e6, 3), flush=True)
 
 
-def wick(probe, staging, kernel, mode, output):
+def wick(probe, staging, kernel, program, mode, output):
+    extract = mode.endswith("-tmpfs")
+    mode = mode.removesuffix("-tmpfs")
     if mode not in ("serve", "pair"):
         raise ValueError(mode)
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
@@ -193,7 +208,12 @@ def wick(probe, staging, kernel, mode, output):
         project.mkdir()
         store = root / "store"
         store.mkdir()
-        args = [probe, stage, kernel, mode, f"project-ro={project}", f"store={store}"]
+        import image_fixture
+        image_fixture.seed(store, program, copyup=True)
+        args = [probe, stage, kernel, mode]
+        if extract:
+            args.append("root=tmpfs")
+        args.extend([f"project-ro={project}", f"store={store}"])
         with tempfile.TemporaryFile() as log, subprocess.Popen(args, stdout=log, stderr=log) as vm:
             try:
                 for _ in range(300):
@@ -206,7 +226,7 @@ def wick(probe, staging, kernel, mode, output):
                     time.sleep(0.05)
                 else:
                     raise TimeoutError("no Wick socket")
-                measure(path, project, root, output, mode)
+                measure(path, project, root, output, mode, extract)
                 print("manifest", (store / "ref-alpine@latest").read_text())
                 vm.terminate()
                 if vm.wait(timeout=15):
@@ -215,6 +235,9 @@ def wick(probe, staging, kernel, mode, output):
                 if vm.poll() is None:
                     vm.kill()
                 vm.wait()
+                for line in os.pread(log.fileno(), 1024 * 1024, 0).splitlines():
+                    if b"prepared base slot=" in line:
+                        print(line.decode())
                 log.seek(0, 2)
                 print(os.pread(log.fileno(), 420, max(0, log.tell()-420)).decode(errors="replace"))
 

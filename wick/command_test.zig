@@ -77,6 +77,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (cwd.access(io, name, .{})) return error.Leak else |err| if (err != error.FileNotFound) return err;
     }
     try cwd.writeFile(io, .{ .sub_path = "marker", .data = "written" });
+    if (std.mem.eql(u8, arg, "copyup")) {
+        const before = try cwd.openFile(io, "payload", .{});
+        var first: [1]u8 = undefined;
+        if (try before.readPositionalAll(io, &first, 0) != 1 or first[0] != 0) return error.DirtyBase;
+        before.close(io);
+        const a = try overwrite(io, "A");
+        const b = try overwrite(io, "B");
+        const result = try std.fmt.bufPrint(&buf, "{d} {d}\n", .{ a, b });
+        try std.Io.File.stdout().writeStreamingAll(io, result);
+        return;
+    }
     if (std.mem.eql(u8, arg, "service")) {
         try std.Io.File.stdout().writeStreamingAll(io, "service started\nsecond line\n");
         try std.Io.File.stderr().writeStreamingAll(io, "diagnostic\n");
@@ -99,6 +110,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     try std.Io.File.stdout().writeStreamingAll(io, arg);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");
+}
+
+// Time each open, non-truncating one-byte write and close in the guest.
+fn overwrite(io: std.Io, data: []const u8) !i96 {
+    const start = std.Io.Clock.awake.now(io);
+    const file = try std.Io.Dir.cwd().openFile(io, "payload", .{ .mode = .read_write });
+    {
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+    }
+    return start.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds();
 }
 
 fn verifyDevices(io: std.Io) !void {

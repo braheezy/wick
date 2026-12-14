@@ -1,16 +1,25 @@
 // Wick launch v1: one atomic file per occupied slot in the private stage.
-// Magic, bounded JSON execution settings, then one tar per layer. Each
+// Magic and bounded JSON settings. A prepared launch references a separate
+// per-slot layer archive. Other launches inline one tar per layer. Each
 // variable record is prefixed by a little-endian u32 length.
 const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
 pub const magic = "WICKIMG1";
+pub const archive = "wick-base";
+pub const second_archive = "wick-base-2";
+pub const Base = struct {
+    manifest: Str,
+    overlay: bool = true,
+    diff_ids: []const Str,
+};
 pub const path = "launch";
 pub const second_path = "launch-2";
 pub const settings_max = 16384;
 pub const tar_max = 32 * 1024 * 1024;
 pub const Limits = @import("Limits.zig");
 pub const Settings = struct {
+    base: ?Base = null,
     service_name: Str = "",
     limits: Limits = .{},
     argv: []const Str,
@@ -28,6 +37,8 @@ pub const Defaults = struct {
 };
 
 pub const Builder = struct {
+    base: ?Base = null,
+    archive_only: bool = false,
     service_name: Str = "",
     cwd: Str = "",
     limits: Limits = .{},
@@ -56,6 +67,7 @@ pub const Builder = struct {
         @memcpy(argv[entry.len..count], args);
         const cwd = if (self.cwd.len > 0) self.cwd else defaults.WorkingDir;
         const settings = Settings{
+            .base = self.base,
             .service_name = self.service_name,
             .argv = argv[0..count],
             .env = env,

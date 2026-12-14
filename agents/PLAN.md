@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next — fix warm launch and concurrent responsiveness before Compose.** The [same-Mac measurements](BENCHMARKS.md) put Wick's median API lifecycle at 52.35 ms against Kiri's 2.60 ms. A sibling exec took 44.76 ms during create. Measure the stages, move verified layer preparation off the lifecycle worker, and reuse an immutable image base with isolated per-container writes. Repeat the same workloads before extending compatibility. Then address the live bind penalty with edit visibility tests.
+**Next — reduce live bind latency before Compose.** [Warm launch measurements](BENCHMARKS.md) now put the API lifecycle at 2.00 ms. Sibling exec during an actual cache miss took 1.02 ms. Mounted reads still take about 47 ms versus 17 ms guest-local. Count host round trips and bytes by operation, then test batching or coherent invalidation against the existing edit and isolation checks. Repeat the same comparison before broadening compatibility.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -22,7 +22,7 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Recovery.** Named-socket checks also passed for missing executables and stderr (`--failures`) and a lost guest exit followed by a fresh VM (`--disconnect`). Wick retires the interrupted ID, returns 125 and never retries the command. The connected adapter also verified `--timeout`, `--overflow` and `--repeat`.
 
-**Scope.** Anonymous Docker Hub official images, multi-platform indexes and SHA-256 gzip layers. Wick verifies and stages layers per create. A fresh tmpfs holds each writable root. The probe supports one foreground command at a time, UID/GID 65534, isolated networking, five seconds including extraction and one newline-terminated line of up to 24 bytes per stream. General OCI and Docker compatibility remain open.
+**Scope.** Anonymous Docker Hub official images, multi-platform indexes and SHA-256 gzip layers. Sustained sessions reuse a verified per-slot image base with a private writable OverlayFS upper. One-shot probes still extract directly into tmpfs. The probe supports one foreground command at a time, UID/GID 65534, isolated networking, five seconds including extraction and one newline-terminated line of up to 24 bytes per stream. General OCI and Docker compatibility remain open.
 
 ## 2. Make Wisp independently usable (verified)
 

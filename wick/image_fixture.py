@@ -7,7 +7,7 @@ from pathlib import Path
 import tarfile
 
 
-def seed(store, program):
+def seed(store, program, copyup=False):
     def blob(data, media):
         key = hashlib.sha256(data).hexdigest()
         (store / key).write_bytes(data)
@@ -25,6 +25,8 @@ def seed(store, program):
         [("work/opaque/upper", b"keep"), ("work/opaque/.wh..wh..opq", b""),
          ("work/.wh.removed", b""), ("work/data", b"upper")],
     ):
+        if copyup and not layers:
+            entries.append(("work/payload", bytes(4 * 1024 * 1024)))
         raw = io.BytesIO()
         with tarfile.open(fileobj=raw, mode="w", format=tarfile.USTAR_FORMAT) as tar:
             for name, data in entries:
@@ -36,6 +38,8 @@ def seed(store, program):
                 else:
                     entry.size = len(data)
                     entry.mode = 0o755 if name.startswith("bin/") else 0o644
+                    if name == "work/payload":
+                        entry.mode = 0o666
                 tar.addfile(entry, io.BytesIO(data) if isinstance(data, bytes) else None)
         diffs.append("sha256:" + hashlib.sha256(raw.getvalue()).hexdigest())
         layers.append(blob(gzip.compress(raw.getvalue(), mtime=0), "layer.v1.tar+gzip"))

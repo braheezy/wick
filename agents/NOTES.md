@@ -485,7 +485,7 @@ The project should also provide a small diagnostic CLI for booting test guests a
 
 ## 11. Performance strategy
 
-The [first same-Mac comparison](BENCHMARKS.md) found synchronous image staging on the lifecycle worker dominates warm starts and delays sibling requests. Keep the shared VM and guest-local data paths under test. Prioritize immutable verified layers, cheap private writable roots and bounded background preparation. Preserve cache integrity checks and test concurrent startup, cancellation and layer lifetime before changing the default path.
+The [same-Mac comparison](BENCHMARKS.md) identified synchronous image preparation as the largest warm launch cost. Sustained sessions now reuse verified per-slot archives and extracted guest bases. The pair loop dispatches one cold preparation to a worker. See [image base lifetime](DETACHED.md#image-base-lifetime) for ownership. Measure cold misses separately from repeated starts and track the first write to existing layer files. The current bases occupy guest memory and are a bounded experiment ahead of guest-native persistent image storage.
 
 Aim to match or beat Kiri on most comparable developer operations, with host-mounted file operations also measured against Colima. Kiri's lean guest and runtime are the starting reference. Wisp's hypothesis is that direct Hypervisor.framework integration, direct Linux boot, and a narrow device model can remove measurable setup and I/O overhead. Account for the work each layer performs before removing it. [Kiri architecture](https://github.com/libracoder/kiri/blob/main/docs/development.md), [Kiri benchmark suite](https://github.com/libracoder/kiri-bench)
 

@@ -364,6 +364,10 @@ def pair_service(cli, port, mapping):
                  "cat /data/value; } | nc -l -p 8080 >/dev/null; done")
         cli("run", "-d", "--network", "wick", "--name", "db", "-v",
             "records:/data" + ("" if write else ":ro"), "alpine", "sh", "-ec", setup + serve)
+        # Detached start can return before the backend shell writes the file.
+        if write:
+            cli("exec", "db", "sh", "-ec",
+                "for i in $(seq 1 100); do test -s /data/value && exit 0; sleep 0.02; done; exit 1")
         if cli("port", "db") or cli("exec", "db", "cat", "/data/value") != b"kept\n":
             raise RuntimeError("private service volume or port mismatch")
 
@@ -523,7 +527,7 @@ def run(probe, image, *options):
         staging, program, image, *options = options
     if program and len(options) == 3 and options[0] == "--architecture":
         import architecture_bench
-        return architecture_bench.wick(probe, staging, image, *options[1:])
+        return architecture_bench.wick(probe, staging, image, program, *options[1:])
     volume_modes = ("--volumes", "--volumes-pull", "--volumes-service", "--serve-service", "--pair-service")
     if program and len(options) == 2 and options[0] in volume_modes:
         import volume_test

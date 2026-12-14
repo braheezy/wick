@@ -176,11 +176,139 @@ fn devices(io: Io, root: Io.Dir) !void {
     }
 }
 
+// Linux v6.12.121 Documentation/filesystems/overlayfs.rst. PID 1 owns
+// one bounded lower per slot. Only a new launcher on an idle slot may
+// invalidate it. The upper and work directories die with the namespace.
+const bases = [_][:0]const u8{ "/base1", "/base2" };
+const flags_root = linux.MS.NODEV | linux.MS.NOSUID;
+
+pub fn initBases(pair: bool) !void {
+    for (bases[0..@as(usize, if (pair) 2 else 1)]) |path| {
+        if (linux.mkdirat(linux.AT.FDCWD, path.ptr, 0o700) != 0) return error.BaseDirectory;
+        if (linux.mount("tmpfs", path.ptr, "tmpfs", flags_root, @intFromPtr("size=72m,nr_inodes=32768,mode=0700")) != 0)
+            return error.BaseMount;
+    }
+}
+
+fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void {
+    const root = Io.Dir.cwd();
+    var remaining: usize = 64 * 1024 * 1024;
+    for (0..settings.layers) |i| {
+        const tar = try record(io, file, offset, @min(remaining, launch.tar_max));
+        defer std.heap.page_allocator.free(tar);
+        remaining -= tar.len;
+        if (settings.base) |base| {
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(tar, &digest, .{});
+            const expected = base.diff_ids[i];
+            if (!std.mem.startsWith(u8, expected, "sha256:") or
+                !std.mem.eql(u8, expected[7..], &std.fmt.bytesToHex(digest, .lower))) return error.DiffMismatch;
+        }
+        try apply(io, root, tar, true);
+        try apply(io, root, tar, false);
+    }
+}
+
+fn archive(io: Io, second: bool) !Io.File {
+    const path = if (second) "/image/src/" ++ launch.second_archive else "/image/src/" ++ launch.archive;
+    return Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
+}
+
+fn enter(path: [*:0]const u8) !void {
+    if (linux.chroot(path) != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
+}
+
+fn populate(io: Io, second: bool, settings: launch.Settings) !void {
+    const file = try archive(io, second);
+    defer file.close(io);
+    try enter(if (second) "/base2/tree" else "/base1/tree");
+    var offset: u64 = 0;
+    try extract(io, file, &offset, settings);
+}
+
+fn ensureBase(io: Io, second: bool, settings: launch.Settings) !void {
+    const path = bases[@intFromBool(second)];
+    const dir = try Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    var buf: [65]u8 = undefined;
+    const manifest = settings.base.?.manifest;
+    const saved = dir.readFile(io, "ready", &buf) catch |err| switch (err) {
+        error.FileNotFound => "",
+        else => return err,
+    };
+    if (std.mem.eql(u8, saved, manifest)) return;
+    // Invalidate first. Kill or extraction failure must never publish
+    // a partial tree. Extract inside a child chroot as on the inline path.
+    dir.deleteFile(io, "ready") catch |err| if (err != error.FileNotFound) return err;
+    try dir.deleteTree(io, "tree");
+    try dir.createDir(io, "tree", .default_dir);
+    const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
+    if (pid > std.math.maxInt(i32)) return error.CloneFailed;
+    if (pid == 0) {
+        populate(io, second, settings) catch |err| {
+            std.debug.print("{s}\n", .{@errorName(err)});
+            std.process.exit(126);
+        };
+        std.process.exit(0);
+    }
+    var status: i32 = 0;
+    if (linux.wait4(@intCast(pid), &status, 0, null) != pid) return error.WaitFailed;
+    // The extractor already wrote its diagnostic. Foreground control v1
+    // permits only one line per stream.
+    if (status == 126 << 8) std.process.exit(126);
+    if (status != 0) return error.ExtractFailed;
+    try dir.writeFile(io, .{ .sub_path = "ready", .data = manifest });
+}
+
+// Linux v6.12.121 asm-generic/statfs.h. Charge the extracted base
+// against the original per-slot tmpfs budget. Zero would mean unlimited.
+fn mountWritable(lower: ?[:0]const u8) !void {
+    var options: [96]u8 = undefined;
+    var data: [:0]const u8 = "size=72m,nr_inodes=32768,mode=0755";
+    if (lower) |path| {
+        const Stats = @import("guest_abi").struct_statfs;
+        comptime {
+            std.debug.assert(@sizeOf(Stats) == 120);
+            std.debug.assert(@offsetOf(Stats, "f_bfree") == 24);
+        }
+        var stats: Stats = undefined;
+        if (linux.syscall2(.statfs, @intFromPtr(path.ptr), @intFromPtr(&stats)) != 0)
+            return error.BaseUsage;
+        if (stats.f_bfree <= 0 or stats.f_ffree <= 0) return error.RootFull;
+        data = try std.fmt.bufPrintSentinel(&options, "nr_blocks={d},nr_inodes={d},mode=0755", .{ stats.f_bfree, stats.f_ffree }, 0);
+    }
+    if (linux.mount("tmpfs", "/mnt", "tmpfs", flags_root, @intFromPtr(data.ptr)) != 0) return error.MountFailed;
+}
+
+fn mountRoot(io: Io, second: bool, settings: launch.Settings, file: Io.File, offset: *u64) !void {
+    if (settings.base) |base| {
+        if (base.manifest.len != 64 or base.diff_ids.len != settings.layers) return error.InvalidBase;
+        if (base.overlay) {
+            try ensureBase(io, second, settings);
+            try mountWritable(bases[@intFromBool(second)]);
+            const tmp = try Io.Dir.openDirAbsolute(io, "/mnt", .{});
+            defer tmp.close(io);
+            for ([_]Str{ "upper", "work", "merged" }) |name| try tmp.createDir(io, name, .default_dir);
+            const suffix = "/tree,upperdir=/mnt/upper,workdir=/mnt/work";
+            const options = if (second) "lowerdir=/base2" ++ suffix else "lowerdir=/base1" ++ suffix;
+            if (linux.mount("overlay", "/mnt/merged", "overlay", flags_root, @intFromPtr(options.ptr)) != 0)
+                return error.OverlayMount;
+            return enter("/mnt/merged");
+        }
+        try mountWritable(null);
+        const layers = try archive(io, second);
+        defer layers.close(io);
+        try enter("/mnt");
+        var start: u64 = 0;
+        return extract(io, layers, &start, settings);
+    }
+    try mountWritable(null);
+    try enter("/mnt");
+    try extract(io, file, offset, settings);
+}
+
 pub fn run(io: Io, nat: bool, second: bool, setup: ?i32) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, if (second) "/image/src/" ++ launch.second_path else "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
-    const flags = linux.MS.NODEV | linux.MS.NOSUID;
-    if (linux.mount("tmpfs", "/mnt", "tmpfs", flags, @intFromPtr("size=72m,nr_inodes=32768,mode=0755")) != 0)
-        return error.MountFailed;
     var magic: [launch.magic.len]u8 = undefined;
     if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
         return error.InvalidMagic;
@@ -196,14 +324,8 @@ pub fn run(io: Io, nat: bool, second: bool, setup: ?i32) !noreturn {
         try @import("volume_guest.zig").prepare(io, volume)
     else
         null;
-    if (linux.chroot("/mnt") != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
+    try mountRoot(io, second, settings, file, &offset);
     const root = Io.Dir.cwd();
-    for (0..settings.layers) |_| {
-        const tar = try record(io, file, &offset, launch.tar_max);
-        defer std.heap.page_allocator.free(tar);
-        try apply(io, root, tar, true);
-        try apply(io, root, tar, false);
-    }
     file.close(io);
     try devices(io, root);
     const private = settings.service_name.len != 0;
@@ -267,7 +389,7 @@ pub fn execExisting(io: Io, run_id: u8, serial: u8, second: bool) !noreturn {
     if (config.WorkingDir.len > 0) settings.cwd = config.WorkingDir;
     var env: [64]Str = undefined;
     settings.env = try mergeEnv(&env, settings.env, config.Env orelse &.{});
-    if (linux.chroot("/mnt") != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
+    try enter(if (settings.base != null and settings.base.?.overlay) "/mnt/merged" else "/mnt");
     return execute(a, settings);
 }
 

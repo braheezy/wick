@@ -19,6 +19,39 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 - `--detached-limits` checks rejection of port publishing, drains 256 KiB of
   stdout, verifies the first 4096 bytes and kills an auto-removed service.
 
+## Image base lifetime
+
+The `serve` and `pair` probes keep one image per slot for the session.
+The host resolves the tag on each create. It checks the manifest and
+config digests and sends new arguments, limits, mounts and service name
+in each launch file. A miss verifies compressed layers and uncompressed
+diff IDs before committing a read-only archive in the private stage.
+The files `wick-base` and `wick-base-2` hold at most 64 MiB of layer payloads
+each, plus length prefixes. They survive container removal and disappear
+at normal shutdown. Use a fresh empty stage after a crash.
+
+Pair mode admits one preparation at a time. The lifecycle worker reserves
+the slot and client, then lets the preparation thread verify and publish
+the archive. Other creates, pulls and volume mutations can receive 409.
+Existing services can exec, stop and report exits. The worker joins before
+replaying the request on its reserved slot. Shutdown joins outstanding
+work and releases the client without starting a new container. Pulls
+still run synchronously. Single-service mode prepares synchronously.
+
+PID 1 owns a bounded tmpfs lower per slot. On a manifest change the launcher
+invalidates the old marker, verifies the archive's diff IDs and applies
+whiteouts in a child chroot. Only a complete extraction gets a ready marker.
+A fresh tmpfs upper and work directory belong to each mount namespace.
+The upper receives the remaining space and inode budget after the lower
+is charged against 72 MiB and 32,768 inodes per slot. Exec joins the live
+merged mount. No writable state is reused. Base pages are outside container
+cgroups. Named volumes and project grants remain separate mounts.
+
+For a comparison, pass `root=tmpfs` immediately after `serve` or `pair`
+before any disk, project or store arguments. This rechecks and extracts
+the prepared archive for each launch. See [benchmarks](BENCHMARKS.md)
+for the first-write tradeoff.
+
 ## Sustained sessions
 
 Run the signed Linux host with `serve` before the storage arguments. Use a
@@ -133,7 +166,7 @@ completion, container exit or teardown.
 A close-on-exec pipe gates startup. A guest launcher uses the service pidfd
 to join mount, PID, network, IPC and UTS namespaces, then forks for PID
 namespace membership. The child reads settings from the private export
-before entering the existing tmpfs root. The launcher reaps the command
+before entering the running container's merged root. The launcher reaps the command
 and the guest agent reaps the launcher.
 
 Exec has an independent 4096-byte combined output limit. Extra output is
@@ -301,7 +334,7 @@ docker exec alpha cat /tmp/name
 - Created and exited containers hold their slots until removal. Duplicate
   names (case-insensitive in pair mode) and a third create return HTTP 409. Only one live service can hold
   the project grant. Read-only and writable grants remain host-enforced.
-- Each slot has its own atomic launch record, exec sequence, private tmpfs
+- Each slot has its own atomic launch record, exec sequence, private writable
   root, process namespace, cgroup directory and retained client descriptors.
   The listener and image store belong to the primary session. One lifecycle
   worker serializes Docker requests while both services run in the guest.

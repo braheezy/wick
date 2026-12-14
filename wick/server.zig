@@ -32,6 +32,8 @@ volumes: bool = false,
 project: ?mounts.Project = null,
 volume_store: @import("Volumes.zig") = .{},
 image_stage: ?std.Io.Dir = null,
+preparation: ?struct { fd: i32, digest: @import("image.zig").Digest } = null,
+prepared: @import("image.zig").Prepared = .{},
 staged: bool = false,
 lose_exit: bool = false,
 replacement: bool = false,
@@ -111,6 +113,7 @@ fn removeDir(path: [*:0]const u8) void {
 pub fn deinit(self: *Server) void {
     self.execution.finish(self, 125);
     self.clearStage();
+    if (self.image_stage) |dir| if (self.image_store) |store| self.prepared.clear(store.io, dir, self.slot == '2');
     close(self.attached);
     close(self.waiting);
     close(self.detached.stop_fd);
@@ -269,6 +272,7 @@ fn owns(self: *Server, path: []const u8) bool {
 }
 
 fn retains(self: *const Server, fd: i32) bool {
+    if (self.preparation) |job| if (job.fd == fd) return true;
     return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or
         self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
 }
@@ -285,6 +289,9 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
         const create = post and std.mem.eql(u8, path, "/containers/create");
         const pull = post and std.mem.eql(u8, path, "/images/create");
+        if ((create or pull or std.mem.startsWith(u8, path, "/volumes/")) and
+            (self.preparation != null or peer.preparation != null))
+            return respond(fd, "409 Conflict", "{\"message\":\"image preparation in progress\"}");
         if (create) {
             const candidate = try Detached.init(request.path, "");
             const name = candidate.name[0..candidate.name_len];
@@ -302,6 +309,14 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         } else if (peer.owns(path)) return peer.handleSlot(fd, request, path, post);
     }
     return self.handleSlot(fd, request, path, post);
+}
+
+// The event loop resumes the validated request on its reserved slot.
+pub fn resumeCreate(self: *Server, request: Request) !void {
+    const job = self.preparation.?;
+    std.debug.assert(self.state == .empty);
+    std.debug.assert(self.prepared.matches(job.digest));
+    try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
 fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: bool) !void {
@@ -434,7 +449,20 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
             const dir = self.image_stage.?;
-            store.stageMounted(dir, value.Image, args, named, limits, cwd, service_name, self.slot == '2') catch |err| {
+            if (self.serving()) {
+                const digest = store.resolve(value.Image) catch |err| {
+                    if (err == error.FileNotFound)
+                        return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
+                    return err;
+                };
+                if (self.slot != null and !self.prepared.matches(digest)) {
+                    if (self.preparation != null) return error.ImageChanged;
+                    self.preparation = .{ .fd = fd, .digest = digest };
+                    return;
+                }
+                try store.prepare(dir, self.slot == '2', digest, &self.prepared);
+            }
+            store.stageMounted(dir, value.Image, args, named, limits, cwd, service_name, self.slot == '2', if (self.serving()) &self.prepared else null) catch |err| {
                 if (err == error.FileNotFound)
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                 return err;

@@ -85,6 +85,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         }
         if (index == 0 and size == 7 and std.mem.eql(u8, frame[0..7], "1 PAIR\n")) {
             if (cache or balloon) return error.UnsupportedSession;
+            try @import("rootfs.zig").initBases(true);
             return @import("service.zig").servePair(fd, volumes, network);
         }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
@@ -103,6 +104,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         }
         if (!image and index >= protocol.runs_max) return error.RunLimit;
         if (!cgroup_mounted and image) {
+            try @import("rootfs.zig").initBases(false);
             try cgroup.init();
             cgroup_mounted = true;
         }

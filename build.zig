@@ -337,13 +337,13 @@ pub fn build(b: *std.Build) void {
     }
     init.root_module.addOptions("options", options);
     init.root_module.addOptions("tree_options", tree_options);
-    const links = b.addTranslateC(.{
-        .root_source_file = b.path("wick/link_abi.h"),
+    const guest_headers = b.addTranslateC(.{
+        .root_source_file = b.path("wick/guest_abi.h"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl }),
         .optimize = optimize,
     });
     const agent = b.createModule(.{ .root_source_file = b.path("wick/agent.zig") });
-    agent.addImport("link_abi", b.createModule(.{ .root_source_file = links.getOutput() }));
+    agent.addImport("guest_abi", b.createModule(.{ .root_source_file = guest_headers.getOutput() }));
     init.root_module.addImport("agent", agent);
     const archive = b.addExecutable(.{
         .name = "wisp-initramfs",

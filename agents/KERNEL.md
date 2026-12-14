@@ -37,6 +37,7 @@ zig build linux-smoke -Dblock=true -- "$kernel"
 zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -- "$kernel"
 ```
 
+Sustained image sessions use built-in `CONFIG_OVERLAY_FS` and `CONFIG_TMPFS_XATTR`.
 The pair network requires built-in `CONFIG_BRIDGE` and `CONFIG_VETH`.
 Rebuild older images with the updated fragment and artifact lock.
 VirtioFS is built in. Omit the Ubuntu guest module. The last command uses the

@@ -70,8 +70,25 @@ def run(vm, docker, env, stage, mode):
     if cli("inspect", "-f", "{{.State.Status}}", orphan[:12]) != b"created\n":
         raise RuntimeError("created container not visible")
     cli("rm", orphan[:12])
-    if list(Path(stage).iterdir()) or cli("ps", "-aq"):
+    # The slot keeps one verified read-only archive until shutdown.
+    archive = Path(stage) / "wick-base"
+    baseline = archive.stat()
+    if baseline.st_mode & 0o222 or list(Path(stage).iterdir()) != [archive] or cli("ps", "-aq"):
         raise RuntimeError("abandoned create retained state")
+    if not live:
+        # Damage the final layer after host verification. The guest must
+        # reject it, then rebuild from scratch after the layer is restored.
+        payload = archive.read_bytes()
+        archive.chmod(0o600)
+        try:
+            archive.write_bytes(payload[:-1] + bytes([payload[-1] ^ 1]))
+            bad = subprocess.run([docker, "run", "--rm", *foreground], env=env,
+                                 capture_output=True, timeout=10)
+            if bad.returncode != 126 or b"DiffMismatch" not in bad.stderr:
+                raise RuntimeError(("damaged layer accepted", bad))
+        finally:
+            archive.write_bytes(payload)
+            archive.chmod(0o400)
     ids = set()
     stale = None
     for index in range(21):
@@ -104,7 +121,7 @@ def run(vm, docker, env, stage, mode):
                 request("GET", f"/exec/{token}/json", 404)
             cli("stop", "-t", "0", "svc")
             cli("rm", "svc")
-        if list(Path(stage).iterdir()):
+        if list(Path(stage).iterdir()) != [archive] or archive.stat().st_ino != baseline.st_ino:
             raise RuntimeError("staging leaked across generations")
     print("verified 21 starts on one socket", flush=True)
     if live:

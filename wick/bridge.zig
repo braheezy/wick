@@ -3,7 +3,7 @@
 // namespace. Linux removes both veth ends when that namespace goes away.
 const std = @import("std");
 const linux = std.os.linux;
-const abi = @import("link_abi");
+const abi = @import("guest_abi");
 const net = @import("network.zig");
 const dns = @import("discovery.zig");
 const Bridge = @This();

@@ -8,7 +8,24 @@ const metadata_max = 512 * 1024;
 const layer_max = 16 * 1024 * 1024;
 const layers_max = 32;
 const image_max = 128 * 1024 * 1024;
-const Digest = [64]u8;
+pub const Digest = [64]u8;
+
+pub const Prepared = struct {
+    digest: ?Digest = null,
+    overlay: bool = true,
+
+    pub fn matches(self: *const Prepared, digest: Digest) bool {
+        return if (self.digest) |current| eq(&current, &digest) else false;
+    }
+
+    pub fn clear(self: *Prepared, io: Io, dir: Io.Dir, second: bool) void {
+        if (self.digest == null) return;
+        dir.deleteFile(io, if (second) launch.second_archive else launch.archive) catch |err| {
+            std.log.warn("base cleanup failed: {s}", .{@errorName(err)});
+        };
+        self.digest = null;
+    }
+};
 
 pub const Ref = struct {
     name: Str,
@@ -144,7 +161,13 @@ pub const Store = struct {
             return error.InvalidConfig;
         if (!eq(config.rootfs.type, "layers") or config.rootfs.diff_ids.len != manifest.layers.len)
             return error.InvalidConfig;
-        if (builder) |b| try b.start(config.config orelse .{}, manifest.layers.len);
+        if (builder) |b| {
+            if (b.base) |*base| base.diff_ids = config.rootfs.diff_ids;
+            if (!b.archive_only) try b.start(config.config orelse .{}, manifest.layers.len);
+            // A hit uses the same verified manifest and config. No compressed
+            // blob is read on this path. The guest checks archive diff IDs.
+            if (b.base != null) return;
+        }
         var remaining: usize = image_max;
         for (manifest.layers, config.rootfs.diff_ids) |layer, diff_id| {
             _ = try key(diff_id);
@@ -165,8 +188,56 @@ pub const Store = struct {
         }
     };
 
+    pub fn resolve(self: Store, name: Str) !Digest {
+        var parts = std.mem.splitScalar(u8, name, ':');
+        const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
+        if (parts.next() != null) return error.InvalidReference;
+        try ref.validate();
+        var buf: [210]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "ref-{s}@{s}", .{ ref.name, ref.tag });
+        const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
+        defer file.close(self.io);
+        var raw: [72]u8 = undefined;
+        const digest = try key(raw[0..try file.readPositionalAll(self.io, &raw, 0)]);
+        return digest;
+    }
+
+    fn build(self: Store, digest: Digest, builder: *launch.Builder) !void {
+        const manifest_file = try self.dir.openFile(self.io, &digest, .{ .follow_symlinks = false });
+        defer manifest_file.close(self.io);
+        const scratch = try self.allocator.alloc(u8, 8 * 1024 * 1024);
+        defer self.allocator.free(scratch);
+        var fixed = std.heap.FixedBufferAllocator.init(scratch);
+        const arena = fixed.allocator();
+        const bytes = try arena.alloc(u8, metadata_max + 1);
+        const n = try manifest_file.readPositionalAll(self.io, bytes, 0);
+        if (n > metadata_max or !eq(&hash(bytes[0..n]), &digest)) return error.CorruptCache;
+        const manifest = try parse(Manifest, arena, bytes[0..n]);
+        try self.verify(Offline{}, manifest, arena, builder);
+    }
+
+    // One owner per idle slot. Only publish after every diff ID passes.
+    pub fn prepare(self: Store, dir: Io.Dir, second: bool, digest: Digest, cache: *Prepared) !void {
+        if (cache.matches(digest)) return;
+        const path = if (second) launch.second_archive else launch.archive;
+        var output = try dir.createFileAtomic(self.io, path, .{
+            .replace = cache.digest != null,
+            .permissions = .fromMode(0o400),
+        });
+        defer output.deinit(self.io);
+        var builder = launch.Builder{ .io = self.io, .file = output.file, .cmd = &.{}, .archive_only = true };
+        const start = Io.Clock.awake.now(self.io);
+        try self.build(digest, &builder);
+        if (cache.digest != null) try output.replace(self.io) else try output.link(self.io);
+        cache.digest = digest;
+        const elapsed = start.durationTo(Io.Clock.awake.now(self.io));
+        std.log.info("prepared base slot={d} tar_bytes={d} ns={d}", .{
+            @as(u8, @intFromBool(second)) + 1, 64 * 1024 * 1024 - builder.remaining, elapsed.toNanoseconds(),
+        });
+    }
+
     pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
-        return self.stageMounted(dir, name, cmd, null, .{}, "", "", false);
+        return self.stageMounted(dir, name, cmd, null, .{}, "", "", false, null);
     }
 
     pub fn stageMounted(
@@ -179,27 +250,12 @@ pub const Store = struct {
         cwd: Str,
         service_name: Str,
         second: bool,
+        prepared: ?*Prepared,
     ) !void {
-        var parts = std.mem.splitScalar(u8, name, ':');
-        const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
-        if (parts.next() != null) return error.InvalidReference;
-        try ref.validate();
-        var buf: [210]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buf, "ref-{s}@{s}", .{ ref.name, ref.tag });
-        const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
-        defer file.close(self.io);
-        var raw: [72]u8 = undefined;
-        const digest = try key(raw[0..try file.readPositionalAll(self.io, &raw, 0)]);
-        const manifest_file = try self.dir.openFile(self.io, &digest, .{ .follow_symlinks = false });
-        defer manifest_file.close(self.io);
-        const scratch = try self.allocator.alloc(u8, 8 * 1024 * 1024);
-        defer self.allocator.free(scratch);
-        var fixed = std.heap.FixedBufferAllocator.init(scratch);
-        const arena = fixed.allocator();
-        const bytes = try arena.alloc(u8, metadata_max + 1);
-        const n = try manifest_file.readPositionalAll(self.io, bytes, 0);
-        if (n > metadata_max or !eq(&hash(bytes[0..n]), &digest)) return error.CorruptCache;
-        const manifest = try parse(Manifest, arena, bytes[0..n]);
+        const digest = try self.resolve(name);
+        if (prepared) |cache| {
+            if (!cache.matches(digest)) return error.UnpreparedImage;
+        }
         var output = try dir.createFileAtomic(self.io, if (second) launch.second_path else launch.path, .{
             .replace = false,
             .permissions = .fromMode(0o600),
@@ -209,12 +265,13 @@ pub const Store = struct {
             .io = self.io,
             .file = output.file,
             .cmd = cmd,
+            .base = if (prepared != null) .{ .manifest = &digest, .diff_ids = &.{}, .overlay = prepared.?.overlay } else null,
             .volume = volume,
             .limits = limits,
             .cwd = cwd,
             .service_name = service_name,
         };
-        try self.verify(Offline{}, manifest, arena, &builder);
+        try self.build(digest, &builder);
         try output.link(self.io);
     }
 
@@ -371,4 +428,33 @@ test "staging verifies the diff ID and never replaces an occupied launch slot" {
     var builder = launch.Builder{ .io = t.io, .file = output.file, .cmd = cmd };
     try t.expectError(error.DiffMismatch, builder.append(Sample.layer, Sample.expected));
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.path, &header));
+}
+
+test "prepared layers are slot-local and failed replacements preserve a verified archive" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    var sample = Sample{};
+    const digest = try store.pull(.{ .name = "example", .tag = "latest" }, &sample);
+    var cache = Prepared{};
+    try store.prepare(tmp.dir, false, digest, &cache);
+    try t.expect(cache.matches(digest));
+    var header: [4]u8 = undefined;
+    _ = try tmp.dir.readFile(t.io, launch.archive, &header);
+    try t.expectEqual(1024, std.mem.readInt(u32, &header, .little));
+    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.second_archive, &header));
+
+    const other = Sample.manifest ++ " ";
+    try store.publish(&hash(other), other);
+    try store.publish(&hash(Sample.layer), "damaged");
+    try t.expectError(error.CorruptCache, store.prepare(tmp.dir, false, hash(other), &cache));
+    try t.expect(cache.matches(digest));
+    try store.prepare(tmp.dir, false, digest, &cache);
+    try store.publish(&hash(Sample.layer), Sample.layer);
+    try store.prepare(tmp.dir, false, hash(other), &cache);
+    try t.expect(!cache.matches(digest));
+    try t.expectError(error.UnpreparedImage, store.stageMounted(tmp.dir, "example", &.{"true"}, null, .{}, "", "", false, &cache));
+    cache.clear(t.io, tmp.dir, false);
+    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archive, &header));
 }

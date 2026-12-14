@@ -1,15 +1,71 @@
 # Warm container architecture review
 
+## Prepared image results
+
+**Keep OverlayFS for sustained sessions.** Reusing the extracted lower tree
+removes nearly all warm startup work. The first write to an image file
+costs more. Data directories with frequent writes belong on guest-native
+volumes. Host project mounts still need separate work.
+
+Apple M3 Pro, same ARM64 Alpine digest and CLI as the baseline below,
+Linux 6.12.121-wisp with OverlayFS, one vCPU, 256 MiB. ReleaseSafe,
+three warmups and 30 measurements per operation. Milliseconds, median / p95.
+
+| Operation | OverlayFS | Fresh tmpfs extraction |
+| --- | ---: | ---: |
+| Pair API lifecycle | 2.00 / 2.22 | 36.48 / 36.95 |
+| Pair API create | 1.11 / 1.23 | 1.09 / 1.16 |
+| Pair wait for exit | 0.70 / 0.77 | 35.14 / 35.61 |
+| Pair idle API exec | 0.85 / 0.90 | 0.99 / 1.06 |
+| Exec during a forced preparation miss | 1.02 / 1.11 | 1.01 / 1.17 |
+| Serve CLI run --rm true | 17.85 / 18.69 | 51.09 / 53.52 |
+| Serve CLI run with both writes below | 18.36 / 19.63 | 29.84 / 31.54 |
+| First one-byte write to 4 MiB file | 0.298 / 0.335 | 0.00088 / 0.00100 |
+| Second write to the same file | 0.00104 / 0.00121 | 0.00067 / 0.00075 |
+
+Both modes prepare the same verified host archive once per slot and
+manifest. Both verify diff IDs in the guest on extraction. OverlayFS
+extracts once per slot and digest, then mounts a fresh writable upper.
+The tmpfs control re-reads, rehashes and extracts on every launch. This
+measures two complete launch strategies. It does not isolate the cost
+of a filesystem mount. The old inline path below lacked guest rehashing.
+
+The write fixture is a separate two-layer offline image. The unprivileged
+ARM64 program checks the file begins with zero on every launch. It times
+open, a non-truncating one-byte write and close twice using the guest
+monotonic clock. No fsync is involved. Only the first write needs a copy
+from the lower tree. This does not predict database or large-file throughput.
+
+The original 2 ms probe now arrives after all warm creates and measures
+0.85 ms median exec on OverlayFS. To measure real contention, the pair
+benchmark also evicts the second slot with the offline image before each
+Alpine start. All 30 exec probes overlapped a pending create in both modes.
+These are **slot misses with local image blobs**, excluding registry access.
+Pulls can still block dispatch. One prepared archive and lower tree per
+slot duplicate storage when two slots use the same image.
+
+The new warm API lifecycle was faster than the earlier 2.60 ms Kiri run.
+CLI run still trailed Kiri's 16.06 ms. Pair mounted file hashing remained
+46.79 ms versus 16.50 ms locally. Retest on equivalent guest resources
+before making broader performance claims.
+
+To compare both modes, use the reproduction commands below and include
+`pair-tmpfs` and `serve-tmpfs` in the mode loop. Use a fresh stage and
+output filenames. The harness reports host archive size and preparation
+time alongside the per-operation CSV. See [base ownership](DETACHED.md#image-base-lifetime).
+
+## Original baseline
+
 2026-12-13, Wick 9d10ff6 plus the Python harness in this change.
-[Raw samples in nanoseconds](architecture-samples.csv) include 30 observations
+Local CSV files record nanoseconds for 30 observations
 per measured operation. Empty cells indicate unmeasured combinations.
 
-**Keep the shared VM. Fix image preparation and live mounts before Compose.**
+**Initial findings.**
 Wick starts a process in an existing container quickly. Starting a container
 from a cached image takes about 20 times as long as on Kiri and blocks
 unrelated API work. The file tests show a second cost hidden by fast exec.
 
-## Results
+### Results
 
 Milliseconds, median / nearest-rank p95. Lower is better.
 
@@ -42,7 +98,7 @@ times narrowly beat Colima here because its exec path is faster. The
 guest-local filesystems and cache policies differ. These results measure
 the developer workflow, not individual filesystem syscall latency.
 
-## Decisions and next experiments
+### Initial decisions and experiments
 
 1. **Warm launch.** [Server.handleSlot](../wick/server.zig) calls
    [Store.stageMounted](../wick/image.zig) synchronously from request
@@ -114,8 +170,8 @@ done
 For each other engine start it separately and pass its explicit socket
 path and a directory shared with its VM. The harness creates a unique
 subdirectory, names its own containers and writes one long-form CSV per
-run. A failed run may leave partial data. The checked-in CSV pivots these
-rows by engine and zero-based sample number. Do not pool different modes.
+run. A failed run may leave partial data. Keep raw samples local. The original combined
+`agents/architecture-samples.csv` is ignored. Do not pool different modes.
 
 ```sh
 python3 -B wick/architecture_bench.py kiri "$HOME/.kiri/run/docker.sock" "$work/share" "$work/kiri.csv"

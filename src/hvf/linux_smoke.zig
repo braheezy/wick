@@ -32,6 +32,10 @@ pub fn main(init: std.process.Init) !void {
         volume_path = arg["volumes=".len..];
         args = args[0 .. args.len - 1];
     }
+    if (trial.store != null and args.len > expected and std.mem.eql(u8, args[args.len - 1], "root=tmpfs")) {
+        trial.overlay = false;
+        args = args[0 .. args.len - 1];
+    }
     if (trial.store != null and fs_enabled and args.len == expected + 1 and
         (std.mem.eql(u8, args[expected], "serve") or std.mem.eql(u8, args[expected], "pair")))
     {
@@ -343,6 +347,7 @@ fn imageSession(
         };
     }
     server.image_stage = stage;
+    server.prepared.overlay = trial.overlay;
     var peer: @import("wick") = undefined;
     if (trial.pair) {
         peer = .{
@@ -350,6 +355,7 @@ fn imageSession(
             .shutdown_fd = signals.fd,
             .slot = '2',
             .primary = &server,
+            .prepared = .{ .overlay = trial.overlay },
             .volumes = volumes_enabled,
             .image_stage = stage,
             .project = server.project,
@@ -382,6 +388,7 @@ fn imageSession(
 
 const Trial = struct {
     serve: bool = false,
+    overlay: bool = true,
     pair: bool = false,
     project: ?[:0]const u8 = null,
     project_writable: bool = false,

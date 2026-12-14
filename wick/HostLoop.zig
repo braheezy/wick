@@ -15,6 +15,7 @@ guest: Watch = .{ .persistent = true },
 shutdown: Watch = .{},
 listener: Watch = .{},
 clients: [max_clients]Client = @splat(.{}),
+preparation: Preparation = .{},
 timer: xev.Completion = .{},
 timer_armed: bool = false,
 
@@ -40,6 +41,71 @@ const Watch = struct {
         self.bytes = result.read catch 0;
         self.ready = true;
         return if (self.persistent) .rearm else .disarm;
+    }
+};
+
+// A single bounded cold miss. The thread borrows only the store and stage
+// descriptors, and owns its copy of the cache until join. Client and slot
+// state stay on the lifecycle worker. Teardown joins before closing either.
+const Preparation = struct {
+    const image = @import("image.zig");
+    thread: ?std.Thread = null,
+    target: *Server = undefined,
+    store: image.Store = undefined,
+    dir: std.Io.Dir = undefined,
+    cache: image.Prepared = .{},
+    digest: image.Digest = undefined,
+    second: bool = false,
+    result: anyerror!void = {},
+    signal: [2]i32 = .{ -1, -1 },
+    watch: Watch = .{},
+    byte: [1]u8 = undefined,
+    buffer: [32768]u8 = undefined,
+    count: usize = 0,
+
+    fn run(self: *Preparation) void {
+        self.result = self.store.prepare(self.dir, self.second, self.digest, &self.cache);
+        Server.close(self.signal[1]); // EOF wakes the one-shot read.
+    }
+
+    fn start(self: *Preparation, loop: *xev.Loop, target: *Server, bytes: []const u8) !void {
+        std.debug.assert(self.thread == null and target.state == .empty);
+        self.target = target;
+        self.store = target.image_store.?;
+        self.dir = target.image_stage.?;
+        self.cache = target.prepared;
+        self.digest = target.preparation.?.digest;
+        self.second = target.slot == '2';
+        @memcpy(self.buffer[0..bytes.len], bytes);
+        self.count = bytes.len;
+        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0) return error.SocketPairFailed;
+        errdefer for (self.signal) |fd| Server.close(fd);
+        self.thread = try std.Thread.spawn(.{}, run, .{self});
+        self.watch.arm(loop, self.signal[0], &self.byte);
+    }
+
+    fn finish(self: *Preparation, server: *Server, cancelled: bool) void {
+        const thread = self.thread orelse return;
+        thread.join();
+        self.thread = null;
+        Server.close(self.signal[0]);
+        self.watch.ready = false;
+        const target = self.target;
+        target.prepared = self.cache;
+        const fd = target.preparation.?.fd;
+        defer server.releaseClient(fd);
+        defer target.preparation = null;
+        if (cancelled) return;
+        self.result catch |err| {
+            std.log.warn("image preparation failed: {s}", .{@errorName(err)});
+            Server.respond(fd, "400 Bad Request", "{\"message\":\"image preparation failed\"}") catch {};
+            return;
+        };
+        const req = Server.Request.parse(&self.buffer, self.count) catch unreachable;
+        target.resumeCreate(req.?) catch |err| {
+            if (err != error.ClientDisconnected)
+                Server.respond(fd, "400 Bad Request", "{\"message\":\"image create failed\"}") catch {};
+        };
     }
 };
 
@@ -85,6 +151,10 @@ pub fn create(server: *Server, notify: i32) !*HostLoop {
 pub fn destroy(self: *HostLoop) void {
     // No pool or in-flight callbacks after the session worker joins.
     self.loop.deinit();
+    if (self.preparation.thread != null) {
+        const target = self.preparation.target;
+        self.preparation.finish(target.primary orelse target, true);
+    }
     for (&self.clients) |*client| Server.close(client.fd);
     std.heap.page_allocator.destroy(self);
 }
@@ -149,9 +219,23 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 server.stopping = true;
                 return .client;
             }
+            if (self.preparation.watch.ready) {
+                self.preparation.finish(server, false);
+                return .client;
+            }
             for (&self.clients) |*client| {
                 if (!client.watch.ready) continue;
                 try client.handle(&self.loop, server);
+                if (self.preparation.thread == null) {
+                    const target = if (server.preparation != null) server else server.peer.?;
+                    if (target.preparation) |job| {
+                        self.preparation.start(&self.loop, target, client.buffer[0..client.count]) catch {
+                            target.preparation = null;
+                            Server.respond(job.fd, "503 Service Unavailable", "{}") catch {};
+                            Server.close(job.fd);
+                        };
+                    }
+                }
                 return .client;
             }
             if (self.listener.ready) try self.accept(server);
@@ -186,4 +270,27 @@ test "idle reader retires through EOF before its completion storage is reused" {
     try t.expect(client.watch.ready);
     try client.handle(&host.loop, &server);
     try t.expectEqual(-1, client.fd);
+}
+
+test "shutdown joins outstanding base preparation before releasing the request" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var sockets: [2]i32 = undefined;
+    try t.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets) == 0);
+    defer Server.close(sockets[1]);
+    var target = Server{
+        .listener = -1,
+        .slot = '1',
+        .image_stage = tmp.dir,
+        .image_store = .{ .io = t.io, .dir = tmp.dir, .allocator = std.heap.page_allocator },
+        .preparation = .{ .fd = sockets[0], .digest = @splat('0') },
+    };
+    const host = try std.heap.page_allocator.create(HostLoop);
+    host.* = .{ .loop = try xev.Loop.init(.{}) };
+    try host.preparation.start(&host.loop, &target, "");
+    host.destroy();
+    try t.expect(target.preparation == null and target.state == .empty);
+    var byte: u8 = undefined;
+    try t.expectEqual(0, c.recv(sockets[1], &byte, 1, c.MSG_DONTWAIT));
 }
