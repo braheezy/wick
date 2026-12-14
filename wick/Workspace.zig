@@ -9,11 +9,17 @@ const wire = @import("replica.zig");
 const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 
+const watch_max = 384;
+comptime {
+    std.debug.assert(watch_max <= wire.max_entries);
+}
+
 root: c_int,
 stage: Io.Dir,
 io: Io,
 queue: c_int = -1,
-watched: [wire.max_entries]c_int = undefined,
+watched: [watch_max]c_int = undefined,
+scan_only: bool = false,
 count: usize = 0,
 published: bool = false,
 stale: bool = true,
@@ -34,7 +40,10 @@ fn reset(self: *Workspace) void {
     if (self.queue >= 0) std.debug.assert(c.close(self.queue) == 0);
     self.queue = -1;
     self.stale = true;
-    for (self.watched[0..self.count]) |fd| std.debug.assert(c.close(fd) == 0);
+    if (!self.scan_only) {
+        for (self.watched[0..self.count]) |fd| std.debug.assert(c.close(fd) == 0);
+    }
+    self.scan_only = false;
     self.count = 0;
     self.changed = .empty;
 }
@@ -96,6 +105,7 @@ fn walk(self: *Workspace, scan: *Scan, dir: Io.Dir, prefix: []const u8) !void {
     while (try iter.next(self.io)) |entry| {
         if (self.count == wire.max_entries) return error.WorkspaceFull;
         if (entry.kind != .file and entry.kind != .directory) return error.UnsupportedEntry;
+        if (!self.scan_only and self.count == watch_max) return error.WatchBudget;
         const slot = self.count;
         const separator: []const u8 = if (prefix.len == 0) "" else "/";
         const path = try std.fmt.bufPrintSentinel(&scan.paths[slot], "{s}{s}{s}", .{
@@ -103,24 +113,33 @@ fn walk(self: *Workspace, scan: *Scan, dir: Io.Dir, prefix: []const u8) !void {
         }, 0);
         try wire.validate(path);
         const fd = c.openat(self.root, path.ptr, @bitCast(confined));
-        if (fd < 0) return error.OpenEntry;
-        self.watched[slot] = fd;
+        if (fd < 0) {
+            if (!self.scan_only and c._errno().* == @backingInt(c.E.MFILE))
+                return error.WatchBudget;
+            return error.OpenEntry;
+        }
+        defer if (self.scan_only) {
+            std.debug.assert(c.close(fd) == 0);
+        };
         self.count += 1;
-        try self.watch(fd, slot);
+        if (!self.scan_only) {
+            self.watched[slot] = fd;
+            try self.watch(fd, slot);
+        }
         var stat: c.Stat = undefined;
         if (c.fstat(fd, &stat) != 0) return error.StatEntry;
         scan.entries[slot] = .{ .path = path, .digest = null };
         if (c.S.ISDIR(stat.mode)) {
             try self.walk(scan, .{ .handle = fd }, path);
         } else {
-            try self.readEntry(scan, slot, stat);
+            try self.readEntry(scan, slot, fd, stat);
         }
     }
 }
 
-fn readEntry(self: *Workspace, scan: *Scan, slot: usize, stat: c.Stat) !void {
+fn readEntry(self: *Workspace, scan: *Scan, slot: usize, fd: c_int, stat: c.Stat) !void {
     if (!c.S.ISREG(stat.mode) or stat.nlink != 1) return error.UnsupportedEntry;
-    const file = Io.File{ .handle = self.watched[slot], .flags = .{ .nonblocking = true } };
+    const file = Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
     const size = try file.readPositionalAll(self.io, &scan.data, 0);
     if (size > wire.file_max or size > scan.remaining) return error.WorkspaceFull;
     scan.remaining -= size;
@@ -172,7 +191,7 @@ fn refresh(self: *Workspace, scan: *Scan) !bool {
         if (c.fstat(fd, &stat) != 0) return error.StatEntry;
         if (c.S.ISDIR(stat.mode)) return false;
         scan.remaining += scan.sizes[slot];
-        try self.readEntry(scan, slot, stat);
+        try self.readEntry(scan, slot, fd, stat);
     }
     self.changed = .empty;
     return true;
@@ -186,28 +205,53 @@ pub fn needsScan(self: *Workspace) !bool {
     return self.stale;
 }
 
+fn fullScan(self: *Workspace, scan: *Scan, scan_only: bool) !void {
+    self.reset();
+    self.scan_only = scan_only;
+    if (!scan_only) {
+        self.queue = c.kqueue();
+        if (self.queue < 0) return error.Watch;
+        try self.watch(self.root, wire.max_entries);
+    }
+    const root = Io.Dir{ .handle = self.root };
+    const dir = try root.openDir(self.io, ".", .{ .iterate = true });
+    defer dir.close(self.io);
+    scan.remaining = wire.total_max;
+    try self.walk(scan, dir, "");
+}
+
+fn encode(self: *Workspace, scan: *Scan) ![]const u8 {
+    scan.sorted.count = self.count;
+    const entries = scan.sorted.entries[0..self.count];
+    @memcpy(entries, scan.entries[0..self.count]);
+    return wire.encode(entries, &scan.manifest);
+}
+
+// With no complete watch set, require two matching independent walks at
+// each command boundary. A smaller tree can regain watches next time.
+fn stable(self: *Workspace, scan: *Scan, attempt: usize) !?[]const u8 {
+    if (attempt != 0 or !try self.refresh(scan)) {
+        const large = self.scan_only and self.count > watch_max;
+        self.fullScan(scan, large) catch |err| switch (err) {
+            error.WatchBudget => try self.fullScan(scan, true),
+            else => return err,
+        };
+    }
+    const body = try self.encode(scan);
+    if (!self.scan_only) return if (try self.dirty()) null else body;
+    const first = wire.hash(body);
+    try self.fullScan(scan, true);
+    const second = try self.encode(scan);
+    return if (std.mem.eql(u8, &first, &wire.hash(second))) second else null;
+}
+
 pub fn publish(self: *Workspace) !void {
     errdefer self.reset();
     if (!try self.needsScan()) return;
     if (self.scan == null) self.scan = try std.heap.page_allocator.create(Scan);
     const scan = self.scan.?;
     for (0..3) |attempt| {
-        if (attempt != 0 or !try self.refresh(scan)) {
-            self.reset();
-            self.queue = c.kqueue();
-            if (self.queue < 0) return error.Watch;
-            try self.watch(self.root, wire.max_entries);
-            const root = Io.Dir{ .handle = self.root };
-            const dir = try root.openDir(self.io, ".", .{ .iterate = true });
-            defer dir.close(self.io);
-            scan.remaining = wire.total_max;
-            try self.walk(scan, dir, "");
-        }
-        scan.sorted.count = self.count;
-        const entries = scan.sorted.entries[0..self.count];
-        @memcpy(entries, scan.entries[0..self.count]);
-        const body = try wire.encode(entries, &scan.manifest);
-        if (try self.dirty()) continue;
+        const body = try self.stable(scan, attempt) orelse continue;
         const digest = wire.hash(body);
         var file = try self.stage.createFileAtomic(self.io, wire.name, .{
             .permissions = .fromMode(0o400),
@@ -252,4 +296,64 @@ test "pinned workspace retries a rejected change and keeps unchanged watches" {
     workspace.deinit();
     var buf: [32]u8 = undefined;
     try t.expectError(error.FileNotFound, stage.dir.readFile(t.io, wire.name, &buf));
+}
+
+test "scan fallback detects unwatched edits and reacquires watches after shrink" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    var workspace = Workspace{ .io = t.io, .root = source.dir.handle, .stage = stage.dir };
+    defer workspace.deinit();
+    var buf: [32]u8 = undefined;
+    for (0..watch_max + 1) |i| {
+        const name = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        try source.dir.writeFile(t.io, .{ .sub_path = name, .data = "old" });
+    }
+    try workspace.publish();
+    try t.expect(workspace.scan_only);
+    try t.expectEqual(-1, workspace.queue);
+    try t.expect(try workspace.needsScan());
+    try source.dir.writeFile(t.io, .{ .sub_path = "0", .data = "new" });
+    try workspace.publish();
+    try t.expectEqual(wire.hash("new"), workspace.scan.?.sorted.find("0").?.digest.?);
+    try source.dir.symLink(t.io, "../outside", "escape", .{});
+    try t.expectError(error.UnsupportedEntry, workspace.publish());
+    try source.dir.deleteFile(t.io, "escape");
+    try workspace.publish();
+    for (1..watch_max + 1) |i| {
+        const name = try std.fmt.bufPrint(&buf, "{d}", .{i});
+        try source.dir.deleteFile(t.io, name);
+    }
+    try workspace.publish();
+    try t.expectEqual(1, workspace.count);
+    try workspace.publish();
+    try t.expect(!workspace.scan_only);
+    try t.expect(!try workspace.needsScan());
+}
+
+test "a saturated event batch reconciles edits beyond the first batch" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    var workspace = Workspace{ .io = t.io, .root = source.dir.handle, .stage = stage.dir };
+    defer workspace.deinit();
+    var buf: [32]u8 = undefined;
+    for ([_][]const u8{ "old", "new" }) |contents| {
+        for (0..96) |i| {
+            const name = try std.fmt.bufPrint(&buf, "{d}", .{i});
+            try source.dir.writeFile(t.io, .{ .sub_path = name, .data = contents });
+        }
+        try t.expect(try workspace.needsScan());
+        try t.expectEqual(0, workspace.changed.count());
+        try workspace.publish();
+        try t.expectEqual(96, workspace.count);
+        for (workspace.scan.?.sorted.items()) |entry| {
+            try t.expectEqual(wire.hash(contents), entry.digest.?);
+        }
+        try t.expect(!try workspace.needsScan());
+    }
 }

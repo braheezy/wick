@@ -35,7 +35,7 @@ a time. There is no Python runtime dependency for the native path.
 ### What runs at each command
 
 The [host coordinator](../wick/Workspace.zig) watches the pinned root and
-each entry using macOS kqueue. It reopens changed files from the root
+up to 384 entries using macOS kqueue. It reopens changed files from the root
 with confined path resolution and hashes their contents. It verifies
 directory membership after atomic saves. Structural changes and uncertain
 event batches trigger a full scan. Dirty pair-session work shares the
@@ -54,7 +54,13 @@ can already have returned, so callers must still check exit status.
 
 Limits are 512 entries, depth 16, 255 relative path bytes, 4 MiB per file,
 16 MiB combined data and a 24 MiB tmpfs per mounted replica. Budget
-exhaustion fails closed. Allow descriptors for every entry plus the VM.
+exhaustion fails closed. Crossing the watch budget or hitting the process
+descriptor limit while opening an entry releases the partial watch set.
+Wick then requires two matching full scans per command, with up to three
+attempts. Only the directory chain and current file stay open during a
+walk. A smaller tree can regain watches on a subsequent command. This
+fallback trades command latency for bounded descriptors. Concurrent
+writers can still change a file after verification.
 Links and special files are unsupported. Ownership and permissions are
 synthetic. No background sync, guest writeback or persistence. Already
 running readers can observe intermediate changes across files.
@@ -89,14 +95,39 @@ following argument lists after `-- zig-out/kernel/Image`. Use fresh CSV
 paths and the [existing ARM64 tool set](PROJECTS.md#git-status-and-incremental-c-builds).
 
 - `--native-workspace` and `--native-pair` for correctness and isolation
+- `--workspace-recovery` for fault injection, cancellation and the 512-entry limit
+- `--workspace-idle` for paired process CPU samples
 - `--native-dev "$work/tools"` for Git and TinyCC
 - `--architecture pair-workspace "$work/native.csv"` for stat, hash and edits
 
 The [design below](#moving-the-coordinator-into-wick) includes later work.
 This first implementation uses a content digest and local commit marker
 instead of a sequenced transfer protocol with a separate host acknowledgement.
-Still to verify are mid-apply interruption, restart after partial publication,
-idle cost and the larger-tree fallback. Persistent ext4 belongs to milestone B.
+
+### Recovery and idle behavior
+
+The [pair probe](../wick/replica_test.py) replaced only the disposable
+staging manifest. A bad digest and an inconsistent source each stopped
+exec with status 126. A running reader observed the deletion of a
+128-file directory before the source mismatch. Restoring the original
+manifest forced a rebuild even though its digest matched the last good
+generation. The test compared sorted paths and SHA-256 hashes and checked
+that the rejected command had no side effect.
+
+In a second run within the same VM, PID 1 exited on sentinel deletion
+during a 12 MiB refresh. The exec failed and a fresh container matched
+the host. The probe then verified an edit at 512 entries, rejected entry
+513 and retried successfully after its removal. This exercises disposable
+tmpfs recovery. Persistent ext4 restart and power loss remain untested.
+
+The idle probe samples cumulative host VM process CPU time with macOS
+`ps` over separate ten-second windows after one second to settle. It
+checks a sleeping peer alone, then adds a sleeping container with a clean
+256-file workspace, then edits one host file without issuing a command.
+The staged manifest stayed unchanged until the next exec, which saw the
+edit. Both runs showed 0.00 CPU seconds in each window at 0.01-second
+display resolution. This measures command-boundary sync only. Continuous
+watcher delivery will need its own idle measurements.
 
 ## Original Python-coordinated experiment
 

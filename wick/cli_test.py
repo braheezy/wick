@@ -549,9 +549,10 @@ def run(probe, image, *options):
     networking = mode in ("--publish", "--egress", "--port-conflict")
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
-    native = mode in ("--native-workspace", "--native-pair", "--native-dev")
+    qualification = mode in ("--workspace-recovery", "--workspace-idle")
+    native = qualification or mode in ("--native-workspace", "--native-pair", "--native-dev")
     project = native or tools is not None or mode in ("--project", "--project-ro")
-    pair = mode in ("--pair", "--pair-idle", "--native-pair")
+    pair = qualification or mode in ("--pair", "--pair-idle", "--native-pair")
     serving = project or pair or mode in ("--serve", "--serve-idle", "--serve-pull")
     detached = serving or executing or networking or resources or mode in (
         "--detached", "--detached-pull", "--detached-limits", "--policy")
@@ -615,7 +616,10 @@ def run(probe, image, *options):
             try:
                 if project:
                     import project_test
-                    if native and not tools:
+                    if qualification:
+                        import replica_test
+                        replica_test.run(docker, env, work, Path(stage), vm.pid, mode)
+                    elif native and not tools:
                         project_test.native(docker, env, work, pair)
                     else:
                         project_test.run(docker, env, work, not native and access == "rw", tools,

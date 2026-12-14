@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage A in progress.** The [native read-only path](WORKSPACES.md#native-read-only-workspaces) runs through Wick in Zig. Five warm medians were within 3% of guest-local controls. Finish interruption and recovery testing and measure idle cost before scaling. Keep ordinary live binds on VirtioFS and Compose deferred.
+**Storage B started.** The [native read-only path](WORKSPACES.md#native-read-only-workspaces) passed command-boundary recovery and idle checks. Five warm medians were within 3% of guest-local controls. Wick now falls back to verified scans above its watch budget. Next measure 4,608 files, including cold scan time, actual bytes transferred and pressure on the 4,096-node VirtioFS export. Keep ordinary live binds on VirtioFS and Compose deferred.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
