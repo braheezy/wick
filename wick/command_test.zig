@@ -8,6 +8,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    const guard_policy = std.mem.eql(u8, arg, "guard-policy");
+    if (guard_policy or std.mem.eql(u8, arg, "policy")) {
+        try verifyPolicy();
+        try std.Io.File.stdout().writeStreamingAll(io, "restricted\n");
+        if (guard_policy) try std.Io.sleep(io, .fromSeconds(60), .awake);
+        return;
+    }
     if (std.mem.eql(u8, arg, "pressure")) {
         const size = 48 * 1024 * 1024;
         const memory = try std.heap.page_allocator.alloc(u8, size);
@@ -95,4 +102,33 @@ fn cpuNs() !i64 {
     var now: linux.timespec = undefined;
     if (linux.clock_gettime(.PROCESS_CPUTIME_ID, &now) != 0) return error.ClockFailed;
     return now.sec * std.time.ns_per_s + now.nsec;
+}
+
+// Query kernel state after execve, including the second word of Linux
+// 6.12.121 capability v3. unshare(0) requires no privilege without a filter.
+fn verifyPolicy() !void {
+    const linux = std.os.linux;
+    const pr = linux.PR;
+    const isolation = @import("isolation.zig");
+    if (linux.getuid() != 65534 or linux.getgid() != 65534) return error.Identity;
+    if (linux.prctl(@backingInt(pr.GET_NO_NEW_PRIVS), 0, 0, 0, 0) != 1) return error.Privileges;
+    if (linux.prctl(@backingInt(pr.GET_SECCOMP), 0, 0, 0, 0) != linux.SECCOMP.MODE.FILTER) {
+        return error.NoFilter;
+    }
+    var header = isolation.Header{};
+    var caps: isolation.Caps = undefined;
+    if (linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(&caps)) != 0) {
+        return error.CapabilityRead;
+    }
+    for (caps) |word| {
+        if (word.effective | word.permitted | word.inheritable != 0) return error.Capability;
+    }
+    for (0..linux.CAP.LAST_CAP + 1) |cap| {
+        if (linux.prctl(@backingInt(pr.CAPBSET_READ), cap, 0, 0, 0) != 0) return error.Bounding;
+        if (linux.prctl(@backingInt(pr.CAP_AMBIENT), pr.CAP_AMBIENT_IS_SET, cap, 0, 0) != 0) {
+            return error.Ambient;
+        }
+    }
+    if (linux.errno(linux.syscall1(.unshare, 0)) != .PERM) return error.Unshare;
+    if (linux.errno(linux.syscall2(.clone3, 0, 0)) != .NOSYS) return error.CloneFallback;
 }

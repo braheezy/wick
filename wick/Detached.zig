@@ -137,9 +137,16 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Mounts = mounts[0..@as(usize, @intFromBool(self.volume_len != 0))],
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
-        .Config = .{ .Tty = false, .Image = self.image[0..self.image_len] },
+        .Config = .{
+            .Tty = false,
+            .Image = self.image[0..self.image_len],
+            .User = @import("policy.zig").user,
+        },
         .HostConfig = .{
             .AutoRemove = server.automatic,
+            .Privileged = false,
+            .CapDrop = &[_][]const u8{"ALL"},
+            .SecurityOpt = &[_][]const u8{"no-new-privileges"},
             .PidsLimit = self.limits.pids,
             .Memory = self.limits.memory_bytes,
             .NanoCpus = self.limits.nano_cpus,

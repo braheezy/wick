@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost and execute commands inside it. Named volumes survive clean Wick restarts. Wick enforces CPU, memory and PID limits. Broader isolation and sustained operation remain open. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
+**In progress — support everyday Docker workflows.** Wick can publish one detached Alpine service on localhost and execute commands inside it. Named volumes survive clean Wick restarts. Wick enforces CPU, memory and PID limits. Image processes run without capabilities under a fixed seccomp policy. Sustained operation and concurrent networking remain open. The standalone Wisp kernel and first Docker workflow passed on Apple Silicon.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -46,7 +46,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Resource limits verified in the probe.** [Cgroup v2 budgets](DETACHED.md#resource-limits) apply to foreground runs, detached services and exec children. The stock CLI verified CPU throttling, memory exhaustion, PID rejection and reuse after a failed launch. Two resource-limited Alpine services read the saved volume over HTTP after Wick restarted.
 
-Extend Wick to sustained service operation, image inspection, richer container inspection and logs, interactive exec and additional signals. Complete namespace and capability policy and enforce a seccomp profile. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
+**Image process restrictions verified in the probe.** The [fixed ARM64 policy](DETACHED.md#image-process-policy) covers foreground commands, detached services and exec children. The offline fixture checked identity, all five capability sets, no new privileges, seccomp mode and syscall results after exec. Alpine passed the exec and persistent HTTP service workflows.
+
+Extend Wick to sustained service operation, image inspection, richer container inspection and logs, interactive exec and additional signals. Review user and cgroup namespace isolation. Isolate concurrent networked containers and extend port publishing beyond a single IPv4 loopback TCP mapping.
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 

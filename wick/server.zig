@@ -242,6 +242,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         const Config = struct {
             Image: []const u8,
             Tty: bool = false,
+            User: []const u8 = "",
             Cmd: ?[]const []const u8 = null,
             HostConfig: @import("mount.zig").HostConfig,
             Volumes: ?std.json.Value = null,
@@ -262,6 +263,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             null;
         // Engine API v1.52 ContainerCreate returns 404 for a missing local image.
         const image_run = !std.mem.eql(u8, value.Image, "wick-fixture:latest");
+        if (!@import("policy.zig").accepts(value.HostConfig, value.User, image_run)) {
+            const message = "{\"message\":\"unsupported container security options\"}";
+            return respond(fd, "400 Bad Request", message);
+        }
         if (image_run and self.image_stage == null) {
             return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
         }
@@ -1071,6 +1076,7 @@ test {
 }
 test {
     _ = @import("rootfs.zig");
+    _ = @import("isolation.zig");
 }
 
 test "lost guest retires staged image even after both clients disconnect" {

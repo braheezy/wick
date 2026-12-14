@@ -139,3 +139,52 @@ fixture checks CPU throttling, rejection of excess forks and execs, and
 service survival after an exec's memory exhaustion. Alpine repeats the
 memory and exec checks. The [volume service](VOLUMES.md) exercises budgets
 together with network publication, data persistence and clean restart.
+
+## Image process policy
+
+The [guest launcher](../wick/isolation.zig) applies the same restrictions
+before each image command and each exec. It clears the capability bounding
+and ambient sets, drops supplementary groups, switches to UID and GID
+65534, clears effective, permitted and inheritable capabilities, and sets
+`no_new_privs`. It installs the filter before executing the image program.
+A setup error prevents execution. PID 1 and privileged setup helpers remain
+outside the filter.
+
+Wick generates a classic BPF program at compile time from the pinned Zig
+ARM64 syscall enum. It checks the syscall ABI first. The allowlist covers
+ordinary file, memory, process, signal, timing and networking operations.
+Unlisted calls return `EPERM`. Ordinary forks and threads use legacy
+`clone` with namespace and tracing flags restricted. Image calls to
+`clone3` return `ENOSYS` to permit libc fallback. The exec launcher can
+still place children directly in a [limited cgroup](#resource-limits)
+before installing the filter. See the [Linux 6.12 seccomp documentation](https://docs.kernel.org/6.12/userspace-api/seccomp_filter.html)
+and [Linux capability sets](https://man7.org/linux/man-pages/man7/capabilities.7.html).
+
+Docker inspection reports the fixed user, capability drop and no-new-privileges
+setting. The [create policy](../wick/policy.zig) accepts explicit
+`--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
+It rejects privileged mode, added capabilities, host PID/IPC/UTS sharing,
+custom seccomp profiles, devices, additional groups and read-only root
+requests. Exec rejects privileged mode and user overrides.
+
+Run the two offline checks on the pinned kernel with the stock Docker CLI.
+
+```sh
+work=$(mktemp -d)
+for mode in --policy-run --policy
+do
+  zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseSafe -- \
+    zig-out/kernel/Image "$mode" || exit 1
+done
+```
+
+The fixture reads kernel state after execve and checks the responses to
+`unshare(0)` and `clone3`. The detached check also verifies rejection before
+staging, inspection, service reuse and denial of privileged exec.
+The pure tests evaluate the generated instructions against ARM64 and
+mismatched ABI inputs without hypervisor access.
+
+Use trusted images. This profile targets the verified probe workflows.
+Programs needing other syscalls may fail. The kernel lacks user namespaces,
+Wick shares the guest cgroup namespace, and online services use the VM's
+network namespace. The policy does not cover the legacy benchmark fixtures.

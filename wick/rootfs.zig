@@ -131,9 +131,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
         env[i] = try terminated(a, entry);
         if (std.mem.startsWith(u8, entry, "PATH=")) path = entry[5..];
     }
-    if (linux.setgroups(0, &.{}) != 0 or linux.setgid(65534) != 0 or linux.setuid(65534) != 0)
-        return error.DropPrivileges;
-    if (linux.prctl(38, 1, 0, 0, 0) != 0) return error.NoNewPrivileges;
+    try @import("isolation.zig").restrict();
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     const command = settings.argv[0];
     if (std.mem.indexOfScalar(u8, command, '/') != null) {

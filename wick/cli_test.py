@@ -105,6 +105,7 @@ def commands(program, mode):
     override = (["wick-test", "override"], (0, b"override\n", b""))
     return {
         None: (default, override),
+        "--policy-run": ((["wick-test", "policy"], (0, b"restricted\n", b"")), default),
         "--resources-failure": ((["--pids-limit=1", "wick-missing"], (127, b"", b"")),
                                 (["--pids-limit=2", "wick-test"], default[1])),
         "--resources-run": ((["--memory=16m", "wick-test", "pressure"], (137, b"", b"")),
@@ -199,6 +200,34 @@ def detached_runs(docker, env, stage, live, limits):
     cli("rm", name)
     if (Path(stage) / "launch").exists():
         raise RuntimeError("stale launch file")
+
+
+def policy_runs(docker, env, stage):
+    def cli(*args, status=0):
+        result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=12)
+        if result.returncode != status:
+            raise RuntimeError(result)
+        return result.stdout, result.stderr
+
+    for flag in ("--privileged", "--cap-add=SYS_ADMIN", "--user=0", "--pid=host",
+                 "--ipc=host", "--uts=host", "--security-opt=seccomp=unconfined",
+                 "--security-opt=no-new-privileges=false", "--group-add=42", "--read-only"):
+        _, error = cli("run", "-d", flag, "wick-test", "guard-policy", status=125)
+        if b"unsupported container security options" not in error or (Path(stage) / "launch").exists():
+            raise RuntimeError(("expected policy rejection", flag, error))
+    explicit = ("--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534")
+    for options in ((), explicit):
+        cli("run", "-d", "--name", "svc", *options, "wick-test", "guard-policy")
+        fmt = "{{.Config.User}} {{.HostConfig.Privileged}} {{index .HostConfig.CapDrop 0}}"
+        if cli("inspect", "-f", fmt, "svc")[0] != b"65534:65534 false ALL\n":
+            raise RuntimeError("incorrect inspection policy")
+        if cli("logs", "svc") != (b"restricted\n", b""):
+            raise RuntimeError("service policy failed")
+        cli("exec", "--privileged", "svc", "check", "policy", status=1)
+        if cli("exec", "svc", "check", "policy") != (b"restricted\n", b""):
+            raise RuntimeError("exec policy failed")
+        cli("stop", "-t", "0", "svc")
+        cli("rm", "svc")
 
 
 def resource_runs(docker, env, stage, live):
@@ -432,7 +461,7 @@ def run(probe, image, *options):
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
     detached = executing or networking or resources or mode in (
-        "--detached", "--detached-pull", "--detached-limits")
+        "--detached", "--detached-pull", "--detached-limits", "--policy")
     if detached and "--connected" in options:
         raise ValueError("detached clients require a named socket")
     cases = () if detached else commands(program, mode)
@@ -484,7 +513,9 @@ def run(probe, image, *options):
         output = reader.submit(vm.stdout.read, 1024 * 1024)
         if detached:
             try:
-                if resources:
+                if mode == "--policy":
+                    policy_runs(docker, env, stage)
+                elif resources:
                     resource_runs(docker, env, stage, live_pull)
                 elif executing:
                     exec_runs(docker, env, stage, live_pull)
