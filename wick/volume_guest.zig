@@ -27,6 +27,11 @@ fn ensure(io: Io, dir: Io.Dir, name: []const u8) !Io.Dir {
 
 pub fn prepare(io: Io, volume: mounts.Named) !i32 {
     try volume.validate();
+    if (volume.source == .writeback) {
+        const tree = try @import("writeback_guest.zig").prepare(io);
+        defer tree.close(io);
+        return cloneTree(tree);
+    }
     if (volume.source == .disk) {
         const tree = try @import("disk_guest.zig").prepare(io);
         defer tree.close(io);

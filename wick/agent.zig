@@ -83,10 +83,11 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             if (!cache or balloon or network) return error.UnsupportedSession;
             return @import("supervisor.zig").serve(fd, frame[0..size]);
         }
-        if (index == 0 and size == 7 and std.mem.eql(u8, frame[0..7], "1 PAIR\n")) {
+        const sync = volumes and size == 7 and std.mem.eql(u8, frame[0..7], "1 SYNC\n");
+        if (index == 0 and size == 7 and (sync or std.mem.eql(u8, frame[0..7], "1 PAIR\n"))) {
             if (cache or balloon) return error.UnsupportedSession;
             try @import("rootfs.zig").initBases(true);
-            return @import("service.zig").servePair(fd, volumes, network);
+            return @import("service.zig").servePair(fd, volumes, network, sync);
         }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
         if (size > frame.len) return error.ReadRequest;

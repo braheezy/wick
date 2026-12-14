@@ -40,7 +40,7 @@ const View = struct {
 names: [mounts.volumes_max]Name = undefined,
 count: usize = 0,
 second: bool = false,
-op: enum { idle, scan, create, mount, remove } = .idle,
+op: enum { idle, scan, create, mount, remove, initialize, snapshot, apply } = .idle,
 fd: i32 = -1,
 pending: Name = .{},
 
@@ -151,8 +151,25 @@ pub fn command(self: *const Volumes, output: []u8) !usize {
         @memcpy(output[0..6], "1 V L\n");
         return 6;
     }
+    const checkpoint: ?[]const u8 = switch (self.op) {
+        .initialize => "init",
+        .snapshot => "scan",
+        .apply => "apply",
+        else => null,
+    };
+    if (checkpoint) |verb| {
+        return (try std.fmt.bufPrint(output, "1 V W {s}\n", .{verb})).len;
+    }
     const action: u8 = if (self.op == .remove) 'D' else 'C';
     return (try std.fmt.bufPrint(output, "1 V {c} {s}\n", .{ action, self.pending.slice() })).len;
+}
+
+fn finishCheckpoint(wb: *Server.Writeback, applying: bool) !void {
+    if (!applying) {
+        try wb.prepare();
+        if (wb.apply_required) return;
+    }
+    try wb.commit();
 }
 
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
@@ -161,6 +178,43 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         if (std.mem.eql(u8, data, "-")) {
             self.op = .idle;
         } else try self.add(try Name.init(data));
+        return;
+    }
+    if (self.op == .initialize or self.op == .snapshot or self.op == .apply) {
+        const wb = server.writeback orelse return error.UnexpectedVolumeReply;
+        wb.access.store(0, .release);
+        const applying = self.op == .apply;
+        const result = if (std.mem.eql(u8, data, "C"))
+            error.CaseCollision
+        else if (!std.mem.eql(u8, data, "+"))
+            error.GuestCheckpoint
+        else
+            finishCheckpoint(wb, applying);
+        if (result) |_| {
+            if (!applying and wb.apply_required) {
+                self.op = .apply;
+                return;
+            }
+            var buf: [128]u8 = undefined;
+            const body = try std.fmt.bufPrint(
+                &buf,
+                "{{\"synced\":true,\"archive\":\"{s}\"}}",
+                .{wb.archive_name[0..wb.archive_len]},
+            );
+            Server.respond(self.fd, "200 OK", body) catch {};
+        } else |err| {
+            var buf: [2048]u8 = undefined;
+            var writer = std.Io.Writer.fixed(&buf);
+            try std.json.Stringify.value(.{
+                .message = @errorName(err),
+                .archive = wb.archive_name[0..wb.archive_len],
+                .path = wb.conflict.path[0..wb.conflict.len],
+            }, .{}, &writer);
+            Server.respond(self.fd, "409 Conflict", writer.buffered()) catch {};
+        }
+        Server.close(self.fd);
+        self.fd = -1;
+        self.op = .idle;
         return;
     }
     defer {

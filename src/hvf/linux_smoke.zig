@@ -17,15 +17,25 @@ pub fn main(init: std.process.Init) !void {
         const option = args[args.len - 1];
         const writable = std.mem.startsWith(u8, option, "project-rw=");
         const replica = std.mem.startsWith(u8, option, "workspace-ro=");
-        if (replica or writable or std.mem.startsWith(u8, option, "project-ro=")) {
-            const project = if (replica) option["workspace-ro=".len..] else option["project-ro=".len..];
+        const sync = std.mem.startsWith(u8, option, "workspace-rw=");
+        if (sync or replica or writable or std.mem.startsWith(u8, option, "project-ro=")) {
+            const offset = if (replica or sync) "workspace-ro=".len else "project-ro=".len;
+            const project = option[offset..];
             trial.replica = replica;
             if (!std.fs.path.isAbsolute(project)) return error.ExpectedAbsoluteProject;
             // Live walks interleave lookup with short metadata and read requests.
             // Park on a miss or after eight requests including the lookup.
             trial.spin = @import("options").project_spin;
             trial.project = project;
-            trial.project_writable = writable;
+            trial.project_writable = writable or sync;
+            if (sync) {
+                const state = "workspace-state=";
+                if (!volumes_enabled or args.len <= expected + 1 or
+                    !std.mem.startsWith(u8, args[args.len - 2], state))
+                    return error.MissingWorkspaceState;
+                trial.state_path = args[args.len - 2][state.len..];
+                args = args[0 .. args.len - 1];
+            }
             args = args[0 .. args.len - 1];
         }
     }
@@ -214,11 +224,56 @@ pub fn main(init: std.process.Init) !void {
         trial.source = args[1];
     }
     defer if (root) |dir| dir.deinit();
+    var grant = std.atomic.Value(u8).init(0);
+    var writeback: @import("wick").Writeback = undefined;
+    var source_root: ?std.Io.Dir = null;
+    defer if (source_root) |source| source.close(init.io);
+    var state_root: ?std.Io.Dir = null;
+    defer if (state_root) |state| state.close(init.io);
     if (trial.project) |path| {
         if (root == null or trial.inputs != null) return error.MissingStage;
         const project = try gpa.create(Export);
         project.* = .{};
-        try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
+        if (trial.state_path) |state_path| {
+            if (!trial.pair) return error.RequiresPair;
+            source_root = try Export.pinProject(init.io, path, root.?, trial.store.?, volume_path);
+            state_root = try Export.pinProject(
+                init.io,
+                state_path,
+                root.?,
+                trial.store.?,
+                volume_path,
+            );
+            const project_dir = source_root.?;
+            const state_dir = state_root.?;
+            var a: [1024]u8 = undefined;
+            var b: [1024]u8 = undefined;
+            const p = a[0..try project_dir.realPath(init.io, &a)];
+            const q = b[0..try state_dir.realPath(init.io, &b)];
+            if (Export.contains(p, q) or Export.contains(q, p)) return error.ProjectOverlap;
+            state_dir.createDir(init.io, "transfer", .fromMode(0o700)) catch |err| {
+                if (err != error.PathAlreadyExists) return err;
+            };
+            // Never resolve the state path again or export the actual source.
+            const transfer = try state_dir.openDir(init.io, "transfer", .{
+                .iterate = true,
+                .follow_symlinks = false,
+            });
+            project.adoptProject(transfer) catch |err| {
+                transfer.close(init.io);
+                return err;
+            };
+            writeback = .{
+                .io = init.io,
+                .project = project_dir,
+                .state = state_dir,
+                .transfer = transfer,
+                .stage = .{ .handle = root.?.nodes[0].fd },
+                .access = &project.access,
+            };
+            trial.writeback = &writeback;
+            trial.grant = &grant;
+        } else try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
         root.?.project = project;
     }
     if (volume_path) |path| {
@@ -328,6 +383,7 @@ fn volumeSession(
     if (try file.readPositionalAll(io, &magic, 1024 + 56) != 2 or
         std.mem.readInt(u16, &magic, .little) != 0xef53) return error.InvalidVolumeDisk;
     const flags = hvf.PROT_READ | hvf.PROT_WRITE;
+    if (trial.writeback) |wb| try wb.bind(stat.inode);
     const mapped = hvf.mmap(null, stat.size, flags, hvf.MAP_SHARED, file.handle, 0);
     if (mapped == hvf.MAP_FAILED) return error.MapDiskFailed;
     const bytes: [*]u8 = @ptrCast(mapped orelse return error.NullDiskMapping);
@@ -393,13 +449,15 @@ fn imageSession(
     defer if (wick_enabled and volumes_enabled) {
         if (feed) |stream| feed_close(stream);
     };
+    server.writeback = trial.writeback;
     if (trial.project) |path| {
         server.project = .{
             .path = path,
             .writable = trial.project_writable,
             .replica = trial.replica,
             .persistent = trial.workspace_disk,
-            .access = &root.project.?.access,
+            .writeback = trial.writeback != null,
+            .access = trial.grant orelse &root.project.?.access,
         };
     }
     server.image_stage = stage;
@@ -416,6 +474,7 @@ fn imageSession(
             .image_stage = stage,
             .project = server.project,
             .workspace = server.workspace,
+            .writeback = server.writeback,
         };
         server.slot = '1';
         server.peer = &peer;
@@ -453,6 +512,9 @@ const Trial = struct {
     watch_budget: ?usize = null,
     workspace_bulk: bool = false,
     workspace_disk: bool = false,
+    state_path: ?[:0]const u8 = null,
+    writeback: ?*@import("wick").Writeback = null,
+    grant: ?*std.atomic.Value(u8) = null,
     follow: bool = false,
     foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,

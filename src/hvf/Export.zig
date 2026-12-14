@@ -184,6 +184,12 @@ pub fn report(self: *const Export, visits: u64) void {
 }
 
 pub fn open(self: *Export, path: [:0]const u8) !void {
+    const dir = try pin(path);
+    errdefer close(dir.handle);
+    try self.adopt(dir.handle);
+}
+
+fn pin(path: [:0]const u8) !std.Io.Dir {
     if (!std.fs.path.isAbsolute(path)) return error.ExpectedAbsoluteExport;
     const fd = c.openat(c.AT.FDCWD, path.ptr, .{
         .DIRECTORY = true,
@@ -191,7 +197,10 @@ pub fn open(self: *Export, path: [:0]const u8) !void {
         .NOFOLLOW = true,
     });
     if (fd < 0) return error.OpenExport;
-    errdefer close(fd);
+    return .{ .handle = fd };
+}
+
+fn adopt(self: *Export, fd: c_int) !void {
     self.paths = try PathPool.init();
     errdefer self.paths.deinit();
     self.nodes = try std.heap.page_allocator.alloc(Node, max_nodes);
@@ -199,7 +208,7 @@ pub fn open(self: *Export, path: [:0]const u8) !void {
     self.nodes[0] = .{ .id = 1, .fd = fd, .directory = true };
 }
 
-fn contains(parent: []const u8, child: []const u8) bool {
+pub fn contains(parent: []const u8, child: []const u8) bool {
     return std.mem.startsWith(u8, child, parent) and
         (parent.len == 1 or child.len == parent.len or child[parent.len] == '/');
 }
@@ -212,11 +221,22 @@ pub fn openProject(
     store: std.Io.Dir,
     disk: ?[]const u8,
 ) !void {
-    try self.open(path);
-    errdefer self.deinit();
+    const dir = try pinProject(io, path, stage, store, disk);
+    errdefer dir.close(io);
+    try self.adoptProject(dir);
+}
+
+pub fn pinProject(
+    io: std.Io,
+    path: [:0]const u8,
+    stage: *Export,
+    store: std.Io.Dir,
+    disk: ?[]const u8,
+) !std.Io.Dir {
+    const dir = try pin(path);
+    errdefer dir.close(io);
     var first: PathPool.Buffer = undefined;
     var second: PathPool.Buffer = undefined;
-    const dir = std.Io.Dir{ .handle = self.nodes[0].fd };
     const actual = first[0..try dir.realPath(io, &first)];
     if (actual.len <= 1) return error.InvalidProject;
     const staging = std.Io.Dir{ .handle = stage.nodes[0].fd };
@@ -228,6 +248,12 @@ pub fn openProject(
         const size = try std.Io.Dir.realPathFileAbsolute(io, file, &second);
         if (contains(actual, second[0..size])) return error.ProjectOverlap;
     }
+    return dir;
+}
+
+// Transfer descriptor ownership only on success.
+pub fn adoptProject(self: *Export, dir: std.Io.Dir) !void {
+    try self.adopt(dir.handle);
     self.nodes[0].id = project_id;
     self.generation = project_id / max_nodes + 1;
 }

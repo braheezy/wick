@@ -135,7 +135,7 @@ pub fn validName(name: []const u8) bool {
     return true;
 }
 
-pub const Source = enum { volume, live, replica, disk };
+pub const Source = enum { volume, live, replica, disk, writeback };
 
 pub const Named = struct {
     name: []const u8,
@@ -165,6 +165,7 @@ pub const Named = struct {
 pub const Project = struct {
     path: []const u8,
     writable: bool,
+    writeback: bool = false,
     replica: bool = false,
     persistent: bool = false,
     access: *std.atomic.Value(u8),
@@ -228,6 +229,10 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
         // Host paths stay out of the guest launch record.
         if (allowed.persistent and (!volumes or !allowed.replica)) return error.UnsupportedMount;
         if (allowed.replica) result.source = if (allowed.persistent) .disk else .replica;
+        if (allowed.writeback) {
+            if (!volumes or !allowed.writable or allowed.replica) return error.UnsupportedMount;
+            result.source = .writeback;
+        }
         result.name = "project";
         result.no_copy = true;
     } else if (!volumes) return error.UnsupportedMount;
@@ -305,4 +310,25 @@ test "project mounts require exact authority and keep host paths out of launch s
     host.Binds = &.{ "/work:/workspace:ro", "cache:/cache" };
     try t.expectError(error.ConflictingMounts, imageMount(host, allowed, true));
     try t.expectEqual(0, access.load(.acquire));
+}
+
+test "writeback requires a separate explicit disk-backed grant and keeps host paths private" {
+    const t = std.testing;
+    var access = std.atomic.Value(u8).init(0);
+    const project = Project{
+        .path = "/work",
+        .writable = true,
+        .writeback = true,
+        .access = &access,
+    };
+    var host = HostConfig{ .NetworkMode = "none", .Binds = &.{"/work:/src"} };
+    try t.expectError(error.UnsupportedMount, imageMount(host, project, false));
+    const selected = (try imageMount(host, project, true)).?;
+    try t.expectEqual(Source.writeback, selected.source);
+    try t.expectEqualStrings("project", selected.name);
+    try t.expect(!selected.read_only);
+    host.Binds = &.{"/work:/src:ro"};
+    try t.expect((try imageMount(host, project, true)).?.read_only);
+    host.Binds = &.{"/work/sub:/src"};
+    try t.expectError(error.NoExport, imageMount(host, project, true));
 }

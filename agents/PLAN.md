@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage C verified for opt-in read-only pair sessions.** [Continuous workspaces](WORKSPACES.md#continuous-workspaces) deliver editor saves to Linux inotify at 4,608 and 100,000 files. The 5 ms p95 target remains open. Storage D is next. Keep writeback disabled until conflict preservation and crash recovery are verified. Preserve command barriers, ordinary live VirtioFS binds and the Compose deferral.
+**Storage D verified at explicit checkpoints.** [Bidirectional workspaces](WORKSPACES.md#bidirectional-checkpoints) merge host and guest edits with both service slots stopped. Running watchers remain on [read-only follow](WORKSPACES.md#continuous-workspaces) or live binds. Storage E is next. Profile discovery, publication, transport and durability separately before changing transports. The 5 ms propagation p95 target remains open. Keep Compose deferred.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"

@@ -8,6 +8,7 @@ pub const Bulk = @import("Bulk.zig");
 pub const Port = @import("binary.zig").Port;
 pub const Session = @import("Session.zig");
 const Server = @This();
+pub const Writeback = @import("Writeback.zig");
 pub const Workspace = @import("Workspace.zig");
 pub const echo = @import("echo.zig");
 const mounts = @import("mount.zig");
@@ -18,6 +19,7 @@ const Detached = @import("Detached.zig");
 const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
 listener: i32,
+writeback: ?*Writeback = null,
 // The primary owns the listener. Only its lifecycle worker touches the
 // sibling record, which borrows the listener, store and shutdown descriptor.
 peer: ?*Server = null,
@@ -292,6 +294,16 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     if (self.peer) |peer| {
         if (self.volume_store.op != .idle and !std.mem.eql(u8, path, "/_ping"))
             return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
+        if (post and std.mem.eql(u8, request.path, "/wick/workspace/sync")) {
+            const wb = self.writeback orelse return error.NoExport;
+            if (self.state == .running or peer.state == .running or
+                self.preparation != null or peer.preparation != null)
+                return respond(fd, "409 Conflict", "{\"message\":\"stop services first\"}");
+            try wb.begin();
+            self.volume_store.op = if (wb.initial) .initialize else .snapshot;
+            self.volume_store.fd = fd;
+            return;
+        }
         const create = post and std.mem.eql(u8, path, "/containers/create");
         const pull = post and std.mem.eql(u8, path, "/images/create");
         if ((create or pull or std.mem.startsWith(u8, path, "/volumes/")) and
@@ -576,6 +588,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             return;
         }
         if (post and std.mem.eql(u8, action, "/start") and self.state == .created) {
+            if (self.detached.project and self.writeback != null and self.writeback.?.initial)
+                return respond(fd, "409 Conflict", "{\"message\":\"sync workspace first\"}");
             const detach = self.staged and self.attached < 0;
             if (self.detached.project and self.project.?.access.load(.acquire) != 0)
                 return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
@@ -1368,6 +1382,8 @@ test {
     _ = @import("replica.zig");
     _ = @import("disk_wire.zig");
     _ = Workspace;
+    _ = Writeback;
+    _ = @import("checkpoint.zig");
     _ = @import("rootfs.zig");
     _ = @import("isolation.zig");
 }

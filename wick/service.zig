@@ -305,6 +305,7 @@ const Pair = struct {
     network: bool,
     mutation: [32]u8 = undefined,
     mutation_len: usize = 0,
+    writeback: bool = false,
     bridge: @import("bridge.zig") = .{},
     fd: i32,
     slots: [2]?Live = .{ null, null },
@@ -331,7 +332,8 @@ const Pair = struct {
             if (self.mutation_len != 0) return error.DuplicateMutation;
             @memcpy(self.mutation[0..n], line);
             self.mutation_len = n;
-            return false;
+            // An import grants the previous snapshot acknowledgement.
+            return awaiting == 'V' and std.mem.eql(u8, line, "1 V W apply\n");
         }
         if (n == 25) {
             const request = try protocol.Request.decode(line);
@@ -360,11 +362,31 @@ const Pair = struct {
         return error.MissingAck;
     }
 
+    fn checkpoint(self: *Pair, frame: []const u8) []const u8 {
+        const reject = "1 V !\n";
+        if (!self.writeback or self.slots[0] != null or self.slots[1] != null) return reject;
+        const apply = std.mem.eql(u8, frame, "1 V W apply\n");
+        const initial = std.mem.eql(u8, frame, "1 V W init\n");
+        if (!apply and !initial and !std.mem.eql(u8, frame, "1 V W scan\n")) return reject;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        @import("writeback_guest.zig").run(io, apply, initial) catch |err| switch (err) {
+            error.CaseCollision => return "1 V C\n",
+            else => return reject,
+        };
+        return "1 V +\n";
+    }
+
     fn cycle(self: *Pair) !bool {
         if (self.mutation_len != 0) {
-            const ok = try @import("volume_guest.zig").change(self.mutation[0..self.mutation_len]);
+            const frame = self.mutation[0..self.mutation_len];
+            const reply: []const u8 = if (std.mem.startsWith(u8, frame, "1 V W "))
+                self.checkpoint(frame)
+            else if (try @import("volume_guest.zig").change(frame))
+                "1 V +\n"
+            else
+                "1 V !\n";
             self.mutation_len = 0;
-            try self.send('V', if (ok) "1 V +\n" else "1 V !\n");
+            try self.send('V', reply);
             return self.done;
         }
         var polls: [20]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
@@ -400,6 +422,15 @@ const Pair = struct {
             live.deinit();
             slot.* = null;
             try @import("cgroup.zig").cleanup(id == '2');
+            // Persist even unexported changes before acknowledging stop.
+            if (self.writeback) {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                const disk = try std.Io.Dir.openDirAbsolute(io, "/image/cache", .{
+                    .iterate = true,
+                });
+                defer disk.close(io);
+                if (linux.syncfs(disk.handle) != 0) return error.CheckpointSync;
+            }
             var buf: [32]u8 = undefined;
             try self.send(id, try std.fmt.bufPrint(&buf, "1 X {c} {d}\n", .{ id, code }));
         }
@@ -407,9 +438,14 @@ const Pair = struct {
     }
 };
 
-pub fn servePair(fd: i32, volumes: bool, network: bool) !void {
+pub fn servePair(fd: i32, volumes: bool, network: bool, writeback: bool) !void {
     try @import("cgroup.zig").init();
-    var pair = Pair{ .fd = fd, .volumes = volumes, .network = network };
+    var pair = Pair{
+        .fd = fd,
+        .volumes = volumes,
+        .network = network,
+        .writeback = writeback,
+    };
     defer if (pair.bridge.fd >= 0) close(pair.bridge.fd);
     defer for (&pair.slots) |*slot| {
         if (slot.*) |*live| live.deinit();

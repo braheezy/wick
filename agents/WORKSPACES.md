@@ -4,7 +4,8 @@
 
 Wick offers disposable tmpfs and [persistent ext4](#persistent-disk-workspaces)
 replicas. Both are explicit, read-only and host-authoritative. See
-[continuous workspaces](#continuous-workspaces) for running watchers.
+[continuous workspaces](#continuous-workspaces) for running watchers and
+[bidirectional checkpoints](#bidirectional-checkpoints) for opt-in writeback.
 For tmpfs start with an
 empty stage, an image store and a separate disposable source directory.
 
@@ -486,6 +487,121 @@ sibling progress and observed repair. Unit tests inject dropped history
 and queue overflow. The 5 ms p95 goal remains open. Profile notification
 delay, full manifest hashing and publication, and ext4 commit separately.
 
+## Bidirectional checkpoints
+
+Storage D is a separate opt-in mode for bounded content trees. For
+immediate visibility in both directions keep using writable VirtioFS
+binds. For running read-only watchers use `workspace-follow`.
+
+### Run and recover
+
+Start with the [disk probe setup](#run-the-disk-probes). Keep a dedicated
+disk, project and private state directory together across boots. State
+must be owned by the current user, inaccessible to group and others, on
+the project filesystem and outside the project, stage and store. Wick
+locks the project and state directories and checks the stored identity
+against the host device, directory inodes and disk inode. Use a fresh
+stage for each VM. Never discard state or swap disks to resolve a conflict.
+
+```sh
+mkdir -m 700 "$work/state"
+cp "$work/seed.ext4" "$work/writeback.ext4"
+echo initial >"$work/src/input"
+zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Dwick-volumes=true -Doptimize=ReleaseSafe -- zig-out/kernel/Image pair \
+  "volumes=$work/writeback.ext4" "workspace-state=$work/state" \
+  "workspace-rw=$work/src" "store=$work/store"
+```
+
+In another terminal set `work` to the same absolute directory and export
+the printed `DOCKER_HOST`. Checkpoint once before the first project mount.
+Stop both services before every sync. Wait for HTTP 200 each time.
+
+```sh
+wick_checkpoint() {
+  curl --fail-with-body --unix-socket "${DOCKER_HOST#unix://}" \
+    -X POST http://localhost/wick/workspace/sync
+}
+wick_checkpoint
+docker pull alpine
+docker run -d --name dev -v "$work/src:/src" -w /src alpine sleep 120
+docker exec dev sh -ec 'cat input && echo edited >output'
+docker stop -t 0 dev
+docker rm dev
+wick_checkpoint
+cat "$work/src/output"
+```
+
+Only an explicit checkpoint propagates changes. Starts, execs, stops
+and VM shutdown never merge a project. A successful stop in this mode
+flushes ext4 before reporting exit. A crash during a running application
+can still lose its unsynced writes.
+
+- A checkpoint compares the last acknowledged base, actual host tree and
+  actual guest tree. Identical results converge. A single changed side
+  wins, including deletion. Rename is delete plus create. Divergence on
+  any path rejects the entire plan before publication. HTTP 409 reports
+  an error, a path when available and any undo archive. Inspect the guest
+  with the same bind, save both versions outside the project, reconcile
+  them to matching contents or restore one to base, stop and retry.
+- For an interrupted checkpoint reconnect to the same disk and state,
+  then repeat the POST before editing. A host-verified `pending` snapshot
+  identical to the guest completes a lost acknowledgement. Otherwise
+  Wick compares the actual endpoints again using the previous base.
+  A leftover `plan` never authorizes replay. A racing edit or I/O error
+  during publication can leave a partially updated host tree.
+- Each checkpoint that displaces host files retains an `undo-*` directory
+  under state. The response identifies it. Inspect these directories even
+  if the client disconnected. `paths` maps zero-based numbers to original
+  paths, `before` contains the prior host snapshot and numbered entries
+  hold displaced inodes. On a failed exchange a numbered entry can still
+  contain staged bytes. Inspect before restoring. Keep writers quiescent
+  during sync. A late write to an old descriptor can land in the archive
+  after success. Archives contain source data and accumulate until
+  manually retired.
+
+### Protocol and bounds
+
+The private pair handshake `1 SYNC` enables checkpoints on the existing
+volume channel. `1 V W init` or `1 V W scan` exports a guest snapshot.
+`1 V W apply` acknowledges the export and requests installation when the
+guest differs. `1 V +` reports success, `1 V C` a case collision and
+`1 V !` another guest failure. All lines end in LF. The [agent](../wick/writeback_guest.zig)
+builds a fresh ext4 tree, syncs it, exchanges directories atomically and
+syncs again. Only the private transfer directory is writable through
+VirtioFS during export. Neither state nor the real host project is mounted
+in Linux. The [host](../wick/Writeback.zig) uses confined opens, exclusive
+creates and atomic exchanges, checks displaced contents and verifies the
+whole result before advancing the journal.
+
+[WB01](../wick/checkpoint.zig) carries complete checksummed snapshots.
+Each tree allows 4,704 entries, 16 levels, 255 relative path bytes,
+4 MiB per file and 16 MiB total file contents. Names are printable ASCII
+without colons. Case aliases, links and special files are rejected.
+Resolve file/directory type changes with separate deletion and creation
+checkpoints. Content and directory membership synchronize. Ownership,
+timestamps, executable bits, ACLs and extended attributes do not. New
+and replaced host files use private permissions. Budget for full
+snapshots, two guest trees and retained host archives. This mode does
+not inherit the 100,000-file read-only capacity.
+
+### Verification
+
+```sh
+zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Dwick-volumes=true -Doptimize=ReleaseSafe -- zig-out/kernel/Image \
+  --workspace-writeback "$work/seed.ext4"
+```
+
+The [four-boot probe](../wick/writeback_test.py) uses Docker and Alpine
+on ARM64 Linux. It verified independent edits, nested creation/removal,
+edit/edit, delete/edit, rename/edit, case collisions and explicit conflict
+resolution. It killed the VM process after a stopped service's unexported
+edit and again after host publication before acknowledgement. Both
+recovered on reboot. Pure tests cover malformed snapshots, the merge
+matrix, racing saves, held descriptors, corrupt bases and lost replies.
+Physical power loss remains untested.
+
 ## Original Python-coordinated experiment
 
 Keep Docker bind mounts live on VirtioFS. Offer a separate synchronized
@@ -684,8 +800,6 @@ the barrier, idle CPU and initial scan time. Target warm medians within
 - Preserve the continuous inotify and idle checks above. Measure
   transfer time separately before replacing staging with shared
   memory. Keep the same apply and acknowledgement protocol across transports.
-- Treat writeback as a separate opt-in mode. Require a durable common base,
-  explicit conflict reporting, preservation of both versions, safe host
-  publication under racing writers and recovery after crashes at either
-  endpoint. Test delete/edit, rename/edit and case collisions. Until then
-  use live binds for writable sources. No CRDT dependency is proposed.
+- Preserve the [writeback tests](#bidirectional-checkpoints) when changing
+  transport. Keep automatic live writeback disabled. It requires a way to
+  coordinate running writers and handle open descriptors across replacement.

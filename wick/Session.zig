@@ -238,6 +238,7 @@ fn process(self: *Session) !usize {
                         return error.UnexpectedVolumeReply;
                     const target = if (catalog.second) peer else server;
                     try catalog.reply(target, line[4..]);
+                    if (catalog.op == .apply) return catalog.command(&self.response);
                     if (self.volume_pending) {
                         self.volume_pending = false;
                         const stopping = server.stopping and server.state != .running and peer.state != .running;
@@ -247,7 +248,8 @@ fn process(self: *Session) !usize {
                     }
                 }
                 if (catalog.op == .scan) return catalog.command(&self.response);
-                @memcpy(self.response[0..7], "1 PAIR\n");
+                const mode = if (server.writeback != null) "1 SYNC\n" else "1 PAIR\n";
+                @memcpy(self.response[0..7], mode);
                 return 7;
             }
             const slot = try @import("protocol.zig").slotIndex(line[4]);
@@ -280,6 +282,10 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.count = 0;
     const bytes = self.response[0..try self.result];
     if (self.server.peer != null) {
+        if (std.mem.startsWith(u8, bytes, "1 V W ")) {
+            self.phase = .running;
+            return bytes;
+        }
         if (std.mem.startsWith(u8, bytes, "1 V ")) {
             self.phase = .volume;
             return bytes;
@@ -374,7 +380,9 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
         .volume => if (!std.mem.startsWith(u8, line, "1 V ")) return error.BadGuestFrame,
         .opening => if (!std.mem.eql(u8, line, "1 HELLO")) return error.ExpectedHello,
         .running => if (self.overlap == null) frames: {
-            if (self.server.peer != null and self.server.volumes and (std.mem.eql(u8, line, "1 V +") or std.mem.eql(u8, line, "1 V !"))) break :frames;
+            if (self.server.peer != null and self.server.volumes and
+                (std.mem.eql(u8, line, "1 V +") or std.mem.eql(u8, line, "1 V !") or
+                    std.mem.eql(u8, line, "1 V C"))) break :frames;
             if (self.memory == .ready and std.mem.eql(u8, line, "1 IDLE")) {
                 self.memory = .idle;
                 return 0;
