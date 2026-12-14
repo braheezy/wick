@@ -166,7 +166,7 @@ pub const Store = struct {
     };
 
     pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
-        return self.stageMounted(dir, name, cmd, null, .{}, "");
+        return self.stageMounted(dir, name, cmd, null, .{}, "", false);
     }
 
     pub fn stageMounted(
@@ -177,6 +177,7 @@ pub const Store = struct {
         volume: ?@import("mount.zig").Named,
         limits: launch.Limits,
         cwd: Str,
+        second: bool,
     ) !void {
         var parts = std.mem.splitScalar(u8, name, ':');
         const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
@@ -198,7 +199,7 @@ pub const Store = struct {
         const n = try manifest_file.readPositionalAll(self.io, bytes, 0);
         if (n > metadata_max or !eq(&hash(bytes[0..n]), &digest)) return error.CorruptCache;
         const manifest = try parse(Manifest, arena, bytes[0..n]);
-        var output = try dir.createFileAtomic(self.io, launch.path, .{
+        var output = try dir.createFileAtomic(self.io, if (second) launch.second_path else launch.path, .{
             .replace = false,
             .permissions = .fromMode(0o600),
         });

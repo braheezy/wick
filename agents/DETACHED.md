@@ -67,7 +67,7 @@ Use the `wick-cli` command above with these test modes in place of
 
 ## Ownership and limits
 
-One container occupies the session at a time. The default probe retains
+In `serve`, one container occupies the session at a time. The default probe retains
 its two-start limit, 120-second alarm and 15-second listener timeout.
 `serve` waits indefinitely for clients and removes the probe lifetime
 budgets. Accepted clients still have a 15-second read inactivity timeout.
@@ -258,3 +258,59 @@ After layer extraction, the launcher mounts a private 64 KiB tmpfs at
 /dev with execution and setuid disabled. It creates null, zero, random
 and urandom only. The image root and project mounts retain NODEV. The
 offline policy check exercises null and zero in the service and exec child.
+
+## Two detached services
+
+Use the opt-in `pair` session for two simultaneous image workloads on one
+Docker socket in one ARM64 VM. The normal `serve` session still handles
+foreground commands, published ports and persistent volumes. Pair mode
+accepts detached starts only. Each service has a private network namespace.
+They cannot reach each other yet. Use trusted images and disposable data.
+
+Run the live Alpine test or start a manual session with a separate private
+store and an optional [project grant](PROJECTS.md).
+
+```sh
+work=$(mktemp -d /private/tmp/wick-pair.XXXXXXXX)
+mkdir "$work/stage" "$work/store" "$work/project"
+zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Doptimize=ReleaseSafe -- zig-out/kernel/Image --pair
+zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+  -Doptimize=ReleaseSafe -- zig-out/kernel/Image pair \
+  "project-ro=$work/project" "store=$work/store"
+```
+
+Export the printed DOCKER_HOST in a second terminal.
+
+```sh
+docker run -d --name alpha --pids-limit 8 alpine sleep 300
+docker run -d --name beta --pids-limit 6 alpine sleep 300
+docker ps
+docker exec alpha sh -c 'echo alpha >/tmp/name'
+docker exec beta test ! -e /tmp/name
+docker stop -t 0 beta
+docker rm beta
+docker exec alpha cat /tmp/name
+```
+
+- Created and exited containers hold their slots until removal. Duplicate
+  names and a third create return HTTP 409. Only one live service can hold
+  the project grant. Read-only and writable grants remain host-enforced.
+- Each slot has its own atomic launch record, exec sequence, private tmpfs
+  root, process namespace, cgroup directory and retained client descriptors.
+  The listener and image store belong to the primary session. One lifecycle
+  worker serializes Docker requests while both services run in the guest.
+- Wick v1 replies to HELLO with PAIR. PID 1 polls the console and both
+  services in a single loop. The VM owner sends DET, exec and stop in
+  order per slot. The console digits 1 and 2 identify slots. Random Docker
+  IDs identify container generations. The guest reaps the service and exec
+  launcher and removes the cgroup before reporting exit. It waits for ACK
+  while consuming any crossing commands. The host retires pending controls
+  for that slot before issuing ACK. STOP can acknowledge the final exit.
+- Shutdown gives live services a short grace period, drains final exec
+  inspections and releases the guest before closing the socket and stage.
+  Losing the VM terminates the pair session. No active job is replayed.
+- The live test checks isolated logs, working directories and files,
+  independent PID enforcement, concurrent exec, a failed executable,
+  repeated slot reuse, stale IDs, host edits and shutdown with two active
+  execs. The harness verifies one boot and no leftover socket or staged files.

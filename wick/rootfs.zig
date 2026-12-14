@@ -176,8 +176,8 @@ fn devices(io: Io, root: Io.Dir) !void {
     }
 }
 
-pub fn run(io: Io, nat: bool) !noreturn {
-    const file = try Io.Dir.cwd().openFile(io, "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
+pub fn run(io: Io, nat: bool, second: bool) !noreturn {
+    const file = try Io.Dir.cwd().openFile(io, if (second) "/image/src/" ++ launch.second_path else "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
     const flags = linux.MS.NODEV | linux.MS.NOSUID;
     if (linux.mount("tmpfs", "/mnt", "tmpfs", flags, @intFromPtr("size=72m,nr_inodes=32768,mode=0755")) != 0)
         return error.MountFailed;
@@ -191,7 +191,7 @@ pub fn run(io: Io, nat: bool) !noreturn {
     const a = fixed.allocator();
     const settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
     if (settings.layers > 32) return error.TooManyLayers;
-    const group = try @import("cgroup.zig").prepare(settings.limits);
+    const group = try @import("cgroup.zig").prepare(settings.limits, second);
     const tree = if (settings.volume) |volume|
         try @import("volume_guest.zig").prepare(io, volume)
     else
@@ -238,10 +238,10 @@ test "reject traversal and whiteouts targeting parent directories" {
 
 // Read only the original image settings. The exec child shares the live
 // tmpfs mount and must never extract layers or change its parent's root.
-pub fn execExisting(io: Io, run_id: u8, serial: u8) !noreturn {
+pub fn execExisting(io: Io, run_id: u8, serial: u8, second: bool) !noreturn {
     const protocol = @import("protocol.zig");
     const dir = try Io.Dir.cwd().openDir(io, "/image/src", .{});
-    const file = try dir.openFile(io, launch.path, .{ .follow_symlinks = false });
+    const file = try dir.openFile(io, if (second) launch.second_path else launch.path, .{ .follow_symlinks = false });
     var offset: u64 = launch.magic.len;
     const data = try record(io, file, &offset, launch.settings_max);
     file.close(io);

@@ -1,12 +1,13 @@
 // Linux 6.12.121 Documentation/admin-guide/cgroup-v2.rst, "Organizing
-// Processes", "Controlling Controllers", CPU, Memory and PID. The serial
-// image probe has one live workload. PID 1 owns the mount and reuses the
-// directory name only after reaping the service and its exec launcher.
+// Processes", "Controlling Controllers", CPU, Memory and PID. PID 1 owns
+// the mount. Each slot keeps its own directory until the service and its
+// exec launcher have been reaped.
 const std = @import("std");
 const linux = std.os.linux;
 const Limits = @import("Limits.zig");
 const root = "/wick-cgroup";
-const group = root ++ "/work";
+const first_group = root ++ "/work";
+const second_group = root ++ "/work-2";
 const control = root ++ "/cgroup.subtree_control";
 
 pub fn init() !void {
@@ -36,7 +37,11 @@ fn set(path: [*:0]const u8, comptime fmt: []const u8, args: anytype) !void {
 
 // Open the membership file before chroot. Charge the workload after
 // staging so that tar buffers do not consume the application budget.
-pub fn prepare(limits: Limits) !?i32 {
+pub fn prepare(limits: Limits, second: bool) !?i32 {
+    return if (second) prepareAt(second_group, limits) else prepareAt(first_group, limits);
+}
+
+fn prepareAt(comptime group: [:0]const u8, limits: Limits) !?i32 {
     try limits.validate();
     if (!limits.enabled()) return null;
     if (limits.pids != null) try set(control, "+pids", .{});
@@ -58,7 +63,8 @@ pub fn join(fd: i32) !void {
     if (linux.write(fd, "0", 1) != 1) return error.CgroupJoin;
 }
 
-pub fn cleanup() !void {
+pub fn cleanup(second: bool) !void {
+    const group = if (second) second_group else first_group;
     const result = linux.unlinkat(linux.AT.FDCWD, group, linux.AT.REMOVEDIR);
     if (result != 0 and linux.errno(result) != .NOENT) return error.CgroupBusy;
 }
@@ -66,7 +72,8 @@ pub fn cleanup() !void {
 // Linux 6.12.121 include/uapi/linux/sched.h, struct clone_args version 2.
 // Migration via cgroup.procs can exceed pids.max. Fork directly into the
 // service group so the kernel accounts the child before it starts.
-pub fn forkExec() !i32 {
+pub fn forkExec(second: bool) !i32 {
+    const group = if (second) second_group else first_group;
     const flags = linux.O{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
     const raw = linux.openat(linux.AT.FDCWD, group, flags, 0);
     if (linux.errno(raw) == .NOENT) {

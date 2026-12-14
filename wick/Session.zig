@@ -30,10 +30,10 @@ cancel: i32 = -1,
 // accepts Docker requests. Only the owner touches detached and signal_frame.
 notify: [2]i32 = .{ -1, -1 },
 detached: bool = false,
-exec_request: std.atomic.Value(u8) = .init(0),
-stop_request: std.atomic.Value(u8) = .init(0),
 failed: std.atomic.Value(bool) = .init(false),
-signal_frame: [16]u8 = undefined,
+signal_frame: [32]u8 = undefined,
+commands: [2]Commands = @splat(.{}),
+pair_done: std.atomic.Value(bool) = .init(false),
 submit: std.Io.Event = .unset,
 ready: std.Io.Event = .unset,
 closing: std.atomic.Value(bool) = .init(false),
@@ -98,15 +98,14 @@ fn work(self: *Session) void {
         self.submit.reset();
         if (self.closing.load(.acquire)) return;
         // Retire unsent control requests before accepting a new generation.
-        if (self.notify[0] >= 0 and self.count == 1 and self.lengths[0] >= 3 and
+        if (self.server.peer == null and self.notify[0] >= 0 and self.count == 1 and self.lengths[0] >= 3 and
             self.frames[0][2] == 'X')
         {
-            self.stop_request.store(0, .release);
-            self.exec_request.store(0, .release);
+            self.commands[0].retire();
         }
         self.result = self.process();
-        const listen = self.notify[0] >= 0 and self.server.detached.enabled and
-            self.server.state == .running;
+        const listen = self.server.peer != null or (self.notify[0] >= 0 and
+            self.server.detached.enabled and self.server.state == .running);
         self.ready.set(self.io);
         self.wake(self.context);
         if (listen) self.waitDetached() catch {
@@ -144,20 +143,15 @@ fn waitDetached(self: *Session) !void {
         if (fds[3].revents != 0) {
             server.stopping = true;
         } else try server.acceptRequest();
-        if (server.stopping and server.detached.stop_fd < 0) {
-            // Give the service a short TERM grace period before guest KILL.
-            server.detached.grace = 1;
+        var pending = try self.commands[0].publish(server, server.stopping, self.io);
+        if (server.peer) |peer| {
+            if (try self.commands[1].publish(peer, server.stopping, self.io)) pending = true;
+            if (server.stopping and server.state != .running and peer.state != .running) {
+                self.pair_done.store(true, .release);
+                pending = true;
+            }
         }
-        if (server.execution.pending) {
-            server.execution.pending = false;
-            self.exec_request.store(server.execution.serial, .release);
-            self.wake(self.context);
-        }
-        if (server.detached.grace) |seconds| {
-            server.detached.grace = null;
-            self.stop_request.store(seconds + 1, .release);
-            self.wake(self.context);
-        }
+        if (pending) self.wake(self.context);
     }
 }
 
@@ -166,18 +160,17 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
     if (self.failed.load(.acquire)) return error.DetachedWorkerFailed;
     if (!writable) return null;
     if (!self.detached or self.phase != .running) return self.poll();
-    if (self.exec_request.load(.acquire) != 0) {
-        const serial = self.exec_request.swap(0, .acquire);
-        if (serial != 0) return try std.fmt.bufPrint(
-            &self.signal_frame,
-            "1 J {c} {x:0>2}\n",
-            .{ self.number, serial },
-        );
+    if (self.server.peer != null) {
+        if (self.pair_done.load(.acquire)) {
+            self.phase = .done;
+            return "1 STOP\n";
+        }
+        for (&self.commands, "12") |*commands, id| {
+            if (try commands.take(id, &self.signal_frame)) |bytes| return bytes;
+        }
+        return null;
     }
-    if (self.stop_request.load(.acquire) == 0) return null;
-    const encoded = self.stop_request.swap(0, .acquire);
-    if (encoded == 0) return null;
-    return try std.fmt.bufPrint(&self.signal_frame, "1 K {c} {d}\n", .{ self.number, encoded - 1 });
+    return self.commands[0].take(self.number, &self.signal_frame);
 }
 
 fn process(self: *Session) !usize {
@@ -205,7 +198,26 @@ fn process(self: *Session) !usize {
     for (0..self.count) |index| {
         const line = self.frames[index][0..self.lengths[index]];
         if (self.overlap) |*jobs| return jobs.step(self.io, self.server, line, &self.response);
-        const size = try Server.exchange(self.server, line, &self.response);
+        var server = self.server;
+        if (server.peer) |peer| {
+            if (std.mem.eql(u8, line, "1 HELLO")) {
+                @memcpy(self.response[0..7], "1 PAIR\n");
+                return 7;
+            }
+            const slot = try @import("protocol.zig").slotIndex(line[4]);
+            if (slot == 1) server = peer;
+            if (line[2] == 'X') {
+                self.commands[slot].retire();
+            }
+        }
+        const size = try Server.exchange(server, line, &self.response);
+        if (self.server.peer) |peer| {
+            if (self.server.stopping and self.server.state != .running and peer.state != .running) {
+                self.server.drainExec();
+                @memcpy(self.response[0..7], "1 STOP\n");
+                return 7;
+            }
+        }
         if (size != 0) {
             if (index + 1 != self.count) return error.EarlyResponse;
             return size;
@@ -219,6 +231,11 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.ready.reset();
     self.count = 0;
     const bytes = self.response[0..try self.result];
+    if (self.server.peer != null) {
+        self.detached = true;
+        self.phase = if (std.mem.eql(u8, bytes, "1 STOP\n")) .done else .running;
+        return bytes;
+    }
     if (self.build) |build| {
         if (build.stream) |stream| stream.receiver.used = 0;
         self.phase = if (std.mem.eql(u8, bytes, "1 STOP\n")) .done else .running;
@@ -315,7 +332,10 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
                 return 0;
             }
             if (line.len < 7 or !std.mem.startsWith(u8, line, "1 ") or
-                line[3] != ' ' or line[4] != self.number or line[5] != ' ') return error.BadGuestFrame;
+                line[3] != ' ' or line[5] != ' ') return error.BadGuestFrame;
+            if (self.server.peer != null) {
+                _ = try @import("protocol.zig").slotIndex(line[4]);
+            } else if (line[4] != self.number) return error.BadGuestFrame;
             switch (line[2]) {
                 'X', 'O', 'E' => {},
                 'x', 'o', 'e' => if (!self.detached) return error.BadGuestFrame,
@@ -338,7 +358,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
     }
     if (self.detached) {
         if (c.send(self.notify[1], "!", 1, c.MSG_DONTWAIT) != 1) return error.NotifyFailed;
-        if (!stream) self.detached = false;
+        if (!stream and self.server.peer == null) self.detached = false;
     }
     self.phase = .pending;
     self.submit.set(self.io);
@@ -825,8 +845,125 @@ test "detached stop survives backpressure and is delivered once to the current r
         .notify = .{ 0, -1 },
     };
     try std.testing.expectError(error.BadGuestFrame, exchange(&session, "1 O 1 ab", &.{}));
-    session.stop_request.store(4, .release);
+    session.commands[0].stop.store(4, .release);
     try std.testing.expect(try session.pollControl(false) == null);
     try std.testing.expectEqualStrings("1 K 2 3\n", (try session.pollControl(true)).?);
     try std.testing.expect(try session.pollControl(true) == null);
+}
+
+// Bounded single-producer mailboxes. Snapshot later operations first so
+// acquiring them also observes the preceding start for the same slot.
+const Commands = struct {
+    start: std.atomic.Value(u64) = .init(0),
+    exec: std.atomic.Value(u8) = .init(0),
+    stop: std.atomic.Value(u8) = .init(0),
+
+    fn publish(self: *Commands, record: *Server, stopping: bool, io: std.Io) !bool {
+        if (record.state != .running) return false;
+        var pending = false;
+        if (record.start_pending) {
+            record.start_pending = false;
+            const ns = std.Io.Clock.real.now(io).nanoseconds;
+            self.start.store(std.math.cast(u63, ns) orelse return error.InvalidHostTime, .release);
+            pending = true;
+        }
+        if (record.execution.pending) {
+            record.execution.pending = false;
+            self.exec.store(record.execution.serial, .release);
+            pending = true;
+        }
+        if (stopping and record.detached.stop_fd < 0) record.detached.grace = 1;
+        if (record.detached.grace) |seconds| {
+            record.detached.grace = null;
+            self.stop.store(seconds + 1, .release);
+            pending = true;
+        }
+        return pending;
+    }
+
+    fn retire(self: *Commands) void {
+        self.exec.store(0, .release);
+        self.stop.store(0, .release);
+    }
+
+    fn take(self: *Commands, id: u8, output: *[32]u8) !?[]const u8 {
+        const stopping = self.stop.load(.acquire) != 0;
+        const executing = self.exec.load(.acquire) != 0;
+        if (self.start.load(.acquire) != 0) {
+            const ns = self.start.swap(0, .acquire);
+            const request = Request{ .mode = .DET, .id = id, .unix_ns = @intCast(ns) };
+            return output[0..try request.encode(output)];
+        }
+        if (executing) {
+            const serial = self.exec.swap(0, .acquire);
+            if (serial != 0) return try std.fmt.bufPrint(output, "1 J {c} {x:0>2}\n", .{ id, serial });
+        }
+        if (stopping) {
+            const seconds = self.stop.swap(0, .acquire);
+            if (seconds != 0) return try std.fmt.bufPrint(output, "1 K {c} {d}\n", .{ id, seconds - 1 });
+        }
+        return null;
+    }
+};
+
+test "pair commands preserve start before exec and stop across backpressure" {
+    const t = std.testing;
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var peer = Server{ .listener = -1, .slot = '2', .state = .running, .start_pending = true };
+    var primary = Server{ .listener = -1, .slot = '1', .peer = &peer, .state = .running };
+    var session = Session{
+        .io = t.io,
+        .server = &primary,
+        .context = &primary,
+        .wake = Wake.notify,
+        .phase = .running,
+        .detached = true,
+        .notify = .{ 0, -1 },
+    };
+    peer.execution.pending = true;
+    peer.execution.serial = 7;
+    peer.detached.grace = 0;
+    try t.expect(try session.commands[1].publish(&peer, false, t.io));
+    try t.expect(!try session.commands[1].publish(&peer, false, t.io));
+    try t.expect(try session.pollControl(false) == null);
+    const launch = try Request.decode((try session.pollControl(true)).?);
+    try t.expect(launch.mode == .DET and launch.id == '2' and launch.unix_ns != null);
+    try t.expectEqualStrings("1 J 2 07\n", (try session.pollControl(true)).?);
+    try t.expectEqualStrings("1 K 2 0\n", (try session.pollControl(true)).?);
+    try t.expect(try session.pollControl(true) == null);
+    try t.expectError(error.UnknownService, exchange(&session, "1 X 0 0", &.{}));
+    try t.expectError(error.UnknownService, exchange(&session, "1 o 3 01 fa", &.{}));
+    try t.expect(session.phase == .running and session.count == 0);
+}
+
+test "pair exit acknowledges only the exiting slot and retires its unsent controls" {
+    const t = std.testing;
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var peer = Server{ .listener = -1, .slot = '2', .state = .running, .number = '2' };
+    peer.detached.enabled = true;
+    var primary = Server{ .listener = -1, .slot = '1', .peer = &peer, .state = .running, .number = '1' };
+    var session = Session{
+        .io = t.io,
+        .server = &primary,
+        .context = &primary,
+        .wake = Wake.notify,
+        .count = 1,
+    };
+    session.commands[0].stop.store(1, .release);
+    session.commands[1].exec.store(5, .release);
+    session.commands[1].stop.store(2, .release);
+    const line = "1 X 2 17";
+    @memcpy(session.frames[0][0..line.len], line);
+    session.lengths[0] = line.len;
+    const size = try session.process();
+    try t.expectEqualStrings("1 A 2\n", session.response[0..size]);
+    try t.expect(peer.state == .exited and peer.exit_code == 17);
+    try t.expect(primary.state == .running);
+    try t.expect(try session.commands[1].take('2', &session.signal_frame) == null);
+    try t.expectEqualStrings("1 K 1 0\n", (try session.commands[0].take('1', &session.signal_frame)).?);
+    try t.expectError(error.BadGuestFrame, session.process());
 }

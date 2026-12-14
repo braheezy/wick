@@ -81,7 +81,7 @@ pub fn matches(self: *const Detached, path: []const u8) ?[]const u8 {
     return rest[self.name_len..];
 }
 
-// Engine v1.52 ContainerList. Only the active generation can be listed.
+// Engine v1.52 ContainerList. Emit a single snapshot of all occupied slots.
 pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const u8) !void {
     var all = false;
     if (std.mem.indexOfScalar(u8, path, '?')) |at| {
@@ -89,15 +89,27 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
         if (!std.mem.eql(u8, query, "all=1")) return error.UnsupportedListFilter;
         all = true;
     }
-    if (server.state == .empty or (!all and server.state != .running))
-        return Server.respond(fd, "200 OK", "[]");
+    var bytes: [4096]u8 = undefined;
+    var result = std.Io.Writer.fixed(&bytes);
+    try result.writeByte('[');
+    if (server.state != .empty and (all or server.state == .running))
+        try self.writeEntry(server, &result);
+    if (server.peer) |peer| {
+        if (peer.state != .empty and (all or peer.state == .running)) {
+            if (result.buffered().len > 1) try result.writeByte(',');
+            try peer.detached.writeEntry(peer, &result);
+        }
+    }
+    try result.writeByte(']');
+    try Server.respond(fd, "200 OK", result.buffered());
+}
+
+fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.Writer) !void {
     const id: []const u8 = &server.identity;
     var full: [65]u8 = undefined;
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
-    var buffer: [2048]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buffer);
     var status: [32]u8 = undefined;
-    try std.json.Stringify.value(.{.{
+    try std.json.Stringify.value(.{
         .Id = id,
         .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
         .Image = self.image[0..self.image_len],
@@ -113,8 +125,7 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
             .created => "Created",
             .empty => unreachable,
         },
-    }}, .{}, &writer);
-    try Server.respond(fd, "200 OK", writer.buffered());
+    }, .{}, writer);
 }
 
 fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {

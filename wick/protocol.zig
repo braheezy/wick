@@ -236,3 +236,10 @@ pub const ExecConfig = struct {
         }
     }
 };
+
+pub fn slotIndex(id: u8) !usize {
+    return switch (id) {
+        '1', '2' => id - '1',
+        else => error.UnknownService,
+    };
+}

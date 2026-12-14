@@ -62,7 +62,7 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     try Server.respond(fd, "201 Created", result);
 }
 
-fn lookup(self: *const Exec, run: *const [64]u8, rest: []const u8) ?u64 {
+pub fn lookup(self: *const Exec, run: *const [64]u8, rest: []const u8) ?u64 {
     if (rest.len < 64) return null;
     const number = std.fmt.parseInt(u64, rest[48..64], 16) catch return null;
     if (number == 0 or number > self.sequence or self.sequence - number >= self.codes.len) {

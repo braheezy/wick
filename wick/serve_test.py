@@ -1,4 +1,5 @@
 """Long-lived named-socket sessions. Each case owns one disposable VM."""
+from contextlib import contextmanager
 from pathlib import Path
 import http.client
 import json
@@ -29,6 +30,9 @@ def run(vm, docker, env, stage, mode):
                 if response.status != status:
                     raise RuntimeError((route, status, response.status, payload))
                 return payload
+
+    if mode == "--pair":
+        return pair(cli, request, docker, env, Path(env["HOME"]) / "project")
 
     if mode == "--serve-idle":
         cli("ps")
@@ -108,3 +112,93 @@ def run(vm, docker, env, stage, mode):
                 raise RuntimeError(("exec termination", child.returncode, child.communicate()))
         finally:
             child.kill()
+
+
+def pair(cli, request, docker, env, work):
+    def start(name, *options):
+        return cli("run", "-d", "--name", name, *options, "alpine", "sh", "-ec",
+                   f"echo {name} >/tmp/name; echo {name}; exec sleep 90").decode().strip()
+
+    @contextmanager
+    def busy(name):
+        cmd = [docker, "exec", name, "sh", "-ec", "cat /tmp/name; exec sleep 60"]
+        child = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if not select.select([child.stdout], [], [], 5)[0] or child.stdout.readline() != f"{name}\n".encode():
+            child.kill()
+            raise RuntimeError(("exec never started", name, child.communicate()))
+        try:
+            yield child
+        finally:
+            child.kill()
+            child.communicate(timeout=5)
+
+    def stopped(child):
+        if child.wait(timeout=6) not in (125, 137):
+            raise RuntimeError(("exec termination", child.returncode, child.communicate()))
+
+    source = work / "source"
+    source.write_text("before")
+    a = start("alpha", "--pids-limit=8", "--memory=32m", "-v", f"{work}:/src:ro")
+    request("POST", "/v1.52/containers/create?name=alpha", 409, {"Image": "alpine"})
+    cli("run", "-d", "--name", "limited", "--pids-limit=1", "alpine", "sleep", "60")
+    denied = subprocess.run([docker, "exec", "limited", "true"], env=env, capture_output=True, timeout=5)
+    if denied.returncode not in (125, 126):
+        raise RuntimeError(("PID cap failed", denied))
+    cli("exec", "alpha", "true")
+    cli("kill", "limited")
+    cli("rm", "limited")
+    duplicate = {"Image": "alpine", "HostConfig": {"NetworkMode": "none",
+                 "Binds": [f"{work}:/src"]}}
+    orphan = json.loads(request("POST", "/v1.52/containers/create?name=other", 201, duplicate))["Id"]
+    request("POST", f"/v1.52/containers/{orphan}/start", 409)
+    request("DELETE", f"/v1.52/containers/{orphan}", 204)
+    b = start("beta", "--pids-limit=6", "--cpus=0.5", "-w", "/tmp")
+    if cli("exec", "beta", "pwd") != b"/tmp\n" or cli("exec", "alpha", "pwd") != b"/\n":
+        raise RuntimeError("exec crossed launch records")
+    request("POST", "/v1.52/containers/create?name=overflow", 409, {"Image": "alpine"})
+    if set(cli("ps", "-q").decode().splitlines()) != {a[:12], b[:12]}:
+        raise RuntimeError("service list")
+    for name in ("alpha", "beta"):
+        if cli("exec", name, "cat", "/tmp/name") != f"{name}\n".encode():
+            raise RuntimeError("service crossed roots")
+        if cli("logs", name) != f"{name}\n".encode():
+            raise RuntimeError("service log mismatch")
+    cli("exec", "beta", "test", "!", "-e", "/src/source")
+    if cli("exec", a[:12], "cat", "/src/source") != b"before":
+        raise RuntimeError("missing bind")
+    with busy("beta") as child:
+        source.write_text("edited")
+        if cli("exec", a, "cat", "/src/source") != b"edited":
+            raise RuntimeError("sibling blocked edit")
+        cli("stop", "-t", "0", "beta")
+        stopped(child)
+    cli("rm", b)
+    if cli("exec", "alpha", "cat", "/src/source") != b"edited":
+        raise RuntimeError("sibling exit revoked live bind")
+    print("verified concurrent exec, roots, logs, bind and capacity", flush=True)
+
+    for turn in range(12):
+        cmd = ("missing-program",) if turn == 0 else ("sh", "-c", f"exit {turn}")
+        key = cli("run", "-d", "--name", "beta", "alpine", *cmd).decode().strip()
+        if key == b:
+            raise RuntimeError("stale identity")
+        code = cli("wait", "beta")
+        if code != (b"127\n" if turn == 0 else f"{turn}\n".encode()):
+            raise RuntimeError(("exit mismatch", turn, code))
+        cli("rm", key[:12])
+        request("GET", f"/v1.52/containers/{key}/json", 404)
+    print("verified failed startup and repeated independent exits", flush=True)
+    start("beta", "--pids-limit=8")
+    cli("stop", "-t", "0", "alpha")
+    cli("rm", a)
+    if cli("exec", "beta", "cat", "/tmp/name") != b"beta\n":
+        raise RuntimeError("sibling lost")
+    start("gamma", "--pids-limit=8", "-v", f"{work}:/src")
+    cli("exec", "gamma", "sh", "-ec", "echo guest >/src/source")
+    if source.read_bytes() != b"guest\n":
+        raise RuntimeError("replacement lost writable grant")
+    with busy("beta") as left, busy("gamma") as right:
+        request("POST", "/wick/shutdown", 202)
+        stopped(left)
+        stopped(right)
+    print("verified shutdown with two live execs", flush=True)

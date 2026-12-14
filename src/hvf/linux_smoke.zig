@@ -33,8 +33,11 @@ pub fn main(init: std.process.Init) !void {
         args = args[0 .. args.len - 1];
     }
     if (trial.store != null and fs_enabled and args.len == expected + 1 and
-        std.mem.eql(u8, args[expected], "serve"))
+        (std.mem.eql(u8, args[expected], "serve") or std.mem.eql(u8, args[expected], "pair")))
     {
+        trial.pair = std.mem.eql(u8, args[expected], "pair");
+        if (trial.pair and (volumes_enabled or nat_enabled or net_enabled or balloon_enabled))
+            return error.UnsupportedPairOptions;
         trial.serve = true;
         args = args[0..expected];
     }
@@ -340,6 +343,19 @@ fn imageSession(
         };
     }
     server.image_stage = stage;
+    var peer: @import("wick") = undefined;
+    if (trial.pair) {
+        peer = .{
+            .listener = server.listener,
+            .shutdown_fd = signals.fd,
+            .slot = '2',
+            .image_stage = stage,
+            .project = server.project,
+        };
+        server.slot = '1';
+        server.peer = &peer;
+    }
+    defer if (trial.pair) peer.deinit();
     server.volumes = volumes_enabled;
     server.lose_exit = lose_exit;
     trial.foreground = &server;
@@ -348,6 +364,7 @@ fn imageSession(
             // Linux 6.12 may reset the console before PSCI poweroff. Either
             // exit invalidates the guest. Never replay the interrupted job.
             if (err != error.GuestDisconnected and err != error.ControlReset) return err;
+            if (trial.pair) return err;
             const backend = root.backend();
             backend.reset(backend.context);
             try server.guestLost();
@@ -363,6 +380,7 @@ fn imageSession(
 
 const Trial = struct {
     serve: bool = false,
+    pair: bool = false,
     project: ?[:0]const u8 = null,
     project_writable: bool = false,
     foreground: ?*@import("wick") = null,
@@ -478,6 +496,7 @@ fn bootGuest(
         if (trial.store) |dir| {
             server.image_store = .{ .io = io, .allocator = std.heap.page_allocator, .dir = dir };
         }
+        if (server.peer) |sibling| sibling.image_store = server.image_store;
         server.source = if (trial.store == null) trial.source else null;
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;

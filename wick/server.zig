@@ -17,6 +17,11 @@ const Detached = @import("Detached.zig");
 const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
 listener: i32,
+// The primary owns the listener. Only its lifecycle worker touches the
+// sibling record, which borrows the listener, store and shutdown descriptor.
+peer: ?*Server = null,
+slot: ?u8 = null,
+start_pending: bool = false,
 detached: Detached = .{},
 execution: @import("Exec.zig") = .{},
 nat: ?*Nat = null,
@@ -115,7 +120,7 @@ pub fn deinit(self: *Server) void {
         for (self.peers) |peer| close(peer);
         return;
     }
-    if (self.job_id != null or self.inputs != null) return; // Borrowed listener.
+    if (self.slot == '2' or self.job_id != null or self.inputs != null) return; // Borrowed listener.
     close(self.listener);
     unlink(&self.path);
     removeDir(&self.directory);
@@ -253,10 +258,51 @@ pub fn cancelCreate(self: *Server) void {
     self.state = .empty;
 }
 
+fn owns(self: *Server, path: []const u8) bool {
+    if (self.state == .empty) return false;
+    if (std.mem.startsWith(u8, path, "/exec/"))
+        return self.execution.lookup(&self.identity, path["/exec/".len..]) != null;
+    if (!std.mem.startsWith(u8, path, "/containers/")) return false;
+    const key = std.mem.sliceTo(path["/containers/".len..], '/');
+    return std.mem.eql(u8, key, &self.identity) or std.mem.eql(u8, key, self.identity[0..12]) or
+        self.detached.matches(path) != null;
+}
+
+fn retains(self: *const Server, fd: i32) bool {
+    return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or
+        self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
+}
+
 pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const path = std.mem.sliceTo(request.path, '?');
     const post = std.mem.eql(u8, request.method, "POST");
     std.log.info("Wick {s} {s}", .{ request.method, request.path });
+    if (self.image_stage != null and std.mem.eql(u8, request.method, "GET") and
+        std.mem.eql(u8, path, "/containers/json"))
+        return self.detached.list(self, fd, request.path);
+    if (self.peer) |peer| {
+        const create = post and std.mem.eql(u8, path, "/containers/create");
+        const pull = post and std.mem.eql(u8, path, "/images/create");
+        if (create) {
+            const candidate = try Detached.init(request.path, "");
+            const name = candidate.name[0..candidate.name_len];
+            for ([_]*Server{ self, peer }) |record| {
+                if (record.state != .empty and name.len > 0 and
+                    std.mem.eql(u8, name, record.detached.name[0..record.detached.name_len]))
+                    return respond(fd, "409 Conflict", "{\"message\":\"container name in use\"}");
+            }
+        }
+        if (create or pull) {
+            if (self.state != .empty) {
+                if (peer.state == .empty) return peer.handleSlot(fd, request, path, post);
+                return respond(fd, "409 Conflict", "{\"message\":\"both service slots occupied\"}");
+            }
+        } else if (peer.owns(path)) return peer.handleSlot(fd, request, path, post);
+    }
+    return self.handleSlot(fd, request, path, post);
+}
+
+fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: bool) !void {
     if (self.serving() and post and std.mem.eql(u8, request.path, "/wick/shutdown")) {
         if (request.body.len != 0) return error.BadRequest;
         self.stopping = true;
@@ -266,9 +312,6 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     if (self.volumes and (std.mem.eql(u8, path, "/volumes") or
         std.mem.startsWith(u8, path, "/volumes/")))
         return self.volume_store.handle(self, fd, request, path);
-    if (self.image_stage != null and std.mem.eql(u8, request.method, "GET") and
-        std.mem.eql(u8, path, "/containers/json"))
-        return self.detached.list(self, fd, request.path);
     // Docker CLI 29.10.2 retries a missing Image via Engine v1.52 ImageCreate.
     if ((self.serving() or self.detached.enabled) and self.state != .empty and post and
         (std.mem.eql(u8, path, "/containers/create") or std.mem.eql(u8, path, "/images/create")))
@@ -292,6 +335,9 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         const Config = struct {
             Image: []const u8,
             Tty: bool = false,
+            AttachStdout: bool = false,
+            AttachStderr: bool = false,
+            AttachStdin: bool = false,
             User: []const u8 = "",
             WorkingDir: []const u8 = "",
             Cmd: ?[]const []const u8 = null,
@@ -306,6 +352,8 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         );
         defer config.deinit();
         const value = config.value;
+        if (self.slot != null and (value.AttachStdout or value.AttachStderr or value.AttachStdin))
+            return error.DetachedOnly;
         const connected = std.mem.eql(u8, value.HostConfig.NetworkMode, "wick-local");
         const args = value.Cmd orelse &.{};
         const fixture = if (args.len == 1 and self.allow_commands)
@@ -373,7 +421,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
             const dir = self.image_stage.?;
-            store.stageMounted(dir, value.Image, args, named, limits, cwd) catch |err| {
+            store.stageMounted(dir, value.Image, args, named, limits, cwd, self.slot == '2') catch |err| {
                 if (err == error.FileNotFound)
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                 return err;
@@ -381,7 +429,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             self.staged = true;
         }
         errdefer self.clearStage();
-        const next = if (self.number == '9') '1' else self.number + 1;
+        const next = self.slot orelse if (self.number == '9') '1' else self.number + 1;
         const generation = try std.math.add(u64, self.generation, 1);
         try self.assignId(next);
         const pending = if (named != null and !bind)
@@ -440,6 +488,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             (self.state == .created or (self.scheduled and self.state == .running)) and
             self.attached < 0)
         {
+            if (self.slot != null) return error.DetachedOnly;
             try send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
                 "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
             self.attached = fd;
@@ -462,6 +511,8 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         }
         if (post and std.mem.eql(u8, action, "/start") and self.state == .created) {
             const detach = self.staged and self.attached < 0;
+            if (self.detached.project and self.project.?.access.load(.acquire) != 0)
+                return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
             if (detach and self.inputs != null) return error.RequiresListener;
             if (Nat != void and self.online and !self.lose_exit) {
                 self.nat.?.start(self.generation, self.binding) catch {
@@ -478,6 +529,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
                 const access = self.project.?.access;
                 access.store(if (self.detached.read_only) 1 else 2, .release);
             }
+            self.start_pending = self.slot != null;
             self.detached.enabled = detach;
             self.state = .running;
             return;
@@ -566,9 +618,7 @@ pub fn acceptRequest(self: *Server) !void {
         self.stopping = true;
         return;
     };
-    defer if (self.attached != fd and self.waiting != fd and
-        self.detached.stop_fd != fd and self.detached.wait_fd != fd and
-        self.execution.fd != fd and self.volume_store.fd != fd) close(fd);
+    defer if (!self.retains(fd) and (self.peer == null or !self.peer.?.retains(fd))) close(fd);
     var buffer: [32768]u8 = undefined;
     const request = Request.readUntil(fd, self.cancel, self.shutdown_fd, &buffer) catch |err| {
         if (err == error.Shutdown) self.stopping = true;
@@ -600,7 +650,7 @@ fn clearStage(self: *Server) void {
     if (!self.staged) return;
     const io = self.image_store.?.io;
     const dir = self.image_stage.?;
-    dir.deleteFile(io, @import("launch.zig").path) catch |err| {
+    dir.deleteFile(io, if (self.slot == '2') @import("launch.zig").second_path else @import("launch.zig").path) catch |err| {
         std.log.warn("image staging cleanup failed: {s}", .{@errorName(err)});
         return;
     };
@@ -672,6 +722,10 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         try self.finish(self.exit_code);
         if (self.replay) try self.verify();
         if (self.automatic) self.state = .empty;
+        if (self.slot != null) {
+            output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+            return 6;
+        }
     }
     while (self.state != .running) {
         if (self.volume_store.op != .idle) return self.volume_store.command(output);
@@ -700,11 +754,12 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
 // Docker reads the exit code with a separate GET after stream EOF.
 // During shutdown admit only final inspections, with a fixed total wait
 // even if an unrelated client leaves a partial request on the socket.
-fn drainExec(self: *Server) void {
+pub fn drainExec(self: *Server) void {
     const io = self.image_store.?.io;
     const start = std.Io.Clock.awake.now(io);
     for (0..4) |_| {
-        if (!self.execution.awaiting_inspect) return;
+        if (!self.execution.awaiting_inspect and
+            (self.peer == null or !self.peer.?.execution.awaiting_inspect)) return;
         waitFor(self.listener, self.cancel, -1, remaining(io, start)) catch return;
         const fd = self.acceptReady() catch return;
         defer close(fd);
@@ -717,7 +772,8 @@ fn drainExec(self: *Server) void {
             count += @intCast(n);
             const req = (Request.parse(&buffer, count) catch break) orelse continue;
             if (std.mem.eql(u8, req.method, "GET") and std.mem.startsWith(u8, req.path, "/exec/")) {
-                self.execution.handle(self, fd, req, req.path) catch break;
+                const target = if (self.peer != null and self.peer.?.owns(req.path)) self.peer.? else self;
+                target.execution.handle(target, fd, req, req.path) catch break;
             } else respond(fd, "503 Service Unavailable", "{}") catch break;
             break;
         }
@@ -992,7 +1048,8 @@ fn finishClients(self: *Server) !void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
-    if (self.project) |project| project.access.store(0, .release);
+    if (self.state == .running and self.detached.project)
+        self.project.?.access.store(0, .release);
     self.execution.finish(self, 125);
     if (Nat != void) {
         if (self.nat) |nat| nat.stop();

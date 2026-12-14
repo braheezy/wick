@@ -38,6 +38,14 @@ fn idleCycle(fd: i32) !void {
     if (linux.write(fd, hot, hot.len) != hot.len) return error.Disconnected;
 }
 
+pub fn seedClock(ns: u63) !void {
+    const wall = linux.timespec{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    if (linux.clock_settime(.REALTIME, &wall) != 0) return error.SetClock;
+}
+
 pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) !void {
     // The fixture has bounded single-line streams. Each reply carries the request ID.
     var frame: [32]u8 = undefined;
@@ -75,6 +83,10 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             if (!cache or balloon or network) return error.UnsupportedSession;
             return @import("supervisor.zig").serve(fd, frame[0..size]);
         }
+        if (index == 0 and size == 7 and std.mem.eql(u8, frame[0..7], "1 PAIR\n")) {
+            if (volumes or cache or network or balloon) return error.UnsupportedSession;
+            return @import("service.zig").servePair(fd);
+        }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
         if (size > frame.len) return error.ReadRequest;
         const request = try protocol.Request.decode(frame[0..size]);
@@ -86,11 +98,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         // time before the first image only. Keep later starts monotonic.
         if (!cgroup_mounted) {
             if (request.unix_ns) |ns| {
-                const wall = linux.timespec{
-                    .sec = @intCast(ns / std.time.ns_per_s),
-                    .nsec = @intCast(ns % std.time.ns_per_s),
-                };
-                if (linux.clock_settime(.REALTIME, &wall) != 0) return error.SetClock;
+                try seedClock(ns);
             }
         }
         if (!image and index >= protocol.runs_max) return error.RunLimit;
@@ -101,7 +109,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         if (detached) {
             const online = request.mode == .PUB;
             const code = @import("service.zig").serve(fd, request.id, online) catch 125;
-            try cgroup.cleanup();
+            try cgroup.cleanup(false);
             try reportExit(fd, request.id, code);
             previous_service = request.id;
             continue;
@@ -115,7 +123,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             const io = std.Io.Threaded.global_single_threaded.io();
             var streams: [2]ImageOutput = .{ .{}, .{} };
             if (try collect(io, child, &streams) != 0) return error.FailedLossProbe;
-            try cgroup.cleanup();
+            try cgroup.cleanup(false);
             return;
         }
         try run(fd, request.id, request.mode, cache);
@@ -212,10 +220,10 @@ fn collect(io: std.Io, child: Child, streams: *[2]ImageOutput) !u8 {
 fn runImage(fd: i32, id: u8, io: std.Io, child: Child) !void {
     var streams: [2]ImageOutput = .{ .{}, .{} };
     const code = collect(io, child, &streams) catch |err| {
-        try cgroup.cleanup();
+        try cgroup.cleanup(false);
         return reportExit(fd, id, if (err == error.CommandTimeout) 124 else 125);
     };
-    try cgroup.cleanup();
+    try cgroup.cleanup(false);
     for (&streams, "OE") |*stream, kind| {
         if (stream.len == 0) continue;
         var line: [32]u8 = undefined;
@@ -280,6 +288,10 @@ pub fn spawnFixture(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8) !Chil
 }
 
 pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32) !Child {
+    return spawnSlot(fd, mode, cache, arg, input, false);
+}
+
+pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32, second: bool) !Child {
     const mounted = mode != .RUN;
     const volume = mode.volume();
     if (volume and !cache) return error.NoCache;
@@ -330,7 +342,7 @@ pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, inp
         }
         if (mode == .IMG or mode == .NAT) {
             if (mode == .NAT) @import("network.zig").configureNat() catch std.process.exit(40);
-            @import("rootfs.zig").run(io, mode == .NAT) catch |err| {
+            @import("rootfs.zig").run(io, mode == .NAT, second) catch |err| {
                 std.debug.print("{s}\n", .{@errorName(err)});
                 std.process.exit(126);
             };

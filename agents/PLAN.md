@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next — validate a developer stack and compare performance.** The [shared project probe](PROJECTS.md) passed milestone 4 for the supported bind subset. Start milestone 5 with two concurrent service lifecycles on one Wick socket. The existing session has one active container slot.
+**Next — connect the two services in milestone 5.** The [pair probe](DETACHED.md#two-detached-services) runs two detached services in one VM on one Docker socket. Add isolated guest networking and service discovery so one can reach the other. Keep the single-service published-port and volume tests passing while integrating those features.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
@@ -50,7 +50,7 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Sustained sessions verified.** [Serve mode](DETACHED.md#sustained-sessions) passed 21 mixed Alpine starts in one VM and over 255 execs on one offline service. In the [long volume check](VOLUMES.md), a resource-limited Alpine service returned persisted data after 125 seconds. Eleven replacements reused the same loopback port and volume. The CLI verified logs, inspection, guest loopback access via exec, stop and removal. Shutdown released the disk for a fresh Wick process. Separate tests covered idle shutdown, interrupted requests and termination during exec.
 
-**Remaining scope.** One active container and one IPv4 loopback TCP mapping per session. Image inspection, richer logs, interactive exec and more signals remain open. Review user and cgroup namespace isolation and support concurrent networked containers before the two-service stack in milestone 5.
+**Remaining scope.** The networked `serve` session supports one active container and one IPv4 loopback TCP mapping. Image inspection, richer logs, interactive exec and more signals remain open. Review user and cgroup namespace isolation and support concurrent networked containers before the two-service stack in milestone 5.
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 
@@ -71,6 +71,8 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 ## 5. Validate a developer stack and compare performance
 
 Run a pinned Compose project with two services, service discovery, a published port, a source mount and persistent data. Verify `docker compose up`, edits, restart and `docker compose down`. Track buildx separately when a selected workflow needs it.
+
+**Concurrent lifecycles verified in the [pair probe](DETACHED.md#two-detached-services).** Both services have independent image roots, cgroups, execs, logs and exit codes. A live project bind remained available while the other service was replaced. Pair mode currently has isolated network namespaces and no persistent volume disk. Compose, service discovery, published ports on the pair and comparative benchmarks remain open.
 
 **Comparison method.** Pin a revision of [kiri-bench](https://github.com/libracoder/kiri-bench) and run one engine at a time on the same Mac. Follow [Kiri’s four-engine methodology](https://docs.runkiri.com/benchmarks/) with the same Docker CLI, warm images, two CPUs and 8 GB per engine where supported. Use three warmups, 30 latency samples and five I/O samples. Keep raw results and report CLI timings separately from direct Engine API timings. Measure cold boot to agent readiness and uncached pulls separately.
 

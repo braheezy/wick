@@ -472,13 +472,13 @@ def run(probe, image, *options):
     executing = mode in ("--exec", "--exec-pull")
     resources = mode in ("--resources", "--resources-pull")
     project = tools is not None or mode in ("--project", "--project-ro")
-    serving = project or mode in ("--serve", "--serve-idle", "--serve-pull")
+    serving = project or mode in ("--serve", "--serve-idle", "--serve-pull", "--pair")
     detached = serving or executing or networking or resources or mode in (
         "--detached", "--detached-pull", "--detached-limits", "--policy")
     if detached and "--connected" in options:
         raise ValueError("detached clients require a named socket")
     cases = () if detached else commands(program, mode)
-    live_pull = project or networking or mode in ("--serve-pull", "--resources-pull", "--pull", "--detached-pull", "--exec-pull")
+    live_pull = mode == "--pair" or project or networking or mode in ("--serve-pull", "--resources-pull", "--pull", "--detached-pull", "--exec-pull")
     disconnect = mode == "--disconnect"
     docker = shutil.which("docker")
     if not docker:
@@ -500,10 +500,10 @@ def run(probe, image, *options):
             store = root / "images"
             store.mkdir(mode=0o700)
             if serving:
-                args.append("serve")
+                args.append("pair" if mode == "--pair" else "serve")
             if disconnect:
                 args.append("lose-exit")
-            if project:
+            if project or mode == "--pair":
                 work = root / "project"
                 work.mkdir()
                 access = "ro" if mode == "--project-ro" or tools else "rw"

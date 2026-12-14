@@ -1,4 +1,4 @@
-// Wick launch v1: one atomic file per private, serial VM staging directory.
+// Wick launch v1: one atomic file per occupied slot in the private stage.
 // Magic, bounded JSON execution settings, then one tar per layer. Each
 // variable record is prefixed by a little-endian u32 length.
 const std = @import("std");
@@ -6,6 +6,7 @@ const Io = std.Io;
 const Str = []const u8;
 pub const magic = "WICKIMG1";
 pub const path = "launch";
+pub const second_path = "launch-2";
 pub const settings_max = 16384;
 pub const tar_max = 32 * 1024 * 1024;
 pub const Limits = @import("Limits.zig");

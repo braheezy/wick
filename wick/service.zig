@@ -12,6 +12,7 @@ fd: i32,
 id: u8,
 pid: i32,
 target: i32,
+pair: ?*Pair = null,
 pending: u8 = 0,
 last: u8 = 0,
 execution: ?ExecChild = null,
@@ -21,28 +22,97 @@ stop_at: std.Io.Timestamp = .zero,
 killed: bool = false,
 
 pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
-    // The final writer closes on execve or startup failure. Do not join
-    // the child's mount namespace while it is still assembling the root.
-    var ready: [2]i32 = undefined;
-    if (linux.pipe2(&ready, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
-    defer close(ready[0]);
-    const child = blk: {
-        defer close(ready[1]);
-        break :blk try agent.spawn(fd, if (connected) .NAT else .IMG, false, false);
-    };
-    defer close(child.out);
-    defer close(child.err);
-    var job = Job{ .id = id, .child = child };
-    errdefer _ = job.abort();
-    const raw = linux.pidfd_open(child.pid, 0);
-    if (raw > std.math.maxInt(i32)) return error.PidfdFailed;
-    const pidfd: i32 = @intCast(raw);
-    defer close(pidfd);
-    var service = Service{ .fd = fd, .id = id, .pid = child.pid, .target = pidfd };
-    defer if (service.execution) |*execution| execution.deinit();
-    try service.monitor(child, ready[0]);
-    return job.reap();
+    var live = try Live.start(fd, id, connected, null);
+    defer live.deinit();
+    while (true) {
+        const timeout_ms = try live.prepare();
+        const count = linux.poll(&live.polls, live.polls.len, timeout_ms);
+        if (linux.errno(count) == .INTR) continue;
+        if (count > live.polls.len) return error.ServicePoll;
+        if (live.polls[0].revents != 0) _ = try live.service.control(false);
+        if (try live.step()) return live.job.reap();
+    }
 }
+
+const Live = struct {
+    service: Service,
+    job: Job,
+    polls: [8]linux.pollfd,
+    ready: i32,
+
+    fn start(fd: i32, id: u8, connected: bool, pair: ?*Pair) !Live {
+        // The final writer closes on execve or startup failure. Do not join
+        // the child's mount namespace while it is still assembling the root.
+        var ready: [2]i32 = undefined;
+        if (linux.pipe2(&ready, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
+        errdefer close(ready[0]);
+        const child = blk: {
+            defer close(ready[1]);
+            break :blk try agent.spawnSlot(fd, if (connected) .NAT else .IMG, false, null, null, pair != null and id == '2');
+        };
+        errdefer close(child.out);
+        errdefer close(child.err);
+        var job = Job{ .id = id, .child = child };
+        errdefer _ = job.abort();
+        const raw = linux.pidfd_open(child.pid, 0);
+        if (raw > std.math.maxInt(i32)) return error.PidfdFailed;
+        const pidfd: i32 = @intCast(raw);
+        var polls: [8]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+        if (pair == null) polls[0].fd = fd;
+        polls[1].fd = child.out;
+        polls[2].fd = child.err;
+        polls[4].fd = ready[0];
+        return .{
+            .job = job,
+            .ready = ready[0],
+            .polls = polls,
+            .service = .{ .fd = fd, .id = id, .pid = child.pid, .target = pidfd, .pair = pair },
+        };
+    }
+
+    fn deinit(live: *Live) void {
+        if (live.service.execution) |*execution| execution.deinit();
+        _ = live.job.abort();
+        close(live.service.target);
+        close(live.job.child.out);
+        close(live.job.child.err);
+        close(live.ready);
+    }
+
+    fn prepare(live: *Live) !i32 {
+        const polls = &live.polls;
+        const self = &live.service;
+        if (polls[1].fd < 0 and polls[2].fd < 0) polls[3].fd = self.target;
+        if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
+        return self.timeout();
+    }
+
+    fn step(live: *Live) !bool {
+        const polls = &live.polls;
+        const self = &live.service;
+        if (polls[3].revents != 0) return true;
+        if (polls[4].revents != 0) polls[4].fd = -1;
+        for (polls[1..3], "OE") |*pipe, kind| {
+            if (pipe.revents != 0) try self.drain(pipe, kind, null);
+        }
+        if (self.execution) |*execution| {
+            for (polls[5..7], "oe") |*pipe, kind| {
+                if (pipe.revents != 0) try self.drain(pipe, kind, execution);
+            }
+            if (polls[5].fd < 0 and polls[6].fd < 0) polls[7].fd = execution.pidfd;
+            if (polls[7].revents != 0) {
+                const code = try execution.job.reap();
+                const status = if (execution.overflow) @as(u8, 125) else code;
+                execution.deinit();
+                self.execution = null;
+                polls[7].fd = -1;
+                try self.report(status);
+            }
+        }
+
+        return false;
+    }
+};
 
 fn close(fd: i32) void {
     if (linux.close(fd) != 0) std.process.exit(53);
@@ -72,13 +142,19 @@ fn control(self: *Service, awaiting_ack: bool) !bool {
     if (n < 6 or n > buf.len or buf[n - 1] != '\n' or buf[4] != self.id)
         return error.BadServiceCommand;
     if (awaiting_ack and n == 6 and std.mem.eql(u8, buf[0..4], "1 A ")) return true;
+    try self.command(buf[0..n]);
+    return false;
+}
+
+fn command(self: *Service, buf: []const u8) !void {
+    const n = buf.len;
     if (n == 9 and std.mem.eql(u8, buf[0..4], "1 J ") and buf[5] == ' ') {
         var tag: [1]u8 = undefined;
         _ = try std.fmt.hexToBytes(&tag, buf[6..8]);
         if (tag[0] != protocol.nextSerial(self.last) or self.execution != null or self.pending != 0)
             return error.BadServiceCommand;
         self.pending = tag[0];
-        return false;
+        return;
     }
     if (self.grace_ms >= 0 or n < 8 or !std.mem.eql(u8, buf[0..4], "1 K ") or buf[5] != ' ')
         return error.BadServiceCommand;
@@ -88,50 +164,13 @@ fn control(self: *Service, awaiting_ack: bool) !bool {
     self.grace_ms = @as(i64, seconds) * 1000;
     if (seconds != 0) try self.signal(.TERM);
     _ = try self.timeout();
-    return false;
-}
-
-fn monitor(self: *Service, child: agent.Child, ready: i32) !void {
-    var polls: [8]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
-    polls[0].fd = self.fd;
-    polls[1].fd = child.out;
-    polls[2].fd = child.err;
-    polls[4].fd = ready;
-    // Each wake handles at most one command and one chunk per stream.
-    while (true) {
-        if (polls[1].fd < 0 and polls[2].fd < 0) polls[3].fd = self.target;
-        if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
-        const count = linux.poll(&polls, polls.len, try self.timeout());
-        if (linux.errno(count) == .INTR) continue;
-        if (count > polls.len) return error.ServicePoll;
-        if (polls[3].revents != 0) return;
-        if (polls[4].revents != 0) polls[4].fd = -1;
-        if (polls[0].revents != 0) _ = try self.control(false);
-        for (polls[1..3], "OE") |*pipe, kind| {
-            if (pipe.revents != 0) try self.drain(pipe, kind, null);
-        }
-        if (self.execution) |*execution| {
-            for (polls[5..7], "oe") |*pipe, kind| {
-                if (pipe.revents != 0) try self.drain(pipe, kind, execution);
-            }
-            if (polls[5].fd < 0 and polls[6].fd < 0) polls[7].fd = execution.pidfd;
-            if (polls[7].revents != 0) {
-                const code = try execution.job.reap();
-                const status = if (execution.overflow) @as(u8, 125) else code;
-                execution.deinit();
-                self.execution = null;
-                polls[7].fd = -1;
-                try self.report(status);
-            }
-        }
-    }
 }
 
 fn launch(self: *Service, polls: *[3]linux.pollfd) !void {
     self.last = self.pending;
     self.pending = 0;
     if (self.grace_ms >= 0) return self.report(125);
-    const execution = ExecChild.spawn(self.fd, self.target, self.id, self.last) catch
+    const execution = ExecChild.spawn(self.fd, self.target, self.id, self.last, self.pair != null and self.id == '2') catch
         return self.report(125);
     self.execution = execution;
     polls[0].fd = execution.job.child.out;
@@ -145,6 +184,7 @@ fn report(self: *Service, code: u8) !void {
 }
 
 fn send(self: *Service, line: []const u8) !void {
+    if (self.pair) |pair| return pair.send(self.id, line);
     if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
     // One exec and one stop may cross the acknowledgement.
     for (0..3) |_| {
@@ -176,4 +216,91 @@ fn drain(self: *Service, pipe: *linux.pollfd, kind: u8, execution: ?*ExecChild) 
         try std.fmt.bufPrint(&frame, "1 {c} {c} {x}\n", .{ kind, self.id, bytes[0..n] });
     retained.* += n;
     try self.send(line);
+}
+
+// One console reader and one outstanding guest reply. Slot reuse is fenced
+// by the host's exit acknowledgement, including commands crossing that exit.
+const Pair = struct {
+    fd: i32,
+    slots: [2]?Live = .{ null, null },
+    seeded: bool = false,
+    done: bool = false,
+
+    fn receive(self: *Pair, awaiting: ?u8) !bool {
+        var buf: [32]u8 = undefined;
+        const n = linux.read(self.fd, &buf, buf.len);
+        if (n < 6 or n > buf.len or buf[n - 1] != '\n') return error.BadServiceCommand;
+        const line = buf[0..n];
+        if (std.mem.eql(u8, line, "1 STOP\n")) {
+            if (self.slots[0] != null or self.slots[1] != null) return error.EarlyStop;
+            self.done = true;
+            return true;
+        }
+        if (n == 6 and std.mem.startsWith(u8, line, "1 A ")) {
+            if (awaiting == null or awaiting.? != line[4]) return error.BadAck;
+            return true;
+        }
+        if (n == 25) {
+            const request = try protocol.Request.decode(line);
+            if (request.mode != .DET) return error.BadServiceCommand;
+            const slot = &self.slots[try protocol.slotIndex(request.id)];
+            if (slot.* != null) return error.DuplicateStart;
+            if (!self.seeded) {
+                try agent.seedClock(request.unix_ns.?);
+                self.seeded = true;
+            }
+            slot.* = try Live.start(self.fd, request.id, false, self);
+            return false;
+        }
+        const slot = &self.slots[try protocol.slotIndex(line[4])];
+        if (slot.*) |*live| {
+            try live.service.command(line);
+        } else if (awaiting != line[4]) return error.UnknownService;
+        return false;
+    }
+
+    fn send(self: *Pair, id: u8, line: []const u8) !void {
+        if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
+        // Each slot admits at most one start, one exec and one stop before ACK.
+        for (0..7) |_| if (try self.receive(id)) return;
+        return error.MissingAck;
+    }
+
+    fn cycle(self: *Pair) !bool {
+        var polls: [17]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+        polls[0].fd = self.fd;
+        var delay: i32 = -1;
+        for (&self.slots, 0..) |*slot, i| {
+            const live = if (slot.*) |*live| live else continue;
+            const ms = try live.prepare();
+            if (ms >= 0 and (delay < 0 or ms < delay)) delay = ms;
+            @memcpy(polls[1 + 8 * i ..][0..8], &live.polls);
+        }
+        const count = linux.poll(&polls, polls.len, delay);
+        if (linux.errno(count) == .INTR) return false;
+        if (count > polls.len) return error.ServicePoll;
+        if (polls[0].revents != 0 and try self.receive(null)) return true;
+        for (&self.slots, 0..) |*slot, i| {
+            const live = if (slot.*) |*live| live else continue;
+            for (&live.polls, polls[1 + 8 * i ..][0..8]) |*item, event| item.revents = event.revents;
+            if (!try live.step()) continue;
+            const code = try live.job.reap();
+            const id = live.service.id;
+            live.deinit();
+            slot.* = null;
+            try @import("cgroup.zig").cleanup(id == '2');
+            var buf: [32]u8 = undefined;
+            try self.send(id, try std.fmt.bufPrint(&buf, "1 X {c} {d}\n", .{ id, code }));
+        }
+        return false;
+    }
+};
+
+pub fn servePair(fd: i32) !void {
+    try @import("cgroup.zig").init();
+    var pair = Pair{ .fd = fd };
+    defer for (&pair.slots) |*slot| {
+        if (slot.*) |*live| live.deinit();
+    };
+    while (!pair.done and !try pair.cycle()) {}
 }
