@@ -1,5 +1,5 @@
 // macOS 27.2 SDK CoreServices/FSEvents.h (Create, FlushSync, Invalidate)
-// and dispatch/queue.h (dispatch_sync_f). Only the detector links these APIs.
+// and dispatch/queue.h (dispatch_sync_f). Used by the detector and Wick disk sessions.
 #include <CoreServices/CoreServices.h>
 #include <dispatch/dispatch.h>
 #include <stdlib.h>

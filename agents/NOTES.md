@@ -275,7 +275,10 @@ The [Git baseline](HISTORY.md#8a-git-baseline-measured-on-apple-silicon) found r
 The [guest-native workspace probe](WORKSPACES.md) checks macOS vnode events at
 command boundaries and publishes a content-verified batch to a private Linux
 directory. The [ext4 backend](WORKSPACES.md#persistent-disk-workspaces)
-keeps a private versioned index and verifies the replica on restart. Warm
+keeps a private versioned index and verifies the replica on restart.
+[Continuous pair sessions](WORKSPACES.md#continuous-workspaces) also use
+FSEvents hints to refresh Linux files while applications run. Always
+reconcile independently at start and exec. Warm
 Git and hashing on the small tmpfs fixture closely tracked guest-local controls. Preserve
 a separate opt-in contract for this approach. Ordinary live bind mounts must
 continue to expose edits to already running processes.

@@ -593,7 +593,13 @@ pub fn build(b: *std.Build) void {
     const bridge = b.addSystemCommand(&.{ "/usr/bin/xcrun", "clang", "-arch", "arm64", "-O2", "-c" });
     bridge.addFileArg(b.path("src/hvf/feed.c"));
     bridge.addArg("-o");
-    detector_module.addObjectFile(bridge.addOutputFileArg("feed.o"));
+    const feed_object = bridge.addOutputFileArg("feed.o");
+    detector_module.addObjectFile(feed_object);
+    if (wick and volumes) {
+        linux_probe.root_module.addObjectFile(feed_object);
+        linux_probe.root_module.linkFramework("CoreServices", .{});
+        linux_probe.root_module.linkFramework("CoreFoundation", .{});
+    }
     detector_module.linkFramework("CoreServices", .{});
     detector_module.linkFramework("CoreFoundation", .{});
     const detector = b.addExecutable(.{ .name = "tree-detector", .root_module = detector_module });

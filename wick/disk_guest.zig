@@ -36,6 +36,9 @@ pub fn refresh(io: Io) !void {
     defer root.close(io);
     const tree = try root.openDir(io, "tree", options);
     defer tree.close(io);
+    // Linux v6.12.121 include/uapi/linux/fs.h LOCK_EX. Independent
+    // opens serialize background and exec applies until root closes.
+    if (linux.flock(root.handle, 2) != 0) return error.WorkspaceLock;
     try reconcile(io, root, tree, false);
 }
 

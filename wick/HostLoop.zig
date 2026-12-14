@@ -16,6 +16,7 @@ shutdown: Watch = .{},
 listener: Watch = .{},
 clients: [max_clients]Client = @splat(.{}),
 preparation: Preparation = .{},
+follow: Follow = .{},
 timer: xev.Completion = .{},
 timer_armed: bool = false,
 
@@ -44,7 +45,79 @@ const Watch = struct {
     }
 };
 
-// One image build or workspace scan at a time. A scan exclusively borrows
+// Keep an event unread during a scan or guest apply. An edit that
+// crosses either boundary then schedules exactly one more pass.
+const Follow = struct {
+    event: Watch = .{},
+    completion: Watch = .{},
+    byte: [1]u8 = undefined,
+    signal: [2]i32 = .{ -1, -1 },
+    worker: ?std.Thread = null,
+    result: anyerror!void = {},
+    scans: usize = 0,
+
+    fn run(self: *Follow, ws: *Server.Workspace) void {
+        defer Server.close(self.signal[1]);
+        for (0..3) |attempt| {
+            const result = if (attempt == 0) ws.follow() else ws.publish();
+            result catch |err| {
+                if (attempt < 2 and (err == error.WorkspaceChanging or err == error.OpenEntry))
+                    continue;
+                self.result = err;
+                return;
+            };
+            self.result = {};
+            return;
+        }
+        unreachable;
+    }
+
+    fn join(self: *Follow) void {
+        self.worker.?.join();
+        self.worker = null;
+        Server.close(self.signal[0]);
+        self.completion.ready = false;
+    }
+
+    fn active(server: *Server) ?*Server {
+        for ([_]*Server{ server, server.peer.? }) |slot| {
+            if (slot.state == .running and slot.detached.project) return slot;
+        }
+        return null;
+    }
+
+    fn step(self: *Follow, loop: *xev.Loop, server: *Server) !bool {
+        const ws = server.workspace orelse return false;
+        if (ws.events[0] < 0) return false;
+        if (self.completion.ready) {
+            self.join();
+            self.event.arm(loop, ws.events[0], &self.byte);
+            self.result catch |err| {
+                std.log.warn("background workspace scan failed: {s}", .{@errorName(err)});
+                return false;
+            };
+            const target = active(server) orelse return false;
+            std.debug.assert(target.refresh == .idle);
+            target.refresh = .pending;
+            return true;
+        }
+        if (!self.event.ready) return false;
+        if (self.event.bytes != 1) return error.WorkspaceFeed;
+        // Retain a wake across startup until the project has a live owner.
+        const target = active(server) orelse return false;
+        if (target.refresh != .idle) return false;
+        self.event.ready = false;
+        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0)
+            return error.SocketPairFailed;
+        errdefer for (self.signal) |fd| Server.close(fd);
+        self.worker = try std.Thread.spawn(.{}, run, .{ self, ws });
+        self.scans += 1;
+        self.completion.arm(loop, self.signal[0], &self.byte);
+        return false;
+    }
+};
+
+// One client image build or workspace scan at a time. A scan borrows
 // the coordinator until join. Client and slot state stay on the lifecycle
 // worker. Teardown joins before closing the directory descriptors.
 const Preparation = struct {
@@ -155,6 +228,9 @@ pub fn create(server: *Server, notify: i32) !*HostLoop {
     const self = try std.heap.page_allocator.create(HostLoop);
     errdefer std.heap.page_allocator.destroy(self);
     self.* = .{ .loop = try xev.Loop.init(.{}) };
+    if (server.workspace) |ws| {
+        if (ws.events[0] >= 0) self.follow.event.arm(&self.loop, ws.events[0], &self.follow.byte);
+    }
     self.cancel.arm(&self.loop, server.cancel, &.{});
     self.guest.arm(&self.loop, notify, &.{});
     self.shutdown.arm(&self.loop, server.shutdown_fd, &.{});
@@ -165,6 +241,8 @@ pub fn create(server: *Server, notify: i32) !*HostLoop {
 pub fn destroy(self: *HostLoop) void {
     // No pool or in-flight callbacks after the session worker joins.
     self.loop.deinit();
+    if (self.follow.worker != null) self.follow.join();
+    if (self.follow.scans != 0) std.log.info("workspace scans={d}", .{self.follow.scans});
     if (self.preparation.thread != null) {
         const target = self.preparation.target;
         self.preparation.finish(target.primary orelse target, true);
@@ -237,6 +315,7 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 self.preparation.finish(server, false);
                 return .client;
             }
+            if (try self.follow.step(&self.loop, server)) return .client;
             for (&self.clients) |*client| {
                 if (!client.watch.ready) continue;
                 try client.handle(&self.loop, server);

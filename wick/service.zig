@@ -16,6 +16,8 @@ pair: ?*Pair = null,
 pending: u8 = 0,
 last: u8 = 0,
 execution: ?ExecChild = null,
+refresh_pending: bool = false,
+refresh_pid: i32 = -1,
 retained: usize = 0,
 grace_ms: i64 = -1,
 stop_at: std.Io.Timestamp = .zero,
@@ -37,7 +39,7 @@ pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
 const Live = struct {
     service: Service,
     job: Job,
-    polls: [8]linux.pollfd,
+    polls: [9]linux.pollfd,
     ready: i32,
     published: bool,
     name: [63]u8 = undefined,
@@ -81,7 +83,7 @@ const Live = struct {
         const raw = linux.pidfd_open(child.pid, 0);
         if (raw > std.math.maxInt(i32)) return error.PidfdFailed;
         const pidfd: i32 = @intCast(raw);
-        var polls: [8]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+        var polls: [9]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
         if (pair == null) polls[0].fd = fd;
         polls[1].fd = child.out;
         polls[2].fd = child.err;
@@ -95,7 +97,45 @@ const Live = struct {
         };
     }
 
+    // Only join the mount namespace. This process never executes user
+    // code or inherits an application PID or memory budget.
+    fn refresh(live: *Live) !void {
+        const self = &live.service;
+        self.refresh_pending = false;
+        if (self.grace_ms >= 0) return self.reportRefresh(false);
+        var pidfd: i32 = -1;
+        const pid = ExecChild.fork(&pidfd) catch return self.reportRefresh(false);
+        if (pid == 0) {
+            close(self.fd);
+            if (linux.setns(self.target, linux.CLONE.NEWNS) != 0) std.process.exit(125);
+            const io = std.Io.Threaded.global_single_threaded.io();
+            @import("disk_guest.zig").refresh(io) catch std.process.exit(126);
+            std.process.exit(0);
+        }
+        self.refresh_pid = pid;
+        live.polls[8].fd = pidfd;
+    }
+
+    fn reapRefresh(live: *Live, cancel: bool) !bool {
+        const pid = live.service.refresh_pid;
+        std.debug.assert(pid > 0);
+        if (cancel) {
+            const result = linux.kill(pid, .KILL);
+            if (result != 0 and linux.errno(result) != .SRCH) return error.SignalFailed;
+        }
+        var status: i32 = 0;
+        if (linux.wait4(pid, &status, 0, null) != @as(usize, @intCast(pid)))
+            return error.WaitFailed;
+        close(live.polls[8].fd);
+        live.polls[8].fd = -1;
+        live.service.refresh_pid = -1;
+        return status == 0;
+    }
+
     fn deinit(live: *Live) void {
+        if (live.service.refresh_pid > 0) {
+            _ = live.reapRefresh(true) catch std.process.exit(53);
+        }
         if (live.service.execution) |*execution| execution.deinit();
         _ = live.job.abort();
         close(live.service.target);
@@ -109,6 +149,7 @@ const Live = struct {
         const self = &live.service;
         if (polls[1].fd < 0 and polls[2].fd < 0) polls[3].fd = self.target;
         if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
+        if (polls[4].fd < 0 and self.refresh_pending) try live.refresh();
         return self.timeout();
     }
 
@@ -116,6 +157,7 @@ const Live = struct {
         const polls = &live.polls;
         const self = &live.service;
         if (polls[3].revents != 0) return true;
+        if (polls[8].revents != 0) try self.reportRefresh(try live.reapRefresh(false));
         if (polls[4].revents != 0) {
             if (self.pair) |pair| try live.setup(pair) else polls[4].fd = -1;
         }
@@ -175,6 +217,12 @@ fn control(self: *Service, awaiting_ack: bool) !bool {
 
 fn command(self: *Service, buf: []const u8) !void {
     const n = buf.len;
+    if (n == 6 and std.mem.eql(u8, buf[0..4], "1 R ")) {
+        if (self.pair == null or !self.pair.?.volumes or self.refresh_pending or
+            self.refresh_pid > 0) return error.BadServiceCommand;
+        self.refresh_pending = true;
+        return;
+    }
     if (n == 9 and std.mem.eql(u8, buf[0..4], "1 J ") and buf[5] == ' ') {
         var tag: [1]u8 = undefined;
         _ = try std.fmt.hexToBytes(&tag, buf[6..8]);
@@ -202,6 +250,11 @@ fn launch(self: *Service, polls: *[3]linux.pollfd) !void {
     self.execution = execution;
     polls[0].fd = execution.job.child.out;
     polls[1].fd = execution.job.child.err;
+}
+
+fn reportRefresh(self: *Service, success: bool) !void {
+    const frame = [_]u8{ '1', ' ', 'r', ' ', self.id, ' ', if (success) '+' else '!', '\n' };
+    try self.send(&frame);
 }
 
 fn report(self: *Service, code: u8) !void {
@@ -301,9 +354,9 @@ const Pair = struct {
 
     fn send(self: *Pair, id: u8, line: []const u8) !void {
         if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
-        // Each slot admits at most one start, one exec and one stop before ACK.
+        // Each slot admits at most one start, one exec, one refresh and one stop before ACK.
         // One shared volume mutation may also cross the acknowledgement.
-        for (0..8) |_| if (try self.receive(id)) return;
+        for (0..10) |_| if (try self.receive(id)) return;
         return error.MissingAck;
     }
 
@@ -314,21 +367,21 @@ const Pair = struct {
             try self.send('V', if (ok) "1 V +\n" else "1 V !\n");
             return self.done;
         }
-        var polls: [18]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+        var polls: [20]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
         polls[0].fd = self.fd;
-        polls[17].fd = self.bridge.fd;
+        polls[19].fd = self.bridge.fd;
         var delay: i32 = -1;
         for (&self.slots, 0..) |*slot, i| {
             const live = if (slot.*) |*live| live else continue;
             const ms = try live.prepare();
             if (ms >= 0 and (delay < 0 or ms < delay)) delay = ms;
-            @memcpy(polls[1 + 8 * i ..][0..8], &live.polls);
+            @memcpy(polls[1 + 9 * i ..][0..9], &live.polls);
         }
         const count = linux.poll(&polls, polls.len, delay);
         if (linux.errno(count) == .INTR) return false;
         if (count > polls.len) return error.ServicePoll;
         if (polls[0].revents != 0 and try self.receive(null)) return true;
-        if (polls[17].revents != 0) {
+        if (polls[19].revents != 0) {
             var names: [2][]const u8 = .{ "", "" };
             for (&self.slots, 0..) |*slot, i| {
                 const live = if (slot.*) |*live| live else continue;
@@ -338,7 +391,9 @@ const Pair = struct {
         }
         for (&self.slots, 0..) |*slot, i| {
             const live = if (slot.*) |*live| live else continue;
-            for (&live.polls, polls[1 + 8 * i ..][0..8]) |*item, event| item.revents = event.revents;
+            for (&live.polls, polls[1 + 9 * i ..][0..9]) |*item, event| {
+                item.revents = event.revents;
+            }
             if (!try live.step()) continue;
             const code = try live.job.reap();
             const id = live.service.id;

@@ -53,7 +53,7 @@ fn close(fd: i32) void {
     if (linux.close(fd) != 0) std.process.exit(53);
 }
 
-fn fork(pidfd: *i32) !i32 {
+pub fn fork(pidfd: *i32) !i32 {
     const flags = @as(u32, @backingInt(linux.SIG.CHLD)) | linux.CLONE.PIDFD;
     const pid = linux.syscall5(.clone, flags, 0, @intFromPtr(pidfd), 0, 0);
     if (pid > std.math.maxInt(i32)) return error.ForkFailed;

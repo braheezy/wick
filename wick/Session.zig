@@ -252,6 +252,8 @@ fn process(self: *Session) !usize {
             }
             const slot = try @import("protocol.zig").slotIndex(line[4]);
             if (slot == 1) server = peer;
+            if (line[2] == 'r' and self.commands[slot].refresh.load(.acquire))
+                return error.BadGuestFrame;
             if (line[2] == 'X') {
                 self.commands[slot].retire();
             }
@@ -389,7 +391,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
             } else if (line[4] != self.number) return error.BadGuestFrame;
             switch (line[2]) {
                 'X', 'O', 'E' => {},
-                'x', 'o', 'e' => if (!self.detached) return error.BadGuestFrame,
+                'x', 'o', 'e', 'r' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
             }
         },
@@ -907,6 +909,7 @@ test "detached stop survives backpressure and is delivered once to the current r
 const Commands = struct {
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
+    refresh: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(u8) = .init(0),
 
     fn publish(self: *Commands, record: *Server, stopping: bool, io: std.Io) !bool {
@@ -918,6 +921,11 @@ const Commands = struct {
             const timestamp = std.math.cast(u63, ns) orelse return error.InvalidHostTime;
             const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
             self.start.store(publish_bit | timestamp, .release);
+            pending = true;
+        }
+        if (record.refresh == .pending and !stopping) {
+            record.refresh = .sent;
+            self.refresh.store(true, .release);
             pending = true;
         }
         if (record.execution.pending) {
@@ -935,12 +943,14 @@ const Commands = struct {
     }
 
     fn retire(self: *Commands) void {
+        self.refresh.store(false, .release);
         self.exec.store(0, .release);
         self.stop.store(0, .release);
     }
 
     fn take(self: *Commands, id: u8, output: *[32]u8) !?[]const u8 {
         const stopping = self.stop.load(.acquire) != 0;
+        const refreshing = self.refresh.load(.acquire);
         const executing = self.exec.load(.acquire) != 0;
         if (self.start.load(.acquire) != 0) {
             const ns = self.start.swap(0, .acquire);
@@ -951,6 +961,8 @@ const Commands = struct {
             const serial = self.exec.swap(0, .acquire);
             if (serial != 0) return try std.fmt.bufPrint(output, "1 J {c} {x:0>2}\n", .{ id, serial });
         }
+        if (refreshing and self.refresh.swap(false, .acquire))
+            return try std.fmt.bufPrint(output, "1 R {c}\n", .{id});
         if (stopping) {
             const seconds = self.stop.swap(0, .acquire);
             if (seconds != 0) return try std.fmt.bufPrint(output, "1 K {c} {d}\n", .{ id, seconds - 1 });
@@ -1066,4 +1078,24 @@ test "pair volume scan precedes service starts and failed create only cancels it
     try t.expect(primary.state == .running and peer.state == .empty);
     try t.expect(!catalog.second and catalog.count == 1 and !session.volume_pending);
     try t.expectError(error.UnexpectedVolumeReply, Harness.frame(&session, "1 V +"));
+}
+
+test "refresh is acknowledged once, independently of exec and retired with the slot" {
+    const t = std.testing;
+    var slot = Server{ .listener = -1, .slot = '2', .state = .running, .number = '2' };
+    slot.refresh = .pending;
+    var commands = Commands{};
+    var output: [32]u8 = undefined;
+    try t.expect(try commands.publish(&slot, false, t.io));
+    try t.expect(!try commands.publish(&slot, false, t.io));
+    try t.expectEqualStrings("1 R 2\n", (try commands.take('2', &output)).?);
+    try t.expect(try commands.take('2', &output) == null);
+    try t.expectError(error.BadGuestFrame, Server.exchange(&slot, "1 r 2 ++", &output));
+    const size = try Server.exchange(&slot, "1 r 2 +", &output);
+    try t.expectEqualStrings("1 A 2\n", output[0..size]);
+    try t.expectError(error.BadGuestFrame, Server.exchange(&slot, "1 r 2 +", &output));
+    slot.refresh = .pending;
+    try t.expect(try commands.publish(&slot, false, t.io));
+    commands.retire();
+    try t.expect(try commands.take('2', &output) == null);
 }

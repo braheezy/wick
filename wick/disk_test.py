@@ -12,7 +12,7 @@ import time
 import workspace_bench
 
 
-def run(probe, staging, image, seed, large):
+def run(probe, staging, image, seed, large, watcher=None):
     docker = shutil.which("docker")
     if not docker:
         raise RuntimeError("Docker CLI required")
@@ -26,9 +26,14 @@ def run(probe, staging, image, seed, large):
         print("preparing files", groups * width, flush=True)
         manifest, files = workspace_bench.fixture(work, groups, width)
         env = dict(PATH=os.environ["PATH"], HOME=name, DOCKER_CONFIG=str(root / "config"))
-        for boot in range(3 if large else 4):
+        mode = "workspace-follow" if watcher else "workspace-disk"
+        if watcher:
+            import image_fixture
+            image_fixture.seed(store, watcher)
+            (work / "d0000/f000").rename(work / "save")
+        for boot in range(1 if watcher else (3 if large else 4)):
             with tempfile.TemporaryDirectory(dir=staging) as stage:
-                args = [probe, stage, image, "pair", f"volumes={disk}", "workspace-disk",
+                args = [probe, stage, image, "pair", f"volumes={disk}", mode,
                         f"workspace-ro={work}", f"store={store}"]
                 with ThreadPoolExecutor(1) as pool, subprocess.Popen(
                     args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
@@ -40,9 +45,13 @@ def run(probe, staging, image, seed, large):
                             break
                     else:
                         raise RuntimeError(("no socket", line))
-                    output = pool.submit(vm.stdout.read, 1024 * 1024)
+                    output = pool.submit(vm.stdout.read, 8 * 1024 * 1024)
                     try:
-                        exercise(docker, env, work, Path(stage), manifest, files, boot, large)
+                        if watcher:
+                            import continuous_test
+                            continuous_test.exercise(vm, docker, env, work, large)
+                        else:
+                            exercise(docker, env, work, Path(stage), manifest, files, boot, large)
                         if boot == 1:
                             vm.kill()
                         else:
@@ -52,6 +61,12 @@ def run(probe, staging, image, seed, large):
                         if boot != 1:
                             if vm.returncode or "VM resources released" not in log or "flushes=" not in log:
                                 raise RuntimeError(log[-1500:])
+                            if watcher:
+                                print(re.search(r"workspace scans=.*", log)[0],
+                                      re.search(r"workspace direct=.*", log)[0], flush=True)
+                                if "workspace refresh failed" in log:
+                                    raise RuntimeError(log[-1500:])
+                                return
                             count = int(re.search(r"workspace source_bytes=(\d+)", log)[1])
                             print("boot", boot, "source bytes", count, flush=True)
                             if boot == 0:

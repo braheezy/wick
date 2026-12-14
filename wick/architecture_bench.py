@@ -22,7 +22,7 @@ WARMUPS = 3
 SAMPLES = 30
 
 
-def request(path, method, route, payload=None, upgrade=False, sent=None, version='1.52'):
+def request(path, method, route, payload=None, upgrade=False, sent=None, version='1.52', raw=False):
     # Docker Engine v1.52 (v1.47 on Kiri). Use one Unix connection per operation. Read the
     # entire upgraded stream even when the expected command emits nothing.
     body = json.dumps(payload).encode() if payload is not None else b""
@@ -43,6 +43,8 @@ def request(path, method, route, payload=None, upgrade=False, sent=None, version
                 raise RuntimeError((route, response.status, data[:256]))
             if upgrade and data:
                 raise RuntimeError(("unexpected exec output", data[:128]))
+            if raw:
+                return data
             return json.loads(data) if data else None
 
 

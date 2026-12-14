@@ -528,6 +528,11 @@ def run(probe, image, *options):
     if program and len(options) == 3 and options[0] == "--architecture":
         import architecture_bench
         return architecture_bench.wick(probe, staging, image, program, *options[1:])
+    if program and len(options) == 2 and options[0] in (
+            "--workspace-continuous", "--workspace-continuous-large"):
+        import disk_test
+        return disk_test.run(probe, staging, image, options[1],
+                             options[0].endswith("-large"), program)
     if program and len(options) == 2 and options[0] in ("--workspace-disk", "--workspace-disk-large"):
         import disk_test
         return disk_test.run(probe, staging, image, options[1], options[0].endswith("-large"))

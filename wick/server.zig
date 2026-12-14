@@ -24,6 +24,8 @@ peer: ?*Server = null,
 primary: ?*Server = null,
 slot: ?u8 = null,
 start_pending: bool = false,
+refresh: enum { idle, pending, sent } = .idle,
+refresh_failures: u8 = 0,
 detached: Detached = .{},
 execution: @import("Exec.zig") = .{},
 nat: ?*Nat = null,
@@ -775,6 +777,22 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             return error.BadGuestFrame;
         const data = line[6..];
         switch (line[2]) {
+            'r' => {
+                if (self.refresh != .sent or data.len != 1) return error.BadGuestFrame;
+                switch (data[0]) {
+                    '+' => self.refresh_failures = 0,
+                    '!' => {
+                        self.refresh_failures +|= 1;
+                        if (self.refresh_failures <= 2) {
+                            self.workspace.?.hint(null);
+                        } else std.log.warn("workspace refresh failed", .{});
+                    },
+                    else => return error.BadGuestFrame,
+                }
+                self.refresh = .idle;
+                output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                return 6;
+            },
             'o', 'e', 'x' => {
                 try self.execution.frame(self, line[2], data);
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
@@ -1121,6 +1139,8 @@ fn finishClients(self: *Server) !void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    self.refresh = .idle;
+    self.refresh_failures = 0;
     if (self.state == .running and self.detached.project)
         self.project.?.access.store(0, .release);
     self.execution.finish(self, 125);

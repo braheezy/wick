@@ -3,7 +3,9 @@
 ## Native read-only workspaces
 
 Wick offers disposable tmpfs and [persistent ext4](#persistent-disk-workspaces)
-replicas. Both are explicit, read-only and host-authoritative. For tmpfs start with an
+replicas. Both are explicit, read-only and host-authoritative. See
+[continuous workspaces](#continuous-workspaces) for running watchers.
+For tmpfs start with an
 empty stage, an image store and a separate disposable source directory.
 
 ```sh
@@ -359,7 +361,8 @@ the desired generation, reads the recovery body when necessary and
 rehashes the actual disk tree. The sorted comparison removes obsolete
 children first and fetches only missing or changed files. A failed
 refresh blocks the command. Already-running readers can see intermediate
-file changes. There is no background propagation or guest writeback.
+file changes. The command-only mode has no background propagation.
+Neither mode permits guest writeback.
 
 ### Guest results
 
@@ -403,6 +406,85 @@ host operation and independent reference hashing were 289.69 ms and
 690.67 ms. These are single observations. The 5 ms edit p95 goal
 remains open. Profile discovery, local publication and durability costs
 separately before changing the default.
+
+## Continuous workspaces
+
+For Storage C, substitute `workspace-follow` for `workspace-disk` in the
+[manual pair session](#run-the-disk-probes). Keep the Docker bind read-only.
+Use a stable, absolute project root outside the stage and store. This mode
+needs macOS FSEvents access. Subscription failure aborts startup. Ordinary
+VirtioFS binds, tmpfs replicas and command-only disk sessions retain their
+existing contracts.
+
+### Delivery and recovery
+
+- [FSEvents](../src/hvf/feed.c) subscribes before the initial scan. The
+  callback copies up to 64 validated names and signals one socket byte.
+  [libxev](../wick/HostLoop.zig) schedules one background worker. Events
+  during a scan or guest apply accumulate for the next pass. No periodic
+  scan runs while idle.
+- The [index](../wick/DiskWorkspace.zig) uses event names only as lookup
+  keys. Opens use indexed paths below the pinned directory. A known file
+  gets rehashed. For an unrecognized temporary sibling Wick checks the
+  parent directory including missing children. Ambiguous membership
+  requires broader inspection. Lost history, overflow, lock contention
+  or invalid paths invalidate the index and force a rebuild. The host
+  serializes publications with start and exec scans. Those scans still
+  inspect the whole namespace independently of notifications.
+- Wick's private pair protocol sends one `1 R <slot>` after publication.
+  The [guest service](../wick/service.zig) waits for startup, forks a
+  tracked mount-namespace helper and replies `1 r <slot> +` or
+  `1 r <slot> !` with normal line termination and slot acknowledgement.
+  The helper runs no application code. An exclusive lock on the private
+  replica directory serializes its apply with exec refreshes. The lock
+  ends before application execution. Exit retires unsent requests and
+  reaps the helper. Shutdown joins workers and drains the callback queue
+  before closing workspace descriptors.
+- Two retries follow a failed guest apply. Host scans retry transient
+  entry changes up to twice. Persistent failures log a warning and wait
+  for new events or a command barrier. Unsupported entries block admission.
+  Silent stream stalls can delay changes until a barrier. Restart after
+  moving the project root. Applications should watch the parent and
+  reopen files after replacement. Open descriptors can retain old bytes.
+  Changes may coalesce and multiple files do not change atomically.
+
+### Save-to-observation measurements
+
+Use the [disk probe setup](#run-the-disk-probes) with these modes. The
+[driver](../wick/continuous_test.py) seeds a local ARM64 test image and
+runs a blocking Linux inotify reader under the stock Docker CLI.
+
+```sh
+for mode in --workspace-continuous --workspace-continuous-large; do
+  zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+    -Dwick-volumes=true -Doptimize=ReleaseSafe -- \
+    zig-out/kernel/Image "$mode" "$work/seed.ext4"
+done
+```
+
+ReleaseSafe, one ARM64 Linux vCPU, disposable ext4 disk. Times in ms
+from before the host write to reading a unique value from container logs.
+These upper bounds include guest reopen, logging and Engine polling
+(0.5 ms sleep on the smaller tree and 2 ms on the larger tree). No exec
+or application polling drives the measured refreshes. Each row uses 20
+samples and nearest-rank p95. The small final run included an idle sibling.
+
+| Files | Save | Median | p95 | Initial full metadata scan p95 |
+| ---: | --- | ---: | ---: | ---: |
+| 4,608 | In place | 12.99 | 15.50 | 20.53 |
+| 4,608 | Atomic rename | 13.08 | 15.67 | 20.35 |
+| 100,000 | In place | 48.04 | 64.23 | 157.31 |
+| 100,000 | Atomic rename | 50.79 | 58.62 | 155.26 |
+
+The initial implementation scanned the whole namespace per wake.
+Both final runs reported 0.00 process CPU seconds in a separate ten-second
+idle window at 0.01 s resolution. This excludes system daemon CPU.
+Both verified rename away, recreation, restored mtime, convergence after
+64 replacements, a foreground barrier, propagation during a held exec,
+restart and shutdown. The smaller run also rejected a symlink, verified
+sibling progress and observed repair. Unit tests inject dropped history
+and queue overflow. The 5 ms p95 goal remains open. Profile notification
+delay, full manifest hashing and publication, and ext4 commit separately.
 
 ## Original Python-coordinated experiment
 
@@ -580,7 +662,8 @@ already-running process can observe per-file replacement and intermediate
 states across files. It has no guaranteed refresh until the next boundary.
 For a stable multi-file build, pin an immutable generation for that build
 or require quiescent writers. A successful watch drain alone cannot prove
-a globally consistent snapshot. Keep long-running watchers on live binds.
+a globally consistent snapshot. For long-running watchers choose live
+binds or [continuous workspaces](#continuous-workspaces).
 
 **Acceptance.** Run a stock Docker container with an explicitly synchronized
 source mount using Zig alone in both runtime processes. Keep Python as an
@@ -598,9 +681,8 @@ the barrier, idle CPU and initial scan time. Target warm medians within
 - Preserve the [disk recovery checks](#persistent-disk-workspaces) at 4,608
   and 100,000 files. Retain the full comparison after lost history and the
   independent checksum check for checkouts and offline installs.
-- Add background propagation for long-running readers only after measuring
-  real save-to-observation latency, watcher delivery and idle cost.
-  Measure transfer time separately before replacing staging with shared
+- Preserve the continuous inotify and idle checks above. Measure
+  transfer time separately before replacing staging with shared
   memory. Keep the same apply and acknowledgement protocol across transports.
 - Treat writeback as a separate opt-in mode. Require a durable common base,
   explicit conflict reporting, preservation of both versions, safe host

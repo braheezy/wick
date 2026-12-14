@@ -130,6 +130,41 @@ pub fn For(comptime capacity: usize) type {
             return error.Enumeration;
         }
 
+        // Editors often rename an unindexed temporary file over a known
+        // sibling. Verify that whole directory, including missing children.
+        pub fn inspectParent(
+            self: *Bulk,
+            index: *const wire.IndexFor(capacity),
+            root: c_int,
+            confined: u32,
+            parent: []const u8,
+        ) !void {
+            const prefix = if (parent.len == 0) "" else blk: {
+                const pos = index.position(parent) orelse return error.Membership;
+                const entry = index.entries[pos];
+                if (entry.digest != null) return error.Membership;
+                break :blk entry.path;
+            };
+            var buf: [256]u8 = undefined;
+            const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{
+                if (prefix.len == 0) "." else prefix,
+            }, 0);
+            const fd = c.openat(root, name.ptr, @bitCast(confined | sdk.O_DIRECTORY));
+            if (fd < 0) return error.OpenDirectory;
+            defer std.debug.assert(c.close(fd) == 0);
+            self.seen = .empty;
+            self.changed = .empty;
+            try self.directory(index, fd, prefix);
+            for (index.items(), 0..) |item, pos| {
+                if (!std.mem.startsWith(u8, item.path, prefix)) continue;
+                if (prefix.len > 0 and (item.path.len == prefix.len or
+                    item.path[prefix.len] != '/')) continue;
+                const start = prefix.len + @as(usize, @intFromBool(prefix.len != 0));
+                if (std.mem.indexOfScalar(u8, item.path[start..], '/') != null) continue;
+                if (!self.seen.isSet(pos)) return error.Membership;
+            }
+        }
+
         pub fn inspect(self: *Bulk, index: *const wire.IndexFor(capacity), root: c_int, confined: u32) !void {
             self.seen = .empty;
             self.changed = .empty;

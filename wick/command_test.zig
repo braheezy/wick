@@ -5,6 +5,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "watch")) return watch(io);
+    if (std.mem.eql(u8, arg, "read-save")) {
+        var value: [64]u8 = undefined;
+        try std.Io.File.stdout().writeStreamingAll(io, try cwd.readFile(io, "save", &value));
+        return;
+    }
+    if (std.mem.eql(u8, arg, "hold")) {
+        try std.Io.sleep(io, .fromSeconds(2), .awake);
+        return;
+    }
     if (std.mem.eql(u8, arg, "mirror")) {
         return @import("workspace_probe.zig").run(io, args.next() orelse return error.NoDigest);
     }
@@ -177,4 +187,30 @@ fn verifyPolicy() !void {
     }
     if (linux.errno(linux.syscall1(.unshare, 0)) != .PERM) return error.Unshare;
     if (linux.errno(linux.syscall2(.clone3, 0, 0)) != .NOSYS) return error.CloneFallback;
+}
+
+// Linux 6.12.121 include/uapi/linux/inotify.h. Watch the parent across
+// atomic replacement, then reopen the file only on a kernel notification.
+fn watch(io: std.Io) !void {
+    const linux = std.os.linux;
+    const raw = linux.inotify_init1(linux.IN.CLOEXEC);
+    if (linux.errno(raw) != .SUCCESS) return error.Inotify;
+    const fd: i32 = @intCast(raw);
+    defer std.debug.assert(linux.close(fd) == 0);
+    const mask = linux.IN.MOVED_TO | linux.IN.DELETE | linux.IN.MOVED_FROM;
+    if (linux.errno(linux.inotify_add_watch(fd, ".", mask)) != .SUCCESS) return error.Watch;
+    const stdout = std.Io.File.stdout();
+    try stdout.writeStreamingAll(io, "watching\n");
+    for (0..1024) |_| {
+        var events: [4096]u8 = undefined;
+        const n = linux.read(fd, &events, events.len);
+        if (n == 0 or n > events.len) return error.ReadEvent;
+        var buf: [64]u8 = undefined;
+        const value = std.Io.Dir.cwd().readFile(io, "save", &buf) catch |err| switch (err) {
+            error.FileNotFound => "missing\n",
+            else => return err,
+        };
+        try stdout.writeStreamingAll(io, value);
+    }
+    return error.EventLimit;
 }

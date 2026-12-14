@@ -32,7 +32,8 @@ pub fn main(init: std.process.Init) !void {
     if (trial.replica and args.len > expected) {
         const prefix = "workspace-watches=";
         const option = args[args.len - 1];
-        if (std.mem.eql(u8, option, "workspace-disk")) {
+        trial.follow = std.mem.eql(u8, option, "workspace-follow");
+        if (trial.follow or std.mem.eql(u8, option, "workspace-disk")) {
             if (!volumes_enabled) return error.MissingVolumeDisk;
             trial.workspace_disk = true;
             args = args[0 .. args.len - 1];
@@ -339,6 +340,19 @@ fn volumeSession(
     try result;
 }
 
+const Feed = opaque {};
+extern fn feed_open(path: [*:0]const u8, sink: *anyopaque) ?*Feed;
+extern fn feed_close(feed: *Feed) void;
+
+comptime {
+    if (wick_enabled and volumes_enabled) @export(&workspaceEvent, .{ .name = "tree_event" });
+}
+
+fn workspaceEvent(context: *anyopaque, path: ?[*]const u8, len: usize) callconv(.c) void {
+    const workspace: *@import("wick").Workspace = @ptrCast(@alignCast(context));
+    workspace.hint(if (path) |bytes| bytes[0..len] else null);
+}
+
 // Keep client admission and the staging directory alive across one
 // replacement. Each boot owns a fresh worker, control channel and VM.
 fn imageSession(
@@ -371,6 +385,14 @@ fn imageSession(
         server.workspace = &workspace;
     }
     defer if (trial.replica) workspace.deinit();
+    const feed = if (wick_enabled and volumes_enabled and trial.follow) blk: {
+        if (!trial.pair) return error.RequiresPair;
+        try workspace.subscribe(trial.project.?);
+        break :blk feed_open(trial.project.?.ptr, &workspace) orelse return error.WorkspaceFeed;
+    } else null;
+    defer if (wick_enabled and volumes_enabled) {
+        if (feed) |stream| feed_close(stream);
+    };
     if (trial.project) |path| {
         server.project = .{
             .path = path,
@@ -431,6 +453,7 @@ const Trial = struct {
     watch_budget: ?usize = null,
     workspace_bulk: bool = false,
     workspace_disk: bool = false,
+    follow: bool = false,
     foreground: ?*@import("wick") = null,
     store: ?std.Io.Dir = null,
     notify: bool = false,

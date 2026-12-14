@@ -98,15 +98,52 @@ fn patch(self: *Self, ws: *Workspace, batch: *disk.Batch) !void {
     }
 }
 
-pub fn publish(self: *Self, ws: *Workspace) !void {
+// Event names are lookup keys only. Open exclusively through the pinned
+// root and the validated index. Unknown names require a membership scan.
+fn select(self: *Self, ws: *Workspace, hints: *const Workspace.Hints) bool {
+    if (hints.count == 0) return false;
+    self.bulk.changed = .empty;
+    var unknown = false;
+    var parent: ?[]const u8 = null;
+    var siblings = true;
+    for (hints.paths[0..hints.count]) |*name| {
+        const path = std.mem.sliceTo(name, 0);
+        const dir = std.fs.path.dirnamePosix(path) orelse "";
+        if (!std.mem.eql(u8, parent orelse dir, dir)) siblings = false;
+        parent = dir;
+        const pos = self.index.position(path) orelse {
+            unknown = true;
+            continue;
+        };
+        if (self.index.entries[pos].digest == null) return false;
+        self.bulk.changed.set(self.bulk.slots[pos]);
+    }
+    if (unknown) {
+        if (!siblings) return false;
+        self.bulk.inspectParent(&self.index, ws.root, Workspace.confined, parent.?) catch
+            return false;
+    }
+    return true;
+}
+
+pub fn publish(self: *Self, ws: *Workspace, hints: ?*const Workspace.Hints) !void {
     errdefer self.valid = false;
     var batch = disk.Batch{ .base = if (ws.published) ws.last_digest else @splat(0), .target = undefined };
-    if (self.valid) self.bulk.inspect(&self.index, ws.root, Workspace.confined) catch {
-        self.valid = false;
-    };
+    const direct = self.valid and hints != null and self.select(ws, hints.?);
+    if (self.valid and !direct) {
+        self.bulk.inspect(&self.index, ws.root, Workspace.confined) catch {
+            self.valid = false;
+        };
+    }
     if (self.valid) {
         if (self.bulk.changed.count() == 0) return;
-        try self.patch(ws, &batch);
+        self.patch(ws, &batch) catch |err| {
+            if (!direct) return err;
+            // A known file may have disappeared or become a directory.
+            batch.count = 0;
+            try self.rebuild(ws);
+        };
+        if (direct and batch.count > 0) ws.direct += 1;
     } else try self.rebuild(ws);
     self.valid = true;
     const body = self.body[0..self.len];

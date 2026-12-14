@@ -27,6 +27,14 @@ scan_only: bool = false,
 use_bulk: bool = false,
 persistent: bool = false,
 disk: ?*Disk = null,
+publication: Io.Mutex = .init,
+events: [2]i32 = .{ -1, -1 },
+lost: std.atomic.Value(bool) = .init(false),
+prefix: []const u8 = "",
+hints_lock: Io.Mutex = .init,
+hints: Hints = .{},
+direct: usize = 0,
+signalled: std.atomic.Value(bool) = .init(false),
 bulk: ?*Bulk = null,
 bulk_passes: usize = 0,
 bulk_reads: usize = 0,
@@ -62,7 +70,51 @@ fn reset(self: *Workspace) void {
     self.changed = .empty;
 }
 
+pub const Hints = struct {
+    paths: [@import("disk_wire.zig").changes_max][256]u8 = undefined,
+    count: usize = 0,
+
+    fn add(self: *Hints, prefix: []const u8, absolute: []const u8) bool {
+        if (self.count == self.paths.len or absolute.len <= prefix.len) return false;
+        if (!std.mem.startsWith(u8, absolute, prefix) or absolute[prefix.len] != '/') return false;
+        const relative = absolute[prefix.len + 1 ..];
+        wire.validate(relative) catch return false;
+        const path = &self.paths[self.count];
+        @memcpy(path[0..relative.len], relative);
+        path[relative.len] = 0;
+        self.count += 1;
+        return true;
+    }
+};
+
+pub fn subscribe(self: *Workspace, prefix: []const u8) !void {
+    self.prefix = prefix;
+    std.debug.assert(self.persistent and self.events[0] == -1);
+    if (sdk.socketpair(sdk.AF_UNIX, sdk.SOCK_STREAM, 0, &self.events) != 0)
+        return error.SocketPairFailed;
+}
+
+// FSEvents paths are never authority. One unread byte covers any number
+// of hints. Loss is sticky until the next serialized disk publication.
+pub fn hint(self: *Workspace, path: ?[]const u8) void {
+    if (path != null and self.hints_lock.tryLock()) {
+        defer self.hints_lock.unlock(self.io);
+        if (!self.hints.add(self.prefix, path.?)) self.lost.store(true, .release);
+    } else self.lost.store(true, .release);
+    if (self.signalled.swap(true, .acq_rel)) return;
+    if (sdk.send(self.events[1], "!", 1, sdk.MSG_DONTWAIT) != 1) {
+        self.signalled.store(false, .release);
+        self.lost.store(true, .release);
+        std.log.warn("workspace notification failed", .{});
+    }
+}
+
 pub fn deinit(self: *Workspace) void {
+    if (self.events[0] >= 0 and !@import("builtin").is_test)
+        std.log.info("workspace direct={d}", .{self.direct});
+    for (self.events) |fd| {
+        if (fd >= 0) std.debug.assert(c.close(fd) == 0);
+    }
     self.reset();
     if (self.scan) |scan| std.heap.page_allocator.destroy(scan);
     self.scan = null;
@@ -311,14 +363,31 @@ fn stable(self: *Workspace, scan: *Scan, attempt: usize) !?[]const u8 {
     return second;
 }
 
-pub fn publish(self: *Workspace) !void {
-    if (self.persistent) {
-        if (self.disk == null) {
-            self.disk = try std.heap.page_allocator.create(Disk);
-            self.disk.?.valid = false;
-        }
-        return self.disk.?.publish(self);
+pub fn follow(self: *Workspace) !void {
+    std.debug.assert(self.persistent);
+    var batch: Hints = .{};
+    self.hints_lock.lockUncancelable(self.io);
+    self.signalled.store(false, .release);
+    batch.count = self.hints.count;
+    @memcpy(batch.paths[0..batch.count], self.hints.paths[0..batch.count]);
+    self.hints.count = 0;
+    self.hints_lock.unlock(self.io);
+    return self.publishDisk(&batch);
+}
+
+fn publishDisk(self: *Workspace, hints: ?*const Hints) !void {
+    self.publication.lockUncancelable(self.io);
+    defer self.publication.unlock(self.io);
+    if (self.disk == null) {
+        self.disk = try std.heap.page_allocator.create(Disk);
+        self.disk.?.valid = false;
     }
+    if (self.lost.swap(false, .acq_rel)) self.disk.?.valid = false;
+    return self.disk.?.publish(self, hints);
+}
+
+pub fn publish(self: *Workspace) !void {
+    if (self.persistent) return self.publishDisk(null);
     if (self.watch_budget > watch_limit) return error.InvalidWatchBudget;
     errdefer self.reset();
     if (!try self.needsScan()) return;
@@ -565,4 +634,80 @@ test "disk workspace bounds deltas and restores a full generation after rejected
     const batch = try disk_wire.decode(staged[0..try disk_wire.headerSize(staged)]);
     try t.expectEqual(0, batch.count);
     try t.expect(!std.mem.eql(u8, &previous, &batch.target));
+}
+
+test "follow coalesces hints and rebuilds after loss, overflow or invalid paths" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    var ws = Workspace{
+        .io = t.io,
+        .root = source.dir.handle,
+        .stage = stage.dir,
+        .persistent = true,
+    };
+    defer ws.deinit();
+    try ws.subscribe("/project");
+    try source.dir.writeFile(t.io, .{ .sub_path = "save", .data = "a" });
+    try ws.publish();
+    for (0..5) |turn| {
+        try source.dir.writeFile(t.io, .{ .sub_path = "save", .data = "bcdef"[turn..] });
+        const previous = ws.last_digest;
+        ws.hint("/project/save");
+        switch (turn) {
+            0 => ws.hint("/project/save"),
+            1 => ws.hint(null),
+            2 => for (0..64) |_| ws.hint("/project/save"),
+            3 => ws.hint("/project/../outside"),
+            4 => ws.hint("/project-other/save"),
+            else => unreachable,
+        }
+        var bytes: [2]u8 = undefined;
+        try t.expect(sdk.recv(ws.events[0], &bytes, bytes.len, sdk.MSG_DONTWAIT) == 1);
+        try t.expectEqual(turn != 0, ws.lost.load(.acquire));
+        try ws.follow();
+        try t.expectEqual(1, ws.direct);
+        try t.expect(!std.mem.eql(u8, &previous, &ws.last_digest));
+        const current = ws.last_digest;
+        try ws.publish();
+        try t.expectEqual(current, ws.last_digest);
+    }
+    try source.dir.deleteFile(t.io, "save");
+    ws.hint("/project/save");
+    try ws.follow();
+    try t.expectEqual(0, ws.disk.?.index.count);
+}
+
+test "temporary names recheck one indexed parent and detect deleted siblings" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    var ws = Workspace{
+        .io = t.io,
+        .root = source.dir.handle,
+        .stage = stage.dir,
+        .persistent = true,
+    };
+    defer ws.deinit();
+    try ws.subscribe("/project");
+    try source.dir.createDir(t.io, "src", .default_dir);
+    try source.dir.createDir(t.io, "src2", .default_dir);
+    try source.dir.writeFile(t.io, .{ .sub_path = "src/known", .data = "old" });
+    try source.dir.writeFile(t.io, .{ .sub_path = "src/other", .data = "other" });
+    try source.dir.writeFile(t.io, .{ .sub_path = "src2/known", .data = "unrelated" });
+    try ws.publish();
+    try source.dir.writeFile(t.io, .{ .sub_path = "src/known", .data = "new" });
+    ws.hint("/project/src/.tmp");
+    ws.hint("/project/src/known");
+    try ws.follow();
+    try t.expectEqual(1, ws.direct);
+    try source.dir.deleteFile(t.io, "src/other");
+    ws.hint("/project/src/.tmp");
+    try ws.follow();
+    try t.expect(ws.disk.?.index.position("src/other") == null);
+    try t.expect(ws.disk.?.index.position("src2/known") != null);
 }

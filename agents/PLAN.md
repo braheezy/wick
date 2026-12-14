@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage B verified for the opt-in disk workspace.** The [ext4 probe](WORKSPACES.md#persistent-disk-workspaces) mounted 100,000 files in Linux, recovered after forced VM loss and copied only the missing 1 KiB file. Single-edit latency remains well above target. Next address Storage C with bounded background reconciliation, loss detection and save-to-observation measurements. Preserve explicit command barriers, read-only replicas and ordinary live VirtioFS binds. Keep Compose deferred.
+**Storage C verified for opt-in read-only pair sessions.** [Continuous workspaces](WORKSPACES.md#continuous-workspaces) deliver editor saves to Linux inotify at 4,608 and 100,000 files. The 5 ms p95 target remains open. Storage D is next. Keep writeback disabled until conflict preservation and crash recovery are verified. Preserve command barriers, ordinary live VirtioFS binds and the Compose deferral.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"
