@@ -2,12 +2,15 @@ const std = @import("std");
 pub fn main(init: std.process.Init.Minimal) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
-    var buf: [32]u8 = undefined;
-    if (!std.mem.eql(u8, try cwd.readFile(io, "data", &buf), "upper")) return error.BadData;
-    if (!std.mem.eql(u8, try cwd.readFile(io, "opaque/upper", &buf), "keep")) return error.Opaque;
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "mirror")) {
+        return @import("workspace_probe.zig").run(io, args.next() orelse return error.NoDigest);
+    }
+    var buf: [32]u8 = undefined;
+    if (!std.mem.eql(u8, try cwd.readFile(io, "data", &buf), "upper")) return error.BadData;
+    if (!std.mem.eql(u8, try cwd.readFile(io, "opaque/upper", &buf), "keep")) return error.Opaque;
     const guard_policy = std.mem.eql(u8, arg, "guard-policy");
     if (guard_policy or std.mem.eql(u8, arg, "policy")) {
         try verifyPolicy();

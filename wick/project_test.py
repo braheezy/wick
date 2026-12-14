@@ -6,7 +6,7 @@ import time
 import subprocess
 
 
-def run(docker, env, work, writable, tools=None):
+def run(docker, env, work, writable, tools=None, mirror=None):
     def cli(*args, ok=True):
         result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=30)
         if (result.returncode == 0) != ok:
@@ -23,6 +23,9 @@ def run(docker, env, work, writable, tools=None):
 
     if tools:
         import project_dev
+        if mirror:
+            import workspace_test
+            return workspace_test.run(cli, execute, env["DOCKER_HOST"], work, tools, mirror)
         return project_dev.run(cli, execute, work, tools)
 
     secret = work.parent / "outside"

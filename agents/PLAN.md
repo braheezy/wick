@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Next — reduce metadata traffic before Compose.** [Lookup polling](BENCHMARKS.md#live-project-worker) cut mounted hashing from 47.53 to 34.42 ms and clean Git status from 60.22 to 43.14 ms. The same project trace still shows about two GETATTR requests per LOOKUP. Separate directory revalidation from file attributes before testing batching or coherent invalidation. Keep zero leases as the correctness control and repeat the live edit, Git and isolation checks.
+**Next — test synchronized workspaces at scale and retain live bind compatibility.** The [guest-native probe](WORKSPACES.md) brought all five warm medians within 4% of guest-local controls. Test bounded change detection, persistent storage and recovery with larger projects before exposing a workspace mode. For ordinary binds keep zero leases and [lookup polling](BENCHMARKS.md#live-project-worker). Separate directory revalidation from file attributes to target Kiri parity without sacrificing edit visibility. Compose remains deferred.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"

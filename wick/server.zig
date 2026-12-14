@@ -1320,6 +1320,7 @@ test {
     _ = @import("pull.zig");
 }
 test {
+    _ = @import("workspace_probe.zig");
     _ = @import("rootfs.zig");
     _ = @import("isolation.zig");
 }

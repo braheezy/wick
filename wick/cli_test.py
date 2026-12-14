@@ -535,11 +535,11 @@ def run(probe, image, *options):
         return volume_test.run(probe, staging, program, image, options[1],
                                options[0] != "--volumes", service, options[0])
     tools = None
-    if "--project-dev" in options:
-        if not program or len(options) != 2 or options[0] != "--project-dev":
-            raise ValueError("--project-dev requires one ARM64 tools directory")
+    if options and options[0] in ("--project-dev", "--workspace"):
+        if not program or len(options) != 2:
+            raise ValueError("expected one ARM64 tools directory")
         tools = Path(options[1]).resolve(strict=True)
-        options = ["--project-dev"]
+        options = options[:1]
     modes = set(options) - {"--connected"}
     if len(modes) > 1:
         raise ValueError(options)
@@ -614,7 +614,8 @@ def run(probe, image, *options):
             try:
                 if project:
                     import project_test
-                    project_test.run(docker, env, work, access == "rw", tools)
+                    project_test.run(docker, env, work, access == "rw", tools,
+                                     program if mode == "--workspace" else None)
                     vm.terminate()
                 elif serving:
                     import serve_test

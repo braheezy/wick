@@ -32,7 +32,7 @@ def report(label, samples):
               flush=True)
 
 
-def git_status(shell, path):
+def git_status(shell, path, mirror=None):
     command = " ".join(repo.COMMANDS["status"])
     for dirty in (False, True):
         if dirty:
@@ -54,10 +54,19 @@ def git_status(shell, path):
         print("index refresh ms", round(elapsed, 2), flush=True)
         commands = {"repo": f"cd repo; {GIT} {command}", "private": private,
                     local: f"cd {local}; {GIT} {command}"}
+        if mirror:
+            print("Git barrier ms, bytes", mirror.sync(), flush=True)
+            commands["replica"] = f"cd /tmp/replica/repo; {GIT} {command}"
         times = {key: [] for key in commands}
         for turn in range(ROUNDS + 1):
             for root in reversed(times) if turn % 2 else times:
-                output, elapsed = sample(shell, commands[root])
+                if root == "replica":
+                    start = time.monotonic_ns()
+                    mirror.sync()
+                    output = shell(commands[root])
+                    elapsed = (time.monotonic_ns() - start) / 1e6
+                else:
+                    output, elapsed = sample(shell, commands[root])
                 if output != reference:
                     raise RuntimeError(("unexpected guest git status", root, output, reference))
                 if turn:
@@ -107,9 +116,9 @@ BUILD = f"""
 """
 
 
-def build(shell, work):
+def build(shell, work, mirror=None):
     source = work / "src"
-    source.mkdir()
+    source.mkdir(exist_ok=mirror is not None)
     decl = "".join(f"int f{i}(void);" for i in range(MODULES))
     expr = "+".join(f"f{i}()" for i in range(MODULES))
     (source / "entry.c").write_text(decl + f"void _exit(int); void _start(void){{_exit({expr});}}\n")
@@ -117,6 +126,9 @@ def build(shell, work):
         (source / f"m{i}.c").write_text(f"int f{i}(void){{return {i};}}\n")
     shell("mkdir /tmp/live /tmp/local; cp -R src /tmp/src; cp -R src /tmp/ref; chmod u+w /tmp/src/m0.c /tmp/ref/m0.c")
     targets = {"src": "/tmp/live", "/tmp/src": "/tmp/local"}
+    if mirror:
+        shell("mkdir /tmp/mirror-out")
+        targets["/tmp/replica/src"] = "/tmp/mirror-out"
     times = {key: [] for key in targets}
     leaf = source / "m0.c"
     for turn in range(ROUNDS + 1):
@@ -139,7 +151,10 @@ def build(shell, work):
         changed = 1 if turn else MODULES + 1
         for root in reversed(targets) if turn % 2 else targets:
             start = time.monotonic_ns()
-            output = shell(BUILD, root, targets[root])
+            if root == "/tmp/replica/src":
+                output = mirror.build(shell, BUILD, root, targets[root])
+            else:
+                output = shell(BUILD, root, targets[root])
             elapsed = (time.monotonic_ns() - start) / 1e6
             if output != f"{changed} {code}\n".encode() + hashes:
                 raise RuntimeError(("incremental mismatch", root, turn, output, clean))
@@ -148,7 +163,7 @@ def build(shell, work):
     report("incremental C", times)
 
 
-def run(cli, execute, work, tools):
+def run(cli, execute, work, tools, mirror=None):
     (work / "tools").mkdir()
     for name in (*repo.TOOLS, "tcc", "libm.so.6", "libdl.so.2", "libpthread.so.0"):
         shutil.copyfile(tools / name, work / "tools" / name)
@@ -167,7 +182,9 @@ def run(cli, execute, work, tools):
     if not before - 2 <= guest <= int(time.time()) + 2:
         raise RuntimeError(("guest realtime outside host window", before, guest))
     print(versions.decode(), flush=True)
-    git_status(shell, work / "repo")
-    build(shell, work)
+    if mirror:
+        mirror.setup(shell)
+    git_status(shell, work / "repo", mirror)
+    build(shell, work, mirror)
     cli("stop", "-t", "0", "dev")
     cli("rm", "dev")
