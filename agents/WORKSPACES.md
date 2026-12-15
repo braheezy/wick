@@ -352,6 +352,15 @@ the entire updated manifest locally. A ten-byte path needs a 151-byte
 header for one replacement. This is a logical read size, excluding
 filesystem framing and read-ahead.
 
+For 16–64 file replacements that fit in 128 KiB including four bytes
+per length, WD02 stages the file bytes already read and hashed by the
+host. The checked header identifies the transport and byte count.
+The packet follows the header in record order, then the complete WR01
+body. No-change commands skip the packet. Full recovery skips it too.
+If any member overflows the budget the whole delta uses WD01. Membership
+changes and larger change sets retain the full reconciliation path.
+See [transport measurements](#workspace-transport) for the threshold.
+
 The [guest](../wick/disk_guest.zig) exposes only a read-only clone of the
 tree. It removes and syncs the old ready marker before mutation. It
 checks changed file hashes before rename and verifies the path and record
@@ -383,7 +392,7 @@ restoring mtime. The edit row includes the Docker CLI and file read.
 | First boot project bytes including four edits | 4,722,688 | 102,404,096 |
 | Recovery project bytes | 1,024 | 1,024 |
 
-The host index allocation is 52,232,976 bytes. Compile-time checks cap
+The host index now occupies 52,364,056 bytes including the batch buffer. Compile-time checks cap
 it at 52 MiB and cap guest audit and file buffers together at 32 MiB.
 These bounds exclude the VM, kernel caches and other process allocations.
 A deep full walk holds at most the pinned root, a directory iterator at
@@ -407,6 +416,106 @@ host operation and independent reference hashing were 289.69 ms and
 690.67 ms. These are single observations. The 5 ms edit p95 goal
 remains open. Profile discovery, local publication and durability costs
 separately before changing the default.
+
+## Workspace transport
+
+Use the stage and 768 MiB ext4 seed from [the disk probes](#run-the-disk-probes).
+The benchmark uses the pinned Linux 6.12.121 build with two extra options.
+Run with an ARM64 BuildKit builder. The normal kernel stays unchanged.
+
+```sh
+mkdir "$work/input"
+cp guest/kernel/Dockerfile guest/kernel/packages.sha256 guest/kernel/wisp.config "$work/input/"
+printf '\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n' >>"$work/input/wisp.config"
+docker buildx build --platform linux/arm64 --output "type=local,dest=$work/uio" "$work/input"
+(cd "$work/uio" && shasum -a 256 -c <<'SUMS'
+a4d15915e09cfd977f45958e5a8887099b92f4f43f65fb146a02aa118da037e2  Image
+a738c02997b324b260cdf1534f70695737325697c4a63b5457425cc1ea2185a3  config
+SUMS
+)
+for mode in --workspace-transport --workspace-transport-large; do
+  zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
+    -Dwick-volumes=true -Doptimize=ReleaseSafe -- \
+    "$work/uio/Image" "$mode" "$work/seed.ext4"
+done
+```
+
+The [driver](../wick/transport_test.py) boots one fresh VM per transport
+with the same reserved memory, image fixture and disk seed. Each run cycles
+through 1, 16 and 64 edits to 1 KiB files. Docker exec checks every changed
+byte in Linux. Discard one warmup per width, then report 20 samples per
+width, with nearest-rank p95. These are command barriers with a full host
+metadata scan. Follow and writeback are disabled.
+
+- `files` reads each replacement through the read-only export.
+- `bundle` reads one staged packet after the header.
+- `shared` uses the same packet on the [reserved pages](../guest/ring.dts).
+  A PAGE session has one project owner. The stopped vCPU owner copies
+  the length and packet immediately before issuing the M exec serial.
+  PID 1 snapshots it before fork through a validated UIO mapping excluded
+  from children. Only one exec can hold the grant. A cancelled transfer
+  without a snapshot can use full reconciliation on retry.
+
+All three modes stage the complete recovery manifest and use identical
+digest checks, ext4 commit order and exec acknowledgement. Host timers
+cover discovery including changed-file reads and hashing, WR01 hashing,
+and atomic publication. Guest timers cover opening and decoding the header
+including inline reads, individual source reads, UIO snapshot and durability
+(marker invalidation and final commit). Guest total includes application
+of the delta. The combined column sums host phases and guest total per
+sample, excluding dispatch and the host copy to shared pages. CLI wall
+time includes dispatch, diagnostics, process startup and verification.
+The driver prints microseconds. The table shows medians in milliseconds
+and includes p95 for CLI wall time. Each phase has its own median.
+Run order and differences in filesystem commit time can affect both
+tails and totals. Compare the transfer columns directly.
+
+| Files | Edits | Mode | Scan | Hash | Stage | Header | Reads | Copy | Sync | Guest | CLI median / p95 |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,608 | 1 | files | 8.50 | 0.08 | 0.30 | 0.09 | 0.15 | 0.00 | 7.44 | 7.76 | 31.55 / 31.87 |
+| 4,608 | 1 | bundle | 8.58 | 0.08 | 0.29 | 0.10 | 0.00 | 0.00 | 6.95 | 7.12 | 30.96 / 31.50 |
+| 4,608 | 1 | shared | 8.55 | 0.08 | 0.28 | 0.09 | 0.00 | 0.00 | 7.10 | 7.26 | 31.20 / 31.91 |
+| 4,608 | 16 | files | 8.05 | 0.08 | 0.28 | 0.09 | 1.77 | 0.00 | 7.50 | 9.86 | 33.37 / 34.18 |
+| 4,608 | 16 | bundle | 8.04 | 0.08 | 0.29 | 0.11 | 0.00 | 0.00 | 7.22 | 7.76 | 31.19 / 32.15 |
+| 4,608 | 16 | shared | 8.00 | 0.08 | 0.27 | 0.09 | 0.00 | 0.01 | 7.00 | 7.53 | 31.16 / 32.67 |
+| 4,608 | 64 | files | 8.50 | 0.08 | 0.28 | 0.10 | 6.88 | 0.00 | 8.71 | 17.59 | 41.85 / 42.81 |
+| 4,608 | 64 | bundle | 8.53 | 0.08 | 0.29 | 0.13 | 0.00 | 0.00 | 7.34 | 8.99 | 33.06 / 33.70 |
+| 4,608 | 64 | shared | 8.46 | 0.08 | 0.26 | 0.10 | 0.00 | 0.04 | 7.25 | 8.90 | 33.02 / 33.64 |
+| 100,000 | 1 | files | 167.87 | 1.72 | 0.79 | 0.13 | 0.18 | 0.00 | 7.30 | 7.73 | 193.52 / 200.47 |
+| 100,000 | 1 | bundle | 167.22 | 1.72 | 0.79 | 0.18 | 0.00 | 0.00 | 7.15 | 7.40 | 192.41 / 204.86 |
+| 100,000 | 1 | shared | 170.88 | 1.72 | 0.77 | 0.17 | 0.00 | 0.00 | 7.33 | 7.58 | 196.20 / 199.56 |
+| 100,000 | 16 | files | 165.58 | 1.73 | 0.77 | 0.13 | 2.30 | 0.00 | 7.44 | 10.20 | 194.69 / 204.53 |
+| 100,000 | 16 | bundle | 166.68 | 1.71 | 0.78 | 0.19 | 0.00 | 0.00 | 7.37 | 8.07 | 192.35 / 199.31 |
+| 100,000 | 16 | shared | 169.80 | 1.73 | 0.81 | 0.16 | 0.00 | 0.01 | 7.47 | 8.08 | 196.05 / 198.86 |
+| 100,000 | 64 | files | 169.33 | 1.72 | 0.82 | 0.16 | 7.53 | 0.00 | 8.87 | 18.82 | 205.54 / 214.84 |
+| 100,000 | 64 | bundle | 168.70 | 1.72 | 0.78 | 0.20 | 0.00 | 0.00 | 7.12 | 9.14 | 195.73 / 202.16 |
+| 100,000 | 64 | shared | 170.71 | 1.72 | 0.78 | 0.16 | 0.00 | 0.04 | 7.88 | 9.91 | 198.70 / 204.02 |
+
+At 64 edits the batch eliminated 6.88–7.53 ms of source reads, with
+less than 0.05 ms additional median header time. At 16 edits it saved
+1.77–2.30 ms of reads. Use 16 as the smallest measured multi-file case.
+Widths 2–15 and larger file sizes remain unmeasured. A single source
+read cost under 0.2 ms while durability took about 7 ms. Keep WD01 for
+small counts. Shared pages gave no consistent improvement over staging
+the packet. Keep them opt-in for profiling. On 100,000 files the scan
+alone took 166–171 ms. Reducing that cost requires preserving command
+freshness even when watch events arrive late or go missing.
+
+### Stock kernel verification
+
+The ReleaseSafe disk probe added a 16-file inline edit after four single
+edits. First-boot project reads stayed at 4,722,688 and 102,404,096 bytes.
+Each forced-loss recovery restored one KiB and matched the whole tree.
+The 4,608-file probe also served an unchanged exec from the header alone,
+refused to run a command with a corrupt new packet, reconciled without a
+ready marker, and verified Git checkout and offline npm install outputs.
+
+The 4,608-file follow probe observed in-place and atomic save p95 of
+13.94 and 14.00 ms with no measurable VM process CPU over ten idle seconds.
+It covered burst delivery, invalid-source rejection, sibling progress and
+restart. The separate checkpoint probe passed conflict, interrupted
+publication and lost-VM recovery checks. These results leave the 5 ms
+propagation goal open.
 
 ## Continuous workspaces
 
@@ -699,13 +808,9 @@ known path and serialized writers. There is no general reverse watcher,
 automatic merge, persistent recovery or safe concurrent writeback here.
 Do not enable writeback on a real project based on this experiment.
 
-Next measure discovery on larger trees with a bounded descriptor budget.
-Use the [existing detector experiments](NOTES.md#73-filesystem-sharing)
-to compare directory watches with batched metadata reads and missed-event
-recovery. Measure persistent ext4 staging, command-to-command idle CPU,
-concurrent writers and background visibility. Compare delta transport
-against the existing shared-memory channel once timings isolate transport
-cost. Retain the live bind control and compare equivalent visibility
+The native experiments above cover discovery, ext4 persistence, idle CPU,
+background visibility, checkpoint conflicts and [delta transport](#workspace-transport).
+Retain the live bind control and compare equivalent visibility
 guarantees before claiming parity with Kiri or Colima.
 
 ## Moving the coordinator into Wick

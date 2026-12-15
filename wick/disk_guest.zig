@@ -7,6 +7,45 @@ const linux = std.os.linux;
 const wire = @import("replica.zig");
 const disk = @import("disk_wire.zig");
 const cache = "/image/cache";
+const ring = @import("ring.zig");
+var pages: ?*ring.Region = null;
+var copied: disk.Packet = .{};
+var copy_us: i64 = 0;
+
+pub fn map() !void {
+    pages = try @import("uio.zig").map() orelse return error.MissingWorkspacePages;
+}
+
+pub fn unmap() void {
+    if (linux.munmap(pages.?, ring.size) != 0) std.process.exit(52);
+    pages = null;
+}
+
+// Snapshot in PID 1 before fork. The UIO mapping itself is DONTFORK.
+// Device memory requires naturally aligned loads on arm64.
+pub fn snapshot(upload: bool) !void {
+    copied.len = 0;
+    copy_us = 0;
+    if (!upload) return;
+    const io = Io.Threaded.global_single_threaded.io();
+    const start = Io.Clock.awake.now(io);
+    const region = pages orelse return error.NoMapping;
+    const words: *volatile [ring.size / 4]u32 = @ptrCast(@alignCast(region));
+    const len = words[0];
+    if (len == 0 or len > copied.bytes.len) return error.BadLength;
+    for (0..(len + 3) / 4) |i| {
+        std.mem.writeInt(u32, copied.bytes[i * 4 ..][0..4], words[1 + i], .little);
+    }
+    copied.len = len;
+    copy_us = start.durationTo(Io.Clock.awake.now(io)).toMicroseconds();
+}
+
+const Profile = struct {
+    enabled: bool = false,
+    reads_us: i64 = 0,
+};
+
+var profile: Profile = .{};
 const name = "wick-replica-v1";
 const options: Io.Dir.OpenOptions = .{ .iterate = true, .follow_symlinks = false };
 
@@ -119,7 +158,22 @@ const Audit = struct {
 };
 
 fn replace(io: Io, root: Io.Dir, tree: Io.Dir, src: Io.Dir, item: wire.Entry, data: *Data, remaining: *usize) !void {
+    const started = if (profile.enabled) Io.Clock.awake.now(io) else undefined;
     const bytes = try src.readFile(io, item.path, data);
+    if (profile.enabled) {
+        profile.reads_us += started.durationTo(Io.Clock.awake.now(io)).toMicroseconds();
+    }
+    return install(io, root, tree, item, bytes, remaining);
+}
+
+fn install(
+    io: Io,
+    root: Io.Dir,
+    tree: Io.Dir,
+    item: wire.Entry,
+    bytes: []const u8,
+    remaining: *usize,
+) !void {
     if (bytes.len > wire.file_max or bytes.len > remaining.*) return error.WorkspaceFull;
     remaining.* -= bytes.len;
     if (!std.mem.eql(u8, &wire.hash(bytes), &item.digest.?)) return error.WorkspaceChanged;
@@ -157,6 +211,12 @@ fn patch(io: Io, root: Io.Dir, tree: Io.Dir, src: Io.Dir, batch: *const disk.Bat
     const stat = try index.stat(io);
     if (stat.kind != .file or stat.nlink != 1 or stat.size > disk.body_max) return error.BadReplica;
     var remaining: usize = disk.bytes_max;
+    var rest: []const u8 = switch (batch.transport) {
+        .files => &.{},
+        .shared => copied.bytes[0..copied.len],
+        .bundle => data[0..batch.payload_len],
+    };
+    if (rest.len != batch.payload_len) return error.BadLength;
     for (batch.changes[0..batch.count], 0..) |item, i| {
         const offset = batch.offsets[i];
         const len = item.path.len + 2;
@@ -164,12 +224,18 @@ fn patch(io: Io, root: Io.Dir, tree: Io.Dir, src: Io.Dir, batch: *const disk.Bat
         if (offset + 32 > stat.size or try index.readPositionalAll(io, record[0..len], offset - len) != len or
             record[0] != item.path.len or record[1] != 1 or !std.mem.eql(u8, record[2..len], item.path))
             return error.BadOffset;
-        try replace(io, root, tree, src, item, data, &remaining);
+        if (batch.transport == .files) {
+            try replace(io, root, tree, src, item, data, &remaining);
+        } else {
+            try install(io, root, tree, item, try disk.Packet.take(&rest), &remaining);
+        }
         try index.writePositionalAll(io, &item.digest.?, offset);
     }
+    if (rest.len != 0) return error.BadLength;
 }
 
 fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
+    const started = Io.Clock.awake.now(io);
     const stage = try Io.Dir.openDirAbsolute(io, "/image/src", .{});
     defer stage.close(io);
     const file = try stage.openFile(io, wire.name, .{ .follow_symlinks = false });
@@ -180,6 +246,8 @@ fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
     const rest = header[disk.prefix..size];
     if (try file.readPositionalAll(io, rest, disk.prefix) != rest.len) return error.BadHeader;
     const batch = try disk.decode(header[0..size]);
+    profile = .{ .enabled = batch.profile and !start };
+    const inline_len = if (batch.transport == .bundle) batch.payload_len else 0;
     var current: [33]u8 = undefined;
     const previous = if (start) "" else root.readFile(io, "ready", &current) catch |err| switch (err) {
         error.FileNotFound => "",
@@ -189,12 +257,27 @@ fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
 
     const data = try std.heap.page_allocator.create(Data);
     defer std.heap.page_allocator.destroy(data);
-    const src = try stage.openDir(io, "project", .{ .follow_symlinks = false });
-    defer src.close(io);
+    // A cancelled exec may leave a staged generation without its page grant.
+    const available = batch.transport != .shared or copied.len != 0;
+    const incremental = available and batch.count != 0 and std.mem.eql(u8, &batch.base, previous);
+    // Skip inline contents entirely on a warm hit or full audit.
+    if (incremental and inline_len != 0) {
+        if (try file.readPositionalAll(io, data[0..inline_len], size) != inline_len)
+            return error.BadLength;
+    }
+    const received = Io.Clock.awake.now(io);
+    const needs_source = !incremental or batch.transport == .files;
+    const src = if (needs_source)
+        try stage.openDir(io, "project", .{ .follow_symlinks = false })
+    else
+        stage;
+    const opened = Io.Clock.awake.now(io);
+    defer if (needs_source) src.close(io);
     try discard(io, root, "ready");
     try discard(io, root, "pending");
     if (linux.fsync(root.handle) != 0) return error.WorkspaceSync;
-    if (batch.count != 0 and std.mem.eql(u8, &batch.base, previous)) {
+    const invalidated = Io.Clock.awake.now(io);
+    if (incremental) {
         try patch(io, root, tree, src, &batch, data);
     } else {
         const audit = try std.heap.page_allocator.create(Audit);
@@ -202,7 +285,7 @@ fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
         const reuse = try cached(io, root, audit, batch.target);
         var n: usize = 0;
         if (!reuse) {
-            n = try file.readPositionalAll(io, &audit.body, size);
+            n = try file.readPositionalAll(io, &audit.body, size + inline_len);
             const bytes = audit.body[0..n];
             if (n > disk.body_max or !std.mem.eql(u8, &wire.hash(bytes), &batch.target)) return error.BadManifest;
             try audit.next.decode(bytes);
@@ -215,6 +298,7 @@ fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
             try root.rename("pending", root, "index", io);
         }
     }
+    const applied = Io.Clock.awake.now(io);
     // Publish only after ext4 has committed the tree. Any error before
     // rename leaves the next exec on the full reconciliation path.
     if (linux.syncfs(root.handle) != 0) return error.WorkspaceSync;
@@ -224,4 +308,17 @@ fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
     try token.sync(io);
     try root.rename("pending", root, "ready", io);
     if (linux.fsync(root.handle) != 0) return error.WorkspaceSync;
+    if (profile.enabled) {
+        const done = Io.Clock.awake.now(io);
+        std.debug.print("transport_guest {s} {d} {d} {d} {d} {d} {d}\n", .{
+            @tagName(batch.transport),
+            batch.count,
+            started.durationTo(received).toMicroseconds(),
+            profile.reads_us,
+            copy_us,
+            opened.durationTo(invalidated).toMicroseconds() +
+                applied.durationTo(done).toMicroseconds(),
+            started.durationTo(done).toMicroseconds() + copy_us,
+        });
+    }
 }

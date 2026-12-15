@@ -276,6 +276,9 @@ The [guest-native workspace probe](WORKSPACES.md) checks macOS vnode events at
 command boundaries and publishes a content-verified batch to a private Linux
 directory. The [ext4 backend](WORKSPACES.md#persistent-disk-workspaces)
 keeps a private versioned index and verifies the replica on restart.
+[Small multi-file batches](WORKSPACES.md#workspace-transport) travel
+with the staged manifest to avoid repeated guest opens. Keep shared
+pages experimental and preserve the full recovery body on every path.
 [Continuous pair sessions](WORKSPACES.md#continuous-workspaces) also use
 FSEvents hints to refresh Linux files while applications run. Always
 reconcile read-only replicas independently at start and exec.

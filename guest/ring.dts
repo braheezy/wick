@@ -1,7 +1,12 @@
 /include/ "platform.dts"
 
 / {
-    // Devicetree Specification v0.4 §3.5. Private to the ring replay.
+    // Linux v6.12.121 drivers/uio/uio_pdrv_genirq.c, built-in of_id.
+    chosen {
+        bootargs = "console=ttyS0,115200 earlycon=uart8250,mmio,0x09000000 rdinit=/init uio_pdrv_genirq.of_id=wick,bulk-v1";
+    };
+
+    // Devicetree Specification v0.4 §3.5. Private to bulk and workspace trials.
     reserved-memory {
         #address-cells = <2>;
         #size-cells = <2>;

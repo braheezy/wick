@@ -528,6 +528,13 @@ def run(probe, image, *options):
     if program and len(options) == 3 and options[0] == "--architecture":
         import architecture_bench
         return architecture_bench.wick(probe, staging, image, program, *options[1:])
+    if program and len(options) == 2 and options[0] in (
+            "--workspace-transport", "--workspace-transport-large"):
+        import disk_test
+        for mode in ("files", "bundle", "shared"):
+            disk_test.run(probe, staging, image, options[1], options[0].endswith("-large"),
+                          watcher=program, transport=mode)
+        return
     if program and len(options) == 2 and options[0] == "--workspace-writeback":
         import writeback_test
         return writeback_test.run(probe, staging, image, options[1])

@@ -1,6 +1,8 @@
 # Wisp and Wick product roadmap
 
-**Storage D verified at explicit checkpoints.** [Bidirectional workspaces](WORKSPACES.md#bidirectional-checkpoints) merge host and guest edits with both service slots stopped. Running watchers remain on [read-only follow](WORKSPACES.md#continuous-workspaces) or live binds. Storage E is next. Profile discovery, publication, transport and durability separately before changing transports. The 5 ms propagation p95 target remains open. Keep Compose deferred.
+**Storage A–E implemented.** [Transport measurements](WORKSPACES.md#workspace-transport) favor staging small batches with the manifest. Shared pages remain experimental. The full host scan dominates large command barriers and ext4 durability dominates single-edit guest time. The 1 ms median and 5 ms p95 propagation targets remain open. Keep Compose deferred.
+
+[Bidirectional workspaces](WORKSPACES.md#bidirectional-checkpoints) merge host and guest edits with both service slots stopped. Running watchers remain on [read-only follow](WORKSPACES.md#continuous-workspaces) or live binds.
 
 ```sh
 docker run --rm alpine echo "hello from wisp"

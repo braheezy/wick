@@ -5,6 +5,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "verify-edit")) {
+        const count = try std.fmt.parseInt(u8, args.next() orelse return error.NoCount, 10);
+        const version = try std.fmt.parseInt(u8, args.next() orelse return error.NoVersion, 10);
+        const width = try std.fmt.parseInt(u8, args.next() orelse return error.NoWidth, 10);
+        if (count > 64 or width == 0) return error.BadSample;
+        for (0..count) |i| {
+            var name: [32]u8 = undefined;
+            const path = try std.fmt.bufPrint(&name, "d{d:0>4}/f{d:0>3}", .{
+                i / width, i % width,
+            });
+            var data: [1025]u8 = undefined;
+            const bytes = try cwd.readFile(io, path, &data);
+            const value: u8 = version ^ @as(u8, @intCast(i));
+            if (bytes.len != 1024 or !std.mem.allEqual(u8, bytes, value)) return error.BadData;
+        }
+        return;
+    }
     if (std.mem.eql(u8, arg, "watch")) return watch(io);
     if (std.mem.eql(u8, arg, "read-save")) {
         var value: [64]u8 = undefined;

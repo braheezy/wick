@@ -54,6 +54,12 @@ count: usize = 0,
 response: [32]u8 = undefined,
 result: anyerror!usize = undefined,
 
+// The two slots share one exclusive workspace grant. Only the stopped
+// vCPU owner writes guest pages, immediately before delivering the exec.
+pub fn setUpload(self: *Session, pages: *Server.ring.Region) void {
+    for (&self.commands) |*commands| commands.pages = pages;
+}
+
 pub fn start(self: *Session) !void {
     var pair: [2]i32 = undefined;
     if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) != 0) return error.SocketPairFailed;
@@ -248,6 +254,10 @@ fn process(self: *Session) !usize {
                     }
                 }
                 if (catalog.op == .scan) return catalog.command(&self.response);
+                if (self.commands[0].pages != null) {
+                    @memcpy(self.response[0..7], "1 PAGE\n");
+                    return 7;
+                }
                 const mode = if (server.writeback != null) "1 SYNC\n" else "1 PAIR\n";
                 @memcpy(self.response[0..7], mode);
                 return 7;
@@ -917,6 +927,8 @@ test "detached stop survives backpressure and is delivered once to the current r
 const Commands = struct {
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
+    pages: ?*Server.ring.Region = null,
+    upload: []const u8 = &.{},
     refresh: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(u8) = .init(0),
 
@@ -938,6 +950,12 @@ const Commands = struct {
         }
         if (record.execution.pending) {
             record.execution.pending = false;
+            // The coordinator cannot publish again until this exec
+            // retires. Background follow never uses shared pages.
+            self.upload = &.{};
+            if (self.pages != null and record.detached.project) {
+                self.upload = record.workspace.?.upload;
+            }
             self.exec.store(record.execution.serial, .release);
             pending = true;
         }
@@ -967,7 +985,15 @@ const Commands = struct {
         }
         if (executing) {
             const serial = self.exec.swap(0, .acquire);
-            if (serial != 0) return try std.fmt.bufPrint(output, "1 J {c} {x:0>2}\n", .{ id, serial });
+            if (serial != 0) {
+                if (self.upload.len == 0)
+                    return try std.fmt.bufPrint(output, "1 J {c} {x:0>2}\n", .{ id, serial });
+                const pages = self.pages.?;
+                std.debug.assert(self.upload.len <= @import("disk_wire.zig").payload_max);
+                std.mem.writeInt(u32, pages[0..4], @intCast(self.upload.len), .little);
+                @memcpy(pages[4..][0..self.upload.len], self.upload);
+                return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}\n", .{ id, serial });
+            }
         }
         if (refreshing and self.refresh.swap(false, .acquire))
             return try std.fmt.bufPrint(output, "1 R {c}\n", .{id});
@@ -1106,4 +1132,19 @@ test "refresh is acknowledged once, independently of exec and retired with the s
     try t.expect(try commands.publish(&slot, false, t.io));
     commands.retire();
     try t.expect(try commands.take('2', &output) == null);
+}
+
+test "workspace pages are populated only when delivering a live exec" {
+    const t = std.testing;
+    var pages: Server.ring.Region = @splat(0);
+    var commands = Commands{ .pages = &pages, .upload = "abc" };
+    var output: [32]u8 = undefined;
+    commands.exec.store(1, .release);
+    commands.retire();
+    try t.expect(try commands.take('1', &output) == null);
+    try t.expectEqual(0, pages[0]);
+    commands.exec.store(2, .release);
+    try t.expectEqualStrings("1 M 1 02\n", (try commands.take('1', &output)).?);
+    try t.expectEqualStrings("\x03\x00\x00\x00abc", pages[0..7]);
+    try t.expect(try commands.take('1', &output) == null);
 }

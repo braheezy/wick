@@ -11,6 +11,7 @@ const wire = @import("replica.zig");
 pub const confined: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_RESOLVE_BENEATH |
     sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
 
+pub const Transport = @import("disk_wire.zig").Transport;
 pub const watch_default = 384;
 pub const watch_limit = wire.max_entries;
 comptime {
@@ -26,6 +27,9 @@ watched: [watch_limit]c_int = undefined,
 scan_only: bool = false,
 use_bulk: bool = false,
 persistent: bool = false,
+profile_disk: bool = false,
+transport: Transport = .files,
+upload: []const u8 = &.{},
 disk: ?*Disk = null,
 publication: Io.Mutex = .init,
 events: [2]i32 = .{ -1, -1 },
@@ -613,17 +617,35 @@ test "disk workspace bounds deltas and restores a full generation after rejected
         }
         try ws.publish();
         const staged = try stage.dir.readFile(t.io, wire.name, &buffer);
-        const size = try disk_wire.headerSize(staged);
-        const batch = try disk_wire.decode(staged[0..size]);
+        const header_len = try disk_wire.headerSize(staged);
+        const batch = try disk_wire.decode(staged[0..header_len]);
+        const size = header_len + batch.payload_len;
         try t.expectEqual(previous, batch.base);
         try t.expectEqual(wire.hash(staged[size..]), batch.target);
         try t.expectEqual(if (turn == 1) @as(usize, 64) else 0, batch.count);
+        try t.expectEqual(if (turn == 1) disk_wire.Transport.bundle else .files, batch.transport);
+        var rest: []const u8 = staged[header_len..size];
         for (batch.changes[0..batch.count], 0..) |item, i| {
+            try t.expectEqualStrings("bc", try disk_wire.Packet.take(&rest));
             const offset = batch.offsets[i];
             try t.expectEqual(item.digest.?, staged[size + offset ..][0..32].*);
         }
+        try t.expectEqual(0, rest.len);
         previous = batch.target;
     }
+    // One oversized member falls back to source reads for the whole patch.
+    const large: [disk_wire.payload_max]u8 = @splat('x');
+    for (0..16) |i| {
+        const leaf = try std.fmt.bufPrint(&path, "item-{d}", .{i});
+        const data: []const u8 = if (i == 9) &large else "changed";
+        try source.dir.writeFile(t.io, .{ .sub_path = leaf, .data = data });
+    }
+    try ws.publish();
+    const fallback = try stage.dir.readFile(t.io, wire.name, &buffer);
+    const decoded = try disk_wire.decode(fallback[0..try disk_wire.headerSize(fallback)]);
+    try t.expectEqual(disk_wire.Transport.files, decoded.transport);
+    try t.expectEqual(16, decoded.count);
+    previous = decoded.target;
     try source.dir.symLink(t.io, "../outside", "escape", .{});
     try t.expectError(error.UnsupportedEntry, ws.publish());
     try t.expectEqual(previous, ws.last_digest);

@@ -1,5 +1,5 @@
 // One pinned source per session. The pair preparation worker owns this
-// heap allocation until join. Only validated relative paths enter WD01.
+// heap allocation until join. Only validated relative paths enter a batch.
 const Self = @This();
 const std = @import("std");
 const c = std.c;
@@ -8,6 +8,7 @@ const wire = @import("replica.zig");
 const disk = @import("disk_wire.zig");
 const Workspace = @import("Workspace.zig");
 const Bulk = @import("WorkspaceBulk.zig").For(disk.capacity);
+const bundle_min = 16;
 
 bulk: Bulk,
 index: disk.Index,
@@ -19,6 +20,7 @@ data: [wire.file_max + 1]u8,
 len: usize,
 total: usize,
 valid: bool,
+packet: disk.Packet,
 
 comptime {
     std.debug.assert(@sizeOf(Self) <= 52 * 1024 * 1024);
@@ -81,7 +83,9 @@ fn patch(self: *Self, ws: *Workspace, batch: *disk.Batch) !void {
     // Subtract the whole old set first so a simultaneous shrink can fund growth.
     var it = self.bulk.changed.iterator(.{});
     while (it.next()) |slot| self.total -= self.sizes[slot];
-    const small = self.bulk.changed.count() <= disk.changes_max;
+    const count = self.bulk.changed.count();
+    const small = count <= disk.changes_max;
+    if (!batch.profile and count < bundle_min) batch.transport = .files;
     for (self.index.entries[0..self.index.count], 0..) |*item, pos| {
         const slot = self.bulk.slots[pos];
         if (!self.bulk.changed.isSet(slot)) continue;
@@ -94,7 +98,10 @@ fn patch(self: *Self, ws: *Workspace, batch: *disk.Batch) !void {
         if (std.mem.eql(u8, &item.digest.?, &digest)) continue;
         item.digest = digest;
         self.body[self.offsets[pos]..][0..32].* = digest;
-        if (small) try batch.add(item.*, self.offsets[pos]);
+        if (!small) continue;
+        try batch.add(item.*, self.offsets[pos]);
+        if (batch.transport != .files and !self.packet.append(self.data[0..self.sizes[slot]]))
+            batch.transport = .files;
     }
 }
 
@@ -129,6 +136,11 @@ fn select(self: *Self, ws: *Workspace, hints: *const Workspace.Hints) bool {
 pub fn publish(self: *Self, ws: *Workspace, hints: ?*const Workspace.Hints) !void {
     errdefer self.valid = false;
     var batch = disk.Batch{ .base = if (ws.published) ws.last_digest else @splat(0), .target = undefined };
+    const start = Io.Clock.awake.now(ws.io);
+    self.packet.len = 0;
+    ws.upload = &.{};
+    batch.transport = if (ws.profile_disk) ws.transport else .bundle;
+    batch.profile = ws.profile_disk;
     const direct = self.valid and hints != null and self.select(ws, hints.?);
     if (self.valid and !direct) {
         self.bulk.inspect(&self.index, ws.root, Workspace.confined) catch {
@@ -147,9 +159,15 @@ pub fn publish(self: *Self, ws: *Workspace, hints: ?*const Workspace.Hints) !voi
     } else try self.rebuild(ws);
     self.valid = true;
     const body = self.body[0..self.len];
+    const discovered = Io.Clock.awake.now(ws.io);
+    // The measured wins start at 16 small replacements.
+    if (batch.count == 0 or (!batch.profile and batch.count < bundle_min)) batch.transport = .files;
+    if (batch.transport != .files) batch.payload_len = self.packet.len;
+    const payload = self.packet.bytes[0..batch.payload_len];
     batch.target = wire.hash(body);
     if (ws.published and std.mem.eql(u8, &batch.base, &batch.target)) return;
 
+    const hashed = Io.Clock.awake.now(ws.io);
     var header: [disk.header_max]u8 = undefined;
     const bytes = batch.encode(&header);
     var file = try ws.stage.createFileAtomic(ws.io, wire.name, .{
@@ -158,10 +176,20 @@ pub fn publish(self: *Self, ws: *Workspace, hints: ?*const Workspace.Hints) !voi
     });
     defer file.deinit(ws.io);
     try file.file.writeStreamingAll(ws.io, bytes);
+    if (batch.transport == .bundle) try file.file.writeStreamingAll(ws.io, payload);
     try file.file.writeStreamingAll(ws.io, body);
     if (ws.published) try file.replace(ws.io) else try file.link(ws.io);
     ws.published = true;
     ws.last_digest = batch.target;
+    if (batch.transport == .shared) ws.upload = payload;
+    if (ws.profile_disk) {
+        std.log.info("transport_host {d} {d} {d} {d}", .{
+            batch.count,
+            start.durationTo(discovered).toMicroseconds(),
+            discovered.durationTo(hashed).toMicroseconds(),
+            hashed.durationTo(Io.Clock.awake.now(ws.io)).toMicroseconds(),
+        });
+    }
     std.log.info("disk workspace entries={d} replacements={d} header={d} body={d} host_bytes={d}", .{
         self.index.count, batch.count, bytes.len, body.len, @sizeOf(Self),
     });

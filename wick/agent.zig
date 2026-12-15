@@ -84,9 +84,13 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             return @import("supervisor.zig").serve(fd, frame[0..size]);
         }
         const sync = volumes and size == 7 and std.mem.eql(u8, frame[0..7], "1 SYNC\n");
-        if (index == 0 and size == 7 and (sync or std.mem.eql(u8, frame[0..7], "1 PAIR\n"))) {
+        const pages = volumes and size == 7 and std.mem.eql(u8, frame[0..7], "1 PAGE\n");
+        const pair = size == 7 and std.mem.eql(u8, frame[0..7], "1 PAIR\n");
+        if (index == 0 and (pages or sync or pair)) {
             if (cache or balloon) return error.UnsupportedSession;
             try @import("rootfs.zig").initBases(true);
+            if (pages) try @import("disk_guest.zig").map();
+            defer if (pages) @import("disk_guest.zig").unmap();
             return @import("service.zig").servePair(fd, volumes, network, sync);
         }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;

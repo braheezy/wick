@@ -43,7 +43,16 @@ pub fn main(init: std.process.Init) !void {
         const prefix = "workspace-watches=";
         const option = args[args.len - 1];
         trial.follow = std.mem.eql(u8, option, "workspace-follow");
-        if (trial.follow or std.mem.eql(u8, option, "workspace-disk")) {
+        const bench = "workspace-transport=";
+        if (std.mem.startsWith(u8, option, bench)) {
+            if (!volumes_enabled) return error.MissingVolumeDisk;
+            trial.profile_disk = true;
+            trial.transport = std.meta.stringToEnum(
+                @import("wick").Workspace.Transport,
+                option[bench.len..],
+            ) orelse return error.BadTransport;
+        }
+        if (trial.profile_disk or trial.follow or std.mem.eql(u8, option, "workspace-disk")) {
             if (!volumes_enabled) return error.MissingVolumeDisk;
             trial.workspace_disk = true;
             args = args[0 .. args.len - 1];
@@ -438,6 +447,9 @@ fn imageSession(
         if (trial.watch_budget) |budget| workspace.watch_budget = budget;
         workspace.use_bulk = trial.workspace_bulk;
         workspace.persistent = trial.workspace_disk;
+        if (trial.profile_disk and !trial.pair) return error.RequiresPair;
+        workspace.profile_disk = trial.profile_disk;
+        workspace.transport = trial.transport;
         server.workspace = &workspace;
     }
     defer if (trial.replica) workspace.deinit();
@@ -512,6 +524,8 @@ const Trial = struct {
     watch_budget: ?usize = null,
     workspace_bulk: bool = false,
     workspace_disk: bool = false,
+    profile_disk: bool = false,
+    transport: @import("wick").Workspace.Transport = .files,
     state_path: ?[:0]const u8 = null,
     writeback: ?*@import("wick").Writeback = null,
     grant: ?*std.atomic.Value(u8) = null,
@@ -557,7 +571,7 @@ fn bootOnce(
 ) !void {
     const vm = try Vm.init(std.heap.page_allocator, .{
         .kernel = image,
-        .dtb = if (trial.port == .ring) @embedFile("ring_dtb") else dtb,
+        .dtb = if (trial.profile_disk or trial.port == .ring) @embedFile("ring_dtb") else dtb,
         .initramfs = initramfs,
     });
     const result = bootGuest(io, vm, disk, iteration, root, trial);
@@ -636,6 +650,10 @@ fn bootGuest(
         server.network = net_enabled;
         server.persistent = trial.persistent;
         devices.session = .{ .io = io, .server = server, .context = vm, .wake = wakeVm };
+        if (trial.transport == .shared) {
+            const ring = @import("wick").ring;
+            devices.session.setUpload(ram[ring.address - ram_base ..][0..ring.size]);
+        }
         if (trial.port) |port| {
             bulk = .{ .port = port, .policy = trial.policy, .scheduler = scheduler };
             devices.session.bulk = &bulk;

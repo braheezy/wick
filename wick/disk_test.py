@@ -12,7 +12,7 @@ import time
 import workspace_bench
 
 
-def run(probe, staging, image, seed, large, watcher=None):
+def run(probe, staging, image, seed, large, watcher=None, transport=None):
     docker = shutil.which("docker")
     if not docker:
         raise RuntimeError("Docker CLI required")
@@ -30,7 +30,10 @@ def run(probe, staging, image, seed, large, watcher=None):
         if watcher:
             import image_fixture
             image_fixture.seed(store, watcher)
-            (work / "d0000/f000").rename(work / "save")
+            if transport:
+                mode = f"workspace-transport={transport}"
+            else:
+                (work / "d0000/f000").rename(work / "save")
         for boot in range(1 if watcher else (3 if large else 4)):
             with tempfile.TemporaryDirectory(dir=staging) as stage:
                 args = [probe, stage, image, "pair", f"volumes={disk}", mode,
@@ -47,7 +50,10 @@ def run(probe, staging, image, seed, large, watcher=None):
                         raise RuntimeError(("no socket", line))
                     output = pool.submit(vm.stdout.read, 8 * 1024 * 1024)
                     try:
-                        if watcher:
+                        if transport:
+                            import transport_test
+                            samples = transport_test.exercise(docker, env, work, files, transport)
+                        elif watcher:
                             import continuous_test
                             continuous_test.exercise(vm, docker, env, work, large)
                         else:
@@ -61,6 +67,9 @@ def run(probe, staging, image, seed, large, watcher=None):
                         if boot != 1:
                             if vm.returncode or "VM resources released" not in log or "flushes=" not in log:
                                 raise RuntimeError(log[-1500:])
+                            if transport:
+                                transport_test.report(samples, log, transport)
+                                return
                             if watcher:
                                 print(re.search(r"workspace scans=.*", log)[0],
                                       re.search(r"workspace direct=.*", log)[0], flush=True)
@@ -139,6 +148,19 @@ def exercise(docker, env, work, stage, manifest, files, boot, large):
             if (head[:4] != b"WD01" or head[72:104] != sha256(manifest).digest() or
                     head[105:115] != name.encode() or int.from_bytes(head[147:], "little") != offset):
                 raise RuntimeError("expected one changed record")
+        for i, (name, offset) in enumerate(files[1:17]):
+            data = bytes([i]) * 1024
+            (work / name).write_bytes(data)
+            manifest[offset:offset+32] = sha256(data).digest()
+        if cli("exec", "dev", "cat", name).stdout != data:
+            raise RuntimeError("missed batch")
+        with marker.open("rb") as stream:
+            head = stream.read(110)
+        if (head[:4] != b"WD02" or head[72:104] != sha256(manifest).digest() or
+                head[104:106] != bytes([1, 0]) or int.from_bytes(head[106:], "little") != 16 * 1028):
+            raise RuntimeError("expected inline batch")
+        if not large:
+            verify_bundle_recovery(cli, marker, manifest)
     check()
     if boot == 1:
         # A valid WD01 full publication deletes the first file then encounters
@@ -168,6 +190,32 @@ def exercise(docker, env, work, stage, manifest, files, boot, large):
     cli("stop", "-t", "0", "dev")
     cli("rm", "dev")
     print("verified full tree", boot, flush=True)
+
+
+def verify_bundle_recovery(cli, marker, manifest):
+    staged = marker.read_bytes()
+    end = 40 + int.from_bytes(staged[4:8], "little")
+    if staged[end + 16 * 1028:] != manifest:
+        raise RuntimeError("missing recovery body")
+    temp = marker.with_name("inject")
+    # An already acknowledged generation must work without any payload.
+    temp.write_bytes(staged[:end])
+    temp.replace(marker)
+    cli("exec", "dev", "true")
+    # A new target with corrupt bytes must never release the command.
+    corrupt = bytearray(staged)
+    corrupt[40:72] = staged[72:104]
+    corrupt[72:104] = sha256(b"next").digest()
+    corrupt[8:40] = sha256(corrupt[40:end]).digest()
+    corrupt[end + 4] ^= 1
+    temp.write_bytes(corrupt)
+    temp.replace(marker)
+    result = cli("exec", "dev", "touch", "/tmp/ran", fails=True)
+    if result.returncode != 126 or b"WorkspaceChanged" not in result.stderr:
+        raise RuntimeError(result)
+    temp.write_bytes(staged)
+    temp.replace(marker)
+    # The caller checks the entire tree after recovery without a ready marker.
 
 
 def development(cli, env, work, files):

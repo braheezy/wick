@@ -14,6 +14,7 @@ pid: i32,
 target: i32,
 pair: ?*Pair = null,
 pending: u8 = 0,
+upload: bool = false,
 last: u8 = 0,
 execution: ?ExecChild = null,
 refresh_pending: bool = false,
@@ -223,11 +224,13 @@ fn command(self: *Service, buf: []const u8) !void {
         self.refresh_pending = true;
         return;
     }
-    if (n == 9 and std.mem.eql(u8, buf[0..4], "1 J ") and buf[5] == ' ') {
+    const upload = n == 9 and std.mem.eql(u8, buf[0..4], "1 M ");
+    if (n == 9 and (upload or std.mem.eql(u8, buf[0..4], "1 J ")) and buf[5] == ' ') {
         var tag: [1]u8 = undefined;
         _ = try std.fmt.hexToBytes(&tag, buf[6..8]);
         if (tag[0] != protocol.nextSerial(self.last) or self.execution != null or self.pending != 0)
             return error.BadServiceCommand;
+        self.upload = upload;
         self.pending = tag[0];
         return;
     }
@@ -245,6 +248,7 @@ fn launch(self: *Service, polls: *[3]linux.pollfd) !void {
     self.last = self.pending;
     self.pending = 0;
     if (self.grace_ms >= 0) return self.report(125);
+    try @import("disk_guest.zig").snapshot(self.upload);
     const execution = ExecChild.spawn(self.fd, self.target, self.id, self.last, self.pair != null and self.id == '2') catch
         return self.report(125);
     self.execution = execution;
