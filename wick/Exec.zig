@@ -16,6 +16,7 @@ fd: i32 = -1,
 codes: [256]u8 = @splat(0),
 sent: usize = 0,
 staged: bool = false,
+inline_exec: protocol.InlineExec = .{},
 
 fn id(run: *const [64]u8, sequence: u64, buffer: *[64]u8) []const u8 {
     return std.fmt.bufPrint(buffer, "e{s}{x:0>16}", .{ run[17..], sequence }) catch unreachable;
@@ -45,8 +46,9 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     self.sent = 0;
     self.state = .created;
     errdefer self.finish(server, 125);
-    const path = protocol.execPath(server.number, self.serial);
-    {
+    self.inline_exec = protocol.InlineExec.pack(parsed.value);
+    if (self.inline_exec.len == 0) {
+        const path = protocol.execPath(server.number, self.serial);
         const file = try server.image_stage.?.createFile(io, &path, .{
             .exclusive = true,
             .permissions = .fromMode(0o600),

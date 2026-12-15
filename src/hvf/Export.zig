@@ -1785,6 +1785,23 @@ test "project mutations require a live grant, complete input and a writer handle
     const contents = try tmp.dir.readFileAlloc(t.io, "work/file", t.allocator, .limited(5));
     defer t.allocator.free(contents);
     try t.expectEqualStrings("safe", contents);
+    tree.access.store(2, .release);
+    const prefix = @sizeOf(abi.fuse_write_in);
+    const batch = try t.allocator.alloc(u8, prefix + fs.max_write + 1);
+    defer t.allocator.free(batch);
+    @memset(batch[prefix..], 'X');
+    for ([_]u32{ fs.max_write + 1, fs.max_write }) |size| {
+        const write = abi.fuse_write_in{ .fh = handle, .size = size };
+        @memcpy(batch[0..prefix], std.mem.asBytes(&write));
+        reply = .{};
+        request(&root, header, batch[0 .. prefix + size], &reply);
+        if (size > fs.max_write) {
+            try t.expect(reply.status < 0);
+        } else {
+            try t.expectEqual(0, reply.status);
+            try t.expectEqual(size, std.mem.readInt(u32, reply.payload()[0..4], .little));
+        }
+    }
     reset(&root);
     try t.expect(tree.find(id) == null);
     try t.expectEqual(max_fds, tree.free_fds.count());

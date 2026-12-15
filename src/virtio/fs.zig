@@ -22,7 +22,9 @@ comptime {
 }
 
 // Include both wire headers so a full negotiated WRITE fits the worker snapshot.
-pub const max_write = 4096;
+// Linux v6.8 include/uapi/linux/fuse.h FUSE_BIG_WRITES. Stay within
+// the default 32 guest pages without negotiating FUSE_MAX_PAGES.
+pub const max_write = 32 * 4096;
 pub const input_max = @sizeOf(Input) + @sizeOf(abi.fuse_write_in) + max_write;
 
 pub const Device = struct {
@@ -162,7 +164,7 @@ pub const Device = struct {
                 .major = 7,
                 .minor = 31,
                 .max_write = max_write,
-                .flags = request.flags & supported,
+                .flags = request.flags & (supported | abi.FUSE_BIG_WRITES),
             });
         }
         if (!self.initialized) return reply.fail(.PROTO);
@@ -268,6 +270,8 @@ test "fragmented INIT preserves unique and commits only after a complete respons
     ram[15] = 0x34;
     ram[40] = 7;
     ram[44] = 39;
+    // Independent Linux v6.8 fuse.h offsets and BIG_WRITES bit.
+    ram[52] = 1 << 5;
     var chain = [_]split.Buffer{
         .{ .bytes = ram[0..11], .writable = false },
         .{ .bytes = ram[11..104], .writable = false },
@@ -285,6 +289,8 @@ test "fragmented INIT preserves unique and commits only after a complete respons
     try std.testing.expectEqual(@as(u32, 80), device.exchange(1, &chain));
     try std.testing.expectEqualSlices(u8, ram[8..16], ram[136..144]);
     try std.testing.expectEqualSlices(u8, &.{ 7, 0, 0, 0, 31, 0, 0, 0 }, ram[144..152]);
+    try std.testing.expectEqual(1 << 5, std.mem.readInt(u32, ram[156..160], .little));
+    try std.testing.expectEqual(131072, std.mem.readInt(u32, ram[164..168], .little));
     try std.testing.expect(device.initialized);
     try device.write(.status, 0);
     try std.testing.expect(!device.initialized);

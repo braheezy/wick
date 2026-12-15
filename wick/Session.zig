@@ -929,6 +929,7 @@ const Commands = struct {
     exec: std.atomic.Value(u8) = .init(0),
     pages: ?*Server.ring.Region = null,
     upload: []const u8 = &.{},
+    inline_exec: @import("protocol.zig").InlineExec = .{},
     refresh: std.atomic.Value(bool) = .init(false),
     stop: std.atomic.Value(u8) = .init(0),
 
@@ -956,6 +957,7 @@ const Commands = struct {
             if (self.pages != null and record.detached.project) {
                 self.upload = record.workspace.?.upload;
             }
+            self.inline_exec = record.execution.inline_exec;
             self.exec.store(record.execution.serial, .release);
             pending = true;
         }
@@ -987,12 +989,12 @@ const Commands = struct {
             const serial = self.exec.swap(0, .acquire);
             if (serial != 0) {
                 if (self.upload.len == 0)
-                    return try std.fmt.bufPrint(output, "1 J {c} {x:0>2}\n", .{ id, serial });
+                    return try std.fmt.bufPrint(output, "1 J {c} {x:0>2}{s}\n", .{ id, serial, self.inline_exec.suffix() });
                 const pages = self.pages.?;
                 std.debug.assert(self.upload.len <= @import("disk_wire.zig").payload_max);
                 std.mem.writeInt(u32, pages[0..4], @intCast(self.upload.len), .little);
                 @memcpy(pages[4..][0..self.upload.len], self.upload);
-                return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}\n", .{ id, serial });
+                return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}{s}\n", .{ id, serial, self.inline_exec.suffix() });
             }
         }
         if (refreshing and self.refresh.swap(false, .acquire))
@@ -1146,5 +1148,8 @@ test "workspace pages are populated only when delivering a live exec" {
     commands.exec.store(2, .release);
     try t.expectEqualStrings("1 M 1 02\n", (try commands.take('1', &output)).?);
     try t.expectEqualStrings("\x03\x00\x00\x00abc", pages[0..7]);
+    commands.inline_exec = try @import("protocol.zig").InlineExec.decode(" echo ok");
+    commands.exec.store(3, .release);
+    try t.expectEqualStrings("1 M 1 03 echo ok\n", (try commands.take('1', &output)).?);
     try t.expect(try commands.take('1', &output) == null);
 }

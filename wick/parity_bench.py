@@ -1,0 +1,416 @@
+"""Local port of libracoder/kiri-bench a4e471cfe584f8aaaf5ba0166d7a00c21835a12a.
+kiri_bench.py lines 265-549. See agents/BENCHMARKS.md for controlled differences.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.client import HTTPConnection
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+from architecture_bench import request, now, WARMUPS, SAMPLES
+
+MATRIX = {
+    "serve": ("cli.run", "cli.stdout", "cli.stdin", "cli.build", "cli.pull.warm",
+              "cli.parallel", "storage.bind.write", "storage.bind.read",
+              "storage.volume.write", "storage.volume.read"),
+    "pair": ("cli.exec", "api.lifecycle", "api.exec", "resources.density"),
+    "nat": ("network.iperf.single", "network.iperf.parallel", "network.http.connections"),
+}
+GAPS = {
+    "cli.stdout": "attached image output is a bounded text line per stream",
+    "cli.stdin": "image stdin is closed",
+    "cli.build": "no BuildKit endpoint",
+    "cli.parallel": "four attached runs exceed single attached slot",
+    "resources.density": "two detached slots and no stats endpoint",
+    "network.iperf.single": "registry restricted to Docker Hub library images",
+    "network.iperf.parallel": "registry restricted to Docker Hub library images",
+}
+
+
+def samples(name):
+    return SAMPLES if name in ("cli.run", "cli.exec", "api.lifecycle", "api.exec") else 5
+
+
+def summary(path, mode, names):
+    groups = {name: [] for name in names}
+    with open(path) as stream:
+        for line in stream:
+            row = json.loads(line)
+            name = row["name"]
+            if row["mode"] != mode or name not in groups:
+                raise ValueError((path, mode, name))
+            if row["status"] != "stats":
+                groups[name].append(row)
+    results = {}
+    for name, rows in groups.items():
+        if rows and rows[-1]["status"] in ("failed", "unsupported", "blocked"):
+            results[name] = (rows[-1]["status"], None)
+            continue
+        if [r["sample"] for r in rows] != list(range(samples(name))):
+            raise ValueError(("missing or duplicate samples", path, name))
+        unit = rows[0]["unit"]
+        if any(r["status"] != "ok" or r["unit"] != unit or
+               not math.isfinite(r["value"]) or r["value"] <= 0 for r in rows):
+            raise ValueError(("invalid samples", path, name))
+        results[name] = (unit, statistics.median(r["value"] for r in rows))
+    return results
+
+
+def compare(kiri, serve, pair, nat):
+    baseline = summary(kiri, "kiri", sum(MATRIX.values(), ()))
+    print("workload unit kiri wick wick_speed/kiri_speed")
+    for mode, path in (("serve", serve), ("pair", pair), ("nat", nat)):
+        for name, (unit, value) in summary(path, mode, MATRIX[mode]).items():
+            other, ref = baseline[name]
+            if ref is None or value is None:
+                print(name, other if ref else unit, round(ref, 3) if ref else other,
+                      round(value, 3) if value else unit, "-")
+                continue
+            if unit != other:
+                raise ValueError(("unit mismatch", name))
+            speed = ref / value if unit == "ms" else value / ref
+            print(name, unit, round(ref, 3), round(value, 3), round(speed, 3))
+
+
+class Bench:
+    def __init__(self, mode, path, root, output):
+        self.mode, self.path, self.root, self.output = mode, path, root, output
+        self.external = mode == "kiri"
+        self.prefix = "wp" + secrets.token_hex(5)
+        self.env = dict(PATH=os.environ["PATH"], HOME=str(root),
+                        DOCKER_CONFIG=str(root / "config"), DOCKER_HOST="unix://" + path)
+        self.project = root / "project"
+        self.holder = self.prefix + "hold"
+        self.rows = set()
+        self.counter = 0
+
+    def emit(self, **fields):
+        print(json.dumps(dict(mode=self.mode, **fields)), file=self.output, flush=True)
+
+    def cli(self, *args, data=None, discard=False, timeout=120):
+        p = subprocess.run(["docker", *args], input=data, env=self.env, timeout=timeout,
+                           stdout=subprocess.DEVNULL if discard else subprocess.PIPE,
+                           stderr=subprocess.PIPE)
+        if p.returncode:
+            raise RuntimeError((args[:3], p.returncode, p.stderr[:400].decode(errors="replace")))
+        return p.stdout
+
+    def api(self, method, route, body=None, upgrade=False):
+        return request(self.path, method, route, body, upgrade,
+                       version="1.47" if self.external else "1.52")
+
+    def skip(self, name, reason, status="unsupported"):
+        self.rows.add(name)
+        self.emit(name=name, status=status, reason=str(reason)[:600])
+        print(name, status, reason, flush=True)
+
+    def measure(self, name, action, unit="ms", amount=None, check=None):
+        if not self.external and name in GAPS:
+            self.skip(name, GAPS[name])
+            return False
+        count = samples(name)
+        values = []
+        self.rows.add(name)
+        for i in range(-WARMUPS, count):
+            start = now()
+            try:
+                result = action()
+                ns = now() - start
+                if check:
+                    check(result)
+                value = (ns / 1e6 if unit == "ms" else
+                         amount * 1e9 / ns if amount else float(result))
+                if not math.isfinite(value) or value <= 0:
+                    raise ValueError("invalid measurement")
+            except Exception as err:
+                self.emit(name=name, status="failed", sample=i, error=str(err)[:600])
+                print(name, "failed", i, err, flush=True)
+                return False
+            if i >= 0:
+                values.append(value)
+                self.emit(name=name, status="ok", sample=i, ns=ns, unit=unit, value=value,
+                          phases=result if isinstance(result, dict) else None)
+        # Throughput uses the slow tail.
+        tail = sorted(values, reverse=unit != "ms")[math.ceil(count * .95) - 1]
+        print(name, unit, count, round(statistics.median(values), 3), round(tail, 3), flush=True)
+        return True
+
+    @contextmanager
+    def service(self, name, *args):
+        self.cli("run", "-d", "--name", name, *args)
+        try:
+            yield
+        finally:
+            try:
+                self.cli("kill", name)
+            finally:
+                self.cli("rm", name)
+
+    def lifecycle(self):
+        self.counter += 1
+        start = now()
+        obj = self.api("POST", f"/containers/create?name={self.prefix}l{self.counter}",
+                       dict(Image="alpine", Cmd=["true"], HostConfig=dict(NetworkMode="none")))
+        created = now()
+        base = "/containers/" + obj["Id"]
+        try:
+            self.api("POST", base + "/start")
+            started = now()
+            status = self.api("POST", base + "/wait")["StatusCode"]
+            waited = now()
+            if status != 0:
+                raise RuntimeError(status)
+        finally:
+            self.api("DELETE", base + "?force=true")
+        return dict(create=created-start, start=started-created, wait=waited-started,
+                    remove=now()-waited)
+
+    def execute(self):
+        start = now()
+        obj = self.api("POST", f"/containers/{self.holder}/exec",
+                       dict(Cmd=["true"], AttachStdout=True, AttachStderr=True))
+        created = now()
+        self.last = "/exec/" + obj["Id"]
+        self.api("POST", self.last + "/start", dict(Detach=False, Tty=False), True)
+        return dict(create=created-start, start=now()-created)
+
+    def inspect(self, _):
+        for _ in range(100):
+            result = self.api("GET", self.last + "/json")
+            if not result["Running"]:
+                if result["ExitCode"] != 0:
+                    raise RuntimeError(result)
+                return
+            time.sleep(.001)
+        raise TimeoutError("exec did not exit")
+
+    def pair(self):
+        with self.service(self.holder, "--network", "none", "alpine", "sleep", "3600"):
+            self.measure("cli.exec", lambda: self.cli("exec", self.holder, "true", discard=True))
+            self.measure("api.lifecycle", self.lifecycle)
+            self.measure("api.exec", self.execute, check=self.inspect)
+        self.measure("resources.density", self.density, "containers/s", 20)
+
+    def density(self):
+        names = []
+        try:
+            for i in range(20):
+                name = self.prefix + "d" + str(i)
+                self.cli("run", "-d", "--name", name, "alpine", "sleep", "3600")
+                names.append(name)
+            stats = self.cli("stats", "--no-stream", "--format", "{{json .}}", *names)
+            rows = [json.loads(line) for line in stats.splitlines()]
+            if len(rows) != len(names):
+                raise RuntimeError("incomplete stats")
+            self.emit(name="resources.density", status="stats", stats=rows)
+        finally:
+            if names:
+                self.cli("rm", "-f", *names)
+
+    def storage(self, kind, source):
+        mount = ("-v", source + ":/d")
+        def run(cmd):
+            return self.cli("run", "--rm", "--network", "none", *mount,
+                            "alpine", "sh", "-ec", cmd, timeout=300)
+        def write():
+            run("dd if=/dev/zero of=/d/f bs=1M count=1024 conv=fsync 2>/dev/null")
+        def read():
+            run("test \"$(stat -c %s /d/f)\" = 1073741824; dd if=/d/f of=/dev/null bs=1M 2>/dev/null")
+        label = "storage." + kind
+        if not self.measure(label+".write", write, "MiB/s", 1024):
+            self.skip(label+".read", "write failed", "blocked")
+            return
+        self.measure(label+".read", read, "MiB/s", 1024)
+
+    def serve(self):
+        def run():
+            self.cli("run", "--rm", "--network", "none", "alpine", "true", discard=True)
+        self.measure("cli.run", run)
+        size = 200 * 1024 * 1024
+        self.measure("cli.stdout", lambda: self.cli("run", "--rm", "alpine", "head",
+                     "-c", str(size), "/dev/zero", discard=True, timeout=300), "MiB/s", 200)
+        def stdin():
+            result = self.cli("run", "--rm", "-i", "alpine", "wc", "-c", data=bytes(size), timeout=300)
+            if int(result.strip()) != size:
+                raise RuntimeError("short stdin")
+        self.measure("cli.stdin", stdin, "MiB/s", 200)
+        def parallel():
+            with ThreadPoolExecutor(4) as pool:
+                tasks = [pool.submit(run) for _ in range(4)]
+                for task in tasks:
+                    task.result()
+        self.measure("cli.parallel", parallel, "containers/s", 4)
+        self.storage("bind", str(self.project))
+        vol = self.prefix + "v"
+        try:
+            self.cli("volume", "create", vol)
+        except Exception as e:
+            for op in ("write", "read"):
+                self.skip("storage.volume."+op, e, "failed")
+        else:
+            try:
+                self.storage("volume", vol)
+            finally:
+                self.cli("volume", "rm", vol)
+        self.measure("cli.pull.warm", lambda: self.cli("pull", "-q", "alpine", timeout=300))
+        context = self.root / "build"
+        context.mkdir()
+        (context / "Dockerfile").write_text("FROM alpine\n" + "".join(
+            f"RUN echo {word} > /{word}\n" for word in ("one", "two", "three")))
+        tag = self.prefix + ":latest"
+        def build():
+            self.cli("buildx", "build", "--builder", "default", "--load",
+                     "--no-cache", "-q", "-t", tag, str(context), timeout=300)
+        try:
+            self.measure("cli.build", build)
+        finally:
+            if self.external and self.cli("images", "-q", tag).strip():
+                self.cli("rmi", tag)
+
+    def network(self, http):
+        names = MATRIX["nat"][2:] if http else MATRIX["nat"][:2]
+        if not http and (not self.external or not shutil.which("iperf3")):
+            for name in names:
+                self.skip(name, "missing iperf3" if self.external else GAPS[name])
+            return
+        try:
+            image = "nginx:alpine" if http else "networkstatic/iperf3"
+            self.cli("pull", "-q", image, timeout=300)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            args = ["-p", f"127.0.0.1:{port}:{80 if http else 5201}", image]
+            if not http:
+                args.append("-s")
+            with self.service(self.prefix+("web" if http else "iperf"), *args):
+                if http:
+                    def get():
+                        conn = HTTPConnection("127.0.0.1", port, timeout=10)
+                        try:
+                            conn.request("GET", "/")
+                            response = conn.getresponse()
+                            if response.status != 200 or not response.read():
+                                raise RuntimeError(response.status)
+                        finally:
+                            conn.close()
+                    for _ in range(150):
+                        try:
+                            get()
+                            break
+                        except OSError:
+                            time.sleep(.1)
+                    def batch():
+                        for _ in range(200):
+                            get()
+                    self.measure(names[0], batch, "requests/s", 200)
+                else:
+                    time.sleep(2)
+                    for name, n in zip(names, (1, 4)):
+                        def iperf():
+                            args = ["iperf3", "-c", "127.0.0.1", "-p", str(port),
+                                    "-t", "5", "-J", "-P", str(n)]
+                            result = json.loads(subprocess.check_output(args, timeout=35))
+                            return result["end"]["sum_received"]["bits_per_second"] / 1e9
+                        self.measure(name, iperf, "Gbit/s")
+        except Exception as e:
+            if all(name in self.rows for name in names):
+                raise
+            for name in names:
+                if name not in self.rows:
+                    self.skip(name, e, "failed")
+
+    def run(self):
+        print(self.mode, self.cli("--version").decode().strip(), flush=True)
+        if self.mode != "nat":
+            self.cli("pull", "-q", "alpine", timeout=300)
+        if self.external:
+            print("alpine", self.cli("image", "inspect", "alpine", "--format",
+                                     "{{json .RepoDigests}}").decode().strip(), flush=True)
+        if self.mode in ("kiri", "pair"):
+            self.pair()
+        if self.mode in ("kiri", "serve"):
+            self.serve()
+        if self.mode in ("kiri", "nat"):
+            self.network(True)
+            self.network(False)
+        expected = set(sum(MATRIX.values(), ()) if self.external else MATRIX[self.mode])
+        if self.rows != expected:
+            raise RuntimeError(("incomplete matrix", self.rows ^ expected))
+
+
+def wick(probe, staging, kernel, mode, output, seed=None):
+    if mode not in MATRIX or (mode == "serve") != bool(seed):
+        raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
+            tempfile.TemporaryDirectory(dir=staging) as stage, \
+            tempfile.TemporaryFile() as log, open(output, "x") as stream:
+        root = Path(name)
+        project, store = root / "project", root / "store"
+        project.mkdir(mode=0o700)
+        store.mkdir(mode=0o700)
+        args = [probe, stage, kernel, "pair" if mode == "pair" else "serve"]
+        if seed:
+            project.chmod(0o777)
+            shutil.copyfile(seed, root / "disk")
+            args.extend([f"volumes={root}/disk", f"project-rw={project}"])
+        args.append(f"store={store}")
+        with subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT) as vm:
+            try:
+                for _ in range(300):
+                    text = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
+                    if "DOCKER_HOST=unix://" in text:
+                        path = text.split("DOCKER_HOST=unix://")[1].splitlines()[0]
+                        break
+                    if vm.poll() is not None:
+                        raise RuntimeError("Wick startup failed")
+                    time.sleep(.05)
+                else:
+                    raise TimeoutError("no socket")
+                Bench(mode, path, root, stream).run()
+                for ref in store.glob("ref-*"):
+                    print(ref.name, ref.read_text().strip(), flush=True)
+                vm.terminate()
+                if vm.wait(timeout=20):
+                    raise RuntimeError("Wick shutdown failed")
+            finally:
+                if vm.poll() is None:
+                    vm.kill()
+                vm.wait()
+                log.seek(0)
+                for line in log:
+                    if line.startswith(b"info: pull "):
+                        print(line.decode().strip())
+                log.seek(0, 2)
+                tail = os.pread(log.fileno(), 1400, max(0, log.tell()-1400))
+                print("\n".join(line for line in tail.decode(errors="replace").splitlines()
+                                if not line.startswith("info: pull ")))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["compare"]:
+        sys.exit(compare(*sys.argv[2:]))
+    _, engine, socket_path, output = sys.argv
+    if engine != "kiri" or not Path(socket_path).is_socket():
+        raise ValueError("expected kiri and explicit Unix socket")
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
+        root = Path(name)
+        project = root / "project"
+        project.mkdir()
+        project.chmod(0o777)
+        plugin = shutil.which("docker-buildx")
+        if plugin:
+            plugins = root / "config" / "cli-plugins"
+            plugins.mkdir(parents=True)
+            (plugins / "docker-buildx").symlink_to(plugin)
+        Bench(engine, socket_path, root, stream).run()
+

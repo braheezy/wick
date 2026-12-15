@@ -3,7 +3,7 @@
 pub const base = 0x4000_0000;
 pub const mib = 1024 * 1024;
 pub const default_mib = 256;
-pub const max_mib = 1024;
+pub const max_mib = 8192;
 pub const region_bytes = 2 * mib;
 
 pub const Layout = struct {

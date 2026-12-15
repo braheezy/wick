@@ -186,7 +186,83 @@ test "v2 correlates generations and bounds payloads" {
     }
 }
 
-// v1 J carries the run ID and two hex digits naming a staged ExecCreate.
+// The optional v1 J/M suffix contains space-prefixed printable arguments.
+// Nine fixed bytes plus the suffix must stay below the 25-byte start frame.
+pub const InlineExec = struct {
+    const capacity = 15;
+    bytes: [capacity]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn suffix(self: *const InlineExec) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    // Called only after ExecConfig.validate. Fall back without truncation.
+    pub fn pack(config: ExecConfig) InlineExec {
+        if (config.WorkingDir.len != 0 or (config.Env != null and config.Env.?.len != 0)) return .{};
+        var result: InlineExec = .{};
+        for (config.Cmd) |arg| {
+            if (arg.len == 0 or arg.len >= capacity - result.len) return .{};
+            for (arg) |c| if (c < '!' or c > '~') return .{};
+            result.bytes[result.len] = ' ';
+            result.len += 1;
+            @memcpy(result.bytes[result.len..][0..arg.len], arg);
+            result.len += @intCast(arg.len);
+        }
+        return result;
+    }
+
+    pub fn decode(data: []const u8) !InlineExec {
+        if (data.len == 0) return .{};
+        if (data.len > capacity or data[0] != ' ') return error.BadServiceCommand;
+        var space = false;
+        for (data) |c| {
+            if (c < ' ' or c > '~' or (space and c == ' ')) return error.BadServiceCommand;
+            space = c == ' ';
+        }
+        if (space) return error.BadServiceCommand;
+        var result: InlineExec = .{ .len = @intCast(data.len) };
+        @memcpy(result.bytes[0..data.len], data);
+        return result;
+    }
+
+    pub const Args = [(capacity / 2)][]const u8;
+    pub fn unpack(self: *const InlineExec, args: *Args) ExecConfig {
+        std.debug.assert(self.len > 1);
+        var it = std.mem.splitScalar(u8, self.suffix()[1..], ' ');
+        var count: usize = 0;
+        while (it.next()) |arg| {
+            args[count] = arg;
+            count += 1;
+        }
+        return .{ .Cmd = args[0..count], .AttachStdout = true, .AttachStderr = true };
+    }
+};
+
+test "inline exec preserves argument boundaries or stages the entire request" {
+    const t = std.testing;
+    var config: ExecConfig = .{ .Cmd = &.{ "echo", "123456789" }, .AttachStdout = true, .AttachStderr = true };
+    const packed_args = InlineExec.pack(config);
+    const decoded = try InlineExec.decode(packed_args.suffix());
+    var args: InlineExec.Args = undefined;
+    const copy = decoded.unpack(&args);
+    try copy.validate();
+    for (config.Cmd, copy.Cmd) |a, b| try t.expectEqualStrings(a, b);
+    config.WorkingDir = "/tmp";
+    try t.expectEqual(0, InlineExec.pack(config).len);
+    config.WorkingDir = "";
+    config.Env = &.{"K=v"};
+    try t.expectEqual(0, InlineExec.pack(config).len);
+    config.Env = null;
+    for ([_][]const u8{ "", "a b", "a\n", "1234567890" }) |arg| {
+        config.Cmd = &.{ "echo", arg };
+        try t.expectEqual(0, InlineExec.pack(config).len);
+    }
+    for ([_][]const u8{ "x", " ", " a ", " a  b", " a\n", " 123456789012345" }) |bad|
+        try t.expectError(error.BadServiceCommand, InlineExec.decode(bad));
+}
+
+// v1 J carries the run ID and two hex digits naming an ExecCreate.
 // Lowercase o/e/x replies echo both tags. Each is acknowledged like a log.
 pub const exec_max = 8192;
 pub const exec_chunk = 10;

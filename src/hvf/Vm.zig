@@ -280,13 +280,19 @@ fn poll(self: *Vm, worker: anytype, spi: u32) !void {
 /// mincore(2) from the macOS 27.2 SDK sys/mman.h.
 pub fn residentBytes(self: *const Vm) !usize {
     self.assertOwner();
-    var pages: [boot.max_mib * boot.mib / host_page_bytes]u8 = undefined;
-    const status = pages[0 .. self.ram.len / host_page_bytes];
-    std.debug.assert(self.ram.len == status.len * host_page_bytes);
-    if (hvf.mincore(self.ram.ptr, self.ram.len, @ptrCast(status.ptr)) != 0) return error.Residency;
+    var pages: [4096]u8 = undefined;
     var bytes: usize = 0;
-    for (status) |bits| {
-        if (bits & hvf.MINCORE_INCORE != 0) bytes += host_page_bytes;
+    var offset: usize = 0;
+    while (offset < self.ram.len) {
+        const count: usize = @min(pages.len, (self.ram.len - offset) / host_page_bytes);
+        std.debug.assert(count > 0);
+        const length = count * host_page_bytes;
+        if (hvf.mincore(self.ram.ptr + offset, length, @ptrCast(&pages)) != 0)
+            return error.Residency;
+        for (pages[0..count]) |bits| {
+            if (bits & hvf.MINCORE_INCORE != 0) bytes += host_page_bytes;
+        }
+        offset += length;
     }
     return bytes;
 }
@@ -417,13 +423,13 @@ test "prepare copies images, rejects invalid transitions and releases unstarted 
 
 test "custom RAM moves both boot regions and bounds residency sampling" {
     const t = std.testing;
-    for ([_]usize{ 0, 127, 129, 1025, std.math.maxInt(usize) }) |size| {
+    for ([_]usize{ 0, 127, 129, 8194, std.math.maxInt(usize) }) |size| {
         try t.expectError(error.InvalidRamSize, boot.calculate(size));
     }
     var image: [64]u8 = @splat(0);
     image[56..60].* = "ARM\x64".*;
     std.mem.writeInt(u64, image[16..24], image.len, .little);
-    for ([_]usize{ 128, 384, 1024 }) |size| {
+    for ([_]usize{ 128, 384, 1024, 8192 }) |size| {
         const vm = try init(t.allocator, .{
             .ram_mib = size,
             .kernel = &image,

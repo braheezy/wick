@@ -78,7 +78,7 @@ fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
 }
 
-fn hash(data: Str) Digest {
+pub fn hash(data: Str) Digest {
     var result: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(data, &result, .{});
     return std.fmt.bytesToHex(result, .lower);

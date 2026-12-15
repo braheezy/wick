@@ -103,7 +103,7 @@ small leaks or guarantee recovery from an unresponsive hypervisor.
    resulting binary. Keep lifecycle and MMIO calls on a single owner thread.
 2. Pass `Vm.init` a kernel, matching DTB, initramfs and `ram_mib`. Wisp copies
    the bytes. RAM defaults to 256 MiB and accepts even sizes from 128 through
-   1024 MiB. Use `Vm.boot.calculate` for placement. The final two 2 MiB regions
+   8192 MiB. Use `Vm.boot.calculate` for placement. The final two 2 MiB regions
    hold the DTB and initramfs respectively. The caller owns DTB contents.
 3. Attach optional block and filesystem devices through `Vm.start`. For a raw
    file use `FileDisk.init` with a stable writable file of whole 512-byte

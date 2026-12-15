@@ -44,6 +44,7 @@ prepared: @import("image.zig").Prepared = .{},
 staged: bool = false,
 lose_exit: bool = false,
 replacement: bool = false,
+registry: @import("pull.zig").Registry = .{},
 image_store: ?@import("image.zig").Store = null,
 scheduled: bool = false,
 allow_commands: bool = false,
@@ -118,6 +119,7 @@ fn removeDir(path: [*:0]const u8) void {
 }
 
 pub fn deinit(self: *Server) void {
+    self.registry.deinit();
     self.execution.finish(self, 125);
     self.clearStage();
     if (self.image_stage) |dir| if (self.image_store) |store| self.prepared.clear(store.io, dir, self.slot == '2');
@@ -375,7 +377,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
         const ref = @import("pull.zig").fromQuery(request.path) catch
             return respond(fd, "400 Bad Request", "{\"message\":\"Unsupported image reference\"}");
-        const digest = @import("pull.zig").download(store, ref) catch |err| {
+        const digest = self.registry.download(store, ref) catch |err| {
             std.log.warn("Wick pull failed: {s}", .{@errorName(err)});
             return respond(fd, "502 Bad Gateway", "{\"message\":\"Image pull failed\"}");
         };

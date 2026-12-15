@@ -6,3 +6,4 @@
 
 # Local architecture benchmark samples
 /agents/architecture-samples.csv
+/agents/parity-*.jsonl

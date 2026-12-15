@@ -575,6 +575,8 @@ fn bootOnce(
 ) !void {
     const vm = try Vm.init(std.heap.page_allocator, .{
         .kernel = image,
+        .cpu_count = @import("options").cpus,
+        .ram_mib = @import("options").ram_mib,
         .dtb = if (trial.profile_disk or trial.port == .ring) @embedFile("ring_dtb") else dtb,
         .initramfs = initramfs,
     });
@@ -713,6 +715,8 @@ fn bootGuest(
     const result = run(io, setup_started, &devices);
     if (wick_enabled) devices.session.stop();
     if (nat_enabled) nat.stop();
+    const online = vm.onlineCpuCount();
+    std.log.info("guest online_cpus={d} ram_mib={d}", .{ online, vm.ram.len / Vm.boot.mib });
     try vm.stop();
     if (trial.replica) {
         const project = root.?.project.?;
@@ -727,6 +731,7 @@ fn bootGuest(
         }
     }
     const verified = try result;
+    if (online != @import("options").cpus) return error.MissingGuestCpu;
     if (net_enabled) {
         const net = &devices.net;
         std.log.info("net udp={d} tx={d} rx={d} drops={d} kicks={d} copied={d} irq={d} ipv6={d}", .{

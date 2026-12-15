@@ -9,10 +9,43 @@ const accept = "application/vnd.oci.image.index.v1+json, " ++
     "application/vnd.oci.image.manifest.v1+json, " ++
     "application/vnd.docker.distribution.manifest.v2+json";
 
+// RFC 9110 sections 13.1.2 and 15.4.5. Send a quoted SHA-256 validator
+// for exactly one repository/tag and the same Accept representation.
+// Registries using different entity tags return 200 as usual.
+const Index = struct {
+    const capacity = 32 * 1024;
+    repository: [96]u8 = undefined,
+    repository_len: usize = 0,
+    tag: [96]u8 = undefined,
+    tag_len: usize = 0,
+    data: [capacity]u8 = undefined,
+    len: usize = 0,
+    etag: [73]u8 = undefined,
+
+    fn matches(self: *const Index, repository: Str, tag: Str) bool {
+        return self.len != 0 and std.mem.eql(u8, repository, self.repository[0..self.repository_len]) and
+            std.mem.eql(u8, tag, self.tag[0..self.tag_len]);
+    }
+
+    fn save(self: *Index, repository: Str, tag: Str, data: Str) void {
+        self.len = 0;
+        if (data.len == 0 or data.len > capacity) return;
+        @memcpy(self.repository[0..repository.len], repository);
+        self.repository_len = repository.len;
+        @memcpy(self.tag[0..tag.len], tag);
+        self.tag_len = tag.len;
+        @memcpy(self.data[0..data.len], data);
+        self.etag = "\"sha256:".* ++ image.hash(data) ++ "\"".*;
+        self.len = data.len;
+    }
+};
+
 const Hub = struct {
+    index: *Index,
     client: *std.http.Client,
     repository: Str,
     bearer: Str,
+    unchanged: bool = false,
 
     pub fn get(self: *Hub, route: image.Route, selector: Str, buf: []u8) !usize {
         var path: [512]u8 = undefined;
@@ -22,11 +55,23 @@ const Hub = struct {
             .{ self.repository, @tagName(route), selector },
         );
         const media = if (route == .manifests) accept else "application/octet-stream";
+        const root = route == .manifests and std.mem.indexOfScalar(u8, selector, ':') == null;
+        const cached = root and self.index.matches(self.repository, selector);
         const headers = [_]std.http.Header{
             .{ .name = "Authorization", .value = self.bearer },
             .{ .name = "Accept", .value = media },
+            .{ .name = "If-None-Match", .value = &self.index.etag },
         };
-        return fetch(self.client, url, &headers, buf, route == .blobs);
+        const count: usize = if (cached) 3 else 2;
+        const n = fetch(self.client, url, headers[0..count], buf, route == .blobs) catch |err| {
+            if (err != error.NotModified or !cached) return err;
+            if (self.index.len > buf.len) return error.InvalidSize;
+            @memcpy(buf[0..self.index.len], self.index.data[0..self.index.len]);
+            self.unchanged = true;
+            return self.index.len;
+        };
+        if (root) self.index.save(self.repository, selector, buf[0..n]);
+        return n;
     }
 };
 
@@ -41,7 +86,7 @@ fn fetch(
         .redirect_behavior = .unhandled,
         .headers = .{ .accept_encoding = .{ .override = "identity" } },
         .extra_headers = headers,
-        .keep_alive = false,
+        .keep_alive = true,
     });
     defer req.deinit();
     try req.sendBodiless();
@@ -63,6 +108,13 @@ fn fetch(
             if (result.status != .ok) return error.LayerDownloadFailed;
             return writer.buffered().len;
         },
+        .not_modified => {
+            // RFC 9112 §6.3(1). Zig 0.17 Request.deinit drains a GET
+            // using these fields, but a 304 never carries a message body.
+            req.response_transfer_encoding = .none;
+            req.response_content_length = 0;
+            return error.NotModified;
+        },
         .unauthorized => return error.Unauthorized,
         .too_many_requests => return error.RateLimited,
         .not_found => return error.ImageNotFound,
@@ -70,57 +122,157 @@ fn fetch(
     }
 }
 
-// Keep the foreground worker bounded. Both tasks borrow the store and request
-// only until cancelDiscard joins them. A timed-out attempt can be retried.
-pub fn download(store: image.Store, ref: image.Ref) ![64]u8 {
-    const Io = std.Io;
-    const Result = union(enum) { pull: anyerror![64]u8, timer: Io.Cancelable!void };
-    var results: [2]Result = undefined;
-    var pending = Io.Select(Result).init(store.io, &results);
-    defer pending.cancelDiscard();
-    try pending.concurrent(.timer, Io.sleep, .{ store.io, .fromSeconds(15), .awake });
-    try pending.concurrent(.pull, fetchImage, .{ store, ref });
-    switch (try pending.await()) {
-        .pull => |result| return result,
-        .timer => |result| {
-            try result;
-            return error.PullTimeout;
-        },
+// One owner per serial Docker endpoint. The pull task borrows this state
+// only until cancelDiscard joins it, including on timeout. No global tokens.
+pub const Registry = struct {
+    client: ?std.http.Client = null,
+    index: ?*Index = null,
+    repository: [96]u8 = undefined,
+    repository_len: usize = 0,
+    auth: [8200]u8 = undefined,
+    auth_len: usize = 0,
+    expires_ns: i96 = 0,
+
+    pub fn deinit(self: *Registry) void {
+        if (self.index) |index| self.client.?.allocator.destroy(index);
+        if (self.client) |*client| client.deinit();
+        @memset(&self.auth, 0);
+        self.* = .{};
     }
+
+    fn valid(self: *const Registry, name: Str, now_ns: i96) bool {
+        return self.auth_len != 0 and now_ns < self.expires_ns and
+            std.mem.eql(u8, name, self.repository[0..self.repository_len]);
+    }
+
+    pub fn download(self: *Registry, store: image.Store, ref: image.Ref) ![64]u8 {
+        try ref.validate();
+        const Io = std.Io;
+        const Result = union(enum) { pull: anyerror![64]u8, timer: Io.Cancelable!void };
+        var results: [2]Result = undefined;
+        var pending = Io.Select(Result).init(store.io, &results);
+        errdefer self.deinit();
+        defer pending.cancelDiscard();
+        try pending.concurrent(.timer, Io.sleep, .{ store.io, .fromSeconds(15), .awake });
+        try pending.concurrent(.pull, fetchImage, .{ self, store, ref });
+        switch (try pending.await()) {
+            .pull => |result| return result,
+            .timer => |result| {
+                try result;
+                return error.PullTimeout;
+            },
+        }
+    }
+
+    fn fetchImage(self: *Registry, store: image.Store, ref: image.Ref) anyerror![64]u8 {
+        const reused = self.client != null;
+        return self.attempt(store, ref) catch |err| {
+            if (!reused) return err;
+            // Retry a rejected token or closed idle connection once, inside
+            // the original deadline. Never bypass verification or rate limits.
+            switch (err) {
+                error.Unauthorized, error.HttpConnectionClosing, error.ReadFailed, error.WriteFailed, error.HttpRequestTruncated, error.ConnectionResetByPeer => {},
+                else => return err,
+            }
+            self.deinit();
+            return self.attempt(store, ref);
+        };
+    }
+
+    fn attempt(self: *Registry, store: image.Store, ref: image.Ref) ![64]u8 {
+        if (self.client == null) self.client = .{
+            .io = store.io,
+            .allocator = store.allocator,
+            .connection_pool = .{ .free_size = 3 },
+        };
+        const start = std.Io.Clock.boot.now(store.io);
+        if (!self.valid(ref.name, start.nanoseconds)) try self.authenticate(store, ref, start.nanoseconds);
+        const authenticated = std.Io.Clock.boot.now(store.io);
+        if (self.index == null) {
+            self.index = try store.allocator.create(Index);
+            self.index.?.* = .{};
+        }
+        var source = Hub{
+            .index = self.index.?,
+            .client = &self.client.?,
+            .repository = ref.name,
+            .bearer = self.auth[0..self.auth_len],
+        };
+        const digest = try store.pull(ref, &source);
+        const end = std.Io.Clock.boot.now(store.io);
+        std.log.info("pull auth_ms={d} registry_and_verify_ms={d} unchanged={}", .{
+            start.durationTo(authenticated).toMilliseconds(),
+            authenticated.durationTo(end).toMilliseconds(),
+            source.unchanged,
+        });
+        return digest;
+    }
+
+    fn authenticate(self: *Registry, store: image.Store, ref: image.Ref, start_ns: i96) !void {
+        var path: [512]u8 = undefined;
+        const url = try std.fmt.bufPrint(
+            &path,
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/{s}:pull",
+            .{ref.name},
+        );
+        var body: [16384]u8 = undefined;
+        const n = try fetch(&self.client.?, url, &.{}, &body, false);
+        const parsed = try std.json.parseFromSlice(
+            struct { token: Str, expires_in: u32 = 60 },
+            store.allocator,
+            body[0..n],
+            .{ .ignore_unknown_fields = true },
+        );
+        defer parsed.deinit();
+        const token = parsed.value.token;
+        if (token.len == 0 or token.len > 8192) return error.InvalidToken;
+        for (token) |c| {
+            if (std.ascii.isAlphanumeric(c)) continue;
+            if (std.mem.indexOfScalar(u8, "-._~+/=", c) == null) return error.InvalidToken;
+        }
+        const bearer = try std.fmt.bufPrint(&self.auth, "Bearer {s}", .{token});
+        self.auth_len = bearer.len;
+        @memcpy(self.repository[0..ref.name.len], ref.name);
+        self.repository_len = ref.name.len;
+        // Docker Registry token authentication, expires_in. Start the
+        // lease before the request, allow clock skew and cap at four minutes.
+        const ttl_s: i96 = @min(240, parsed.value.expires_in -| 15);
+        self.expires_ns = start_ns + ttl_s * std.time.ns_per_s;
+    }
+};
+
+test "index revalidation isolates repositories and tags and replaces changed content" {
+    const t = std.testing;
+    var index = Index{};
+    try t.expect(!index.matches("alpine", "latest"));
+    index.save("alpine", "latest", "abc");
+    try t.expectEqualStrings("\"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"", &index.etag);
+    try t.expect(index.matches("alpine", "latest"));
+    try t.expect(!index.matches("alpine", "edge"));
+    try t.expect(!index.matches("busybox", "latest"));
+    const previous = index.etag;
+    index.save("alpine", "latest", "changed");
+    try t.expect(!std.mem.eql(u8, &previous, &index.etag));
+    try t.expectEqualStrings("changed", index.data[0..index.len]);
+    const large: [Index.capacity + 1]u8 = @splat(1);
+    index.save("alpine", "latest", &large);
+    try t.expect(!index.matches("alpine", "latest"));
 }
 
-fn fetchImage(store: image.Store, ref: image.Ref) anyerror![64]u8 {
-    try ref.validate();
-    var client = std.http.Client{ .io = store.io, .allocator = store.allocator };
-    defer client.deinit();
-    var path: [512]u8 = undefined;
-    const url = try std.fmt.bufPrint(
-        &path,
-        "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/{s}:pull",
-        .{ref.name},
-    );
-    var body: [16384]u8 = undefined;
-    const n = try fetch(&client, url, &.{}, &body, false);
-    const parsed = try std.json.parseFromSlice(
-        struct { token: Str },
-        store.allocator,
-        body[0..n],
-        .{ .ignore_unknown_fields = true },
-    );
-    defer parsed.deinit();
-    const token = parsed.value.token;
-    if (token.len == 0 or token.len > 8192) return error.InvalidToken;
-    for (token) |c| {
-        if (std.ascii.isAlphanumeric(c)) continue;
-        if (std.mem.indexOfScalar(u8, "-._~+/=", c) == null) return error.InvalidToken;
-    }
-    var auth: [8200]u8 = undefined;
-    var source = Hub{
-        .client = &client,
-        .repository = ref.name,
-        .bearer = try std.fmt.bufPrint(&auth, "Bearer {s}", .{token}),
-    };
-    return store.pull(ref, &source);
+test "pull authorization is scoped to one repository and expires at the deadline" {
+    var registry = Registry{};
+    defer registry.deinit();
+    try std.testing.expect(!registry.valid("alpine", 0));
+    @memcpy(registry.repository[0..6], "alpine");
+    registry.repository_len = 6;
+    registry.auth_len = 8;
+    registry.expires_ns = 100;
+    try std.testing.expect(registry.valid("alpine", 99));
+    try std.testing.expect(!registry.valid("alp", 99));
+    try std.testing.expect(!registry.valid("busybox", 99));
+    try std.testing.expect(!registry.valid("alpine", 100));
+    registry.deinit();
+    try std.testing.expect(!registry.valid("alpine", 99));
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -131,7 +283,9 @@ pub fn main(init: std.process.Init) !void {
     }
     const dir = try std.Io.Dir.cwd().openDir(init.io, args[1], .{ .follow_symlinks = false });
     defer dir.close(init.io);
-    const digest = try download(
+    var registry = Registry{};
+    defer registry.deinit();
+    const digest = try registry.download(
         .{ .io = init.io, .allocator = init.gpa, .dir = dir },
         .{ .name = args[2], .tag = args[3] },
     );

@@ -89,7 +89,22 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 
 **Done when** both sides observe creates, same-size edits, atomic replacements, renames and deletions without editor cooperation. Test symlink escapes, denied writes and concurrent changes. Verify Git status and incremental build output against clean references. Measure latency against guest-local storage before adopting caching or synchronization changes.
 
-## 5. Validate a developer stack and compare performance
+## 5. Docker performance parity (in progress)
+
+Run the [full Docker matrix](BENCHMARKS.md#docker-performance-parity)
+before expanding Compose. All 17 workloads are represented. Nine ran on
+both engines, seven lack Wick support and nginx failed during pull.
+The two-vCPU, 8 GiB profile verified warm pull revalidation and brought
+volume reads close to Kiri. Profile bind I/O and exec launch with one
+versus two CPUs at fixed RAM next. Track streaming, concurrent slots,
+BuildKit, image compatibility and stats as separate coverage gaps.
+
+**Exit criteria.** Reproduce all 17 workloads on both engines, report
+median and slow tail with matching resources and cache conditions, and
+match or beat Kiri on most workloads. Keep failures visible and verify
+that optimizations preserve isolation, output, exit codes and durability.
+
+## 6. Validate a developer stack and compare performance
 
 After the architecture review, run a pinned Compose project with two services, service discovery, a published port, a source mount and persistent data. Verify `docker compose up`, edits, restart and `docker compose down`. Track buildx separately when a selected workflow needs it.
 

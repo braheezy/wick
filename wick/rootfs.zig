@@ -362,7 +362,7 @@ test "reject traversal and whiteouts targeting parent directories" {
 
 // Read only the original image settings. The exec child shares the live
 // tmpfs mount and must never extract layers or change its parent's root.
-pub fn execExisting(io: Io, run_id: u8, serial: u8, second: bool) !noreturn {
+pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import("protocol.zig").InlineExec, second: bool) !noreturn {
     const protocol = @import("protocol.zig");
     const dir = try Io.Dir.cwd().openDir(io, "/image/src", .{});
     const file = try dir.openFile(io, if (second) launch.second_path else launch.path, .{ .follow_symlinks = false });
@@ -371,13 +371,14 @@ pub fn execExisting(io: Io, run_id: u8, serial: u8, second: bool) !noreturn {
     file.close(io);
     var buf: [protocol.exec_max + 1]u8 = undefined;
     const path = protocol.execPath(run_id, serial);
-    const body = try dir.readFile(io, &path, &buf);
+    const body = if (inline_exec.len == 0) try dir.readFile(io, &path, &buf) else "";
     dir.close(io);
     if (body.len > protocol.exec_max) return error.ExecTooLarge;
     var scratch: [196608]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const a = fixed.allocator();
-    const config = try std.json.parseFromSliceLeaky(
+    var args: protocol.InlineExec.Args = undefined;
+    const config = if (inline_exec.len != 0) inline_exec.unpack(&args) else try std.json.parseFromSliceLeaky(
         protocol.ExecConfig,
         a,
         body,

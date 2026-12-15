@@ -525,6 +525,9 @@ def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
+    if program and len(options) in (3, 4) and options[0] == "--parity":
+        import parity_bench
+        return parity_bench.wick(probe, staging, image, *options[1:])
     if program and len(options) == 3 and options[0] == "--architecture":
         import architecture_bench
         return architecture_bench.wick(probe, staging, image, program, *options[1:])

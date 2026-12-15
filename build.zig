@@ -393,6 +393,13 @@ pub fn build(b: *std.Build) void {
     const initramfs = pack.captureStdOut(.{ .basename = "initramfs.cpio" });
 
     const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
+    const parity = b.option(bool, "wick-parity", "Use two CPUs and 8 GiB for Wick benchmarks") orelse false;
+    const cpus: u8 = if (parity) 2 else 1;
+    const boot = @import("src/boot_layout.zig");
+    const ram_mib: u16 = if (parity) 8192 else boot.default_mib;
+    const memory = boot.calculate(ram_mib) catch unreachable;
+    options.addOption(u8, "cpus", cpus);
+    options.addOption(u16, "ram_mib", ram_mib);
     const dtb = dtc.addOutputFileArg("wisp.dtb");
     dtc.addFileArg(b.path(if (incremental) "guest/incremental.dts" else "guest/platform.dts"));
     if (incremental) dtc.addFileInput(b.path("guest/platform.dts"));
@@ -414,6 +421,8 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    if (parity and (!wick or incremental or balloon or replay))
+        linux_probe.step.dependOn(&b.addFail("wick-parity requires a live Wick guest").step);
     if (volumes and (!wick or replay or !tree or seed != null or parallel or watch)) {
         const fail = b.addFail("wick-volumes needs -Dwick=true -Dtree=true with serial image staging");
         linux_probe.step.dependOn(&fail.step);
@@ -438,8 +447,10 @@ pub fn build(b: *std.Build) void {
         },
     }));
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
-    linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_dtb });
-    linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = dtb });
+    const ring_tree = if (parity) boardTree(b, cpus, memory, .ring) else ring_dtb;
+    const guest_tree = if (parity) boardTree(b, cpus, memory, .wick) else dtb;
+    linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_tree });
+    linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = guest_tree });
     const signed_linux = signProbe(b, linux_probe);
     const run_linux = signedRun(b, signed_linux);
     if (wick or watch) run_linux.stdio = .inherit;
@@ -732,7 +743,7 @@ fn addEmbedExample(
     const boots = b.option(u8, "embed-boots", "VM lifecycles in one process (2-255)") orelse 2;
 
     const artifacts = b.step("embed-artifacts", "Install the standalone device tree and initramfs");
-    const ram = b.option(u16, "embed-ram-mib", "Even guest RAM size in MiB (128-1024)") orelse boot.default_mib;
+    const ram = b.option(u16, "embed-ram-mib", "Even guest RAM size in MiB (128-8192)") orelse boot.default_mib;
     const disk = b.option(bool, "embed-disk", "Require a fresh raw disk path") orelse true;
     const cpus = b.option(u8, "embed-cpus", "Guest vCPU count (1-4)") orelse 1;
     if (cpus == 0 or cpus > boot.max_cpus) {
@@ -742,7 +753,7 @@ fn addEmbedExample(
         return;
     }
     const memory = boot.calculate(ram) catch {
-        const fail = b.addFail("embed-ram-mib must be even and between 128 and 1024");
+        const fail = b.addFail("embed-ram-mib must be even and between 128 and 8192");
         step.dependOn(&fail.step);
         artifacts.dependOn(&fail.step);
         return;
@@ -765,45 +776,7 @@ fn addEmbedExample(
     const pack = b.addRunArtifact(archive);
     pack.addArtifactArg(guest);
     const initramfs = pack.captureStdOut(.{ .basename = "embed.cpio" });
-    const files = b.addWriteFiles();
-    _ = files.addCopyFile(b.path("guest/platform.dts"), "platform.dts");
-    // Linux v6.8 Documentation/devicetree/bindings/arm/cpus.yaml and
-    // interrupt-controller/arm,gic-v3.yaml. Aff0 equals the CPU index.
-    var nodes: []const u8 = "";
-    for (1..cpus) |index| {
-        nodes = b.fmt(
-            \\{s}
-            \\cpu@{x} {{
-            \\    compatible = "arm,arm-v8";
-            \\    device_type = "cpu";
-            \\    enable-method = "psci";
-            \\    reg = <{d}>;
-            \\}};
-        , .{ nodes, index, index });
-    }
-    const dts = files.add("embed.dts", b.fmt(
-        \\/include/ "platform.dts"
-        \\/ {{
-        \\    compatible = "wisp,embedded";
-        \\    cpus {{ cpu@0 {{ enable-method = "psci"; }}; {s} }};
-        \\    interrupt-controller@8000000 {{
-        \\        reg = <0 0x08000000 0 0x10000>, <0 0x080a0000 0 0x{x}>;
-        \\    }};
-        \\    chosen {{
-        \\        bootargs = "console=ttyS0,115200 rdinit=/init quiet";
-        \\        linux,initrd-start = <0 0x{x}>;
-        \\        linux,initrd-end = <0 0x{x}>;
-        \\    }};
-        \\    memory@40000000 {{ reg = <0 0x40000000 0 0x{x}>; }};
-        \\}};
-    , .{
-        nodes,                            @as(usize, cpus) * boot.redistributor_bytes,
-        boot.base + memory.initrd_offset, boot.base + memory.ram_bytes,
-        memory.ram_bytes,
-    }));
-    const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
-    const dtb = dtc.addOutputFileArg("embed.dtb");
-    dtc.addFileArg(dts);
+    const dtb = boardTree(b, cpus, memory, .embed);
     artifacts.dependOn(&b.addInstallFile(dtb, "embed.dtb").step);
     artifacts.dependOn(&b.addInstallFile(initramfs, "embed.cpio").step);
 
@@ -886,4 +859,64 @@ fn hostBindings(b: *std.Build, nat: bool) std.Build.LazyPath {
     // SDK headers can change independently of the repository inputs.
     translate.has_side_effects = true;
     return output;
+}
+
+fn boardTree(
+    b: *std.Build,
+    cpus: u8,
+    memory: @import("src/boot_layout.zig").Layout,
+    profile: enum { embed, wick, ring },
+) std.Build.LazyPath {
+    const embed = profile == .embed;
+    const ring = profile == .ring;
+    const boot = @import("src/boot_layout.zig");
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(b.path("guest/platform.dts"), "platform.dts");
+    if (ring) _ = files.addCopyFile(b.path("guest/ring.dts"), "ring.dts");
+    // Linux v6.8 Documentation/devicetree/bindings/arm/cpus.yaml and
+    // interrupt-controller/arm,gic-v3.yaml. Aff0 equals the CPU index.
+    var nodes: []const u8 = "";
+    for (1..cpus) |index| {
+        nodes = b.fmt(
+            \\{s}
+            \\cpu@{x} {{
+            \\    compatible = "arm,arm-v8";
+            \\    device_type = "cpu";
+            \\    enable-method = "psci";
+            \\    reg = <{d}>;
+            \\}};
+        , .{ nodes, index, index });
+    }
+    const dts = files.add("embed.dts", b.fmt(
+        \\/include/ "{s}"
+        \\/ {{
+        \\    {s}
+        \\    cpus {{ cpu@0 {{ enable-method = "psci"; }}; {s} }};
+        \\    interrupt-controller@8000000 {{
+        \\        reg = <0 0x08000000 0 0x10000>, <0 0x080a0000 0 0x{x}>;
+        \\    }};
+        \\    chosen {{
+        \\        {s}
+        \\        linux,initrd-start = <0x{x} 0x{x}>;
+        \\        linux,initrd-end = <0x{x} 0x{x}>;
+        \\    }};
+        \\    memory@40000000 {{ reg = <0 0x40000000 0x{x} 0x{x}>; }};
+        \\}};
+    , .{
+        if (ring) "ring.dts" else "platform.dts",
+        if (embed) "compatible = \"wisp,embedded\";" else "",
+        nodes,
+        @as(usize, cpus) * boot.redistributor_bytes,
+        if (embed) "bootargs = \"console=ttyS0,115200 rdinit=/init quiet\";" else "",
+        (boot.base + memory.initrd_offset) >> 32,
+        (boot.base + memory.initrd_offset) & 0xffffffff,
+        (boot.base + memory.ram_bytes) >> 32,
+        (boot.base + memory.ram_bytes) & 0xffffffff,
+        memory.ram_bytes >> 32,
+        memory.ram_bytes & 0xffffffff,
+    }));
+    const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
+    const dtb = dtc.addOutputFileArg("embed.dtb");
+    dtc.addFileArg(dts);
+    return dtb;
 }

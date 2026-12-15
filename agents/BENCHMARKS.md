@@ -1,5 +1,127 @@
 # Warm container architecture review
 
+## Docker performance parity
+
+[Harness](../wick/parity_bench.py) based on [kiri-bench 1.1.0, lines 265–549](https://github.com/libracoder/kiri-bench/blob/a4e471cfe584f8aaaf5ba0166d7a00c21835a12a/kiri_bench.py#L265-L549).
+M3 Pro, Docker CLI 29.10.2, Linux ARM64 Alpine manifest
+`sha256:ca854714302d4ae20c984954864dd1e314230ddbf2164d78300429d975f9c306`.
+One engine at a time. Kiri 0.3.2 Linux 6.18.58 and Wick ReleaseSafe
+Linux 6.12.121-wisp both used two vCPUs and 8 GiB configured RAM for
+the main comparison. Kiri uses dynamic ballooning. Wick maps demand-paged
+RAM and verifies the online CPU count. The earlier small Wick profile
+(one vCPU, 256 MiB) is retained to show sensitivity to sizing. That
+profile cannot hold a 1 GiB file in guest memory. Writes include fsync,
+subject to each backend's durability semantics.
+
+Median / slow tail (p95 latency or p05 throughput, nearest rank).
+Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
+The five-sample tail is the worst observation. The HTTP row was rerun
+separately after fixing the client import.
+
+| Workload | Unit | Kiri | Wick 2 CPU / 8 GiB | Earlier Wick 1 CPU / 256 MiB |
+| --- | --- | ---: | ---: | ---: |
+| cli.run | ms | 17.46 / 23.36 | 19.54 / 21.90 | 19.73 / 22.33 |
+| cli.exec | ms | 16.23 / 22.08 | 15.94 / 18.51 | 16.90 / 19.73 |
+| api.lifecycle | ms | 2.126 / 2.389 | 1.944 / 2.196 | 1.797 / 2.072 |
+| api.exec | ms | 0.462 / 0.529 | 0.938 / 1.072 | 0.624 / 0.711 |
+| cli.pull.warm | ms | 208 / 238 | 217 / 263 | 854 / 870 |
+| storage.bind.write | MiB/s | 2116 / 2032 | 1828 / 1754 | 2654 / 2516 |
+| storage.bind.read | MiB/s | 19677 / 18926 | 2024 / 2005 | 4069 / 4000 |
+| storage.volume.write | MiB/s | 609 / 256 | 1741 / 1579 | 1747 / 1473 |
+| storage.volume.read | MiB/s | 21061 / 20711 | 19897 / 19635 | 4115 / 3331 |
+
+Only the two-CPU serve run includes the new pull code. The pair and NAT
+runs used the preceding connection-reuse revision. Only serve times pulls.
+The matched configuration closes most of the volume read gap. Direct
+VirtioFS bind reads still cross the VM boundary, and the earlier bind
+write lead disappeared. API exec also slowed. Vary CPU count with RAM
+fixed before attributing these changes to SMP scheduling.
+
+### Warm pull
+
+| Two CPUs, 8 GiB | Median / p95 ms |
+| --- | ---: |
+| Wick fresh client and token per pull | 849 / 879 |
+| Wick pooled connections and scoped token | 280 / 310 |
+| Wick with conditional index GET | 217 / 263 |
+| Kiri isolated repeat | 199 / 204 |
+
+Token acquisition took about 220 ms on the original warm path. One
+serial endpoint now owns a client with at most three idle connections,
+one anonymous repository token and one index up to 32 KiB. Tokens expire
+15 seconds early with a four-minute cap. A stale connection or rejected
+token can retry once within the original 15-second deadline.
+
+Every pull contacts the registry. A matching repository/tag sends the
+quoted SHA-256 of the previous index as `If-None-Match`. HTTP 304 reuses
+the bytes and HTTP 200 replaces them. Oversize indexes use full GETs.
+All eight repeat requests returned 304. An initial trial timed out while
+draining a bodyless 304 and was excluded after fixing that handling.
+Wick still verifies the local manifest, config and layers. Deliberately
+damaging a cached layer failed the pull, preserved the reference and
+allowed recovery after restoring the layer. Network timing varies, so
+repeat both engines together before claiming parity.
+
+| Remaining workload | Kiri median / tail | Wick disposition |
+| --- | ---: | --- |
+| cli.stdout | 190 / 188 MiB/s | Attached output limited to bounded text |
+| cli.stdin | 204 / 203 MiB/s | Closed stdin |
+| cli.build | 456 / 480 ms | No BuildKit |
+| cli.parallel | 167 / 164 containers/s | Four simultaneous runs exceed one attached slot |
+| resources.density | 20.94 / 20.19 containers/s | Two detached slots, no stats |
+| network.iperf.single | 25.60 / 24.91 Gbit/s | networkstatic/iperf3 outside library scope |
+| network.iperf.parallel | 34.33 / 34.23 Gbit/s | Same restriction |
+| network.http.connections | 2718 / 2669 requests/s | nginx:alpine pull failed with InvalidSize before networking |
+
+### Earlier small-guest findings
+
+- Bind writes rose from 221 to 2654 MiB/s. The 4 KiB write limit caused 262,144 requests per GiB. A 128 KiB
+  limit adds 124 KiB per fixed worker input buffer. Total serve filesystem
+  submissions fell from 2,163,806 to 132,190. No writeback caching was added.
+- A validated printable argument list up to 15 bytes including separators
+  now rides in the J or M command. Empty arguments, whitespace, overrides
+  and larger lists retain staging. No shell parsing. Across 66 execs the
+  pair made 989 filesystem submissions, down from 1,517. Median API
+  create/start fell from 159/666 to 102/520 µs. Kiri measured 88/372 µs.
+  Guest launch still reads settings and enters namespaces. Profile those
+  costs before changing isolation. CLI process and protocol overhead
+  obscure much of the API difference.
+### Reproduce
+
+Use a disposable, idle Kiri engine. Install Docker CLI, buildx, iperf3
+and e2fsprogs, and prepare `zig-out/kernel/Image` as for the pair probe.
+BuildKit state and pulled images can remain cached. Use fresh output paths.
+
+```sh
+work=$(mktemp -d /private/tmp/wick-parity.XXXXXXXX)
+mkdir "$work/stage"
+mke2fs -t ext4 -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$work/seed.ext4" 524288
+kiri engine start
+python3 -B wick/parity_bench.py kiri "$HOME/.kiri/run/docker.sock" "$work/kiri.jsonl"
+kiri engine stop
+parity_wick() {
+  zig build wick-cli -Dwick=true -Dwick-parity=true -Dtree=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe "$@"
+}
+parity_wick -- zig-out/kernel/Image --parity pair "$work/pair.jsonl"
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --parity serve "$work/serve.jsonl" "$work/seed.ext4"
+parity_wick -Dwick-nat=true -- zig-out/kernel/Image --parity nat "$work/nat.jsonl"
+python3 -B wick/parity_bench.py compare "$work/kiri.jsonl" "$work/serve.jsonl" "$work/pair.jsonl" "$work/nat.jsonl"
+```
+
+The comparison requires complete sample sequences or explicit dispositions.
+A speed ratio above one favors Wick. Keep raw JSONL local. Both clients
+use isolated Docker configuration and explicit sockets. Use the default
+buildx builder on that socket. The three-layer build disables cache.
+Run and storage use isolated networking without a sleeping sibling on
+both engines. API lifecycle and exec share a guest with a sleep holder.
+Use API 1.47 on Kiri and 1.52 on Wick, time through exec EOF and verify
+exit status outside the timer. Storage wraps dd in sh -ec to silence
+progress and check file length before reads. Transfers use 200 MiB.
+Density starts 20 sleepers sequentially, gathers stats and removes them.
+Parallel starts four simultaneously. HTTP opens 200 new connections,
+iperf3 runs one or four streams for five seconds over loopback.
+Network containers are explicitly removed.
+
 ## Live project worker
 
 Use [bounded polling after LOOKUP](PROJECTS.md#worker-scheduling) for
