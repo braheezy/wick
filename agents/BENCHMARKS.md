@@ -122,6 +122,69 @@ Parallel starts four simultaneously. HTTP opens 200 new connections,
 iperf3 runs one or four streams for five seconds over loopback.
 Network containers are explicitly removed.
 
+## Attached lifecycle
+
+The [native macOS client](../wick/client.zig) targets a running Wick
+`serve` socket. Set `DOCKER_HOST` to its printed `unix://` address.
+The supported command is `wick run --rm --network none IMAGE [COMMAND...]`.
+It pulls a missing official image, attaches stdout and stderr and returns
+the guest status. Wick's existing limits apply, including no stdin,
+one short line per stream and five seconds for the guest process.
+No Docker executable is used by this client. Docker remains a benchmark
+control. Both clients use the same server, image and guest isolation.
+
+[The probe](../wick/lifecycle_bench.py) measures warm `alpine true`
+with two vCPUs and 8 GiB. Unlike `api.lifecycle` in the matrix, it
+creates an attached container, upgrades the stream and registers a
+removal waiter before starting. It measures through EOF and exit status.
+Phase times are client observations. The start response can precede
+guest dispatch. Completion includes remaining launch, execution and
+teardown. Keep these samples separate from the detached API series.
+
+| Traced comparison, ms | Original median / p95 | pidfd median / p95 |
+| --- | ---: | ---: |
+| Attached API | 3.85 / 4.34 | 2.41 / 2.94 |
+| Docker CLI through Python | 19.16 / 20.58 | 17.67 / 18.91 |
+
+With both output pipes closed, 59 of 66 runs slept before reaping,
+spending 77.18 ms asleep in total. In the paired rerun all 66 took the
+pidfd path for 1.28 ms total. Median completion fell from 2.46 to 1.11 ms.
+The trace includes warmups. Use `-Dwick-lifecycle=true` to emit WLI
+(completed images), WLL (late exits) and WLU (microseconds waiting for
+late exits) at shutdown. The UART drain delay applies only to tracing.
+With a native client the counters also cover correctness probes.
+
+Final ReleaseSafe run with tracing disabled, three warmups and 30
+samples per command. Hyperfine 2.0.0 used direct execution with -N.
+
+| Warm operation | Median ms | p95 ms |
+| --- | ---: | ---: |
+| Docker 29.10.2 on Wick, Hyperfine | 16.79 | 18.51 |
+| Native Wick, Hyperfine | 4.15 | 4.38 |
+| Docker on Wick, Python | 17.52 | 17.93 |
+| Native Wick, Python | 4.95 | 5.87 |
+| Attached API, Python | 2.21 | 2.68 |
+
+Use the same timer for both sides. Python reported about 0.8 ms more
+at the median. The attached API phase medians were 1.07 ms for create,
+0.059 ms for attach plus wait registration, 0.063 ms for start and
+1.03 ms for completion. Investigate creation and launch separately.
+The native integration check also exercises a cold pull, quoted arguments,
+split streams, late exit after closing both pipes, timeout and recovery.
+
+Use the disposable seed and stage from the matrix instructions above.
+Pass an absolute Hyperfine path to enable independent no-shell timing.
+Omit the environment variable for Python alone. Raw JSONL and Hyperfine
+JSON go under the temporary work directory.
+
+```sh
+zig build wick-client -Doptimize=ReleaseSafe
+WICK_HYPERFINE="$(command -v hyperfine)" zig build wick-cli \
+  -Dwick=true -Dwick-parity=true -Dwick-volumes=true -Dtree=true \
+  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- zig-out/kernel/Image \
+  --lifecycle "$work/lifecycle.jsonl" "$work/seed.ext4" zig-out/bin/wick
+```
+
 ## Live project worker
 
 Use [bounded polling after LOOKUP](PROJECTS.md#worker-scheduling) for

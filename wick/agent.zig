@@ -93,7 +93,10 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             defer if (pages) @import("disk_guest.zig").unmap();
             return @import("service.zig").servePair(fd, volumes, network, sync);
         }
-        if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) return;
+        if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) {
+            if (trace_lifecycle) try reportLifecycle();
+            return;
+        }
         if (size > frame.len) return error.ReadRequest;
         const request = try protocol.Request.decode(frame[0..size]);
         if (!network and request.mode.connected()) return error.NetworkDisabled;
@@ -197,6 +200,25 @@ const ImageOutput = struct {
     }
 };
 
+// PID 1 is the sole writer. Emit totals once at shutdown to keep UART
+// traffic outside the timed guest path.
+const trace_lifecycle = @import("diagnostics").lifecycle;
+var completions: u64 = 0;
+var late_exits: u64 = 0;
+var waiting_ns: u64 = 0;
+
+fn reportLifecycle() !void {
+    // UART has a 16-byte FIFO and expands LF to CRLF. Allow the polling
+    // driver to drain each diagnostic before the disk shutdown marker.
+    var buf: [15]u8 = undefined;
+    for ("ILU", [_]u64{ completions, late_exits, waiting_ns / 1000 }) |kind, value| {
+        const line = try std.fmt.bufPrint(&buf, "WL{c} {d}\n", .{ kind, value });
+        if (linux.write(1, line.ptr, line.len) != line.len) return error.TraceFailed;
+        if (linux.nanosleep(&.{ .sec = 0, .nsec = 100 * std.time.ns_per_ms }, null) != 0)
+            return error.TraceFailed;
+    }
+}
+
 fn collect(io: std.Io, child: Child, streams: *[2]ImageOutput) !u8 {
     var job = @import("supervisor.zig").Job{ .id = 1, .child = child };
     errdefer {
@@ -212,8 +234,11 @@ fn collect(io: std.Io, child: Child, streams: *[2]ImageOutput) !u8 {
         if (elapsed >= 5000) return error.CommandTimeout;
         if (polls[0].fd < 0 and polls[1].fd < 0) {
             if (try job.wait(true)) |code| return code;
-            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-            continue;
+            const before = if (trace_lifecycle) std.Io.Clock.awake.now(io) else undefined;
+            if (trace_lifecycle) late_exits +|= 1;
+            try waitExit(child.pid, @intCast(5000 - elapsed));
+            if (trace_lifecycle) waiting_ns +|= @intCast(before.durationTo(std.Io.Clock.awake.now(io)).nanoseconds);
+            return job.reap();
         }
         const count = linux.poll(&polls, 2, @intCast(5000 - elapsed));
         if (count == 0 or count > 2) return error.CommandTimeout;
@@ -224,12 +249,27 @@ fn collect(io: std.Io, child: Child, streams: *[2]ImageOutput) !u8 {
     return error.CommandTimeout;
 }
 
+// Linux 6.12.121 kernel/pid.c pidfd_open and pidfd_poll. PID 1 alone
+// reaps this child, so it cannot be reused between WNOHANG and open.
+// A process may close both pipes and keep running. Preserve its deadline.
+fn waitExit(pid: i32, remaining_ms: i32) !void {
+    const raw = linux.pidfd_open(pid, 0);
+    if (raw > std.math.maxInt(i32)) return error.PidfdFailed;
+    const fd: i32 = @intCast(raw);
+    defer close(fd);
+    var event = linux.pollfd{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+    const count = linux.poll(@ptrCast(&event), 1, remaining_ms);
+    if (count == 0) return error.CommandTimeout;
+    if (count != 1 or event.revents & linux.POLL.IN == 0) return error.WaitFailed;
+}
+
 fn runImage(fd: i32, id: u8, io: std.Io, child: Child) !void {
     var streams: [2]ImageOutput = .{ .{}, .{} };
     const code = collect(io, child, &streams) catch |err| {
         try cgroup.cleanup(false);
         return reportExit(fd, id, if (err == error.CommandTimeout) 124 else 125);
     };
+    if (trace_lifecycle) completions +|= 1;
     try cgroup.cleanup(false);
     for (&streams, "OE") |*stream, kind| {
         if (stream.len == 0) continue;

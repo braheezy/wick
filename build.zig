@@ -148,6 +148,21 @@ pub fn build(b: *std.Build) void {
         tests.root_module.addImport("hvf", bindings);
         tests.root_module.linkFramework("Hypervisor", .{});
     }
+    const client = b.addExecutable(.{
+        .name = "wick",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wick/client.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{.{ .name = "c", .module = bindings }},
+        }),
+    });
+    b.step("wick-client", "Install the native Wick run client")
+        .dependOn(&b.addInstallArtifact(client, .{}).step);
+    check.dependOn(&client.step);
+    const client_tests = b.addTest(.{ .root_module = client.root_module });
+    check.dependOn(&b.addRunArtifact(client_tests).step);
     const pull = b.addExecutable(.{
         .name = "wick-pull",
         .root_module = b.createModule(.{
@@ -362,6 +377,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     const agent = b.createModule(.{ .root_source_file = b.path("wick/agent.zig") });
+    const lifecycle = b.option(bool, "wick-lifecycle", "Trace guest image completion at shutdown") orelse false;
+    const diagnostics = b.addOptions();
+    diagnostics.addOption(bool, "lifecycle", lifecycle);
+    agent.addOptions("diagnostics", diagnostics);
     agent.addImport("guest_abi", b.createModule(.{ .root_source_file = guest_headers.getOutput() }));
     init.root_module.addImport("agent", agent);
     const archive = b.addExecutable(.{

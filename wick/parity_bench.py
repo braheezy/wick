@@ -38,7 +38,7 @@ GAPS = {
 
 
 def samples(name):
-    return SAMPLES if name in ("cli.run", "cli.exec", "api.lifecycle", "api.exec") else 5
+    return SAMPLES if name in ("cli.run", "cli.exec", "api.lifecycle", "api.exec", "native.run", "api.attached") else 5
 
 
 def summary(path, mode, names):
@@ -348,7 +348,7 @@ class Bench:
             raise RuntimeError(("incomplete matrix", self.rows ^ expected))
 
 
-def wick(probe, staging, kernel, mode, output, seed=None):
+def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
     if mode not in MATRIX or (mode == "serve") != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
@@ -376,7 +376,7 @@ def wick(probe, staging, kernel, mode, output, seed=None):
                     time.sleep(.05)
                 else:
                     raise TimeoutError("no socket")
-                Bench(mode, path, root, stream).run()
+                runner(Bench(mode, path, root, stream))
                 for ref in store.glob("ref-*"):
                     print(ref.name, ref.read_text().strip(), flush=True)
                 vm.terminate()

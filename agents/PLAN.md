@@ -95,7 +95,10 @@ Run the [full Docker matrix](BENCHMARKS.md#docker-performance-parity)
 before expanding Compose. All 17 workloads are represented. Nine ran on
 both engines, seven lack Wick support and nginx failed during pull.
 The two-vCPU, 8 GiB profile verified warm pull revalidation and brought
-volume reads close to Kiri. Profile bind I/O and exec launch with one
+volume reads close to Kiri. The [attached lifecycle](BENCHMARKS.md#attached-lifecycle)
+now uses pidfd readiness. Keep the native Wick client and stock Docker
+measurements separate. Profile warm create and guest launch independently
+of client startup. Profile bind I/O and exec launch with one
 versus two CPUs at fixed RAM next. Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 
