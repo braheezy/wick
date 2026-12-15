@@ -159,11 +159,11 @@ Pass `workspace-bulk` immediately before `workspace-ro=...` on the
 `linux-smoke` command to opt in. Small workspaces retain vnode watches.
 Above 384 entries, Wick still establishes the baseline with two matching
 content scans. At subsequent command boundaries the
-[metadata reader](../wick/WorkspaceBulk.zig) opens one directory at a time
-from the pinned root, reads through EOF with macOS `getattrlistbulk` and
-checks the entire namespace against the sorted manifest. It retains no
-entry descriptors between commands. Its additional allocation is 335,008
-bytes including a reusable 32 KiB record buffer.
+[metadata reader](../wick/WorkspaceBulk.zig) opens directories from the
+pinned root, reads through EOF with macOS `getattrlistbulk` and checks
+the entire namespace against the sorted manifest. It retains no entry
+descriptors between commands. See [parallel scans](#parallel-scans-and-session-readiness)
+for current bounds. The original timings below used one scanner.
 
 Compare device, inode, size, mtime and ctime with the last hash. Reopen
 changed regular files through the original confined root, check the link
@@ -239,7 +239,7 @@ full walk took 1.64 s in both runs, followed by 26–28 ms to encode and hash
 and 8–9 ms to map slots. The writer had just populated the tree, so these
 are warm filesystem measurements.
 
-**Resource budget.** The larger WR01 generation was 4,407,036 bytes
+**Original single-scanner resource budget.** The larger WR01 generation was 4,407,036 bytes
 including its digest for ten-byte file paths. It would cross the staging
 boundary again after every changed generation. The metadata reader
 retained zero entry descriptors. The worker held the root and used at
@@ -362,10 +362,10 @@ changes and larger change sets retain the full reconciliation path.
 See [transport measurements](#workspace-transport) for the threshold.
 
 The [guest](../wick/disk_guest.zig) exposes only a read-only clone of the
-tree. It removes and syncs the old ready marker before mutation. It
+tree. It removes the session's ready marker before mutation. It
 checks changed file hashes before rename and verifies the path and record
 kind before patching each index offset. It commits the filesystem before
-publishing and syncing a new marker. On every container start, missing
+publishing a new marker in private tmpfs. On every container start, missing
 marker, base mismatch or full update, it hashes the cached index against
 the desired generation, reads the recovery body when necessary and
 rehashes the actual disk tree. The sorted comparison removes obsolete
@@ -392,12 +392,12 @@ restoring mtime. The edit row includes the Docker CLI and file read.
 | First boot project bytes including four edits | 4,722,688 | 102,404,096 |
 | Recovery project bytes | 1,024 | 1,024 |
 
-The host index now occupies 52,364,056 bytes including the batch buffer. Compile-time checks cap
+The host index including batch and scan buffers occupies 52,666,896 bytes. Compile-time checks cap
 it at 52 MiB and cap guest audit and file buffers together at 32 MiB.
 These bounds exclude the VM, kernel caches and other process allocations.
 A deep full walk holds at most the pinned root, a directory iterator at
-each level and the current file. Warm scans use one transient entry
-descriptor at a time. The first large run peaked at three project export
+each level and the current file. Warm scans use at most six transient directory
+descriptors at a time. The first large run peaked at three project export
 nodes and two cached export descriptors, independently of the host index.
 
 The second boot injected a full generation that removed one file before
@@ -516,6 +516,60 @@ It covered burst delivery, invalid-source rejection, sibling progress and
 restart. The separate checkpoint probe passed conflict, interrupted
 publication and lost-VM recovery checks. These results leave the 5 ms
 propagation goal open.
+
+## Parallel scans and session readiness
+
+Each command still checks every indexed directory. The caller enumerates
+the root, then partitions the sorted index into up to six contiguous ranges.
+It adds one helper per 768 entries up to five, skipping helpers when the
+root accounts for every entry. Each scanner has a 32 KiB buffer and two
+private bitsets. It opens one directory at a time using the same confined
+flags. Each basename belongs to exactly one parent. After joining all
+helpers, the caller checks the total number of unique records and merges
+the changed slots. A failed spawn runs its range inline. A failed scan
+invalidates the result and triggers the existing content walk. Skewed
+trees can leave most work on one scanner.
+
+At 101,000 entries the metadata reader occupies 6,824,872 bytes. Helper
+stacks reserve up to another 5 × 256 KiB. No worker outlives the scan.
+This exchanges some CPU concurrency and memory for lower wall time.
+
+The ready digest is valid only inside a running service. It lives on a
+private 16 KiB, four-inode tmpfs mount outside the read-only tree. Refresh
+and exec helpers join that mount namespace and serialize on the same
+ext4 directory lock. They invalidate the digest before mutation, commit
+the tree and index with `syncfs`, then atomically rename the digest into
+place. A killed helper leaves the old tree intact, a missing digest, or
+an already committed generation. A fresh namespace always audits the disk.
+No persistent marker is trusted. Named volumes and bidirectional checkpoints
+retain their existing durability rules.
+
+Repeat the [transport probe](#workspace-transport) on the same Mac
+and UIO kernel. Compare to d999782 above. Rows use individual reads
+for one edit and the staged packet for 16 and 64 edits, matching the
+default policy. Values are milliseconds. Scan and sync are medians.
+CLI spans Docker exec through verification of every edited byte.
+
+| Files | Edits | Scan | Sync | Previous CLI median / p95 | New CLI median / p95 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,608 | 1 | 3.40 | 3.57 | 31.55 / 31.87 | 21.64 / 22.09 |
+| 4,608 | 16 | 3.16 | 3.62 | 31.19 / 32.15 | 21.67 / 21.98 |
+| 4,608 | 64 | 3.70 | 3.68 | 33.06 / 33.70 | 23.57 / 23.90 |
+| 100,000 | 1 | 61.25 | 3.82 | 193.52 / 200.47 | 83.01 / 91.76 |
+| 100,000 | 16 | 63.20 | 3.90 | 192.35 / 199.31 | 85.40 / 89.91 |
+| 100,000 | 64 | 63.72 | 3.91 | 195.73 / 202.16 | 87.60 / 91.77 |
+
+Both stock-kernel recovery probes verified all files after a partial
+apply and forced VM loss. Each fetched just the missing 1 KiB file.
+Corrupt packet rejection, offline npm install, Git checkout and the
+separate writeback conflict and recovery checks also passed.
+
+Continuous follow on 4,608 files measured 13.00 ms p95 in place and
+14.03 ms p95 for atomic saves. Idle CPU was below measurement resolution
+over ten seconds. A watcher can see the rename before the final commit.
+These timings still miss the 5 ms target. Measure event delivery,
+scheduling and observation separately before attributing the delay to
+any one stage.
 
 ## Continuous workspaces
 

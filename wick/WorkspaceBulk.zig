@@ -1,5 +1,5 @@
 // macOS 27.2 SDK sys/attr.h, sys/vnode.h and getattrlistbulk(2).
-// The owner holds only one directory open during each membership check.
+// Each scanner holds at most one directory open. The root fd stays pinned through join.
 // No path from an attribute record authorizes a file open.
 const std = @import("std");
 const sdk = @import("c");
@@ -83,11 +83,24 @@ pub fn For(comptime capacity: usize) type {
     return struct {
         const Bulk = @This();
         const Bits = std.StaticBitSet(capacity);
+        const Index = wire.IndexFor(capacity);
+        const max_scans = 6;
+        const entries_per_helper = 768;
+        const Scan = struct {
+            seen: Bits,
+            changed: Bits,
+            buffer: [32768]u8 align(8),
+            result: anyerror!void,
+
+            fn reset(scan: *Scan) void {
+                scan.seen = .empty;
+                scan.changed = .empty;
+            }
+        };
         stamps: [capacity]Stamp,
         slots: [capacity]usize,
-        seen: Bits,
+        scans: [max_scans]Scan,
         changed: Bits,
-        buffer: [32768]u8 align(8),
 
         pub fn record(self: *Bulk, slot: usize, stat: c.Stat) void {
             self.stamps[slot] = Stamp.from(stat);
@@ -98,32 +111,44 @@ pub fn For(comptime capacity: usize) type {
                 std.meta.eql(self.stamps[slot], Stamp.from(stat));
         }
 
-        fn directory(self: *Bulk, index: *const wire.IndexFor(capacity), fd: c_int, prefix: []const u8) !void {
+        fn directory(
+            self: *const Bulk,
+            scan: *Scan,
+            index: *const Index,
+            fd: c_int,
+            prefix: []const u8,
+        ) !void {
             var attrs = sdk.struct_attrlist{
                 .bitmapcount = sdk.ATTR_BIT_MAP_COUNT,
                 .commonattr = common,
                 .fileattr = file,
             };
             for (0..index.count + 1) |_| {
-                const n = sdk.getattrlistbulk(fd, &attrs, &self.buffer, self.buffer.len, sdk.FSOPT_PACK_INVAL_ATTRS);
+                const n = sdk.getattrlistbulk(
+                    fd,
+                    &attrs,
+                    &scan.buffer,
+                    scan.buffer.len,
+                    sdk.FSOPT_PACK_INVAL_ATTRS,
+                );
                 if (n == 0) return;
-                if (n < 0 or n > self.buffer.len / 88) return error.Enumeration;
+                if (n < 0 or n > scan.buffer.len / 88) return error.Enumeration;
                 var offset: usize = 0;
                 for (0..@intCast(n)) |_| {
-                    const item = try decode(self.buffer[offset..]);
+                    const item = try decode(scan.buffer[offset..]);
                     offset += item.length;
                     var buf: [255]u8 = undefined;
                     const path = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
                         prefix, if (prefix.len == 0) "" else "/", item.name,
                     });
                     const pos = index.position(path) orelse return error.Membership;
-                    if (self.seen.isSet(pos)) return error.Membership;
-                    self.seen.set(pos);
+                    if (scan.seen.isSet(pos)) return error.Membership;
+                    scan.seen.set(pos);
                     if ((index.entries[pos].digest == null) != (item.stamp == null))
                         return error.Membership;
                     if (item.stamp) |stamp| {
                         const slot = self.slots[pos];
-                        if (!std.meta.eql(stamp, self.stamps[slot])) self.changed.set(slot);
+                        if (!std.meta.eql(stamp, self.stamps[slot])) scan.changed.set(slot);
                     }
                 }
             }
@@ -152,41 +177,107 @@ pub fn For(comptime capacity: usize) type {
             const fd = c.openat(root, name.ptr, @bitCast(confined | sdk.O_DIRECTORY));
             if (fd < 0) return error.OpenDirectory;
             defer std.debug.assert(c.close(fd) == 0);
-            self.seen = .empty;
-            self.changed = .empty;
-            try self.directory(index, fd, prefix);
+            const scan = &self.scans[0];
+            scan.reset();
+            try self.directory(scan, index, fd, prefix);
+            self.changed = scan.changed;
             for (index.items(), 0..) |item, pos| {
                 if (!std.mem.startsWith(u8, item.path, prefix)) continue;
                 if (prefix.len > 0 and (item.path.len == prefix.len or
                     item.path[prefix.len] != '/')) continue;
                 const start = prefix.len + @as(usize, @intFromBool(prefix.len != 0));
                 if (std.mem.indexOfScalar(u8, item.path[start..], '/') != null) continue;
-                if (!self.seen.isSet(pos)) return error.Membership;
+                if (!scan.seen.isSet(pos)) return error.Membership;
             }
         }
 
-        pub fn inspect(self: *Bulk, index: *const wire.IndexFor(capacity), root: c_int, confined: u32) !void {
-            self.seen = .empty;
-            self.changed = .empty;
-            // A fresh open gives each scan an independent directory cursor.
+        // Workers borrow immutable stamps and paths. Each owns its enumeration
+        // cursor, scratch and bitsets. No path is trusted merely because its
+        // parent also appears in the old index. All opens stay confined.
+        const Job = struct {
+            bulk: *const Bulk,
+            index: *const Index,
+            root: c_int,
+            flags: c.O,
+            begin: usize,
+            end: usize,
+            scan: *Scan,
+
+            fn run(job: Job) void {
+                job.scan.result = job.visit();
+            }
+
+            fn visit(job: Job) !void {
+                for (job.index.items()[job.begin..job.end]) |entry| {
+                    if (entry.digest != null) continue;
+                    var buf: [256]u8 = undefined;
+                    const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{entry.path}, 0);
+                    const fd = c.openat(job.root, name.ptr, job.flags);
+                    if (fd < 0) return error.OpenDirectory;
+                    defer std.debug.assert(c.close(fd) == 0);
+                    try job.bulk.directory(job.scan, job.index, fd, entry.path);
+                }
+            }
+        };
+
+        pub fn inspect(self: *Bulk, index: *const Index, root: c_int, confined: u32) !void {
             const flags: c.O = @bitCast(confined | sdk.O_DIRECTORY);
+            const first = &self.scans[0];
+            first.reset();
             {
                 const fd = c.openat(root, ".", flags);
                 if (fd < 0) return error.OpenRoot;
                 defer std.debug.assert(c.close(fd) == 0);
-                try self.directory(index, fd, "");
+                try self.directory(first, index, fd, "");
             }
-            for (index.items(), 0..) |entry, pos| {
-                if (entry.digest != null) continue;
-                if (!self.seen.isSet(pos)) return error.Membership;
-                var buf: [256]u8 = undefined;
-                const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{entry.path}, 0);
-                const fd = c.openat(root, path.ptr, flags);
-                if (fd < 0) return error.OpenDirectory;
-                defer std.debug.assert(c.close(fd) == 0);
-                try self.directory(index, fd, entry.path);
+            // A flat tree is already complete after the root enumeration.
+            const count = if (first.seen.count() == index.count)
+                1
+            else
+                @min(max_scans, 1 + index.count / entries_per_helper);
+            self.dispatch(index, root, flags, count);
+            var seen: usize = 0;
+            self.changed = .empty;
+            for (self.scans[0..count]) |*scan| {
+                try scan.result;
+                seen += scan.seen.count();
+                self.changed.setUnion(scan.changed);
             }
-            if (self.seen.count() != index.count) return error.Membership;
+            // Each validated basename belongs to exactly one indexed parent.
+            if (seen != index.count) return error.Membership;
+        }
+
+        fn dispatch(
+            self: *Bulk,
+            index: *const Index,
+            root: c_int,
+            flags: c.O,
+            count: usize,
+        ) void {
+            var threads: [max_scans - 1]std.Thread = undefined;
+            var active: usize = 0;
+            defer for (threads[0..active]) |thread| thread.join();
+            for (self.scans[0..count], 0..) |*scan, i| {
+                if (i != 0) scan.reset();
+                const job = Job{
+                    .bulk = self,
+                    .index = index,
+                    .root = root,
+                    .flags = flags,
+                    .begin = index.count * i / count,
+                    .end = index.count * (i + 1) / count,
+                    .scan = scan,
+                };
+                if (i + 1 == count) return job.run();
+                // Large buffers live in Bulk. Avoid reserving the 16 MiB
+                // default stack for each non-recursive helper.
+                const config = std.Thread.SpawnConfig{ .stack_size = 256 * 1024 };
+                threads[active] = std.Thread.spawn(config, Job.run, .{job}) catch {
+                    job.run();
+                    continue;
+                };
+                active += 1;
+            }
         }
     };
 }

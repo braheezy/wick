@@ -66,6 +66,17 @@ pub fn prepare(io: Io) !Io.Dir {
     defer root.close(io);
     const tree = try ensure(io, root, "tree", false);
     errdefer tree.close(io);
+    // Linux 6.12.121 Documentation/filesystems/tmpfs.rst. Only the
+    // service mount namespace and helpers joining it share readiness.
+    // A new namespace always starts without a trusted disk generation.
+    const dir = try ensure(io, root, "session", true);
+    dir.close(io);
+    const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+    const opts = "size=16k,nr_inodes=4,mode=0700";
+    const path = cache ++ "/" ++ name ++ "/session";
+    if (linux.mount("tmpfs", path, "tmpfs", flags, @intFromPtr(opts)) != 0)
+        return error.WorkspaceMount;
+    try discard(io, root, "ready"); // Retire the legacy on-disk marker.
     try reconcile(io, root, tree, true);
     return tree;
 }
@@ -248,11 +259,14 @@ fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
     const batch = try disk.decode(header[0..size]);
     profile = .{ .enabled = batch.profile and !start };
     const inline_len = if (batch.transport == .bundle) batch.payload_len else 0;
+    const session = try root.openDir(io, "session", options);
+    defer session.close(io);
     var current: [33]u8 = undefined;
-    const previous = if (start) "" else root.readFile(io, "ready", &current) catch |err| switch (err) {
+    const previous = session.readFile(io, "ready", &current) catch |err| switch (err) {
         error.FileNotFound => "",
         else => return err,
     };
+    if (start and previous.len != 0) return error.StaleSession;
     if (std.mem.eql(u8, &batch.target, previous)) return;
 
     const data = try std.heap.page_allocator.create(Data);
@@ -273,9 +287,11 @@ fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
         stage;
     const opened = Io.Clock.awake.now(io);
     defer if (needs_source) src.close(io);
-    try discard(io, root, "ready");
+    // The flock serializes readers. A killed helper leaves either the
+    // untouched prior generation or no marker, forcing an audit on retry.
+    try discard(io, session, "ready");
+    try discard(io, session, "pending");
     try discard(io, root, "pending");
-    if (linux.fsync(root.handle) != 0) return error.WorkspaceSync;
     const invalidated = Io.Clock.awake.now(io);
     if (incremental) {
         try patch(io, root, tree, src, &batch, data);
@@ -299,15 +315,13 @@ fn reconcile(io: Io, root: Io.Dir, tree: Io.Dir, start: bool) !void {
         }
     }
     const applied = Io.Clock.awake.now(io);
-    // Publish only after ext4 has committed the tree. Any error before
-    // rename leaves the next exec on the full reconciliation path.
+    // Acknowledge only a durable tree and index. Readiness itself must
+    // never survive namespace teardown, even after a successful commit.
     if (linux.syncfs(root.handle) != 0) return error.WorkspaceSync;
-    const token = try root.createFile(io, "pending", .{ .exclusive = true });
+    const token = try session.createFile(io, "pending", .{ .exclusive = true });
     defer token.close(io);
     try token.writeStreamingAll(io, &batch.target);
-    try token.sync(io);
-    try root.rename("pending", root, "ready", io);
-    if (linux.fsync(root.handle) != 0) return error.WorkspaceSync;
+    try session.rename("pending", session, "ready", io);
     if (profile.enabled) {
         const done = Io.Clock.awake.now(io);
         std.debug.print("transport_guest {s} {d} {d} {d} {d} {d} {d}\n", .{

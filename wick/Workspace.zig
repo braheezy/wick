@@ -561,7 +561,7 @@ test "bulk discovery rehashes only the changed leaf and rebuilds after recursive
     try t.expectEqual(-1, workspace.queue);
 }
 
-test "bulk discovery drains multiple attribute buffers and matches a full rehash" {
+test "parallel discovery merges changes across buffers and joins before fallback" {
     const t = std.testing;
     var source = t.tmpDir(.{ .iterate = true });
     defer source.cleanup();
@@ -575,13 +575,18 @@ test "bulk discovery drains multiple attribute buffers and matches a full rehash
     };
     defer workspace.deinit();
     var buf: [32]u8 = undefined;
-    for (0..512) |i| {
-        const path = try std.fmt.bufPrint(&buf, "entry-{d}", .{i});
+    for ([_][]const u8{ "a", "z" }) |name| try source.dir.createDir(t.io, name, .default_dir);
+    for (0..1024) |i| {
+        const path = try std.fmt.bufPrint(&buf, "{s}/entry-{d}", .{
+            if (i < 512) "a" else "z", i,
+        });
         try source.dir.writeFile(t.io, .{ .sub_path = path, .data = "old" });
     }
     try workspace.publish();
     for (0..128) |i| {
-        const path = try std.fmt.bufPrint(&buf, "entry-{d}", .{4 * i});
+        const path = try std.fmt.bufPrint(&buf, "{s}/entry-{d}", .{
+            if (i < 64) "a" else "z", 8 * i,
+        });
         try source.dir.writeFile(t.io, .{ .sub_path = path, .data = "new" });
     }
     try workspace.publish();
@@ -591,6 +596,16 @@ test "bulk discovery drains multiple attribute buffers and matches a full rehash
     workspace.reset();
     try workspace.publish();
     try t.expectEqual(incremental, workspace.last_digest);
+    // A missing child in the worker and a concurrent change in the
+    // caller's range must trigger reconciliation of the entire index.
+    try source.dir.deleteFile(t.io, "a/entry-3");
+    try source.dir.writeFile(t.io, .{ .sub_path = "z/entry-900", .data = "changed" });
+    try workspace.publish();
+    try t.expect(workspace.scan.?.sorted.find("a/entry-3") == null);
+    const changed = workspace.scan.?.sorted.find("z/entry-900").?;
+    try t.expectEqual(wire.hash("changed"), changed.digest.?);
+    try workspace.publish();
+    try t.expectEqual(1, workspace.bulk_fallbacks);
 }
 
 test "disk workspace bounds deltas and restores a full generation after rejected input" {

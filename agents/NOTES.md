@@ -282,6 +282,10 @@ pages experimental and preserve the full recovery body on every path.
 [Continuous pair sessions](WORKSPACES.md#continuous-workspaces) also use
 FSEvents hints to refresh Linux files while applications run. Always
 reconcile read-only replicas independently at start and exec.
+[Parallel directory scans](WORKSPACES.md#parallel-scans-and-session-readiness)
+keep full membership checks at command boundaries. A private tmpfs
+digest certifies only this service's last successful ext4 commit. Every
+new service audits the persistent replica before trusting it.
 [Bidirectional checkpoints](WORKSPACES.md#bidirectional-checkpoints) use
 an independent ext4 tree and a host-owned common base. Reconcile only
 when both services have stopped. Keep the writable guest transport
