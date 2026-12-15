@@ -27,6 +27,8 @@ watched: [watch_limit]c_int = undefined,
 scan_only: bool = false,
 use_bulk: bool = false,
 persistent: bool = false,
+trace_follow: bool = false,
+recent: ?*@import("RecentWatches.zig") = null,
 profile_disk: bool = false,
 transport: Transport = .files,
 upload: []const u8 = &.{},
@@ -82,6 +84,11 @@ pub const Hints = struct {
         if (self.count == self.paths.len or absolute.len <= prefix.len) return false;
         if (!std.mem.startsWith(u8, absolute, prefix) or absolute[prefix.len] != '/') return false;
         const relative = absolute[prefix.len + 1 ..];
+        return self.addRelative(relative);
+    }
+
+    fn addRelative(self: *Hints, relative: []const u8) bool {
+        if (self.count == self.paths.len) return false;
         wire.validate(relative) catch return false;
         const path = &self.paths[self.count];
         @memcpy(path[0..relative.len], relative);
@@ -98,6 +105,13 @@ pub fn subscribe(self: *Workspace, prefix: []const u8) !void {
         return error.SocketPairFailed;
 }
 
+// Only the opt-in diagnostic uses host wall time to align Python save
+// boundaries with Wick. No paths or guest bytes enter these records.
+pub fn trace(self: *const Workspace, comptime phase: []const u8) void {
+    if (!self.trace_follow) return;
+    std.log.info("follow_trace " ++ phase ++ " {d}", .{Io.Clock.real.now(self.io).nanoseconds});
+}
+
 // FSEvents paths are never authority. One unread byte covers any number
 // of hints. Loss is sticky until the next serialized disk publication.
 pub fn hint(self: *Workspace, path: ?[]const u8) void {
@@ -105,7 +119,29 @@ pub fn hint(self: *Workspace, path: ?[]const u8) void {
         defer self.hints_lock.unlock(self.io);
         if (!self.hints.add(self.prefix, path.?)) self.lost.store(true, .release);
     } else self.lost.store(true, .release);
+    self.signal();
+}
+
+pub fn enableRecent(self: *Workspace) void {
+    std.debug.assert(self.events[0] >= 0 and self.recent == null);
+    self.recent = @import("RecentWatches.zig").start(self) catch {
+        std.log.warn("workspace vnode acceleration unavailable", .{});
+        return;
+    };
+}
+
+pub fn relativeHint(self: *Workspace, path: []const u8) void {
+    // Supplemental hints may be dropped on contention. The tree feed
+    // independently delivers the change and maintains its own loss flag.
+    if (!self.hints_lock.tryLock()) return;
+    const accepted = self.hints.addRelative(path);
+    self.hints_lock.unlock(self.io);
+    if (accepted) self.signal();
+}
+
+fn signal(self: *Workspace) void {
     if (self.signalled.swap(true, .acq_rel)) return;
+    self.trace("hint");
     if (sdk.send(self.events[1], "!", 1, sdk.MSG_DONTWAIT) != 1) {
         self.signalled.store(false, .release);
         self.lost.store(true, .release);
@@ -114,6 +150,7 @@ pub fn hint(self: *Workspace, path: ?[]const u8) void {
 }
 
 pub fn deinit(self: *Workspace) void {
+    if (self.recent) |recent| recent.stop(self);
     if (self.events[0] >= 0 and !@import("builtin").is_test)
         std.log.info("workspace direct={d}", .{self.direct});
     for (self.events) |fd| {
@@ -747,4 +784,43 @@ test "temporary names recheck one indexed parent and detect deleted siblings" {
     try ws.follow();
     try t.expect(ws.disk.?.index.position("src/other") == null);
     try t.expect(ws.disk.?.index.position("src2/known") != null);
+}
+
+test "recent vnode hints survive replacement and shutdown with a pending wake" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    for (0..2) |_| {
+        var ws = Workspace{
+            .io = t.io,
+            .root = source.dir.handle,
+            .stage = stage.dir,
+            .persistent = true,
+        };
+        defer ws.deinit();
+        try ws.subscribe("/project");
+        ws.enableRecent();
+        try t.expect(ws.recent != null);
+        try source.dir.writeFile(t.io, .{ .sub_path = "save", .data = "a" });
+        try ws.publish();
+        try source.dir.writeFile(t.io, .{ .sub_path = "save", .data = "bb" });
+        try ws.publish();
+        // No FSEvents producer in this test. Each subsequent edit must
+        // be detected by the retained file descriptor alone.
+        for (0..3) |turn| {
+            const path = if (turn == 0) "temp" else "save";
+            try source.dir.writeFile(t.io, .{ .sub_path = path, .data = "cdef"[turn..] });
+            if (turn == 0) try source.dir.rename("temp", source.dir, "save", t.io);
+            var fds = [_]c.pollfd{.{ .fd = ws.events[0], .events = c.POLL.IN }};
+            try t.expectEqual(1, c.poll(&fds, 1, 2000));
+            if (turn == 2) break;
+            var byte: [1]u8 = undefined;
+            try t.expectEqual(1, sdk.recv(ws.events[0], &byte, 1, sdk.MSG_DONTWAIT));
+            try ws.follow();
+            const entry = ws.disk.?.index.find("save").?;
+            try t.expectEqual(wire.hash("cdef"[turn..]), entry.digest.?);
+        }
+    }
 }

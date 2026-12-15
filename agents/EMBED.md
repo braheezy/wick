@@ -29,6 +29,15 @@ verifies the current CPU after each move. It stays on the last CPU for disk
 I/O and poweroff. The standalone DTB uses quiet kernel logging to reduce
 serial exits. The smoke probe retains verbose early console output.
 
+The [mapped disk](../src/hvf/FileDisk.zig) uses page-aligned synchronous
+`msync` on writes tracked by the [block device](../src/virtio/block.zig).
+Only the device may modify the mapping during use. The first flush covers
+the full image. Later flushes merge adjacent or overlapping pages and
+fall back to the entire image above 32 disjoint ranges. Failed flushes
+retain every range for retry. Writes without negotiated FLUSH still sync
+before completion. These checks cover VM restart and mapping lifetime.
+No physical power-loss guarantee has been tested.
+
 Disk mode creates a private 4 MiB file and refuses an existing path. The first
 guest writes one sector at byte 4096, calls fsync and reports `WISP_WROTE`.
 The host checks for a Virtio flush, tears down the VM and mapping and opens a

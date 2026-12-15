@@ -6,11 +6,71 @@ const mmio = @import("mmio.zig");
 pub const sector_bytes = 512;
 const feature_flush = 1 << 9;
 
+// Single writer (the FIFO block worker or the synchronous owner).
+// Track a bounded union of dirty byte ranges. Fragmentation falls back
+// to a full sync. The first flush covers writes from a previous VM.
+pub const Dirty = struct {
+    const Range = struct { start: usize, end: usize };
+    ranges: [32]Range = undefined,
+    count: usize = 0,
+    whole: bool = true,
+
+    fn add(self: *Dirty, start: usize, end: usize) void {
+        std.debug.assert(start <= end);
+        if (self.whole or start == end) return;
+        var merged = Range{ .start = start, .end = end };
+        var i: usize = 0;
+        while (i < self.count) {
+            const range = self.ranges[i];
+            if (range.end < merged.start or range.start > merged.end) {
+                i += 1;
+                continue;
+            }
+            merged.start = @min(merged.start, range.start);
+            merged.end = @max(merged.end, range.end);
+            self.count -= 1;
+            self.ranges[i] = self.ranges[self.count];
+        }
+        if (self.count == self.ranges.len) {
+            self.whole = true;
+            return;
+        }
+        self.ranges[self.count] = merged;
+        self.count += 1;
+    }
+};
+
 pub const Device = struct {
     transport: mmio.Transport,
     disk: []u8,
     sync: ?*const fn ([]u8) anyerror!void = null,
     flush_count: u64 = 0,
+    sync_granularity: usize = 0,
+    dirty: Dirty = .{},
+
+    fn flush(self: *Device) !void {
+        const sync = self.sync orelse return;
+        if (self.sync_granularity == 0 or self.dirty.whole) {
+            try sync(self.disk);
+        } else {
+            for (self.dirty.ranges[0..self.dirty.count]) |range| {
+                try sync(self.disk[range.start..range.end]);
+            }
+        }
+        // A failed sync must retain the entire write set for retry.
+        self.dirty.count = 0;
+        self.dirty.whole = false;
+    }
+
+    fn wrote(self: *Device, start: usize, end: usize) void {
+        const unit = self.sync_granularity;
+        if (unit == 0 or start == end) return;
+        std.debug.assert(std.math.isPowerOfTwo(unit));
+        std.debug.assert(end <= self.disk.len);
+        const first = std.mem.alignBackward(usize, start, unit);
+        const last = std.mem.alignBackward(usize, end - 1, unit);
+        self.dirty.add(first, last + @min(unit, self.disk.len - last));
+    }
 
     pub fn init(options: struct { ram: []u8, base: u64, disk: []u8 }) Device {
         std.debug.assert(options.disk.len % sector_bytes == 0);
@@ -62,7 +122,7 @@ pub const Device = struct {
                 return error.UnsupportedRequest;
             }
             if (buffers.len != 0 or sector != 0) return error.InvalidFlush;
-            if (self.sync) |sync| try sync(self.disk);
+            try self.flush();
             self.flush_count += 1;
             return 0;
         }
@@ -88,8 +148,9 @@ pub const Device = struct {
             }
             offset += buffer.bytes.len;
         }
-        if (!reading and features & feature_flush == 0) {
-            if (self.sync) |sync| try sync(self.disk);
+        if (!reading) {
+            self.wrote(start, offset);
+            if (features & feature_flush == 0) try self.flush();
         }
         return if (reading) @intCast(size) else 0;
     }
@@ -110,4 +171,48 @@ test "a write crossing the last sector leaves the entire disk intact" {
     try std.testing.expectEqual(@as(u32, 1), try device.process(&chain, 0));
     try std.testing.expectEqual(@as(u8, 1), ram[1040]);
     try std.testing.expectEqual(@as(u8, 0), disk[0]);
+}
+
+test "page flush merges dirty writes and preserves the full set after failure" {
+    const t = std.testing;
+    const Sink = struct {
+        var lengths: [6]usize = undefined;
+        var calls: usize = 0;
+
+        fn sync(bytes: []u8) !void {
+            lengths[calls] = bytes.len;
+            calls += 1;
+            if (calls == 3) return error.FlushFailed;
+        }
+    };
+    var disk: [4608]u8 = undefined;
+    var ram: [512]u8 = @splat(0);
+    var device = Device.init(.{ .ram = &ram, .base = 0, .disk = &disk });
+    device.sync = Sink.sync;
+    device.sync_granularity = 1024;
+    try device.flush();
+    var header: [16]u8 = @splat(0);
+    header[0] = 1;
+    const request = split.Buffer{ .bytes = &header, .writable = false };
+    const data = [_]split.Buffer{.{ .bytes = &ram, .writable = false }};
+    for ([_]u8{ 0, 4, 2, 8 }) |sector| {
+        header[8] = sector;
+        try t.expectEqual(0, try device.transfer(request, &data, feature_flush));
+    }
+    try t.expectEqual(2, device.dirty.count);
+    try t.expectError(error.FlushFailed, device.flush());
+    try t.expectEqual(2, device.dirty.count);
+    try device.flush();
+    try device.flush();
+    try t.expectEqual(0, device.dirty.count);
+    // Without negotiated FLUSH each write is synchronous.
+    try t.expectEqual(0, try device.transfer(request, &data, 0));
+    const expected = [_]usize{ 4608, 3072, 512, 3072, 512, 512 };
+    try t.expectEqualSlices(usize, &expected, Sink.lengths[0..Sink.calls]);
+}
+
+test "fragmented writes overflow to a whole disk flush" {
+    var dirty = Dirty{ .whole = false };
+    for (0..dirty.ranges.len + 1) |i| dirty.add(i * 2, i * 2 + 1);
+    try std.testing.expect(dirty.whole);
 }

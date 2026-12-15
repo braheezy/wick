@@ -280,7 +280,8 @@ keeps a private versioned index and verifies the replica on restart.
 with the staged manifest to avoid repeated guest opens. Keep shared
 pages experimental and preserve the full recovery body on every path.
 [Continuous pair sessions](WORKSPACES.md#continuous-workspaces) also use
-FSEvents hints to refresh Linux files while applications run. Always
+FSEvents hints and up to 32 vnode watches for recently changed files.
+Both trigger the same verified refresh while applications run. Always
 reconcile read-only replicas independently at start and exec.
 [Parallel directory scans](WORKSPACES.md#parallel-scans-and-session-readiness)
 keep full membership checks at command boundaries. A private tmpfs

@@ -26,7 +26,7 @@ def run(probe, staging, image, seed, large, watcher=None, transport=None):
         print("preparing files", groups * width, flush=True)
         manifest, files = workspace_bench.fixture(work, groups, width)
         env = dict(PATH=os.environ["PATH"], HOME=name, DOCKER_CONFIG=str(root / "config"))
-        mode = "workspace-follow" if watcher else "workspace-disk"
+        mode = "workspace-follow-trace" if watcher else "workspace-disk"
         if watcher:
             import image_fixture
             image_fixture.seed(store, watcher)
@@ -55,7 +55,7 @@ def run(probe, staging, image, seed, large, watcher=None, transport=None):
                             samples = transport_test.exercise(docker, env, work, files, transport)
                         elif watcher:
                             import continuous_test
-                            continuous_test.exercise(vm, docker, env, work, large)
+                            saves = continuous_test.exercise(vm, docker, env, work, large)
                         else:
                             exercise(docker, env, work, Path(stage), manifest, files, boot, large)
                         if boot == 1:
@@ -71,6 +71,7 @@ def run(probe, staging, image, seed, large, watcher=None, transport=None):
                                 transport_test.report(samples, log, transport)
                                 return
                             if watcher:
+                                continuous_test.report(saves, log)
                                 print(re.search(r"workspace scans=.*", log)[0],
                                       re.search(r"workspace direct=.*", log)[0], flush=True)
                                 if "workspace refresh failed" in log:

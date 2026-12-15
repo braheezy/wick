@@ -803,6 +803,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                     },
                     else => return error.BadGuestFrame,
                 }
+                if (self.workspace) |ws| ws.trace("ack");
                 self.refresh = .idle;
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
@@ -815,6 +816,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             'O', 'E' => {
                 if (self.detached.enabled) {
                     try self.detached.append(line[2], data);
+                    if (self.workspace) |ws| ws.trace("output");
                     output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                     return 6;
                 }

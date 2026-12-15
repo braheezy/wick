@@ -13,7 +13,7 @@ const bundle_min = 16;
 bulk: Bulk,
 index: disk.Index,
 paths: [disk.capacity][256]u8,
-sizes: [disk.capacity]usize,
+files: [disk.capacity]struct { size: u32, position: u32 },
 offsets: [disk.capacity]usize,
 body: [disk.body_max]u8,
 data: [wire.file_max + 1]u8,
@@ -23,6 +23,8 @@ valid: bool,
 packet: disk.Packet,
 
 comptime {
+    std.debug.assert(wire.file_max <= std.math.maxInt(u32));
+    std.debug.assert(disk.capacity <= std.math.maxInt(u32));
     std.debug.assert(@sizeOf(Self) <= 52 * 1024 * 1024);
 }
 
@@ -36,7 +38,7 @@ fn read(self: *Self, io: Io, fd: c_int, slot: usize, stat: c.Stat) !wire.Digest 
     if (c.fstat(fd, &after) != 0 or !self.bulk.matches(slot, after) or after.size != n)
         return error.WorkspaceChanging;
     self.total += n;
-    self.sizes[slot] = n;
+    self.files[slot].size = @intCast(n);
     return wire.hash(self.data[0..n]);
 }
 
@@ -74,33 +76,55 @@ fn rebuild(self: *Self, ws: *Workspace) !void {
     for (self.paths[0..self.index.count], 0..) |*buf, slot| {
         const pos = self.index.position(std.mem.sliceTo(buf, 0)) orelse return error.MissingEntry;
         self.bulk.slots[pos] = slot;
+        self.files[slot].position = @intCast(pos);
     }
     try self.bulk.inspect(&self.index, ws.root, Workspace.confined);
     if (self.bulk.changed.count() != 0) return error.WorkspaceChanging;
 }
 
+fn position(self: *const Self, slot: usize) usize {
+    const pos = self.files[slot].position;
+    std.debug.assert(self.bulk.slots[pos] == slot);
+    return pos;
+}
+
 fn patch(self: *Self, ws: *Workspace, batch: *disk.Batch) !void {
     // Subtract the whole old set first so a simultaneous shrink can fund growth.
-    var it = self.bulk.changed.iterator(.{});
-    while (it.next()) |slot| self.total -= self.sizes[slot];
     const count = self.bulk.changed.count();
     const small = count <= disk.changes_max;
     if (!batch.profile and count < bundle_min) batch.transport = .files;
-    for (self.index.entries[0..self.index.count], 0..) |*item, pos| {
+    // The change set uses walk order. Only a delta needs sorted WR01
+    // positions. Resolve the affected names without scanning the tree.
+    var positions: [disk.changes_max]usize = undefined;
+    var it = self.bulk.changed.iterator(.{});
+    for (0..count) |i| {
+        const slot = it.next().?;
+        self.total -= self.files[slot].size;
+        if (small) positions[i] = self.position(slot);
+    }
+    if (small) std.mem.sort(usize, positions[0..count], {}, std.sort.asc(usize));
+    it = self.bulk.changed.iterator(.{});
+    for (0..count) |i| {
+        const pos = if (small) positions[i] else self.position(it.next().?);
+        const item = &self.index.entries[pos];
         const slot = self.bulk.slots[pos];
-        if (!self.bulk.changed.isSet(slot)) continue;
-        const fd = c.openat(ws.root, self.paths[slot][0..item.path.len :0].ptr, @bitCast(Workspace.confined));
+        const path = self.paths[slot][0..item.path.len :0];
+        const fd = c.openat(ws.root, path.ptr, @bitCast(Workspace.confined));
         if (fd < 0) return error.OpenEntry;
         defer std.debug.assert(c.close(fd) == 0);
         var stat: c.Stat = undefined;
         if (c.fstat(fd, &stat) != 0) return error.StatEntry;
         const digest = try self.read(ws.io, fd, slot, stat);
+        if (small) {
+            if (ws.recent) |recent| recent.remember(ws.io, fd, item.path);
+        }
         if (std.mem.eql(u8, &item.digest.?, &digest)) continue;
         item.digest = digest;
         self.body[self.offsets[pos]..][0..32].* = digest;
         if (!small) continue;
         try batch.add(item.*, self.offsets[pos]);
-        if (batch.transport != .files and !self.packet.append(self.data[0..self.sizes[slot]]))
+        const bytes = self.data[0..self.files[slot].size];
+        if (batch.transport != .files and !self.packet.append(bytes))
             batch.transport = .files;
     }
 }

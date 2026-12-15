@@ -18,6 +18,7 @@ pub fn init(io: std.Io, vm: *Vm, file: std.Io.File) !FileDisk {
     const bytes: [*]u8 = @ptrCast(ptr orelse return error.NullDiskMapping);
     var device = block.Device.init(.{ .ram = vm.ram, .base = Vm.ram_base, .disk = bytes[0..size] });
     device.sync = flush;
+    device.sync_granularity = std.heap.pageSize();
     return .{ .device = device };
 }
 

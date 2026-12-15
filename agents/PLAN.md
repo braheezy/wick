@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage A–E implemented.** [Transport measurements](WORKSPACES.md#workspace-transport) favor staging small batches with the manifest. Shared pages remain experimental. [Parallel scans and session readiness](WORKSPACES.md#parallel-scans-and-session-readiness) reduced command latency. Full host discovery still dominates large command barriers. The 1 ms median and 5 ms p95 propagation targets remain open. Keep Compose deferred.
+**Storage A–E implemented.** [Transport measurements](WORKSPACES.md#workspace-transport) favor staging small batches with the manifest. Shared pages remain experimental. [Parallel scans and session readiness](WORKSPACES.md#parallel-scans-and-session-readiness) reduced command latency. Full host discovery still dominates large command barriers. The [recent-file probe](WORKSPACES.md#recent-file-latency) met the 1 ms median and 5 ms p95 targets at 4,608 files. First edits and the 100,000-file tree remain slow. Keep Compose deferred.
 
 [Bidirectional workspaces](WORKSPACES.md#bidirectional-checkpoints) merge host and guest edits with both service slots stopped. Running watchers remain on [read-only follow](WORKSPACES.md#continuous-workspaces) or live binds.
 

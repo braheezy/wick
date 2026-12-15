@@ -58,6 +58,7 @@ const Follow = struct {
 
     fn run(self: *Follow, ws: *Server.Workspace) void {
         defer Server.close(self.signal[1]);
+        ws.trace("worker");
         for (0..3) |attempt| {
             const result = if (attempt == 0) ws.follow() else ws.publish();
             result catch |err| {
@@ -66,6 +67,7 @@ const Follow = struct {
                 self.result = err;
                 return;
             };
+            ws.trace("published");
             self.result = {};
             return;
         }
@@ -90,6 +92,11 @@ const Follow = struct {
         const ws = server.workspace orelse return false;
         if (ws.events[0] < 0) return false;
         if (self.completion.ready) {
+            // The atomic stage can be prepared during the previous apply.
+            // Keep a single guest refresh in flight until its acknowledgement.
+            if (active(server)) |target| {
+                if (target.refresh != .idle) return false;
+            }
             self.join();
             self.event.arm(loop, ws.events[0], &self.byte);
             self.result catch |err| {
@@ -98,14 +105,14 @@ const Follow = struct {
             };
             const target = active(server) orelse return false;
             std.debug.assert(target.refresh == .idle);
+            ws.trace("dispatch");
             target.refresh = .pending;
             return true;
         }
         if (!self.event.ready) return false;
         if (self.event.bytes != 1) return error.WorkspaceFeed;
         // Retain a wake across startup until the project has a live owner.
-        const target = active(server) orelse return false;
-        if (target.refresh != .idle) return false;
+        if (active(server) == null) return false;
         self.event.ready = false;
         if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0)
             return error.SocketPairFailed;

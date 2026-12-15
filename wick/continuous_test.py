@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import math
 import os
+import re
 import statistics
 import subprocess
 import time
@@ -44,10 +45,12 @@ def exercise(vm, docker, env, work, large):
         cli("run", "-d", "--name", "peer", "wick-test", "service")
     start()
     print("watching", flush=True)
+    saves = []
     for atomic in (False, True):
         samples = []
         for i in range(20):
             value = f"save-{int(atomic)}-{i:02d}\n".encode()
+            begin = time.time_ns()
             started = time.monotonic_ns()
             if atomic:
                 replace(value)
@@ -55,7 +58,9 @@ def exercise(vm, docker, env, work, large):
                 save.write_bytes(value)
             observe(value)
             samples.append((time.monotonic_ns() - started) / 1e6)
-        print("atomic" if atomic else "in-place", "n", len(samples), "median ms",
+            saves.append((atomic, begin, time.time_ns()))
+        print("atomic" if atomic else "in-place", "first ms", round(samples[0], 3),
+              "max ms", round(max(samples), 3), "n", len(samples), "median ms",
               round(statistics.median(samples), 3), "p95 ms",
               round(sorted(samples)[math.ceil(.95 * len(samples)) - 1], 3), flush=True)
 
@@ -102,3 +107,30 @@ def exercise(vm, docker, env, work, large):
     observe(b"restarted\n")
     replace(b"shutdown\n")
     print("verified rename, recreation, restored mtime, burst, exec and restart", flush=True)
+    return saves
+
+
+def report(saves, log):
+    events = [(phase, int(ns)) for phase, ns in re.findall(r"follow_trace (\w+) (\d+)", log)]
+    print(re.search(r"workspace vnode=\d+", log)[0], flush=True)
+    for atomic in (False, True):
+        rows = []
+        for kind, begin, end in saves:
+            if kind != atomic:
+                continue
+            stamps = [begin]
+            for name in ("hint", "worker", "published", "dispatch", "output"):
+                value = next((ns for phase, ns in events
+                              if phase == name and stamps[-1] <= ns <= end), None)
+                if value is None:
+                    break
+                stamps.append(value)
+            if len(stamps) == 6:
+                stamps.append(end)
+                rows.append([(b - a) / 1e6 for a, b in zip(stamps, stamps[1:])])
+        if not rows:
+            print("no isolated follow traces", flush=True)
+            continue
+        print("atomic" if atomic else "in-place", "traced", len(rows),
+              "median ms save-to-hint, queue, publication, wait, dispatch-to-output, log poll",
+              *[round(statistics.median(col), 3) for col in zip(*rows)], flush=True)

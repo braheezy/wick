@@ -584,9 +584,24 @@ existing contracts.
 
 - [FSEvents](../src/hvf/feed.c) subscribes before the initial scan. The
   callback copies up to 64 validated names and signals one socket byte.
-  [libxev](../wick/HostLoop.zig) schedules one background worker. Events
-  during a scan or guest apply accumulate for the next pass. No periodic
-  scan runs while idle.
+  [libxev](../wick/HostLoop.zig) schedules one background worker. It can
+  prepare the next atomic publication during guest apply. Dispatch still
+  waits for the preceding acknowledgement. Events during a scan accumulate
+  for another pass. No periodic scan runs while idle.
+- [Recent file watches](../wick/RecentWatches.zig) duplicate descriptors
+  after confined reads of small change sets. Up to 32 slots rotate on
+  insertion. Reopening an existing path updates its watch in place.
+  A blocking kqueue thread forwards only the remembered relative name.
+  Generation tags discard stale notifications after slot reuse. Removal
+  and rename retire watches. Registration failure, eviction and dropped
+  supplemental hints leave the independent FSEvents stream active.
+  The reverse half of the notification socket wakes the thread on teardown.
+  Join it before closing the queue, watch descriptors and socket pair.
+- Each walk slot stores both its byte count and sorted index position in
+  the original eight bytes. Iterate the changed bitset and sort up to 64
+  positions before emitting a delta. Larger patches update the full body
+  without sorting. The host still hashes and publishes all WR01 bytes
+  when the digest changes.
 - The [index](../wick/DiskWorkspace.zig) uses event names only as lookup
   keys. Opens use indexed paths below the pinned directory. A known file
   gets rehashed. For an unrecognized temporary sibling Wick checks the
@@ -647,8 +662,48 @@ Both verified rename away, recreation, restored mtime, convergence after
 64 replacements, a foreground barrier, propagation during a held exec,
 restart and shutdown. The smaller run also rejected a symlink, verified
 sibling progress and observed repair. Unit tests inject dropped history
-and queue overflow. The 5 ms p95 goal remains open. Profile notification
-delay, full manifest hashing and publication, and ext4 commit separately.
+and queue overflow. These measurements predate the changes below.
+
+### Recent file latency
+
+The same driver now selects `workspace-follow-trace` for diagnostic
+timestamps. Normal `workspace-follow` has no tracing. End-to-end samples
+use a monotonic clock and verify unique bytes through the logs API.
+Diagnostic splits use host wall time and match ordered events inside
+each sample. Coalesced or overlapping saves can obscure attribution.
+The report prints how many windows matched. Treat splits as estimates.
+
+On the 4,608-file fixture, the FSEvents-only baseline spent 9.97 ms
+median waiting for the first hint. Asking for zero stream latency still
+took about 10 ms. Direct vnode hints arrived within 0.14 ms median on
+both save types in the final run. Wick overlaps host preparation with
+the preceding guest commit. [Mapped disk flushes](EMBED.md) now cover
+dirty host pages instead of repeatedly syncing the entire 768 MiB image.
+The guest still commits ext4 before acknowledging each apply.
+Repeating the 4,608-file transport probe with individual reads for
+one edit reduced the median durability phase from 3.57 to 0.43 ms
+and median verified Docker exec time from 21.64 to 18.83 ms.
+
+Repeated saves to one file on the same Apple Silicon host, stock kernel,
+ReleaseSafe, 20 samples per row. The first in-place edit warms the watch
+for the subsequent edits including the rename series. With 20 samples
+nearest-rank p95 excludes the slowest observation. The first save to a
+new or evicted file still depends on the tree feed.
+
+| Files | Save | First ms | Median ms | p95 ms | Max ms |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,608 | In place | 12.961 | 0.874 | 1.606 | 12.961 |
+| 4,608 | Atomic rename | 1.026 | 0.970 | 3.538 | 3.618 |
+| 100,000 | In place | 284.483 | 6.101 | 11.294 | 284.483 |
+| 100,000 | Atomic rename | 6.651 | 8.385 | 11.118 | 13.381 |
+
+Both runs recorded 0.00 process CPU seconds over ten idle seconds and
+passed the recovery checks above. The smaller run matched 20 windows
+per save type. The larger one matched 20 in-place and 14 rename windows.
+Large-tree publication still took 4.06 and 3.41 ms median respectively.
+The log poll added 1.47 and 1.85 ms. Those splits do not explain the
+first large save. Isolate startup work and first delivery before drawing
+conclusions about new files. The large tree still misses both targets.
 
 ## Bidirectional checkpoints
 

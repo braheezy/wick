@@ -42,7 +42,8 @@ pub fn main(init: std.process.Init) !void {
     if (trial.replica and args.len > expected) {
         const prefix = "workspace-watches=";
         const option = args[args.len - 1];
-        trial.follow = std.mem.eql(u8, option, "workspace-follow");
+        trial.trace_follow = std.mem.eql(u8, option, "workspace-follow-trace");
+        trial.follow = trial.trace_follow or std.mem.eql(u8, option, "workspace-follow");
         const bench = "workspace-transport=";
         if (std.mem.startsWith(u8, option, bench)) {
             if (!volumes_enabled) return error.MissingVolumeDisk;
@@ -448,6 +449,7 @@ fn imageSession(
         workspace.use_bulk = trial.workspace_bulk;
         workspace.persistent = trial.workspace_disk;
         if (trial.profile_disk and !trial.pair) return error.RequiresPair;
+        workspace.trace_follow = trial.trace_follow;
         workspace.profile_disk = trial.profile_disk;
         workspace.transport = trial.transport;
         server.workspace = &workspace;
@@ -456,6 +458,7 @@ fn imageSession(
     const feed = if (wick_enabled and volumes_enabled and trial.follow) blk: {
         if (!trial.pair) return error.RequiresPair;
         try workspace.subscribe(trial.project.?);
+        workspace.enableRecent();
         break :blk feed_open(trial.project.?.ptr, &workspace) orelse return error.WorkspaceFeed;
     } else null;
     defer if (wick_enabled and volumes_enabled) {
@@ -524,6 +527,7 @@ const Trial = struct {
     watch_budget: ?usize = null,
     workspace_bulk: bool = false,
     workspace_disk: bool = false,
+    trace_follow: bool = false,
     profile_disk: bool = false,
     transport: @import("wick").Workspace.Transport = .files,
     state_path: ?[:0]const u8 = null,
@@ -599,7 +603,10 @@ fn bootGuest(
     defer _ = hvf.alarm(0);
 
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
-    if (block_enabled and !trial.reset_overlap) device.sync = syncDisk;
+    if (block_enabled and !trial.reset_overlap) {
+        device.sync = syncDisk;
+        device.sync_granularity = std.heap.pageSize();
+    }
     var peer = Echo.Peer{
         .windowed = trial.windowed,
         .broker = if (proxy) &broker else null,
