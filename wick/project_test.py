@@ -90,6 +90,15 @@ def run(docker, env, work, writable, tools=None, mirror=None):
     if writable:
         writes(cli, execute, expect, work)
     cli("run", "--rm", "alpine", "sh", "-ec", "test ! -e /workspace && test ! -e /image/src/project")
+    # Regrant the same name after an unbound launch. The new read-only
+    # namespace must see the replacement and cannot inherit a writer.
+    tmp.write_bytes(b"fresh\n")
+    tmp.replace(source)
+    for _ in range(2):
+        data = cli("run", "--rm", "-v", f"{work}:/workspace:ro", "alpine", "sh", "-ec",
+                   "test ! -e /image/src && test ! -w /workspace/source && cat /workspace/source")
+        if data != b"fresh\n":
+            raise RuntimeError("stale read-only grant")
     if secret.read_bytes() != b"private":
         raise RuntimeError("project escape")
 

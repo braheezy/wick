@@ -44,6 +44,7 @@ pub const Device = struct {
 
     pub const Backend = struct {
         context: *anyopaque,
+        buffered_reads: bool = false,
         plus: bool = false,
         request: *const fn (*anyopaque, Input, []const u8, *Reply) void,
         reset: *const fn (*anyopaque) void,
@@ -163,15 +164,18 @@ pub const Device = struct {
             if (body.len != @sizeOf(abi.fuse_init_in)) return reply.fail(.INVAL);
             const request = decode(abi.fuse_init_in, body);
             if (request.major != 7 or request.minor < 31) return reply.fail(.PROTO);
-            const supported: u32 = if (self.backend != null and self.backend.?.plus)
-                abi.FUSE_DO_READDIRPLUS
-            else
-                0;
+            // Linux v6.12 fs/fuse/file.c fuse_readahead. Linux may queue
+            // ahead while the worker still owns only one staged request.
+            const buffered = self.backend != null and self.backend.?.buffered_reads;
+            var supported: u32 = abi.FUSE_BIG_WRITES | abi.FUSE_MAX_PAGES;
+            if (self.backend != null and self.backend.?.plus) supported |= abi.FUSE_DO_READDIRPLUS;
+            if (buffered) supported |= abi.FUSE_ASYNC_READ;
             return reply.put(abi.fuse_init_out{
                 .major = 7,
                 .minor = 31,
                 .max_write = max_write,
-                .flags = request.flags & (supported | abi.FUSE_BIG_WRITES | abi.FUSE_MAX_PAGES),
+                .max_readahead = if (buffered) @min(request.max_readahead, Reply.payload_max) else 0,
+                .flags = request.flags & supported,
                 .max_pages = if (request.flags & abi.FUSE_MAX_PAGES != 0) read_pages else 0,
             });
         }
@@ -309,6 +313,38 @@ test "fragmented INIT preserves unique and commits only after a complete respons
     try std.testing.expectEqual((1 << 22) | (1 << 5), std.mem.readInt(u32, ram[156..160], .little));
     try std.testing.expectEqual(128, std.mem.readInt(u16, ram[172..174], .little));
     try std.testing.expectEqual(131072, std.mem.readInt(u32, ram[164..168], .little));
+}
+
+test "buffered INIT limits readahead and only acknowledges offered async reads" {
+    const Mock = struct {
+        fn request(_: *anyopaque, _: Input, _: []const u8, _: *Reply) void {
+            unreachable;
+        }
+        fn reset(_: *anyopaque) void {}
+    };
+    var ram: [1]u8 = undefined;
+    var device = Device.init(&ram, 0);
+    device.backend = .{ .context = &ram, .request = Mock.request, .reset = Mock.reset };
+    const Case = struct { buffered: bool, offered: u32, bytes: u32, expected: u32 };
+    for ([_]Case{
+        .{ .buffered = false, .offered = 1, .bytes = 4096, .expected = 0 },
+        .{ .buffered = true, .offered = 0, .bytes = 4096, .expected = 4096 },
+        .{ .buffered = true, .offered = 1, .bytes = 1048576, .expected = 524288 },
+    }) |case| {
+        device.backend.?.buffered_reads = case.buffered;
+        var reply = Reply{};
+        const init = abi.fuse_init_in{
+            .major = 7,
+            .minor = 31,
+            .flags = case.offered,
+            .max_readahead = case.bytes,
+        };
+        device.dispatch(.{ .opcode = abi.FUSE_INIT }, std.mem.asBytes(&init), &reply);
+        try std.testing.expectEqual(0, reply.status);
+        const expected_flags = if (case.buffered) case.offered else 0;
+        try std.testing.expectEqual(case.expected, std.mem.readInt(u32, reply.payload()[8..12], .little));
+        try std.testing.expectEqual(expected_flags, std.mem.readInt(u32, reply.payload()[12..16], .little));
+    }
 }
 
 test "read bounds, missing names, unsupported operations and forget" {

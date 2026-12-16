@@ -60,6 +60,34 @@ docker run --rm --mount "type=bind,source=$PWD,target=/workspace,readonly" \
   cache data. The probe checks restored timestamps, concurrent atomic
   replacement, denied writes, traversal and reuse without a bind.
 
+## Persistent source mount
+
+[PID 1](../wick/agent.zig) owns `/image/src` for the lifetime of an image
+session, including ordinary paired sessions. It makes propagation private
+before mounting, starts launchers in private namespaces and unmounts after
+the session owners have reaped their children. The fixture, PAGE and SYNC
+protocols keep their own mount lifetimes. [Guest volume setup](../wick/volume_guest.zig)
+clones only the granted subtree before chroot. A subsequent unbound
+container has no project path. Wick still accepts one pinned project per
+session and serializes live project grants.
+
+Both `project-ro` and `project-rw` keep direct reads. A read-only container
+can have a concurrent host editor. The [cache benchmark](BENCHMARKS.md#persistent-mount-results)
+uses a separate `project-cache-probe=` export for disposable files which
+remain unchanged while open. The probe rejects writable mounts. It gives
+regular files a two-second name lease under normal capacity and keeps
+directory and attribute leases at zero. The worker rechecks the path under
+the pinned root before OPEN and when reading closed-file attributes.
+
+The worker owns one kqueue and at most 128 vnode watches per cache probe.
+On OPEN it drains notifications and checks node ID, size, ctime and mtime.
+Only an unchanged watched descriptor gets FOPEN_KEEP_CACHE. A changed
+file opens without that flag to discard its guest pages. A replaced name
+returns ESTALE for revalidation. Descriptor reuse clears the slot and
+reset clears all stamps. Watch failure falls back to direct I/O. An event
+does not invalidate pages through an already-open descriptor. Do not select
+this probe for live project workloads.
+
 ## Worker scheduling
 
 Project sessions use the [lookup polling policy](BENCHMARKS.md#live-project-worker).

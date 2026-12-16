@@ -133,18 +133,7 @@ fn watch(self: *Self, fd: c_int, id: usize) !void {
     try watchFd(self.queue, fd, id);
 }
 
-pub fn watchFd(queue: c_int, fd: c_int, id: usize) !void {
-    const change = [_]c.Kevent{.{
-        .ident = @intCast(fd),
-        .filter = c.EVFILT.VNODE,
-        .flags = c.EV.ADD | c.EV.CLEAR,
-        .fflags = c.NOTE.WRITE | c.NOTE.ATTRIB | c.NOTE.DELETE | c.NOTE.RENAME | c.NOTE.REVOKE,
-        .data = 0,
-        .udata = id,
-    }};
-    var unused: [1]c.Kevent = undefined;
-    if (c.kevent(queue, &change, 1, &unused, 0, null) != 0) return error.Watch;
-}
+pub const watchFd = @import("watch_fd.zig").watchFd;
 
 const Dirty = std.bit_set.Static(max_groups);
 fn drain(self: *Self, dirty: *Dirty) !bool {

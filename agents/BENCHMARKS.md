@@ -291,12 +291,56 @@ An unconditional KEEP_CACHE control with the 500 ms lifetime also missed
 the reopen in the same container. It measured 1,771 MiB/s across containers
 and 5,878 MiB/s for four passes inside one container including the first
 fill. OPEN logs showed a new FUSE node ID on every launch and the same ID
-on all four opens inside the batch. [Guest setup](../wick/agent.zig)
-mounts VirtioFS in a private namespace for the child. Retaining cached
-pages across launches would require preserving identity beyond that scope.
+on all four opens inside the batch. At that revision each child mounted
+VirtioFS in its private namespace. Retaining cached pages across launches
+required preserving identity beyond that scope.
 Keep the experiments out of live binds. Any persistent cache must isolate
 project grants, handle revocation and invalidate held pages and replaced
 names before serving another read. Metadata validation on open is insufficient.
+
+### Persistent mount results
+
+The [PID 1 mount](PROJECTS.md#persistent-source-mount) now survives image
+launches. Same host and Alpine image as the direct probe, two vCPUs, 8 GiB
+configured RAM, one engine at a time, tracing off. The first two rows
+use identical read-only Docker binds. The third uses the ordinary writable
+live bind as a reference. All rates are MiB/s. First is one guest pass
+after host creation and fsync, warm is the median of five launches after
+three warmups and batch is four reads in one launch including startup.
+
+| Engine and bind | First | Warm | Slowest warm | Batch |
+| --- | ---: | ---: | ---: | ---: |
+| Wick read-only cache probe | 1,495 | 20,603 | 20,488 | 28,288 |
+| Kiri 0.3.2 read-only | 4,472 | 21,025 | 20,919 | 28,470 |
+| Wick direct live | 3,393 | 4,844 | 4,732 | 5,664 |
+
+The probe came within 2% of Kiri's warm median in this run. Kiri read
+the first pass about three times faster. Wick process CPU over the 13 GiB
+fell from 3.05 s for direct reads to 1.51 s in the cache probe. Both
+read-only runs observed restored-mtime edits and atomic replacement on
+the next launch and denied an append. Direct reads also passed the held
+descriptor test. The cache probe requires stable content while open.
+
+With tracing enabled, zero leases produced 15 fills and no cache hits
+including reopens in the same container (106,499 project reads). Linux
+[fuse_dentry_delete](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/dir.c#L278-L281)
+can discard expired names on close. A two-second file lease kept pages on
+12 opens. The final trace counted 8,195 project reads and one vnode
+invalidation. Enabling [asynchronous readahead](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/file.c)
+raised the traced first pass from 1,355 to 1,646 MiB/s in single trials.
+The initial fill still took about 8,192 requests per GiB, versus 2,048
+for direct I/O. Investigate the guest readahead window before increasing
+host queue concurrency.
+
+Use the same setup and fresh paths as the direct probe. Add
+`-Dtree-handoff=true` to Wick for a separate trace.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-cache "$work/cache.jsonl" "$work/seed.ext4"
+kiri engine start
+python3 -B wick/parity_bench.py kiri-cache "$HOME/.kiri/run/docker.sock" "$work/kiri-cache.jsonl"
+kiri engine stop
+```
 
 ## Attached lifecycle
 

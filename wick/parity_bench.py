@@ -86,6 +86,7 @@ class Bench:
     def __init__(self, mode, path, root, output):
         self.mode, self.path, self.root, self.output = mode, path, root, output
         self.external = mode == "kiri"
+        self.cache_probe = False
         self.prefix = "wp" + secrets.token_hex(5)
         self.env = dict(PATH=os.environ["PATH"], HOME=str(root),
                         DOCKER_CONFIG=str(root / "config"), DOCKER_HOST="unix://" + path)
@@ -361,8 +362,9 @@ def bind_read(bench):
     source.chmod(0o644)
 
     def run(cmd):
+        suffix = ":ro" if bench.cache_probe else ""
         return bench.cli("run", "--rm", "--network", "none", "-v",
-                         f"{bench.project}:/d", "alpine", "sh", "-ec", cmd)
+                         f"{bench.project}:/d{suffix}", "alpine", "sh", "-ec", cmd)
 
     def read():
         run('test "$(stat -c %s /d/f)" = 1073741824; dd if=/d/f of=/dev/null bs=1M 2>/dev/null')
@@ -401,6 +403,21 @@ def bind_read(bench):
     fresh = observed.split() == [b"58", b"59"]
     bench.emit(name="storage.bind.edit", status="ok" if fresh else "stale")
     print("same-mtime edit visible", fresh, flush=True)
+    if bench.cache_probe:
+        replacement = bench.project / "new"
+        with replacement.open("xb") as stream:
+            stream.write(b"next\n")
+            stream.truncate(stamp.st_size)
+        os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        replacement.replace(source)
+        replaced = run("head -c5 /d/f") == b"next\n"
+        denied = run("if (echo x >>/d/f) 2>/dev/null; then echo wrote; else echo denied; fi")
+        read_only = denied == b"denied\n" and source.stat().st_size == stamp.st_size
+        bench.emit(name="storage.bind.replace", status="ok" if replaced else "stale")
+        bench.emit(name="storage.bind.readonly", status="ok" if read_only else "writable")
+        print("cache replacement visible", replaced, flush=True)
+        print("read-only append denied", read_only, flush=True)
+        return fresh and replaced and read_only
     return check_bind_visibility(bench, run) and fresh
 
 
@@ -450,7 +467,7 @@ def check_bind_visibility(bench, run):
     return all(checks.values())
 
 
-def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
+def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cache_probe=False):
     if mode not in MATRIX or (mode == "serve") != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
@@ -464,7 +481,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
         if seed:
             project.chmod(0o777)
             shutil.copyfile(seed, root / "disk")
-            args.extend([f"volumes={root}/disk", f"project-rw={project}"])
+            export = "project-cache-probe" if cache_probe else "project-rw"
+            args.extend([f"volumes={root}/disk", f"{export}={project}"])
         args.append(f"store={store}")
         with subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT) as vm:
             try:
@@ -480,6 +498,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
                     raise TimeoutError("no socket")
                 bench = Bench(mode, path, root, stream)
                 bench.vm_pid = vm.pid
+                bench.cache_probe = cache_probe
                 result = runner(bench)
                 for ref in store.glob("ref-*"):
                     print(ref.name, ref.read_text().strip(), flush=True)
@@ -487,7 +506,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
                 if vm.wait(timeout=20):
                     raise RuntimeError("Wick shutdown failed")
                 if result is False:
-                    raise RuntimeError("stale project read")
+                    raise RuntimeError("bind visibility or access check failed")
             finally:
                 if vm.poll() is None:
                     vm.kill()
@@ -507,7 +526,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["compare"]:
         sys.exit(compare(*sys.argv[2:]))
     _, engine, socket_path, output = sys.argv
-    if engine not in ("kiri", "kiri-read") or not Path(socket_path).is_socket():
+    if engine not in ("kiri", "kiri-read", "kiri-cache") or not Path(socket_path).is_socket():
         raise ValueError("expected kiri and explicit Unix socket")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
         root = Path(name)
@@ -520,8 +539,10 @@ if __name__ == "__main__":
             plugins.mkdir(parents=True)
             (plugins / "docker-buildx").symlink_to(plugin)
         bench = Bench("kiri", socket_path, root, stream)
-        if engine == "kiri-read":
-            bind_read(bench)
+        if engine in ("kiri-read", "kiri-cache"):
+            bench.cache_probe = engine == "kiri-cache"
+            if not bind_read(bench):
+                raise RuntimeError("bind visibility or access check failed")
         else:
             bench.run()
 

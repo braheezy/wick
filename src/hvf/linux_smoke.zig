@@ -16,10 +16,12 @@ pub fn main(init: std.process.Init) !void {
     if (trial.store != null and fs_enabled and args.len > expected) {
         const option = args[args.len - 1];
         const writable = std.mem.startsWith(u8, option, "project-rw=");
+        const cached = std.mem.startsWith(u8, option, "project-cache-probe=");
         const replica = std.mem.startsWith(u8, option, "workspace-ro=");
         const sync = std.mem.startsWith(u8, option, "workspace-rw=");
-        if (sync or replica or writable or std.mem.startsWith(u8, option, "project-ro=")) {
-            const offset = if (replica or sync) "workspace-ro=".len else "project-ro=".len;
+        if (cached or sync or replica or writable or std.mem.startsWith(u8, option, "project-ro=")) {
+            const offset = std.mem.indexOfScalar(u8, option, '=').? + 1;
+            trial.cache_probe = cached;
             const project = option[offset..];
             trial.replica = replica;
             if (!std.fs.path.isAbsolute(project)) return error.ExpectedAbsoluteProject;
@@ -285,6 +287,7 @@ pub fn main(init: std.process.Init) !void {
             trial.grant = &grant;
         } else try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
         root.?.project = project;
+        if (trial.cache_probe) try project.enableCacheProbe();
     }
     if (volume_path) |path| {
         if (root == null) return error.MissingStage;
@@ -522,6 +525,7 @@ const Trial = struct {
     overlay: bool = true,
     pair: bool = false,
     project: ?[:0]const u8 = null,
+    cache_probe: bool = false,
     project_writable: bool = false,
     replica: bool = false,
     watch_budget: ?usize = null,

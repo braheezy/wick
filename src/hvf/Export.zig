@@ -144,8 +144,80 @@ reuse: bool = false,
 refresh: bool = false,
 plus: bool = false,
 prefetched: u64 = 0,
+cache: ?*ReadCache = null,
+
+// Diagnostic for read-only inputs that are stable for the lifetime of
+// each open file. One worker owns all watches. Closing an evicted host fd
+// drops its vnode watch. Never carry a cache decision across slot reuse.
+const ReadCache = struct {
+    const Stamp = struct { id: u64, size: i64, changed: c.timespec, modified: c.timespec };
+    queue: c_int,
+    stamps: [max_fds]?Stamp = @splat(null),
+    kept: u64 = 0,
+    fills: u64 = 0,
+    changes: u64 = 0,
+
+    fn drain(self: *ReadCache) bool {
+        var events: [max_fds]c.Kevent = undefined;
+        const zero = c.timespec{ .sec = 0, .nsec = 0 };
+        const n = c.kevent(self.queue, &events, 0, &events, events.len, &zero);
+        if (n < 0 or n == events.len) {
+            self.stamps = @splat(null);
+            return false;
+        }
+        for (events[0..@intCast(n)]) |event| {
+            if (event.udata >= max_fds or event.flags & c.EV.ERROR != 0) {
+                self.stamps = @splat(null);
+                return false;
+            }
+            self.stamps[event.udata] = null;
+            self.changes +|= 1;
+        }
+        return true;
+    }
+
+    // Linux v6.12 fs/fuse/file.c fuse_finish_open invalidates guest
+    // pages unless the server explicitly returns FOPEN_KEEP_CACHE.
+    fn flags(self: *ReadCache, node: *const Node, stat: c.Stat) u32 {
+        const slot = node.fd_slot;
+        if (!self.drain()) return abi.FOPEN_DIRECT_IO;
+        const next = Stamp{
+            .id = node.id,
+            .size = stat.size,
+            .changed = stat.ctimespec,
+            .modified = stat.mtimespec,
+        };
+        if (self.stamps[slot]) |previous| {
+            if (std.meta.eql(previous, next)) {
+                self.kept +|= 1;
+                return abi.FOPEN_KEEP_CACHE;
+            }
+        }
+        self.stamps[slot] = null;
+        @import("watch_fd.zig").watchFd(self.queue, node.fd, slot) catch
+            return abi.FOPEN_DIRECT_IO;
+        self.stamps[slot] = next;
+        self.fills +|= 1;
+        return 0;
+    }
+};
+
+pub fn enableCacheProbe(self: *Export) !void {
+    std.debug.assert(self.nodes[0].id == project_id and self.cache == null);
+    const cache = try std.heap.page_allocator.create(ReadCache);
+    errdefer std.heap.page_allocator.destroy(cache);
+    const queue = c.kqueue();
+    if (queue < 0) return error.CacheWatch;
+    cache.* = .{ .queue = queue };
+    self.cache = cache;
+}
 
 pub fn reportVisibility(self: *const Export) void {
+    if (self.cache) |cache| {
+        std.log.info("project cache fills={d} kept={d} changes={d}", .{
+            cache.fills, cache.kept, cache.changes,
+        });
+    }
     const ops = self.counts;
     std.log.info("visibility lookup={d} getattr={d} open={d} read={d} list={d}", .{
         ops[abi.FUSE_LOOKUP], ops[abi.FUSE_GETATTR],                             ops[abi.FUSE_OPEN],
@@ -259,13 +331,24 @@ pub fn adoptProject(self: *Export, dir: std.Io.Dir) !void {
 }
 
 pub fn backend(self: *Export) fs.Device.Backend {
-    return .{ .context = self, .plus = self.plus, .request = request, .reset = reset };
+    return .{
+        .context = self,
+        .plus = self.plus,
+        .buffered_reads = self.project != null and self.project.?.cache != null,
+        .request = request,
+        .reset = reset,
+    };
 }
 
 pub fn deinit(self: *Export) void {
     if (self.project) |tree| tree.deinit();
     self.project = null;
     reset(self);
+    if (self.cache) |cache| {
+        close(cache.queue);
+        std.heap.page_allocator.destroy(cache);
+        self.cache = null;
+    }
     close(self.nodes[0].fd);
     std.heap.page_allocator.free(self.nodes);
     self.paths.deinit();
@@ -300,6 +383,7 @@ fn close(fd: c_int) void {
 
 fn reset(context: *anyopaque) void {
     const self: *Export = @ptrCast(@alignCast(context));
+    if (self.cache) |cache| cache.stamps = @splat(null);
     if (self.project) |tree| reset(tree);
     for (&self.scans) |*scan| scan.finish();
     if (self.nodes.len == 0) return;
@@ -373,6 +457,7 @@ fn attach(self: *Export, node: *Node, fd: c_int) bool {
     const index = self.reserveFd() orelse return false;
     self.owners[index] = @intCast(node.id % max_nodes);
     node.fd_slot = @intCast(index);
+    if (self.cache) |cache| cache.stamps[index] = null;
     node.fd = fd;
     return true;
 }
@@ -413,6 +498,21 @@ fn forget(self: *Export, id: u64, count: u64) void {
     }
     node.lookups -|= count;
     self.retire(node);
+}
+
+// A file entry lease may outlive a host rename. Rewalk beneath the pinned
+// root before granting reuse. ESTALE lets Linux retry with a fresh lookup.
+fn cachedStat(self: *Export, node: *const Node) ?c.Stat {
+    std.debug.assert(self.cache != null and !node.directory);
+    var path: PathPool.Buffer = undefined;
+    const name = self.paths.load(node.path, &path);
+    const fd = c.openat(self.nodes[0].fd, name.ptr, @bitCast(confined));
+    if (fd < 0) return null;
+    defer close(fd);
+    var stat: c.Stat = undefined;
+    if (c.fstat(fd, &stat) != 0 or stat.nlink != 1 or
+        !std.meta.eql(node.identity, Identity.from(&stat))) return null;
+    return stat;
 }
 
 fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Reply) void {
@@ -481,6 +581,10 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
         },
         abi.FUSE_GETATTR => {
             if (body.len != @sizeOf(abi.fuse_getattr_in)) return reply.fail(.INVAL);
+            if (self.cache != null and !node.directory and node.opens == 0) {
+                const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
+                return reply.put(abi.fuse_attr_out{ .attr = self.attr(node.id, stat) });
+            }
             if (!self.requireFd(node, reply)) return;
             var stat: c.Stat = undefined;
             const started = self.begin();
@@ -507,6 +611,11 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (node.directory) return self.openDir(node, reply);
             if (node.opens == std.math.maxInt(u16)) return reply.fail(.MFILE);
             if (!self.requireFd(node, reply)) return;
+            var flags: u32 = abi.FOPEN_DIRECT_IO;
+            if (self.cache) |cache| {
+                const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
+                flags = cache.flags(node, stat);
+            }
             node.opens += 1;
             if (profiling) {
                 if (self.profile) |profile| {
@@ -514,7 +623,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                     profile.opened(self.paths.load(node.path, &buffer), node.id);
                 }
             }
-            reply.put(abi.fuse_open_out{ .fh = node.id, .open_flags = abi.FOPEN_DIRECT_IO });
+            reply.put(abi.fuse_open_out{ .fh = node.id, .open_flags = flags });
         },
         abi.FUSE_READ, abi.FUSE_READDIR, abi.FUSE_READDIRPLUS => {
             if (body.len != @sizeOf(abi.fuse_read_in)) return reply.fail(.INVAL);
@@ -589,6 +698,14 @@ fn entryValidity(self: *const Export, node: *const Node, prefetch: bool) u32 {
     // lifetimes before the remaining transient slots are needed.
     if (!self.reuse or prefetch or node.directory or self.live > reuse_limit) return 0;
     return @min(self.entry_ns, reuse_ns);
+}
+
+// Linux v6.12 fs/fuse/dir.c fuse_dentry_delete drops expired
+// entries at last close. Only the immutable-input probe retains names.
+fn cacheSeconds(self: *const Export, node: *const Node) u64 {
+    if (self.cache == null or node.directory or self.live > cache_limit) return 0;
+    if (self.paths.pressured(reserve)) return 0;
+    return 2;
 }
 
 fn verify(self: *Export, fd: c_int, relative: []const u8, head: Slot, stat: *c.Stat) !?*Node {
@@ -688,6 +805,7 @@ fn resolvePath(self: *Export, relative: [:0]const u8, prefetch: bool) !abi.fuse_
         if (prefetch) outcome = .granted;
         return .{
             .nodeid = node.id,
+            .entry_valid = self.cacheSeconds(node),
             .entry_valid_nsec = validity_ns,
             .attr_valid_nsec = self.attr_ns,
             .attr = self.attr(node.id, stat),
@@ -720,6 +838,7 @@ fn resolvePath(self: *Export, relative: [:0]const u8, prefetch: bool) !abi.fuse_
     node.admitted = self.live <= cache_limit and validity_ns != 0;
     return .{
         .nodeid = node.id,
+        .entry_valid = self.cacheSeconds(node),
         .entry_valid_nsec = validity_ns,
         .attr_valid_nsec = self.attr_ns,
         .attr = self.attr(node.id, stat),
@@ -1628,7 +1747,7 @@ comptime {
 }
 
 fn writable(self: *Export) bool {
-    return self.nodes[0].id == project_id and self.access.load(.acquire) == 2;
+    return self.cache == null and self.nodes[0].id == project_id and self.access.load(.acquire) == 2;
 }
 
 fn validHandle(node: *Node, handle: u64) bool {
@@ -1757,6 +1876,52 @@ fn changeName(self: *Export, parent: *Node, opcode: u32, body: []const u8, reply
     const to = self.childPath(target, names[separator + 1 ..], &second) catch return reply.fail(.INVAL);
     if (sdk.renameatx_np(root, from.ptr, root, to.ptr, flags) != 0)
         return reply.fail(if (c._errno().* == sdk.EEXIST) .EXIST else .ACCES);
+}
+
+test "cache watches expire on edits, replacement, revocation and reset" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var root = Export{};
+    try root.open(path);
+    defer root.deinit();
+    var tree = Export{};
+    try tree.adoptProject(try pin(path));
+    root.project = &tree;
+    try tree.enableCacheProbe();
+    try t.expect(root.backend().buffered_reads);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "old" });
+    tree.access.store(1, .release);
+    const id = try root.testLookup(project_id, "file");
+    const open_request = fs.Input{ .nodeid = id, .opcode = abi.FUSE_OPEN };
+    const input = std.mem.asBytes(&abi.fuse_open_in{});
+    var reply = Reply{};
+    for ([_]u32{ 0, abi.FOPEN_KEEP_CACHE, 0 }, 0..) |flags, index| {
+        if (index == 2) try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "new" });
+        reply = .{};
+        request(&root, open_request, input, &reply);
+        try t.expectEqual(0, reply.status);
+        try t.expectEqual(flags, std.mem.readInt(u32, reply.payload()[8..12], .little));
+        tree.access.store(0, .release);
+        reply = .{};
+        request(&root, open_request, input, &reply);
+        try t.expect(reply.status < 0);
+        reply = .{};
+        const release_in = abi.fuse_release_in{ .fh = id };
+        request(&root, .{ .nodeid = id, .opcode = abi.FUSE_RELEASE }, std.mem.asBytes(&release_in), &reply);
+        try t.expectEqual(0, reply.status);
+        tree.access.store(1, .release);
+    }
+    try tmp.dir.rename("file", tmp.dir, "old", t.io);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "alt" });
+    reply = .{};
+    request(&root, open_request, input, &reply);
+    try t.expectEqual(-@as(i32, @backingInt(std.os.linux.E.STALE)), reply.status);
+    try t.expect(try root.testLookup(project_id, "file") != id);
+    reset(&root);
+    for (tree.cache.?.stamps) |stamp| try t.expect(stamp == null);
 }
 
 test "project mutations require a live grant, complete input and a writer handle" {

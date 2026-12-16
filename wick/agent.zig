@@ -46,7 +46,27 @@ pub fn seedClock(ns: u63) !void {
     if (linux.clock_settime(.REALTIME, &wall) != 0) return error.SetClock;
 }
 
+// Linux v6.12 fs/fuse/virtio_fs.c and include/uapi/linux/mount.h.
+// PID 1 pins the superblock across image launches. Children inherit it
+// in NEWNS and clone only the granted subtree into the container root.
+const source_path = "/image/src";
+const source_flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+var shared_source = false;
+
+fn mountSource() !void {
+    std.debug.assert(!shared_source);
+    if (linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0) != 0)
+        return error.PrivateNamespace;
+    if (linux.mount("wisp", source_path, "virtiofs", source_flags, 0) != 0)
+        return error.SourceMount;
+    shared_source = true;
+}
+
 pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) !void {
+    defer if (shared_source) {
+        if (linux.umount(source_path) != 0) std.process.exit(38);
+        shared_source = false;
+    };
     // The fixture has bounded single-line streams. Each reply carries the request ID.
     var frame: [32]u8 = undefined;
     if (cache) try prepareCache();
@@ -89,6 +109,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         if (index == 0 and (pages or sync or pair)) {
             if (cache or balloon) return error.UnsupportedSession;
             try @import("rootfs.zig").initBases(true);
+            if (pair) try mountSource();
             if (pages) try @import("disk_guest.zig").map();
             defer if (pages) @import("disk_guest.zig").unmap();
             return @import("service.zig").servePair(fd, volumes, network, sync);
@@ -114,6 +135,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         if (!cgroup_mounted and image) {
             try @import("rootfs.zig").initBases(false);
             try cgroup.init();
+            try mountSource();
             cgroup_mounted = true;
         }
         if (detached) {
@@ -340,6 +362,7 @@ pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, inp
 
 pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32, second: bool, setup: ?[2]i32) !Child {
     const mounted = mode != .RUN;
+    if (shared_source and !mode.image()) return error.UnsupportedSession;
     const volume = mode.volume();
     if (volume and !cache) return error.NoCache;
     var output: [2]i32 = undefined;
@@ -378,15 +401,14 @@ pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?
         if (linux.dup3(diagnostic[1], 2, 0) != 2) std.process.exit(33);
         close(output[1]);
         close(diagnostic[1]);
-        // Linux 6.8 include/uapi/linux/mount.h. Only this child owns the
-        // mount. All exit paths release its namespace, including exec failure.
-        if (mounted) {
+        // Fixture and workspace protocols retain their independent mounts.
+        if (mounted and !shared_source) {
             if (linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0) != 0) std.process.exit(37);
             // The host only authorizes writes to an explicitly selected project.
             const image = mode == .IMG or mode == .NAT;
             const ro: u32 = if (image) 0 else linux.MS.RDONLY;
-            const flags_fs = ro | linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
-            if (linux.mount("wisp", "/image/src", "virtiofs", flags_fs, 0) != 0) std.process.exit(38);
+            if (linux.mount("wisp", source_path, "virtiofs", ro | source_flags, 0) != 0)
+                std.process.exit(38);
         }
         if (mode == .IMG or mode == .NAT) {
             if (mode == .NAT) @import("network.zig").configureNat() catch std.process.exit(40);

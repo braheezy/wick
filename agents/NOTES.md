@@ -295,6 +295,12 @@ Git and hashing on the small tmpfs fixture closely tracked guest-local controls.
 a separate opt-in contract for this approach. Ordinary live bind mounts must
 continue to expose edits to already running processes.
 
+For ordinary image sessions PID 1 mounts VirtioFS once in a private mount
+namespace. Each launcher inherits the mount and clones only the authorized
+project subtree into the private container root. Keep the host grant check
+on every request. The [read-only cache experiment](PROJECTS.md#persistent-source-mount)
+requires files to stay stable while open.
+
 For live Wick projects, use [bounded polling after lookups](BENCHMARKS.md#live-project-worker).
 Keep host I/O on the VirtioFS worker and retain zero entry and attribute
 leases. Measure the paired mount penalty, process CPU time and host edit
