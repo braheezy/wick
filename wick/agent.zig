@@ -53,6 +53,42 @@ const source_path = "/image/src";
 const source_flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
 var shared_source = false;
 
+fn readWindowKiB(fd: i32) !u32 {
+    var buf: [32]u8 = undefined;
+    const n = linux.pread(fd, &buf, buf.len, 0);
+    if (n < 2 or n >= buf.len or buf[n - 1] != '\n') return error.InvalidWindow;
+    return std.fmt.parseInt(u32, buf[0 .. n - 1], 10);
+}
+
+// Linux v6.12 fs/fuse/inode.c fuse_bdi_init and process_init_reply,
+// mm/backing-dev.c read_ahead_kb_store. INIT can only shrink the window.
+// Change only this mount's backing device before cloning any namespaces.
+fn tuneSource() !void {
+    const kib = @import("diagnostics").readahead_kib;
+    if (kib == 0) return;
+    var stat: linux.Statx = undefined;
+    if (linux.statx(linux.AT.FDCWD, source_path, 0, .{ .TYPE = true }, &stat) != 0)
+        return error.SourceStat;
+    var path: [80]u8 = undefined;
+    const name = try std.fmt.bufPrintSentinel(&path, "/sys/class/bdi/{d}:{d}/read_ahead_kb", .{
+        stat.dev_major, stat.dev_minor,
+    }, 0);
+    if (linux.mkdir("/sys", 0o700) != 0) return error.SysDirectory;
+    defer if (linux.unlinkat(linux.AT.FDCWD, "/sys", linux.AT.REMOVEDIR) != 0) std.process.exit(52);
+    if (linux.mount("sysfs", "/sys", "sysfs", source_flags, 0) != 0) return error.SysMount;
+    defer if (linux.umount("/sys") != 0) std.process.exit(52);
+    const raw = linux.openat(linux.AT.FDCWD, name.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (raw > std.math.maxInt(i32)) return error.SourceWindow;
+    const fd: i32 = @intCast(raw);
+    defer close(fd);
+    // Live binds and staging-only sessions negotiate zero. Preserve that.
+    const initial = try readWindowKiB(fd);
+    if (initial == 0 or initial == kib) return;
+    const value = std.fmt.comptimePrint("{d}\n", .{kib});
+    if (linux.pwrite(fd, value, value.len, 0) != value.len) return error.SetWindow;
+    if (try readWindowKiB(fd) != kib) return error.WindowMismatch;
+}
+
 fn mountSource() !void {
     std.debug.assert(!shared_source);
     if (linux.mount(null, "/", null, linux.MS.REC | linux.MS.PRIVATE, 0) != 0)
@@ -60,6 +96,7 @@ fn mountSource() !void {
     if (linux.mount("wisp", source_path, "virtiofs", source_flags, 0) != 0)
         return error.SourceMount;
     shared_source = true;
+    try tuneSource();
 }
 
 pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) !void {

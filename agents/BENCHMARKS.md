@@ -342,6 +342,48 @@ python3 -B wick/parity_bench.py kiri-cache "$HOME/.kiri/run/docker.sock" "$work/
 kiri engine stop
 ```
 
+### First buffered read
+
+The guest used 128 KiB reads despite the 512 KiB request limit. Linux
+[FUSE INIT](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/inode.c#L1288-L1314)
+caps readahead at the existing backing-device window. PID 1 now adjusts
+only the source mount's [read_ahead_kb](https://github.com/torvalds/linux/blob/v6.12/mm/backing-dev.c#L243-L256)
+after mounting and before the first launcher. The parity volume profile
+defaults to 512 KiB. Use the same cache commands above and add
+`-Dwick-readahead-kib=0` before `--` for the original negotiated window.
+Overrides accept 4 KiB steps up to 4,096 KiB.
+
+Separate traces with a 512 KiB and a 1,024 KiB window each counted 4,099
+project reads for two full transfers plus the small checks. The larger
+window gave no consistent advantage. The earlier 128 KiB probe needed
+8,195 reads for a single fill plus checks. The worker still stages one
+request at a time.
+
+The expanded harness keeps the original first-pass, warm and 13 GiB CPU
+intervals intact. It then changes two bytes across a 512 KiB boundary,
+restores mtime, times a full reread and checks the bytes. It also writes
+and syncs a second 1 GiB file before timing its first guest read in the
+same VM. Both files can be in the host cache. Allow 2 GiB of temporary
+host storage in addition to the disk seed and image store.
+
+Same M3 Pro and ARM64 Alpine fixture, two vCPUs and 8 GiB. Tracing off.
+Wick numbers are medians across three fresh VMs per setting, 512 KiB
+first and then the control. Kiri 0.3.2 is one fresh engine run. Warm is
+the five-launch median in each VM. Rates are MiB/s.
+
+| Read-only bind | First file | Warm | After edit | Second file | VM CPU seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wick negotiated window | 1,590 | 20,596 | 2,501 | 1,950 | 1.53 |
+| Wick 512 KiB | 2,281 | 20,810 | 4,595 | 2,987 | 1.19 |
+| Kiri | 4,854 | 19,911 | 4,645 | 3,550 | — |
+
+All runs passed both edit checks, replacement and denied append. The
+live control passed the held descriptor check and reached 3,037 MiB/s
+first and 4,975 MiB/s warm. The first buffered pass gained 44% but still
+trailed direct reads. The faster refill and intermediate second-file rate
+suggest measuring page allocation and first access to sparse VM RAM.
+These timings cannot attribute that difference to page faults alone.
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

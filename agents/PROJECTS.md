@@ -88,6 +88,12 @@ reset clears all stamps. Watch failure falls back to direct I/O. An event
 does not invalidate pages through an already-open descriptor. Do not select
 this probe for live project workloads.
 
+The parity volume profile sets the buffered mount's [readahead window](BENCHMARKS.md#first-buffered-read)
+to 512 KiB. PID 1 finds the VirtioFS backing device by mount device number,
+temporarily mounts sysfs and verifies the setting before starting a container.
+Zero readahead from a direct export stays zero. Other build profiles keep
+the kernel's negotiated window unless explicitly configured.
+
 ## Worker scheduling
 
 Project sessions use the [lookup polling policy](BENCHMARKS.md#live-project-worker).

@@ -379,6 +379,15 @@ pub fn build(b: *std.Build) void {
     const agent = b.createModule(.{ .root_source_file = b.path("wick/agent.zig") });
     const lifecycle = b.option(bool, "wick-lifecycle", "Trace guest image completion at shutdown") orelse false;
     const diagnostics = b.addOptions();
+    const parity = b.option(bool, "wick-parity", "Use two CPUs and 8 GiB for Wick benchmarks") orelse false;
+    const readahead = b.option(
+        u16,
+        "wick-readahead-kib",
+        "Guest VirtioFS read-ahead in KiB (0 keeps INIT)",
+    ) orelse @as(u16, if (parity and volumes) 512 else 0);
+    if (readahead > 4096 or readahead % 4 != 0)
+        init.step.dependOn(&b.addFail("wick-readahead-kib requires 0..4096 in 4 KiB steps").step);
+    diagnostics.addOption(u16, "readahead_kib", readahead);
     diagnostics.addOption(bool, "lifecycle", lifecycle);
     agent.addOptions("diagnostics", diagnostics);
     agent.addImport("guest_abi", b.createModule(.{ .root_source_file = guest_headers.getOutput() }));
@@ -412,7 +421,6 @@ pub fn build(b: *std.Build) void {
     const initramfs = pack.captureStdOut(.{ .basename = "initramfs.cpio" });
 
     const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
-    const parity = b.option(bool, "wick-parity", "Use two CPUs and 8 GiB for Wick benchmarks") orelse false;
     const single_cpu = b.option(bool, "wick-single-cpu", "Keep the Wick parity RAM size and use one CPU") orelse false;
     const cpus: u8 = if (parity and !single_cpu) 2 else 1;
     const boot = @import("src/boot_layout.zig");

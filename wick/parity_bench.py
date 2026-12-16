@@ -353,21 +353,25 @@ def bind_read(bench):
     """Isolate the matrix's warm bind read from guest writes and registry timing."""
     bench.cli("pull", "-q", "alpine", timeout=300)
     source = bench.project / "f"
-    block = bytes(1024 * 1024)
-    with source.open("xb") as stream:
-        for _ in range(1024):
-            stream.write(block)
-        stream.flush()
-        os.fsync(stream.fileno())
-    source.chmod(0o644)
+    def populate(path, prefix=b""):
+        block = bytes(1024 * 1024)
+        with path.open("xb") as stream:
+            stream.write(prefix + block[len(prefix):])
+            for _ in range(1023):
+                stream.write(block)
+            stream.flush()
+            os.fsync(stream.fileno())
+        path.chmod(0o644)
+
+    populate(source)
 
     def run(cmd):
         suffix = ":ro" if bench.cache_probe else ""
         return bench.cli("run", "--rm", "--network", "none", "-v",
                          f"{bench.project}:/d{suffix}", "alpine", "sh", "-ec", cmd)
 
-    def read():
-        run('test "$(stat -c %s /d/f)" = 1073741824; dd if=/d/f of=/dev/null bs=1M 2>/dev/null')
+    def read(path="/d/f"):
+        run(f'test "$(stat -c %s {path})" = 1073741824; dd if={path} of=/dev/null bs=1M 2>/dev/null')
 
     def vm_cpu_seconds():
         raw = subprocess.check_output(["ps", "-p", str(bench.vm_pid), "-o", "time="])
@@ -404,12 +408,32 @@ def bind_read(bench):
     bench.emit(name="storage.bind.edit", status="ok" if fresh else "stale")
     print("same-mtime edit visible", fresh, flush=True)
     if bench.cache_probe:
-        replacement = bench.project / "new"
-        with replacement.open("xb") as stream:
-            stream.write(b"next\n")
-            stream.truncate(stamp.st_size)
-        os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        replacement.replace(source)
+        # Refill after a second edit with the VM and host mapping already
+        # exercised. Keep this separate from the 13 GiB CPU interval.
+        with source.open("r+b") as stream:
+            stream.seek(524287)
+            stream.write(b"AB")
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        start = now()
+        read()
+        refill_ns = now() - start
+        observed = run("dd if=/d/f bs=1 skip=524287 count=2 2>/dev/null | od -An -tx1")
+        refill_ok = observed.split() == [b"41", b"42"]
+        bench.emit(name="storage.bind.refill", status="ok" if refill_ok else "stale",
+                   ns=refill_ns, value=1024e9 / refill_ns, unit="MiB/s")
+        print("post-edit read MiB/s", round(1024e9 / refill_ns, 3), "visible", refill_ok, flush=True)
+        # A second inode while the original remains cached distinguishes
+        # a fresh allocation from a refill in the same running VM.
+        second = bench.project / "new"
+        populate(second, b"next\n")
+        os.utime(second, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        start = now()
+        read("/d/new")
+        second_ns = now() - start
+        bench.emit(name="storage.bind.second", status="ok", ns=second_ns,
+                   value=1024e9 / second_ns, unit="MiB/s")
+        print("second file MiB/s", round(1024e9 / second_ns, 3), flush=True)
+        second.replace(source)
         replaced = run("head -c5 /d/f") == b"next\n"
         denied = run("if (echo x >>/d/f) 2>/dev/null; then echo wrote; else echo denied; fi")
         read_only = denied == b"denied\n" and source.stat().st_size == stamp.st_size
@@ -417,7 +441,7 @@ def bind_read(bench):
         bench.emit(name="storage.bind.readonly", status="ok" if read_only else "writable")
         print("cache replacement visible", replaced, flush=True)
         print("read-only append denied", read_only, flush=True)
-        return fresh and replaced and read_only
+        return fresh and refill_ok and replaced and read_only
     return check_bind_visibility(bench, run) and fresh
 
 

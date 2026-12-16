@@ -104,8 +104,10 @@ more than doubled two-vCPU throughput. [Bounded peer waits](BENCHMARKS.md#peer-p
 added 8% in paired runs. A [persistent guest mount](BENCHMARKS.md#persistent-mount-results)
 now supports reuse between containers in a read-only benchmark with
 host invalidation on reopen. Keep direct reads for live binds until a
-held descriptor can reliably observe concurrent edits. Reduce the cost of
-the first buffered read, check CPU cost under contention
+held descriptor can reliably observe concurrent edits. [Mount-specific readahead](BENCHMARKS.md#first-buffered-read)
+reduced the initial fill to about 2,048 requests per GiB. Profile page
+allocation and VM first-touch costs separately from refill throughput,
+check CPU cost under contention
 and profile exec start with one versus two CPUs at fixed RAM.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
