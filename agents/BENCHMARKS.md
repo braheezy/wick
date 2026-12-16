@@ -182,6 +182,55 @@ Parallel starts four simultaneously. HTTP opens 200 new connections,
 iperf3 runs one or four streams for five seconds over loopback.
 Network containers are explicitly removed.
 
+## Direct bind reads
+
+On December 15, 2026 the isolated probe used the same M3 Pro and Docker
+CLI as the matrix, with ARM64 Alpine manifest
+`sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a`
+on both engines. The host wrote and synced a fresh 1 GiB file before timing.
+Each pass includes Docker launch, size check, `dd bs=1M` to /dev/null and
+removal. The first pass can hit the host cache. Three warmups precede
+five timed runs. Each guest had 8 GiB configured RAM.
+
+| Wick with handoff tracing | First MiB/s | Warm median MiB/s | Slowest warm MiB/s |
+| --- | ---: | ---: | ---: |
+| 1 vCPU, 128 KiB | 2,907 | 4,323 | 4,281 |
+| 1 vCPU, 512 KiB | 4,292 | 7,063 | 6,609 |
+| 2 vCPUs, 128 KiB | 1,760 | 2,157 | 2,114 |
+| 2 vCPUs, 512 KiB | 3,148 | 4,720 | 4,704 |
+
+Negotiating [FUSE_MAX_PAGES](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/inode.c#L1226-L1231)
+allows [direct reads](https://github.com/torvalds/linux/blob/v6.12/fs/fuse/file.c#L1440-L1516)
+of 128 guest pages. Data requests fell from 8,192 to 2,048 per GiB.
+The worker reserves another 384 KiB for replies. Writes and READDIRPLUS
+retain their 128 KiB limits. Across the two-vCPU probe, cumulative READ
+queue time fell from 350 to 70 ms, service from 631 to 561 ms and delivery
+from 1,002 to 517 ms. Measure time spent parking peers separately before
+attributing the remaining CPU-count difference to synchronization.
+
+| Tracing off, 2 vCPUs | First MiB/s | Warm median MiB/s | Slowest warm MiB/s |
+| --- | ---: | ---: | ---: |
+| Wick ReleaseSafe, 512 KiB | 3,241 | 4,799 | 4,669 |
+| Kiri 0.3.2 | 5,464 | 21,130 | 18,037 |
+
+Both engines saw a two-byte host edit across the 512 KiB boundary on
+reopen with size and mtime preserved. The wider warm gap suggests testing
+cache reuse and invalidation. This probe cannot establish Kiri's cache
+policy or visibility through an already open handle. Wick retains direct
+I/O and zero leases. The separate matrix serve rerun with guest-written
+data measured 4,540 MiB/s warm on Wick.
+
+Use the setup and `parity_wick` function above. Run each engine alone.
+Repeat Wick with fresh paths and `-Dtree-handoff=true` for tracing and
+`-Dwick-single-cpu=true` for one vCPU.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-read "$work/reads.jsonl" "$work/seed.ext4"
+kiri engine start
+python3 -B wick/parity_bench.py kiri-read "$HOME/.kiri/run/docker.sock" "$work/kiri-read.jsonl"
+kiri engine stop
+```
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

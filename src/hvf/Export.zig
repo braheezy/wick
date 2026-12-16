@@ -787,7 +787,7 @@ fn list(self: *Export, node: *Node, read: abi.fuse_read_in, reply: *Reply, plus:
         scan.pending = null;
         scan.offset = 0;
     }
-    const limit = if (plus) Reply.payload_max else scan.page.len;
+    const limit = if (plus) Reply.directory_max else scan.page.len;
     const bytes = reply.payload()[0..@min(read.size, reply.capacity, limit)];
     if (read.offset != scan.offset) {
         if (plus) return reply.fail(.INVAL);
@@ -882,6 +882,43 @@ fn testRead(self: *Export, id: u64, expected: []const u8) !void {
     request(self, .{ .nodeid = id, .opcode = abi.FUSE_READ }, std.mem.asBytes(&input), &reply);
     try std.testing.expectEqual(@as(i32, 0), reply.status);
     try std.testing.expectEqualStrings(expected, reply.payload()[0 .. reply.len - 16]);
+}
+
+test "large direct reads respect reply capacity, request size and EOF" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var share = Export{};
+    try share.open(path);
+    defer share.deinit();
+    const data = try t.allocator.alloc(u8, Reply.payload_max + 7);
+    defer t.allocator.free(data);
+    for (data, 0..) |*byte, index| byte.* = @truncate(index);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "large", .data = data });
+    const id = try share.testLookup(1, "large");
+    const reply = try t.allocator.create(Reply);
+    defer t.allocator.destroy(reply);
+    reply.* = .{};
+    request(&share, .{ .nodeid = id, .opcode = abi.FUSE_OPEN }, std.mem.asBytes(&abi.fuse_open_in{}), reply);
+    try t.expectEqual(0, reply.status);
+    const Case = struct { offset: usize, size: u32, capacity: usize, expected: usize };
+    const max = Reply.payload_max;
+    for ([_]Case{
+        .{ .offset = 0, .size = max + 7, .capacity = max + 7, .expected = max },
+        .{ .offset = 1, .size = max, .capacity = 8191, .expected = 8191 },
+        .{ .offset = 3, .size = 19, .capacity = max, .expected = 19 },
+        .{ .offset = max, .size = max, .capacity = max, .expected = 7 },
+        .{ .offset = data.len, .size = max, .capacity = max, .expected = 0 },
+    }) |case| {
+        reply.* = .{ .capacity = case.capacity };
+        const input = abi.fuse_read_in{ .fh = id, .offset = case.offset, .size = case.size };
+        request(&share, .{ .nodeid = id, .opcode = abi.FUSE_READ }, std.mem.asBytes(&input), reply);
+        try t.expectEqual(0, reply.status);
+        try t.expectEqual(case.expected + 16, reply.len);
+        try t.expectEqualSlices(u8, data[case.offset..][0..case.expected], reply.payload()[0..case.expected]);
+    }
 }
 
 test "edits are visible, replacement changes identity and forget respects open handles" {

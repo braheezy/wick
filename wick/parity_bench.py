@@ -348,6 +348,46 @@ class Bench:
             raise RuntimeError(("incomplete matrix", self.rows ^ expected))
 
 
+def bind_read(bench):
+    """Isolate the matrix's warm bind read from guest writes and registry timing."""
+    bench.cli("pull", "-q", "alpine", timeout=300)
+    source = bench.project / "f"
+    block = bytes(1024 * 1024)
+    with source.open("xb") as stream:
+        for _ in range(1024):
+            stream.write(block)
+        stream.flush()
+        os.fsync(stream.fileno())
+    source.chmod(0o644)
+
+    def run(cmd):
+        return bench.cli("run", "--rm", "--network", "none", "-v",
+                         f"{bench.project}:/d", "alpine", "sh", "-ec", cmd)
+
+    def read():
+        run('test "$(stat -c %s /d/f)" = 1073741824; dd if=/d/f of=/dev/null bs=1M 2>/dev/null')
+
+    start = now()
+    read()
+    first_ns = now() - start
+    bench.emit(name="storage.bind.first", status="ok", ns=first_ns,
+               value=1024e9 / first_ns, unit="MiB/s")
+    print("first guest read MiB/s", round(1024e9 / first_ns, 3), flush=True)
+    if not bench.measure("storage.bind.read", read, "MiB/s", 1024):
+        raise RuntimeError("bind read failed")
+    stamp = source.stat()
+    with source.open("r+b") as stream:
+        stream.seek(524287)
+        stream.write(b"XY")
+    os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    observed = run("dd if=/d/f bs=1 skip=524287 count=2 2>/dev/null | od -An -tx1")
+    fresh = observed.split() == [b"58", b"59"]
+    bench.emit(name="storage.bind.edit", status="ok" if fresh else "stale")
+    print("same-mtime edit visible", fresh, flush=True)
+    if not fresh and not bench.external:
+        raise RuntimeError("stale project read")
+
+
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
     if mode not in MATRIX or (mode == "serve") != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -387,20 +427,21 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
                     vm.kill()
                 vm.wait()
                 log.seek(0)
+                summaries = (b"info: pull ", b"info: tree handoff read ")
                 for line in log:
-                    if line.startswith(b"info: pull "):
+                    if line.startswith(summaries):
                         print(line.decode().strip())
                 log.seek(0, 2)
                 tail = os.pread(log.fileno(), 1400, max(0, log.tell()-1400))
                 print("\n".join(line for line in tail.decode(errors="replace").splitlines()
-                                if not line.startswith("info: pull ")))
+                                if not line.startswith(("info: pull ", "info: tree handoff read "))))
 
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["compare"]:
         sys.exit(compare(*sys.argv[2:]))
     _, engine, socket_path, output = sys.argv
-    if engine != "kiri" or not Path(socket_path).is_socket():
+    if engine not in ("kiri", "kiri-read") or not Path(socket_path).is_socket():
         raise ValueError("expected kiri and explicit Unix socket")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
         root = Path(name)
@@ -412,5 +453,9 @@ if __name__ == "__main__":
             plugins = root / "config" / "cli-plugins"
             plugins.mkdir(parents=True)
             (plugins / "docker-buildx").symlink_to(plugin)
-        Bench(engine, socket_path, root, stream).run()
+        bench = Bench("kiri", socket_path, root, stream)
+        if engine == "kiri-read":
+            bind_read(bench)
+        else:
+            bench.run()
 

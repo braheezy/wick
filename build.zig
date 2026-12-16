@@ -413,7 +413,8 @@ pub fn build(b: *std.Build) void {
 
     const dtc = b.addSystemCommand(&.{ "dtc", "-I", "dts", "-O", "dtb", "-o" });
     const parity = b.option(bool, "wick-parity", "Use two CPUs and 8 GiB for Wick benchmarks") orelse false;
-    const cpus: u8 = if (parity) 2 else 1;
+    const single_cpu = b.option(bool, "wick-single-cpu", "Keep the Wick parity RAM size and use one CPU") orelse false;
+    const cpus: u8 = if (parity and !single_cpu) 2 else 1;
     const boot = @import("src/boot_layout.zig");
     const ram_mib: u16 = if (parity) 8192 else boot.default_mib;
     const memory = boot.calculate(ram_mib) catch unreachable;
@@ -440,6 +441,8 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+    if (single_cpu and !parity)
+        linux_probe.step.dependOn(&b.addFail("wick-single-cpu requires wick-parity").step);
     if (parity and (!wick or incremental or balloon or replay))
         linux_probe.step.dependOn(&b.addFail("wick-parity requires a live Wick guest").step);
     if (volumes and (!wick or replay or !tree or seed != null or parallel or watch)) {

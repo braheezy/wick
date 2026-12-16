@@ -1,5 +1,6 @@
 """Live bind checks use only a disposable host project and Alpine."""
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 import statistics
 import time
@@ -52,6 +53,19 @@ def run(docker, env, work, writable, tools=None, mirror=None):
     source.write_bytes(b"edited")
     os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     expect(["cat", "source"], b"edited")
+    # Read across 512 KiB request boundaries and an unaligned EOF. Keep
+    # size and mtime identical while changing bytes on both sides of a split.
+    large = work / "large"
+    data = bytearray(bytes(range(251)) * 5000)
+    for change in (False, True):
+        if change:
+            data[524287:524289] = b"XY"
+        large.write_bytes(data)
+        os.utime(large, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        digest = hashlib.sha256(data).hexdigest()
+        expect(["sh", "-ec", "dd if=large bs=1M 2>/dev/null | sha256sum"],
+               f"{digest}  -\n".encode())
+    large.unlink()
     tmp = work / "swap"
     tmp.write_bytes(b"atomic")
     tmp.replace(source)

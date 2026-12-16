@@ -21,9 +21,16 @@ comptime {
     std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
 }
 
+// Linux v6.12 fs/fuse/{inode.c:process_init_reply,file.c:fuse_direct_io}.
+// The pinned ARM64 guest uses 4 KiB pages. Reserve descriptors for the
+// request and reply headers. Writes retain their separate snapshot bound.
+const read_pages = 128;
+comptime {
+    std.debug.assert(read_pages + 4 <= split.size_max);
+}
+
+// Linux v6.8 include/uapi/linux/fuse.h FUSE_BIG_WRITES.
 // Include both wire headers so a full negotiated WRITE fits the worker snapshot.
-// Linux v6.8 include/uapi/linux/fuse.h FUSE_BIG_WRITES. Stay within
-// the default 32 guest pages without negotiating FUSE_MAX_PAGES.
 pub const max_write = 32 * 4096;
 pub const input_max = @sizeOf(Input) + @sizeOf(abi.fuse_write_in) + max_write;
 
@@ -164,7 +171,8 @@ pub const Device = struct {
                 .major = 7,
                 .minor = 31,
                 .max_write = max_write,
-                .flags = request.flags & (supported | abi.FUSE_BIG_WRITES),
+                .flags = request.flags & (supported | abi.FUSE_BIG_WRITES | abi.FUSE_MAX_PAGES),
+                .max_pages = if (request.flags & abi.FUSE_MAX_PAGES != 0) read_pages else 0,
             });
         }
         if (!self.initialized) return reply.fail(.PROTO);
@@ -229,8 +237,8 @@ fn attributes(node: u64) abi.fuse_attr {
 }
 
 pub const Reply = struct {
-    // Linux v6.8 fs/fuse defaults to 32 pages without FUSE_MAX_PAGES (4 KiB guest pages).
-    pub const payload_max = 128 * 1024;
+    pub const payload_max = read_pages * 4096;
+    pub const directory_max = 128 * 1024;
     pub const size_max = @sizeOf(Output) + payload_max;
     bytes: [size_max]u8 = undefined,
 
@@ -291,9 +299,16 @@ test "fragmented INIT preserves unique and commits only after a complete respons
     try std.testing.expectEqualSlices(u8, &.{ 7, 0, 0, 0, 31, 0, 0, 0 }, ram[144..152]);
     try std.testing.expectEqual(1 << 5, std.mem.readInt(u32, ram[156..160], .little));
     try std.testing.expectEqual(131072, std.mem.readInt(u32, ram[164..168], .little));
+    try std.testing.expectEqual(0, std.mem.readInt(u16, ram[172..174], .little));
     try std.testing.expect(device.initialized);
     try device.write(.status, 0);
     try std.testing.expect(!device.initialized);
+    // Linux fuse.h FUSE_MAX_PAGES is bit 22, max_pages at output offset 28.
+    ram[54] = 1 << 6;
+    try std.testing.expectEqual(@as(u32, 80), device.exchange(1, &chain));
+    try std.testing.expectEqual((1 << 22) | (1 << 5), std.mem.readInt(u32, ram[156..160], .little));
+    try std.testing.expectEqual(128, std.mem.readInt(u16, ram[172..174], .little));
+    try std.testing.expectEqual(131072, std.mem.readInt(u32, ram[164..168], .little));
 }
 
 test "read bounds, missing names, unsupported operations and forget" {
