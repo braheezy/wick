@@ -461,6 +461,28 @@ test "staging verifies the diff ID and never replaces an occupied launch slot" {
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.path, &header));
 }
 
+test "layer inflation enforces the exact output budget and validates the gzip trailer" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "archive", .{});
+    defer file.close(t.io);
+    var builder = launch.Builder{ .io = t.io, .file = file, .cmd = &.{}, .remaining = 1023 };
+    const digest = "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
+    try t.expectError(error.LayerTooLarge, builder.append(Sample.layer, digest));
+    builder.remaining = 1024;
+    var corrupt = Sample.layer.*;
+    corrupt[corrupt.len - 8] ^= 1;
+    try t.expectError(error.InvalidGzip, builder.append(&corrupt, digest));
+    try t.expectError(error.InvalidGzip, builder.append(Sample.layer[0..28], digest));
+    try t.expectError(error.InvalidGzip, builder.append(Sample.layer ++ "x", digest));
+    try t.expectEqual(1024, builder.remaining);
+    try t.expectEqual(0, (try file.stat(t.io)).size);
+    try builder.append(Sample.layer, digest);
+    try t.expectEqual(0, builder.remaining);
+    try t.expectEqual(1028, (try file.stat(t.io)).size);
+}
+
 test "large manifests retry before launch publication and still require a valid digest" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});

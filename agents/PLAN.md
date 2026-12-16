@@ -107,8 +107,12 @@ host invalidation on reopen. Keep direct reads for live binds until a
 held descriptor can reliably observe concurrent edits. [Mount-specific readahead](BENCHMARKS.md#first-buffered-read)
 reduced the initial fill to about 2,048 requests per GiB. [First-touch controls](BENCHMARKS.md#first-touch-controls)
 favor sparse startup. Host preparation improved first reads but added more
-startup time and memory. Separate first-fill page handling from reply
-publication, check CPU cost under contention
+startup time and memory. [First launch and first transfer](BENCHMARKS.md#first-launch-and-first-transfer)
+found about 100 ms of first-command overhead even without reading the
+file. [Faster image preparation](BENCHMARKS.md#cold-image-preparation)
+cut first launch to 59–67 ms with system zlib and guest ARM SHA-256.
+Bind setup was under half a millisecond. Investigate the remaining
+primed first-read gap to Kiri, check CPU cost under contention
 and profile exec start with one versus two CPUs at fixed RAM.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.

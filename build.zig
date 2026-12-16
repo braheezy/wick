@@ -133,10 +133,10 @@ pub fn build(b: *std.Build) void {
 
     addKernel(b);
     const nat = b.option(bool, "wick-nat", "Enable Wick IPv4 through libslirp") orelse false;
-    const generated_bindings = hostBindings(b, false);
+    const generated_bindings = hostBindings(b, .hvf);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
     const wick_bindings = if (nat)
-        b.createModule(.{ .root_source_file = hostBindings(b, true) })
+        b.createModule(.{ .root_source_file = hostBindings(b, .wick_nat) })
     else
         bindings;
     const generate_hvf = b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK");
@@ -163,6 +163,8 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&client.step);
     const client_tests = b.addTest(.{ .root_module = client.root_module });
     check.dependOn(&b.addRunArtifact(client_tests).step);
+    const zlib = b.createModule(.{ .root_source_file = hostBindings(b, .wick_zlib), .target = target });
+    zlib.linkSystemLibrary("z", .{ .use_pkg_config = .no });
     const pull = b.addExecutable(.{
         .name = "wick-pull",
         .root_module = b.createModule(.{
@@ -172,6 +174,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    pull.root_module.addImport("zlib", zlib);
     const download = b.addRunArtifact(pull);
     download.addPassthruArgs();
     download.stdio = .inherit;
@@ -206,6 +209,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{.{ .name = "c", .module = bindings }},
     }) });
     server_tests.root_module.addImport("xev", xev);
+    server_tests.root_module.addImport("zlib", zlib);
     check.dependOn(&b.addRunArtifact(server_tests).step);
     const export_tests = b.addTest(.{
         .root_module = b.createModule(.{
@@ -345,7 +349,13 @@ pub fn build(b: *std.Build) void {
         .name = "init",
         .root_module = b.createModule(.{
             .root_source_file = b.path("guest/init.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = .aarch64,
+                .os_tag = .linux,
+                // Wick runs on Apple Silicon. Let std.crypto use ARM SHA-256
+                // instructions when verifying each unpacked layer in the guest.
+                .cpu_features_add = if (wick) std.Target.aarch64.featureSet(&.{.sha2}) else .empty,
+            }),
             .optimize = .small,
         }),
     });
@@ -481,6 +491,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("wick/server.zig"),
         .imports = &.{
             .{ .name = "c", .module = wick_bindings },
+            .{ .name = "zlib", .module = zlib },
             .{ .name = "xev", .module = xev },
         },
     }));
@@ -878,7 +889,7 @@ fn addKernel(b: *std.Build) void {
     }
 }
 
-fn hostBindings(b: *std.Build, nat: bool) std.Build.LazyPath {
+fn hostBindings(b: *std.Build, kind: enum { hvf, wick_nat, wick_zlib }) std.Build.LazyPath {
     const translate = b.addSystemCommand(&.{
         "/bin/sh",           "-eu",           "-c",
         \\sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
@@ -891,9 +902,13 @@ fn hostBindings(b: *std.Build, nat: bool) std.Build.LazyPath {
         ,
         "wisp-hvf-bindings", b.graph.zig_exe,
     });
-    translate.addFileArg(b.path(if (nat) "wick/nat.h" else "src/hvf/bindings.h"));
-    const output = translate.addOutputFileArg(if (nat) "wick_nat.zig" else "hvf.zig");
-    if (nat) translate.addArg("/opt/homebrew/include");
+    translate.addFileArg(b.path(switch (kind) {
+        .hvf => "src/hvf/bindings.h",
+        .wick_nat => "wick/nat.h",
+        .wick_zlib => "wick/zlib.h",
+    }));
+    const output = translate.addOutputFileArg(b.fmt("{s}.zig", .{@tagName(kind)}));
+    if (kind == .wick_nat) translate.addArg("/opt/homebrew/include");
     // SDK headers can change independently of the repository inputs.
     translate.has_side_effects = true;
     return output;

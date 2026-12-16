@@ -435,6 +435,96 @@ substantially more memory. The refill still outpaced a first read after
 both preparations. Profile first-fill page handling and reply publication
 separately before considering a smaller, demand-driven optimization.
 
+## First launch and first transfer
+
+Use the parity setup with sparse 8 GiB VMs. Run one engine at a time.
+Keep the unprimed command as the end-to-end baseline. The primed probe
+times two Docker runs of `sh -ec true` with the same image and read-only
+mount before the first read. Neither opens the target file. The JSONL
+records these separately as `storage.bind.launch.initial` and
+`storage.bind.launch.repeat`. Keep primed and ordinary samples separate.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-cache "$work/plain.jsonl" "$work/seed.ext4"
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-primed "$work/primed.jsonl" "$work/seed.ext4"
+# With Kiri running and idle
+python3 -B wick/parity_bench.py kiri-primed "$HOME/.kiri/run/docker.sock" "$work/kiri-primed.jsonl"
+```
+
+M3 Pro, two vCPUs, matching Alpine ARM64 manifest as above. Two runs
+per row, tracing off. Wick used disposable stores and the read-only
+cache probe. Kiri 0.3.2 restarted with its existing image store.
+Launch times include the CLI and removal. Warm rates are medians of
+five Docker reads per run. These small samples guide profiling.
+
+| Engine | Initial launch ms | Repeat ms | First GiB ms | Warm MiB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Wick unprimed | — | — | 440 / 451 | 20,841 / 20,416 |
+| Wick primed | 121 / 118 | 28 / 20 | 336 / 356 | 20,793 / 20,702 |
+| Kiri primed | 31 / 20 | 22 / 17 | 210 / 217 | 20,216 / 20,233 |
+
+About 100 ms of Wick's first command can be reproduced without reading
+the file. The primed first read still trails Kiri. Keep image preparation
+and first bind setup separate in the next profile. The launch comparison
+does not establish equal image readiness across engines.
+
+Repeat Wick with `-Dtree-handoff=true` and fresh output paths.
+`tree read_run` tracks up to eight passes starting at offset zero on a
+single node, allowing reordered full replies until open, release or
+restart. Use only serial probes with 2,048 full 512 KiB replies per GiB.
+The interval spans first submission through last publication. Publication
+includes reply copy and queue completion within delivery. Gaps are elapsed
+time between requests and cannot be attributed solely to page faults.
+
+In four fresh VMs (ordinary, primed, primed, ordinary), the first transfer
+took 309–326 ms, including 97–102 ms of publication and 110–120 ms of
+gaps. All twelve passes including refills and second files had 2,048
+replies each. Priming mainly changed time outside the transfer.
+
+A discarded experiment touched writable reply pages while the worker
+read into staging. Publication fell from 98 to 35 ms but preparation took
+84–85 ms and the traced transfer rose from 313 to 337–339 ms. Without
+tracing, first reads went from 2,327 / 2,272 to 2,402 / 2,306 MiB/s,
+while refills went from 5,182 / 3,805 to 4,320 / 3,772 MiB/s. Keep the
+ordinary reply path. Moving work earlier showed no consistent overall gain.
+
+## Cold image preparation
+
+The first-launch probe above uses a fresh host store and guest base after
+every restart. Pull completes before the timer starts. The first launch
+still has to build a verified archive on the host and extract it once in
+the guest. The benchmark now prints the host's `prepared base` timing.
+
+Temporary monotonic timers around individual operations on fresh
+VMs showed where the time went for Alpine's 8,942,080-byte tar. The rows
+below are individual operations within a launch, in milliseconds.
+
+| Operation | Original | ARM SHA-256 only | ARM SHA-256 and system zlib |
+| --- | ---: | ---: | ---: |
+| Host archive preparation | 55–60 | 51–53 | 24 |
+| Of which gzip decode | 42–44 | 40–44 | 14 |
+| Guest root setup | 37–39 | 13–16 | 14 |
+| Of which diff ID check | 29–30 | 4.9–5.8 | 5.5 |
+| Guest bind preparation | 0.16–0.29 | 0.19–0.28 | 0.16 |
+
+The first two columns each cover two runs. The combined column is one
+instrumented run. Device setup and volume
+attachment together took under 0.2 ms in each run. Keep the existing
+mount path. Wick's guest init now targets Apple Silicon's SHA-256
+instructions. The host uses macOS zlib with one output allocation bounded
+by the remaining image budget and 32 MiB per layer, plus one overflow
+byte. Require one complete gzip member and reject trailing data.
+Both host and guest still validate the uncompressed digest.
+
+After removing the temporary timers, five fresh ReleaseSafe VMs alternated
+primed and unprimed runs on the same M3 Pro, two CPUs, 8 GiB and Alpine
+manifest as above. The three first launches took 64, 59 and 67 ms versus
+118–121 ms before. Repeats took 17–19 ms. The two unprimed first GiB
+reads took 384 and 390 ms versus 440 and 451 ms. Primed first reads
+still took 333–353 ms. The gain comes from cheaper image preparation.
+The remaining transfer gap to Kiri is still open. All five probes saw
+both edits and the replacement and denied a read-only append.
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

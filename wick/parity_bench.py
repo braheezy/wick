@@ -88,6 +88,7 @@ class Bench:
         self.mode, self.path, self.root, self.output = mode, path, root, output
         self.external = mode == "kiri"
         self.cache_probe = False
+        self.prime = False
         self.prefix = "wp" + secrets.token_hex(5)
         self.env = dict(PATH=os.environ["PATH"], HOME=str(root),
                         DOCKER_CONFIG=str(root / "config"), DOCKER_HOST="unix://" + path)
@@ -354,6 +355,7 @@ def bind_read(bench):
     """Isolate the matrix's warm bind read from guest writes and registry timing."""
     bench.cli("pull", "-q", "alpine", timeout=300)
     source = bench.project / "f"
+
     def populate(path, prefix=b""):
         block = bytes(1024 * 1024)
         with path.open("xb") as stream:
@@ -380,6 +382,15 @@ def bind_read(bench):
         minutes, seconds = cpu.split(b":")
         return int(minutes) * 60 + float(seconds), int(rss)
 
+    if bench.prime:
+        # Initialize the same image and mount without opening the target.
+        for phase in ("initial", "repeat"):
+            start = now()
+            run("true")
+            ns = now() - start
+            bench.emit(name=f"storage.bind.launch.{phase}", status="ok", ns=ns,
+                       value=ns / 1e6, unit="ms")
+            print(phase, "empty bind launch ms", round(ns / 1e6, 3), flush=True)
     if not bench.external:
         cpu_start, rss_before = vm_usage()
     start = now()
@@ -515,7 +526,7 @@ def record_fill(bench, log):
                resident_mib=resident, host=ready[2] == b"true", guest=ready[3] == b"true")
 
 
-def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cache_probe=False):
+def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cache_probe=False, prime=False):
     if mode not in MATRIX or (mode == "serve") != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
@@ -547,6 +558,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cach
                 bench = Bench(mode, path, root, stream)
                 bench.vm_pid = vm.pid
                 bench.cache_probe = cache_probe
+                bench.prime = prime
                 result = runner(bench)
                 for ref in store.glob("ref-*"):
                     print(ref.name, ref.read_text().strip(), flush=True)
@@ -562,7 +574,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cach
                     vm.kill()
                 vm.wait()
                 log.seek(0)
-                summaries = (b"info: pull ", b"info: tree handoff read ", b"info: fill ")
+                summaries = (b"info: prepared base ", b"info: pull ", b"info: tree handoff read ", b"info: fill ", b"info: tree read_run=")
                 for line in log:
                     if line.startswith(summaries):
                         print(line.decode().strip())
@@ -576,7 +588,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["compare"]:
         sys.exit(compare(*sys.argv[2:]))
     _, engine, socket_path, output = sys.argv
-    if engine not in ("kiri", "kiri-read", "kiri-cache") or not Path(socket_path).is_socket():
+    if engine not in ("kiri", "kiri-read", "kiri-cache", "kiri-primed") or not Path(socket_path).is_socket():
         raise ValueError("expected kiri and explicit Unix socket")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
         root = Path(name)
@@ -589,8 +601,9 @@ if __name__ == "__main__":
             plugins.mkdir(parents=True)
             (plugins / "docker-buildx").symlink_to(plugin)
         bench = Bench("kiri", socket_path, root, stream)
-        if engine in ("kiri-read", "kiri-cache"):
-            bench.cache_probe = engine == "kiri-cache"
+        if engine != "kiri":
+            bench.cache_probe = engine != "kiri-read"
+            bench.prime = engine == "kiri-primed"
             if not bind_read(bench):
                 raise RuntimeError("bind visibility or access check failed")
         else:

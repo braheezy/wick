@@ -18,6 +18,13 @@ const Total = struct {
     parks: u64 = 0,
 };
 
+const Run = struct {
+    node: u64,
+    start: Time,
+    end: Time,
+    total: Total = .{},
+};
+
 submitted: Time = .zero,
 started: Time = .zero,
 finished: Time = .zero,
@@ -28,6 +35,9 @@ spin_attempts: u64 = 0,
 park_ns: u64 = 0,
 parks: u64 = 0,
 publishing: Time = .zero,
+active: bool = false,
+runs: [8]Run = undefined,
+run_count: usize = 0,
 
 fn classify(input: []const u8) Op {
     if (input.len < @sizeOf(fs.Input)) return .other;
@@ -45,9 +55,47 @@ fn classify(input: []const u8) Op {
 
 // Count staged FUSE bytes including headers, excluding virtqueue descriptors.
 pub fn record(self: *Handoff, input: []const u8, written: u32, published: Time) void {
-    const total = &self.totals[@backingInt(classify(input))];
+    const op = classify(input);
+    self.add(&self.totals[@backingInt(op)], input.len, written, published);
+    if (op == .open or op == .release) self.active = false;
+    if (op == .read and written == fs.Reply.size_max)
+        self.recordRun(input, written, published);
+    self.park_ns = 0;
+    self.parks = 0;
+}
+
+// A serial file pass starts at offset zero. Linux can submit readahead
+// out of order. Count full replies on that node until another open,
+// release or restart. Only compare runs with the expected byte count.
+fn recordRun(self: *Handoff, input: []const u8, written: u32, published: Time) void {
+    const prefix = @sizeOf(fs.Input);
+    if (input.len != prefix + @sizeOf(abi.fuse_read_in)) return;
+    const header = fs.decode(fs.Input, input[0..prefix]);
+    if (header.len != input.len or header.total_extlen != 0) return;
+    const read = fs.decode(abi.fuse_read_in, input[prefix..]);
+    if (read.size != fs.Reply.payload_max) return;
+    if (read.offset > std.math.maxInt(u64) - fs.Reply.payload_max) return;
+    if (read.offset == 0) {
+        self.active = false;
+        if (self.run_count == self.runs.len) return;
+        self.runs[self.run_count] = .{
+            .node = header.nodeid,
+            .start = self.submitted,
+            .end = published,
+        };
+        self.run_count += 1;
+        self.active = true;
+    }
+    if (!self.active) return;
+    const run = &self.runs[self.run_count - 1];
+    if (run.node != header.nodeid) return;
+    run.end = published;
+    self.add(&run.total, input.len, written, published);
+}
+
+fn add(self: *const Handoff, total: *Total, length: usize, written: u32, published: Time) void {
     total.calls +|= 1;
-    total.input_bytes +|= input.len;
+    total.input_bytes +|= length;
     total.reply_bytes +|= written;
     total.queue_ns +|= @intCast(self.submitted.durationTo(self.started).toNanoseconds());
     total.service_ns +|= @intCast(self.started.durationTo(self.finished).toNanoseconds());
@@ -55,12 +103,19 @@ pub fn record(self: *Handoff, input: []const u8, written: u32, published: Time) 
     total.publish_ns +|= @intCast(self.publishing.durationTo(published).toNanoseconds());
     total.park_ns +|= self.park_ns;
     total.parks +|= self.parks;
-    self.park_ns = 0;
-    self.parks = 0;
 }
 
 // Read only after the worker has joined.
 pub fn report(self: *const Handoff) void {
+    for (self.runs[0..self.run_count], 0..) |run, i| {
+        const t = run.total;
+        const span_ns = run.start.durationTo(run.end).toNanoseconds();
+        const gaps_ns = span_ns - t.queue_ns - t.service_ns - t.delivery_ns;
+        std.log.info("tree read_run={d} calls={d} span_ns={d} queue_ns={d} service_ns={d}" ++
+            " delivery_ns={d} publish_ns={d} gaps_ns={d}", .{
+            i, t.calls, span_ns, t.queue_ns, t.service_ns, t.delivery_ns, t.publish_ns, gaps_ns,
+        });
+    }
     std.debug.assert(self.spin_hits <= self.spin_attempts);
     std.log.info("tree handoff spin_hits={d} spin_attempts={d}", .{
         self.spin_hits, self.spin_attempts,
@@ -101,4 +156,28 @@ test "handoff times partition each submission and tolerate truncated headers" {
     try std.testing.expectEqual(2, read.parks);
     try std.testing.expectEqual(0, trace.totals[@backingInt(Op.other)].parks);
     try std.testing.expectEqual(1, trace.totals[@backingInt(Op.other)].calls);
+}
+
+test "sequential read traces bound runs and separate refills" {
+    const t = std.testing;
+    const prefix = @sizeOf(fs.Input);
+    var packet: [prefix + @sizeOf(abi.fuse_read_in)]u8 = undefined;
+    const header = fs.Input{ .opcode = abi.FUSE_READ, .nodeid = 2, .len = packet.len };
+    @memcpy(packet[0..prefix], std.mem.asBytes(&header));
+    var read = abi.fuse_read_in{ .size = fs.Reply.payload_max };
+    var trace = Handoff{};
+    const full = fs.Reply.size_max;
+    trace.record(packet[0..prefix], full, .zero);
+    try t.expectEqual(0, trace.run_count);
+    const size = fs.Reply.payload_max;
+    for ([_]u64{ 0, std.math.maxInt(u64), size * 2, size, 0 }) |offset| {
+        read.offset = offset;
+        @memcpy(packet[prefix..], std.mem.asBytes(&read));
+        trace.record(&packet, full, .zero);
+    }
+    try t.expectEqual(2, trace.run_count);
+    try t.expectEqual(3, trace.runs[0].total.calls);
+    try t.expectEqual(1, trace.runs[1].total.calls);
+    for (0..10) |_| trace.record(&packet, full, .zero);
+    try t.expectEqual(trace.runs.len, trace.run_count);
 }

@@ -525,10 +525,12 @@ def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
-    if program and len(options) == 3 and options[0] in ("--bind-read", "--bind-cache"):
+    if program and len(options) == 3 and options[0] in (
+            "--bind-read", "--bind-cache", "--bind-primed"):
         import parity_bench
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
-                                 runner=parity_bench.bind_read, cache_probe=options[0] == "--bind-cache")
+                                 runner=parity_bench.bind_read, cache_probe=options[0] != "--bind-read",
+                                 prime=options[0] == "--bind-primed")
     if program and len(options) in (3, 4) and options[0] == "--lifecycle":
         import lifecycle_bench
         return lifecycle_bench.run(probe, staging, image, *options[1:])

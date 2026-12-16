@@ -84,13 +84,10 @@ pub const Builder = struct {
     }
 
     pub fn append(self: *Builder, compressed: Str, expected: Str) !void {
-        var input = Io.Reader.fixed(compressed);
-        var window: [std.compress.flate.max_window_len]u8 = undefined;
-        var gzip = std.compress.flate.Decompress.init(&input, .gzip, &window);
         const allocator = std.heap.page_allocator;
-        const tar = try gzip.reader.allocRemaining(allocator, .limited(@min(self.remaining, tar_max) + 1));
-        defer allocator.free(tar);
-        if (tar.len > self.remaining or tar.len > tar_max) return error.LayerTooLarge;
+        const buffer = try allocator.alloc(u8, @min(self.remaining, tar_max) + 1);
+        defer allocator.free(buffer);
+        const tar = try inflateLayer(compressed, buffer);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(tar, &digest, .{});
         if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected)) return error.DiffMismatch;
@@ -98,3 +95,26 @@ pub const Builder = struct {
         try self.record(tar);
     }
 };
+
+// macOS SDK zlib 1.2.12, inflateInit2 and inflate. Require a single gzip
+// member with a valid trailer. An extra byte detects oversized output.
+fn inflateLayer(compressed: Str, buffer: []u8) !Str {
+    const z = @import("zlib");
+    std.debug.assert(buffer.len > 0 and buffer.len <= tar_max + 1);
+    if (compressed.len > std.math.maxInt(c_uint)) return error.LayerTooLarge;
+    var stream: z.z_stream = .{};
+    const gzip_window_bits = 15 + 16;
+    const status = z.inflateInit2_(&stream, gzip_window_bits, z.ZLIB_VERSION, @sizeOf(z.z_stream));
+    if (status == z.Z_MEM_ERROR) return error.OutOfMemory;
+    if (status != z.Z_OK) return error.InflateInitFailed;
+    defer std.debug.assert(z.inflateEnd(&stream) == z.Z_OK);
+    stream.next_in = @constCast(compressed.ptr);
+    stream.avail_in = @intCast(compressed.len);
+    stream.next_out = buffer.ptr;
+    stream.avail_out = @intCast(buffer.len);
+    const result = z.inflate(&stream, z.Z_FINISH);
+    if (result == z.Z_MEM_ERROR) return error.OutOfMemory;
+    if (stream.avail_out == 0) return error.LayerTooLarge;
+    if (result != z.Z_STREAM_END or stream.avail_in != 0) return error.InvalidGzip;
+    return buffer[0 .. buffer.len - stream.avail_out];
+}
