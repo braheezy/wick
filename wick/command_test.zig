@@ -5,6 +5,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "bind-prime")) return;
+    if (std.mem.eql(u8, arg, "bind-read")) return transfer(io, false);
+    if (std.mem.eql(u8, arg, "bind-sendfile")) return transfer(io, true);
     if (std.mem.eql(u8, arg, "verify-edit")) {
         const count = try std.fmt.parseInt(u8, args.next() orelse return error.NoCount, 10);
         const version = try std.fmt.parseInt(u8, args.next() orelse return error.NoVersion, 10);
@@ -140,6 +143,52 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     try std.Io.File.stdout().writeStreamingAll(io, arg);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");
+}
+
+// Linux v6.12 fs/read_write.c do_sendfile and drivers/char/mem.c
+// splice_write_null. Both paths consume a GiB in 1 MiB requests. Only
+// read(2) needs to copy the contents into the process's address space.
+fn transfer(io: std.Io, send: bool) !void {
+    const linux = std.os.linux;
+    const source = try std.Io.Dir.cwd().openFile(io, "/d/f", .{});
+    defer source.close(io);
+    const sink = try std.Io.Dir.cwd().openFile(io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    const chunk = 1024 * 1024;
+    const buffer = try std.heap.page_allocator.alloc(u8, chunk);
+    defer std.heap.page_allocator.free(buffer);
+    @memset(buffer, 0);
+    if ((try source.stat(io)).size != 1024 * chunk) return error.UnexpectedSize;
+    // Time both readbacks on the same descriptor. A later process could
+    // change page residency or invalidate the cached inode on reopen.
+    var elapsed_us: [3]u64 = undefined;
+    for (&elapsed_us, 0..) |*elapsed, pass| {
+        if (linux.lseek(source.handle, 0, linux.SEEK.SET) != 0) return error.Rewind;
+        const start = std.Io.Clock.awake.now(io);
+        for (0..1024) |_| {
+            const n = if (send and pass == 0)
+                linux.sendfile(sink.handle, source.handle, null, chunk)
+            else
+                linux.read(source.handle, buffer.ptr, chunk);
+            if (n != chunk) return error.IncompleteTransfer;
+        }
+        elapsed.* = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toMicroseconds());
+    }
+    // Check every cached byte after timing. Byte counts alone cannot catch
+    // misdirected writes or accidental publication of stale staging data.
+    const expected = try std.heap.page_allocator.alloc(u8, chunk);
+    defer std.heap.page_allocator.free(expected);
+    std.crypto.hash.sha3.Shake256.hash("wick", expected, .{});
+    if (linux.lseek(source.handle, 0, linux.SEEK.SET) != 0) return error.Rewind;
+    for (0..1024) |_| {
+        if (linux.read(source.handle, buffer.ptr, chunk) != chunk) return error.IncompleteTransfer;
+        if (!std.mem.eql(u8, expected, buffer)) return error.BadData;
+    }
+    var line: [24]u8 = undefined;
+    const result = try std.fmt.bufPrint(&line, "{d} {d} {d}\n", .{
+        elapsed_us[0], elapsed_us[1], elapsed_us[2],
+    });
+    try std.Io.File.stdout().writeStreamingAll(io, result);
 }
 
 // Time each open, non-truncating one-byte write and close in the guest.

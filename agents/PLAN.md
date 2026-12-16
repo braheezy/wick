@@ -111,8 +111,13 @@ startup time and memory. [First launch and first transfer](BENCHMARKS.md#first-l
 found about 100 ms of first-command overhead even without reading the
 file. [Faster image preparation](BENCHMARKS.md#cold-image-preparation)
 cut first launch to 59–67 ms with system zlib and guest ARM SHA-256.
-Bind setup was under half a millisecond. Investigate the remaining
-primed first-read gap to Kiri, check CPU cost under contention
+Bind setup was under half a millisecond. The [first transfer breakdown](BENCHMARKS.md#first-transfer-breakdown)
+points to reply publication and time inside HVF between reads. The
+[guest copy control](BENCHMARKS.md#guest-copy-control) saved 62 ms per
+GiB with sendfile to /dev/null. [Direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
+improved ordinary first reads in the read-only probe. Keep staging as
+the default until slow storage, concurrent exits and the variable cost
+of cached rereads are understood. Check CPU cost under contention
 and profile exec start with one versus two CPUs at fixed RAM.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.

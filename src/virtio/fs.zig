@@ -43,6 +43,7 @@ pub const Device = struct {
     backend: ?Backend = null,
 
     pub const Backend = struct {
+        place_reads: bool = false,
         context: *anyopaque,
         buffered_reads: bool = false,
         plus: bool = false,
@@ -116,7 +117,7 @@ pub const Device = struct {
         return written;
     }
 
-    /// Uses worker-owned input and writes directly into the staged reply.
+    /// Input and headers are staged. A backend may place READ data into the supplied vectors.
     pub fn process(self: *Device, index: u8, input: []const u8, capacity: usize, reply: *Reply) u32 {
         const length = input.len;
         if (length < @sizeOf(Input)) return 0;
@@ -241,9 +242,13 @@ fn attributes(node: u64) abi.fuse_attr {
 }
 
 pub const Reply = struct {
+    pub const header_size = @sizeOf(Output);
     pub const payload_max = read_pages * 4096;
     pub const directory_max = 128 * 1024;
     pub const size_max = @sizeOf(Output) + payload_max;
+    // Snapshot of write-only destinations. Never read guest data through these.
+    vectors: []const std.posix.iovec = &.{},
+    placed: bool = false,
     bytes: [size_max]u8 = undefined,
 
     len: u32 = @sizeOf(Output),

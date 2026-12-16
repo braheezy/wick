@@ -156,6 +156,7 @@ const ReadCache = struct {
     kept: u64 = 0,
     fills: u64 = 0,
     changes: u64 = 0,
+    placed_bytes: u64 = 0,
 
     fn drain(self: *ReadCache) bool {
         var events: [max_fds]c.Kevent = undefined;
@@ -214,8 +215,9 @@ pub fn enableCacheProbe(self: *Export) !void {
 
 pub fn reportVisibility(self: *const Export) void {
     if (self.cache) |cache| {
-        std.log.info("project cache fills={d} kept={d} changes={d}", .{
-            cache.fills, cache.kept, cache.changes,
+        std.log.info("project placed_bytes={d}", .{cache.placed_bytes});
+        std.log.info("project cache fills={d} kept={d} changes={d} read_bytes={d}", .{
+            cache.fills, cache.kept, cache.changes, self.read_bytes,
         });
     }
     const ops = self.counts;
@@ -644,9 +646,19 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                 }
             }
             const started = self.begin();
-            const n = c.pread(node.fd, reply.payload().ptr, size, @intCast(read.offset));
+            // macOS 27.2 SDK sys/uio.h preadv(2). Never expose live exports
+            // or image staging files to the vectored placement probe.
+            const vector = self.cache != null and reply.vectors.len != 0 and size == Reply.payload_max;
+            const n = if (vector)
+                c.preadv(node.fd, reply.vectors.ptr, @intCast(reply.vectors.len), @intCast(read.offset))
+            else
+                c.pread(node.fd, reply.payload().ptr, size, @intCast(read.offset));
             self.end(.read, started);
             if (n < 0) return reply.fail(.IO);
+            if (vector) {
+                reply.placed = true;
+                self.cache.?.placed_bytes +|= @intCast(n);
+            }
             self.read_bytes +|= @intCast(n);
             reply.len += @intCast(n);
         },
@@ -2007,4 +2019,58 @@ test "project mutations require a live grant, complete input and a writer handle
     reset(&root);
     try t.expect(tree.find(id) == null);
     try t.expectEqual(max_fds, tree.free_fds.count());
+}
+
+test "project placement preserves vector order, short EOF and access checks" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var root = Export{};
+    try root.open(path);
+    defer root.deinit();
+    var tree = Export{};
+    try tree.adoptProject(try pin(path));
+    root.project = &tree;
+    try tree.enableCacheProbe();
+    tree.access.store(1, .release);
+    const data = try t.allocator.alloc(u8, Reply.payload_max);
+    defer t.allocator.free(data);
+    for (data, 0..) |*byte, i| byte.* = @intCast(i % 251);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = data });
+    const id = try root.testLookup(project_id, "file");
+    const reply = try t.allocator.create(Reply);
+    defer t.allocator.destroy(reply);
+    reply.* = .{};
+    request(&root, .{ .nodeid = id, .opcode = abi.FUSE_OPEN }, std.mem.asBytes(&abi.fuse_open_in{}), reply);
+    try t.expectEqual(0, reply.status);
+
+    const bytes = try t.allocator.alloc(u8, data.len);
+    defer t.allocator.free(bytes);
+    const half = data.len / 2;
+    const vectors = [_]std.posix.iovec{
+        .{ .base = bytes[half..].ptr, .len = half },
+        .{ .base = bytes.ptr, .len = half },
+    };
+    const header = fs.Input{ .nodeid = id, .opcode = abi.FUSE_READ };
+    var input = abi.fuse_read_in{ .fh = id, .size = Reply.payload_max };
+    for ([_]usize{ 0, 7, data.len }) |offset| {
+        @memset(bytes, 0xff);
+        input.offset = offset;
+        reply.* = .{ .vectors = &vectors };
+        request(&root, header, std.mem.asBytes(&input), reply);
+        try t.expect(reply.placed);
+        try t.expectEqual(Reply.header_size + data.len - offset, reply.len);
+        for (0..data.len) |i| {
+            const expected = if (i + offset < data.len) data[i + offset] else 0xff;
+            if (bytes[(i + half) % data.len] != expected) return error.WrongPayload;
+        }
+    }
+    tree.access.store(0, .release);
+    input.offset = 0;
+    reply.* = .{ .vectors = &vectors };
+    request(&root, header, std.mem.asBytes(&input), reply);
+    try t.expect(reply.status < 0 and !reply.placed);
+    try t.expect(std.mem.allEqual(u8, bytes, 0xff));
 }

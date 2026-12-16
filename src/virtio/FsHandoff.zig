@@ -18,11 +18,18 @@ const Total = struct {
     parks: u64 = 0,
 };
 
+const Gap = struct {
+    exits: u64 = 0,
+    run_ns: u64 = 0,
+    park_ns: u64 = 0,
+};
+
 const Run = struct {
     node: u64,
     start: Time,
     end: Time,
     total: Total = .{},
+    gap: Gap = .{},
 };
 
 submitted: Time = .zero,
@@ -38,6 +45,16 @@ publishing: Time = .zero,
 active: bool = false,
 runs: [8]Run = undefined,
 run_count: usize = 0,
+pending_gap: Gap = .{},
+
+// Owner only, while the FS worker has no request. Commit these intervals
+// only when another full read continues this pass, excluding the idle tail.
+pub fn recordGap(self: *Handoff, start: Time, exited: Time, parked: Time) void {
+    std.debug.assert(self.active);
+    self.pending_gap.exits +|= 1;
+    self.pending_gap.run_ns +|= @intCast(start.durationTo(exited).toNanoseconds());
+    self.pending_gap.park_ns +|= @intCast(exited.durationTo(parked).toNanoseconds());
+}
 
 fn classify(input: []const u8) Op {
     if (input.len < @sizeOf(fs.Input)) return .other;
@@ -77,6 +94,7 @@ fn recordRun(self: *Handoff, input: []const u8, written: u32, published: Time) v
     if (read.offset > std.math.maxInt(u64) - fs.Reply.payload_max) return;
     if (read.offset == 0) {
         self.active = false;
+        self.pending_gap = .{};
         if (self.run_count == self.runs.len) return;
         self.runs[self.run_count] = .{
             .node = header.nodeid,
@@ -89,6 +107,10 @@ fn recordRun(self: *Handoff, input: []const u8, written: u32, published: Time) v
     if (!self.active) return;
     const run = &self.runs[self.run_count - 1];
     if (run.node != header.nodeid) return;
+    run.gap.exits +|= self.pending_gap.exits;
+    run.gap.run_ns +|= self.pending_gap.run_ns;
+    run.gap.park_ns +|= self.pending_gap.park_ns;
+    self.pending_gap = .{};
     run.end = published;
     self.add(&run.total, input.len, written, published);
 }
@@ -112,8 +134,10 @@ pub fn report(self: *const Handoff) void {
         const span_ns = run.start.durationTo(run.end).toNanoseconds();
         const gaps_ns = span_ns - t.queue_ns - t.service_ns - t.delivery_ns;
         std.log.info("tree read_run={d} calls={d} span_ns={d} queue_ns={d} service_ns={d}" ++
-            " delivery_ns={d} publish_ns={d} gaps_ns={d}", .{
-            i, t.calls, span_ns, t.queue_ns, t.service_ns, t.delivery_ns, t.publish_ns, gaps_ns,
+            " delivery_ns={d} publish_ns={d} gaps_ns={d}" ++
+            " gap_exits={d} gap_run_ns={d} gap_park_ns={d}", .{
+            i,             t.calls,        span_ns,         t.queue_ns, t.service_ns, t.delivery_ns, t.publish_ns, gaps_ns,
+            run.gap.exits, run.gap.run_ns, run.gap.park_ns,
         });
     }
     std.debug.assert(self.spin_hits <= self.spin_attempts);
@@ -174,9 +198,16 @@ test "sequential read traces bound runs and separate refills" {
         read.offset = offset;
         @memcpy(packet[prefix..], std.mem.asBytes(&read));
         trace.record(&packet, full, .zero);
+        trace.recordGap(.{ .nanoseconds = 1 }, .{ .nanoseconds = 4 }, .{ .nanoseconds = 6 });
     }
     try t.expectEqual(2, trace.run_count);
     try t.expectEqual(3, trace.runs[0].total.calls);
+    // The malformed offset does not end a run. Exclude the interval
+    // preceding the next offset-zero request and the final idle tail.
+    try t.expectEqual(3, trace.runs[0].gap.exits);
+    try t.expectEqual(9, trace.runs[0].gap.run_ns);
+    try t.expectEqual(6, trace.runs[0].gap.park_ns);
+    try t.expectEqual(0, trace.runs[1].gap.exits);
     try t.expectEqual(1, trace.runs[1].total.calls);
     for (0..10) |_| trace.record(&packet, full, .zero);
     try t.expectEqual(trace.runs.len, trace.run_count);

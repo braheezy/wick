@@ -561,6 +561,36 @@ Compare against Virtualization.framework-based implementations and libkrun/krunk
 
 Kiri reports a 112 ms median from VM creation to agent readiness. Reproduce the comparable path on the reference Mac and time VM setup, kernel boot, and agent startup separately. [Kiri benchmark breakdown](https://docs.runkiri.com/benchmarks/)
 
+### Direct placement probe
+
+The [read-only benchmark](BENCHMARKS.md#direct-placement-into-guest-pages)
+opts into host writes directly to guest READ payload pages. It assumes
+stable contents while open. Live binds and ordinary device users keep
+staging. The request, response header and used-ring update always stay
+under owner control.
+
+1. While CPUs are parked, the owner validates the split chain, copies
+   the request and snapshots up to 128 writable 4 KiB pages. Require
+   an independent header, distinct aligned pages and an exact full
+   payload. Other layouts follow normal staging. The duplicate check
+   costs at most 8,128 page-address comparisons per full read.
+2. Defer submission until the last host access to guest RAM before
+   reentry. The worker checks access and file handle as usual. Its
+   only guest memory operation is a write through the fixed iovec
+   snapshot. The guest can change its memory but cannot redirect the
+   destination after validation. The worker never interprets payload
+   bytes or rereads descriptors. Keep the mapping alive through join.
+3. The owner parks peers and waits for placement completion before
+   returning any exit, including failures. Only then can host device
+   processing resume. Publish the staged header and actual used length,
+   including short reads. Reset or shutdown before reentry drains via
+   staging. Shutdown after submission waits before releasing the queue.
+
+This replaces one payload copy with a fixed vector array per worker
+and one vectored host call. It adds no per-request allocation or extra
+worker thread. A slow host read can delay unrelated exits and shutdown.
+Measure that stall before expanding the probe to other workloads.
+
 ## 12. Correctness and security
 
 Guest-controlled memory and device requests must be treated as untrusted.

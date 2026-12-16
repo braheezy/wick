@@ -525,12 +525,22 @@ def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
+    if program and len(options) == 4 and options[0] == "--bind-copy":
+        import parity_bench
+        method = options[1]
+        if method not in ("read", "sendfile", "vector"):
+            raise ValueError("expected read, sendfile or vector")
+        return parity_bench.wick(probe, staging, image, "serve", *options[2:],
+                                 runner=lambda bench: parity_bench.bind_copy(bench, program, method),
+                                 cache_probe=True, after_shutdown=parity_bench.record_copy,
+                                 place_reads=method == "vector")
     if program and len(options) == 3 and options[0] in (
-            "--bind-read", "--bind-cache", "--bind-primed"):
+            "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector"):
         import parity_bench
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
                                  runner=parity_bench.bind_read, cache_probe=options[0] != "--bind-read",
-                                 prime=options[0] == "--bind-primed")
+                                 prime=options[0] in ("--bind-primed", "--bind-vector"),
+                                 place_reads=options[0] == "--bind-vector")
     if program and len(options) in (3, 4) and options[0] == "--lifecycle":
         import lifecycle_bench
         return lifecycle_bench.run(probe, staging, image, *options[1:])

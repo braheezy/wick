@@ -338,22 +338,31 @@ pub fn next(self: *Vm) !Exit {
             return self.dispatch(cpu, trap);
         }
     }
+    const worker = self.fs;
+    const trace = if (worker) |fs| fs.handoff else null;
+    const gap = trace != null and trace.?.active and !worker.?.busy;
+    const placing = if (worker) |fs| fs.beginPlacement() else false;
     for (others) |*cpu| if (cpu.online) cpu.releaseCpu();
+    const start_run = if (gap) std.Io.Clock.awake.now(worker.?.io) else undefined;
     const primary = vcpu.runCpu(self.cpu.?, self.info);
     // No guest can mutate a descriptor or payload while the host validates
     // it. Kick every peer before waiting for any one of them.
-    const worker = self.fs;
-    const measure = others.len > 0 and worker != null and worker.?.busy and
-        worker.?.handoff != null;
+    const measure = gap or (others.len > 0 and trace != null and worker.?.busy);
     const start_park = if (measure) std.Io.Clock.awake.now(worker.?.io) else undefined;
     for (others) |*cpu| if (cpu.online) cpu.park();
     for (others) |*cpu| if (cpu.online) cpu.wait();
     if (measure) {
-        const trace = worker.?.handoff.?;
         const end = std.Io.Clock.awake.now(worker.?.io);
-        trace.park_ns +|= @intCast(start_park.durationTo(end).toNanoseconds());
-        trace.parks +|= 1;
+        if (gap) {
+            trace.?.recordGap(start_run, start_park, if (others.len == 0) start_park else end);
+        } else {
+            trace.?.park_ns +|= @intCast(start_park.durationTo(end).toNanoseconds());
+            trace.?.parks +|= 1;
+        }
     }
+    // No MMIO handling, owner access to guest RAM, or early exit until
+    // both the guest and any write-only host transfer have stopped.
+    if (placing) worker.?.endPlacement();
     for (others) |*cpu| if (cpu.failure) |err| return err;
     return self.dispatch(null, try primary);
 }

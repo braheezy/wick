@@ -525,6 +525,175 @@ still took 333–353 ms. The gain comes from cheaper image preparation.
 The remaining transfer gap to Kiri is still open. All five probes saw
 both edits and the replacement and denied a read-only append.
 
+## First transfer breakdown
+
+Run the [primed control](#first-launch-and-first-transfer) with
+`-Dtree-handoff=true`. Compare `tree read_run=0` (first fill) with
+`read_run=1` (post-edit refill) and `read_run=2` (second file).
+The following fields cover intervals between full reads while the
+filesystem worker is idle. The final idle interval is excluded.
+
+- `gap_exits` counts returns from the primary vCPU's HVF run call.
+- `gap_run_ns` measures elapsed time in that call, including guest work,
+  waits, scheduling and hypervisor activity. It is not a CPU time or
+  page fault counter.
+- `gap_park_ns` measures kicking and waiting for secondary CPUs after
+  those calls. The remainder of `gaps_ns` includes host dispatch and
+  submission. The existing `park_ns` covers outstanding requests instead.
+
+M3 Pro, same Alpine fixture, two vCPUs, sparse 8 GiB, ReleaseSafe.
+Two fresh VMs per trial. Times are milliseconds from the first submitted
+read through the last published reply for 1 GiB, excluding CLI startup.
+
+| Trial | Full replies | First transfer ms |
+| --- | ---: | ---: |
+| Current 256 descriptors, 512 KiB reads | 2,048 | 309 / 312 |
+| 512 descriptors | 2,048 | 304 / 319 |
+| 512 descriptors, 1 MiB reads and readahead | 1,024 | 319 / 292 |
+| 512 descriptors, 512 KiB reads, 2 MiB readahead | 2,048 | 304 / 337 |
+| Worker reads one block ahead into a spare reply | 2,048 | 366 / 358 |
+| Secondary polls for its next command up to 512 times | 2,048 | 315 / 317 |
+| One vCPU control with `-Dwick-single-cpu=true` | 2,048 | 259 / 266 |
+
+Keep the current transport. The alternative queue, read sizes, polling
+and speculative worker were temporary experiments. The spare reply
+matched 6,129 and 6,141 requests across three GiB per VM but shifted
+work outside the service timer. Gaps grew to 205–219 ms. Reducing
+service time alone did not shorten the transfer.
+
+With the current transport, first-fill service took 81 ms and publication
+took 96–97 ms. Of the 113–115 ms between requests, the primary spent
+97–98 ms inside HVF across 6,141–6,171 exits and 9–12 ms parking peers.
+The refill spent 29–30 ms inside HVF across 6,492–6,592 exits. The
+second file returned to 94–99 ms. Exit count alone explains little of
+the difference. The one-vCPU control also changed guest scheduling.
+
+Repeat with `-Dwick-fill=sparse`, `host` and `both` as in the
+[first-touch controls](#first-touch-controls), keeping `--bind-primed`
+and tracing enabled. These smaller VMs have 2 GiB of RAM. Each pair
+reports the same two launches in order, rounded to milliseconds.
+
+| Preparation | Ready | First transfer | Publication | HVF between requests |
+| --- | ---: | ---: | ---: | ---: |
+| Sparse | 477 / 251 | 311 / 327 | 99 / 102 | 98 / 102 |
+| Host | 469 / 448 | 241 / 237 | 35 / 36 | 103 / 103 |
+| Host and guest | 953 / 790 | 268 / 186 | 74 / 44 | 74 / 33 |
+
+Host preparation consistently improved publication while leaving time in
+HVF high. Adding guest touches reduced that interval unevenly and cost
+more at startup. Linux chooses the pages it reuses. Keep sparse startup.
+To separate the cost of accessing newly filled pages from servicing the
+queue, compare a guest page-cache fill without copying data to userspace
+against ordinary reads, verifying equal FUSE byte counts before comparison.
+
+## Guest copy control
+
+Use the parity setup, with a fresh output path and disposable VM for each
+sample. The offline `wick-test` image contains the [ARM64 probe](../wick/command_test.zig).
+The first two launches prime the image and read-only bind without opening
+the test file. Each VM gets a synced GiB made of 1,024 repetitions of the
+same deterministic, nonzero 1 MiB block.
+
+```sh
+for method in read sendfile; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel/Image \
+    --bind-copy "$method" "$work/copy-$method.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
+The guest times three passes on one descriptor, rewinding outside the
+timer. First use either 1,024 one-MiB reads into a reusable buffer or
+`sendfile` to `/dev/null`. Both later passes use ordinary reads. Require
+full syscall results and exactly 1,073,741,824 project bytes served across
+the entire run before emitting samples. An untimed fourth pass now checks
+every byte against the independently generated block. The timer excludes startup,
+file creation, opening and shutdown. This is a diagnostic for the guest's
+consumer path. It cannot replace the Docker CLI benchmark.
+
+With `-Dtree-handoff=true`, three VMs per method reported 2,048 project
+reads for `read` and 2,050 for `sendfile`. The latter included partial
+replies, so compare total project bytes instead of requiring a
+full-size `read_run`. Across both methods the aggregate READ service time
+was 80–83 ms and publication took 92–104 ms, including small staging reads.
+The first guest pass took 309–316 ms with `read` and 245–254 ms with
+`sendfile`. Both paths still stage host replies and copy them into RAM.
+
+Tracing off, M3 Pro, two CPUs and 8 GiB sparse RAM, ReleaseSafe. Three
+fresh VMs per method in S/R/R/S/S/R order. Milliseconds, medians by
+column. Total is the median of each VM's three-pass sum.
+
+| First operation | First GiB | Readback | Third pass | Total |
+| --- | ---: | ---: | ---: | ---: |
+| read | 313 | 205 | 61 | 580 |
+| sendfile to /dev/null | 251 | 181 | 52 | 487 |
+
+Skipping userspace delivery saved about 62 ms on the first pass. The
+syscalls also change readahead and scheduling, so this does not isolate
+the cost of memcpy. The first cached read was slow in both groups even
+without a second GiB of filesystem traffic. Investigate guest access to
+resident pages and host memory pressure separately. For applications
+that require the bytes in userspace, target the earlier copy from host
+staging to guest pages. Any direct-placement trial must preserve guest
+memory validation, CPU exclusion, reset and shutdown ordering.
+
+## Direct placement into guest pages
+
+Use the same read-only project and parity setup. The offline `vector`
+control uses ordinary guest reads. The Alpine `--bind-vector` control
+includes the same two empty launches and visibility checks as
+`--bind-primed`. Use fresh output paths.
+
+```sh
+for method in read vector; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel/Image \
+    --bind-copy "$method" "$work/place-$method.jsonl" "$work/seed.ext4" || exit 1
+done
+for method in primed vector; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel/Image \
+    "--bind-$method" "$work/alpine-$method.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
+The [worker](../src/virtio/FsWorker.zig) snapshots a full 512 KiB READ
+while all CPUs are parked. The [export](../src/hvf/Export.zig) uses macOS
+`preadv` to place file contents into 128 validated guest pages.
+The 16-byte FUSE reply header still uses staging. See the
+[ownership rules](NOTES.md#direct-placement-probe). Keep this opt-in
+while evaluating long host stalls and concurrent work.
+
+M3 Pro, ReleaseSafe, two CPUs, sparse 8 GiB per fresh VM. Temporary
+synchronous controls with tracing took 355–398 ms staged and 329–381 ms
+vectored per first GiB. Running the vectored read concurrently with guest
+execution took 237–270 ms. The synchronous controls were removed.
+
+Tracing off, offline V/R/R/V/V/R order, three samples per path before
+adding the untimed verification pass. Column medians in milliseconds,
+including the median of each run's three-pass sum. The vector probe
+requires exactly one GiB of direct placement and the baseline requires zero.
+
+| Host path | First GiB | Readback | Third pass | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Staged | 322 | 195 | 51 | 568 |
+| Vectored | 258 | 228 | 99 | 585 |
+
+The first pass improved by 20%. Cached reads varied enough to erase the
+gain across these short runs. Neither later pass needed more FUSE reads.
+Measure residency and scheduling before attributing that variance to I/O.
+
+Alpine Docker CLI runs, tracing off, staged/vector/vector/staged order.
+Rates in MiB/s. Each warm figure is the median of five reads.
+
+| Path | First GiB | Warm | Post-edit | Second file | CPU seconds per 13 GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Staged | 2,941 | 20,802 | 4,617 | 2,941 | 1.05 |
+| Vectored | 3,870 | 20,098 | 4,789 | 3,746 | 1.05 |
+| Vectored | 3,710 | 20,401 | 4,400 | 3,391 | 1.16 |
+| Staged | 3,012 | 20,111 | 4,266 | 3,081 | 1.09 |
+
+Both vector runs placed exactly three GiB directly. All four saw both
+edits and replacement and denied append. The first GiB still trails
+the earlier primed Kiri samples of 4,717–4,878 MiB/s.
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

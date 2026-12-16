@@ -1,10 +1,13 @@
-// The vCPU owns both rings. The worker borrows only the two fixed staging buffers
-// and the backend between submitted and finished. Shutdown joins before VM teardown.
+// The vCPU owns both rings. The worker borrows staged input, reply and
+// backend between submitted and finished. Optional write-only payload
+// vectors are lent only inside Vm.next. Shutdown joins before VM teardown.
 const Worker = @This();
 const std = @import("std");
 const fs = @import("fs.zig");
 const split = @import("split_queue.zig");
 const mmio = @import("mmio.zig");
+const page_bytes = 4096;
+const vector_max = @divExact(fs.Reply.payload_max, page_bytes);
 
 pub const Handoff = @import("FsHandoff.zig");
 handoff: ?*Handoff = null,
@@ -24,6 +27,8 @@ guest: [split.size_max]split.Buffer = undefined,
 count: usize = 0,
 input: [fs.input_max]u8 = undefined,
 reply: fs.Reply = .{},
+vectors: [vector_max]std.posix.iovec = undefined,
+deferred: bool = false,
 resetting: bool = false,
 length: usize = 0,
 capacity: usize = 0,
@@ -112,9 +117,30 @@ pub fn shutdown(self: *Worker) !void {
     try self.drain();
 }
 
+// Start a write-only transfer only after the owner's last guest access.
+// The snapshot lives through finished, even if the guest changes the ring.
+pub fn beginPlacement(self: *Worker) bool {
+    if (!self.deferred) return false;
+    std.debug.assert(self.busy and !self.finished.isSet());
+    self.deferred = false;
+    self.submitted.set(self.io);
+    return true;
+}
+
+pub fn endPlacement(self: *Worker) void {
+    self.finished.waitUncancelable(self.io);
+    self.reply.vectors = &.{};
+}
+
 fn drain(self: *Worker) !void {
     if (!self.busy) return;
-    self.finished.waitUncancelable(self.io);
+    // Reset or shutdown before guest reentry can use the ordinary path.
+    if (self.deferred) {
+        self.deferred = false;
+        self.reply.vectors = &.{};
+        self.submitted.set(self.io);
+    }
+    self.endPlacement();
     try self.publish();
 }
 
@@ -167,23 +193,74 @@ fn submit(self: *Worker) !void {
         self.busy = true;
         self.submissions +|= 1;
         if (self.handoff) |trace| trace.submitted = std.Io.Clock.awake.now(self.io);
+        self.deferred = self.preparePlacement(chain);
+        if (self.deferred) return;
         self.submitted.set(self.io);
         return;
     }
 }
 
+// Validate and snapshot the complete list before guest reentry. The
+// backend still checks access, file identity, handle and offset.
+fn preparePlacement(self: *Worker, chain: []const split.Buffer) bool {
+    const backend = self.device.backend orelse return false;
+    if (!backend.place_reads or !backend.buffered_reads) return false;
+    const prefix = @sizeOf(fs.Input);
+    if (self.index != 1 or self.length != prefix + @sizeOf(fs.abi.fuse_read_in)) return false;
+    const header = fs.decode(fs.Input, self.input[0..prefix]);
+    if (header.opcode != fs.abi.FUSE_READ or header.len != self.length or header.total_extlen != 0)
+        return false;
+    const read = fs.decode(fs.abi.fuse_read_in, self.input[prefix..self.length]);
+    if (read.size != fs.Reply.payload_max) return false;
+    const count = readVectors(chain, &self.vectors) orelse return false;
+    self.reply.vectors = self.vectors[0..count];
+    return true;
+}
+
+// Queue.take already validated every region and descriptor direction.
+// Require a separate FUSE header and an exact full payload, never spare
+// guest capacity. All other layouts retain ordinary staged publication.
+fn readVectors(chain: []const split.Buffer, vectors: []std.posix.iovec) ?usize {
+    var header: ?usize = null;
+    var remaining: usize = fs.Reply.payload_max;
+    var count: usize = 0;
+    for (chain) |buffer| {
+        if (!buffer.writable) continue;
+        if (header == null) {
+            if (buffer.bytes.len != fs.Reply.header_size) return null;
+            header = @intFromPtr(buffer.bytes.ptr);
+            continue;
+        }
+        const bytes = buffer.bytes;
+        const address = @intFromPtr(bytes.ptr);
+        if (bytes.len != page_bytes or address % page_bytes != 0) return null;
+        if (bytes.len > remaining or count == vectors.len) return null;
+        if (address < header.? + fs.Reply.header_size and header.? < address + bytes.len)
+            return null;
+        for (vectors[0..count]) |previous| {
+            if (previous.base == bytes.ptr) return null;
+        }
+        vectors[count] = .{ .base = bytes.ptr, .len = bytes.len };
+        count += 1;
+        remaining -= bytes.len;
+    }
+    return if (remaining == 0) count else null;
+}
+
 fn publish(self: *Worker) !void {
     std.debug.assert(self.finished.isSet());
     if (self.handoff) |trace| trace.publishing = std.Io.Clock.awake.now(self.io);
+    const staged = if (self.reply.placed) fs.Reply.header_size else self.written;
+    self.reply.placed = false;
     var offset: usize = 0;
     for (self.guest[0..self.count]) |buffer| {
         if (!buffer.writable) continue;
-        const size = @min(buffer.bytes.len, self.written - offset);
+        const size = @min(buffer.bytes.len, staged - offset);
         @memcpy(buffer.bytes[0..size], self.reply.bytes[offset..][0..size]);
         offset += size;
-        if (offset == self.written) break;
+        if (offset == staged) break;
     }
-    std.debug.assert(offset == self.written);
+    std.debug.assert(offset == staged);
     self.read_bytes = self.device.read_bytes;
     self.busy = false;
     self.finished.reset();
@@ -279,4 +356,110 @@ test "lookup polling expires after a bounded run and rejects truncated headers" 
     header.total_extlen = 0;
     header.opcode = fs.abi.FUSE_READ;
     try std.testing.expect(!burst.active(input));
+}
+
+test "placement rejects short, aliased and misaligned destinations" {
+    const t = std.testing;
+    const ram = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), fs.Reply.payload_max + 4096);
+    defer t.allocator.free(ram);
+    const pages = fs.Reply.payload_max / 4096;
+    var chain: [pages + 1]split.Buffer = undefined;
+    chain[0] = .{ .bytes = ram[0..16], .writable = true };
+    for (chain[1..], 1..) |*page, i| {
+        page.* = .{ .bytes = ram[i * 4096 ..][0..4096], .writable = true };
+    }
+    var vectors: [pages]std.posix.iovec = undefined;
+    try t.expectEqual(pages, readVectors(&chain, &vectors).?);
+    try t.expect(readVectors(chain[0..pages], &vectors) == null);
+    try t.expect(readVectors(&chain, vectors[0 .. pages - 1]) == null);
+    chain[1].bytes = chain[2].bytes;
+    try t.expect(readVectors(&chain, &vectors) == null);
+    chain[1].bytes = ram[1..4097];
+    try t.expect(readVectors(&chain, &vectors) == null);
+    chain[1].bytes = ram[0..4096];
+    try t.expect(readVectors(&chain, &vectors) == null);
+}
+
+test "placement snapshots descriptors, publishes only the header and drains before reset" {
+    const t = std.testing;
+    const Hooks = struct {
+        fn wake(_: u64) void {}
+        fn reset(_: *anyopaque) void {}
+        fn request(_: *anyopaque, _: fs.Input, _: []const u8, reply: *fs.Reply) void {
+            if (reply.vectors.len == 0) {
+                @memset(reply.payload(), 9);
+            } else {
+                for (reply.vectors, 0..) |v, i| @memset(v.base[0..v.len], @intCast(i + 1));
+                reply.placed = true;
+            }
+            reply.len = fs.Reply.size_max;
+        }
+    };
+    const payload = 3 * 4096;
+    const ram = try t.allocator.alignedAlloc(u8, .fromByteUnits(4096), payload + fs.Reply.payload_max);
+    defer t.allocator.free(ram);
+    var device = fs.Device.init(ram, 0);
+    device.backend = .{
+        .context = &device,
+        .buffered_reads = true,
+        .place_reads = true,
+        .request = Hooks.request,
+        .reset = Hooks.reset,
+    };
+    var worker = Worker{ .device = &device, .io = t.io, .wake = Hooks.wake, .wake_id = 0 };
+    for (0..3) |pass| {
+        @memset(ram, 0);
+        const input = fs.Input{ .len = 80, .opcode = fs.abi.FUSE_READ, .unique = 77 };
+        const body = fs.abi.fuse_read_in{ .size = fs.Reply.payload_max };
+        @memcpy(ram[8192..8232], std.mem.asBytes(&input));
+        @memcpy(ram[8232..8272], std.mem.asBytes(&body));
+        const count = 2 + fs.Reply.payload_max / 4096;
+        for (0..count) |i| {
+            const desc = ram[i * 16 ..][0..16];
+            const offset: usize = switch (i) {
+                0 => 8192,
+                1 => 8320,
+                else => payload + (i - 2) * 4096,
+            };
+            std.mem.writeInt(u64, desc[0..8], offset, .little);
+            const len: u32 = switch (i) {
+                0 => 80,
+                1 => 16,
+                else => 4096,
+            };
+            std.mem.writeInt(u32, desc[8..12], len, .little);
+            desc[12] = if (i == 0) 1 else if (i + 1 == count) 2 else 3;
+            desc[14] = @intCast(i + 1);
+        }
+        ram[4098] = 1;
+        device.initialized = true;
+        device.transport.status = 15;
+        device.transport.queues[1].active = try split.Queue.init(ram, 0, .{
+            .size = 256,
+            .descriptors = 0,
+            .available = 4096,
+            .used = 5120,
+        });
+        try worker.start();
+        defer worker.shutdown() catch @panic("cannot join test worker");
+        try worker.write(.queue_notify, 1);
+        try t.expect(worker.deferred);
+        @memset(ram[32..40], 0);
+        if (pass == 0) {
+            try worker.write(.status, 0);
+        } else {
+            try t.expect(worker.beginPlacement());
+            if (pass == 1) {
+                worker.endPlacement();
+                try worker.poll();
+            }
+        }
+        try worker.shutdown();
+        try t.expectEqual(1, ram[5122]);
+        try t.expectEqual(fs.Reply.size_max, std.mem.readInt(u32, ram[5128..5132], .little));
+        try t.expectEqual(77, ram[8328]);
+        try t.expectEqual(@as(u8, if (pass == 0) 9 else 1), ram[payload]);
+        try t.expectEqual(@as(u8, if (pass == 0) 9 else 128), ram[ram.len - 1]);
+        try t.expect(!worker.busy and !worker.deferred and worker.reply.vectors.len == 0);
+    }
 }

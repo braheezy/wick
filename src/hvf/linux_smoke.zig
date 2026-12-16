@@ -16,7 +16,8 @@ pub fn main(init: std.process.Init) !void {
     if (trial.store != null and fs_enabled and args.len > expected) {
         const option = args[args.len - 1];
         const writable = std.mem.startsWith(u8, option, "project-rw=");
-        const cached = std.mem.startsWith(u8, option, "project-cache-probe=");
+        trial.place_reads = std.mem.startsWith(u8, option, "project-cache-vector=");
+        const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
         const replica = std.mem.startsWith(u8, option, "workspace-ro=");
         const sync = std.mem.startsWith(u8, option, "workspace-rw=");
         if (cached or sync or replica or writable or std.mem.startsWith(u8, option, "project-ro=")) {
@@ -526,6 +527,7 @@ const Trial = struct {
     pair: bool = false,
     project: ?[:0]const u8 = null,
     cache_probe: bool = false,
+    place_reads: bool = false,
     project_writable: bool = false,
     replica: bool = false,
     watch_budget: ?usize = null,
@@ -636,7 +638,10 @@ fn bootGuest(
     if (balloon_enabled) {
         devices.reclaim.device = @import("wisp").balloon.Device.init(ram, ram_base, &devices.reclaim.masks);
     }
-    if (root) |dir| devices.fs.backend = dir.backend();
+    if (root) |dir| {
+        devices.fs.backend = dir.backend();
+        devices.fs.backend.?.place_reads = trial.place_reads;
+    }
     const scheduler = if (trial.policy == .scheduled)
         try std.heap.page_allocator.create(@import("wick").Scheduler)
     else
@@ -738,8 +743,8 @@ fn bootGuest(
             project.read_bytes, project.peak, project.peak_fds,
         });
     }
-    if (trial.trace) {
-        handoff.report();
+    if (trial.trace) handoff.report();
+    if (trial.trace or trial.cache_probe) {
         if (root) |dir| {
             if (dir.project) |project| project.reportVisibility();
         }

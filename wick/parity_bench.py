@@ -4,6 +4,7 @@ kiri_bench.py lines 265-549. See agents/BENCHMARKS.md for controlled differences
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
+import hashlib
 import json
 import math
 import os
@@ -351,22 +352,65 @@ class Bench:
             raise RuntimeError(("incomplete matrix", self.rows ^ expected))
 
 
+def populate_bind(path, prefix=b"", block=None):
+    if block is None:
+        block = bytes(1024 * 1024)
+    with path.open("xb") as stream:
+        stream.write(prefix + block[len(prefix):])
+        for _ in range(1023):
+            stream.write(block)
+        stream.flush()
+        os.fsync(stream.fileno())
+    path.chmod(0o644)
+
+
+def bind_copy(bench, program, method):
+    import image_fixture
+    image_fixture.seed(bench.root / "store", program)
+    # Repeat a fixed nonzero block to avoid a zero-page-only measurement.
+    populate_bind(bench.project / "f", block=hashlib.shake_256(b"wick").digest(1024 * 1024))
+
+    def run(operation):
+        return bench.cli("run", "--rm", "--network", "none", "-v",
+                         f"{bench.project}:/d:ro", "wick-test", "bind-" + operation)
+
+    run("prime")
+    run("prime")
+    operation = "read" if method == "vector" else method
+    times = [int(value) * 1000 for value in run(operation).split()]
+    if len(times) != 3 or min(times) <= 0:
+        raise RuntimeError("invalid guest timings")
+    return method, times
+
+
+def record_copy(bench, log, result):
+    log.seek(0)
+    counts = []
+    placed = []
+    for line in log:
+        if match := re.fullmatch(rb"info: project placed_bytes=(\d+)\s*", line):
+            placed.append(int(match[1]))
+        if match := re.fullmatch(rb"info: project cache .* read_bytes=(\d+)\s*", line):
+            counts.append(int(match[1]))
+    if counts != [1024 ** 3]:
+        raise RuntimeError(("expected exactly one GiB of project reads", counts))
+    method, times = result
+    if placed != (counts if method == "vector" else [0]):
+        raise RuntimeError(("unexpected direct placement", placed))
+    for phase, ns in zip(("first", "readback", "warm"), times):
+        op = "sendfile" if phase == "first" and method == "sendfile" else "read"
+        bench.emit(name="storage.bind.copy." + phase, method=method, operation=op,
+                   status="ok", ns=ns, value=1024e9 / ns, unit="MiB/s", total_fuse_bytes=counts[0],
+                   placed_bytes=placed[0])
+        print(method, phase, "ms", round(ns / 1e6, 3), flush=True)
+
+
 def bind_read(bench):
     """Isolate the matrix's warm bind read from guest writes and registry timing."""
     bench.cli("pull", "-q", "alpine", timeout=300)
     source = bench.project / "f"
 
-    def populate(path, prefix=b""):
-        block = bytes(1024 * 1024)
-        with path.open("xb") as stream:
-            stream.write(prefix + block[len(prefix):])
-            for _ in range(1023):
-                stream.write(block)
-            stream.flush()
-            os.fsync(stream.fileno())
-        path.chmod(0o644)
-
-    populate(source)
+    populate_bind(source)
 
     def run(cmd):
         suffix = ":ro" if bench.cache_probe else ""
@@ -443,7 +487,7 @@ def bind_read(bench):
         # A second inode while the original remains cached distinguishes
         # a fresh allocation from a refill in the same running VM.
         second = bench.project / "new"
-        populate(second, b"next\n")
+        populate_bind(second, b"next\n")
         os.utime(second, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         start = now()
         read("/d/new")
@@ -526,7 +570,8 @@ def record_fill(bench, log):
                resident_mib=resident, host=ready[2] == b"true", guest=ready[3] == b"true")
 
 
-def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cache_probe=False, prime=False):
+def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
+         cache_probe=False, prime=False, after_shutdown=None, place_reads=False):
     if mode not in MATRIX or (mode == "serve") != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
@@ -541,6 +586,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cach
             project.chmod(0o777)
             shutil.copyfile(seed, root / "disk")
             export = "project-cache-probe" if cache_probe else "project-rw"
+            if place_reads:
+                export = "project-cache-vector"
             args.extend([f"volumes={root}/disk", f"{export}={project}"])
         args.append(f"store={store}")
         with subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT) as vm:
@@ -567,6 +614,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cach
                     raise RuntimeError("Wick shutdown failed")
                 if result is False:
                     raise RuntimeError("bind visibility or access check failed")
+                if after_shutdown:
+                    after_shutdown(bench, log, result)
                 if cache_probe:
                     record_fill(bench, log)
             finally:
