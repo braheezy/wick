@@ -174,6 +174,7 @@ fn submit(self: *Worker) !void {
 
 fn publish(self: *Worker) !void {
     std.debug.assert(self.finished.isSet());
+    if (self.handoff) |trace| trace.publishing = std.Io.Clock.awake.now(self.io);
     var offset: usize = 0;
     for (self.guest[0..self.count]) |buffer| {
         if (!buffer.writable) continue;

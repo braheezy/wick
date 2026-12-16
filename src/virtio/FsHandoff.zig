@@ -13,6 +13,9 @@ const Total = struct {
     queue_ns: u64 = 0,
     service_ns: u64 = 0,
     delivery_ns: u64 = 0,
+    publish_ns: u64 = 0,
+    park_ns: u64 = 0,
+    parks: u64 = 0,
 };
 
 submitted: Time = .zero,
@@ -21,6 +24,10 @@ finished: Time = .zero,
 totals: [std.enums.values(Op).len]Total = @splat(.{}),
 spin_hits: u64 = 0,
 spin_attempts: u64 = 0,
+// Owner-only fields. Parking can overlap service as well as delivery.
+park_ns: u64 = 0,
+parks: u64 = 0,
+publishing: Time = .zero,
 
 fn classify(input: []const u8) Op {
     if (input.len < @sizeOf(fs.Input)) return .other;
@@ -45,6 +52,11 @@ pub fn record(self: *Handoff, input: []const u8, written: u32, published: Time) 
     total.queue_ns +|= @intCast(self.submitted.durationTo(self.started).toNanoseconds());
     total.service_ns +|= @intCast(self.started.durationTo(self.finished).toNanoseconds());
     total.delivery_ns +|= @intCast(self.finished.durationTo(published).toNanoseconds());
+    total.publish_ns +|= @intCast(self.publishing.durationTo(published).toNanoseconds());
+    total.park_ns +|= self.park_ns;
+    total.parks +|= self.parks;
+    self.park_ns = 0;
+    self.parks = 0;
 }
 
 // Read only after the worker has joined.
@@ -56,9 +68,9 @@ pub fn report(self: *const Handoff) void {
     for (std.enums.values(Op), self.totals) |op, total| {
         if (total.calls == 0) continue;
         std.log.info("tree handoff {s} calls={d} queue_ns={d} service_ns={d} delivery_ns={d}" ++
-            " input_bytes={d} reply_bytes={d}", .{
-            @tagName(op),      total.calls,       total.queue_ns, total.service_ns, total.delivery_ns,
-            total.input_bytes, total.reply_bytes,
+            " input_bytes={d} reply_bytes={d} publish_ns={d} park_ns={d} parks={d}", .{
+            @tagName(op),      total.calls,       total.queue_ns,   total.service_ns, total.delivery_ns,
+            total.input_bytes, total.reply_bytes, total.publish_ns, total.park_ns,    total.parks,
         });
     }
 }
@@ -68,6 +80,9 @@ test "handoff times partition each submission and tolerate truncated headers" {
         .submitted = .{ .nanoseconds = 1 },
         .started = .{ .nanoseconds = 4 },
         .finished = .{ .nanoseconds = 9 },
+        .publishing = .{ .nanoseconds = 11 },
+        .park_ns = 6,
+        .parks = 2,
     };
     const input = fs.Input{ .opcode = abi.FUSE_READ };
     var request: [@sizeOf(fs.Input) + 16]u8 = @splat(0);
@@ -81,5 +96,9 @@ test "handoff times partition each submission and tolerate truncated headers" {
     try std.testing.expectEqual(3, read.queue_ns);
     try std.testing.expectEqual(5, read.service_ns);
     try std.testing.expectEqual(7, read.delivery_ns);
+    try std.testing.expectEqual(5, read.publish_ns);
+    try std.testing.expectEqual(6, read.park_ns);
+    try std.testing.expectEqual(2, read.parks);
+    try std.testing.expectEqual(0, trace.totals[@backingInt(Op.other)].parks);
     try std.testing.expectEqual(1, trace.totals[@backingInt(Op.other)].calls);
 }

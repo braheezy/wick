@@ -100,9 +100,12 @@ now uses pidfd readiness. Keep the native Wick client and stock Docker
 measurements separate. [Bounded metadata parsing](BENCHMARKS.md#warm-create-optimization)
 reduced attached create to 0.28 ms. The [full rerun](BENCHMARKS.md#full-rerun-after-warm-create-optimization)
 showed large gaps in bind reads and exec start. [Larger direct reads](BENCHMARKS.md#direct-bind-reads)
-more than doubled two-vCPU throughput. Next isolate peer parking and reply
-delivery costs, test cache invalidation against same-mtime edits and atomic
-replacement, and profile exec start with one versus two CPUs at fixed RAM.
+more than doubled two-vCPU throughput. [Bounded peer waits](BENCHMARKS.md#peer-parking-and-guest-cache-trials)
+added 8% in paired runs. Buffered reads lost reuse between containers and
+missed edits through open descriptors. Keep direct reads for live binds.
+Explore a persistent guest mount with per-grant isolation and explicit
+invalidation first on immutable inputs. Check CPU cost under contention
+and profile exec start with one versus two CPUs at fixed RAM.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 

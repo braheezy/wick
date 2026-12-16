@@ -106,6 +106,13 @@ fn kick(self: *Secondary) void {
 
 fn waitForPark(self: *Secondary, comptime retry: fn (*Secondary) void) void {
     std.debug.assert(self.pause.load(.acquire));
+    // A peer often acknowledges the HVF kick before a timed wait can sleep.
+    // Bound polling per barrier and retain the retry path for delayed peers.
+    const spin_limit = 512;
+    for (0..spin_limit) |_| {
+        if (self.parked.isSet()) return;
+        std.atomic.spinLoopHint();
+    }
     if (self.parked.isSet()) return;
     // A peer can still be in HVF's wait-for-interrupt path after a kick.
     // Keep all memory borrowed until the peer acknowledges, even on cancel.

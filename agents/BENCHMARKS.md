@@ -231,6 +231,73 @@ python3 -B wick/parity_bench.py kiri-read "$HOME/.kiri/run/docker.sock" "$work/k
 kiri engine stop
 ```
 
+### Peer parking and guest cache trials
+
+Same host, image and 8 GiB profiles as above. With `-Dtree-handoff=true`,
+`publish_ns` measures the part of delivery spent copying replies and completing
+the queue. `park_ns` measures the owner's kick and wait barrier while an FS
+request is outstanding. This can overlap service and delivery and excludes
+barriers outside the request. These counters must not be added together.
+
+| Direct I/O | Warm MiB/s | READ calls | Service ms | Delivery ms | Publish ms | Park ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 vCPU | 5,980 | 18,505 | 616 | 423 | 348 | 0 |
+| 2 vCPUs | 4,183 | 18,505 | 654 | 578 | 367 | 129 |
+
+Totals cover nine 1 GiB passes and the small visibility checks before adding
+the four-pass batch. The two-vCPU run crossed 18,505 barriers while READs
+were in flight. Even eliminating that entire measured interval would leave
+much of the throughput difference unexplained.
+
+The extended `--bind-read` probe then added four passes in one container.
+In A/B/B/A order, A used the original event wait from `8175d64` with the
+same instrumentation and B checked for acknowledgement up to 512 times
+before entering that wait. All four runs used two vCPUs. CPU seconds are
+the change in macOS `ps -o time=` for the Wick VM process across the 13 GiB,
+excluding the Docker CLI, image pull, file creation and visibility checks.
+
+| Wait | Warm MiB/s | Four-pass MiB/s | READ park ms | CPU seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Event | 4,623 | 4,935 | 165 | 3.11 |
+| Bounded spin | 4,975 | 5,532 | 134 | 3.05 |
+| Bounded spin | 5,000 | 5,441 | 140 | 3.10 |
+| Event | 4,583 | 4,932 | 169 | 3.17 |
+
+Keep the bounded spin. The average of the two warm medians improved by
+8.4%. Every peer must still acknowledge before the owner accesses guest
+buffers. The change applies to all SMP exits. This trial does not measure
+CPU costs under host contention or performance outside bind reads.
+
+| Tracing off, 2 vCPUs | First MiB/s | Warm median MiB/s | Slowest warm MiB/s | Four-pass MiB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Wick with bounded spin | 3,336 | 4,954 | 4,863 | 5,405 |
+| Kiri 0.3.2 | 4,941 | 19,896 | 19,749 | 26,364 |
+
+Both saw the boundary edit, the next byte on a held descriptor, the
+reopened contents in that same container and a replacement on the next
+launch. A ready/go file handshake orders the held read after the host
+edit. The host restores the original mtime before signalling.
+
+Temporary project-only cache trials used two vCPUs. The first buffered
+1 GiB run exceeded Wick's five-second command deadline with zero readahead.
+Subsequent trials returned the smaller of the requested readahead and 512 KiB
+at INIT. A one-file prototype compared node ID, size and host ctime at OPEN,
+setting FOPEN_KEEP_CACHE only on a match. It reached 1,775 MiB/s with zero
+entry lifetime and 1,811 MiB/s with a 500 ms child entry lifetime. Each
+transferred all nine GiB. Both missed a same-size, restored-mtime edit
+through an open descriptor. Reopening and atomic replacement passed.
+
+An unconditional KEEP_CACHE control with the 500 ms lifetime also missed
+the reopen in the same container. It measured 1,771 MiB/s across containers
+and 5,878 MiB/s for four passes inside one container including the first
+fill. OPEN logs showed a new FUSE node ID on every launch and the same ID
+on all four opens inside the batch. [Guest setup](../wick/agent.zig)
+mounts VirtioFS in a private namespace for the child. Retaining cached
+pages across launches would require preserving identity beyond that scope.
+Keep the experiments out of live binds. Any persistent cache must isolate
+project grants, handle revocation and invalidate held pages and replaced
+names before serving another read. Metadata validation on open is insufficient.
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

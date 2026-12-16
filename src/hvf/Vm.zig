@@ -342,8 +342,18 @@ pub fn next(self: *Vm) !Exit {
     const primary = vcpu.runCpu(self.cpu.?, self.info);
     // No guest can mutate a descriptor or payload while the host validates
     // it. Kick every peer before waiting for any one of them.
+    const worker = self.fs;
+    const measure = others.len > 0 and worker != null and worker.?.busy and
+        worker.?.handoff != null;
+    const start_park = if (measure) std.Io.Clock.awake.now(worker.?.io) else undefined;
     for (others) |*cpu| if (cpu.online) cpu.park();
     for (others) |*cpu| if (cpu.online) cpu.wait();
+    if (measure) {
+        const trace = worker.?.handoff.?;
+        const end = std.Io.Clock.awake.now(worker.?.io);
+        trace.park_ns +|= @intCast(start_park.durationTo(end).toNanoseconds());
+        trace.parks +|= 1;
+    }
     for (others) |*cpu| if (cpu.failure) |err| return err;
     return self.dispatch(null, try primary);
 }

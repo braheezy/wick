@@ -367,6 +367,13 @@ def bind_read(bench):
     def read():
         run('test "$(stat -c %s /d/f)" = 1073741824; dd if=/d/f of=/dev/null bs=1M 2>/dev/null')
 
+    def vm_cpu_seconds():
+        raw = subprocess.check_output(["ps", "-p", str(bench.vm_pid), "-o", "time="])
+        minutes, seconds = raw.strip().split(b":")
+        return int(minutes) * 60 + float(seconds)
+
+    if not bench.external:
+        cpu_start = vm_cpu_seconds()
     start = now()
     read()
     first_ns = now() - start
@@ -375,6 +382,16 @@ def bind_read(bench):
     print("first guest read MiB/s", round(1024e9 / first_ns, 3), flush=True)
     if not bench.measure("storage.bind.read", read, "MiB/s", 1024):
         raise RuntimeError("bind read failed")
+    start = now()
+    run("for i in 1 2 3 4; do dd if=/d/f of=/dev/null bs=1M 2>/dev/null; done")
+    batch_ns = now() - start
+    if not bench.external:
+        cpu_seconds = vm_cpu_seconds() - cpu_start
+        bench.emit(name="storage.bind.cpu", status="ok", value=cpu_seconds, unit="s")
+        print("Wick CPU seconds for 13 GiB", round(cpu_seconds, 2), flush=True)
+    bench.emit(name="storage.bind.batch", status="ok", ns=batch_ns,
+               value=4096e9 / batch_ns, unit="MiB/s")
+    print("four reads in one container MiB/s", round(4096e9 / batch_ns, 3), flush=True)
     stamp = source.stat()
     with source.open("r+b") as stream:
         stream.seek(524287)
@@ -384,8 +401,53 @@ def bind_read(bench):
     fresh = observed.split() == [b"58", b"59"]
     bench.emit(name="storage.bind.edit", status="ok" if fresh else "stale")
     print("same-mtime edit visible", fresh, flush=True)
-    if not fresh and not bench.external:
-        raise RuntimeError("stale project read")
+    return check_bind_visibility(bench, run) and fresh
+
+
+def check_bind_visibility(bench, run):
+    # Keep a descriptor open across a host edit. The first byte primes the
+    # same guest page as the next byte, even with readahead disabled.
+    probe = bench.project / "probe"
+    probe.write_bytes(b"abcd\n")
+    stamp = probe.stat()
+    (bench.project / "check.sh").write_text("""
+        cd /d
+        exec 3<probe
+        dd bs=1 count=1 <&3 2>/dev/null
+        echo ready > ready
+        for i in $(seq 150); do
+            if test -e go; then
+                dd bs=1 count=1 <&3 2>/dev/null
+                cat probe
+                exit 0
+            fi
+            sleep .02
+        done
+        exit 1
+    """)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(run, "sh -e /d/check.sh")
+        for _ in range(500):
+            if result.done() or (bench.project / "ready").exists():
+                break
+            time.sleep(.02)
+        else:
+            raise TimeoutError("guest did not open probe")
+        with probe.open("r+b") as stream:
+            stream.write(b"aXcd\n")
+        os.utime(probe, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        (bench.project / "go").touch()
+        data = result.result()
+    replacement = bench.project / "swap"
+    replacement.write_bytes(b"swap\n")
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(probe)
+    checks = dict(held=data[:2] == b"aX", reopened=data[2:] == b"aXcd\n",
+                  replaced=run("cat /d/probe") == b"swap\n")
+    print("bind visibility", checks, flush=True)
+    bench.emit(name="storage.bind.visibility", status="ok" if all(checks.values()) else "stale",
+               **checks)
+    return all(checks.values())
 
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
@@ -416,12 +478,16 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run):
                     time.sleep(.05)
                 else:
                     raise TimeoutError("no socket")
-                runner(Bench(mode, path, root, stream))
+                bench = Bench(mode, path, root, stream)
+                bench.vm_pid = vm.pid
+                result = runner(bench)
                 for ref in store.glob("ref-*"):
                     print(ref.name, ref.read_text().strip(), flush=True)
                 vm.terminate()
                 if vm.wait(timeout=20):
                     raise RuntimeError("Wick shutdown failed")
+                if result is False:
+                    raise RuntimeError("stale project read")
             finally:
                 if vm.poll() is None:
                     vm.kill()
