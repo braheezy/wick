@@ -384,6 +384,57 @@ trailed direct reads. The faster refill and intermediate second-file rate
 suggest measuring page allocation and first access to sparse VM RAM.
 These timings cannot attribute that difference to page faults alone.
 
+### First-touch controls
+
+Use the parity setup above. This diagnostic fixes RAM at 2 GiB so the
+whole mapping can be touched at a bounded cost. It requires the read-only
+cache probe. Ordinary parity runs still use 8 GiB of sparse RAM.
+
+```sh
+for mode in sparse host guest both; do
+  parity_wick -Dwick-volumes=true -Dwick-fill="$mode" -- zig-out/kernel/Image \
+    --bind-cache "$work/fill-$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
+The host control reads and writes back one byte per 16 KiB page before
+mapping RAM into HVF. The guest control writes one byte per 4 KiB page
+in a 1,536 MiB anonymous allocation, then releases it before PID 1 signals
+readiness. Linux chooses which physical pages to reuse. This exercises
+both host backing and guest translations. It cannot isolate the Linux
+allocator or establish which pages the file later occupies.
+
+`storage.bind.boot` reports time from VM setup to PID 1 readiness and
+the guest RAM mapping's resident MiB sampled with mincore at that marker.
+`storage.bind.first_usage` records CPU seconds and macOS process RSS before
+and after the first Docker read. Process RSS includes other mappings and
+can exceed configured guest RAM. Use separate fresh VMs for each sample.
+The two 1 GiB files can cause eviction in this smaller guest.
+
+M3 Pro, two vCPUs, same Alpine digest as the first buffered read,
+512 KiB readahead, tracing off. Five fresh VMs per mode with CPU and
+RSS sampling. The first three runs per mode were grouped and the final
+two interleaved. Each column is a median. Sum is the median of each
+run's setup-to-ready time plus its first 1 GiB Docker read, excluding
+intervening image pull and fixture setup. It is a cost comparison,
+not a wall-clock measurement of a complete cold start.
+
+| Touch | Ready ms | First read ms | Sum ms | First MiB/s | Refill MiB/s | Ready resident MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sparse | 299 | 459 | 721 | 2,229 | 4,358 | 54 |
+| Host | 420 | 356 | 777 | 2,874 | 5,525 | 1,515 |
+| Guest | 761 | 481 | 1,245 | 2,128 | 4,922 | 1,004 |
+| Both | 903 | 327 | 1,230 | 3,135 | 5,431 | 1,606 |
+
+The sparse first read ranged from 418 to 910 ms. Host preparation took
+the range to 342–400 ms and reduced VM CPU during the 13 GiB read interval
+from 1.21 to 0.86 seconds, excluding preparation. Every run saw the host
+edits and atomic replacement and rejected the append. Keep sparse startup.
+Whole-VM preparation increased the median combined cost and committed
+substantially more memory. The refill still outpaced a first read after
+both preparations. Profile first-fill page handling and reply publication
+separately before considering a smaller, demand-driven optimization.
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

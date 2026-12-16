@@ -8,10 +8,10 @@ pub const binary = @import("binary.zig");
 
 // Fault in a repeatable working set without keeping a live reference
 // across the idle interval. Verify newly allocated anonymous pages are zero.
-fn pressure() !void {
+pub fn pressure(comptime size_mib: u16) !void {
     // Linux v6.8 mmap(2) MAP_ANONYMOUS supplies zero-filled pages. Zig
     // allocator.alloc would mark the returned storage undefined.
-    const size = 96 * 1024 * 1024;
+    const size = @as(usize, size_mib) * 1024 * 1024;
     const raw = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{
         .TYPE = .PRIVATE,
         .ANONYMOUS = true,
@@ -27,13 +27,13 @@ fn pressure() !void {
 }
 
 fn idleCycle(fd: i32) !void {
-    try pressure();
+    try pressure(96);
     const idle = "1 IDLE\n";
     if (linux.write(fd, idle, idle.len) != idle.len) return error.Disconnected;
     var reply: [32]u8 = undefined;
     if (linux.read(fd, &reply, reply.len) != 5 or !std.mem.eql(u8, reply[0..5], "1 GO\n"))
         return error.InvalidResume;
-    try pressure();
+    try pressure(96);
     const hot = "1 HOT\n";
     if (linux.write(fd, hot, hot.len) != hot.len) return error.Disconnected;
 }

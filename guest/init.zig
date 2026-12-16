@@ -3,6 +3,8 @@ pub fn main() void {
     const delay: linux.timespec = .{ .sec = 0, .nsec = std.time.ns_per_ms };
     if (linux.nanosleep(&delay, null) != 0) std.process.exit(1);
     if (@import("options").fs) checkFs();
+    if (@import("options").wick and @import("options").fill_guest)
+        @import("agent").pressure(1536) catch std.process.exit(41);
     // Keep the complete line within the polling UART's 16-byte transmit FIFO.
     const marker: []const u8 = if (@import("options").block and !@import("options").wick and checkDisk())
         "WISP_DISK_OK\n"

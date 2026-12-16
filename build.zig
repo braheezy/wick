@@ -380,6 +380,14 @@ pub fn build(b: *std.Build) void {
     const lifecycle = b.option(bool, "wick-lifecycle", "Trace guest image completion at shutdown") orelse false;
     const diagnostics = b.addOptions();
     const parity = b.option(bool, "wick-parity", "Use two CPUs and 8 GiB for Wick benchmarks") orelse false;
+    const Fill = enum { sparse, host, guest, both };
+    const fill = b.option(Fill, "wick-fill", "2 GiB first-touch control for the Wick cache probe");
+    if (fill != null and (!parity or !volumes)) {
+        init.step.dependOn(&b.addFail("wick-fill requires wick-parity and wick-volumes").step);
+    }
+    options.addOption(bool, "fill_probe", fill != null);
+    options.addOption(bool, "fill_host", fill == .host or fill == .both);
+    options.addOption(bool, "fill_guest", fill == .guest or fill == .both);
     const readahead = b.option(
         u16,
         "wick-readahead-kib",
@@ -424,7 +432,7 @@ pub fn build(b: *std.Build) void {
     const single_cpu = b.option(bool, "wick-single-cpu", "Keep the Wick parity RAM size and use one CPU") orelse false;
     const cpus: u8 = if (parity and !single_cpu) 2 else 1;
     const boot = @import("src/boot_layout.zig");
-    const ram_mib: u16 = if (parity) 8192 else boot.default_mib;
+    const ram_mib: u16 = if (fill != null) 2048 else if (parity) 8192 else boot.default_mib;
     const memory = boot.calculate(ram_mib) catch unreachable;
     options.addOption(u8, "cpus", cpus);
     options.addOption(u16, "ram_mib", ram_mib);

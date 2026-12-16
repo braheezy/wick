@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -373,16 +374,22 @@ def bind_read(bench):
     def read(path="/d/f"):
         run(f'test "$(stat -c %s {path})" = 1073741824; dd if={path} of=/dev/null bs=1M 2>/dev/null')
 
-    def vm_cpu_seconds():
-        raw = subprocess.check_output(["ps", "-p", str(bench.vm_pid), "-o", "time="])
-        minutes, seconds = raw.strip().split(b":")
-        return int(minutes) * 60 + float(seconds)
+    def vm_usage():
+        raw = subprocess.check_output(["ps", "-p", str(bench.vm_pid), "-o", "time=,rss="])
+        cpu, rss = raw.split()
+        minutes, seconds = cpu.split(b":")
+        return int(minutes) * 60 + float(seconds), int(rss)
 
     if not bench.external:
-        cpu_start = vm_cpu_seconds()
+        cpu_start, rss_before = vm_usage()
     start = now()
     read()
     first_ns = now() - start
+    if not bench.external and bench.cache_probe:
+        cpu_first, rss_first = vm_usage()
+        bench.emit(name="storage.bind.first_usage", status="ok", cpu_s=cpu_first - cpu_start,
+                   rss_before_kib=rss_before, rss_after_kib=rss_first)
+        print("first read VM RSS MiB", rss_before // 1024, rss_first // 1024, flush=True)
     bench.emit(name="storage.bind.first", status="ok", ns=first_ns,
                value=1024e9 / first_ns, unit="MiB/s")
     print("first guest read MiB/s", round(1024e9 / first_ns, 3), flush=True)
@@ -392,7 +399,7 @@ def bind_read(bench):
     run("for i in 1 2 3 4; do dd if=/d/f of=/dev/null bs=1M 2>/dev/null; done")
     batch_ns = now() - start
     if not bench.external:
-        cpu_seconds = vm_cpu_seconds() - cpu_start
+        cpu_seconds = vm_usage()[0] - cpu_start
         bench.emit(name="storage.bind.cpu", status="ok", value=cpu_seconds, unit="s")
         print("Wick CPU seconds for 13 GiB", round(cpu_seconds, 2), flush=True)
     bench.emit(name="storage.bind.batch", status="ok", ns=batch_ns,
@@ -491,6 +498,23 @@ def check_bind_visibility(bench, run):
     return all(checks.values())
 
 
+def record_fill(bench, log):
+    """Collect diagnostics only after the VM has exited and flushed its log."""
+    log.seek(0)
+    resident = ready = None
+    for line in log:
+        if match := re.fullmatch(rb"info: fill ready_resident_mib=(\d+)\s*", line):
+            resident = int(match[1])
+        if match := re.fullmatch(rb"info: fill ready_ms=(\d+) host=(true|false) guest=(true|false)\s*", line):
+            ready = match
+    if ready is None and resident is None:
+        return
+    if ready is None or resident is None:
+        raise RuntimeError("incomplete first-touch measurements")
+    bench.emit(name="storage.bind.boot", status="ok", ready_ms=int(ready[1]),
+               resident_mib=resident, host=ready[2] == b"true", guest=ready[3] == b"true")
+
+
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cache_probe=False):
     if mode not in MATRIX or (mode == "serve") != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -531,19 +555,21 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run, cach
                     raise RuntimeError("Wick shutdown failed")
                 if result is False:
                     raise RuntimeError("bind visibility or access check failed")
+                if cache_probe:
+                    record_fill(bench, log)
             finally:
                 if vm.poll() is None:
                     vm.kill()
                 vm.wait()
                 log.seek(0)
-                summaries = (b"info: pull ", b"info: tree handoff read ")
+                summaries = (b"info: pull ", b"info: tree handoff read ", b"info: fill ")
                 for line in log:
                     if line.startswith(summaries):
                         print(line.decode().strip())
                 log.seek(0, 2)
                 tail = os.pread(log.fileno(), 1400, max(0, log.tell()-1400))
-                print("\n".join(line for line in tail.decode(errors="replace").splitlines()
-                                if not line.startswith(("info: pull ", "info: tree handoff read "))))
+                print("\n".join(line.decode(errors="replace") for line in tail.splitlines()
+                                if not line.startswith(summaries)))
 
 
 if __name__ == "__main__":

@@ -105,9 +105,10 @@ added 8% in paired runs. A [persistent guest mount](BENCHMARKS.md#persistent-mou
 now supports reuse between containers in a read-only benchmark with
 host invalidation on reopen. Keep direct reads for live binds until a
 held descriptor can reliably observe concurrent edits. [Mount-specific readahead](BENCHMARKS.md#first-buffered-read)
-reduced the initial fill to about 2,048 requests per GiB. Profile page
-allocation and VM first-touch costs separately from refill throughput,
-check CPU cost under contention
+reduced the initial fill to about 2,048 requests per GiB. [First-touch controls](BENCHMARKS.md#first-touch-controls)
+favor sparse startup. Host preparation improved first reads but added more
+startup time and memory. Separate first-fill page handling from reply
+publication, check CPU cost under contention
 and profile exec start with one versus two CPUs at fixed RAM.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.

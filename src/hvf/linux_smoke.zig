@@ -689,6 +689,16 @@ fn bootGuest(
     }
     defer if (wick_enabled and trial.foreground == null) server.deinit();
     const setup_started = std.Io.Clock.awake.now(io);
+    if (@import("options").fill_probe and !trial.cache_probe) return error.ExpectedCacheProbe;
+    if (@import("options").fill_host) {
+        // Before HVF maps RAM, fault in every host page without changing
+        // the kernel, DTB or initramfs. Charge this to VM setup.
+        const page_bytes = 16 * 1024;
+        for (0..@divExact(ram.len, page_bytes)) |i| {
+            const byte: *volatile u8 = &ram[i * page_bytes];
+            byte.* = byte.*;
+        }
+    }
     var handoff = FsWorker.Handoff{};
     const Nat = @import("wick").Nat;
     const nat = if (nat_enabled) try std.heap.page_allocator.create(Nat) else {};
@@ -1032,6 +1042,13 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 if (devices.trial.build_output != null and devices.session.phase != .done) return error.GuestDisconnected;
                 if (@import("options").idle_sample and !console.sampled) return error.NoIdle;
                 const ready_at = console.ready_at orelse return error.GuestPoweredOffBeforeReady;
+                if (@import("options").fill_probe) {
+                    std.log.info("fill ready_ms={d} host={} guest={}", .{
+                        started.durationTo(ready_at).toMilliseconds(),
+                        @import("options").fill_host,
+                        @import("options").fill_guest,
+                    });
+                }
                 std.log.info("kernel entry to PID 1 ready: {d} ms", .{
                     kernel_entry.durationTo(ready_at).toMilliseconds(),
                 });
@@ -1137,6 +1154,9 @@ const Console = struct {
             const line = self.line[0..self.line_len];
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r\n"), "WISP_PID1_READY")) {
                 self.ready_at = std.Io.Clock.awake.now(io);
+                if (@import("options").fill_probe) {
+                    std.log.info("fill ready_resident_mib={d}", .{try self.vm.residentBytes() / Vm.boot.mib});
+                }
             }
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r\n"), "WISP_DISK_OK")) {
                 if (!wick_enabled) self.ready_at = std.Io.Clock.awake.now(io);
