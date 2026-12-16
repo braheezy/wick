@@ -15,8 +15,68 @@ subject to each backend's durability semantics.
 
 Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
-The five-sample tail is the worst observation. The HTTP row was rerun
-separately after fixing the client import.
+The five-sample tail is the worst observation.
+
+### Full rerun after warm create optimization
+
+All 17 rows ran on Kiri. Wick completed nine, skipped seven known
+gaps and failed the nginx pull with InvalidSize. The CLI rows use
+the same stock Docker binary and Python timer on both engines.
+
+| Workload | Unit | Kiri | Wick |
+| --- | --- | ---: | ---: |
+| cli.run | ms | 17.22 / 20.62 | 17.72 / 19.95 |
+| cli.exec | ms | 15.20 / 16.82 | 15.99 / 17.97 |
+| api.lifecycle | ms | 1.948 / 2.387 | 1.197 / 1.475 |
+| api.exec | ms | 0.441 / 0.531 | 0.958 / 1.087 |
+| cli.pull.warm | ms | 212 / 222 | 216 / 248 |
+| storage.bind.write | MiB/s | 2067 / 1811 | 1594 / 483 |
+| storage.bind.read | MiB/s | 20068 / 19626 | 2085 / 2002 |
+| storage.volume.write | MiB/s | 1847 / 647 | 1739 / 1037 |
+| storage.volume.read | MiB/s | 21789 / 14021 | 20011 / 19951 |
+| cli.stdout | MiB/s | 290 / 184 | Bounded output |
+| cli.stdin | MiB/s | 205 / 179 | Closed stdin |
+| cli.build | ms | 375 / 400 | No BuildKit |
+| cli.parallel | containers/s | 149 / 138 | One attached slot |
+| resources.density | containers/s | 20.71 / 20.26 | Two slots, no stats |
+| network.iperf.single | Gbit/s | 5.07 / 4.86 | Image outside library scope |
+| network.iperf.parallel | Gbit/s | 7.40 / 7.28 | Image outside library scope |
+| network.http.connections | requests/s | 2973 / 2952 | Image pull failed |
+
+Pair lifecycle create took 269 µs on Wick and 485 µs on Kiri. Exec
+create/start took 107/846 µs on Wick and 82/358 µs on Kiri. Investigate
+exec start and warm direct-I/O bind reads first. Kiri volume writes
+varied from 609 MiB/s in the earlier run to 1847 here. Avoid inferring
+a stable volume-write ranking from five samples.
+
+### Warm create optimization
+
+The [attached probe](#attached-lifecycle) ran in original, optimized,
+optimized, original order against fresh VMs. Original was e8893ed.
+Pool two sets of 30 measured samples per version. API phases use
+Python and CLI rows use Hyperfine 2.0.0 without a shell.
+
+| Operation | Original median ms | Optimized median ms |
+| --- | ---: | ---: |
+| Create phase | 1.176 | 0.281 |
+| Attached API | 2.415 | 1.357 |
+| Native wick run | 4.050 | 3.470 |
+| Docker run on Wick | 17.402 | 17.687 |
+
+Both repetitions improved create, attached API and native run. Docker
+CLI results changed direction between repetitions. A separate 30-run
+Hyperfine check of Docker on Kiri measured 16.843 ms median and 18.614 ms
+p95. Keep the native client out of the stock Docker comparison.
+
+[Image staging](../wick/image.zig) now starts with 64 KiB of local
+scratch. A manifest over 16 KiB or exhausted JSON parsing space retries
+once with the existing 8 MiB arena before writing launch data. Both
+paths read the same open manifest and verify manifest and config digests.
+No cross-run cache or change in tag freshness is required.
+
+### Earlier resource comparison
+
+The earlier HTTP row was rerun separately after fixing the client import.
 
 | Workload | Unit | Kiri | Wick 2 CPU / 8 GiB | Earlier Wick 1 CPU / 256 MiB |
 | --- | --- | ---: | ---: | ---: |

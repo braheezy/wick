@@ -5,6 +5,9 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
 const metadata_max = 512 * 1024;
+const scratch_max = 8 * 1024 * 1024;
+const small_manifest_max = 16 * 1024;
+const small_scratch_bytes = 64 * 1024;
 const layer_max = 16 * 1024 * 1024;
 const layers_max = 32;
 const image_max = 128 * 1024 * 1024;
@@ -156,7 +159,10 @@ pub const Store = struct {
             return error.InvalidConfig;
         const bytes = try self.obtain(source, manifest.config, .config);
         defer self.allocator.free(bytes);
-        const config = try parse(Config, arena, bytes[0..manifest.config.size]);
+        const config = parse(Config, arena, bytes[0..manifest.config.size]) catch |err| {
+            if (builder != null and err == error.OutOfMemory) return error.MetadataSpace;
+            return err;
+        };
         if (!eq(config.os, "linux") or !eq(config.architecture, "arm64"))
             return error.InvalidConfig;
         if (!eq(config.rootfs.type, "layers") or config.rootfs.diff_ids.len != manifest.layers.len)
@@ -205,14 +211,39 @@ pub const Store = struct {
     fn build(self: Store, digest: Digest, builder: *launch.Builder) !void {
         const manifest_file = try self.dir.openFile(self.io, &digest, .{ .follow_symlinks = false });
         defer manifest_file.close(self.io);
-        const scratch = try self.allocator.alloc(u8, 8 * 1024 * 1024);
-        defer self.allocator.free(scratch);
+        // Only retry metadata parsing. No launch bytes or layers have been
+        // written when the small buffer fills. Both reads use the same fd.
+        var small: [small_scratch_bytes]u8 = undefined;
+        self.buildWithScratch(manifest_file, digest, builder, &small, small_manifest_max) catch |err| {
+            if (err != error.MetadataSpace) return err;
+            const scratch = try self.allocator.alloc(u8, scratch_max);
+            defer self.allocator.free(scratch);
+            return self.buildWithScratch(manifest_file, digest, builder, scratch, metadata_max) catch |retry_err| {
+                if (retry_err == error.MetadataSpace) return error.OutOfMemory;
+                return retry_err;
+            };
+        };
+    }
+
+    fn buildWithScratch(
+        self: Store,
+        manifest_file: Io.File,
+        digest: Digest,
+        builder: *launch.Builder,
+        scratch: []u8,
+        limit: usize,
+    ) !void {
+        std.debug.assert(limit <= metadata_max and limit < scratch.len);
         var fixed = std.heap.FixedBufferAllocator.init(scratch);
         const arena = fixed.allocator();
-        const bytes = try arena.alloc(u8, metadata_max + 1);
+        const bytes = try arena.alloc(u8, limit + 1);
         const n = try manifest_file.readPositionalAll(self.io, bytes, 0);
+        if (n > limit and limit < metadata_max) return error.MetadataSpace;
         if (n > metadata_max or !eq(&hash(bytes[0..n]), &digest)) return error.CorruptCache;
-        const manifest = try parse(Manifest, arena, bytes[0..n]);
+        const manifest = parse(Manifest, arena, bytes[0..n]) catch |err| {
+            if (err == error.OutOfMemory) return error.MetadataSpace;
+            return err;
+        };
         try self.verify(Offline{}, manifest, arena, builder);
     }
 
@@ -277,7 +308,7 @@ pub const Store = struct {
 
     pub fn pull(self: Store, ref: Ref, source: anytype) !Digest {
         try ref.validate();
-        const scratch = try self.allocator.alloc(u8, 8 * 1024 * 1024);
+        const scratch = try self.allocator.alloc(u8, scratch_max);
         defer self.allocator.free(scratch);
         var fixed = std.heap.FixedBufferAllocator.init(scratch);
         const arena = fixed.allocator();
@@ -428,6 +459,63 @@ test "staging verifies the diff ID and never replaces an occupied launch slot" {
     var builder = launch.Builder{ .io = t.io, .file = output.file, .cmd = cmd };
     try t.expectError(error.DiffMismatch, builder.append(Sample.layer, Sample.expected));
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.path, &header));
+}
+
+test "large manifests retry before launch publication and still require a valid digest" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    var sample = Sample{};
+    _ = try store.pull(.{ .name = "example", .tag = "latest" }, &sample);
+    var padded: [small_manifest_max + 1]u8 = @splat(' ');
+    @memcpy(padded[0..Sample.manifest.len], Sample.manifest);
+    const digest = hash(&padded);
+    try store.publish(&digest, &padded);
+    try store.publish("ref-example@latest", &("sha256:".* ++ digest));
+    try store.stage(tmp.dir, "example", &.{"true"});
+    try tmp.dir.deleteFile(t.io, launch.path);
+    padded[small_manifest_max] = '\n';
+    try store.publish(&digest, &padded);
+    try t.expectError(error.CorruptCache, store.stage(tmp.dir, "example", &.{"true"}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, launch.path, .{}));
+}
+
+test "a small manifest with a large parsed config retries before writing settings" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    // The decoded slices alone exceed the small arena. A caller-supplied
+    // command replaces these defaults without enlarging the launch record.
+    const defaults: [4096]Str = @splat("x");
+    const config = try std.json.Stringify.valueAlloc(t.allocator, Config{
+        .architecture = "arm64",
+        .os = "linux",
+        .rootfs = .{ .type = "layers", .diff_ids = &.{} },
+        .config = .{ .Cmd = &defaults },
+    }, .{});
+    defer t.allocator.free(config);
+    const config_digest = hash(config);
+    try store.publish(&config_digest, config);
+    const manifest = try std.json.Stringify.valueAlloc(t.allocator, Manifest{
+        .schemaVersion = 2,
+        .config = .{
+            .mediaType = "application/vnd.oci.image.config.v1+json",
+            .digest = &("sha256:".* ++ config_digest),
+            .size = config.len,
+        },
+        .layers = &.{},
+    }, .{});
+    defer t.allocator.free(manifest);
+    const digest = hash(manifest);
+    try store.publish(&digest, manifest);
+    try store.publish("ref-example@latest", &("sha256:".* ++ digest));
+    try store.stage(tmp.dir, "example", &.{"true"});
+    var buf: [launch.settings_max + 12]u8 = undefined;
+    const data = try tmp.dir.readFile(t.io, launch.path, &buf);
+    try t.expectEqualStrings(launch.magic, data[0..8]);
+    try t.expectEqual(data.len - 12, std.mem.readInt(u32, data[8..12], .little));
 }
 
 test "prepared layers are slot-local and failed replacements preserve a verified archive" {
