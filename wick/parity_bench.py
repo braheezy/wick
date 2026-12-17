@@ -450,7 +450,7 @@ def bind_copy(bench, program, method):
 
     run("prime")
     run("prime")
-    operation = "read" if method == "vector" else method
+    operation = "read" if method == "vector" else method.removeprefix("live-")
     times = [int(value) * 1000 for value in run(operation).split()]
     if len(times) != 3 or min(times) <= 0:
         raise RuntimeError("invalid guest timings")
@@ -459,23 +459,32 @@ def bind_copy(bench, program, method):
 
 def record_copy(bench, log, result):
     log.seek(0)
+    method, times = result
+    live = method.startswith("live-")
     counts = []
     placed = []
+    reads = []
+    pattern = (rb"info: project live_bytes=(\d+)\s*" if live
+               else rb"info: project cache .* read_bytes=(\d+)\s*")
     for line in log:
         if match := re.fullmatch(rb"info: project placed_bytes=(\d+)\s*", line):
             placed.append(int(match[1]))
-        if match := re.fullmatch(rb"info: project cache .* read_bytes=(\d+)\s*", line):
+        if match := re.fullmatch(rb"info: visibility .* read=(\d+) list=\d+\s*", line):
+            reads.append(int(match[1]))
+        if match := re.fullmatch(pattern, line):
             counts.append(int(match[1]))
-    if counts != [1024 ** 3]:
-        raise RuntimeError(("expected exactly one GiB of project reads", counts))
-    method, times = result
-    if placed != (counts if method == "vector" else [0]):
+    # Live reads include two readbacks and a full untimed verification pass.
+    gib = 1024 ** 3
+    if counts != [(4 if live else 1) * gib] or len(reads) != 1 or not reads[0]:
+        raise RuntimeError(("unexpected project reads", counts, reads))
+    required = {"vector": gib, "live-read": 4 * gib, "live-sendfile": 3 * gib}
+    if placed != [required.get(method, 0)]:
         raise RuntimeError(("unexpected direct placement", placed))
     for phase, ns in zip(("first", "readback", "warm"), times):
-        op = "sendfile" if phase == "first" and method == "sendfile" else "read"
+        op = "sendfile" if phase == "first" and method.endswith("sendfile") else "read"
         bench.emit(name="storage.bind.copy." + phase, method=method, operation=op,
                    status="ok", ns=ns, value=1024e9 / ns, unit="MiB/s", total_fuse_bytes=counts[0],
-                   placed_bytes=placed[0])
+                   placed_bytes=placed[0], total_fuse_reads=reads[0])
         print(method, phase, "ms", round(ns / 1e6, 3), flush=True)
 
 

@@ -251,6 +251,8 @@ pub fn reportVisibility(self: *const Export) void {
         std.log.info("project cache fills={d} kept={d} changes={d} read_bytes={d}", .{
             cache.fills, cache.kept, cache.changes, self.read_bytes,
         });
+    } else {
+        std.log.info("project live_bytes={d}", .{self.read_bytes});
     }
     const ops = self.counts;
     std.log.info("visibility lookup={d} getattr={d} open={d} read={d} list={d}", .{

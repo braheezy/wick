@@ -43,7 +43,8 @@ pub const Trap = union(enum) {
 
 /// One naturally aligned read-only register. The callback may run on
 /// multiple CPUs at once. It must be bounded, nonblocking and independent
-/// of guest RAM, normal device state and VM lifecycle operations.
+/// of guest RAM and VM lifecycle operations. A borrowed device register
+/// must remain immutable from peer release until every CPU parks again.
 pub const LocalRead = struct {
     address: u64,
     context: *anyopaque,

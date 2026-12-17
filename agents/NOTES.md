@@ -612,6 +612,15 @@ only adjacent, ascending destination pages after validation. Reservation,
 write and release cover exactly the same bytes as the original vector.
 No live host file mapping is retained in the guest.
 
+With `-Dfs-local-status=true` the harness can use the existing bounded
+vCPU read callback for the board's VirtioFS InterruptStatus register
+(Virtio 1.3 §4.2.2). The generation validation register takes priority
+when configured. Only aligned 32-bit loads qualify. From peer release
+through the last park acknowledgement the register is immutable. The
+worker only finishes the reply. The VM owner alone publishes it, handles
+InterruptACK, updates the GIC and resets the transport while parked.
+Keep all these writes behind the barrier. See the [delivery measurements](BENCHMARKS.md#live-guest-reads-and-interrupt-delivery).
+
 ### Shared read validation
 
 The [read-only experiment](BENCHMARKS.md#shared-read-validation) pairs

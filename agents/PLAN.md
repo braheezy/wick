@@ -121,15 +121,18 @@ cut first launch to 59–67 ms with system zlib and guest ARM SHA-256.
 Bind setup was under half a millisecond. The [first transfer breakdown](BENCHMARKS.md#first-transfer-breakdown)
 points to reply publication and time inside HVF between reads. The
 [guest copy control](BENCHMARKS.md#guest-copy-control) saved 62 ms per
-GiB with sendfile to /dev/null. [Direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
+GiB with sendfile to /dev/null on cached mounts. [Direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
 now defaults on for eligible live project reads. The [guarded rerun](BENCHMARKS.md#guarded-live-reads)
 verified sibling inline exec progress under injected storage delay.
 The [live transfer matrix](BENCHMARKS.md#live-read-transfer-matrix)
 identifies larger requests as the main single-reader win and deeper
 queues as useful for concurrent readers. Keep both opt-in pending
-mixed small-file, memory and tail-latency checks. For the 15,000 MiB/s
-single-reader goal, profile the remaining guest copy and synchronous
-completion cost at 1 MiB before adding workers or changing the guest.
+mixed small-file, memory and tail-latency checks. The [live guest probe](BENCHMARKS.md#live-guest-reads-and-interrupt-delivery)
+found that aligned direct reads already target application pages.
+Host service alone consumes about 66 of the 68 ms/GiB budget for
+15,000 MiB/s. Measure overlap across one blocking application's reads
+before committing to a guest change. Benchmark common smaller read
+sizes separately since they still use staged replies.
 Require live edit visibility on every candidate.
 The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but

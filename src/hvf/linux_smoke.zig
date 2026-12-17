@@ -841,6 +841,8 @@ fn bootGuest(
             .address = Generation.validate_address,
             .context = changes,
             .read = Generation.validate,
+        } else if (fs_enabled and @import("options").fs_local_status) blk: {
+            break :blk @import("wisp").Board.fsStatus(&devices.fs);
         } else null,
         .block = if (block_enabled) &device else null,
         .fs = if (fs_enabled) &devices.fs else null,

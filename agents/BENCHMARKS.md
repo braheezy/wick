@@ -504,6 +504,72 @@ are ordered edits. Concurrent writers can still race the read. Direct
 runs require 31,155,290,746 placed bytes including the partial EOFs.
 The staged control requires zero. No guest file cache is enabled.
 
+### Live guest reads and interrupt delivery
+
+Same hardware, VM and 1 MiB / 1,024 descriptor configuration as the
+[live transfer matrix](#live-read-transfer-matrix). Use the offline
+`wick-test` image to time the guest loop separately from Docker startup.
+Run each method with and without `-Dfs-local-status=true`, using a new
+output path each time. Add `-Dtree-handoff=true` for separate diagnostics.
+
+```sh
+for method in live-read live-sendfile; do
+  parity_wick -Dwick-volumes=true -Dfs-wide=true -Dfs-deep=true \
+    -- zig-out/kernel/Image --bind-copy "$method" "$work/$method.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
+Each run reads one GiB three times on one descriptor and verifies a
+fourth pass byte for byte. Only the first pass changes syscall. All four
+GiB must reach the host. Ordinary reads placed four GiB directly in
+4,096 requests. With `sendfile` to /dev/null the three ordinary passes
+placed three GiB. The first pass used 16,384 staged requests averaging
+64 KiB. The timed sink discards bytes, so only its length is checked.
+
+Linux 6.12.121 `fs/fuse/file.c:fuse_direct_io` extracts the application's
+pages through `fuse_get_user_pages` and releases them after synchronous
+completion. The aligned live read already uses the caller's destination.
+`fuse_splice_read` selects `copy_splice_read` on FOPEN_DIRECT_IO.
+The [cached copy experiment](#guest-copy-control) measured a different
+path. Its saving cannot be subtracted from live bind timings.
+
+Guest first-pass milliseconds, tracing off, two independent VMs per
+cell. Run order was owner read, owner sendfile, local sendfile, local
+read, then the reverse. Guest timing excludes container startup.
+
+| Interrupt status | read | sendfile |
+| --- | ---: | ---: |
+| Owner | 113.99 / 115.25 | 672.11 / 781.04 |
+| Local | 138.17 / 113.45 | 758.31 / 645.19 |
+
+For the separate traced Docker `dd` runs, these are individual column
+medians over the seven full warm passes retained by the eight-run trace,
+in ms/GiB. Delivery includes publication, which took about 0.045 ms.
+The gap includes guest execution and peer parking. A local register
+read still exits HVF but avoids returning to the VM owner for that read.
+
+| Interrupt status | Span | Queue | Host service | Delivery | Gap | Owner returns in gaps |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Owner | 118.14 | 8.09 | 65.66 | 10.12 | 34.87 | 3,069 |
+| Local | 114.68 | 6.63 | 65.16 | 8.61 | 34.35 | 2,046 |
+
+Tracing off, owner/local/local/owner, fresh VMs. Each warm rate is
+the median of five timed Docker runs in MiB/s. CPU seconds cover
+the first 13 GiB. Use `--bind-flow pages` with the flags above.
+
+| Interrupt status | First | One reader | Two readers | Four readers | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Owner | 5,411 | 7,236 | 9,258 | 8,885 | 1.84 |
+| Local | 5,036 | 7,328 | 9,197 | 8,698 | 1.91 |
+| Local | 5,358 | 7,384 | 9,286 | 8,940 | 1.89 |
+| Owner | 5,278 | 7,324 | 9,421 | 8,697 | 1.90 |
+
+Averaging the two single-reader medians per mode gives a 1.0% gain.
+Two-reader throughput fell slightly. Keep this opt-in. All four VMs
+passed the live edit and byte checks above. With local reads enabled,
+a sibling exec completed in 36.06 ms during the 750 ms delayed read
+and the copied file matched. Host service still dominates the budget.
+
 ### Peer parking and guest cache trials
 
 Same host, image and 8 GiB profiles as above. With `-Dtree-handoff=true`,

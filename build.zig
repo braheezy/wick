@@ -326,6 +326,8 @@ pub fn build(b: *std.Build) void {
     options.addOption(u12, "project_spin", spin_override orelse 2048);
     if ((handoff or spin != 0) and !tree) linux_smoke.dependOn(&b.addFail("worker trials require tree").step);
     options.addOption(bool, "tree_handoff", handoff);
+    const local_status = b.option(bool, "fs-local-status", "Read FS IRQ status on the vCPU");
+    options.addOption(bool, "fs_local_status", local_status orelse false);
     options.addOption(u12, "tree_spin", spin);
     const refresh = b.option(bool, "tree-refresh", "Keep verified cached names valid under pressure") orelse false;
     if (refresh and !entries) linux_smoke.dependOn(&b.addFail("tree-refresh requires tree-entries").step);

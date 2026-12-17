@@ -548,11 +548,12 @@ def run(probe, image, *options):
     if program and len(options) == 4 and options[0] == "--bind-copy":
         import parity_bench
         method = options[1]
-        if method not in ("read", "sendfile", "vector"):
-            raise ValueError("expected read, sendfile or vector")
+        if method not in ("read", "sendfile", "vector", "live-read", "live-sendfile"):
+            raise ValueError("unknown bind copy method")
         return parity_bench.wick(probe, staging, image, "serve", *options[2:],
                                  runner=lambda bench: parity_bench.bind_copy(bench, program, method),
-                                 cache_probe=True, after_shutdown=parity_bench.record_copy,
+                                 cache_probe=not method.startswith("live-"),
+                                 after_shutdown=parity_bench.record_copy,
                                  place_reads=method == "vector")
     if program and len(options) == 3 and options[0] in (
             "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto",
