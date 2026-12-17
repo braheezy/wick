@@ -526,6 +526,92 @@ def snapshot_files():
             yield path, path.encode().ljust(4096, b"!")
 
 
+def publications(probe, staging, kernel, output, seed):
+    """Act as the sole writer and serialize complete batches with VM exits."""
+    import mmap
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
+            tempfile.TemporaryDirectory(dir=staging) as stage, open(output, "x") as stream:
+        root = Path(name)
+        project, store = root / "project", root / "store"
+        project.mkdir()
+        store.mkdir(mode=0o700)
+        shutil.copyfile(seed, root / "disk")
+        populate_bind(project / "f", prefix=b"first")
+        (project / "sub").mkdir()
+        (project / "sub/input").write_bytes(b"original")
+        expected = dict(snapshot_files())
+        for path, contents in expected.items():
+            target = project / path
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(contents)
+        paths = list(expected)[:100]
+        for base, count in enumerate((0, 0, 1, 100)):
+            changes = paths[:count]
+            for path in changes:
+                target = project / path
+                expected[path] = bytes([65 + base]) * 4096
+                if count == 1:
+                    with target.open("r+b") as file, mmap.mmap(file.fileno(), 4096) as view:
+                        view[:] = expected[path]
+                else:
+                    temp = project / "replacement"
+                    temp.write_bytes(expected[path])
+                    temp.replace(target)
+            args = [probe, stage, kernel, "serve", f"volumes={root}/disk",
+                    f"snapshot-base={base}", *("replace=" + path for path in changes),
+                    f"project-publish={project}", f"store={store}"]
+            with tempfile.TemporaryFile() as log, subprocess.Popen(
+                    args, stdout=log, stderr=subprocess.STDOUT) as vm:
+                try:
+                    for _ in range(400):
+                        text = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
+                        if "DOCKER_HOST=unix://" in text:
+                            socket_path = text.split("DOCKER_HOST=unix://")[1].splitlines()[0]
+                            break
+                        if vm.poll() is not None:
+                            raise RuntimeError(text[-1200:])
+                        time.sleep(.05)
+                    else:
+                        raise TimeoutError("no publication socket")
+                    bench = Bench("serve", socket_path, root, stream)
+                    if not base:
+                        bench.cli("pull", "-q", "alpine", timeout=300)
+                    match = re.search(r"publication generation=(\d+) edits=(\d+) ns=(\d+)", text)
+                    if not match or tuple(map(int, match.groups()[:2])) != (base + 1, count):
+                        raise RuntimeError("wrong publication")
+                    active = store / ".wick-publication" / ".wick-input"
+                    for path, contents in expected.items():
+                        if (active / path).read_bytes() != contents:
+                            raise RuntimeError("incorrect clone " + path)
+                    # Compare the full digest in Linux to fit the short output protocol.
+                    digest = hashlib.sha256()
+                    for path in sorted(expected):
+                        digest.update(expected[path])
+                    cmd = ('cd /d; test "$(head -c5 f)" = first; '
+                           f'test "$(cat pkg*/* | sha256sum)" = "{digest.hexdigest()}  -"; echo ok')
+                    for attempt in range(2):
+                        if attempt == 1 and base >= 1:
+                            (project / paths[0]).write_bytes(b"?" * 4096)
+                        result = bench.cli("run", "--rm", "--network", "none", "-v",
+                                           f"{project}:/d:ro", "alpine", "sh", "-ec", cmd)
+                        if result != b"ok\n":
+                            raise RuntimeError("guest read wrong generation")
+                    vm.terminate()
+                    if vm.wait(timeout=20) or active.exists():
+                        raise RuntimeError("generation handoff failed")
+                    ns = int(match[3])
+                    bench.emit(name="storage.bind.publication", status="ok", generation=base+1,
+                               edits=count, ns=ns, value=ns / 1e6, unit="ms")
+                    print("generation", base+1, "edits", count, "ms", ns / 1e6, flush=True)
+                except Exception:
+                    print(os.pread(log.fileno(), 65536, 0).decode(errors="replace")[-2500:])
+                    raise
+                finally:
+                    if vm.poll() is None:
+                        vm.kill()
+                    vm.wait()
+
+
 def snapshot_host_reads(bench, source):
     # macOS UBC control. Match the 512 KiB guest transfer size and
     # reuse the destination buffer. Only the first pass primes the clone.

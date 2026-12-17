@@ -136,9 +136,12 @@ Keep direct reads as the correctness control for arbitrary host writers.
 verified stable inputs across launches with the stock guest and no
 watcher. [Rolling read-ahead](BENCHMARKS.md#snapshot-read-ahead)
 reduced median first-read time from 350 to 301 ms per GiB. Capturing
-4043 entries cost 360–368 ms. Keep snapshots opt-in. For repeated
-builds, evaluate reusing unchanged inputs under explicit Wick-managed
-publication. Require writer coordination before reusing guest pages.
+4043 entries cost 360–368 ms. [Managed publication](BENCHMARKS.md#managed-snapshot-publication)
+reused a fixed tree across fresh VMs in a median 0.151 ms unchanged
+and 0.352 ms for one mapped edit. Keep snapshots opt-in. The benchmark
+writer supplies the complete change list. Before product use, require
+a coordinated writer and full recapture on lost history or tree changes.
+Guest pages remain private to each VM.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 

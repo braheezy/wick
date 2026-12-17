@@ -532,6 +532,9 @@ def run(probe, image, *options):
                                      runner=parity_bench.bind_delay)
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
                                  runner=parity_bench.bind_read, staged=True)
+    if program and len(options) == 3 and options[0] == "--bind-publication":
+        import parity_bench
+        return parity_bench.publications(probe, staging, image, *options[1:])
     if program and len(options) == 4 and options[0] == "--bind-race":
         import parity_bench
         return parity_bench.race(probe, staging, program, image, *options[1:])

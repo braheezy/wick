@@ -689,6 +689,26 @@ No guest memory is loaned to the hint. Failure disables hints until
 a fresh open and the regular preadv still runs. The
 `project-snapshot-plain=` control omits hints.
 
+[Managed publication](BENCHMARKS.md#managed-snapshot-publication) is
+a separate smoke mode. The supervisor owns one private disposable store
+per fixed source tree. Pass `snapshot-base=0 project-publish=/absolute/path`
+to capture once. For each subsequent boot supply the previous generation
+and up to 256 `replace=relative/path` arguments between the two options.
+The sole writer must supply every changed regular file, preserve exact
+path spelling and pause writes during preparation. Use a new store for
+topology changes, unknown history, failure or restart after a crash.
+An omitted edit deliberately leaves the captured file unchanged.
+
+An exclusive rename under `.wick-publication` claims the previous
+directory by source device, inode and generation. Only this private
+tree may be updated. Confined source opens reject links and each
+replacement requires a regular file already in the captured tree.
+After clean volume shutdown and export teardown, another exclusive
+rename makes the next generation available. Failures can strand a
+private tree, so the supervisor discards the whole disposable store.
+This protocol assumes trusted local state and provides no crash
+durability. Every VM starts with a cold guest page cache.
+
 ## 12. Correctness and security
 
 Guest-controlled memory and device requests must be treated as untrusted.

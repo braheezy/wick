@@ -114,3 +114,158 @@ test "unsupported entries abort the entire snapshot without following links" {
         try store.dir.access(t.io, "secret", .{});
     }
 }
+
+// A trusted supervisor owns one disposable store per fixed project tree.
+// Only a completed session hands the directory to the next generation.
+// A failed update or crash strands the active tree until store disposal.
+pub const Publication = struct {
+    dir: Io.Dir,
+    next: [96]u8 = undefined,
+    next_len: usize = 0,
+
+    const private = ".wick-publication";
+    const prefix = "replace=";
+    const limit = 256;
+
+    pub fn begin(
+        self: *Publication,
+        snapshot: *Snapshot,
+        base: u64,
+        edits: []const [:0]const u8,
+    ) !Io.Dir {
+        const start = Io.Clock.awake.now(snapshot.io);
+        if (edits.len > limit or (base == 0 and edits.len != 0)) return error.InvalidBatch;
+        const next = try std.math.add(u64, base, 1);
+        var stat: c.Stat = undefined;
+        if (c.fstat(snapshot.source.handle, &stat) != 0) return error.StatEntry;
+        const pattern = "ready-{d}-{d}-{d}";
+        const identity = .{ stat.dev, stat.ino };
+        const ready = try std.fmt.bufPrintSentinel(&self.next, pattern, identity ++ .{next}, 0);
+        self.next_len = ready.len;
+        const io = snapshot.io;
+        if (base == 0) try snapshot.store.createDir(io, private, .fromMode(0o700));
+        self.dir = try snapshot.store.openDir(io, private, .{ .follow_symlinks = false });
+        errdefer self.dir.close(io);
+        var initial = snapshot.*;
+        initial.store = self.dir;
+        const dest = if (base == 0) try initial.capture() else blk: {
+            var buf: [96]u8 = undefined;
+            const previous = try std.fmt.bufPrintSentinel(&buf, pattern, identity ++ .{base}, 0);
+            try self.move(previous, name);
+            break :blk try self.dir.openDir(io, name, .{ .follow_symlinks = false });
+        };
+        errdefer dest.close(io);
+        for (edits) |edit| try replace(snapshot.source, dest, edit);
+        const elapsed = start.durationTo(Io.Clock.awake.now(io));
+        std.log.info("publication generation={d} edits={d} ns={d}", .{
+            next, edits.len, elapsed.toNanoseconds(),
+        });
+        return dest;
+    }
+
+    // macOS 27.2 SDK stdio.h. Exclusive rename consumes a generation once.
+    fn move(self: *Publication, from: [:0]const u8, to: [:0]const u8) !void {
+        const fd = self.dir.handle;
+        if (sdk.renameatx_np(fd, from.ptr, fd, to.ptr, sdk.RENAME_EXCL) != 0)
+            return error.GenerationUnavailable;
+    }
+
+    pub fn finish(self: *Publication) !void {
+        try self.move(name, self.next[0..self.next_len :0]);
+    }
+
+    fn replace(source: Io.Dir, dest: Io.Dir, edit: [:0]const u8) !void {
+        if (!std.mem.startsWith(u8, edit, prefix)) return error.InvalidEdit;
+        const path = edit[prefix.len..];
+        if (path.len >= @sizeOf(@import("PathPool.zig").Buffer)) return error.InvalidEdit;
+        var parts = std.mem.splitScalar(u8, path, '/');
+        var depth: usize = 0;
+        while (parts.next()) |part| {
+            if (depth > max_depth or part.len == 0 or std.mem.eql(u8, part, ".") or
+                std.mem.eql(u8, part, "..")) return error.InvalidEdit;
+            depth += 1;
+        }
+        const fd = try regular(source, path);
+        defer if (c.close(fd) != 0) std.log.err("source close failed", .{});
+        const old = try regular(dest, path);
+        defer if (c.close(old) != 0) std.log.err("clone close failed", .{});
+        // The private destination has no concurrent readers or writers.
+        if (c.unlinkat(dest.handle, path.ptr, 0) != 0) return error.RemoveClone;
+        if (sdk.fclonefileat(fd, dest.handle, path.ptr, sdk.CLONE_NOOWNERCOPY) != 0)
+            return error.CloneFailed;
+    }
+
+    fn regular(dir: Io.Dir, path: [:0]const u8) !c.fd_t {
+        const fd = c.openat(dir.handle, path.ptr, @bitCast(confined));
+        if (fd < 0) return error.OpenEntry;
+        errdefer if (c.close(fd) != 0) std.log.err("entry close failed", .{});
+        var stat: c.Stat = undefined;
+        if (c.fstat(fd, &stat) != 0) return error.StatEntry;
+        if (!c.S.ISREG(stat.mode) or stat.nlink != 1) return error.UnsupportedEntry;
+        return fd;
+    }
+};
+
+test "publication consumes each generation once and never serves partial edits" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var store = t.tmpDir(.{});
+    defer store.cleanup();
+    var snapshot = Snapshot{ .io = t.io, .source = source.dir, .store = store.dir };
+    try source.dir.writeFile(t.io, .{ .sub_path = "f", .data = "first" });
+    var session: Publication = undefined;
+    var other: Publication = undefined;
+    const first = try session.begin(&snapshot, 0, &.{});
+    first.close(t.io);
+    defer session.dir.close(t.io);
+    try t.expectError(error.GenerationUnavailable, other.begin(&snapshot, 1, &.{}));
+    try session.finish();
+    try source.dir.writeFile(t.io, .{ .sub_path = "f", .data = "later" });
+    const second = try other.begin(&snapshot, 1, &.{"replace=f"});
+    defer other.dir.close(t.io);
+    {
+        defer second.close(t.io);
+        const data = try second.readFileAlloc(t.io, "f", t.allocator, .limited(6));
+        defer t.allocator.free(data);
+        try t.expectEqualStrings("later", data);
+    }
+    try other.finish();
+    var failed: Publication = undefined;
+    try t.expectError(error.GenerationUnavailable, failed.begin(&snapshot, 1, &.{}));
+    try t.expectError(error.InvalidEdit, failed.begin(&snapshot, 2, &.{
+        "replace=f", "replace=../escape",
+    }));
+    for (2..4) |base| {
+        try t.expectError(error.GenerationUnavailable, failed.begin(&snapshot, base, &.{}));
+    }
+}
+
+test "publication rejects invalid batches, source switches and linked replacements" {
+    const t = std.testing;
+    var source = t.tmpDir(.{ .iterate = true });
+    defer source.cleanup();
+    var store = t.tmpDir(.{});
+    defer store.cleanup();
+    var snapshot = Snapshot{ .io = t.io, .source = source.dir, .store = store.dir };
+    var session: Publication = undefined;
+    var overflow: [Publication.limit + 1][:0]const u8 = undefined;
+    @memset(&overflow, "replace=f");
+    try t.expectError(error.InvalidBatch, session.begin(&snapshot, 1, &overflow));
+    try t.expectError(error.InvalidBatch, session.begin(&snapshot, 0, &.{"replace=f"}));
+    try t.expectError(error.Overflow, session.begin(&snapshot, std.math.maxInt(u64), &.{}));
+    try source.dir.writeFile(t.io, .{ .sub_path = "f", .data = "input" });
+    const dest = try session.begin(&snapshot, 0, &.{});
+    dest.close(t.io);
+    defer session.dir.close(t.io);
+    try session.finish();
+    var next: Publication = undefined;
+    var wrong = snapshot;
+    wrong.source = store.dir;
+    try t.expectError(error.GenerationUnavailable, next.begin(&wrong, 1, &.{}));
+    try source.dir.deleteFile(t.io, "f");
+    try source.dir.symLink(t.io, "target", "f", .{});
+    try source.dir.writeFile(t.io, .{ .sub_path = "target", .data = "secret" });
+    try t.expectError(error.OpenEntry, next.begin(&snapshot, 1, &.{"replace=f"}));
+    try t.expectError(error.GenerationUnavailable, next.begin(&snapshot, 2, &.{}));
+}

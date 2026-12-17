@@ -1084,6 +1084,35 @@ for mode in snapshot-plain snapshot snapshot-warm snapshot-many; do
 done
 ```
 
+## Managed snapshot publication
+
+Three runs on Apple Silicon with the stock guest, two vCPUs and 8 GiB.
+Each run starts four successive VMs with the same disposable store and
+4,043-entry fixture. The timer covers the Zig claim and preparation of
+the private tree. It excludes creating the edit list, VM boot, guest
+reads, verification and teardown.
+
+| Input batch | Median ms | Range ms |
+| --- | ---: | ---: |
+| Fresh capture | 412.485 | 365.097–421.242 |
+| No changes | 0.151 | 0.147–0.176 |
+| One mapped edit | 0.352 | 0.332–0.359 |
+| 100 replacements | 21.977 | 18.339–24.129 |
+
+Each VM launches two Alpine containers. Both check the large file
+prefix and compare the full SHA-256 of the concatenated 4,000 small
+files inside Linux to stay within the 24-byte output limit. On reuse
+the writer changes a live file between launches without publishing.
+Both containers must still read the same generation. The host also
+compares each private file individually. This measures the benefit of
+a complete writer-supplied change set on a fixed tree. Arbitrary host
+writers and live Docker binds remain outside this experiment.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-publication \
+  "$work/publication.jsonl" "$work/seed.ext4"
+```
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

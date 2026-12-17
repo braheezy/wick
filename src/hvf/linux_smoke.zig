@@ -5,6 +5,8 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
+    var base: ?u64 = null;
+    var edits: []const [:0]const u8 = &.{};
     if (wick_enabled and !@import("options").replay and !cache_enabled and args.len > expected) {
         const last = args[args.len - 1];
         if (std.mem.startsWith(u8, last, "store=")) {
@@ -32,7 +34,8 @@ pub fn main(init: std.process.Init) !void {
             trial.generations = .demand_loss;
         trial.auto_invalidate = trial.generations != null or
             std.mem.startsWith(u8, option, "project-cache-auto=");
-        trial.advise = std.mem.startsWith(u8, option, "project-snapshot=");
+        const publish = std.mem.startsWith(u8, option, "project-publish=");
+        trial.advise = publish or std.mem.startsWith(u8, option, "project-snapshot=");
         trial.snapshot = trial.advise or std.mem.startsWith(u8, option, "project-snapshot-plain=");
         trial.place_reads = trial.snapshot or trial.auto_invalidate or
             std.mem.startsWith(u8, option, "project-cache-vector=");
@@ -51,6 +54,18 @@ pub fn main(init: std.process.Init) !void {
             trial.spin = @import("options").project_spin;
             trial.project = project;
             trial.project_writable = writable or sync;
+            if (publish) {
+                const end = args.len - 1;
+                var index = end;
+                while (index > expected and
+                    std.mem.startsWith(u8, args[index - 1], "replace=")) index -= 1;
+                const key = "snapshot-base=";
+                if (index <= expected or !std.mem.startsWith(u8, args[index - 1], key))
+                    return error.MissingBase;
+                base = try std.fmt.parseInt(u64, args[index - 1][key.len..], 10);
+                edits = args[index..end];
+                args = args[0..index];
+            }
             if (sync) {
                 const state = "workspace-state=";
                 if (!volumes_enabled or args.len <= expected + 1 or
@@ -258,7 +273,13 @@ pub fn main(init: std.process.Init) !void {
     }
     var captured = false;
     defer if (captured) Snapshot.remove(init.io, trial.store.?);
-    defer if (root) |dir| dir.deinit();
+    var publication: Snapshot.Publication = undefined;
+    var active = false;
+    defer if (active) publication.dir.close(init.io);
+    var released = false;
+    defer if (!released) {
+        if (root) |dir| dir.deinit();
+    };
     var grant = std.atomic.Value(u8).init(0);
     var writeback: @import("wick").Writeback = undefined;
     var source_root: ?std.Io.Dir = null;
@@ -312,8 +333,13 @@ pub fn main(init: std.process.Init) !void {
             const source = try Export.pinProject(init.io, path, root.?, trial.store.?, volume_path);
             defer source.close(init.io);
             var snapshot = Snapshot{ .io = init.io, .store = trial.store.?, .source = source };
-            const dest = try snapshot.capture();
-            captured = true;
+            const dest = if (base) |generation| blk: {
+                if (volume_path == null) return error.MissingVolumeDisk;
+                const tree = try publication.begin(&snapshot, generation, edits);
+                active = true;
+                break :blk tree;
+            } else try snapshot.capture();
+            captured = !active;
             errdefer dest.close(init.io);
             try project.adoptProject(dest);
         } else try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
@@ -324,7 +350,13 @@ pub fn main(init: std.process.Init) !void {
     }
     if (volume_path) |path| {
         if (root == null) return error.MissingStage;
-        return volumeSession(init.io, image, root.?, trial, lose_exit, path);
+        try volumeSession(init.io, image, root.?, trial, lose_exit, path);
+        if (active) {
+            root.?.deinit();
+            released = true;
+            try publication.finish();
+        }
+        return;
     }
     if (!block_enabled) {
         if (@import("options").vm_recovery and @import("options").idle_sample and !wick_enabled and !fs_enabled) {
