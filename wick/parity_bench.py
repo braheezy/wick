@@ -28,12 +28,12 @@ MATRIX = {
     "pair": ("cli.exec", "api.lifecycle", "api.exec", "resources.density"),
     "nat": ("network.iperf.single", "network.iperf.parallel", "network.http.connections"),
 }
+DENSITY = 20
 GAPS = {
     "cli.stdout": "attached image output is a bounded text line per stream",
     "cli.stdin": "image stdin is closed",
     "cli.build": "no BuildKit endpoint",
     "cli.parallel": "four attached runs exceed single attached slot",
-    "resources.density": "two detached slots and no stats endpoint",
     "network.iperf.single": "registry restricted to Docker Hub library images",
     "network.iperf.parallel": "registry restricted to Docker Hub library images",
 }
@@ -204,18 +204,20 @@ class Bench:
             self.measure("cli.exec", lambda: self.cli("exec", self.holder, "true", discard=True))
             self.measure("api.lifecycle", self.lifecycle)
             self.measure("api.exec", self.execute, check=self.inspect)
-        self.measure("resources.density", self.density, "containers/s", 20)
+        self.measure("resources.density", self.density, "containers/s", DENSITY)
 
     def density(self):
         names = []
         try:
-            for i in range(20):
+            for i in range(DENSITY):
                 name = self.prefix + "d" + str(i)
                 self.cli("run", "-d", "--name", name, "alpine", "sleep", "3600")
                 names.append(name)
             stats = self.cli("stats", "--no-stream", "--format", "{{json .}}", *names)
             rows = [json.loads(line) for line in stats.splitlines()]
-            if len(rows) != len(names):
+            if (len(rows) != len(names) or {row["Name"] for row in rows} != set(names)
+                    or any(int(row["PIDs"]) < 1 or row["MemUsage"].startswith("0B ")
+                           for row in rows)):
                 raise RuntimeError("incomplete stats")
             self.emit(name="resources.density", status="stats", stats=rows)
         finally:
@@ -1074,7 +1076,10 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
         project, store = root / "project", root / "store"
         project.mkdir(mode=0o700)
         store.mkdir(mode=0o700)
-        args = [probe, stage, kernel, "pair" if mode == "pair" else "serve"]
+        policy = "pair" if mode == "pair" else "serve"
+        if mode == "pair" and runner is Bench.run:
+            policy = f"slots={DENSITY}"
+        args = [probe, stage, kernel, policy]
         if seed:
             project.chmod(0o777)
             shutil.copyfile(seed, root / "disk")

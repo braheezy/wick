@@ -362,7 +362,7 @@ pub fn run(io: Io, nat: bool, slot_index: u8, setup: ?i32, saved: ?*LaunchRecord
         slot.len = data.len;
     }
     if (settings.layers > 32) return error.TooManyLayers;
-    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index);
+    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup != null);
     const tree = if (settings.volume) |volume|
         try @import("volume_guest.zig").prepare(io, volume)
     else

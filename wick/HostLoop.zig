@@ -7,14 +7,14 @@ const c = @import("c");
 const xev = @import("xev").Kqueue;
 const Server = @import("server.zig");
 const idle_ms = 15_000;
-const max_clients = 8;
+const min_clients = 8;
 
 loop: xev.Loop,
 cancel: Watch = .{},
 guest: Watch = .{ .persistent = true },
 shutdown: Watch = .{},
 listener: Watch = .{},
-clients: [max_clients]Client = @splat(.{}),
+clients: []Client = &.{},
 preparations: [@import("compose/wire.zig").parallel_max]Preparation = @splat(.{}),
 follow: Follow = .{},
 timer: xev.Completion = .{},
@@ -254,7 +254,13 @@ const Client = struct {
 pub fn create(server: *Server, notify: i32) !*HostLoop {
     const self = try std.heap.page_allocator.create(HostLoop);
     errdefer std.heap.page_allocator.destroy(self);
-    self.* = .{ .loop = try xev.Loop.init(.{}) };
+    // A multi-container Docker command may connect every slot before
+    // sending its first complete request. Keep read buffers stable until join.
+    const capacity = @max(min_clients, server.pool.?.all().len);
+    const clients = try std.heap.page_allocator.alloc(Client, capacity);
+    errdefer std.heap.page_allocator.free(clients);
+    @memset(clients, .{});
+    self.* = .{ .loop = try xev.Loop.init(.{}), .clients = clients };
     if (server.workspace) |ws| {
         if (ws.events[0] >= 0) self.follow.event.arm(&self.loop, ws.events[0], &self.follow.byte);
     }
@@ -271,7 +277,8 @@ pub fn destroy(self: *HostLoop) void {
     if (self.follow.worker != null) self.follow.join();
     if (self.follow.scans != 0) std.log.info("workspace scans={d}", .{self.follow.scans});
     for (&self.preparations) |*job| job.finish(self, true);
-    for (&self.clients) |*client| Server.close(client.fd);
+    for (self.clients) |*client| Server.close(client.fd);
+    std.heap.page_allocator.free(self.clients);
     std.heap.page_allocator.destroy(self);
 }
 
@@ -285,7 +292,7 @@ fn deadlines(self: *HostLoop) !void {
     if (self.timer_armed) return;
     var delay: ?u64 = null;
     const now = self.loop.now();
-    for (&self.clients) |*client| {
+    for (self.clients) |*client| {
         if (client.fd < 0 or client.deadline_ms == 0) continue;
         if (client.deadline_ms <= now) {
             // Wake the pending read with EOF. Keep its fd and storage until
@@ -310,7 +317,7 @@ fn accept(self: *HostLoop, server: *Server) !void {
         error.WouldBlock => return,
         else => return err,
     };
-    for (&self.clients) |*client| {
+    for (self.clients) |*client| {
         if (client.fd >= 0) continue;
         client.fd = fd;
         client.count = 0;
@@ -341,7 +348,7 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 return .client;
             }
             if (try self.follow.step(&self.loop, server)) return .client;
-            for (&self.clients) |*client| {
+            for (self.clients) |*client| {
                 if (!client.watch.ready) continue;
                 const fd = client.fd;
                 try client.handle(&self.loop, server);
@@ -375,7 +382,8 @@ test "idle reader retires through EOF before its completion storage is reused" {
     var sockets: [2]i32 = undefined;
     try t.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets) == 0);
     defer Server.close(sockets[1]);
-    var host = HostLoop{ .loop = try xev.Loop.init(.{}) };
+    var clients: [1]Client = .{.{}};
+    var host = HostLoop{ .loop = try xev.Loop.init(.{}), .clients = &clients };
     const client = &host.clients[0];
     client.fd = sockets[0];
     defer Server.close(client.fd);

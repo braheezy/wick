@@ -21,6 +21,8 @@ upload: bool = false,
 last: u8 = 0,
 inline_exec: protocol.InlineExec = .{},
 execution: ?ExecChild = null,
+samples: u8 = 0,
+first_sample: ?std.Io.Timestamp = null,
 refresh_pending: bool = false,
 refresh_pid: i32 = -1,
 retained: usize = 0,
@@ -175,7 +177,10 @@ const Live = struct {
         if (polls[1].fd < 0 and polls[2].fd < 0) polls[3].fd = self.target;
         if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
         if (polls[4].fd < 0 and self.refresh_pending) try live.refresh();
-        return self.timeout();
+        const stop_ms = try self.timeout();
+        if (polls[4].fd >= 0 or self.samples == 0) return stop_ms;
+        const ms = self.sampleDelay();
+        return if (stop_ms < 0) ms else @min(ms, stop_ms);
     }
 
     fn step(live: *Live) !bool {
@@ -186,6 +191,8 @@ const Live = struct {
         if (polls[4].revents != 0) {
             if (self.pool) |pool| try live.setup(pool) else polls[4].fd = -1;
         }
+        if (polls[4].fd < 0 and self.samples != 0 and self.sampleDelay() == 0)
+            try self.reportSample();
         for (polls[1..3], "OE") |*pipe, kind| {
             if (pipe.revents != 0) try self.drain(pipe, kind, null);
         }
@@ -221,6 +228,23 @@ fn signal(self: *Service, sig: linux.SIG) !void {
     if (result != 0 and linux.errno(result) != .SRCH) return error.SignalFailed;
 }
 
+fn sampleDelay(self: *Service) i32 {
+    const first = self.first_sample orelse return 0;
+    return @intCast(@max(0, 1000 - first.durationTo(now()).toMilliseconds()));
+}
+
+fn reportSample(self: *Service) !void {
+    var buf: [32]u8 = undefined;
+    const value = @import("cgroup.zig").sample(self.slot_index) catch {
+        self.samples = 0;
+        self.first_sample = null;
+        return self.send(try std.fmt.bufPrint(&buf, "1 s {c} !\n", .{self.id}));
+    };
+    self.samples -= 1;
+    self.first_sample = if (self.samples == 0) null else now();
+    try self.send(try std.fmt.bufPrint(&buf, "1 s {c} {s}\n", .{ self.id, value.encode() }));
+}
+
 fn timeout(self: *Service) !i32 {
     if (self.grace_ms < 0 or self.killed) return -1;
     const remaining = self.grace_ms - self.stop_at.durationTo(now()).toMilliseconds();
@@ -242,6 +266,12 @@ fn control(self: *Service, awaiting_ack: bool) !bool {
 
 fn command(self: *Service, buf: []const u8) !void {
     const n = buf.len;
+    if (n == 8 and std.mem.eql(u8, buf[0..4], "1 S ") and buf[5] == ' ') {
+        if (self.pool == null or self.samples != 0 or (buf[6] != '1' and buf[6] != '2'))
+            return error.BadServiceCommand;
+        self.samples = buf[6] - '0';
+        return;
+    }
     if (n == 6 and std.mem.eql(u8, buf[0..4], "1 R ")) {
         if (self.pool == null or !self.pool.?.volumes or self.refresh_pending or
             self.refresh_pid > 0) return error.BadServiceCommand;
@@ -398,9 +428,9 @@ const Pool = struct {
 
     fn send(self: *Pool, id: u8, line: []const u8) !void {
         if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
-        // Each slot admits at most one start, one exec, one refresh and one stop before ACK.
+        // Each slot admits at most one start, one exec, one refresh, one stats request and one stop before ACK.
         // One shared volume mutation may also cross the acknowledgement.
-        for (0..4 * self.slots.len + 2) |_| if (try self.receive(id)) return;
+        for (0..5 * self.slots.len + 2) |_| if (try self.receive(id)) return;
         return error.MissingAck;
     }
 
@@ -490,7 +520,7 @@ pub fn servePool(
     greeting: protocol.PoolMode.Greeting,
 ) !void {
     var records: [limits.max]?Live = @splat(null);
-    try @import("cgroup.zig").init();
+    try @import("cgroup.zig").initPool();
     var pool = Pool{
         .fd = fd,
         .volumes = volumes,

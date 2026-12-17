@@ -384,3 +384,39 @@ test "pool greetings preserve legacy wire bytes and reject unsupported capacitie
     try t.expectError(error.InvalidSlotCount, PoolMode.decode("1 PAIR 01\n"));
     try t.expect(try PoolMode.decode("1 STOP\n") == null);
 }
+
+// Pool stats fit one 32-byte console record, including CRLF. Memory is
+// charged in pages. Reject counters outside the wire range instead of wrapping.
+pub const Sample = struct {
+    cpu_us: u48,
+    memory_kib: u32,
+    pids: u16,
+
+    pub fn encode(self: Sample) [24]u8 {
+        var bytes: [12]u8 = undefined;
+        std.mem.writeInt(u48, bytes[0..6], self.cpu_us, .big);
+        std.mem.writeInt(u32, bytes[6..10], self.memory_kib, .big);
+        std.mem.writeInt(u16, bytes[10..12], self.pids, .big);
+        return std.fmt.bytesToHex(bytes, .lower);
+    }
+
+    pub fn decode(data: []const u8) !Sample {
+        if (data.len != 24) return error.BadGuestFrame;
+        var bytes: [12]u8 = undefined;
+        _ = std.fmt.hexToBytes(&bytes, data) catch return error.BadGuestFrame;
+        return .{
+            .cpu_us = std.mem.readInt(u48, bytes[0..6], .big),
+            .memory_kib = std.mem.readInt(u32, bytes[6..10], .big),
+            .pids = std.mem.readInt(u16, bytes[10..12], .big),
+        };
+    }
+};
+
+test "pool stats counters have fixed widths and strict framing" {
+    const sample = Sample{ .cpu_us = 0x123456789abc, .memory_kib = 4096, .pids = 17 };
+    const frame = sample.encode();
+    try std.testing.expectEqualStrings("123456789abc000010000011", &frame);
+    try std.testing.expectEqual(sample, try Sample.decode(&frame));
+    try std.testing.expectError(error.BadGuestFrame, Sample.decode(frame[1..]));
+    try std.testing.expectError(error.BadGuestFrame, Sample.decode("123456789abc00001000001z"));
+}

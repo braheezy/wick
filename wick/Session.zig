@@ -268,6 +268,8 @@ fn process(self: *Session) !usize {
             }
             const slot = try Server.slots.decode(line[4], pool.all().len);
             server = pool.all()[slot];
+            if (line[2] == 's' and self.commands[slot].stats.load(.acquire) != 0)
+                return error.BadGuestFrame;
             if (line[2] == 'r' and self.commands[slot].refresh.load(.acquire))
                 return error.BadGuestFrame;
             if (line[2] == 'X') {
@@ -413,7 +415,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
             } else if (line[4] != self.number) return error.BadGuestFrame;
             switch (line[2]) {
                 'X', 'O', 'E' => {},
-                'x', 'o', 'e', 'r' => if (!self.detached) return error.BadGuestFrame,
+                'x', 'o', 'e', 'r', 's' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
             }
         },
@@ -935,6 +937,7 @@ const Commands = struct {
     upload: []const u8 = &.{},
     inline_exec: @import("protocol.zig").InlineExec = .{},
     refresh: std.atomic.Value(bool) = .init(false),
+    stats: std.atomic.Value(u8) = .init(0),
     stop: std.atomic.Value(u8) = .init(0),
 
     fn publish(self: *Commands, record: *Server, stopping: bool, io: std.Io) !bool {
@@ -946,6 +949,11 @@ const Commands = struct {
             const timestamp = std.math.cast(u63, ns) orelse return error.InvalidHostTime;
             const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
             self.start.store(publish_bit | timestamp, .release);
+            pending = true;
+        }
+        if (record.detached.stats.pending != 0) {
+            self.stats.store(record.detached.stats.pending, .release);
+            record.detached.stats.pending = 0;
             pending = true;
         }
         if (record.refresh == .pending and !stopping) {
@@ -978,10 +986,12 @@ const Commands = struct {
         self.refresh.store(false, .release);
         self.exec.store(0, .release);
         self.stop.store(0, .release);
+        self.stats.store(0, .release);
     }
 
     fn take(self: *Commands, id: u8, output: *[32]u8) !?[]const u8 {
         const stopping = self.stop.load(.acquire) != 0;
+        const sampling = self.stats.load(.acquire) != 0;
         const refreshing = self.refresh.load(.acquire);
         const executing = self.exec.load(.acquire) != 0;
         if (self.start.load(.acquire) != 0) {
@@ -1000,6 +1010,10 @@ const Commands = struct {
                 @memcpy(pages[4..][0..self.upload.len], self.upload);
                 return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}{s}\n", .{ id, serial, self.inline_exec.suffix() });
             }
+        }
+        if (sampling) {
+            const n = self.stats.swap(0, .acquire);
+            if (n != 0) return try std.fmt.bufPrint(output, "1 S {c} {d}\n", .{ id, n });
         }
         if (refreshing and self.refresh.swap(false, .acquire))
             return try std.fmt.bufPrint(output, "1 R {c}\n", .{id});
@@ -1202,4 +1216,21 @@ test "one-slot session ignores inactive mailboxes and rejects out-of-pool replie
     try t.expectError(error.UnknownService, exchange(&session, "1 X 2 0", &.{}));
     try t.expect(session.phase == .running and session.count == 0);
     try t.expectEqual(1, session.commands[1].stop.load(.acquire));
+}
+
+test "stats controls deliver once and retire before slot reuse" {
+    const t = std.testing;
+    var slot = Server{ .listener = -1, .state = .running, .number = '1' };
+    var commands = Commands{};
+    var output: [32]u8 = undefined;
+    try t.expectError(error.BadGuestFrame, Server.exchange(&slot, "1 s 1 !", &output));
+    slot.detached.stats.pending = 2;
+    try t.expect(try commands.publish(&slot, false, t.io));
+    try t.expect(!try commands.publish(&slot, false, t.io));
+    try t.expectEqualStrings("1 S 1 2\n", (try commands.take('1', &output)).?);
+    try t.expect(try commands.take('1', &output) == null);
+    slot.detached.stats.pending = 1;
+    try t.expect(try commands.publish(&slot, false, t.io));
+    commands.retire();
+    try t.expect(try commands.take('1', &output) == null);
 }

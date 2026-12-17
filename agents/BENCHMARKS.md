@@ -17,6 +17,23 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Density with pooled service statistics
+
+December 16, 2026. Wick ReleaseSafe on the M3 Pro, two vCPUs and 8 GiB,
+Linux 6.12.121-wisp, Docker CLI 29.10.2, Alpine manifest `b5ac4df5e996`.
+The [pair parity command](#reproduce) now boots 20 slots for all four
+rows. The separate `--pair` integration test still uses two.
+
+Wick measured **14.536 / 14.368 containers/s** and **14.237 / 14.129**
+on a repeat. Kiri 0.3.3 previously measured **19.967 / 19.772** below.
+Kiri was not rerun.
+Each iteration includes 20 serial detached Alpine starts, a single
+`docker stats --no-stream` across all names and `docker rm -f` for all
+20. Each run returned 160 distinct container IDs with positive memory
+and PID counts across three warmups and five measurements. The [one-second sampling interval](DETACHED.md#service-statistics)
+accounts for about a second of Wick's 1.38–1.40 s median iteration. This
+workload measures the whole lifecycle including sampling.
+
 ### Comparison after snapshot discovery
 
 December 16, 2026, M3 Pro. Wick revision `67789d4` in ReleaseSafe

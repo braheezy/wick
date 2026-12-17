@@ -151,8 +151,30 @@ and plain kill send KILL immediately. Stop completes after observed exit.
 
 Docker Engine API v1.52 support here covers full IDs and simple names,
 unfiltered ps and ps -a, selected inspect fields, snapshot logs, wait, stop,
-kill and removal after exit. Follow, log tail selection, forced removal,
-and restart persistence remain outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
+kill, removal after exit and forced removal of running detached containers.
+`docker rm -f` sends KILL and completes after reaping. Follow, log tail
+selection and restart persistence remain outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
+
+## Service statistics
+
+For running pooled services, `docker stats --no-stream NAME...` uses
+Engine API v1.52 ContainerStats with `stream=false`. One request per slot
+can wait for samples. A second concurrent request or an exit during
+sampling returns 409. PID 1 takes two cgroup samples one second apart
+using the existing poll loop. The slots sample concurrently. The API
+also accepts `one-shot=true` with `stream=false` for a single reading.
+
+Wick control v1 sends `1 S <slot> <count>` with count 1 or 2. Each
+`1 s <slot> <data>` reply carries 24 hex digits in big-endian field order
+(48-bit CPU microseconds, 32-bit memory KiB, 16-bit task count) or `!`
+on read or range failure. Each reply uses the normal slot ACK. Exit
+retires any outstanding request before reuse.
+
+[Stats.zig](../wick/Stats.zig) reports CPU time, memory usage and task
+counts from `cpu.stat`, `memory.current` and `pids.current`. Aggregate CPU
+capacity uses host elapsed time times configured guest vCPUs. Unlimited
+memory uses configured guest RAM. Streaming, network and block I/O
+counters are unsupported. Docker can display zeros for omitted fields.
 
 ## Running commands inside a service
 
@@ -220,8 +242,8 @@ controller unlimited within the VM. A PID limit of -1 also means unlimited.
 Use the three flags above. Custom CPU periods, quotas, shares, CPU sets,
 swap limits, memory reservations and cgroup parents are rejected.
 
-PID 1 mounts cgroup v2 outside the container root. Each limited workload gets
-a fresh group. The launcher joins after extraction and before dropping
+PID 1 mounts cgroup v2 outside the container root. Each pooled service and
+each limited serial workload gets a fresh group. The launcher joins after extraction and before dropping
 privileges. Staging memory and existing tmpfs image pages remain outside the
 workload budget. Exec uses Linux `clone3(CLONE_INTO_CGROUP)` so even the first
 task of an exec must fit. At a full PID limit, exec returns 126. The privileged
@@ -320,9 +342,9 @@ The capacity is fixed for the lifetime of the VM. `pair` still selects two,
 and `serve` keeps the serial foreground and detached paths. All pool sizes
 use the same kqueue worker, detached lifecycle, private bridge, and Compose
 snapshot API. A created or exited container still occupies a slot until
-removal. Preparation reserves its slot until the worker joins. The service
-limit is independent of the eight partial HTTP requests and eight
-outstanding preparation requests.
+removal. Preparation reserves its slot until the worker joins. The HTTP worker
+allows one partial request per configured slot with a minimum of eight
+readers. The preparation queue still admits eight outstanding requests.
 
 [Pool.zig](../wick/Pool.zig) allocates extra records once at startup and
 keeps their addresses stable. The first record owns the shared listener and

@@ -766,6 +766,8 @@ fn bootGuest(
                 trial.policy != .clients and scheduler == null);
         }
         if (trial.store) |dir| {
+            server.guest_bytes = ram.len;
+            server.guest_cpus = @import("options").cpus;
             server.setImageStore(.{ .io = io, .allocator = std.heap.page_allocator, .dir = dir });
         }
         server.source = if (trial.store == null) trial.source else null;

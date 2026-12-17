@@ -24,6 +24,8 @@ const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, ed
 listener: i32,
 writeback: ?*Writeback = null,
 pool: ?*Pool = null,
+guest_bytes: u64 = 0,
+guest_cpus: u32 = 1,
 index: u8 = 0,
 start_pending: bool = false,
 refresh: enum { idle, pending, sent } = .idle,
@@ -110,7 +112,8 @@ pub fn open(self: *Server, replay: bool) !void {
         return error.BindFailed;
     }
     errdefer unlink(&self.path);
-    if (c.listen(self.listener, 8) != 0) return error.ListenFailed;
+    // Docker opens one connection per target for multi-container stats and rm.
+    if (c.listen(self.listener, slots.max) != 0) return error.ListenFailed;
     std.log.info("DOCKER_HOST=unix://{s}", .{name});
 }
 
@@ -141,6 +144,7 @@ pub fn deinit(self: *Server) void {
     close(self.attached);
     close(self.waiting);
     close(self.detached.stop_fd);
+    close(self.detached.stats.fd);
     close(self.detached.wait_fd);
     close(self.volume_store.fd);
     if (self.replay) {
@@ -353,7 +357,7 @@ fn awaitingInspect(self: *Server) bool {
 fn retains(self: *const Server, fd: i32) bool {
     if (self.preparation) |job| if (job.fd == fd) return true;
     return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or
-        self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
+        self.detached.stats.fd == fd or self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
 }
 
 fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
@@ -982,6 +986,11 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             return error.BadGuestFrame;
         const data = line[6..];
         switch (line[2]) {
+            's' => {
+                try self.detached.stats.frame(self, data);
+                output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                return 6;
+            },
             'r' => {
                 if (self.refresh != .sent or data.len != 1) return error.BadGuestFrame;
                 switch (data[0]) {
@@ -1019,7 +1028,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         }
         try self.finish(self.exit_code);
         if (self.replay) try self.verify();
-        if (self.automatic) self.state = .empty;
+        if (self.automatic or self.detached.remove_on_exit) self.state = .empty;
         if (self.pool != null) {
             output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
             return 6;
@@ -1345,6 +1354,7 @@ fn finishClients(self: *Server) !void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    self.detached.stats.cancel();
     self.refresh = .idle;
     self.refresh_failures = 0;
     if (self.state == .running and self.detached.project) {

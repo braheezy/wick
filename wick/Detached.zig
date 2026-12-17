@@ -20,7 +20,9 @@ name: [64]u8 = undefined,
 name_len: usize = 0,
 image: [256]u8 = undefined,
 image_len: usize = 0,
+stats: @import("Stats.zig") = .{},
 stop_fd: i32 = -1,
+remove_on_exit: bool = false,
 wait_fd: i32 = -1,
 grace: ?u8 = null,
 // Retain stream selection and binary data, including partial lines. At
@@ -247,6 +249,8 @@ pub fn handle(
         try self.inspect(server, fd, id);
     } else if (get and std.mem.eql(u8, action, "/logs")) {
         try self.logs(fd, request.path);
+    } else if (get and std.mem.eql(u8, action, "/stats")) {
+        try self.stats.request(server, fd, request.path);
     } else if (post and (kill or std.mem.eql(u8, action, "/stop"))) {
         if (server.state != .running or self.stop_fd >= 0) {
             try Server.respond(fd, "409 Conflict", "{\"message\":\"cannot stop container\"}");
@@ -257,7 +261,13 @@ pub fn handle(
     } else if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
         server.state == .running)
     {
-        try Server.respond(fd, "409 Conflict", "{\"message\":\"container is running\"}");
+        const query = std.mem.indexOfScalar(u8, request.path, '?') orelse request.path.len;
+        const flags = request.path[query..];
+        if (self.stop_fd < 0 and (std.mem.eql(u8, flags, "?force=1") or std.mem.eql(u8, flags, "?force=true"))) {
+            self.grace = 0;
+            self.stop_fd = fd;
+            self.remove_on_exit = true;
+        } else try Server.respond(fd, "409 Conflict", "{\"message\":\"container is running\"}");
     } else return false;
     return true;
 }

@@ -119,6 +119,12 @@ def exercise(wick, root, host, mode, stage):
         assert not initial.st_mode & 0o222
         assert compose("ps").count("running") == count
         assert len(invoke("docker", "ps", "-q").splitlines()) == count
+        if count == 32:
+            names = {f"trial-{service}-1" for service in services}
+            stats = invoke("docker", "stats", "--no-stream", "--format", "{{json .}}", *sorted(names))
+            rows = [json.loads(line) for line in stats.splitlines()]
+            assert len(rows) == count and {row["Name"] for row in rows} == names
+            assert all(int(row["PIDs"]) > 0 for row in rows)
         assert compose("up", "-d").count("keep ") == count
         first = inspect("s00")["Id"]
         target = inspect(last)["Id"]

@@ -211,9 +211,33 @@ def pair(cli, request, docker, env, work):
             {"Image": "alpine", "HostConfig": {"NetworkMode": "wick"}})
     cli("run", "-d", "--network", "none", "--name", "solo", "alpine", "sleep", "60")
     unreachable("solo", "10.74.0.2")
-    cli("kill", "solo")
-    cli("rm", "solo")
-    cli("run", "-d", "--name", "limited", "--pids-limit=1", "alpine", "sleep", "60")
+    stats = "/v1.52/containers/alpha/stats"
+    request("GET", stats, 400)
+    request("GET", stats + "?stream=false&stream=true", 400)
+    sample = json.loads(request("GET", stats + "?one-shot=true&stream=false", 200))
+    if (sample["id"] != a or sample["memory_stats"]["limit"] != 32 * 1024**2
+            or sample["pids_stats"]["limit"] != 8 or sample["pids_stats"]["current"] < 1
+            or sample["cpu_stats"]["cpu_usage"]["total_usage"] <= 0):
+        raise RuntimeError(("bad service counters", sample))
+    request("DELETE", "/v1.52/containers/solo", 409)
+    request("DELETE", "/v1.52/containers/solo?force=0", 409)
+    with socket.socket(socket.AF_UNIX) as pending:
+        pending.settimeout(5)
+        pending.connect(env["DOCKER_HOST"].removeprefix("unix://"))
+        pending.sendall(b"GET /v1.52/containers/solo/stats?stream=false HTTP/1.1\r\nHost: wick\r\n\r\n")
+        request("GET", "/v1.52/containers/solo/stats?stream=false", 409)
+        cli("rm", "-f", "solo")
+        with http.client.HTTPResponse(pending) as response:
+            response.begin()
+            if response.status != 409:
+                raise RuntimeError(("stats survived exit", response.status))
+    request("GET", "/v1.52/containers/solo/json", 404)
+    cli("run", "-d", "--name", "limited", "--pids-limit=1", "alpine",
+        "sh", "-c", "while :; do :; done")
+    cpu = cli("stats", "--no-stream", "--format", "{{.CPUPerc}}", "limited")
+    if not float(cpu.strip().removesuffix(b"%")) > 0:
+        raise RuntimeError(("busy service reported no CPU", cpu))
+    print("verified pooled stats, limits, forced removal and stats cancellation", flush=True)
     denied = subprocess.run([docker, "exec", "limited", "true"], env=env, capture_output=True, timeout=5)
     if denied.returncode not in (125, 126):
         raise RuntimeError(("PID cap failed", denied))
