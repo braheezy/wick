@@ -6,6 +6,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
     if (std.mem.eql(u8, arg, "bind-prime")) return;
+    if (std.mem.eql(u8, arg, "bind-sizes")) {
+        const size = args.next() orelse return error.NoSize;
+        const lanes = args.next() orelse return error.NoLanes;
+        const digest = args.next() orelse return error.NoDigest;
+        return @import("bind_sizes.zig").run(io, .{
+            .size = size,
+            .lanes = lanes,
+            .digest = digest,
+        });
+    }
     if (std.mem.eql(u8, arg, "bind-race")) return @import("bind_race.zig").run(io, true);
     if (std.mem.eql(u8, arg, "bind-race-mapped")) return @import("bind_race.zig").run(io, false);
     if (std.mem.eql(u8, arg, "bind-read")) return transfer(io, false);

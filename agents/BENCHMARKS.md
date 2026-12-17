@@ -570,6 +570,62 @@ passed the live edit and byte checks above. With local reads enabled,
 a sibling exec completed in 36.06 ms during the 750 ms delayed read
 and the copied file matched. Host service still dominates the budget.
 
+### Smaller direct reads and guest concurrency
+
+Same M3 Pro and 1 MiB, 1,024 descriptor setup as above. The offline
+`wick-test` process reads exactly 32 MiB into prefaulted memory. It
+uses one descriptor and either one thread or two threads alternating
+disjoint chunks with positional reads. The guest timer includes thread
+creation and join. Container startup, buffer initialization and SHA-256
+verification are outside the timer. Every pass verifies the entire
+result against the host digest. This uses fresh destinations across a
+32 MiB buffer, unlike the 1 MiB buffer reused by the earlier read loop.
+
+Run order was normal, pages, pages, normal in separate VMs. Each cell
+shows both warm medians in MiB/s, five samples after one warmup. Two
+threads report aggregate throughput for the same 32 MiB. Normal uses
+direct placement only at 1 MiB. Pages allows any exact whole-page
+request. The 1 MiB row controls for variation with identical placement.
+
+| KiB | Normal, one | Pages, one | Normal, two | Pages, two |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 120 / 116 | 109 / 107 | 213 / 207 | 210 / 216 |
+| 16 | 453 / 446 | 406 / 400 | 812 / 795 | 885 / 868 |
+| 64 | 1,403 / 1,317 | 1,474 / 1,429 | 2,464 / 2,296 | 2,470 / 2,427 |
+| 128 | 2,843 / 2,320 | 2,213 / 2,259 | 3,005 / 3,570 | 3,767 / 3,723 |
+| 256 | 3,628 / 3,629 | 3,160 / 3,269 | 5,759 / 5,375 | 4,625 / 4,577 |
+| 512 | 4,859 / 4,568 | 4,260 / 4,148 | 6,172 / 5,667 | 5,283 / 5,159 |
+| 1,024 | 5,161 / 5,009 | 5,091 / 4,984 | 5,329 / 5,694 | 5,764 / 5,748 |
+
+Each VM read 2,688 MiB. Normal placed 384 MiB directly. Pages placed
+all 134,784 requests directly with 30,453 and 30,521 queued successors.
+Two callers can overlap work on the stock guest. This requires independent
+requests from the application. A single blocking call still waits.
+Keep smaller placements opt-in given the regressions at several sizes.
+
+Four first-pass 1 GiB sendfile trials per method took 687–797 ms with
+the existing path and 657–717 ms with all pages eligible. Both needed
+16,384 requests. All four GiB including readbacks went through direct
+placement with the latter. Two live flow runs also passed held-handle,
+reopen and replacement checks. The untimed copies used 64 KiB reads,
+a mapped edit across that boundary with restored mtime, and a 317-byte
+tail. Two five-byte probe reads also qualified, giving exactly
+31,155,290,756 placed bytes per run.
+
+Use the parity helper and a fresh output path per trial. The size sweep
+also accepts `staged` to disable placement at every size.
+
+```sh
+for method in normal pages; do
+  parity_wick -Dwick-volumes=true -Dfs-wide=true -Dfs-deep=true \
+    -- zig-out/kernel/Image --bind-sizes "$method" "$work/sizes-$method.jsonl" "$work/seed.ext4" || exit 1
+done
+parity_wick -Dwick-volumes=true -Dfs-wide=true -Dfs-deep=true \
+  -- zig-out/kernel/Image --bind-copy live-pages-sendfile "$work/splice.jsonl" "$work/seed.ext4"
+parity_wick -Dwick-volumes=true -Dfs-wide=true -Dfs-deep=true \
+  -- zig-out/kernel/Image --bind-flow small "$work/small.jsonl" "$work/seed.ext4"
+```
+
 ### Peer parking and guest cache trials
 
 Same host, image and 8 GiB profiles as above. With `-Dtree-handoff=true`,

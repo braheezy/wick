@@ -711,7 +711,8 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             const started = self.begin();
             // macOS 27.2 SDK sys/uio.h preadv(2). Placement is independent
             // of guest caching. Only authorized project reads can use it.
-            const vector = self != owner and reply.vectors.len != 0 and size == Reply.payload_max;
+            const vector = self != owner and reply.vectors.len != 0 and
+                size == read.size and size == reply.capacity;
             if (vector) {
                 if (self.placement_delay) |io| {
                     self.placement_delay = null;
@@ -2141,6 +2142,18 @@ test "project placement preserves vector order, short EOF and access checks" {
         }
     }
     try t.expectEqual(data.len * 2 - 7, tree.placed_bytes);
+    // A smaller placement must stop at EOF and leave the suffix untouched.
+    const page = [_]std.posix.iovec{.{ .base = bytes.ptr, .len = 4096 }};
+    input.size = 4096;
+    input.offset = data.len - 37;
+    reply.* = .{ .vectors = &page, .capacity = 4096 };
+    request(&root, header, std.mem.asBytes(&input), reply);
+    try t.expect(reply.placed);
+    try t.expectEqual(Reply.header_size + 37, reply.len);
+    try t.expectEqualSlices(u8, data[data.len - 37 ..], bytes[0..37]);
+    try t.expect(std.mem.allEqual(u8, bytes[37..], 0xff));
+    @memset(bytes, 0xff);
+    input.size = Reply.payload_max;
     tree.access.store(0, .release);
     input.offset = 0;
     reply.* = .{ .vectors = &vectors };

@@ -45,6 +45,7 @@ pub const Device = struct {
 
     pub const Backend = struct {
         place_reads: bool = false,
+        place_small_reads: bool = false,
         merge_reads: bool = false,
         context: *anyopaque,
         buffered_reads: bool = false,

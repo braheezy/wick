@@ -130,9 +130,11 @@ queues as useful for concurrent readers. Keep both opt-in pending
 mixed small-file, memory and tail-latency checks. The [live guest probe](BENCHMARKS.md#live-guest-reads-and-interrupt-delivery)
 found that aligned direct reads already target application pages.
 Host service alone consumes about 66 of the 68 ms/GiB budget for
-15,000 MiB/s. Measure overlap across one blocking application's reads
-before committing to a guest change. Benchmark common smaller read
-sizes separately since they still use staged replies.
+15,000 MiB/s. The [smaller read sweep](BENCHMARKS.md#smaller-direct-reads-and-guest-concurrency)
+verified overlap with two threads in one process. Smaller direct
+placements regressed several sizes. Keep them opt-in. A transparent
+single-reader speedup still needs a way to overlap work within one
+requested range without speculative reads or stale guest data.
 Require live edit visibility on every candidate.
 The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but

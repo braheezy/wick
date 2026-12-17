@@ -612,6 +612,13 @@ only adjacent, ascending destination pages after validation. Reservation,
 write and release cover exactly the same bytes as the original vector.
 No live host file mapping is retained in the guest.
 
+The [smaller placement trial](BENCHMARKS.md#smaller-direct-reads-and-guest-concurrency)
+uses `project-rw-pages=` to allow a nonzero whole-page read up to the
+negotiated limit. The worker sizes the vector slice to the request
+before inspecting descriptors. Any missing, partial or spare page
+requires staging. A short file can still return fewer bytes at EOF.
+Keep full-size placement as the default.
+
 With `-Dfs-local-status=true` the harness can use the existing bounded
 vCPU read callback for the board's VirtioFS InterruptStatus register
 (Virtio 1.3 §4.2.2). The generation validation register takes priority

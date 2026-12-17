@@ -438,6 +438,67 @@ def race(probe, staging, program, image, policy, output, seed):
                 race_probe=True)
 
 
+def sizes(probe, staging, kernel, program, method, output, seed):
+    import image_fixture
+    if method not in ("normal", "staged", "pages"):
+        raise ValueError(method)
+    sizes_kib = (4, 16, 64, 128, 256, 512, 1024)
+    batch = 32 * 1024**2
+    passes = 6
+
+    def run(bench):
+        image_fixture.seed(bench.root / "store", program)
+        data = os.urandom(batch)
+        (bench.project / "f").write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        for kib in sizes_kib:
+            for lanes in (1, 2):
+                rates = []
+                for sample in range(passes):
+                    result = bench.cli("run", "--rm", "--network", "none", "-v",
+                                       f"{bench.project}:/d:ro", "wick-test", "bind-sizes",
+                                       str(kib), str(lanes), digest)
+                    ns = int(result)
+                    if ns <= 0:
+                        raise RuntimeError("invalid size benchmark sample")
+                    if sample:
+                        rates.append(batch * 1e9 / (1024**2 * ns))
+                        bench.emit(name=f"bind.sizes.{kib}.{lanes}", method=method, status="ok",
+                                   sample=sample-1, ns=ns, value=rates[-1], unit="MiB/s")
+                print(kib, lanes, round(statistics.median(rates)), round(min(rates)), flush=True)
+
+    def record(bench, log, result):
+        log.seek(0)
+        totals = {}
+        for line in log:
+            if match := re.fullmatch(rb"info: project (placed_bytes|live_bytes)=(\d+)\s*", line):
+                totals[match[1]] = int(match[2])
+            if match := re.fullmatch(rb"info: placement queued=(\d+)\s*", line):
+                totals[b"queued"] = int(match[1])
+            if match := re.fullmatch(rb"info: placement calls=(\d+) spans=\d+ chunk=(\d+)\s*", line):
+                totals[b"calls"], totals[b"chunk"] = map(int, match.groups())
+        per_size = 2 * passes * batch
+        full = tuple(kib for kib in sizes_kib if kib * 1024 >= totals.get(b"chunk", batch))
+        eligible = {"normal": full, "pages": sizes_kib, "staged": ()}[method]
+        if method == "normal" and not full:
+            raise RuntimeError("missing full-size placement")
+        if totals.get(b"live_bytes") != per_size * len(sizes_kib):
+            raise RuntimeError(("incorrect live bytes", totals))
+        if totals.get(b"placed_bytes") != per_size * len(eligible):
+            raise RuntimeError(("incorrect placement bytes", totals))
+        if eligible:
+            chunk = totals[b"chunk"]
+            calls = sum(per_size // min(kib * 1024, chunk) for kib in eligible)
+            if totals[b"calls"] != calls:
+                raise RuntimeError(("unexpected direct reads", calls, totals))
+        bench.emit(name="bind.sizes.placement", status="ok", method=method,
+                   placed=totals[b"placed_bytes"], calls=totals.get(b"calls", 0),
+                   queued=totals[b"queued"])
+
+    return wick(probe, staging, kernel, "serve", output, seed, runner=run,
+                staged=method == "staged", small_reads=method == "pages", after_shutdown=record)
+
+
 def bind_copy(bench, program, method):
     import image_fixture
     image_fixture.seed(bench.root / "store", program)
@@ -450,7 +511,7 @@ def bind_copy(bench, program, method):
 
     run("prime")
     run("prime")
-    operation = "read" if method == "vector" else method.removeprefix("live-")
+    operation = "read" if method == "vector" else method.rsplit("-", 1)[-1]
     times = [int(value) * 1000 for value in run(operation).split()]
     if len(times) != 3 or min(times) <= 0:
         raise RuntimeError("invalid guest timings")
@@ -477,7 +538,8 @@ def record_copy(bench, log, result):
     gib = 1024 ** 3
     if counts != [(4 if live else 1) * gib] or len(reads) != 1 or not reads[0]:
         raise RuntimeError(("unexpected project reads", counts, reads))
-    required = {"vector": gib, "live-read": 4 * gib, "live-sendfile": 3 * gib}
+    required = {"vector": gib, "live-read": 4 * gib, "live-sendfile": 3 * gib,
+                "live-pages-sendfile": 4 * gib}
     if placed != [required.get(method, 0)]:
         raise RuntimeError(("unexpected direct placement", placed))
     for phase, ns in zip(("first", "readback", "warm"), times):
@@ -709,10 +771,11 @@ def host_flow(output):
 
 
 def flow(probe, staging, kernel, method, output, seed):
-    if method not in ("pages", "merge", "staged"):
+    if method not in ("pages", "merge", "staged", "small"):
         raise ValueError(method)
     reader_counts = (2, 4)
     pattern_bytes = 8 * 1024**2 + 317
+    pattern_chunk = 65536 if method == "small" else 1048576
 
     def run(bench):
         if not bind_read(bench):
@@ -737,10 +800,10 @@ def flow(probe, staging, kernel, method, output, seed):
         with probe.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as view:
             for turn in range(2):
                 if turn:
-                    for i in (1048575, 1048576):
+                    for i in (pattern_chunk - 1, pattern_chunk):
                         view[i] ^= 0xff
                     os.utime(probe, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-                command("dd if=/d/pattern of=/d/copy bs=1M 2>/dev/null")
+                command(f"dd if=/d/pattern of=/d/copy bs={pattern_chunk} 2>/dev/null")
                 if (bench.project / "copy").read_bytes() != view[:]:
                     raise RuntimeError("incorrect live transfer")
         return True
@@ -760,6 +823,10 @@ def flow(probe, staging, kernel, method, output, seed):
         passes = 1 + WARMUPS + samples("storage.bind.read") + 4
         passes += sum(WARMUPS + samples(f"flow.readers.{n}") for n in reader_counts)
         expected = 0 if method == "staged" else passes * 1024**3 + 2 * pattern_bytes
+        if method == "small":
+            # Both Alpine cat invocations in check_bind_visibility issue
+            # page-sized requests that end at the five-byte probe's EOF.
+            expected += len(b"aXcd\n") + len(b"swap\n")
         if placed != expected:
             raise RuntimeError(("unexpected direct bytes", placed, expected))
         if queued is None or (counters is None) != (method == "staged"):
@@ -771,7 +838,8 @@ def flow(probe, staging, kernel, method, output, seed):
                    placed=placed, chunk=chunk, method=method)
 
     return wick(probe, staging, kernel, "serve", output, seed, runner=run,
-                staged=method == "staged", merge=method == "merge", after_shutdown=record)
+                staged=method == "staged", merge=method == "merge",
+                small_reads=method == "small", after_shutdown=record)
 
 
 def bind_read(bench):
@@ -1063,7 +1131,7 @@ def check_generation(log, mode, race_probe):
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
-         auto_invalidate=False, generation=None, race_probe=False, snapshot=False, merge=False):
+         auto_invalidate=False, generation=None, race_probe=False, snapshot=False, merge=False, small_reads=False):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -1092,6 +1160,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                         target.write_bytes(contents)
             elif delay:
                 export = "project-rw-delay"
+            elif small_reads:
+                export = "project-rw-pages"
             elif merge:
                 export = "project-rw-merge"
             elif staged:

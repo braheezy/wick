@@ -219,19 +219,21 @@ fn preparePlacement(self: *Worker, chain: []const split.Buffer) bool {
     if (header.opcode != fs.abi.FUSE_READ or header.len != self.length or header.total_extlen != 0)
         return false;
     const read = fs.decode(fs.abi.fuse_read_in, self.input[prefix..self.length]);
-    if (read.size != fs.Reply.payload_max) return false;
-    const count = readVectors(chain, &self.vectors) orelse return false;
-    const pages = self.vectors[0..count];
+    if (!backend.place_small_reads and read.size != fs.Reply.payload_max) return false;
+    if (read.size == 0 or read.size > fs.Reply.payload_max) return false;
+    if (read.size % page_bytes != 0) return false;
+    const pages = self.vectors[0..@divExact(read.size, page_bytes)];
+    if (!readVectors(chain, pages)) return false;
     self.reply.vectors = if (backend.merge_reads) contiguous(pages) else pages;
     return true;
 }
 
 // Queue.take already validated every region and descriptor direction.
-// Require a separate FUSE header and an exact full payload, never spare
+// Require a separate FUSE header and the exact requested payload, never spare
 // guest capacity. All other layouts retain ordinary staged publication.
-fn readVectors(chain: []const split.Buffer, vectors: []std.posix.iovec) ?usize {
+fn readVectors(chain: []const split.Buffer, vectors: []std.posix.iovec) bool {
     var header: ?usize = null;
-    var remaining: usize = fs.Reply.payload_max;
+    if (vectors.len == 0 or vectors.len > vector_max) return false;
     // A clear bit proves this page is new. On a collision check the
     // full address, so pages 16 MiB apart cannot hide an alias.
     var seen: std.bit_set.Static(4096) = .empty;
@@ -239,28 +241,27 @@ fn readVectors(chain: []const split.Buffer, vectors: []std.posix.iovec) ?usize {
     for (chain) |buffer| {
         if (!buffer.writable) continue;
         if (header == null) {
-            if (buffer.bytes.len != fs.Reply.header_size) return null;
+            if (buffer.bytes.len != fs.Reply.header_size) return false;
             header = @intFromPtr(buffer.bytes.ptr);
             continue;
         }
         const bytes = buffer.bytes;
         const address = @intFromPtr(bytes.ptr);
-        if (bytes.len != page_bytes or address % page_bytes != 0) return null;
-        if (bytes.len > remaining or count == vectors.len) return null;
+        if (bytes.len != page_bytes or address % page_bytes != 0) return false;
+        if (count == vectors.len) return false;
         if (address < header.? + fs.Reply.header_size and header.? < address + bytes.len)
-            return null;
+            return false;
         const bucket = (address / page_bytes) % 4096;
         if (seen.isSet(bucket)) {
             for (vectors[0..count]) |previous| {
-                if (previous.base == bytes.ptr) return null;
+                if (previous.base == bytes.ptr) return false;
             }
         }
         seen.set(bucket);
         vectors[count] = .{ .base = bytes.ptr, .len = bytes.len };
         count += 1;
-        remaining -= bytes.len;
     }
-    return if (remaining == 0) count else null;
+    return count == vectors.len;
 }
 
 // All pages are distinct slices of the same pinned RAM mapping.
@@ -408,22 +409,25 @@ test "placement rejects short, aliased and misaligned destinations" {
         page.* = .{ .bytes = ram[i * 4096 ..][0..4096], .writable = true };
     }
     var vectors: [pages]std.posix.iovec = undefined;
-    try t.expectEqual(pages, readVectors(&chain, &vectors).?);
-    try t.expect(readVectors(chain[0..pages], &vectors) == null);
-    try t.expect(readVectors(&chain, vectors[0 .. pages - 1]) == null);
+    try t.expect(readVectors(&chain, &vectors));
+    try t.expect(!readVectors(chain[0..pages], &vectors));
+    try t.expect(!readVectors(&chain, vectors[0 .. pages - 1]));
+    try t.expect(readVectors(chain[0..2], vectors[0..1]));
+    try t.expect(!readVectors(chain[0..1], vectors[0..0]));
+    try t.expect(!readVectors(chain[0..3], vectors[0..1]));
     // Same bitmap bucket, two distinct pages, then a real alias.
     const far = 4096 + 16 * 1024 * 1024;
     chain[pages].bytes = ram[far..][0..4096];
-    try t.expectEqual(pages, readVectors(&chain, &vectors).?);
+    try t.expect(readVectors(&chain, &vectors));
     chain[pages - 1].bytes = chain[pages].bytes;
-    try t.expect(readVectors(&chain, &vectors) == null);
+    try t.expect(!readVectors(&chain, &vectors));
     chain[pages - 1].bytes = ram[(pages - 1) * 4096 ..][0..4096];
     chain[1].bytes = chain[2].bytes;
-    try t.expect(readVectors(&chain, &vectors) == null);
+    try t.expect(!readVectors(&chain, &vectors));
     chain[1].bytes = ram[1..4097];
-    try t.expect(readVectors(&chain, &vectors) == null);
+    try t.expect(!readVectors(&chain, &vectors));
     chain[1].bytes = ram[0..4096];
-    try t.expect(readVectors(&chain, &vectors) == null);
+    try t.expect(!readVectors(&chain, &vectors));
 }
 
 test "coalescing preserves guest order and separate nonadjacent spans" {
@@ -453,7 +457,7 @@ test "placement snapshots descriptors, publishes only the header and drains befo
                 for (reply.vectors, 0..) |v, i| @memset(v.base[0..v.len], @intCast(1 + i % 255));
                 reply.placed = true;
             }
-            reply.len = fs.Reply.size_max;
+            reply.len = @intCast(fs.Reply.header_size + reply.capacity);
         }
     };
     const payload = 5 * 4096;
@@ -470,14 +474,17 @@ test "placement snapshots descriptors, publishes only the header and drains befo
     var worker = Worker{ .device = &device, .io = t.io, .wake = Hooks.wake, .wake_id = 0 };
     var reserved: []const std.posix.iovec = &.{};
     worker.reservation = &reserved;
-    for (0..3) |pass| {
+    for (0..4) |pass| {
+        const pages: usize = if (pass == 3) 1 else vector_max;
+        const length = pages * page_bytes;
+        device.backend.?.place_small_reads = pass == 3;
         device.backend.?.merge_reads = pass == 2;
         @memset(ram, 0);
         const input = fs.Input{ .len = 80, .opcode = fs.abi.FUSE_READ, .unique = 77 };
-        const body = fs.abi.fuse_read_in{ .size = fs.Reply.payload_max };
+        const body = fs.abi.fuse_read_in{ .size = @intCast(length) };
         @memcpy(ram[16384..16424], std.mem.asBytes(&input));
         @memcpy(ram[16424..16464], std.mem.asBytes(&body));
-        const count = 2 + fs.Reply.payload_max / 4096;
+        const count = 2 + pages;
         for (0..count) |i| {
             const desc = ram[i * 16 ..][0..16];
             const offset: usize = switch (i) {
@@ -513,7 +520,7 @@ test "placement snapshots descriptors, publishes only the header and drains befo
             try worker.write(.status, 0);
         } else {
             try t.expect(worker.beginPlacement());
-            try t.expectEqual(if (pass == 2) @as(usize, 1) else vector_max, reserved.len);
+            try t.expectEqual(if (pass == 2) @as(usize, 1) else pages, reserved.len);
             if (pass == 1) {
                 worker.endPlacement();
                 try t.expectEqual(vector_max, reserved.len);
@@ -524,7 +531,8 @@ test "placement snapshots descriptors, publishes only the header and drains befo
         try worker.shutdown();
         try t.expectEqual(0, reserved.len);
         try t.expectEqual(1, ram[10242]);
-        try t.expectEqual(fs.Reply.size_max, std.mem.readInt(u32, ram[10248..10252], .little));
+        const used = std.mem.readInt(u32, ram[10248..10252], .little);
+        try t.expectEqual(fs.Reply.header_size + length, used);
         try t.expectEqual(77, ram[16520]);
         try t.expectEqual(@as(u8, if (pass == 0) 9 else 1), ram[payload]);
         const last: u8 = switch (pass) {
@@ -532,7 +540,8 @@ test "placement snapshots descriptors, publishes only the header and drains befo
             1 => 1 + (vector_max - 1) % 255,
             else => 1,
         };
-        try t.expectEqual(last, ram[ram.len - 1]);
+        try t.expectEqual(last, ram[payload + length - 1]);
+        try t.expect(std.mem.allEqual(u8, ram[payload + length ..], 0));
         try t.expect(!worker.busy and !worker.deferred and worker.reply.vectors.len == 0);
     }
 }

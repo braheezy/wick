@@ -23,7 +23,8 @@ pub fn main(init: std.process.Init) !void {
         const staged = std.mem.startsWith(u8, option, "project-rw-staged=");
         trial.delay_read = std.mem.startsWith(u8, option, "project-rw-delay=");
         trial.merge_reads = std.mem.startsWith(u8, option, "project-rw-merge=");
-        const writable = staged or trial.delay_read or trial.merge_reads or
+        trial.small_reads = std.mem.startsWith(u8, option, "project-rw-pages=");
+        const writable = staged or trial.delay_read or trial.merge_reads or trial.small_reads or
             std.mem.startsWith(u8, option, "project-rw=");
         if (std.mem.startsWith(u8, option, "project-cache-generation=")) trial.generations = .normal;
         if (std.mem.startsWith(u8, option, "project-cache-delayed=")) trial.generations = .delayed;
@@ -617,6 +618,7 @@ const Trial = struct {
     generations: ?Generation.Mode = null,
     place_reads: bool = false,
     merge_reads: bool = false,
+    small_reads: bool = false,
     delay_read: bool = false,
     project_writable: bool = false,
     replica: bool = false,
@@ -755,6 +757,7 @@ fn bootGuest(
         }
         devices.fs.backend = dir.backend();
         devices.fs.backend.?.place_reads = place;
+        devices.fs.backend.?.place_small_reads = place and trial.small_reads;
         devices.fs.backend.?.merge_reads = trial.merge_reads;
         devices.fs.backend.?.auto_invalidate = trial.auto_invalidate;
     }
