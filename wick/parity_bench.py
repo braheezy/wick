@@ -674,6 +674,97 @@ def snapshot_host_reads(bench, source):
         print("host read", label, "ms", round(ns / 1e6, 3), flush=True)
 
 
+def host_flow(output):
+    """Warm macOS file into reusable shared memory, without guest or virtqueues."""
+    import mmap
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
+        bench = Bench("host", "", Path(name), stream)
+        source = bench.root / "source"
+        populate_bind(source)
+        with source.open("rb", buffering=0) as file:
+            for size in (512 * 1024, 1024 * 1024):
+                with mmap.mmap(-1, size) as target:
+                    for span in (4096, size):
+                        vectors = [memoryview(target)[i:i+span] for i in range(0, size, span)]
+                        def copy():
+                            for offset in range(0, 1024**3, size):
+                                if os.preadv(file.fileno(), vectors, offset) != size:
+                                    raise RuntimeError("short host read")
+                        try:
+                            label = f"flow.host.{size}.{span}"
+                            if not bench.measure(label, copy, "MiB/s", 1024):
+                                raise RuntimeError("host copy failed")
+                        finally:
+                            for vector in vectors:
+                                vector.release()
+
+
+def flow(probe, staging, kernel, method, output, seed):
+    if method not in ("pages", "merge", "staged"):
+        raise ValueError(method)
+    reader_counts = (2, 4)
+    pattern_bytes = 8 * 1024**2 + 317
+
+    def run(bench):
+        if not bind_read(bench):
+            return False
+
+        def command(cmd):
+            return bench.cli("run", "--rm", "--network", "none", "-v",
+                             f"{bench.project}:/d", "alpine", "sh", "-ec", cmd)
+
+        for readers in reader_counts:
+            count = 1024 // readers
+            parts = [f"dd if=/d/f of=/dev/null bs=1M count={count} skip={n*count} 2>/dev/null & p{n}=$!"
+                     for n in range(readers)]
+            cmd = "; ".join(parts + [f"wait $p{n}" for n in range(readers)])
+            if not bench.measure(f"flow.readers.{readers}", lambda: command(cmd), "MiB/s", 1024):
+                raise RuntimeError("parallel read failed")
+        # Verify page order, partial EOF and a mapped mutation across both chunk sizes.
+        import mmap
+        probe = bench.project / "pattern"
+        probe.write_bytes(os.urandom(pattern_bytes))
+        stamp = probe.stat()
+        with probe.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as view:
+            for turn in range(2):
+                if turn:
+                    for i in (1048575, 1048576):
+                        view[i] ^= 0xff
+                    os.utime(probe, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                command("dd if=/d/pattern of=/d/copy bs=1M 2>/dev/null")
+                if (bench.project / "copy").read_bytes() != view[:]:
+                    raise RuntimeError("incorrect live transfer")
+        return True
+
+    def record(bench, log, result):
+        log.seek(0)
+        placed = queued = counters = None
+        for line in log:
+            if match := re.fullmatch(rb"info: project placed_bytes=(\d+)\s*", line):
+                placed = int(match[1])
+            if match := re.fullmatch(rb"info: placement queued=(\d+)\s*", line):
+                queued = int(match[1])
+            if match := re.fullmatch(rb"info: placement calls=(\d+) spans=(\d+) chunk=(\d+)\s*", line):
+                counters = tuple(map(int, match.groups()))
+        # First pass, warm single reads, four passes in one invocation and
+        # one GiB split between the children of each parallel invocation.
+        passes = 1 + WARMUPS + samples("storage.bind.read") + 4
+        passes += sum(WARMUPS + samples(f"flow.readers.{n}") for n in reader_counts)
+        expected = 0 if method == "staged" else passes * 1024**3 + 2 * pattern_bytes
+        if placed != expected:
+            raise RuntimeError(("unexpected direct bytes", placed, expected))
+        if queued is None or (counters is None) != (method == "staged"):
+            raise RuntimeError(("unexpected placement counters", queued, counters))
+        calls, spans, chunk = counters or (0, 0, 0)
+        if calls:
+            print("calls", calls, "queued", queued, "spans/read", spans/calls, "chunk", chunk, flush=True)
+        bench.emit(name="flow.placement", status="ok", calls=calls, spans=spans, queued=queued,
+                   placed=placed, chunk=chunk, method=method)
+
+    return wick(probe, staging, kernel, "serve", output, seed, runner=run,
+                staged=method == "staged", merge=method == "merge", after_shutdown=record)
+
+
 def bind_read(bench):
     """Isolate the matrix's warm bind read from guest writes and registry timing."""
     bench.cli("pull", "-q", "alpine", timeout=300)
@@ -963,7 +1054,7 @@ def check_generation(log, mode, race_probe):
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
-         auto_invalidate=False, generation=None, race_probe=False, snapshot=False):
+         auto_invalidate=False, generation=None, race_probe=False, snapshot=False, merge=False):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -992,6 +1083,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                         target.write_bytes(contents)
             elif delay:
                 export = "project-rw-delay"
+            elif merge:
+                export = "project-rw-merge"
             elif staged:
                 export = "project-rw-staged"
             elif generation:
@@ -1081,6 +1174,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["host-flow"]:
+        sys.exit(host_flow(*sys.argv[2:]))
     if sys.argv[1:2] == ["compare"]:
         sys.exit(compare(*sys.argv[2:]))
     _, engine, socket_path, output = sys.argv

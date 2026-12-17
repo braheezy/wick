@@ -24,7 +24,8 @@ comptime {
 // Linux v6.12 fs/fuse/{inode.c:process_init_reply,file.c:fuse_direct_io}.
 // The pinned ARM64 guest uses 4 KiB pages. Reserve descriptors for the
 // request and reply headers. Writes retain their separate snapshot bound.
-const read_pages = 128;
+// Linux 6.12 fs/fuse/fuse_i.h caps negotiation at 256 pages.
+const read_pages = if (@import("transfer").wide) 256 else 128;
 comptime {
     std.debug.assert(read_pages + 4 <= split.size_max);
 }
@@ -44,6 +45,7 @@ pub const Device = struct {
 
     pub const Backend = struct {
         place_reads: bool = false,
+        merge_reads: bool = false,
         context: *anyopaque,
         buffered_reads: bool = false,
         auto_invalidate: bool = false,
@@ -53,13 +55,15 @@ pub const Device = struct {
     };
 
     pub fn init(ram: []u8, base: u64) Device {
-        return .{ .transport = mmio.Transport.init(.{
+        var transport = mmio.Transport.init(.{
             .device_id = abi.VIRTIO_ID_FS,
             .vendor_id = 0x575350,
             .queue_count = 2,
             .ram = ram,
             .ram_base = base,
-        }) };
+        });
+        transport.queue_limit = split.size_max;
+        return .{ .transport = transport };
     }
 
     pub fn read(self: *const Device, offset: u32) u32 {
@@ -322,7 +326,7 @@ test "fragmented INIT preserves unique and commits only after a complete respons
     ram[54] = 1 << 6;
     try std.testing.expectEqual(@as(u32, 80), device.exchange(1, &chain));
     try std.testing.expectEqual((1 << 22) | (1 << 5), std.mem.readInt(u32, ram[156..160], .little));
-    try std.testing.expectEqual(128, std.mem.readInt(u16, ram[172..174], .little));
+    try std.testing.expectEqual(read_pages, std.mem.readInt(u16, ram[172..174], .little));
     try std.testing.expectEqual(131072, std.mem.readInt(u32, ram[164..168], .little));
 }
 
@@ -350,7 +354,7 @@ test "buffered INIT bounds readahead and gates automatic invalidation" {
         .{ .buffered = false, .auto = true, .offered = auto, .bytes = 4096, .expected = 0 },
         .{ .buffered = true, .offered = auto, .bytes = 4096, .expected = 4096 },
         .{ .buffered = true, .auto = true, .offered = auto | 1, .bytes = 4096, .expected = 4096 },
-        .{ .buffered = true, .offered = 1, .bytes = 1048576, .expected = 524288 },
+        .{ .buffered = true, .offered = 1, .bytes = 1048576, .expected = Reply.payload_max },
     }) |case| {
         device.backend.?.buffered_reads = case.buffered;
         device.backend.?.auto_invalidate = case.auto;

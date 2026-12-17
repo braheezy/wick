@@ -3,7 +3,10 @@ const guest_memory = @import("../guest_memory.zig");
 
 // OASIS Virtio 1.3 §2.7. This slice handles direct descriptors with event-index disabled.
 pub const batch_max = 8;
-pub const size_max = 256;
+pub const size_default = 256;
+const transfer = @import("transfer");
+const single = if (transfer.wide) 512 else size_default;
+pub const size_max = if (transfer.deep) 2 * single else single;
 comptime {
     // Pending slots must wrap at the same boundary as the 16-bit ring indices.
     std.debug.assert(std.math.isPowerOfTwo(batch_max));

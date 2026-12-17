@@ -22,7 +22,9 @@ pub fn main(init: std.process.Init) !void {
         const option = args[args.len - 1];
         const staged = std.mem.startsWith(u8, option, "project-rw-staged=");
         trial.delay_read = std.mem.startsWith(u8, option, "project-rw-delay=");
-        const writable = staged or trial.delay_read or std.mem.startsWith(u8, option, "project-rw=");
+        trial.merge_reads = std.mem.startsWith(u8, option, "project-rw-merge=");
+        const writable = staged or trial.delay_read or trial.merge_reads or
+            std.mem.startsWith(u8, option, "project-rw=");
         if (std.mem.startsWith(u8, option, "project-cache-generation=")) trial.generations = .normal;
         if (std.mem.startsWith(u8, option, "project-cache-delayed=")) trial.generations = .delayed;
         if (std.mem.startsWith(u8, option, "project-cache-loss=")) trial.generations = .loss;
@@ -614,6 +616,7 @@ const Trial = struct {
     auto_invalidate: bool = false,
     generations: ?Generation.Mode = null,
     place_reads: bool = false,
+    merge_reads: bool = false,
     delay_read: bool = false,
     project_writable: bool = false,
     replica: bool = false,
@@ -752,6 +755,7 @@ fn bootGuest(
         }
         devices.fs.backend = dir.backend();
         devices.fs.backend.?.place_reads = place;
+        devices.fs.backend.?.merge_reads = trial.merge_reads;
         devices.fs.backend.?.auto_invalidate = trial.auto_invalidate;
     }
     const scheduler = if (trial.policy == .scheduled)
@@ -868,7 +872,7 @@ fn bootGuest(
         });
     }
     if (trial.trace) handoff.report();
-    if (trial.trace or trial.cache_probe or place) {
+    if (trial.trace or trial.cache_probe or place or trial.project_writable) {
         if (root) |dir| {
             if (dir.project) |project| project.reportVisibility();
         }
@@ -1195,6 +1199,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 if (fs_enabled) {
                     if (!wick_enabled and vm.fs.?.read_bytes == 0) return error.MissingFixtureRead;
                     if (wick_enabled and (cache_enabled or !@import("options").replay or @import("options").fail_start)) {
+                        std.log.info("placement queued={d}", .{vm.fs.?.queued_reads});
                         std.log.info("Wick filesystem submissions={d}", .{vm.fs.?.submissions});
                     } else if (@import("options").incremental) {
                         std.log.info("cycle submissions={d}", .{vm.fs.?.submissions});

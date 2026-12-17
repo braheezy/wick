@@ -131,6 +131,8 @@ cursor: usize = 0,
 peak_fds: usize = 0,
 read_bytes: u64 = 0,
 placed_bytes: u64 = 0,
+placed_calls: u64 = 0,
+placed_spans: u64 = 0,
 placement_delay: ?std.Io = null,
 evictions: u64 = 0,
 reopens: u64 = 0,
@@ -239,6 +241,11 @@ pub fn enableCacheProbe(self: *Export, snapshot: bool) !void {
 
 pub fn reportVisibility(self: *const Export) void {
     if (self.advise) std.log.info("snapshot advised={d}", .{self.advised});
+    if (self.placed_calls != 0) {
+        std.log.info("placement calls={d} spans={d} chunk={d}", .{
+            self.placed_calls, self.placed_spans, Reply.payload_max,
+        });
+    }
     std.log.info("project placed_bytes={d}", .{self.placed_bytes});
     if (self.cache) |cache| {
         std.log.info("project cache fills={d} kept={d} changes={d} read_bytes={d}", .{
@@ -721,6 +728,8 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (vector) {
                 reply.placed = true;
                 self.placed_bytes +|= @intCast(n);
+                self.placed_calls +|= 1;
+                self.placed_spans +|= reply.vectors.len;
             }
             self.read_bytes +|= @intCast(n);
             reply.len += @intCast(n);

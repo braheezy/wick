@@ -17,6 +17,173 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Comparison after snapshot discovery
+
+December 16, 2026, M3 Pro. Wick revision `67789d4` in ReleaseSafe
+with Linux 6.12.121-wisp and Kiri 0.3.3 with Linux 6.18-kiri. Docker
+29.10.2, Alpine index `deacde40308b`, Wick manifest `b5ac4df5e996`.
+Kiri's old 0.3.2 daemon rejected the newly installed guest protocol.
+Restarting it on 0.3.3 restored operation. Both engines reported two
+vCPUs and 8 GiB configured. Kiri dynamically adjusted its memory target.
+Wick ran first. All trials used explicit sockets and one engine at a time.
+See [reproduction](#reproduce) for warmups, sample counts and commands.
+Each cell gives median / slow tail. The five-sample tails are extremes.
+
+| Workload | Unit | Kiri | Wick |
+| --- | --- | ---: | ---: |
+| CLI run | ms | 17.503 / 20.548 | 17.249 / 22.683 |
+| CLI stdout | MiB/s | 294.055 / 291.849 | bounded lines |
+| CLI stdin | MiB/s | 144.073 / 143.655 | closed |
+| CLI build | ms | 463.614 / 517.213 | no BuildKit |
+| Warm pull | ms | 217.636 / 227.354 | 230.731 / 256.552 |
+| Parallel | containers/s | 163.703 / 149.449 | one attached slot |
+| Bind write | MiB/s | 1841.761 / 1673.961 | 1861.059 / 1726.934 |
+| Bind read | MiB/s | 18930.623 / 18029.862 | 5978.881 / 5668.707 |
+| Volume write | MiB/s | 1783.282 / 1308.969 | 1054.328 / 825.349 |
+| Volume read | MiB/s | 21790.286 / 21600.072 | 20686.259 / 19575.965 |
+| CLI exec | ms | 16.971 / 23.140 | 15.782 / 17.226 |
+| API lifecycle | ms | 2.289 / 4.426 | 1.136 / 1.328 |
+| API exec | ms | 0.532 / 0.716 | 0.535 / 0.582 |
+| Density | containers/s | 19.967 / 19.772 | two slots, no stats |
+| iperf single | Gbit/s | 4.946 / 4.757 | registry restriction |
+| iperf parallel | Gbit/s | 7.125 / 6.509 | registry restriction |
+| HTTP connections | requests/s | 2691.995 / 2340.119 | nginx pull failed, InvalidSize |
+
+Four of nine shared medians favored Wick. Docker run and bind writes
+were within 2%, and the Docker run ranking reversed under Hyperfine.
+The separate [attached lifecycle](#attached-lifecycle) check used
+Hyperfine 2.0.0 without a shell, three warmups and 30 samples.
+Docker run measured 17.152 / 20.807 ms on Kiri and 17.230 / 17.911 ms
+on Wick. Native Wick took 3.184 / 4.173 ms. Wick's attached API
+measured 1.171 / 1.408 ms with the Python timer.
+
+| Detached API phase, ms | Kiri | Wick |
+| --- | ---: | ---: |
+| Create | 0.553 / 0.747 | 0.263 / 0.330 |
+| Start response | 1.151 / 1.584 | 0.080 / 0.102 |
+| Wait | 0.119 / 0.201 | 0.677 / 0.867 |
+| Remove | 0.404 / 2.457 | 0.086 / 0.095 |
+
+The engines acknowledge start at different points. Compare the full
+lifecycle to include the work Wick defers to wait. Volume-write rates
+have varied materially between runs. Repeat before attributing that
+difference to an implementation change.
+
+### Developer workloads after snapshot discovery
+
+[Developer probe](../wick/developer_bench.py) on the same machine and
+VM sizing. Six pinned Alpine v3.24 ARM64 packages, 1,000 Lua source
+files and a final output file. Each container runs as 65534:65534
+without networking. Install uses a temporary user-mode apk database,
+package signatures enabled, scripts disabled and no remote repositories.
+Compile all sources into one Lua 5.4 bytecode file, execute it, and
+verify the sum. Edit replaces the first file atomically inside the
+timer and requires a different expected result on every invocation.
+Warm rows use three warmups and five samples. Times are median / p95
+in milliseconds. First use is one observation.
+
+| Operation | Kiri live | Wick live | Wick snapshot | Wick tmpfs sync |
+| --- | ---: | ---: | ---: | ---: |
+| First install + build | 135.15 | 370.91 | 448.53 | 659.04 |
+| Install in new container | 31.83 / 34.79 | 36.26 / 36.76 | 35.20 / 39.45 | 448.98 / 457.56 |
+| Install + build in new container | 99.85 / 104.74 | 402.83 / 403.75 | 375.10 / 437.36 | 455.80 / 467.34 |
+| Rebuild in running container | 76.60 / 77.34 | 415.65 / 421.04 | 360.10 / 366.48 | 22.95 / 23.85 |
+| Save + rebuild in running container | 83.03 / 86.62 | 410.24 / 424.48 | immutable | 23.17 / 23.26 |
+
+First use includes 93.78 ms APFS capture for the snapshot, added to
+the measured Docker command. Sync includes staging within the command.
+The image was already pulled and launched. Exclude VM boot, source
+fixture creation, package download and final VM teardown. The running
+container has its own installed compiler. It performs full recompiles.
+The snapshot cannot observe live edits. The default live bind pays for
+many small file operations even on repeat builds. Prioritize measuring
+and reducing per-container replica population and small-file metadata
+traffic. Retain the live bind as the visibility control.
+
+For a separate first-use check, Alpine 3.21 was absent by tag on Kiri
+and Wick used a fresh image store. Kiri's first pull took 1044 ms and
+the first run took 23.75 ms. Wick took 2155 ms and 54.90 ms in the
+completed live trial. The separate Wick matrix logged 37.19 ms
+for host base preparation of Alpine latest. The Kiri store was retained and registry conditions vary.
+These single observations do not establish a fully cold-cache ranking.
+The first Kiri trial was stopped later during developer setup. Remote
+repository lookup interfered with timing and system-wide installation
+was denied on Wick. The table uses the successful offline user-mode
+runs on both engines.
+
+| CLI operation, ms | Kiri | Wick |
+| --- | ---: | ---: |
+| Run detached + immediate stop + remove | 48.30 / 51.40 | 45.22 / 46.78 |
+| Stop alone, zero grace period | 15.52 / 16.45 | 14.93 / 15.17 |
+| Exec true alone | 16.26 / 17.02 | 15.61 / 17.91 |
+| Exec true with one sleeping sibling | 16.87 / 17.92 | 18.38 / 20.79 |
+
+Wick requires the pair configuration for the two-service check and
+serve for attached runs. Kiri reused the compiler service for the
+sibling probe. The Wick pair used a fresh Alpine sleeper with the same
+mount. This checks progress with an idle sibling. The four-way attached
+workload remains unsupported.
+
+| Engine / project mode | Idle CPU, % of one core | Idle RSS MiB | Sampled peak RSS MiB |
+| --- | ---: | ---: | ---: |
+| Kiri live | 2.17 | 391 | 434 |
+| Wick live | 0.20 | 1849 | 1944 |
+| Wick snapshot | 0.00 | 1912 | 2025 |
+| Wick tmpfs sync | 0.20 | 1825 | 1954 |
+
+One five-second CPU interval after image launch, then host RSS sampled
+about every 100 ms during developer operations. Wick includes the
+smoke VM process. Kiri sums its daemon and the Virtualization.framework
+VM process. Dynamic ballooning, different guest memory accounting,
+a short interval and 10 ms CPU counter resolution limit interpretation.
+Zero denotes no observed tick. These samples exclude Docker client
+processes, miss short peaks and do not measure total physical footprint.
+
+### First and repeated sequential reads
+
+Separate read-only 1 GiB probes after two empty launches. The snapshot
+first read includes 0.347 ms capture for the three-entry fixture. All
+other rows exclude image preparation. Repeated throughput is MiB/s.
+
+| Policy | First read ms | Repeat median / slow tail |
+| --- | ---: | ---: |
+| Kiri primed | 282.59 | 19033.94 / 18281.61 |
+| Wick snapshot | 299.45 | 20365.19 / 20196.69 |
+| Wick experimental primed | 338.13 | 20835.03 / 20687.65 |
+
+The snapshot verified isolation. Both primed runs passed same-mtime
+edits, replacement and read-only checks. Earlier mapped-write failures
+still rule out enabling the experimental policy for arbitrary live
+writers. Keep these controls separate from the matrix's writable binds.
+
+### Reproduce the developer probe
+
+Use the setup in [Reproduce](#reproduce). Download the packages named
+in `developer_bench.PACKAGES` from Alpine v3.24 main/aarch64 into
+`$work`. The probe verifies all SHA-256 digests. Run only on an idle
+test engine. It pulls Alpine and removes its 3.21 tag only if absent
+before the test. Identify the daemon and its VM process with ps, then
+set `kiri_pids` to their comma-separated PIDs. Start Kiri before
+measuring it and stop it before Wick. Use fresh JSONL paths.
+
+```sh
+PYTHONPATH=wick python3 -B -c 'import developer_bench as b; print(*b.PACKAGES, sep="\n")' |
+while read -r pkg; do
+  curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/$pkg" -o "$work/$pkg" || exit 1
+done
+python3 -B wick/developer_bench.py "$HOME/.kiri/run/docker.sock" "$kiri_pids" "$work" "$work/dev-kiri.jsonl"
+python3 -B wick/parity_bench.py kiri-primed "$HOME/.kiri/run/docker.sock" "$work/kiri-read.jsonl"
+kiri engine stop
+for mode in pair live sync snapshot; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --developer "$mode" \
+    "$work" "$work/dev-$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+for mode in primed snapshot; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel/Image "--bind-$mode" \
+    "$work/read-$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
 ### Guarded live reads
 
 M3 Pro, two vCPUs, 8 GiB, same sampling rules as above. Docker 29.10.2,
@@ -263,6 +430,79 @@ kiri engine start
 python3 -B wick/parity_bench.py kiri-read "$HOME/.kiri/run/docker.sock" "$work/kiri-read.jsonl"
 kiri engine stop
 ```
+
+### Live read transfer matrix
+
+M3 Pro, ReleaseSafe, pinned Linux 6.12.121-wisp, two vCPUs and 8 GiB.
+Use the Docker parity setup above with a fresh output path for each run.
+Omit either or both build flags to isolate request size and ring depth.
+Choose `pages` for direct placement, `merge` to combine adjacent pages or
+`staged` for a separate host reply buffer.
+
+```sh
+parity_wick -Dwick-volumes=true -Dfs-wide=true -Dfs-deep=true -- zig-out/kernel/Image --bind-flow pages "$work/flow.jsonl" "$work/seed.ext4"
+python3 -B wick/parity_bench.py host-flow "$work/host.jsonl"
+```
+
+Each invocation reads one host-warm GiB through a writable live mount
+with the stock Docker CLI and Alpine `dd bs=1M`. Rates include launch,
+wait and removal. First is one cold guest pass. Warm columns show median
+MiB/s over five runs after three warmups. Two and four readers divide
+the same GiB into disjoint ranges in one container and report aggregate
+throughput. CPU seconds cover the first 13 GiB of single-reader work,
+including four additional passes in one container.
+
+| Path | Ring | First | One | Two | Four | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 KiB staged | 256 | 3,251–4,072 | 4,463–4,516 | 4,925–5,198 | 4,790–5,210 | 3.11–3.26 |
+| 512 KiB pages | 256 | 4,030–4,551 | 5,131–5,214 | 5,626–5,657 | 5,131–5,667 | 2.75–2.78 |
+| 512 KiB merged | 256 | 2,173–4,091 | 3,720–6,112 | 4,267–6,307 | 4,503–5,693 | 2.54–3.50 |
+| 512 KiB pages | 512 | 4,722 | 6,014 | 8,326 | 8,010 | 2.56 |
+| 512 KiB merged | 512 | 4,259 | 6,035 | 8,330 | 8,222 | 2.58 |
+| 1 MiB pages | 512 | 4,700 | 7,579 | 7,506 | 7,479 | 1.86 |
+| 1 MiB merged | 512 | 4,579 | 7,686 | 8,065 | 7,533 | 1.87 |
+| 1 MiB pages | 1,024 | 4,929–5,698 | 7,540–7,884 | 9,152–9,663 | 8,955–9,658 | 1.78–1.84 |
+| 1 MiB merged | 1,024 | 5,023–5,925 | 7,728–7,784 | 9,644–9,806 | 9,259–9,715 | 1.79–1.83 |
+
+Ranges span two separate VMs at 256 entries and three at 1,024.
+Each 512 entry row is one VM. The 512 KiB merged runs varied widely.
+Use the repeated 1 MiB results to judge merging. In a separate 1 MiB,
+1,024-entry test with a 750 ms injected read delay, sibling inline exec
+finished in 28.89 ms during the stall and the copied file matched.
+
+**Request size.** The 1 MiB configuration halves the full-size reads per
+GiB from 2,048 to 1,024. Linux 6.12.121 `fs/fuse/fuse_i.h` limits the
+negotiated request to 256 pages. The cost includes another 512 KiB of
+reply capacity per worker and larger split queue scratch arrays.
+
+**Pipelining.** Each full request needs 128 or 256 data descriptors plus
+headers. A 256 or 512 entry ring respectively holds only one such read.
+With 1,024 entries, about 16,300 out of 29,729 placements had another
+read ready before guest reentry, compared with zero at 512. The worker
+still processes one request at a time. Linux 6.12.121
+`fs/fuse/file.c:fuse_direct_read_iter` uses a synchronous path for
+blocking reads. Enabling async direct I/O alone cannot pipeline this
+single-reader workload.
+
+**Shared memory.** Direct placement already sends `preadv` into pinned
+guest RAM. Merging adjacent destinations in descriptor order reduced
+256 vectors to 142–148 on average across three deep runs. The single-reader
+medians overlapped the unmerged range. The host-only Python control
+reuses an anonymous shared mapping for each chunk, with neither VM nor
+guest copy. At 512 KiB it reached 16,331 MiB/s with page vectors and
+18,133 with one span. At 1 MiB it reached 16,779 and 19,069 respectively.
+This measures one warm copy under favorable reuse conditions. A target
+of 15,000 MiB/s allows 68.3 ms/GiB including launch. The 1 MiB vector
+control alone took 61.0 ms/GiB. A bounce buffer would add a copy.
+Mapping mutable host files directly would require a safe protocol for
+truncation, revocation and guest access beyond authorized bytes.
+
+The harness checks same-mtime edits on held and reopened descriptors,
+atomic replacement, and two byte-for-byte copies of 8 MiB plus 317
+random bytes around a mapped edit crossing the 1 MiB boundary. These
+are ordered edits. Concurrent writers can still race the read. Direct
+runs require 31,155,290,746 placed bytes including the partial EOFs.
+The staged control requires zero. No guest file cache is enabled.
 
 ### Peer parking and guest cache trials
 

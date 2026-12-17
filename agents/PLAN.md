@@ -94,6 +94,13 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 Run the [full Docker matrix](BENCHMARKS.md#docker-performance-parity)
 before expanding Compose. All 17 workloads are represented. Nine ran on
 both engines, seven lack Wick support and nginx failed during pull.
+The [Kiri 0.3.3 rerun](BENCHMARKS.md#comparison-after-snapshot-discovery)
+favored Wick on four shared medians. The [Lua probe](BENCHMARKS.md#developer-workloads-after-snapshot-discovery)
+measured 23 ms per verified save and rebuild with a running tmpfs
+replica, but 659 ms to install and build on first use. Profile initial
+replica population and repeated small-file opens before tuning more
+sequential transfers.
+
 The two-vCPU, 8 GiB profile verified warm pull revalidation and brought
 volume reads close to Kiri. The [attached lifecycle](BENCHMARKS.md#attached-lifecycle)
 now uses pidfd readiness. Keep the native Wick client and stock Docker
@@ -117,6 +124,13 @@ points to reply publication and time inside HVF between reads. The
 GiB with sendfile to /dev/null. [Direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
 now defaults on for eligible live project reads. The [guarded rerun](BENCHMARKS.md#guarded-live-reads)
 verified sibling inline exec progress under injected storage delay.
+The [live transfer matrix](BENCHMARKS.md#live-read-transfer-matrix)
+identifies larger requests as the main single-reader win and deeper
+queues as useful for concurrent readers. Keep both opt-in pending
+mixed small-file, memory and tail-latency checks. For the 15,000 MiB/s
+single-reader goal, profile the remaining guest copy and synchronous
+completion cost at 1 MiB before adding workers or changing the guest.
+Require live edit visibility on every candidate.
 The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but
 revalidating on every read cost nearly half the warm throughput.

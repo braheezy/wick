@@ -572,8 +572,11 @@ uploads, bulk grants and balloon configurations retain staging.
 1. While CPUs are parked, the owner validates the split chain, copies
    the request and snapshots up to 128 writable 4 KiB pages. Require
    an independent header, distinct aligned pages and an exact full
-   payload. Other layouts follow normal staging. The duplicate check
-   costs at most 8,128 page-address comparisons per full read.
+   payload. Other layouts follow normal staging. A 4096-bit filter
+   skips the duplicate search for previously unseen page buckets.
+   Hits require an exact address check against earlier pages, including
+   distinct pages 16 MiB apart. The worst case still costs 8,128
+   comparisons, or 32,640 for the experimental 256-page limit.
 2. Defer submission until the last host access to guest RAM before
    reentry. The worker checks access and file handle as usual. Its
    only guest memory operation is a write through the fixed iovec
@@ -594,6 +597,20 @@ uploads, bulk grants and balloon configurations retain staging.
 The fixed vector array adds no per-request allocation or thread.
 A slow read still occupies the single filesystem worker. Other
 filesystem requests and shutdown can wait for it.
+
+The [live transfer controls](BENCHMARKS.md#live-read-transfer-matrix)
+use the ordinary stock guest. `-Dfs-wide=true` doubles the negotiated
+read ceiling to 256 guest pages and the FS ring to 512 descriptors.
+`-Dfs-deep=true` doubles that ring again, or doubles the original
+256-entry ring alone. Other devices advertise and enforce 256 entries.
+The shared split queue scratch capacity grows in experimental builds.
+The wider reply reserves an extra 512 KiB per worker. The worker
+continues to own one request at a time. Concurrent readers may queue
+a successor while the worker is busy. A single blocking read still
+waits for each response. On `project-rw-merge=` the owner combines
+only adjacent, ascending destination pages after validation. Reservation,
+write and release cover exactly the same bytes as the original vector.
+No live host file mapping is retained in the guest.
 
 ### Shared read validation
 

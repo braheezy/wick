@@ -525,6 +525,9 @@ def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
+    if program and len(options) == 5 and options[0] == "--developer":
+        import developer_bench
+        return developer_bench.wick(probe, staging, image, *options[1:])
     if program and len(options) == 3 and options[0] in ("--bind-delay", "--bind-staged"):
         import parity_bench
         if options[0] == "--bind-delay":
@@ -536,6 +539,9 @@ def run(probe, image, *options):
         import parity_bench
         return parity_bench.publications(probe, staging, image, *options[1:],
                                          discover=options[0] == "--bind-discovery")
+    if program and len(options) == 4 and options[0] == "--bind-flow":
+        import parity_bench
+        return parity_bench.flow(probe, staging, image, *options[1:])
     if program and len(options) == 4 and options[0] == "--bind-race":
         import parity_bench
         return parity_bench.race(probe, staging, program, image, *options[1:])
