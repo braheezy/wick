@@ -545,16 +545,18 @@ def run(probe, image, *options):
                                  cache_probe=True, after_shutdown=parity_bench.record_copy,
                                  place_reads=method == "vector")
     if program and len(options) == 3 and options[0] in (
-            "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto", "--bind-snapshot",
+            "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto",
+            "--bind-snapshot", "--bind-snapshot-warm", "--bind-snapshot-many", "--bind-snapshot-plain",
             "--bind-generation", "--bind-delayed", "--bind-loss", "--bind-unbounded",
             "--bind-fence", "--bind-stalled", "--bind-demand", "--bind-demand-loss"):
         import parity_bench
         policy = options[0].removeprefix("--bind-")
-        generation = policy if policy not in ("read", "cache", "primed", "vector", "auto", "snapshot") else None
+        snapshot = policy if policy.startswith("snapshot") else None
+        generation = None if snapshot or policy in ("read", "cache", "primed", "vector", "auto") else policy
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
                                  runner=parity_bench.bind_read, cache_probe=policy != "read",
                                  prime=policy not in ("read", "cache"),
-                                 place_reads=policy == "vector", snapshot=policy == "snapshot",
+                                 place_reads=policy == "vector", snapshot=snapshot,
                                  auto_invalidate=policy == "auto" or generation is not None,
                                  generation=generation)
     if program and len(options) in (3, 4) and options[0] == "--lifecycle":

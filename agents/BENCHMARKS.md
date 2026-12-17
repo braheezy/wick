@@ -1024,9 +1024,8 @@ Three snapshot runs approached the buffered control on warm reads.
 The fourth was slower.
 The slower first read includes a different host cache state. Vector
 reads a freshly written file. Snapshot reads its APFS clone after a
-mapped edit to the original. Isolate host clone read cost before tuning
-the transfer path. This three-entry fixture says little about capture
-time on projects with many small files.
+mapped edit to the original. These measurements predate read-ahead.
+Use the plain snapshot control to reproduce them.
 
 The probe dirties the source through mmap before the first guest read,
 deletes a nested input, adds a file, then truncates and replaces the
@@ -1035,9 +1034,53 @@ one GiB plus eight bytes of total virtiofs data and cleanup on shutdown.
 Use the parity helper and disposable seed above.
 
 ```sh
-for mode in snapshot vector; do
+for mode in snapshot-plain vector; do
   parity_wick -Dwick-volumes=true -- zig-out/kernel/Image "--bind-$mode" \
     "$work/stock-$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
+### Snapshot read-ahead
+
+Same stock guest and hardware as above. Four fresh VMs per mode,
+including two prototype and two final runs. First is the median time
+for one 1 GiB guest read after priming Alpine. Warm is the range of
+per-VM medians. Capture plus first sums those two phases per VM before
+taking the median. It excludes VM boot, image setup and launch priming.
+
+| Snapshot | First ms | Capture plus first ms | First MiB/s range | Warm MiB/s range | CPU s per 13 GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Plain | 350.2 | 350.6 | 2772–2996 | 20117–20487 | 1.17–1.28 |
+| Rolling hints | 301.1 | 301.8 | 3288–3451 | 20107–20358 | 1.12–1.25 |
+
+The [snapshot worker](NOTES.md#read-only-project-snapshots) issued
+2040–2043 successful hints during each hinted probe. Snapshot data
+served through virtiofs remained exactly 1 GiB plus eight bytes.
+The guest observed the captured bytes through source mutation and
+replacement. Ordinary live project mounts never request hints.
+
+The warm control reads the clone twice and then the source directly
+on macOS using a reusable 512 KiB buffer. Across three VMs the first
+clone pass took 181–196 ms, repeat 64–75 ms and source 58–70 ms.
+The subsequent unhinted guest read took 274–310 ms. Counting just the
+first host pass and the guest read already costs 460–491 ms. Keep
+whole-file warming as a diagnostic. These timings show a first-touch
+penalty on the host without isolating APFS internals or physical I/O.
+
+The many-file variant adds 40 directories of 100 distinct 4 KiB files.
+It verifies every small clone on the host outside the capture timer.
+The guest still exercises the original large-file workload. Capture
+of 4043 entries took 368 and 361 ms in two initial unhinted runs and
+360 ms with hints enabled. Hints start after capture. That last run
+spent 641 ms on capture plus first read. Treat the tree size as a
+constraint on when to choose snapshots, especially for short jobs.
+
+Use fresh output names with the parity helper and disposable seed.
+
+```sh
+for mode in snapshot-plain snapshot snapshot-warm snapshot-many; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel/Image "--bind-$mode" \
+    "$work/clone-$mode.jsonl" "$work/seed.ext4" || exit 1
 done
 ```
 

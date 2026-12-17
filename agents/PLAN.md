@@ -134,9 +134,11 @@ experiments to immutable inputs or writers that participate in invalidation.
 Keep direct reads as the correctness control for arbitrary host writers.
 [Read-only APFS snapshots](BENCHMARKS.md#read-only-project-snapshots)
 verified stable inputs across launches with the stock guest and no
-watcher. Measure many-file capture cost and isolate the slower first
-clone read before broadening this opt-in mode. For mutable managed
-inputs, require writer coordination before reusing guest pages.
+watcher. [Rolling read-ahead](BENCHMARKS.md#snapshot-read-ahead)
+reduced median first-read time from 350 to 301 ms per GiB. Capturing
+4043 entries cost 360–368 ms. Keep snapshots opt-in. For repeated
+builds, evaluate reusing unchanged inputs under explicit Wick-managed
+publication. Require writer coordination before reusing guest pages.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 

@@ -679,6 +679,16 @@ a collision without reusing or deleting the existing contents.
 Keep this [benchmark](BENCHMARKS.md#read-only-project-snapshots) separate
 from live Docker bind semantics.
 
+Sequential snapshot reads use [bounded read-ahead](BENCHMARKS.md#snapshot-read-ahead).
+The export worker tracks the previous full vector read end and file
+size per descriptor slot. The first OPEN of a stream resets both.
+Two adjacent 512 KiB requests allow one macOS F_RDADVISE hint for
+512 KiB starting 2 MiB ahead of the current offset. Skip hints beyond
+EOF. The kernel handles any asynchronous work on the host file.
+No guest memory is loaned to the hint. Failure disables hints until
+a fresh open and the regular preadv still runs. The
+`project-snapshot-plain=` control omits hints.
+
 ## 12. Correctness and security
 
 Guest-controlled memory and device requests must be treated as untrusted.

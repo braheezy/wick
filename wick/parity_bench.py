@@ -519,6 +519,30 @@ def bind_delay(bench):
     print("exec during 750 ms read delay, ms", elapsed / 1e6, flush=True)
 
 
+def snapshot_files():
+    for directory in range(40):
+        for index in range(100):
+            path = f"pkg{directory}/file{index}"
+            yield path, path.encode().ljust(4096, b"!")
+
+
+def snapshot_host_reads(bench, source):
+    # macOS UBC control. Match the 512 KiB guest transfer size and
+    # reuse the destination buffer. Only the first pass primes the clone.
+    clone = bench.root / "store" / ".wick-input" / "f"
+    block = bytearray(512 * 1024)
+    for label, path in (("clone", clone), ("repeat", clone), ("source", source)):
+        with path.open("rb", buffering=0) as stream:
+            start = now()
+            for _ in range(2048):
+                if stream.readinto(block) != len(block):
+                    raise RuntimeError("short snapshot host read")
+            ns = now() - start
+        bench.emit(name="storage.bind.host." + label, status="ok", ns=ns,
+                   value=ns / 1e6, unit="ms")
+        print("host read", label, "ms", round(ns / 1e6, 3), flush=True)
+
+
 def bind_read(bench):
     """Isolate the matrix's warm bind read from guest writes and registry timing."""
     bench.cli("pull", "-q", "alpine", timeout=300)
@@ -533,6 +557,10 @@ def bind_read(bench):
                 raise RuntimeError("missing host edit")
         (bench.project / "sub" / "input").unlink()
         (bench.project / "added").touch()
+        if bench.snapshot == "snapshot-many":
+            for path, contents in snapshot_files():
+                if (bench.root / "store" / ".wick-input" / path).read_bytes() != contents:
+                    raise RuntimeError("incorrect cloned file: " + path)
     else:
         populate_bind(source)
 
@@ -559,6 +587,8 @@ def bind_read(bench):
             bench.emit(name=f"storage.bind.launch.{phase}", status="ok", ns=ns,
                        value=ns / 1e6, unit="ms")
             print(phase, "empty bind launch ms", round(ns / 1e6, 3), flush=True)
+    if bench.snapshot == "snapshot-warm":
+        snapshot_host_reads(bench, source)
     if not bench.external:
         cpu_start, rss_before = vm_usage()
     start = now()
@@ -819,10 +849,16 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
             shutil.copyfile(seed, root / "disk")
             export = "project-cache-probe" if cache_probe else "project-rw"
             if snapshot:
-                export = "project-snapshot"
+                hints = snapshot in ("snapshot", "snapshot-many")
+                export = "project-snapshot" if hints else "project-snapshot-plain"
                 populate_bind(project / "f", prefix=b"first")
                 (project / "sub").mkdir()
                 (project / "sub" / "input").write_bytes(b"original")
+                if snapshot == "snapshot-many":
+                    for path, contents in snapshot_files():
+                        target = project / path
+                        target.parent.mkdir(exist_ok=True)
+                        target.write_bytes(contents)
             elif delay:
                 export = "project-rw-delay"
             elif staged:
@@ -870,15 +906,24 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                         raise RuntimeError("snapshot leaked after shutdown")
                     log.seek(0)
                     match = next((m for line in log if (m := re.fullmatch(
-                        rb"info: snapshot entries=3 bytes=1073741832 ns=(\d+)\s*", line))), None)
-                    if match is None:
-                        raise RuntimeError("missing snapshot capture")
+                        rb"info: snapshot entries=(\d+) bytes=(\d+) ns=(\d+)\s*", line))), None)
+                    expected = (4043, 1073741832 + 4000 * 4096) if snapshot == "snapshot-many" else (3, 1073741832)
+                    if match is None or tuple(map(int, match.groups()[:2])) != expected:
+                        raise RuntimeError("missing or incomplete snapshot capture")
+                    advised = 0
+                    if hints:
+                        advice = next((m for line in log if (m := re.fullmatch(
+                            rb"info: snapshot advised=(\d+)\s*", line))), None)
+                        if advice is None or not 1 <= int(advice[1]) <= 2048:
+                            raise RuntimeError("invalid snapshot read-ahead count")
+                        advised = int(advice[1])
                     if not any(re.fullmatch(
                             rb"info: project cache fills=0 kept=[1-9]\d* changes=0 read_bytes=1073741832\s*",
                             line) for line in log):
                         raise RuntimeError("snapshot cache did not serve repeat reads")
-                    ns = int(match[1])
+                    ns = int(match[3])
                     bench.emit(name="storage.bind.capture", status="ok", ns=ns,
+                               entries=expected[0], size_bytes=expected[1], policy=snapshot, hints=advised,
                                value=ns / 1e6, unit="ms")
                     print("snapshot capture ms", ns / 1e6, flush=True)
                 if generation:

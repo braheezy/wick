@@ -32,7 +32,8 @@ pub fn main(init: std.process.Init) !void {
             trial.generations = .demand_loss;
         trial.auto_invalidate = trial.generations != null or
             std.mem.startsWith(u8, option, "project-cache-auto=");
-        trial.snapshot = std.mem.startsWith(u8, option, "project-snapshot=");
+        trial.advise = std.mem.startsWith(u8, option, "project-snapshot=");
+        trial.snapshot = trial.advise or std.mem.startsWith(u8, option, "project-snapshot-plain=");
         trial.place_reads = trial.snapshot or trial.auto_invalidate or
             std.mem.startsWith(u8, option, "project-cache-vector=");
         const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
@@ -318,6 +319,7 @@ pub fn main(init: std.process.Init) !void {
         } else try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
         root.?.project = project;
         if (trial.cache_probe) try project.enableCacheProbe(trial.snapshot);
+        project.advise = trial.advise;
         if (trial.delay_read) project.placement_delay = init.io;
     }
     if (volume_path) |path| {
@@ -558,6 +560,7 @@ const Trial = struct {
     pair: bool = false,
     project: ?[:0]const u8 = null,
     snapshot: bool = false,
+    advise: bool = false,
     cache_probe: bool = false,
     auto_invalidate: bool = false,
     generations: ?Generation.Mode = null,

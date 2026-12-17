@@ -148,14 +148,35 @@ refresh: bool = false,
 plus: bool = false,
 prefetched: u64 = 0,
 cache: ?*ReadCache = null,
+advise: bool = false,
+advised: u64 = 0,
 changes: ?*Generation = null,
 
 // Diagnostic for read-only inputs that are stable for the lifetime of
 // each open file. One worker owns all watches. Closing an evicted host fd
 // drops its vnode watch. Never carry a cache decision across slot reuse.
 const ReadCache = struct {
+    const Stream = struct {
+        end: u64 = 0,
+        limit: u64 = 0,
+
+        fn nextHint(self: *Stream, offset: u64) ?sdk.struct_radvisory {
+            const chunk = Reply.payload_max;
+            std.debug.assert(offset <= std.math.maxInt(i64));
+            std.debug.assert(self.limit <= std.math.maxInt(i64));
+            const previous = self.end;
+            self.end = offset + chunk;
+            if (previous == 0 or previous != offset) return null;
+            // One hint per full request, four chunks ahead. Even an
+            // adversarial offset cannot expand the hinted range past EOF.
+            const next = offset + 4 * chunk;
+            if (next + chunk > self.limit) return null;
+            return .{ .ra_offset = @intCast(next), .ra_count = chunk };
+        }
+    };
     const Stamp = struct { id: u64, size: i64, changed: c.timespec, modified: c.timespec };
     queue: ?c_int, // A private snapshot needs no vnode watches.
+    streams: [max_fds]Stream = @splat(.{}),
     stamps: [max_fds]?Stamp = @splat(null),
     kept: u64 = 0,
     fills: u64 = 0,
@@ -217,6 +238,7 @@ pub fn enableCacheProbe(self: *Export, snapshot: bool) !void {
 }
 
 pub fn reportVisibility(self: *const Export) void {
+    if (self.advise) std.log.info("snapshot advised={d}", .{self.advised});
     std.log.info("project placed_bytes={d}", .{self.placed_bytes});
     if (self.cache) |cache| {
         std.log.info("project cache fills={d} kept={d} changes={d} read_bytes={d}", .{
@@ -520,6 +542,22 @@ fn cachedStat(self: *Export, node: *const Node) ?c.Stat {
     return stat;
 }
 
+// macOS 27.2 SDK sys/fcntl.h F_RDADVISE. Only a sequential run of
+// full snapshot reads can request a hint. No guest buffers are borrowed.
+fn readAhead(self: *Export, node: *const Node, offset: u64) void {
+    const cache = self.cache.?;
+    std.debug.assert(cache.queue == null);
+    const stream = &cache.streams[node.fd_slot];
+    var hint = stream.nextHint(offset) orelse return;
+    if (sdk.fcntl(node.fd, sdk.F_RDADVISE, &hint) != 0) {
+        // A hint failure must never suppress the actual read. Avoid
+        // repeating a failed system call for the rest of this open.
+        stream.limit = 0;
+        return;
+    }
+    self.advised +|= 1;
+}
+
 fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Reply) void {
     const owner: *Export = @ptrCast(@alignCast(context));
     const self = if (owner.project != null and header.nodeid >= project_id)
@@ -624,6 +662,8 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                 const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
                 if (cache.queue == null) {
                     std.debug.assert(self.changes == null);
+                    if (self.advise and node.opens == 0)
+                        cache.streams[node.fd_slot] = .{ .limit = @intCast(@max(stat.size, 0)) };
                     cache.kept +|= 1;
                     flags = abi.FOPEN_KEEP_CACHE;
                 } else flags = cache.flags(node, stat);
@@ -671,6 +711,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                     std.log.info("placement delay end", .{});
                 }
             }
+            if (self.advise and vector) self.readAhead(node, read.offset);
             const n = if (vector)
                 c.preadv(node.fd, reply.vectors.ptr, @intCast(reply.vectors.len), @intCast(read.offset))
             else
@@ -2099,4 +2140,29 @@ test "project placement preserves vector order, short EOF and access checks" {
 
 test "snapshot capture and cleanup" {
     _ = @import("Snapshot.zig");
+}
+
+test "snapshot hints require adjacent full reads and stay within the file" {
+    const t = std.testing;
+    const chunk = Reply.payload_max;
+    var stream = ReadCache.Stream{ .limit = 8 * chunk };
+    try t.expect(stream.nextHint(0) == null);
+    try t.expect(stream.nextHint(2 * chunk) == null);
+    const hint = stream.nextHint(3 * chunk).?;
+    try t.expectEqual(7 * chunk, hint.ra_offset);
+    try t.expectEqual(chunk, hint.ra_count);
+    try t.expect(stream.nextHint(4 * chunk) == null);
+    try t.expect(stream.nextHint(std.math.maxInt(i64) - chunk) == null);
+    try t.expect(stream.nextHint(std.math.maxInt(i64)) == null);
+}
+
+test "failed snapshot advice disables hints for the current stream" {
+    var cache = ReadCache{ .queue = null };
+    var tree = Export{ .cache = &cache, .advise = true };
+    const node = Node{ .fd = -1 };
+    cache.streams[0].limit = 10 * Reply.payload_max;
+    tree.readAhead(&node, 0);
+    tree.readAhead(&node, Reply.payload_max);
+    try std.testing.expectEqual(0, tree.advised);
+    try std.testing.expectEqual(0, cache.streams[0].limit);
 }
