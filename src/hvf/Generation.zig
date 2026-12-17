@@ -7,16 +7,23 @@ const c = std.c;
 const hvf = @import("hvf");
 const Word = std.atomic.Value(u64);
 
-pub const Mode = enum { normal, delayed, unbounded, loss, fence, stalled };
+pub const Mode = enum { normal, delayed, unbounded, loss, fence, stalled, demand, demand_loss };
+
+pub fn onDemand(mode: Mode) bool {
+    return mode == .demand or mode == .demand_loss;
+}
 pub const tracked: u32 = 1 << 31;
 const page_bytes = 16384;
 const address = 0x30000000;
+// Unmapped IPA. The requesting vCPU handles this 32-bit load.
+pub const validate_address = address + page_bytes;
 pub const Page = extern struct {
     generation: Word = .init(1),
     lease: Word = .init(0),
     max_age_ns: u64 = std.time.ns_per_ms,
     completed_polls: Word = .init(0),
-    padding: [page_bytes - 32]u8 = @splat(0),
+    demand: u64 = 0,
+    padding: [page_bytes - 40]u8 = @splat(0),
 };
 
 comptime {
@@ -24,12 +31,15 @@ comptime {
     std.debug.assert(@offsetOf(Page, "lease") == 8);
     std.debug.assert(@offsetOf(Page, "max_age_ns") == 16);
     std.debug.assert(@offsetOf(Page, "completed_polls") == 24);
+    std.debug.assert(@offsetOf(Page, "demand") == 32);
 }
 
 page: *align(page_bytes) Page,
 queue: c_int,
 mode: Mode = .normal,
 thread: ?std.Thread = null,
+requests: u64 = 0,
+checking: std.atomic.Value(bool) = .init(false),
 requested: std.atomic.Value(bool) = .init(false),
 stopping: std.atomic.Value(bool) = .init(false),
 
@@ -43,6 +53,13 @@ pub fn start(self: *Generation, io: std.Io, page: *align(page_bytes) Page, mode:
     if (mode == .unbounded or mode == .loss) page.max_age_ns = std.math.maxInt(u64);
     if (mode == .fence or mode == .stalled) page.completed_polls = .init(1);
     self.* = .{ .queue = queue, .page = page, .mode = mode };
+    if (onDemand(mode)) {
+        // Earlier fence kernels see a stationary nonzero counter and
+        // fall back to GETATTR instead of silently trusting cached data.
+        page.completed_polls = .init(1);
+        page.demand = 1;
+        return;
+    }
     self.thread = try std.Thread.spawn(.{}, listen, .{ self, io });
 }
 
@@ -55,9 +72,10 @@ pub fn map(self: *Generation) !void {
 // Join after the FS worker has stopped registering watches.
 pub fn stop(self: *Generation) void {
     self.stopping.store(true, .release);
-    self.thread.?.join();
+    if (self.thread) |thread| thread.join();
     self.thread = null;
     if (c.close(self.queue) != 0) std.log.err("watch close failed", .{});
+    if (onDemand(self.mode)) std.log.info("project validation_requests={d}", .{self.requests});
     std.log.info("project generation={d} lease={d} polls={d}", .{
         self.page.generation.load(.acquire), self.page.lease.load(.acquire), self.page.completed_polls.load(.acquire),
     });
@@ -81,9 +99,44 @@ fn changed(self: *Generation) void {
     const word = &self.page.generation;
     const previous = word.load(.acquire);
     if (previous == 0) return;
-    // Only the listener increments. A concurrent disable must win.
+    // Exactly one consumer increments. A concurrent disable must win.
     if (word.cmpxchgStrong(previous, previous +% 1, .acq_rel, .acquire)) |actual|
         std.debug.assert(actual == 0);
+}
+
+// Return zero on any uncertainty. The guest then goes through FUSE.
+// Neither the address nor the value supplied by the guest selects an fd.
+pub fn validate(context: *anyopaque) u32 {
+    const self: *Generation = @ptrCast(@alignCast(context));
+    std.debug.assert(onDemand(self.mode));
+    // Do not authorize a second CPU while the first owns an unpublished
+    // batch. Contention takes the synchronous GETATTR path immediately.
+    if (self.checking.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return 0;
+    defer self.checking.store(false, .release);
+    std.debug.assert(self.thread == null);
+    if (self.page.generation.load(.acquire) == 0) return 0;
+    self.requests +|= 1;
+    if (self.mode == .demand_loss and self.requests == 8) {
+        self.disable();
+        return 0;
+    }
+    var events: [128]c.kevent64_s = undefined;
+    const n = c.kevent64(self.queue, &events, 0, &events, events.len, .{ .IMMEDIATE = true }, null);
+    if (!validBatch(&events, n)) {
+        self.disable();
+        return 0;
+    }
+    if (n != 0) self.changed();
+    return @intFromBool(self.page.generation.load(.acquire) != 0);
+}
+
+fn validBatch(events: []const c.kevent64_s, count: c_int) bool {
+    if (count < 0 or count >= events.len) return false;
+    for (events[0..@intCast(count)]) |event| {
+        if (event.flags & (c.EV.ERROR | c.EV.EOF) != 0) return false;
+        if (event.fflags & c.NOTE.REVOKE != 0) return false;
+    }
+    return true;
 }
 
 // Each synchronous attribute check can request another bounded burst.
@@ -113,14 +166,11 @@ fn listen(self: *Generation, io: std.Io) void {
         remaining -|= 1;
         const flags = c.KEVENT.FLAG{ .IMMEDIATE = immediate };
         const n = c.kevent64(self.queue, &events, 0, &events, events.len, flags, wait);
-        if (n < 0 or n == events.len) return self.disable();
+        if (!validBatch(&events, n)) return self.disable();
         if (n != 0) {
-            for (events[0..@intCast(n)]) |event| {
-                if (event.flags & (c.EV.ERROR | c.EV.EOF) != 0) return self.disable();
-                if (event.fflags & c.NOTE.REVOKE != 0) return self.disable();
-            }
             switch (self.mode) {
                 .normal, .fence => {},
+                .demand, .demand_loss => unreachable,
                 .loss => return self.disable(),
                 .delayed, .unbounded, .stalled => {
                     std.Io.sleep(io, .fromMilliseconds(250), .awake) catch return self.disable();
@@ -188,4 +238,46 @@ test "a watched file advances the shared generation and the worker joins" {
             } else return error.MissingPollCompletion;
         } else try t.expectEqual(0, page.completed_polls.load(.acquire));
     }
+}
+
+test "demand consumes changes only on request and declines contention" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "input", .{});
+    defer file.close(t.io);
+    var page: Page align(page_bytes) = .{};
+    var state: Generation = undefined;
+    try state.start(t.io, &page, .demand);
+    defer state.stop();
+    try t.expect(state.thread == null);
+    try t.expect(state.watch(file.handle));
+    try file.writePositionalAll(t.io, "edit", 0);
+    state.checking.store(true, .release);
+    try t.expectEqual(0, validate(&state));
+    try t.expectEqual(0, state.requests);
+    try t.expectEqual(1, page.generation.load(.acquire));
+    state.checking.store(false, .release);
+    try t.expectEqual(1, validate(&state));
+    try t.expectEqual(2, page.generation.load(.acquire));
+    try t.expectEqual(1, state.requests);
+}
+
+test "demand loss is sticky and incomplete batches are rejected" {
+    const t = std.testing;
+    var page: Page align(page_bytes) = .{};
+    var state: Generation = undefined;
+    try state.start(t.io, &page, .demand_loss);
+    defer state.stop();
+    for (0..7) |_| try t.expectEqual(1, validate(&state));
+    try t.expectEqual(0, validate(&state));
+    try t.expectEqual(0, validate(&state));
+    try t.expectEqual(8, state.requests);
+    try t.expectEqual(0, page.generation.load(.acquire));
+
+    var events = std.mem.zeroes([2]c.kevent64_s);
+    try t.expect(!validBatch(&events, -1));
+    try t.expect(!validBatch(&events, 2));
+    events[0].fflags = c.NOTE.REVOKE;
+    try t.expect(!validBatch(&events, 1));
 }

@@ -8,6 +8,7 @@ const vcpu = @import("cpu.zig");
 io: std.Io,
 primary: hvf.hv_vcpu_t,
 index: u8,
+local_read: ?vcpu.LocalRead = null,
 thread: ?std.Thread = null,
 id: hvf.hv_vcpu_t = 0,
 info: [*c]hvf.hv_vcpu_exit_t = null,
@@ -51,7 +52,7 @@ fn work(self: *Secondary) void {
     vcpu.configureCpu(self.id, self.info, self.index) catch |err| {
         self.failure = err;
     };
-    // Every command runs at most one guest exit, or ends this thread.
+    // Each command returns one trap after any bounded local reads.
     while (true) {
         self.parked.set(self.io);
         self.command.waitUncancelable(self.io);
@@ -76,7 +77,7 @@ fn enter(self: *Secondary) !void {
     // A kick after a simultaneous exit can cancel the next run instead.
     // Consume that stale cancellation without waking the primary again.
     while (!self.pause.load(.acquire)) {
-        const trap = try vcpu.runCpu(self.id, self.info);
+        const trap = try vcpu.runCpu(self.id, self.info, self.local_read, &self.pause);
         if (trap == .canceled) continue;
         self.pending = trap;
         return;

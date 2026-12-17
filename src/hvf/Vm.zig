@@ -35,6 +35,8 @@ pub const Images = struct {
 };
 
 pub const Devices = struct {
+    // Borrowed through stop. See LocalRead for concurrency constraints.
+    local_read: ?vcpu.LocalRead = null,
     block: ?*@import("../virtio/block.zig").Device = null,
     fs: ?*@import("../virtio/fs.zig").Device = null,
     handoff: ?*FsWorker.Handoff = null,
@@ -50,6 +52,7 @@ pub const Exit = union(enum) { progress, power_off, mmio: Access };
 allocator: std.mem.Allocator,
 ram: []u8,
 reserved: []const std.posix.iovec = &.{},
+local_read: ?vcpu.LocalRead = null,
 entry: u64,
 dtb_address: u64,
 block: ?*BlockWorker = null,
@@ -112,6 +115,9 @@ pub fn start(self: *Vm, io: std.Io, devices: Devices) !void {
 }
 
 fn setup(self: *Vm, io: std.Io, devices: Devices) !void {
+    if (devices.local_read) |reg| {
+        if (reg.address % 4 != 0) return error.InvalidLocalRead;
+    }
     if (hvf.dlsym(hvf.RTLD_DEFAULT, "hv_gic_create") == null) return error.GicUnavailable;
     try check("hv_vm_create", hvf.hv_vm_create(null));
     self.created = true;
@@ -123,9 +129,11 @@ fn setup(self: *Vm, io: std.Io, devices: Devices) !void {
     self.cpu = id;
     try vcpu.configureCpu(id, self.info, 0);
     try vcpu.bootCpu(id, self.entry, self.dtb_address);
+    self.local_read = devices.local_read;
     for (1..self.cpu_count) |index| {
         const cpu = &self.secondaries[index - 1];
         cpu.* = .{ .io = io, .primary = id, .index = @intCast(index) };
+        cpu.local_read = devices.local_read;
         self.secondary_count += 1;
         try cpu.create();
     }
@@ -322,7 +330,8 @@ pub fn discard(self: *Vm, bytes: []u8) !void {
     try check("discard map", hvf.hv_vm_map(bytes.ptr, ipa, bytes.len, permissions));
 }
 
-/// Run to a single exit. The caller supplies the exit budget and handles
+/// Run to one externally visible exit (up to 16 optional local loads).
+/// The caller supplies the exit budget and handles
 /// MMIO synchronously. Worker wakeups return control for idle decisions.
 pub fn next(self: *Vm) !Exit {
     self.assertOwner();
@@ -349,7 +358,7 @@ pub fn next(self: *Vm) !Exit {
     const placing = if (worker) |fs| fs.beginPlacement() else false;
     for (others) |*cpu| if (cpu.online) cpu.releaseCpu();
     const start_run = if (gap) std.Io.Clock.awake.now(worker.?.io) else undefined;
-    const primary = vcpu.runCpu(self.cpu.?, self.info);
+    const primary = vcpu.runCpu(self.cpu.?, self.info, self.local_read, &self.stop_requested);
     // No guest can mutate a descriptor or payload while the host validates
     // it. Kick every peer before waiting for any one of them.
     const measure = gap or (others.len > 0 and trace != null and worker.?.busy);

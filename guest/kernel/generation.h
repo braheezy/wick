@@ -9,13 +9,17 @@ struct wisp_page {
 	u64 lease;
 	u64 max_age_ns;
 	u64 completed_polls;
+	u64 demand;
 };
 
 static const struct wisp_page *wisp_page;
+static void __iomem *wisp_validate;
 
 static int __init wisp_map(void)
 {
 	wisp_page = ioremap_cache(0x30000000, PAGE_SIZE);
+	/* Private Wisp ABI. An aligned 32-bit read requests one check. */
+	wisp_validate = ioremap(0x30004000, PAGE_SIZE);
 	return 0;
 }
 late_initcall(wisp_map);
@@ -33,6 +37,8 @@ static bool wisp_observed(u64 start)
 	u64 entry = smp_load_acquire(&wisp_page->completed_polls);
 	unsigned int i;
 
+	if (READ_ONCE(wisp_page->demand))
+		return wisp_validate && readl(wisp_validate) == 1;
 	if (!entry)
 		return true;
 	for (i = 0; i < 128; i++) {

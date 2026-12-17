@@ -603,20 +603,22 @@ It changes no live mount defaults.
 
 - The smoke process maps a zero-padded 16 KiB page read-only at IPA
   `0x30000000` before VM entry, below RAM and outside all queue ranges.
-  Linux maps the first 4 KiB as cacheable. Four aligned little-endian
-  u64 values at offsets 0, 8, 16 and 24 hold the export generation,
-  grant number, maximum validation age in ns and completed poll counter. Only the host writes this page.
+  Linux maps the first 4 KiB as cacheable. Five aligned little-endian
+  u64 values at offsets 0, 8, 16, 24 and 32 hold the export generation,
+  grant number, maximum validation age in ns, completed poll counter
+  and demand flag. Only the host writes this page.
   Its static lifetime covers VM destruction even after failed startup.
 - Wick increments the grant at start and exit. Odd grants are active.
   The private bit 31 of FUSE OPEN output marks a watched buffered file.
   Linux snapshots its grant on successful OPEN. Buffered reads check the
   grant and reject a mismatch. This check cannot retract an in-flight read.
 - The filesystem worker registers a second vnode filter on each tracked
-  file descriptor, pinned through RELEASE. One listener increments a
+  file descriptor, pinned through RELEASE. One consumer increments a
   single export-wide counter per event batch. Independent OPEN checks
   keep their own queue. A full batch, watch failure, revoke event or
   counter wrap disables reuse by publishing zero until teardown.
-  The listener joins after VM teardown and before export destruction.
+  After the vCPUs and filesystem worker stop, join any listener and
+  close the queue before export destruction.
 - Linux checks attributes on first read, generation change, zero or
   expiry. It remembers the validation start time only after a successful
   read with an unchanged generation. A cache hit cannot extend the
@@ -634,6 +636,18 @@ batch. Linux reads the generation after observing the count. On timeout
 still applies. An open-file GETATTR requests a burst of up to 16,384
 immediate kevent64 calls. The listener waits up to 1 ms between bursts
 when inactive. No guest-writable control memory is required.
+
+In [demand mode](BENCHMARKS.md#demand-driven-validation) the host sets
+the demand flag and leaves the completion counter at one. There is no
+listener. On a potential hit Linux issues a 32-bit read at unmapped IPA
+`0x30004000`. The requesting vCPU checks one immediate kevent64 batch
+(up to 128 events) and publishes any change before returning one.
+Linux then loads the generation. A concurrent request returns zero
+without waiting, forcing GETATTR. A failed or saturated check disables
+reuse for the session. The vCPU callback may only touch the queue and
+validation state. It never follows guest pointers. After at most 16
+local reads the CPU returns to normal exit handling. All device requests
+that access guest RAM still require parking the other CPUs.
 
 In the generation guest, buffered files on auto-invalidation mounts
 refuse mmap with ENODEV and splice uses copy_splice_read to reach the

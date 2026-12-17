@@ -6,7 +6,7 @@ const linux = std.os.linux;
 const Io = std.Io;
 const rounds = 200;
 
-pub fn run(io: Io) !void {
+pub fn run(io: Io, retry: bool) !void {
     const dir = Io.Dir.cwd();
     const file = try dir.openFile(io, "/d/data", .{});
     defer file.close(io);
@@ -45,6 +45,12 @@ pub fn run(io: Io) !void {
         }
         if (value < version) {
             stale += 1;
+            // A mapped host store may never change file metadata. Sample
+            // every marker even if the previous byte stays stale.
+            if (!retry) {
+                if (version == rounds) break;
+                continue;
+            }
             const start = Io.Clock.awake.now(io);
             for (0..100000) |_| {
                 if (try byte(file, io) >= version) break;

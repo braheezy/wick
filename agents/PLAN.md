@@ -127,8 +127,11 @@ stale bytes inside the 1 ms interval and on mapped pages. The poll
 completion check passed the stalled-watcher probe at higher CPU cost.
 Before expanding it, test racing fills and grant revocation, establish
 event ordering and measure contention between two filesystem clients.
-The experimental guest rejects buffered mmap. Explore demand-driven
-validation to reduce idle and active polling cost.
+The experimental guest rejects buffered mmap. [Demand validation](BENCHMARKS.md#demand-driven-validation)
+removed the polling thread and nearly halved CPU cost versus the fence.
+Host mapped writes stayed stale even with per-read GETATTR. Limit cache
+experiments to immutable inputs or writers that participate in invalidation.
+Keep direct reads as the correctness control for arbitrary host writers.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 

@@ -547,7 +547,7 @@ def run(probe, image, *options):
     if program and len(options) == 3 and options[0] in (
             "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto",
             "--bind-generation", "--bind-delayed", "--bind-loss", "--bind-unbounded",
-            "--bind-fence", "--bind-stalled"):
+            "--bind-fence", "--bind-stalled", "--bind-demand", "--bind-demand-loss"):
         import parity_bench
         policy = options[0].removeprefix("--bind-")
         generation = policy if policy not in ("read", "cache", "primed", "vector", "auto") else None

@@ -955,6 +955,55 @@ parity_wick -Dwick-volumes=true -- "$image" --bind-race delayed \
   "$work/race-delayed.jsonl" "$work/seed.ext4"
 ```
 
+### Demand-driven validation
+
+The [paired guest and host](NOTES.md#shared-read-validation) perform one
+immediate queue check per possible hit. The first implementation parked
+both vCPUs on the request and reached 15,037 and 15,449 MiB/s warm.
+Servicing the register on the requesting vCPU gave the results below.
+
+Same M3 Pro, 2 vCPUs, 8 GiB, ReleaseSafe, primed Alpine procedure.
+Rows are fresh VMs in order. Throughput is MiB/s, with median and
+minimum of five warm reads. CPU covers 13 GiB. Counts cover the whole
+probe including visibility checks.
+
+| Mode | First | Warm | Tail | CPU seconds | Requests or completed polls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Demand | 3509 | 17933 | 17151 | 1.15 | 14113 |
+| Async generation | 3901 | 20679 | 20483 | 1.11 | — |
+| Poll fence | 3649 | 19284 | 18897 | 2.20 | 9470379 |
+| Demand | 3497 | 17705 | 16544 | 1.23 | 14025 |
+
+Ordered pwrite edits produced zero stale pread or sendfile results in
+595 observed versions over three demand runs. Disabling validation on
+request eight also passed 200 observations. The guest refused mmap.
+
+The `-mapped` suffix changes the **host writer**. It stores through
+shared writable mappings, verifies each byte by host pread and only
+then publishes the marker. The guest skips retries so permanently stale
+data cannot stall sampling. Direct reads passed 386 observations over
+two runs. Demand missed all 400 observations across two runs on both
+read paths. Poll fence and per-read GETATTR each missed 200 of 200.
+All three buffered modes still read zero after the final 10 ms wait.
+A separate local file retained identical size, mtime and ctime across
+200 mapped edits. Even advancing the export generation cannot force
+Linux to discard pages when attributes compare equal. Read-only guest
+access gives no guarantee about host writers.
+
+Use the same helper, image and seed as above with fresh output names.
+
+```sh
+parity_wick -Dwick-volumes=true -- "$image" --bind-demand \
+  "$work/demand.jsonl" "$work/seed.ext4"
+for mode in demand demand-loss direct-mapped; do
+  parity_wick -Dwick-volumes=true -- "$image" --bind-race "$mode" \
+    "$work/race-$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+# Negative control. Also reproducible with auto-mapped and fence-mapped.
+parity_wick -Dwick-volumes=true -- "$image" --bind-race demand-mapped \
+  "$work/race-demand-mapped.jsonl" "$work/seed.ext4"
+```
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

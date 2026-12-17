@@ -41,7 +41,39 @@ pub const Trap = union(enum) {
     mmio: struct { access: Access, read_reg: ?u5 },
 };
 
-pub fn runCpu(id: u64, info: [*c]hvf.hv_vcpu_exit_t) !Trap {
+/// One naturally aligned read-only register. The callback may run on
+/// multiple CPUs at once. It must be bounded, nonblocking and independent
+/// of guest RAM, normal device state and VM lifecycle operations.
+pub const LocalRead = struct {
+    address: u64,
+    context: *anyopaque,
+    read: *const fn (*anyopaque) u32,
+
+    fn matches(self: LocalRead, trap: Trap) bool {
+        if (trap != .mmio) return false;
+        const op = trap.mmio.access;
+        return op.address == self.address and op.width_bytes == 4 and op.write == null;
+    }
+};
+
+pub fn runCpu(
+    id: u64,
+    info: [*c]hvf.hv_vcpu_exit_t,
+    local: ?LocalRead,
+    pause: *const std.atomic.Value(bool),
+) !Trap {
+    const reg = local orelse return runOnce(id, info);
+    // Return control to the owner even if the guest floods this register.
+    for (0..16) |_| {
+        const trap = try runOnce(id, info);
+        if (!reg.matches(trap)) return trap;
+        try replyCpu(id, trap, reg.read(reg.context));
+        if (pause.load(.acquire)) return .progress;
+    }
+    return .progress;
+}
+
+fn runOnce(id: u64, info: [*c]hvf.hv_vcpu_exit_t) !Trap {
     try check("hv_vcpu_run", hvf.hv_vcpu_run(id));
     switch (info.*.reason) {
         hvf.HV_EXIT_REASON_EXCEPTION => {},
@@ -129,4 +161,28 @@ pub fn check(operation: []const u8, status: hvf.hv_return_t) error{HypervisorCal
     if (status == hvf.HV_SUCCESS) return;
     std.log.err("{s} failed with status {d}", .{ operation, status });
     return error.HypervisorCallFailed;
+}
+
+test "local MMIO accepts only a word load at the registered address" {
+    const Mock = struct {
+        fn read(_: *anyopaque) u32 {
+            unreachable;
+        }
+    };
+    var context: u8 = 0;
+    const reg = LocalRead{ .address = 4096, .context = &context, .read = Mock.read };
+    var trap = Trap{ .mmio = .{
+        .access = .{ .address = 4096, .width_bytes = 4, .write = null },
+        .read_reg = 0,
+    } };
+    try std.testing.expect(reg.matches(trap));
+    try std.testing.expect(!reg.matches(.canceled));
+    trap.mmio.access.write = 0;
+    try std.testing.expect(!reg.matches(trap));
+    trap.mmio.access.write = null;
+    trap.mmio.access.width_bytes = 8;
+    try std.testing.expect(!reg.matches(trap));
+    trap.mmio.access.width_bytes = 4;
+    trap.mmio.access.address += 1;
+    try std.testing.expect(!reg.matches(trap));
 }

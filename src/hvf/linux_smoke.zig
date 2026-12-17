@@ -25,6 +25,9 @@ pub fn main(init: std.process.Init) !void {
             trial.generations = .unbounded;
         if (std.mem.startsWith(u8, option, "project-cache-fence=")) trial.generations = .fence;
         if (std.mem.startsWith(u8, option, "project-cache-stalled=")) trial.generations = .stalled;
+        if (std.mem.startsWith(u8, option, "project-cache-demand=")) trial.generations = .demand;
+        if (std.mem.startsWith(u8, option, "project-cache-demand-loss="))
+            trial.generations = .demand_loss;
         trial.auto_invalidate = trial.generations != null or
             std.mem.startsWith(u8, option, "project-cache-auto=");
         trial.place_reads = trial.auto_invalidate or
@@ -678,6 +681,9 @@ fn bootGuest(
         device.transport.reserved = &vm.reserved;
     }
     if (root) |dir| {
+        if (trial.generations) |mode| {
+            if (Generation.onDemand(mode)) devices.validation = dir.project.?.changes.?;
+        }
         devices.fs.backend = dir.backend();
         devices.fs.backend.?.place_reads = place;
         devices.fs.backend.?.auto_invalidate = trial.auto_invalidate;
@@ -761,6 +767,11 @@ fn bootGuest(
         nat.deinit();
     };
     try vm.start(io, .{
+        .local_read = if (devices.validation) |changes| .{
+            .address = Generation.validate_address,
+            .context = changes,
+            .read = Generation.validate,
+        } else null,
         .block = if (block_enabled) &device else null,
         .fs = if (fs_enabled) &devices.fs else null,
         .handoff = if (trial.trace) &handoff else null,
@@ -852,6 +863,7 @@ fn wakeVm(context: *anyopaque) void {
 }
 
 const Devices = struct {
+    validation: ?*Generation = null,
     session: Session = undefined,
     vm: *Vm,
     reclaim: if (balloon_enabled) @import("Reclaim.zig") else void = if (balloon_enabled) .{} else {},

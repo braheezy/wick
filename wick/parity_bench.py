@@ -366,7 +366,12 @@ def populate_bind(path, prefix=b"", block=None):
 
 def race(probe, staging, program, image, policy, output, seed):
     import image_fixture
-    if policy not in ("direct", "auto", "generation", "delayed", "loss", "fence", "stalled"):
+    import mmap
+    from contextlib import ExitStack
+    host_mapped = policy.endswith("-mapped")
+    policy = policy.removesuffix("-mapped")
+    if policy not in ("direct", "auto", "generation", "delayed", "loss", "fence",
+                      "stalled", "demand", "demand-loss"):
         raise ValueError("unknown race policy")
 
     def run(bench):
@@ -381,17 +386,28 @@ def race(probe, staging, program, image, policy, output, seed):
                 (bench.project / "splice").open("w+b", buffering=0) as splice, \
                 (bench.project / "mapped").open("w+b", buffering=0) as mapped, \
                 (bench.project / "marker").open("wb", buffering=0) as marker, \
-                ThreadPoolExecutor(max_workers=1) as pool:
-            data.truncate(4096)
-            mapped.truncate(4096)
-            splice.truncate(4096)
-            reader = pool.submit(guest, "bind-race")
+                ExitStack() as stack, ThreadPoolExecutor(max_workers=1) as pool:
+            streams = (data, splice, mapped)
+            views = []
+            for stream in streams:
+                stream.truncate(4096)
+                if host_mapped:
+                    views.append(stack.enter_context(
+                        mmap.mmap(stream.fileno(), 4096, access=mmap.ACCESS_WRITE)))
+            reader = pool.submit(guest, "bind-race-mapped" if host_mapped else "bind-race")
             # The guest rejects a late start and checks its own sample count.
             time.sleep(.15)
             for version in range(1, 201):
-                for stream in (data, splice, mapped):
-                    if os.pwrite(stream.fileno(), bytes([version]), 0) != 1:
-                        raise RuntimeError("short host write")
+                value = bytes([version])
+                if host_mapped:
+                    for view in views:
+                        view[0] = version
+                    if any(os.pread(f.fileno(), 1, 0) != value for f in streams):
+                        raise RuntimeError("mapped write invisible to host")
+                else:
+                    for stream in streams:
+                        if os.pwrite(stream.fileno(), value, 0) != 1:
+                            raise RuntimeError("short host write")
                 marker.truncate(version)
                 time.sleep(.0007)
             raw = bytes.fromhex(reader.result().decode("ascii"))
@@ -407,7 +423,9 @@ def race(probe, staging, program, image, policy, output, seed):
             raise RuntimeError(("unexpected mmap error", err))
         valid = stale == 0 and old_splice == 0 and final == 200 and err == 19
         bench.emit(name="storage.bind.race", policy=policy, samples=seen,
-                   status="ok" if valid else "stale", stale=stale, max_retry_us=wait,
+                   status="ok" if valid else "stale", stale=stale,
+                   writer="mmap" if host_mapped else "pwrite",
+                   max_retry_us=None if host_mapped else wait,
                    final=final, splice_stale=old_splice, mapped_stale=old_map,
                    mapped_final=final_map, mmap_errno=err)
         print("race", policy, seen, stale, wait, old_splice, old_map, final, final_map, err, flush=True)
@@ -738,13 +756,19 @@ def check_generation(log, mode, race_probe):
     if match is None:
         raise RuntimeError("missing generation counters")
     epoch, lease = map(int, match.groups())
-    if lease == 0 or lease % 2 or epoch == 1 or (epoch == 0) != (mode == "loss"):
+    if lease == 0 or lease % 2 or epoch == 1 or (epoch == 0) != (mode in ("loss", "demand-loss")):
         raise RuntimeError(("unexpected watcher or grant state", epoch, lease))
     if mode in ("fence", "stalled"):
         polls = re.search(rb"polls=(\d+)", report)
         if polls is None or int(polls[1]) <= 1:
             raise RuntimeError("host poll fence inactive")
-    if mode in ("generation", "fence") and not race_probe:
+    if mode in ("demand", "demand-loss"):
+        count = re.search(rb"validation_requests=(\d+)", report)
+        if count is None or int(count[1]) < 8:
+            raise RuntimeError("missing guest validation requests")
+        if mode == "demand-loss" and int(count[1]) != 8:
+            raise RuntimeError("watch failure did not disable the fast path")
+    if mode in ("generation", "fence", "demand") and not race_probe:
         attrs = re.search(rb"visibility lookup=\d+ getattr=(\d+)", report)
         if attrs is None or int(attrs[1]) >= 4096:
             raise RuntimeError("generation fast path inactive")

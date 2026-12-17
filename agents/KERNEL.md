@@ -47,7 +47,9 @@ Use only with the paired smoke host. See the [private ABI](NOTES.md#shared-read-
 and [reproduction commands](BENCHMARKS.md#shared-read-validation).
 Use the updated host and image together for the [poll completion
 tests](BENCHMARKS.md#ordered-host-edits). Earlier generation images
-ignore the poll counter. The generation guest also rejects buffered
+may ignore the poll counter or lack the [demand register](NOTES.md#shared-read-validation).
+The demand probe checks that the guest actually issued requests.
+The generation guest also rejects buffered
 mmap under automatic invalidation and routes splice through read_iter.
 The stock and change-time image hashes are unchanged.
 
