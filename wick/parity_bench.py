@@ -88,6 +88,7 @@ class Bench:
     def __init__(self, mode, path, root, output):
         self.mode, self.path, self.root, self.output = mode, path, root, output
         self.external = mode == "kiri"
+        self.snapshot = False
         self.cache_probe = False
         self.prime = False
         self.prefix = "wp" + secrets.token_hex(5)
@@ -523,7 +524,17 @@ def bind_read(bench):
     bench.cli("pull", "-q", "alpine", timeout=300)
     source = bench.project / "f"
 
-    populate_bind(source)
+    if bench.snapshot:
+        import mmap
+        # Dirty the live file before even the first guest page fault.
+        with source.open("r+b") as stream, mmap.mmap(stream.fileno(), 4096) as view:
+            view[:5] = b"other"
+            if os.pread(stream.fileno(), 5, 0) != b"other":
+                raise RuntimeError("missing host edit")
+        (bench.project / "sub" / "input").unlink()
+        (bench.project / "added").touch()
+    else:
+        populate_bind(source)
 
     def run(cmd):
         suffix = ":ro" if bench.cache_probe else ""
@@ -573,6 +584,21 @@ def bind_read(bench):
     bench.emit(name="storage.bind.batch", status="ok", ns=batch_ns,
                value=4096e9 / batch_ns, unit="MiB/s")
     print("four reads in one container MiB/s", round(4096e9 / batch_ns, 3), flush=True)
+    if bench.snapshot:
+        if run("test ! -e /d/added; head -c5 /d/f; echo") != b"first\n":
+            raise RuntimeError("mapped edit leaked into snapshot")
+        source.write_bytes(b"short")
+        if run("tail -c1 /d/f | od -An -tx1").split() != [b"00"]:
+            raise RuntimeError("truncation leaked into snapshot")
+        (bench.project / "added").replace(source)
+        result = run("test $(stat -c %s /d/f) = 1073741824; "
+                     "if (echo x >>/d/f) 2>/dev/null; then exit 1; fi; "
+                     "head -c5 /d/f; cat /d/sub/input; echo")
+        if result != b"firstoriginal\n":
+            raise RuntimeError("snapshot contents changed")
+        bench.emit(name="storage.bind.snapshot_isolation", status="ok")
+        print("snapshot isolation verified", flush=True)
+        return True
     stamp = source.stat()
     with source.open("r+b") as stream:
         stream.seek(524287)
@@ -776,7 +802,7 @@ def check_generation(log, mode, race_probe):
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
-         auto_invalidate=False, generation=None, race_probe=False):
+         auto_invalidate=False, generation=None, race_probe=False, snapshot=False):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -792,7 +818,12 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
             project.chmod(0o777)
             shutil.copyfile(seed, root / "disk")
             export = "project-cache-probe" if cache_probe else "project-rw"
-            if delay:
+            if snapshot:
+                export = "project-snapshot"
+                populate_bind(project / "f", prefix=b"first")
+                (project / "sub").mkdir()
+                (project / "sub" / "input").write_bytes(b"original")
+            elif delay:
                 export = "project-rw-delay"
             elif staged:
                 export = "project-rw-staged"
@@ -819,6 +850,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 bench = Bench(mode, path, root, stream)
                 bench.vm_pid = vm.pid
                 bench.log_fd = log.fileno()
+                bench.snapshot = snapshot
                 bench.cache_probe = cache_probe
                 bench.prime = prime
                 if not race_probe and generation in ("loss", "delayed", "unbounded", "stalled"):
@@ -833,6 +865,22 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 vm.terminate()
                 if vm.wait(timeout=20):
                     raise RuntimeError("Wick shutdown failed")
+                if snapshot:
+                    if (store / ".wick-input").exists():
+                        raise RuntimeError("snapshot leaked after shutdown")
+                    log.seek(0)
+                    match = next((m for line in log if (m := re.fullmatch(
+                        rb"info: snapshot entries=3 bytes=1073741832 ns=(\d+)\s*", line))), None)
+                    if match is None:
+                        raise RuntimeError("missing snapshot capture")
+                    if not any(re.fullmatch(
+                            rb"info: project cache fills=0 kept=[1-9]\d* changes=0 read_bytes=1073741832\s*",
+                            line) for line in log):
+                        raise RuntimeError("snapshot cache did not serve repeat reads")
+                    ns = int(match[1])
+                    bench.emit(name="storage.bind.capture", status="ok", ns=ns,
+                               value=ns / 1e6, unit="ms")
+                    print("snapshot capture ms", ns / 1e6, flush=True)
                 if generation:
                     check_generation(log, generation, race_probe)
                 if result is False:

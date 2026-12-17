@@ -132,6 +132,11 @@ removed the polling thread and nearly halved CPU cost versus the fence.
 Host mapped writes stayed stale even with per-read GETATTR. Limit cache
 experiments to immutable inputs or writers that participate in invalidation.
 Keep direct reads as the correctness control for arbitrary host writers.
+[Read-only APFS snapshots](BENCHMARKS.md#read-only-project-snapshots)
+verified stable inputs across launches with the stock guest and no
+watcher. Measure many-file capture cost and isolate the slower first
+clone read before broadening this opt-in mode. For mutable managed
+inputs, require writer coordination before reusing guest pages.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 

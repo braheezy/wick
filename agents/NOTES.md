@@ -657,6 +657,28 @@ readers, timestamp collisions and grant changes in flight before any
 broader use. Two completed polls cannot prove the kernel delivered every
 host write event. Keep ordinary live mounts direct.
 
+### Read-only project snapshots
+
+The optional smoke argument `project-snapshot=/absolute/path` keeps
+the configured bind source for Wick's path checks. Only the private
+[cloned tree](../src/hvf/Snapshot.zig) is exposed through virtiofs.
+The host reopens each relative path under the pinned source with
+O_RESOLVE_BENEATH and O_NOFOLLOW_ANY. It clones regular files with
+fclonefileat into a newly created mode 0700 directory in the trusted
+image store. Require clone support on the same volume. Reject links,
+special files, paths over 1023 bytes, more than 4096 entries or more
+than 16 directory levels. Directory permissions are synthesized.
+Pause writers during capture if multiple files must agree.
+
+Only this mode can grant FOPEN_KEEP_CACHE without a watch queue.
+The stock guest reuses pages across read-only container launches.
+Later host edits are intentionally invisible. A new session captures
+new input. After export shutdown remove the private tree, including on
+startup failure. A crash can leave `.wick-input` in the store. Refuse
+a collision without reusing or deleting the existing contents.
+Keep this [benchmark](BENCHMARKS.md#read-only-project-snapshots) separate
+from live Docker bind semantics.
+
 ## 12. Correctness and security
 
 Guest-controlled memory and device requests must be treated as untrusted.

@@ -1,3 +1,5 @@
+const Snapshot = @import("Snapshot.zig");
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.arena.allocator();
     var args = try init.minimal.args.toSlice(gpa);
@@ -30,7 +32,8 @@ pub fn main(init: std.process.Init) !void {
             trial.generations = .demand_loss;
         trial.auto_invalidate = trial.generations != null or
             std.mem.startsWith(u8, option, "project-cache-auto=");
-        trial.place_reads = trial.auto_invalidate or
+        trial.snapshot = std.mem.startsWith(u8, option, "project-snapshot=");
+        trial.place_reads = trial.snapshot or trial.auto_invalidate or
             std.mem.startsWith(u8, option, "project-cache-vector=");
         const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
         const replica = std.mem.startsWith(u8, option, "workspace-ro=");
@@ -252,6 +255,8 @@ pub fn main(init: std.process.Init) !void {
         try dir.open(args[1]);
         trial.source = args[1];
     }
+    var captured = false;
+    defer if (captured) Snapshot.remove(init.io, trial.store.?);
     defer if (root) |dir| dir.deinit();
     var grant = std.atomic.Value(u8).init(0);
     var writeback: @import("wick").Writeback = undefined;
@@ -302,9 +307,17 @@ pub fn main(init: std.process.Init) !void {
             };
             trial.writeback = &writeback;
             trial.grant = &grant;
+        } else if (trial.snapshot) {
+            const source = try Export.pinProject(init.io, path, root.?, trial.store.?, volume_path);
+            defer source.close(init.io);
+            var snapshot = Snapshot{ .io = init.io, .store = trial.store.?, .source = source };
+            const dest = try snapshot.capture();
+            captured = true;
+            errdefer dest.close(init.io);
+            try project.adoptProject(dest);
         } else try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
         root.?.project = project;
-        if (trial.cache_probe) try project.enableCacheProbe();
+        if (trial.cache_probe) try project.enableCacheProbe(trial.snapshot);
         if (trial.delay_read) project.placement_delay = init.io;
     }
     if (volume_path) |path| {
@@ -544,6 +557,7 @@ const Trial = struct {
     overlay: bool = true,
     pair: bool = false,
     project: ?[:0]const u8 = null,
+    snapshot: bool = false,
     cache_probe: bool = false,
     auto_invalidate: bool = false,
     generations: ?Generation.Mode = null,

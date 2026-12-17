@@ -155,7 +155,7 @@ changes: ?*Generation = null,
 // drops its vnode watch. Never carry a cache decision across slot reuse.
 const ReadCache = struct {
     const Stamp = struct { id: u64, size: i64, changed: c.timespec, modified: c.timespec };
-    queue: c_int,
+    queue: ?c_int, // A private snapshot needs no vnode watches.
     stamps: [max_fds]?Stamp = @splat(null),
     kept: u64 = 0,
     fills: u64 = 0,
@@ -164,7 +164,7 @@ const ReadCache = struct {
     fn drain(self: *ReadCache) bool {
         var events: [max_fds]c.Kevent = undefined;
         const zero = c.timespec{ .sec = 0, .nsec = 0 };
-        const n = c.kevent(self.queue, &events, 0, &events, events.len, &zero);
+        const n = c.kevent(self.queue.?, &events, 0, &events, events.len, &zero);
         if (n < 0 or n == events.len) {
             self.stamps = @splat(null);
             return false;
@@ -198,7 +198,7 @@ const ReadCache = struct {
             }
         }
         self.stamps[slot] = null;
-        @import("watch_fd.zig").watchFd(self.queue, node.fd, slot) catch
+        @import("watch_fd.zig").watchFd(self.queue.?, node.fd, slot) catch
             return abi.FOPEN_DIRECT_IO;
         self.stamps[slot] = next;
         self.fills +|= 1;
@@ -206,12 +206,12 @@ const ReadCache = struct {
     }
 };
 
-pub fn enableCacheProbe(self: *Export) !void {
+pub fn enableCacheProbe(self: *Export, snapshot: bool) !void {
     std.debug.assert(self.nodes[0].id == project_id and self.cache == null);
     const cache = try std.heap.page_allocator.create(ReadCache);
     errdefer std.heap.page_allocator.destroy(cache);
-    const queue = c.kqueue();
-    if (queue < 0) return error.CacheWatch;
+    const queue = if (snapshot) null else c.kqueue();
+    if (queue) |fd| if (fd < 0) return error.CacheWatch;
     cache.* = .{ .queue = queue };
     self.cache = cache;
 }
@@ -350,7 +350,7 @@ pub fn deinit(self: *Export) void {
     self.project = null;
     reset(self);
     if (self.cache) |cache| {
-        close(cache.queue);
+        if (cache.queue) |fd| close(fd);
         std.heap.page_allocator.destroy(cache);
         self.cache = null;
     }
@@ -622,7 +622,11 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             var flags: u32 = abi.FOPEN_DIRECT_IO;
             if (self.cache) |cache| {
                 const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
-                flags = cache.flags(node, stat);
+                if (cache.queue == null) {
+                    std.debug.assert(self.changes == null);
+                    cache.kept +|= 1;
+                    flags = abi.FOPEN_KEEP_CACHE;
+                } else flags = cache.flags(node, stat);
                 if (self.changes) |changes| {
                     if (flags & abi.FOPEN_DIRECT_IO == 0 and changes.watch(node.fd))
                         flags |= Generation.tracked;
@@ -1920,7 +1924,7 @@ test "cache watches expire on edits, replacement, revocation and reset" {
     var tree = Export{};
     try tree.adoptProject(try pin(path));
     root.project = &tree;
-    try tree.enableCacheProbe();
+    try tree.enableCacheProbe(false);
     try t.expect(root.backend().buffered_reads);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "old" });
     tree.access.store(1, .release);
@@ -2091,4 +2095,8 @@ test "project placement preserves vector order, short EOF and access checks" {
     request(&root, header, std.mem.asBytes(&input), reply);
     try t.expect(reply.status < 0 and !reply.placed);
     try t.expect(std.mem.allEqual(u8, bytes, 0xff));
+}
+
+test "snapshot capture and cleanup" {
+    _ = @import("Snapshot.zig");
 }

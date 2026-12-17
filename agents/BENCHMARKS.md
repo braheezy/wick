@@ -1004,6 +1004,43 @@ parity_wick -Dwick-volumes=true -- "$image" --bind-race demand-mapped \
   "$work/race-demand-mapped.jsonl" "$work/seed.ext4"
 ```
 
+### Read-only project snapshots
+
+M3 Pro, 2 vCPUs, 8 GiB, ReleaseSafe, stock kernel, primed Alpine.
+Each row uses a new VM. First, warm median and slowest warm read
+are in MiB/s. Capture measures the private tree creation and cloning
+before boot, excluding fixture setup. CPU covers the 13 GiB read phase.
+
+| Mode | Capture ms | First | Warm | Tail | CPU seconds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Buffered vector | — | 3836 | 20192 | 17944 | 1.02 |
+| Snapshot | 0.369 | 3021 | 20558 | 19944 | 1.15 |
+| Snapshot | 0.435 | 2773 | 19341 | 18157 | 1.21 |
+| Buffered vector | — | 3492 | 20837 | 19420 | 1.09 |
+| Snapshot | 0.379 | 2724 | 20137 | 18861 | 1.19 |
+| Snapshot | 1.152 | 2725 | 16732 | 16057 | 1.20 |
+
+Three snapshot runs approached the buffered control on warm reads.
+The fourth was slower.
+The slower first read includes a different host cache state. Vector
+reads a freshly written file. Snapshot reads its APFS clone after a
+mapped edit to the original. Isolate host clone read cost before tuning
+the transfer path. This three-entry fixture says little about capture
+time on projects with many small files.
+
+The probe dirties the source through mmap before the first guest read,
+deletes a nested input, adds a file, then truncates and replaces the
+original. It checks the original bytes and length, read-only enforcement,
+one GiB plus eight bytes of total virtiofs data and cleanup on shutdown.
+Use the parity helper and disposable seed above.
+
+```sh
+for mode in snapshot vector; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel/Image "--bind-$mode" \
+    "$work/stock-$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick
