@@ -66,18 +66,35 @@ pub fn preparing(self: *const Pool) ?*Server {
     return null;
 }
 
-// The lifecycle worker serializes creates, including the single preparation
-// reservation. Derive pins from slot state so rollback and removal release
-// them together. An empty service slot guarantees at least one unpinned base.
+// Workspace scans and mounts borrow session-wide state. Only independent
+// image requests may overlap. One reservation also covers a coalesced client.
+pub fn admits(self: *const Pool, exclusive: bool) bool {
+    var count: usize = 0;
+    for (self.all()) |record| {
+        const job = record.preparation orelse continue;
+        if (exclusive or job.exclusive) return false;
+        count += 1;
+    }
+    return count < @import("compose/wire.zig").parallel_max;
+}
+
+// The lifecycle worker owns all pins. A replacement hides its old digest
+// until join, even though publication on disk can precede the completion.
+// An available service slot guarantees at least one unpinned base.
 pub fn selectBase(self: *Pool, digest: image.Digest) u8 {
     const count = self.all().len;
-    for (self.bases[0..count]) |*base| {
-        if (base.matches(digest)) return base.index;
-    }
-    std.debug.assert(self.preparing() == null);
     var pinned: [slots.max]bool = @splat(false);
+    var replacing: [slots.max]bool = @splat(false);
     for (self.all()) |record| {
         if (record.state != .empty) pinned[record.base_index] = true;
+        const job = record.preparation orelse continue;
+        const pending = job.digest orelse continue;
+        if (std.mem.eql(u8, &pending, &digest)) return record.base_index;
+        replacing[record.base_index] = true;
+        pinned[record.base_index] = true;
+    }
+    for (self.bases[0..count]) |*base| {
+        if (!replacing[base.index] and base.matches(digest)) return base.index;
     }
     // Fill unused entries before evicting idle archives in round-robin order.
     for (self.bases[0..count]) |*base| {
@@ -94,11 +111,14 @@ pub fn selectBase(self: *Pool, digest: image.Digest) u8 {
 pub fn available(self: *const Pool, name: []const u8) !*Server {
     var first: ?*Server = null;
     for (self.all()) |record| {
-        if (record.state == .empty) {
-            if (first == null and record.preparation == null) first = record;
+        if (record.state == .empty and record.preparation == null) {
+            if (first == null) first = record;
             continue;
         }
-        const other = record.detached.name[0..record.detached.name_len];
+        const other = if (record.state == .empty)
+            record.preparation.?.name[0..record.preparation.?.name_len]
+        else
+            record.detached.name[0..record.detached.name_len];
         if (name.len != 0 and std.ascii.eqlIgnoreCase(name, other)) return error.NameInUse;
     }
     return first orelse error.NoFreeSlot;
@@ -172,4 +192,33 @@ test "shared bases survive slot reuse until the last referencing container is re
     third.state = .exited;
     peer.state = .empty;
     try t.expectEqual(0, pool.selectBase(d));
+}
+
+test "pending replacements reserve names and hide old digests until join" {
+    const t = std.testing;
+    var root = Server{ .listener = -1 };
+    var pool: Pool = undefined;
+    try pool.init(t.allocator, &root, 5);
+    defer pool.deinit(t.allocator);
+    const old: image.Digest = @splat('a');
+    const next: image.Digest = @splat('b');
+    pool.bases[0].digest = old;
+    root.preparation = .{ .fd = -1, .digest = next, .exclusive = false, .name_len = 2 };
+    @memcpy(root.preparation.?.name[0..2], "db");
+    try t.expectError(error.NameInUse, pool.available("DB"));
+    try t.expect(pool.admits(false));
+    try t.expect(!pool.admits(true));
+    try t.expectEqual(0, pool.selectBase(next));
+    try t.expectEqual(1, pool.selectBase(old));
+    for (pool.all()[1..4], 1..) |record, i| {
+        record.base_index = @intCast(i);
+        record.preparation = .{ .fd = -1, .digest = old, .exclusive = false };
+    }
+    try t.expect(!pool.admits(false));
+    for (pool.all()[1..4]) |record| record.preparation = null;
+    root.preparation.?.exclusive = true;
+    try t.expect(!pool.admits(false));
+    root.preparation = null;
+    try t.expectEqual(0, pool.selectBase(old));
+    try t.expect(pool.admits(true));
 }

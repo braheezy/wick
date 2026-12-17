@@ -39,7 +39,13 @@ workspace: ?*Workspace = null,
 volume_store: @import("Volumes.zig") = .{},
 image_stage: ?std.Io.Dir = null,
 // A null digest reserves a workspace barrier instead of an image build.
-preparation: ?struct { fd: i32, digest: ?@import("image.zig").Digest } = null,
+preparation: ?struct {
+    fd: i32,
+    digest: ?@import("image.zig").Digest,
+    exclusive: bool = true,
+    name: [64]u8 = undefined,
+    name_len: usize = 0,
+} = null,
 // Serial sessions own one base. Pool sessions borrow an entry until removal.
 prepared: @import("image.zig").Prepared = .{},
 base_index: u8 = 0,
@@ -394,6 +400,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     var buffer: [compose.snapshot_max]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     try std.json.Stringify.value(compose.Snapshot{
+        .parallelism = @min(compose.parallel_max, self.pool.?.all().len),
         .capacity = @intCast(self.pool.?.all().len),
         .containers = containers[0..count],
         .images = images[0..image_count],
@@ -429,7 +436,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         }
         const create = post and std.mem.eql(u8, path, "/containers/create");
         const pull = post and std.mem.eql(u8, path, "/images/create");
-        if ((create or pull or std.mem.startsWith(u8, path, "/volumes/")) and
+        if ((pull or std.mem.startsWith(u8, path, "/volumes/")) and
             pool.preparing() != null)
             return respond(fd, "409 Conflict", "{\"message\":\"preparation in progress\"}");
         // Pulling updates the shared store independently of slot occupancy.
@@ -641,9 +648,18 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     if (self.preparation != null) {
                         if (!self.imageBase().matches(digest)) return error.ImageChanged;
                     } else {
+                        if (!pool.admits(named != null)) {
+                            return respond(fd, "409 Conflict", "{\"message\":\"preparation busy\"}");
+                        }
                         self.base_index = pool.selectBase(digest);
                         if (!self.imageBase().matches(digest)) {
-                            self.preparation = .{ .fd = fd, .digest = digest };
+                            self.preparation = .{
+                                .fd = fd,
+                                .digest = digest,
+                                .exclusive = named != null,
+                                .name = detached.name,
+                                .name_len = detached.name_len,
+                            };
                             return;
                         }
                     }

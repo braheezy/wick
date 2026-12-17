@@ -108,8 +108,16 @@ Short dependencies imply startup order only.
    and run before any removal. Replacements reuse the freed slot. Wick retains
    named volumes across `down` and leaves unlisted services alone.
 3. Execution uses Engine API v1.52 create, start, stop and delete. Full
-   container IDs scope mutations. On failure, stop and remove newly created
-   IDs in reverse order. A lost create response can leave an owned container
+   container IDs scope mutations. The snapshot advertises `parallelism`
+   up to four, defaulting to one for older servers. Consecutive independent
+   create/start pairs for distinct image references run concurrently.
+   A dependency within the batch, a mount, a repeated image or a keep step
+   ends the batch. Mount-bearing services run individually. Each client
+   thread uses a separate HTTP buffer. The printed plan remains in logical
+   order. Completion order and slot assignment can vary.
+4. On failure, join the entire batch before stopping and removing every
+   newly created ID in reverse plan order, including failed starts.
+   A lost create response can leave an owned container
    to reconcile on retry. A failed replacement after removal cannot restore
    the prior container. There is no cross-client transaction or startup health
    check. The snapshot can become stale during concurrent operations.
@@ -159,8 +167,9 @@ anything. A single service can read the persisted data, fill the available
 capacity and start again with a fresh ID after removal. Docker cannot inspect
 the retired ID.
 
-Add `-Dwick-parity=true` to the stack command to run four additional VMs
-with 4, 8, 16 and 32 slots. Each fills the pool, checks both inventory
+Add `-Dwick-parity=true` to the stack command to run the parallel startup fixture
+and four additional VMs with 4, 8, 16 and 32 slots. Each of the four fills
+the pool, checks both inventory
 APIs, runs exec and DNS against the last service, rejects overflow, replaces
 that service, tears down the project and restarts it before signal shutdown.
 Times cover the native `up -d` command through the final start response.
@@ -199,3 +208,29 @@ The second run also verified one read-only archive throughout each pool's
 lifetime and its removal at shutdown. The first-start savings reflect
 repeated use of one manifest. Projects with distinct images still pay
 preparation costs for each digest. The warm observations show no speedup.
+
+### Parallel startup
+
+The parity stack fixture also boots a 12-slot VM. Two tags for the same
+digest share one preparation while a third tag references a missing
+manifest. The fixture checks rollback and retry, then forces a start
+failure with a busy loopback port and checks that no siblings remain.
+
+Four-service trials use fresh local manifest digests for every create
+by appending JSON whitespace to copies of the Alpine manifest. The layer
+bytes and commands are identical. A dependency chain forces serial launches.
+Removing those dependencies allows four concurrent launches. Each pair of
+trials reverses the preceding order. After each timed command the fixture
+checks idempotence, runs exec in all four services and tears them down.
+
+ReleaseSafe, Apple Silicon, two guest vCPUs, 8 GiB, Linux 6.12.121 and
+the same Alpine digest as above. Times cover the command through the last
+start acknowledgement, in milliseconds.
+
+| Four fresh manifest digests | Observations | Median |
+| --- | --- | ---: |
+| Dependency chain | 126, 101, 106, 113 | 109.5 |
+| Independent services | 43, 37, 37, 34 | 37 |
+
+This measures local preparation and launch scheduling. Registry downloads,
+health checks and application readiness are outside the timed interval.

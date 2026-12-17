@@ -1,5 +1,6 @@
 """Run native Compose against isolated Wick pools. Never use the ambient engine."""
 from pathlib import Path
+import hashlib
 import http.client
 import json
 import os
@@ -43,6 +44,64 @@ def exercise(wick, root, host, mode, stage):
         raise RuntimeError("private backend did not respond")
 
     config = root / "compose.yaml"
+    if mode == "slots=12":
+        # Reuse verified layer bytes. JSON whitespace gives each local image
+        # a distinct manifest digest without fetching unrelated registries.
+        store = root / "store"
+        ref = (store / "ref-alpine@latest").read_text().removeprefix("sha256:")
+        manifest = (store / ref).read_bytes()
+        for i in range(1, 35):
+            data = manifest + b" " * i
+            digest = hashlib.sha256(data).hexdigest()
+            (store / digest).write_bytes(data)
+            (store / f"ref-local{i}@latest").write_text("sha256:" + digest)
+        (store / "ref-alias@latest").write_bytes((store / "ref-local33@latest").read_bytes())
+        (store / "ref-broken@latest").write_text("sha256:" + "0" * 64)
+        command = ["sh", "-ec", "trap 'exit 0' TERM; sleep 600 & wait"]
+
+        def project(images, chained=False):
+            services = {}
+            for i, image in enumerate(images):
+                service = dict(image=image, command=command)
+                if chained and i:
+                    service["depends_on"] = [f"job{i - 1}"]
+                services[f"job{i}"] = service
+            config.write_text(json.dumps(dict(name="trial", services=services)))
+
+        project(["local33", "alias", "broken", "local34"])
+        compose("up", "-d", fail=True)
+        assert not invoke("docker", "ps", "-aq"), "failed batch leaked containers"
+        assert len(list(stage.glob("wick-base*"))) == 2
+        project(["local33", "alias", "local34"])
+        assert compose("up", "-d").count("start ") == 3
+        assert compose("ps").count("running") == 3
+        print("Verified shared preparation, partial failure rollback and retry")
+        assert compose("down").count("remove ") == 3
+        # Force a start failure after both creates succeed.
+        with socket.socket() as busy:
+            busy.bind(("127.0.0.1", 0))
+            busy.listen()
+            project(["local33", "local34"])
+            data = json.loads(config.read_text())
+            data["services"]["job0"]["ports"] = [f"127.0.0.1:{busy.getsockname()[1]}:8080"]
+            config.write_text(json.dumps(data))
+            compose("up", "-d", fail=True)
+            assert not invoke("docker", "ps", "-aq"), "failed start leaked siblings"
+
+        # Alternate order in each pair. Every launch uses four fresh digests.
+        for trial, chained in enumerate((True, False, False, True) * 2):
+            offset = 1 + 4 * trial
+            project([f"local{i}" for i in range(offset, offset + 4)], chained)
+            start = time.monotonic()
+            assert compose("up", "-d").count("start ") == 4
+            elapsed = time.monotonic() - start
+            assert compose("up", "-d").count("keep ") == 4
+            for i in range(4):
+                assert invoke("docker", "exec", f"trial-job{i}-1", "echo", "ok") == "ok\n"
+            assert compose("down").count("remove ") == 4
+            print(f"Four distinct manifests, chained={chained}, initial up {elapsed:.3f}s")
+
+        return None
     if mode not in ("pair", "slots=1", "slots=2"):
         count = int(mode.split("=")[1])
         # PID 1 must handle TERM so down doesn't spend two seconds per service.
@@ -185,7 +244,7 @@ def main(probe, wick, staging, *args):
         shutil.copyfile(seed, disk)
         modes = ["pair", "slots=2", "slots=1"]
         if scale:
-            modes.extend(f"slots={n}" for n in (4, 8, 16, 32))
+            modes.extend(f"slots={n}" for n in (12, 4, 8, 16, 32))
         for mode in modes:
             with tempfile.TemporaryDirectory(dir=staging) as stage:
                 boot([probe, stage, kernel], root, disk, wick, mode)

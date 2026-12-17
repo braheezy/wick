@@ -25,6 +25,8 @@ pub const Request = struct {
     image: Str,
     body: Str,
     owner: wire.Owner,
+    dependencies: []const Str,
+    mounted: bool,
 };
 
 const Budget = struct {
@@ -217,6 +219,8 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
     config.WickCompose = owner;
     return .{
         .owner = owner,
+        .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
+        .mounted = volumes.len != 0,
         .image = image,
         .route = try std.fmt.allocPrint(arena, "/create?name={s}", .{container_name}),
         .body = try std.json.Stringify.valueAlloc(arena, config, .{}),

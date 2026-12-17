@@ -220,4 +220,5 @@ pub const Response = struct {
 test {
     _ = @import("compose/model.zig");
     _ = @import("compose/plan.zig");
+    _ = @import("compose/execute.zig");
 }

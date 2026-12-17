@@ -37,13 +37,23 @@ in round-robin order. A changed tag can coexist with its pinned old digest.
 Failed preparation leaves the previous archive intact. The pool removes
 all archives at shutdown. Use a fresh empty stage after a crash.
 
-The pool admits one preparation at a time. The lifecycle worker reserves
-the slot and client, then lets the preparation thread verify and publish
-the archive. Other creates, pulls and volume mutations can receive 409.
-Existing services can exec, stop and report exits. The worker joins before
-replaying the request on its reserved slot. Shutdown joins outstanding
-work and releases the client without starting a new container. Pulls
-still run synchronously. Single-service mode prepares synchronously.
+The pool accepts up to four concurrent preparation requests. The lifecycle
+worker reserves each name, service slot, cache entry and client descriptor
+before spawning a thread. Each distinct digest gets one writer with a
+private request buffer and cache record. A second client for the same
+digest waits for that writer. Until join, lookup skips the previous digest
+of any entry being replaced. This prevents a launch from opening a new
+archive using the previous manifest.
+
+One kqueue completion wakes the lifecycle worker per writer. After join it
+publishes the result and revalidates each reserved create independently.
+The lifecycle worker still owns all container state, port and network
+checks, volume inventory and start commands. Shutdown joins writers and
+releases their waiting clients without creating new containers.
+Mount-bearing creates and workspace scans require exclusive admission.
+Pulls and volume mutations may receive 409 during preparation. Existing
+services can exec, stop and report exits. Registry pulls and serial
+`serve` preparation still run synchronously.
 
 PID 1 owns a bounded tmpfs lower per cache entry. Launchers take an exclusive
 flock on the entry's directory through marker inspection and publication.
@@ -311,8 +321,8 @@ and `serve` keeps the serial foreground and detached paths. All pool sizes
 use the same kqueue worker, detached lifecycle, private bridge, and Compose
 snapshot API. A created or exited container still occupies a slot until
 removal. Preparation reserves its slot until the worker joins. The service
-limit is independent of the eight partial HTTP requests and the single
-outstanding preparation job.
+limit is independent of the eight partial HTTP requests and four
+outstanding preparation requests.
 
 [Pool.zig](../wick/Pool.zig) allocates extra records once at startup and
 keeps their addresses stable. The first record owns the shared listener and
@@ -340,7 +350,7 @@ cached manifest uses a guest tmpfs lower capped at 72 MiB. With 32 distinct
 images those lowers alone could use 2.25 GiB.
 The 256 MiB profile can exhaust guest RAM well before the slot limit.
 The [Compose fixture](COMPOSE.md#hardware-acceptance) exercises the larger
-pools with a shared image and one preparation job at a time.
+pools with both shared images and concurrent preparations.
 
 ### Two-slot performance check
 
@@ -446,8 +456,8 @@ completion so late EOF cannot target a reused descriptor.
 
 Callbacks record readiness. The lifecycle worker dispatches one request
 at a time and transfers retained descriptors to the existing wait, stop
-or exec state. A partial request no longer occupies the worker. Pulling
-and staging an image still run synchronously. After cancellation the owner
+or exec state. A partial request no longer occupies the worker. Pulls and final launch-file staging
+remain synchronous. Archive preparation runs on separate threads. After cancellation the owner
 joins the worker before destroying the loop and closing partial requests.
 
 The live `--pair` check holds a partial request open during Docker exec,
