@@ -187,6 +187,9 @@ const archives = slots.paths("/image/src/" ++ launch.archive, false, "");
 const launches = slots.paths("/image/src/" ++ launch.path, false, "");
 const flags_root = linux.MS.NODEV | linux.MS.NOSUID;
 
+// Set by PID 1 before cloning launchers. Children inherit the session bound.
+var base_count: u8 = 0;
+
 pub fn initBases(count: u8) !void {
     std.debug.assert(count > 0 and count <= slots.max);
     for (bases[0..count]) |path| {
@@ -194,6 +197,7 @@ pub fn initBases(count: u8) !void {
         if (linux.mount("tmpfs", path.ptr, "tmpfs", flags_root, @intFromPtr("size=72m,nr_inodes=32768,mode=0700")) != 0)
             return error.BaseMount;
     }
+    base_count = count;
 }
 
 fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void {
@@ -215,8 +219,8 @@ fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void
     }
 }
 
-fn archive(io: Io, slot_index: u8) !Io.File {
-    const path = archives[slot_index];
+fn archive(io: Io, base_index: u8) !Io.File {
+    const path = archives[base_index];
     return Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
 }
 
@@ -224,18 +228,26 @@ fn enter(path: [*:0]const u8) !void {
     if (linux.chroot(path) != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
 }
 
-fn populate(io: Io, slot_index: u8, settings: launch.Settings) !void {
-    const file = try archive(io, slot_index);
+fn populate(io: Io, base_index: u8, settings: launch.Settings) !void {
+    const file = try archive(io, base_index);
     defer file.close(io);
-    try enter(trees[slot_index].ptr);
+    try enter(trees[base_index].ptr);
     var offset: u64 = 0;
     try extract(io, file, &offset, settings);
 }
 
-fn ensureBase(io: Io, slot_index: u8, settings: launch.Settings) !void {
-    const path = bases[slot_index];
-    const dir = try Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false });
+fn ensureBase(io: Io, base_index: u8, settings: launch.Settings) !void {
+    const path = bases[base_index];
+    const dir = try Io.Dir.openDirAbsolute(io, path, .{
+        .follow_symlinks = false,
+        .iterate = true,
+    });
     defer dir.close(io);
+    // Linux v6.12.121 fs/locks.c, flock(2), include/uapi/asm-generic/fcntl.h.
+    // Launchers race on a cold digest. Lock the stable tmpfs root, never the
+    // replaceable marker. The extractor inherits the lock through clone, so
+    // a killed launcher cannot leave a second writer racing the first.
+    if (linux.flock(dir.handle, std.posix.LOCK.EX) != 0) return error.BaseLock;
     var buf: [65]u8 = undefined;
     const manifest = settings.base.?.manifest;
     const saved = dir.readFile(io, "ready", &buf) catch |err| switch (err) {
@@ -251,7 +263,7 @@ fn ensureBase(io: Io, slot_index: u8, settings: launch.Settings) !void {
     const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
     if (pid > std.math.maxInt(i32)) return error.CloneFailed;
     if (pid == 0) {
-        populate(io, slot_index, settings) catch |err| {
+        populate(io, base_index, settings) catch |err| {
             std.debug.print("{s}\n", .{@errorName(err)});
             std.process.exit(126);
         };
@@ -286,22 +298,23 @@ fn mountWritable(lower: ?[:0]const u8) !void {
     if (linux.mount("tmpfs", "/mnt", "tmpfs", flags_root, @intFromPtr(data.ptr)) != 0) return error.MountFailed;
 }
 
-fn mountRoot(io: Io, slot_index: u8, settings: launch.Settings, file: Io.File, offset: *u64) !void {
+fn mountRoot(io: Io, settings: launch.Settings, file: Io.File, offset: *u64) !void {
     if (settings.base) |base| {
+        if (base.index >= base_count) return error.InvalidBase;
         if (base.manifest.len != 64 or base.diff_ids.len != settings.layers) return error.InvalidBase;
         if (base.overlay) {
-            try ensureBase(io, slot_index, settings);
-            try mountWritable(bases[slot_index]);
+            try ensureBase(io, base.index, settings);
+            try mountWritable(bases[base.index]);
             const tmp = try Io.Dir.openDirAbsolute(io, "/mnt", .{});
             defer tmp.close(io);
             for ([_]Str{ "upper", "work", "merged" }) |name| try tmp.createDir(io, name, .default_dir);
-            const options = overlays[slot_index];
+            const options = overlays[base.index];
             if (linux.mount("overlay", "/mnt/merged", "overlay", flags_root, @intFromPtr(options.ptr)) != 0)
                 return error.OverlayMount;
             return enter("/mnt/merged");
         }
         try mountWritable(null);
-        const layers = try archive(io, slot_index);
+        const layers = try archive(io, base.index);
         defer layers.close(io);
         try enter("/mnt");
         var start: u64 = 0;
@@ -354,7 +367,7 @@ pub fn run(io: Io, nat: bool, slot_index: u8, setup: ?i32, saved: ?*LaunchRecord
         try @import("volume_guest.zig").prepare(io, volume)
     else
         null;
-    try mountRoot(io, slot_index, settings, file, &offset);
+    try mountRoot(io, settings, file, &offset);
     const root = Io.Dir.cwd();
     file.close(io);
     try devices(io, root);

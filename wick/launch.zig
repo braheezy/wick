@@ -1,6 +1,6 @@
 // Wick launch v1: one atomic file per occupied slot in the private stage.
 // Magic and bounded JSON settings. A prepared launch references a separate
-// per-slot layer archive. Other launches inline one tar per layer. Each
+// pool layer archive. Other launches inline one tar per layer. Each
 // variable record is prefixed by a little-endian u32 length.
 const std = @import("std");
 const Io = std.Io;
@@ -9,6 +9,7 @@ pub const magic = "WICKIMG1";
 pub const archive = "wick-base";
 pub const archives = @import("slots.zig").paths(archive, false, "");
 pub const Base = struct {
+    index: u8 = 0,
     manifest: Str,
     overlay: bool = true,
     diff_ids: []const Str,

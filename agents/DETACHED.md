@@ -21,16 +21,23 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 
 ## Image base lifetime
 
-The `serve` and `pair` probes keep one image per slot for the session.
+Serial `serve` keeps one image. A pool of N services caches up to N
+distinct image manifests. All slots referencing the same manifest share
+one verified host archive and one extracted guest lower.
 The host resolves the tag on each create. It checks the manifest and
 config digests and sends new arguments, limits, mounts and service name
 in each launch file. A miss verifies compressed layers and uncompressed
 diff IDs before committing a read-only archive in the private stage.
-The files `wick-base` and `wick-base-2` hold at most 64 MiB of layer payloads
-each, plus length prefixes. They survive container removal and disappear
-at normal shutdown. Use a fresh empty stage after a crash.
+Each archive (`wick-base`, `wick-base-2`, etc.) holds at most 64 MiB of
+layer payloads plus length prefixes. The launch record carries a separate
+zero-based base index. Created, running and exited containers pin the
+referenced entry until removal. The lifecycle worker derives pins from
+the occupied slots, fills unused entries first and evicts idle entries
+in round-robin order. A changed tag can coexist with its pinned old digest.
+Failed preparation leaves the previous archive intact. The pool removes
+all archives at shutdown. Use a fresh empty stage after a crash.
 
-Pair mode admits one preparation at a time. The lifecycle worker reserves
+The pool admits one preparation at a time. The lifecycle worker reserves
 the slot and client, then lets the preparation thread verify and publish
 the archive. Other creates, pulls and volume mutations can receive 409.
 Existing services can exec, stop and report exits. The worker joins before
@@ -38,7 +45,10 @@ replaying the request on its reserved slot. Shutdown joins outstanding
 work and releases the client without starting a new container. Pulls
 still run synchronously. Single-service mode prepares synchronously.
 
-PID 1 owns a bounded tmpfs lower per slot. On a manifest change the launcher
+PID 1 owns a bounded tmpfs lower per cache entry. Launchers take an exclusive
+flock on the entry's directory through marker inspection and publication.
+The extractor inherits the lock so another launcher cannot rebuild the tree
+while extraction is in flight. On a manifest change the launcher
 invalidates the old marker, verifies the archive's diff IDs and applies
 whiteouts in a child chroot. Only a complete extraction gets a ready marker.
 A fresh tmpfs upper and work directory belong to each mount namespace.
@@ -311,8 +321,9 @@ and finally closing the listener. The vCPU owner only reads the fixed
 capacity and atomic control mailboxes while the lifecycle worker is active.
 [slots.zig](../wick/slots.zig) defines the bounds, console ID mapping
 and compile-time paths. The guest polls nine descriptors per configured
-slot plus the console and bridge. DNS and cgroup operations use the same
-zero-based index as the staged archive and OverlayFS lower.
+slot plus the console and bridge. DNS and cgroup operations use the
+service slot index. The staged archive and OverlayFS lower use the
+[shared base index](#image-base-lifetime).
 
 Wick v1 preserves the two-slot greetings `1 PAIR`, `1 PAGE` and `1 SYNC`
 followed by LF. Other capacities append a space and a canonical decimal
@@ -325,11 +336,11 @@ is 10.74.0.33. A full pool polls at most 290 descriptors.
 
 Use `-Dwick-parity=true` (two vCPUs and 8 GiB) for large pools. Capacity
 limits admission, without reserving RAM for application processes. Each
-slot still stages its own layer archive and has a separate guest tmpfs
-lower capped at 72 MiB. At 32 slots those lowers alone could use 2.25 GiB.
+cached manifest uses a guest tmpfs lower capped at 72 MiB. With 32 distinct
+images those lowers alone could use 2.25 GiB.
 The 256 MiB profile can exhaust guest RAM well before the slot limit.
 The [Compose fixture](COMPOSE.md#hardware-acceptance) exercises the larger
-pools with independent caches and one preparation job at a time.
+pools with a shared image and one preparation job at a time.
 
 ### Two-slot performance check
 

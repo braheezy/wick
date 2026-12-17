@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-def exercise(wick, root, host, mode):
+def exercise(wick, root, host, mode, stage):
     env = dict(PATH=os.environ["PATH"], HOME=str(root), DOCKER_HOST=host,
                DOCKER_CONFIG=str(root / "config"))
 
@@ -55,6 +55,9 @@ def exercise(wick, root, host, mode):
         start = time.monotonic()
         assert compose("up", "-d").count("start ") == count
         elapsed = time.monotonic() - start
+        archive, = stage.glob("wick-base*")
+        initial = archive.stat()
+        assert not initial.st_mode & 0o222
         assert compose("ps").count("running") == count
         assert len(invoke("docker", "ps", "-q").splitlines()) == count
         assert compose("up", "-d").count("keep ") == count
@@ -63,17 +66,25 @@ def exercise(wick, root, host, mode):
         assert invoke("docker", "exec", target, "echo", last).strip() == last
         assert f"10.74.0.{count + 1}" in invoke("docker", "exec", first, "nslookup", last)
         invoke("docker", "create", "--name", "extra", "alpine", "true", fail=True)
+        invoke("docker", "exec", first, "sh", "-ec", "echo first >/tmp/private")
+        invoke("docker", "exec", target, "sh", "-ec", "test ! -e /tmp/private; echo last >/tmp/private")
+        assert invoke("docker", "exec", first, "cat", "/tmp/private") == "first\n"
         services[last]["environment"] = {"REPLACED": "yes"}
         config.write_text(json.dumps(project))
         changed = compose("up", "-d")
         assert changed.count("keep ") == count - 1 and f"start {last}\n" in changed
-        assert inspect("s00")["Id"] == first and inspect(last)["Id"] != target
+        replacement = inspect(last)["Id"]
+        assert inspect("s00")["Id"] == first and replacement != target
+        invoke("docker", "exec", replacement, "sh", "-ec", "test ! -e /tmp/private")
+        assert invoke("docker", "exec", first, "cat", "/tmp/private") == "first\n"
         invoke("docker", "inspect", target, fail=True)
         assert compose("down").count("remove ") == count
         assert not invoke("docker", "ps", "-aq")
         start = time.monotonic()
         assert compose("up", "-d").count("start ") == count
         warm = time.monotonic() - start
+        assert list(stage.glob("wick-base*")) == [archive]
+        assert archive.stat().st_ino == initial.st_ino
         print(f"Verified {count} slots, initial up {elapsed:.3f}s, warm up {warm:.3f}s")
         return None
     if mode == "slots=1":
@@ -199,10 +210,11 @@ def boot(command, root, disk, wick, mode):
                 time.sleep(0.05)
             else:
                 raise RuntimeError("VM startup timeout")
-            port = exercise(str(Path(wick).resolve()), root, host, mode)
+            port = exercise(str(Path(wick).resolve()), root, host, mode, Path(command[1]))
             vm.terminate()
             if vm.wait(timeout=15) or "VM resources released" not in log.read_text():
                 raise RuntimeError("shutdown failed")
+            assert not list(Path(command[1]).glob("wick-base*")), "archive leaked at shutdown"
             if port is None:
                 return
             with socket.socket() as listener:

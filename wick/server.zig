@@ -40,7 +40,9 @@ volume_store: @import("Volumes.zig") = .{},
 image_stage: ?std.Io.Dir = null,
 // A null digest reserves a workspace barrier instead of an image build.
 preparation: ?struct { fd: i32, digest: ?@import("image.zig").Digest } = null,
+// Serial sessions own one base. Pool sessions borrow an entry until removal.
 prepared: @import("image.zig").Prepared = .{},
+base_index: u8 = 0,
 staged: bool = false,
 lose_exit: bool = false,
 replacement: bool = false,
@@ -118,12 +120,17 @@ fn removeDir(path: [*:0]const u8) void {
     if (c.rmdir(path) != 0) std.log.warn("socket directory cleanup failed", .{});
 }
 
+pub fn imageBase(self: *Server) *@import("image.zig").Prepared {
+    if (self.pool) |pool| return &pool.bases[self.base_index];
+    return &self.prepared;
+}
+
 pub fn deinit(self: *Server) void {
     self.registry.deinit();
     self.execution.finish(self, 125);
     self.clearStage();
     if (self.image_stage) |dir| {
-        if (self.image_store) |store| self.prepared.clear(store.io, dir, self.index);
+        if (self.image_store) |store| self.prepared.clear(store.io, dir);
     }
     close(self.attached);
     close(self.waiting);
@@ -377,7 +384,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
                 .exited => .exited,
             },
             .owner = d.identity.get(),
-            .digest = if (slot.prepared.digest) |*digest| digest else null,
+            .digest = if (slot.imageBase().digest) |*digest| digest else null,
             .private = d.private,
             .published = slot.binding != null,
             .bound = d.project,
@@ -466,7 +473,7 @@ pub fn awaitWorkspace(self: *Server, fd: i32) !bool {
 pub fn resumeCreate(self: *Server, request: Request) !void {
     const job = self.preparation.?;
     std.debug.assert(self.state == .empty);
-    std.debug.assert(self.prepared.matches(job.digest.?));
+    std.debug.assert(self.imageBase().matches(job.digest.?));
     try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
@@ -630,12 +637,17 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                         return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                     return err;
                 };
-                if (self.pool != null and !self.prepared.matches(digest)) {
-                    if (self.preparation != null) return error.ImageChanged;
-                    self.preparation = .{ .fd = fd, .digest = digest };
-                    return;
-                }
-                try store.prepare(dir, self.index, digest, &self.prepared);
+                if (self.pool) |pool| {
+                    if (self.preparation != null) {
+                        if (!self.imageBase().matches(digest)) return error.ImageChanged;
+                    } else {
+                        self.base_index = pool.selectBase(digest);
+                        if (!self.imageBase().matches(digest)) {
+                            self.preparation = .{ .fd = fd, .digest = digest };
+                            return;
+                        }
+                    }
+                } else try store.prepare(dir, digest, &self.prepared);
             }
             store.stageMounted(
                 dir,
@@ -651,7 +663,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 cwd,
                 service_name,
                 self.index,
-                if (self.serving()) &self.prepared else null,
+                if (self.serving()) self.imageBase() else null,
             ) catch |err| {
                 if (err == error.FileNotFound)
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");

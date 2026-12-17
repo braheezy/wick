@@ -164,10 +164,12 @@ with 4, 8, 16 and 32 slots. Each fills the pool, checks both inventory
 APIs, runs exec and DNS against the last service, rejects overflow, replaces
 that service, tears down the project and restarts it before signal shutdown.
 Times cover the native `up -d` command through the final start response.
-The image is already in the host store. The second run also reuses each
-slot's staged archive and guest base. Neither time measures service readiness.
+The image is already in the host store. The second run also reuses the
+staged archive and guest lower. The fixture checks that just one read-only
+archive survives replacement and teardown, that a sibling cannot see a
+private file and that the replacement starts with a clean upper. Neither time measures service readiness.
 
-One ReleaseSafe run on Apple Silicon with two vCPUs, 8 GiB, Linux
+Before sharing bases, one ReleaseSafe run on Apple Silicon with two vCPUs, 8 GiB, Linux
 6.12.121 and the Alpine digest above produced the following times. Each
 cell is a single observation, suitable for a smoke check only.
 
@@ -181,3 +183,19 @@ cell is a single observation, suitable for a smoke check only.
 The 32-service inventory exceeded the local socket's default 8 KiB send
 buffer. Wick sizes the send buffer for large replies before writing headers
 so the lifecycle worker can queue the response without blocking on the reader.
+
+With shared bases, two runs on the same profile and Alpine digest gave the
+following single observations. The initial run starts with an empty base
+cache in each VM. The host store already contains the compressed blobs.
+
+| Services | Initial up (ms), runs 1 / 2 | Warm up (ms), runs 1 / 2 |
+| ---: | ---: | ---: |
+| 4 | 63 / 69 | 6 / 6 |
+| 8 | 70 / 71 | 7 / 7 |
+| 16 | 65 / 100 | 10 / 10 |
+| 32 | 109 / 80 | 19 / 15 |
+
+The second run also verified one read-only archive throughout each pool's
+lifetime and its removal at shutdown. The first-start savings reflect
+repeated use of one manifest. Projects with distinct images still pay
+preparation costs for each digest. The warm observations show no speedup.

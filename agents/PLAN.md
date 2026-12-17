@@ -43,7 +43,7 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Recovery.** Named-socket checks also passed for missing executables and stderr (`--failures`) and a lost guest exit followed by a fresh VM (`--disconnect`). Wick retires the interrupted ID, returns 125 and never retries the command. The connected adapter also verified `--timeout`, `--overflow` and `--repeat`.
 
-**Scope.** Anonymous Docker Hub official images, multi-platform indexes and SHA-256 gzip layers. Sustained sessions reuse a verified per-slot image base with a private writable OverlayFS upper. One-shot probes still extract directly into tmpfs. The probe supports one foreground command at a time, UID/GID 65534, isolated networking, five seconds including extraction and one newline-terminated line of up to 24 bytes per stream. General OCI and Docker compatibility remain open.
+**Scope.** Anonymous Docker Hub official images, multi-platform indexes and SHA-256 gzip layers. Sustained sessions share a verified image base by manifest digest with a private writable OverlayFS upper. One-shot probes still extract directly into tmpfs. The probe supports one foreground command at a time, UID/GID 65534, isolated networking, five seconds including extraction and one newline-terminated line of up to 24 bytes per stream. General OCI and Docker compatibility remain open.
 
 ## 2. Make Wisp independently usable (verified)
 

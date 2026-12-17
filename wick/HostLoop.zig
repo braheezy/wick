@@ -135,7 +135,6 @@ const Preparation = struct {
     dir: std.Io.Dir = undefined,
     cache: image.Prepared = .{},
     digest: ?image.Digest = null,
-    slot_index: u8 = 0,
     result: anyerror!void = {},
     signal: [2]i32 = .{ -1, -1 },
     watch: Watch = .{},
@@ -145,7 +144,7 @@ const Preparation = struct {
 
     fn run(self: *Preparation) void {
         self.result = if (self.digest) |digest|
-            self.store.prepare(self.dir, self.slot_index, digest, &self.cache)
+            self.store.prepare(self.dir, digest, &self.cache)
         else
             self.target.workspace.?.publish();
         Server.close(self.signal[1]); // EOF wakes the one-shot read.
@@ -157,9 +156,8 @@ const Preparation = struct {
         self.target = target;
         self.store = target.image_store.?;
         self.dir = target.image_stage.?;
-        self.cache = target.prepared;
+        self.cache = target.imageBase().*;
         self.digest = target.preparation.?.digest;
-        self.slot_index = target.index;
         @memcpy(self.buffer[0..bytes.len], bytes);
         self.count = bytes.len;
         if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0) return error.SocketPairFailed;
@@ -175,7 +173,7 @@ const Preparation = struct {
         Server.close(self.signal[0]);
         self.watch.ready = false;
         const target = self.target;
-        if (self.digest != null) target.prepared = self.cache;
+        if (self.digest != null) target.imageBase().* = self.cache;
         const fd = target.preparation.?.fd;
         defer server.releaseClient(fd);
         defer target.preparation = null;

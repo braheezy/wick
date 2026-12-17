@@ -1199,8 +1199,11 @@ The original 2 ms probe now arrives after all warm creates and measures
 benchmark also evicts the second slot with the offline image before each
 Alpine start. All 30 exec probes overlapped a pending create in both modes.
 These are **slot misses with local image blobs**, excluding registry access.
-Pulls can still block dispatch. One prepared archive and lower tree per
-slot duplicate storage when two slots use the same image.
+Pulls can still block dispatch. These results predate shared image bases.
+The current pair harness keeps Alpine pinned and uses a distinct manifest
+digest for the timed miss by appending JSON whitespace to a disposable
+copy of its manifest. The layer bytes stay identical. Alternating this
+digest with the offline fixture evicts only the idle entry.
 
 The new warm API lifecycle was faster than the earlier 2.60 ms Kiri run.
 CLI run still trailed Kiri's 16.06 ms. Pair mounted file hashing remained
