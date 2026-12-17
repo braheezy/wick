@@ -1,6 +1,7 @@
 // macOS 27.2 SDK sys/fcntl.h, sys/stat.h and dirent.h. Resolve every child
 // from the original root in one kernel path walk, never from a moved parent fd.
 const Export = @This();
+const Generation = @import("Generation.zig");
 const std = @import("std");
 const c = std.c;
 const sdk = @import("hvf");
@@ -147,6 +148,7 @@ refresh: bool = false,
 plus: bool = false,
 prefetched: u64 = 0,
 cache: ?*ReadCache = null,
+changes: ?*Generation = null,
 
 // Diagnostic for read-only inputs that are stable for the lifetime of
 // each open file. One worker owns all watches. Closing an evicted host fd
@@ -618,6 +620,10 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (self.cache) |cache| {
                 const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
                 flags = cache.flags(node, stat);
+                if (self.changes) |changes| {
+                    if (flags & abi.FOPEN_DIRECT_IO == 0 and changes.watch(node.fd))
+                        flags |= Generation.tracked;
+                }
             }
             node.opens += 1;
             if (profiling) {

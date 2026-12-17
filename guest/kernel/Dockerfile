@@ -32,6 +32,17 @@ RUN --network=none echo "b70989de9fee03586f7a8459a266d56856a2f87dc29d02559f54345
     sed -i -f /ctime.sed fs/fuse/inode.c && \
     echo "58f5704d7faa95edc04decc73c37c0902812eb037f7c0f71d6bf27c2f6f037ad  fs/fuse/inode.c" | sha256sum -c - && \
     make -s -j"$JOBS" Image
+FROM ctime AS generation
+COPY generation.h generation.sed /linux/fs/fuse/
+RUN --network=none echo "b6c99d119928f33f67988a194d0d85de6892cafdc081cd9f3d843690e43100b3  fs/fuse/file.c" | sha256sum -c - && \
+    echo "8d23215c2987d80cdcc79443176e613ffb096a010871a168b1d1c53ad3b92d28  fs/fuse/fuse_i.h" | sha256sum -c - && \
+    sed -i -f fs/fuse/generation.sed fs/fuse/file.c && \
+    sed -i '239a\	u64 wisp_generation, wisp_lease, wisp_checked_ns;' fs/fuse/fuse_i.h && \
+    make -s -j"$JOBS" Image
+FROM scratch AS generation-test
+COPY --from=generation /linux/arch/arm64/boot/Image /Image
+COPY --from=generation /linux/.config /config
+
 FROM scratch AS cache-test
 COPY --from=ctime /linux/arch/arm64/boot/Image /Image
 COPY --from=ctime /linux/.config /config

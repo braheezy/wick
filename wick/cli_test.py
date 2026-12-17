@@ -542,13 +542,17 @@ def run(probe, image, *options):
                                  cache_probe=True, after_shutdown=parity_bench.record_copy,
                                  place_reads=method == "vector")
     if program and len(options) == 3 and options[0] in (
-            "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto"):
+            "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto",
+            "--bind-generation", "--bind-delayed", "--bind-loss", "--bind-unbounded"):
         import parity_bench
+        policy = options[0].removeprefix("--bind-")
+        generation = policy if policy in ("generation", "delayed", "loss", "unbounded") else None
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
-                                 runner=parity_bench.bind_read, cache_probe=options[0] != "--bind-read",
-                                 prime=options[0] in ("--bind-primed", "--bind-vector", "--bind-auto"),
-                                 place_reads=options[0] == "--bind-vector",
-                                 auto_invalidate=options[0] == "--bind-auto")
+                                 runner=parity_bench.bind_read, cache_probe=policy != "read",
+                                 prime=policy not in ("read", "cache"),
+                                 place_reads=policy == "vector",
+                                 auto_invalidate=policy == "auto" or generation is not None,
+                                 generation=generation)
     if program and len(options) in (3, 4) and options[0] == "--lifecycle":
         import lifecycle_bench
         return lifecycle_bench.run(probe, staging, image, *options[1:])

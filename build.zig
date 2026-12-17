@@ -862,25 +862,39 @@ fn addEmbedExample(
 fn addKernel(b: *std.Build) void {
     const rebuild = b.option(bool, "kernel-rebuild", "Recompile Linux from source") orelse false;
     const context = b.option([]const u8, "kernel-context", "Docker context for the Linux builder");
-    addKernelTarget(b, context, rebuild, false);
-    addKernelTarget(b, context, rebuild, true);
+    for (std.enums.values(Kernel)) |kind| addKernelTarget(b, context, rebuild, kind);
 }
 
-fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, ctime: bool) void {
-    const name = if (ctime) "kernel-ctime" else "kernel";
-    const step = b.step(name, if (ctime)
-        "Build the experimental change-time invalidation kernel"
-    else
-        "Build and verify the pinned ARM64 Linux Image with BuildKit");
+const Kernel = enum { stock, ctime, generation };
+
+fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Kernel) void {
+    const name = switch (kind) {
+        .stock => "kernel",
+        .ctime => "kernel-ctime",
+        .generation => "kernel-generation",
+    };
+    const step = b.step(name, switch (kind) {
+        .stock => "Build and verify the pinned ARM64 Linux Image with BuildKit",
+        .ctime => "Build the experimental change-time invalidation kernel",
+        .generation => "Build the shared generation probe kernel",
+    });
     const inputs = b.addWriteFiles();
-    if (ctime) _ = inputs.addCopyFile(b.path("guest/kernel/ctime.sed"), "ctime.sed");
+    if (kind != .stock) _ = inputs.addCopyFile(b.path("guest/kernel/ctime.sed"), "ctime.sed");
+    if (kind == .generation) {
+        _ = inputs.addCopyFile(b.path("guest/kernel/generation.h"), "generation.h");
+        _ = inputs.addCopyFile(b.path("guest/kernel/generation.sed"), "generation.sed");
+    }
     for ([_][]const u8{ "Dockerfile", "packages.sha256", "wisp.config" }) |file| {
         _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
     }
     const compile = b.addSystemCommand(&.{"docker"});
     if (context) |builder| compile.addArgs(&.{ "--context", builder });
     compile.addArgs(&.{ "buildx", "build", "--platform", "linux/arm64", "--quiet" });
-    if (ctime) compile.addArgs(&.{ "--target", "cache-test" });
+    switch (kind) {
+        .stock => {},
+        .ctime => compile.addArgs(&.{ "--target", "cache-test" }),
+        .generation => compile.addArgs(&.{ "--target", "generation-test" }),
+    }
     if (rebuild) {
         compile.has_side_effects = true;
         compile.addArgs(&.{ "--no-cache-filter", "build" });
@@ -891,7 +905,11 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, ctime: bo
 
     const verify = b.addSystemCommand(&.{ "/usr/bin/shasum", "-a", "256", "-c" });
     verify.setCwd(output);
-    const hashes = if (ctime) "guest/kernel/ctime.sha256" else "guest/kernel/artifacts.sha256";
+    const hashes = switch (kind) {
+        .stock => "guest/kernel/artifacts.sha256",
+        .ctime => "guest/kernel/ctime.sha256",
+        .generation => "guest/kernel/generation.sha256",
+    };
     verify.addFileArg2(b.path(hashes), .{ .make_absolute = true });
     verify.has_side_effects = true;
     for ([_][]const u8{ "Image", "config" }) |file| {

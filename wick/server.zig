@@ -611,6 +611,10 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             if (self.detached.project) {
                 const access = self.project.?.access;
                 access.store(if (self.detached.read_only) 1 else 2, .release);
+                if (self.project.?.lease) |lease| {
+                    const previous = lease.fetchAdd(1, .release);
+                    std.debug.assert(previous & 1 == 0);
+                }
             }
             self.start_pending = self.slot != null;
             self.detached.enabled = detach;
@@ -1159,8 +1163,13 @@ fn finishClients(self: *Server) !void {
 pub fn markExited(self: *Server, code: u8) void {
     self.refresh = .idle;
     self.refresh_failures = 0;
-    if (self.state == .running and self.detached.project)
+    if (self.state == .running and self.detached.project) {
+        if (self.project.?.lease) |lease| {
+            const previous = lease.fetchAdd(1, .release);
+            std.debug.assert(previous & 1 == 1);
+        }
         self.project.?.access.store(0, .release);
+    }
     self.execution.finish(self, 125);
     if (Nat != void and self.online and self.state == .running) {
         if (self.nat) |nat| nat.stop();

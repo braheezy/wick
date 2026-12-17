@@ -18,7 +18,13 @@ pub fn main(init: std.process.Init) !void {
         const staged = std.mem.startsWith(u8, option, "project-rw-staged=");
         trial.delay_read = std.mem.startsWith(u8, option, "project-rw-delay=");
         const writable = staged or trial.delay_read or std.mem.startsWith(u8, option, "project-rw=");
-        trial.auto_invalidate = std.mem.startsWith(u8, option, "project-cache-auto=");
+        if (std.mem.startsWith(u8, option, "project-cache-generation=")) trial.generations = .normal;
+        if (std.mem.startsWith(u8, option, "project-cache-delayed=")) trial.generations = .delayed;
+        if (std.mem.startsWith(u8, option, "project-cache-loss=")) trial.generations = .loss;
+        if (std.mem.startsWith(u8, option, "project-cache-unbounded="))
+            trial.generations = .unbounded;
+        trial.auto_invalidate = trial.generations != null or
+            std.mem.startsWith(u8, option, "project-cache-auto=");
         trial.place_reads = trial.auto_invalidate or
             std.mem.startsWith(u8, option, "project-cache-vector=");
         const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
@@ -483,6 +489,7 @@ fn imageSession(
             .persistent = trial.workspace_disk,
             .writeback = trial.writeback != null,
             .access = trial.grant orelse &root.project.?.access,
+            .lease = if (trial.generations != null) &generation_page.lease else null,
         };
     }
     server.image_stage = stage;
@@ -534,6 +541,7 @@ const Trial = struct {
     project: ?[:0]const u8 = null,
     cache_probe: bool = false,
     auto_invalidate: bool = false,
+    generations: ?Generation.Mode = null,
     place_reads: bool = false,
     delay_read: bool = false,
     project_writable: bool = false,
@@ -594,6 +602,18 @@ fn bootOnce(
         .dtb = if (trial.profile_disk or trial.port == .ring) @embedFile("ring_dtb") else dtb,
         .initramfs = initramfs,
     });
+    var changes: Generation = undefined;
+    if (trial.generations) |mode| {
+        changes.start(io, &generation_page, mode) catch |err| {
+            try vm.deinit();
+            return err;
+        };
+        root.?.project.?.changes = &changes;
+    }
+    defer if (trial.generations != null) {
+        root.?.project.?.changes = null;
+        changes.stop();
+    };
     const result = bootGuest(io, vm, disk, iteration, root, trial);
     try vm.deinit();
     try result;
@@ -746,6 +766,12 @@ fn bootGuest(
         .guarded_placement = place,
         .lookup_bursts = trial.demand_only or trial.project != null,
     });
+    if (trial.generations != null) {
+        root.?.project.?.changes.?.map() catch |err| {
+            try vm.stop();
+            return err;
+        };
+    }
     if (wick_enabled) devices.session.start() catch |err| {
         try vm.stop();
         return err;
@@ -798,6 +824,8 @@ fn bootGuest(
 }
 
 const Export = @import("Export.zig");
+const Generation = @import("Generation.zig");
+var generation_page: Generation.Page align(16384) = .{};
 const FsWorker = @import("wisp").FsWorker;
 const Fs = @import("wisp").fs.Device;
 const fs_enabled = @import("options").fs;

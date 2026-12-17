@@ -36,6 +36,17 @@ decision for regular files without writeback caching. The stock target
 keeps its original locks and skips this stage. Use only for the
 [held descriptor probe](BENCHMARKS.md#held-descriptor-invalidation).
 
+## Shared generation experiment
+
+Build with `zig build kernel-generation -Dkernel-context=colima-wisp-kernel`.
+This target inherits the change-time edit and adds a private read path
+to Linux 6.12.121. BuildKit verifies the source hashes of `fs/fuse/file.c`
+and `fs/fuse/fuse_i.h` before applying [the hooks](../guest/kernel/generation.sed)
+and [reader](../guest/kernel/generation.h). Zig checks the [separate locks](../guest/kernel/generation.sha256).
+Use only with the paired smoke host. See the [private ABI](NOTES.md#shared-read-validation)
+and [reproduction commands](BENCHMARKS.md#shared-read-validation).
+The stock and change-time image hashes are unchanged.
+
 ## Boot and test
 
 ```sh

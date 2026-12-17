@@ -595,6 +595,39 @@ The fixed vector array adds no per-request allocation or thread.
 A slow read still occupies the single filesystem worker. Other
 filesystem requests and shutdown can wait for it.
 
+### Shared read validation
+
+The [read-only experiment](BENCHMARKS.md#shared-read-validation) pairs
+[Generation.zig](../src/hvf/Generation.zig) with the [experimental guest](../guest/kernel/generation.h).
+It changes no live mount defaults.
+
+- The smoke process maps a zero-padded 16 KiB page read-only at IPA
+  `0x30000000` before VM entry, below RAM and outside all queue ranges.
+  Linux maps the first 4 KiB as cacheable. Three aligned little-endian
+  u64 values at offsets 0, 8 and 16 hold the export generation, grant
+  number and maximum validation age in ns. Only the host writes this page.
+  Its static lifetime covers VM destruction even after failed startup.
+- Wick increments the grant at start and exit. Odd grants are active.
+  The private bit 31 of FUSE OPEN output marks a watched buffered file.
+  Linux snapshots its grant on successful OPEN. Buffered reads check the
+  grant and reject a mismatch. This check cannot retract an in-flight read.
+- The filesystem worker registers a second vnode filter on each tracked
+  file descriptor, pinned through RELEASE. One listener increments a
+  single export-wide counter per event batch. Independent OPEN checks
+  keep their own queue. A full batch, watch failure, revoke event or
+  counter wrap disables reuse by publishing zero until teardown.
+  The listener joins after VM teardown and before export destruction.
+- Linux checks attributes on first read, generation change, zero or
+  expiry. It remembers the validation start time only after a successful
+  read with an unchanged generation. A cache hit cannot extend the
+  interval. An event during a fill forces another check on the next
+  read. No completed bytes are replayed.
+
+The 1 ms age limits reuse of validation results. It cannot guarantee
+instant visibility of arbitrary host writes. The prototype only covers
+buffered reads. Test racing fills, mmap, concurrent readers and revocation
+with work in flight before considering broader use.
+
 ## 12. Correctness and security
 
 Guest-controlled memory and device requests must be treated as untrusted.

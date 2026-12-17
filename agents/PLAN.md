@@ -120,8 +120,10 @@ verified sibling inline exec progress under injected storage delay.
 The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but
 revalidating on every read cost nearly half the warm throughput.
-Keep live binds direct. Evaluate guest-visible change generations with
-a conservative fallback for watch loss, racing fills and grant revocation.
+The [shared generation probe](BENCHMARKS.md#shared-read-validation)
+reached Kiri-class warm throughput on read-only inputs. Keep live binds
+direct. Measure sub-millisecond stale reads, racing fills, mmap and grant
+revocation before offering the bounded cache outside the benchmark.
 Measure contention
 between two filesystem clients and time spent waiting on the single worker.
 Track streaming, concurrent slots,

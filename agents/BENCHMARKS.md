@@ -830,6 +830,58 @@ reads and does not establish coherence during a fill, for mapped pages,
 or across grant revocation. Guest writes and concurrent bind clients
 need separate validation.
 
+## Shared read validation
+
+M3 Pro, 2 CPUs, 8 GiB, Docker 29.10.2, Wick ReleaseSafe and Kiri 0.3.2.
+Both engines ran the same primed read-only Alpine workload with a
+1 GiB input and 1 MiB reads. Warm throughput is the median of five samples.
+Each row used a fresh VM. The three Wick runs used the same
+[experimental kernel](KERNEL.md#shared-generation-experiment) with
+different host policies. The kernel builder was stopped before timing.
+
+| Policy | First MiB/s | Warm MiB/s | Slow tail MiB/s | GETATTR | CPU s per 13 GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Generation, 1 ms | 3899 | 21324 | 21089 | 1257 | 0.99 |
+| Per-read validation | 3466 | 11702 | 11578 | 15497 | 1.74 |
+| Generation, 1 ms | 3954 | 21218 | 19933 | 1389 | 1.08 |
+| Kiri | 5468 | 20239 | 20036 | — | — |
+| Kiri | 3420 | 20356 | 19812 | — | — |
+
+GETATTR counts cover the entire probe including visibility checks.
+Both generation runs ended on generation 13 and closed grant 38.
+Warm medians slightly exceeded Kiri in this sample. First reads varied
+and the small sample does not establish a general performance lead.
+
+All three Wick runs passed the [held file checks](#held-descriptor-invalidation).
+Both Kiri runs returned the original second byte after ordinary overwrite,
+restored-mtime overwrite and truncation. Both preserved the old inode on
+replacement. The immediate reopen also missed the restored-mtime change.
+The separate cross-container edit and replacement checks passed.
+
+In the fault controls a 250 ms publication delay without expiry reproduced
+all three stale held reads. Adding the 1 ms expiry passed the same test.
+Disabling the watcher on its first event also passed with expiry turned off,
+exercising zero-generation fallback. The guest polls for the host marker
+at 20 ms intervals. These are ordered visibility tests with scheduling
+delays, not a measurement of worst-case propagation or a guarantee that
+reads inside the 1 ms interval are fresh.
+
+Use the parity helper, fresh scratch directory and seed above. Run Kiri
+separately on its explicit socket. The unbounded control and Kiri checks
+exit unsuccessfully when they detect stale bytes. Inspect their JSONL
+records even when the command fails.
+
+```sh
+image=zig-out/kernel-generation/Image
+for mode in generation auto delayed loss; do
+  parity_wick -Dwick-volumes=true -- "$image" "--bind-$mode" \
+    "$work/$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+parity_wick -Dwick-volumes=true -- "$image" --bind-unbounded \
+  "$work/unbounded.jsonl" "$work/seed.ext4"
+python3 -B wick/parity_bench.py kiri-held "$HOME/.kiri/run/docker.sock" "$work/kiri-held.jsonl"
+```
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

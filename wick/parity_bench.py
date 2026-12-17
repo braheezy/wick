@@ -674,9 +674,26 @@ def record_fill(bench, log):
                resident_mib=resident, host=ready[2] == b"true", guest=ready[3] == b"true")
 
 
+def check_generation(log, mode):
+    # Fail a nominally fast test if a mismatched kernel silently ran
+    # normal automatic invalidation, or the watcher stopped reporting.
+    log.seek(0, 2)
+    report = os.pread(log.fileno(), 4096, max(0, log.tell() - 4096))
+    match = re.search(rb"project generation=(\d+) lease=(\d+)", report)
+    if match is None:
+        raise RuntimeError("missing generation counters")
+    epoch, lease = map(int, match.groups())
+    if lease == 0 or lease % 2 or epoch == 1 or (epoch == 0) != (mode == "loss"):
+        raise RuntimeError(("unexpected watcher or grant state", epoch, lease))
+    if mode == "generation":
+        attrs = re.search(rb"visibility lookup=\d+ getattr=(\d+)", report)
+        if attrs is None or int(attrs[1]) >= 4096:
+            raise RuntimeError("generation fast path inactive")
+
+
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
-         auto_invalidate=False):
+         auto_invalidate=False, generation=None):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -696,6 +713,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 export = "project-rw-delay"
             elif staged:
                 export = "project-rw-staged"
+            elif generation:
+                export = "project-cache-" + generation
             elif auto_invalidate:
                 export = "project-cache-auto"
             elif place_reads:
@@ -719,7 +738,11 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 bench.log_fd = log.fileno()
                 bench.cache_probe = cache_probe
                 bench.prime = prime
-                result = runner(bench)
+                if generation in ("loss", "delayed", "unbounded"):
+                    bench.cli("pull", "-q", "alpine", timeout=300)
+                    result = True
+                else:
+                    result = runner(bench)
                 if auto_invalidate:
                     result = check_cached_handles(bench) and result
                 for ref in store.glob("ref-*"):
@@ -727,6 +750,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 vm.terminate()
                 if vm.wait(timeout=20):
                     raise RuntimeError("Wick shutdown failed")
+                if generation:
+                    check_generation(log, generation)
                 if result is False:
                     raise RuntimeError("bind visibility or access check failed")
                 if after_shutdown:
@@ -752,7 +777,8 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["compare"]:
         sys.exit(compare(*sys.argv[2:]))
     _, engine, socket_path, output = sys.argv
-    if engine not in ("kiri", "kiri-read", "kiri-cache", "kiri-primed") or not Path(socket_path).is_socket():
+    engines = ("kiri", "kiri-read", "kiri-cache", "kiri-primed", "kiri-held")
+    if engine not in engines or not Path(socket_path).is_socket():
         raise ValueError("expected kiri and explicit Unix socket")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
         root = Path(name)
@@ -767,9 +793,11 @@ if __name__ == "__main__":
         bench = Bench("kiri", socket_path, root, stream)
         if engine != "kiri":
             bench.cache_probe = engine != "kiri-read"
-            bench.prime = engine == "kiri-primed"
+            bench.prime = engine in ("kiri-primed", "kiri-held")
             if not bind_read(bench):
                 raise RuntimeError("bind visibility or access check failed")
+            if engine == "kiri-held" and not check_cached_handles(bench):
+                raise RuntimeError("held descriptor check failed")
         else:
             bench.run()
 

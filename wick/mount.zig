@@ -169,6 +169,7 @@ pub const Project = struct {
     replica: bool = false,
     persistent: bool = false,
     access: *std.atomic.Value(u8),
+    lease: ?*std.atomic.Value(u64) = null,
 };
 
 pub fn named(host: HostConfig) !?Named {
