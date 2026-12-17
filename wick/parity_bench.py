@@ -23,9 +23,9 @@ from architecture_bench import request, now, WARMUPS, SAMPLES
 
 MATRIX = {
     "serve": ("cli.run", "cli.stdout", "cli.stdin", "cli.build", "cli.pull.warm",
-              "cli.parallel", "storage.bind.write", "storage.bind.read",
+              "storage.bind.write", "storage.bind.read",
               "storage.volume.write", "storage.volume.read"),
-    "pair": ("cli.exec", "api.lifecycle", "api.exec", "resources.density"),
+    "pair": ("cli.exec", "api.lifecycle", "api.exec", "resources.density", "cli.parallel"),
     "nat": ("network.iperf.single", "network.iperf.parallel", "network.http.connections"),
 }
 DENSITY = 20
@@ -33,7 +33,6 @@ GAPS = {
     "cli.stdout": "attached image output is a bounded text line per stream",
     "cli.stdin": "image stdin is closed",
     "cli.build": "no BuildKit endpoint",
-    "cli.parallel": "four attached runs exceed single attached slot",
     "network.iperf.single": "registry restricted to Docker Hub library images",
     "network.iperf.parallel": "registry restricted to Docker Hub library images",
 }
@@ -71,8 +70,21 @@ def summary(path, mode, names):
 def compare(kiri, serve, pair, nat):
     baseline = summary(kiri, "kiri", sum(MATRIX.values(), ()))
     print("workload unit kiri wick wick_speed/kiri_speed")
+    # Older runs recorded cli.parallel as unsupported in the serial VM.
+    # Keep those comparisons usable when only the pool has been rerun.
+    with open(serve) as stream:
+        legacy = any(json.loads(line)["name"] == "cli.parallel" for line in stream)
+    with open(pair) as stream:
+        pooled = any(json.loads(line)["name"] == "cli.parallel" for line in stream)
     for mode, path in (("serve", serve), ("pair", pair), ("nat", nat)):
-        for name, (unit, value) in summary(path, mode, MATRIX[mode]).items():
+        names = MATRIX[mode]
+        if mode == "serve" and legacy:
+            names += ("cli.parallel",)
+        if mode == "pair" and legacy and not pooled:
+            names = tuple(name for name in names if name != "cli.parallel")
+        for name, (unit, value) in summary(path, mode, names).items():
+            if mode == "serve" and name == "cli.parallel" and pooled:
+                continue
             other, ref = baseline[name]
             if ref is None or value is None:
                 print(name, other if ref else unit, round(ref, 3) if ref else other,
@@ -205,6 +217,8 @@ class Bench:
             self.measure("api.lifecycle", self.lifecycle)
             self.measure("api.exec", self.execute, check=self.inspect)
         self.measure("resources.density", self.density, "containers/s", DENSITY)
+        if not self.external:
+            self.measure("cli.parallel", self.parallel, "containers/s", 4)
 
     def density(self):
         names = []
@@ -239,10 +253,17 @@ class Bench:
             return
         self.measure(label+".read", read, "MiB/s", 1024)
 
+    def attached(self):
+        self.cli("run", "--rm", "--network", "none", "alpine", "true", discard=True)
+
+    def parallel(self):
+        with ThreadPoolExecutor(4) as pool:
+            tasks = [pool.submit(self.attached) for _ in range(4)]
+            for task in tasks:
+                task.result()
+
     def serve(self):
-        def run():
-            self.cli("run", "--rm", "--network", "none", "alpine", "true", discard=True)
-        self.measure("cli.run", run)
+        self.measure("cli.run", self.attached)
         size = 200 * 1024 * 1024
         self.measure("cli.stdout", lambda: self.cli("run", "--rm", "alpine", "head",
                      "-c", str(size), "/dev/zero", discard=True, timeout=300), "MiB/s", 200)
@@ -251,12 +272,8 @@ class Bench:
             if int(result.strip()) != size:
                 raise RuntimeError("short stdin")
         self.measure("cli.stdin", stdin, "MiB/s", 200)
-        def parallel():
-            with ThreadPoolExecutor(4) as pool:
-                tasks = [pool.submit(run) for _ in range(4)]
-                for task in tasks:
-                    task.result()
-        self.measure("cli.parallel", parallel, "containers/s", 4)
+        if self.external:
+            self.measure("cli.parallel", self.parallel, "containers/s", 4)
         self.storage("bind", str(self.project))
         vol = self.prefix + "v"
         try:

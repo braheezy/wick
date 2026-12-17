@@ -17,11 +17,28 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Four concurrent attached runs
+
+The [pair parity command](#reproduce) now includes `cli.parallel` in
+the 20-slot pool. Each sample launches four Docker CLI processes together
+with `docker run --rm --network none alpine true` and waits for all four.
+The image is warm. Single attached runs stay in the serial VM. The
+comparison tool also accepts older files with the unsupported row in
+`serve` and prefers a new `pair` result when both are present.
+
+With the same configuration as the density test below, Wick measured
+**92.940 / 89.188 containers/s** and **118.552 / 94.998** on repeat.
+Both runs completed all three warmups and five measured batches.
+The [previous Kiri 0.3.3 comparison](#comparison-after-snapshot-discovery)
+measured **163.703 / 149.449**. Kiri was not rerun. The separate
+[four-slot overlap test](DETACHED.md#attached-runs-in-a-service-pool)
+checks that all four commands can make progress before any exits.
+
 ### Density with pooled service statistics
 
 December 16, 2026. Wick ReleaseSafe on the M3 Pro, two vCPUs and 8 GiB,
 Linux 6.12.121-wisp, Docker CLI 29.10.2, Alpine manifest `b5ac4df5e996`.
-The [pair parity command](#reproduce) now boots 20 slots for all four
+The [pair parity command](#reproduce) boots 20 slots for all pooled
 rows. The separate `--pair` integration test still uses two.
 
 Wick measured **14.536 / 14.368 containers/s** and **14.237 / 14.129**
@@ -1756,7 +1773,7 @@ The harness uses the mutable alpine tag. Verify matching digests on reruns.
 
 - All containers use network none. API lifecycle keeps a sleeping sibling
   and times create, start, wait for zero exit and delete. CLI run is isolated
-  because pair only accepts detached starts. Serve accepts one active
+  because pair only accepted detached starts at the time. Serve accepts one active
   container. The two Wick columns cover different session modes.
 - Each API call uses a fresh Unix socket, v1.52 on Wick and Colima, v1.47
   on Kiri. Exec timing includes create and attached start through EOF.

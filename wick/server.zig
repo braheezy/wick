@@ -526,6 +526,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             Tty: bool = false,
             AttachStdout: bool = false,
             AttachStderr: bool = false,
+            OpenStdin: bool = false,
             AttachStdin: bool = false,
             User: []const u8 = "",
             WorkingDir: []const u8 = "",
@@ -544,8 +545,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         );
         defer config.deinit();
         const value = config.value;
-        if (self.pool != null and (value.AttachStdout or value.AttachStderr or value.AttachStdin))
-            return error.DetachedOnly;
+        if (self.pool != null and (value.AttachStdin or value.OpenStdin))
+            return error.UnsupportedStdin;
         const connected = std.mem.eql(u8, value.HostConfig.NetworkMode, "wick-local");
         const args = value.Cmd orelse &.{};
         const fixture = if (args.len == 1 and self.allow_commands)
@@ -753,7 +754,11 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             (self.state == .created or (self.scheduled and self.state == .running)) and
             self.attached < 0)
         {
-            if (self.pool != null) return error.DetachedOnly;
+            if (self.pool != null) try self.detached.selectStreams(request.path);
+            errdefer {
+                self.detached.attach_stdout = false;
+                self.detached.attach_stderr = false;
+            }
             try send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
                 "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
             self.attached = fd;
@@ -777,11 +782,13 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         if (post and std.mem.eql(u8, action, "/start") and self.state == .created) {
             if (self.detached.project and self.writeback != null and self.writeback.?.initial)
                 return respond(fd, "409 Conflict", "{\"message\":\"sync workspace first\"}");
-            const detach = self.staged and self.attached < 0;
+            // Pool services always use the acknowledged binary log path.
+            // The attach socket is an optional subscriber, independent of wait.
+            const supervised = self.staged and (self.pool != null or self.attached < 0);
             if (self.detached.project and self.project.?.access.load(.acquire) != 0)
                 return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
             if (try self.awaitWorkspace(fd)) return;
-            if (detach and self.inputs != null) return error.RequiresListener;
+            if (supervised and self.inputs != null) return error.RequiresListener;
             if (Nat != void and self.online and !self.lose_exit) {
                 self.nat.?.start(self.binding) catch {
                     self.markExited(125);
@@ -802,7 +809,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 }
             }
             self.start_pending = self.pool != null;
-            self.detached.enabled = detach;
+            self.detached.enabled = supervised;
             self.state = .running;
             return;
         }
@@ -1015,7 +1022,12 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             },
             'O', 'E' => {
                 if (self.detached.enabled) {
+                    const start = self.detached.used;
                     try self.detached.append(line[2], data);
+                    if (self.attached >= 0) {
+                        const payload = self.detached.data[start..self.detached.used];
+                        self.detached.forward(self, line[2], payload);
+                    }
                     if (self.workspace) |ws| ws.trace("output");
                     output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                     return 6;
@@ -1023,7 +1035,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                 self.stream(line[2] == 'O', data);
                 return 0;
             },
-            'X' => self.exit_code = try std.fmt.parseInt(u8, data, 10),
+            'X' => self.exit_code = try self.detached.exitStatus(data, self.pool != null),
             else => return error.BadGuestFrame,
         }
         try self.finish(self.exit_code);
@@ -1639,4 +1651,33 @@ test "serving preserves the probe budget and reserves Docker identity shapes" {
     try t.expect(reservedName(&@as([64]u8, @splat('1'))));
     try t.expect(!reservedName("abcdef01234z"));
     try t.expect(!reservedName("web"));
+}
+
+test "pooled attach disconnect keeps the log, exit status and slot ACKs" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .number = '1', .state = .running, .automatic = true };
+    var pool: Pool = undefined;
+    try pool.init(t.allocator, &server, 1);
+    defer pool.deinit(t.allocator);
+    server.detached.enabled = true;
+    try server.detached.selectStreams("/attach?stream=1&stdout=1");
+    var sockets: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets));
+    server.attached = sockets[0];
+    defer close(server.attached);
+    {
+        defer close(sockets[1]);
+        var flag: c_int = 1;
+        try t.expectEqual(0, c.setsockopt(server.attached, c.SOL_SOCKET, c.SO_NOSIGPIPE, &flag, @sizeOf(c_int)));
+    }
+    var reply: [32]u8 = undefined;
+    for ([_][]const u8{ "1 E 1 00", "1 O 1 41", "1 X 1 7" }, 0..) |line, i| {
+        const size = try exchange(&server, line, &reply);
+        try t.expectEqualStrings("1 A 1\n", reply[0..size]);
+        if (i == 0) try t.expect(server.attached >= 0);
+        if (i == 1) try t.expectEqual(-1, server.attached);
+    }
+    try t.expectEqualStrings("\x00A", server.detached.data[0..server.detached.used]);
+    try t.expectEqual(7, server.exit_code);
+    try t.expect(server.state == .empty);
 }

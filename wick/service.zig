@@ -26,6 +26,7 @@ first_sample: ?std.Io.Timestamp = null,
 refresh_pending: bool = false,
 refresh_pid: i32 = -1,
 retained: usize = 0,
+log_overflow: bool = false,
 grace_ms: i64 = -1,
 stop_at: std.Io.Timestamp = .zero,
 killed: bool = false,
@@ -353,7 +354,7 @@ fn drain(self: *Service, pipe: *linux.pollfd, kind: u8, execution: ?*ExecChild) 
         return;
     }
     if (left == 0) {
-        if (execution) |e| e.overflow = true;
+        if (execution) |e| e.overflow = true else self.log_overflow = true;
         return;
     }
     var frame: [32]u8 = undefined;
@@ -494,6 +495,7 @@ const Pool = struct {
             if (!try live.step()) continue;
             const code = try live.job.reap();
             const id = live.service.id;
+            const suffix: []const u8 = if (live.service.log_overflow) "!" else "";
             live.deinit();
             slot.* = null;
             try @import("cgroup.zig").cleanup(@intCast(i));
@@ -507,7 +509,7 @@ const Pool = struct {
                 if (linux.syncfs(disk.handle) != 0) return error.CheckpointSync;
             }
             var buf: [32]u8 = undefined;
-            try self.send(id, try std.fmt.bufPrint(&buf, "1 X {c} {d}\n", .{ id, code }));
+            try self.send(id, try std.fmt.bufPrint(&buf, "1 X {c} {d}{s}\n", .{ id, code, suffix }));
         }
         return false;
     }

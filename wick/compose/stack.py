@@ -4,12 +4,52 @@ import hashlib
 import http.client
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+
+
+def attached_runs(env, invoke):
+    # Each child stays alive until all four have delivered output. Releasing
+    # them in reverse order checks stream ownership across independent exits.
+    children = {}
+    try:
+        for i in range(4):
+            name = f"job{i}"
+            command = (f"printf '{name}\\000ready\\n'; "
+                       "for i in $(seq 1 400); do [ ! -e /tmp/go ] || break; sleep 0.05; done; "
+                       f"printf '{name}-err' >&2; printf '{name}-out'; exit {i}")
+            children[name] = subprocess.Popen(
+                ["docker", "run", "--rm", "--name", name, "--network", "none",
+                 "alpine", "sh", "-ec", command], env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for name, child in children.items():
+            assert select.select([child.stdout], [], [], 10)[0], name
+            ready = child.stdout.readline()
+            if ready != name.encode() + b"\x00ready\n":
+                raise RuntimeError((name, ready, child.communicate(timeout=2)))
+        assert len(invoke("docker", "ps", "-q").splitlines()) == 4
+        invoke("docker", "run", "--rm", "alpine", "true", fail=True)
+        for name, child in reversed(children.items()):
+            invoke("docker", "exec", name, "touch", "/tmp/go")
+            out, err = child.communicate(timeout=10)
+            assert (child.returncode, out, err) == (int(name[-1]), f"{name}-out".encode(),
+                                                   f"{name}-err".encode()), (name, out, err)
+    finally:
+        for child in children.values():
+            child.kill()
+            child.wait(timeout=5)
+    assert not invoke("docker", "ps", "-aq")
+    for size, code in ((4096, 0), (4097, 125)):
+        result = subprocess.run(["docker", "run", "--rm", "alpine", "head", "-c",
+                                 str(size), "/dev/zero"], env=env, capture_output=True, timeout=15)
+        assert result.stdout == bytes(4096) and result.returncode == code, (size, result.returncode)
+    assert not invoke("docker", "ps", "-aq")
+    print("Verified four overlapping attached runs, stream isolation, exit codes and output bounds")
 
 
 def exercise(wick, root, host, mode, stage):
@@ -145,6 +185,8 @@ def exercise(wick, root, host, mode, stage):
         invoke("docker", "inspect", target, fail=True)
         assert compose("down").count("remove ") == count
         assert not invoke("docker", "ps", "-aq")
+        if count == 4:
+            attached_runs(env, invoke)
         start = time.monotonic()
         assert compose("up", "-d").count("start ") == count
         warm = time.monotonic() - start

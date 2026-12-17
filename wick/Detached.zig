@@ -6,6 +6,8 @@ const Server = @import("server.zig");
 const protocol = @import("protocol.zig");
 
 enabled: bool = false,
+attach_stdout: bool = false,
+attach_stderr: bool = false,
 identity: @import("compose/wire.zig").Identity = .{},
 limits: @import("Limits.zig") = .{},
 volume: [@import("mount.zig").name_max]u8 = undefined,
@@ -64,6 +66,56 @@ pub fn init(path: []const u8, image: []const u8) !Detached {
         self.name_len = name.len;
     }
     return self;
+}
+
+// Docker Engine API v1.52 ContainerAttach, non-TTY multiplexed streams.
+// Subscribe before start. The worker owns the upgraded socket until exit.
+pub fn selectStreams(self: *Detached, path: []const u8) !void {
+    const at = std.mem.indexOfScalar(u8, path, '?') orelse return error.MissingStream;
+    var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');
+    var stream = false;
+    var out = false;
+    var err = false;
+    while (fields.next()) |field| {
+        if (!stream and std.mem.eql(u8, field, "stream=1")) {
+            stream = true;
+        } else if (!out and std.mem.eql(u8, field, "stdout=1")) {
+            out = true;
+        } else if (!err and std.mem.eql(u8, field, "stderr=1")) {
+            err = true;
+        } else return error.UnsupportedQuery;
+    }
+    if (!stream or (!out and !err)) return error.MissingStream;
+    self.attach_stdout = out;
+    self.attach_stderr = err;
+}
+
+pub fn forward(self: *Detached, server: *Server, kind: u8, bytes: []const u8) void {
+    std.debug.assert(kind == 'O' or kind == 'E');
+    std.debug.assert(bytes.len > 0 and bytes.len <= protocol.log_chunk);
+    const selected = if (kind == 'O') self.attach_stdout else self.attach_stderr;
+    if (!selected) return;
+    var packet: [8 + protocol.log_chunk]u8 = @splat(0);
+    packet[0] = if (kind == 'O') 1 else 2;
+    std.mem.writeInt(u32, packet[4..8], @intCast(bytes.len), .big);
+    @memcpy(packet[8..][0..bytes.len], bytes);
+    Server.send(server.attached, packet[0 .. 8 + bytes.len]) catch {
+        Server.close(server.attached);
+        server.attached = -1;
+        self.attach_stdout = false;
+        self.attach_stderr = false;
+    };
+}
+
+pub fn exitStatus(self: *const Detached, data: []const u8, pooled: bool) !u8 {
+    const overflow = std.mem.endsWith(u8, data, "!");
+    if (overflow and (!pooled or self.used != protocol.log_limit)) return error.BadGuestFrame;
+    const digits = data[0 .. data.len - @intFromBool(overflow)];
+    if (digits.len == 0 or digits.len > 3) return error.BadGuestFrame;
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return error.BadGuestFrame;
+    const code = std.fmt.parseInt(u8, digits, 10) catch return error.BadGuestFrame;
+    if (overflow and (self.attach_stdout or self.attach_stderr)) return 125;
+    return code;
 }
 
 pub fn append(self: *Detached, kind: u8, hex: []const u8) !void {
@@ -318,4 +370,22 @@ test "stop requests have bounded decimal deadlines and kill only accepts SIGKILL
         const path = try std.fmt.bufPrint(&buf, "/stop?t={s}", .{seconds});
         try std.testing.expectError(error.UnsupportedTimeout, graceSeconds(path, false));
     }
+}
+
+test "pooled attach rejects unsupported streams and distinguishes log truncation" {
+    const t = std.testing;
+    var service: Detached = .{};
+    try t.expectError(error.MissingStream, service.selectStreams("/attach?stdout=1"));
+    try t.expectError(error.UnsupportedQuery, service.selectStreams("/attach?stream=1&stdout=1&stdin=1"));
+    try t.expectError(error.UnsupportedQuery, service.selectStreams("/attach?stream=1&stdout=1&stdout=1"));
+    try t.expect(!service.attach_stdout and !service.attach_stderr);
+    try t.expectError(error.BadGuestFrame, service.exitStatus("0!", true));
+    service.used = protocol.log_limit;
+    try t.expectEqual(7, try service.exitStatus("7!", true));
+    try t.expectError(error.BadGuestFrame, service.exitStatus("0!", false));
+    try service.selectStreams("/attach?stderr=1&stream=1");
+    try t.expect(!service.attach_stdout and service.attach_stderr);
+    try t.expectEqual(7, try service.exitStatus("7", true));
+    try t.expectEqual(125, try service.exitStatus("0!", true));
+    try t.expectError(error.BadGuestFrame, service.exitStatus("256", true));
 }

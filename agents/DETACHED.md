@@ -155,6 +155,24 @@ kill, removal after exit and forced removal of running detached containers.
 `docker rm -f` sends KILL and completes after reaping. Follow, log tail
 selection and restart persistence remain outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
 
+## Attached runs in a service pool
+
+`docker run --rm --network none alpine true` can run concurrently up to
+the configured pool capacity. Docker Engine API v1.52 ContainerAttach
+accepts `stream=1` with `stdout=1`, `stderr=1` or both before start.
+Each slot owns one upgraded connection and separate wait connections.
+The worker forwards the selected bytes using Docker's non-TTY stream
+headers. A closed or stalled reader releases only its attach connection.
+The guest keeps draining the pipes and the service remains observable.
+
+The same 4 KiB combined log limit applies. In pooled Wick control v1 an
+exit frame ending in `!` means the guest drained additional output.
+Wick reports 125 to a still-attached run on overflow. Detached services
+keep their original exit code. Stdin, TTY and attaching after start
+remain unsupported. The scale test holds four attached commands open,
+checks capacity and releases them in reverse order. It also checks
+binary output, stderr, status, automatic removal and the exact byte limit.
+
 ## Service statistics
 
 For running pooled services, `docker stats --no-stream NAME...` uses
@@ -410,7 +428,8 @@ and CPU count, so compare builds within each profile.
 Use the opt-in `pair` session for two simultaneous image workloads on one
 Docker socket in one ARM64 VM. The normal `serve` session still handles
 foreground commands, published ports and persistent volumes. Pair mode
-accepts detached starts only. Each service has a private network namespace.
+supports both detached and [attached runs](#attached-runs-in-a-service-pool).
+Each service has a private network namespace.
 Choose `--network wick` on both to enable the [private bridge and DNS](NETWORK.md#private-pair-network).
 Default and `none` stay isolated. Enable [pair publishing and volumes](VOLUMES.md#two-service-check)
 to expose one service on loopback and attach persistent data. Use trusted
