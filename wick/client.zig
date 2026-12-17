@@ -145,7 +145,7 @@ test "reject malformed status lines, path injection and truncated attach frames"
 }
 
 pub const Response = struct {
-    data: [16384]u8 = undefined,
+    data: [@import("compose/wire.zig").snapshot_max + 1024]u8 = undefined,
     len: usize = 0,
 
     fn read(self: *Response, fd: i32) !bool {
@@ -194,7 +194,7 @@ pub const Response = struct {
         }
         if (c.connect(fd, @ptrCast(&address), address.sun_len) != 0) return error.ConnectionFailed;
         const connection: Str = if (expected == 101) "Upgrade\r\nUpgrade: tcp" else "close";
-        var header: [512]u8 = undefined;
+        var header: [@import("compose/wire.zig").query_max + 512]u8 = undefined;
         const message = try std.fmt.bufPrint(
             &header,
             "{s} /v1.52{s} HTTP/1.1\r\nHost: localhost\r\nConnection: {s}\r\n" ++

@@ -1,10 +1,14 @@
-// Wick pair API v1. GET /wick/compose/v1 reads the pool in one event-loop
+// Wick pool API v1. GET /wick/compose/v1 reads the pool in one event-loop
 // turn. ContainerCreate.WickCompose carries identity, never a host path.
 const std = @import("std");
 const Str = []const u8;
 
 pub const route = "/wick/compose/v1";
 pub const slots = @import("../slots.zig").max;
+// Per image, two 96-byte components, a colon and a separator.
+// Snapshot includes one owned container and one image per slot plus export path.
+pub const query_max = images_query.len + slots * 194;
+pub const snapshot_max = slots * 1024 + 8192;
 pub const images_query = route ++ "?images=";
 
 pub const Image = struct { name: Str, digest: ?Str };
@@ -97,4 +101,36 @@ test "Docker decodes empty container labels as a string map" {
     var writer = std.Io.Writer.fixed(&bytes);
     try std.json.Stringify.value(Identity{}, .{}, &writer);
     try std.testing.expectEqualStrings("{}", writer.buffered());
+}
+
+test "snapshot holds full-length image references and identities at capacity" {
+    const component: [96]u8 = @splat('a');
+    const image = component ++ ":" ++ component;
+    try std.testing.expect(images_query.len + (image.len + 1) * slots <= query_max);
+
+    const hash: [64]u8 = @splat('a');
+    const owner = Owner{ .project = "p", .service = &@as([60]u8, @splat('s')), .hash = &hash };
+    var name: [64]u8 = undefined;
+    const containers: [slots]Container = @splat(.{
+        .id = &hash,
+        .name = try owner.name(&name),
+        .owner = owner,
+        .digest = &hash,
+        .state = .running,
+        .private = true,
+        .published = false,
+        .bound = false,
+    });
+    const images: [slots]Image = @splat(.{ .name = image, .digest = &hash });
+    var buffer: [snapshot_max]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(Snapshot{
+        .capacity = slots,
+        .containers = &containers,
+        .images = &images,
+        .volumes = true,
+        .publish = true,
+        .export_path = "/" ++ @as([1023]u8, @splat('x')),
+        .writable = false,
+    }, .{}, &writer);
 }

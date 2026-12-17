@@ -43,6 +43,39 @@ def exercise(wick, root, host, mode):
         raise RuntimeError("private backend did not respond")
 
     config = root / "compose.yaml"
+    if mode not in ("pair", "slots=1", "slots=2"):
+        count = int(mode.split("=")[1])
+        # PID 1 must handle TERM so down doesn't spend two seconds per service.
+        command = ["sh", "-ec", "trap 'exit 0' TERM; sleep 600 & wait"]
+        services = {f"s{i:02}": dict(image="alpine", command=command)
+                    for i in range(count)}
+        last = f"s{count - 1:02}"
+        project = dict(name="trial", services=services)
+        config.write_text(json.dumps(project))
+        start = time.monotonic()
+        assert compose("up", "-d").count("start ") == count
+        elapsed = time.monotonic() - start
+        assert compose("ps").count("running") == count
+        assert len(invoke("docker", "ps", "-q").splitlines()) == count
+        assert compose("up", "-d").count("keep ") == count
+        first = inspect("s00")["Id"]
+        target = inspect(last)["Id"]
+        assert invoke("docker", "exec", target, "echo", last).strip() == last
+        assert f"10.74.0.{count + 1}" in invoke("docker", "exec", first, "nslookup", last)
+        invoke("docker", "create", "--name", "extra", "alpine", "true", fail=True)
+        services[last]["environment"] = {"REPLACED": "yes"}
+        config.write_text(json.dumps(project))
+        changed = compose("up", "-d")
+        assert changed.count("keep ") == count - 1 and f"start {last}\n" in changed
+        assert inspect("s00")["Id"] == first and inspect(last)["Id"] != target
+        invoke("docker", "inspect", target, fail=True)
+        assert compose("down").count("remove ") == count
+        assert not invoke("docker", "ps", "-aq")
+        start = time.monotonic()
+        assert compose("up", "-d").count("start ") == count
+        warm = time.monotonic() - start
+        print(f"Verified {count} slots, initial up {elapsed:.3f}s, warm up {warm:.3f}s")
+        return None
     if mode == "slots=1":
         compose("up", "-d", fail=True)
         assert not invoke("docker", "ps", "-aq")
@@ -128,7 +161,9 @@ def exercise(wick, root, host, mode):
     return port
 
 
-def main(probe, wick, staging, kernel, seed):
+def main(probe, wick, staging, *args):
+    scale = args[0] == "--scale"
+    kernel, seed = args[1:] if scale else args
     if not __debug__:
         raise RuntimeError("stack checks require Python assertions")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
@@ -137,7 +172,10 @@ def main(probe, wick, staging, kernel, seed):
         (root / "store").mkdir()
         disk = root / "disposable.ext4"
         shutil.copyfile(seed, disk)
-        for mode in ("pair", "slots=2", "slots=1"):
+        modes = ["pair", "slots=2", "slots=1"]
+        if scale:
+            modes.extend(f"slots={n}" for n in (4, 8, 16, 32))
+        for mode in modes:
             with tempfile.TemporaryDirectory(dir=staging) as stage:
                 boot([probe, stage, kernel], root, disk, wick, mode)
         print("Alpine", (root / "store" / "ref-alpine@latest").read_text().strip())

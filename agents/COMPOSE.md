@@ -114,7 +114,7 @@ Short dependencies imply startup order only.
    the prior container. There is no cross-client transaction or startup health
    check. The snapshot can become stale during concurrent operations.
 
-The [pool](DETACHED.md#configurable-service-pool) supports one or two slots,
+The [pool](DETACHED.md#configurable-service-pool) supports 1 to 32 slots,
 one private network, one explicit 127.0.0.1 TCP
 publication, one export and one mount per service. A different project cannot
 join an occupied private network. Service names must be DNS labels, container
@@ -154,7 +154,30 @@ original data over HTTP and shut down cleanly. The fixture pulls the current
 Alpine tag on the first boot and reports its digest for subsequent comparisons.
 
 The pool regression runs three successive boots using `pair`, `slots=2` and
-`slots=1`. The final boot rejects the two-service project before creating
+`slots=1`. The single-slot boot rejects the two-service project before creating
 anything. A single service can read the persisted data, fill the available
 capacity and start again with a fresh ID after removal. Docker cannot inspect
 the retired ID.
+
+Add `-Dwick-parity=true` to the stack command to run four additional VMs
+with 4, 8, 16 and 32 slots. Each fills the pool, checks both inventory
+APIs, runs exec and DNS against the last service, rejects overflow, replaces
+that service, tears down the project and restarts it before signal shutdown.
+Times cover the native `up -d` command through the final start response.
+The image is already in the host store. The second run also reuses each
+slot's staged archive and guest base. Neither time measures service readiness.
+
+One ReleaseSafe run on Apple Silicon with two vCPUs, 8 GiB, Linux
+6.12.121 and the Alpine digest above produced the following times. Each
+cell is a single observation, suitable for a smoke check only.
+
+| Services | Initial up (ms) | Warm up (ms) |
+| ---: | ---: | ---: |
+| 4 | 133 | 6 |
+| 8 | 231 | 7 |
+| 16 | 432 | 10 |
+| 32 | 787 | 14 |
+
+The 32-service inventory exceeded the local socket's default 8 KiB send
+buffer. Wick sizes the send buffer for large replies before writing headers
+so the lifecycle worker can queue the response without blocking on the reader.

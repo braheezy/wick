@@ -294,9 +294,10 @@ offline policy check exercises null and zero in the service and exec child.
 
 ## Configurable service pool
 
-Select `slots=1` or `slots=2` in the same argument position as `pair` below.
+Select `slots=N` with a decimal count from 1 through 32 in the same argument
+position as `pair` below.
 The capacity is fixed for the lifetime of the VM. `pair` still selects two,
-and `serve` keeps the serial foreground and detached paths. Both pool sizes
+and `serve` keeps the serial foreground and detached paths. All pool sizes
 use the same kqueue worker, detached lifecycle, private bridge, and Compose
 snapshot API. A created or exited container still occupies a slot until
 removal. Preparation reserves its slot until the worker joins. The service
@@ -308,18 +309,27 @@ keeps their addresses stable. The first record owns the shared listener and
 volume inventory. The session joins workers before releasing extra records
 and finally closing the listener. The vCPU owner only reads the fixed
 capacity and atomic control mailboxes while the lifecycle worker is active.
-[slots.zig](../wick/slots.zig) defines the bounds, console digit mapping
+[slots.zig](../wick/slots.zig) defines the bounds, console ID mapping
 and compile-time paths. The guest polls nine descriptors per configured
 slot plus the console and bridge. DNS and cgroup operations use the same
 zero-based index as the staged archive and OverlayFS lower.
 
 Wick v1 preserves the two-slot greetings `1 PAIR`, `1 PAGE` and `1 SYNC`
-followed by LF. Other capacities append a space and one decimal digit before
-LF, currently only `1`. Both endpoints validate service digits against the
-selected capacity. Phase 1 retains the existing per-slot exit ACK fence,
-random container IDs and independent image caches. Counts above two are
-rejected. Going beyond nine needs a wider wire ID and a review of frame,
-poll, image and guest memory budgets.
+followed by LF. Other capacities append a space and a canonical decimal
+count before LF, for example `1 PAIR 32`. Commands and acknowledgements
+still carry a single byte. Slots 1 through 9 use ASCII digits and slots
+10 through 32 use lowercase `a` through `w`. Uppercase `V` remains reserved
+for volume replies. Both endpoints reject IDs outside the negotiated pool.
+Paths use decimal numbers, including `/base32`. The last private address
+is 10.74.0.33. A full pool polls at most 290 descriptors.
+
+Use `-Dwick-parity=true` (two vCPUs and 8 GiB) for large pools. Capacity
+limits admission, without reserving RAM for application processes. Each
+slot still stages its own layer archive and has a separate guest tmpfs
+lower capped at 72 MiB. At 32 slots those lowers alone could use 2.25 GiB.
+The 256 MiB profile can exhaust guest RAM well before the slot limit.
+The [Compose fixture](COMPOSE.md#hardware-acceptance) exercises the larger
+pools with independent caches and one preparation job at a time.
 
 ### Two-slot performance check
 

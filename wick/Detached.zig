@@ -91,7 +91,7 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
         if (!std.mem.eql(u8, query, "all=1")) return error.UnsupportedListFilter;
         all = true;
     }
-    var bytes: [4096]u8 = undefined;
+    var bytes: [Server.slots.max * 1024]u8 = undefined;
     var result = std.Io.Writer.fixed(&bytes);
     try result.writeByte('[');
     if (server.state != .empty and (all or server.state == .running))

@@ -176,8 +176,26 @@ pub fn respond(fd: i32, status: []const u8, body: []const u8) !void {
             "Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
         .{ status, body.len },
     );
+    // macOS 27.2 SDK sys/socket.h. Queue large inventories without waiting
+    // for the client to drain the socket on the lifecycle worker.
+    if (body.len > 8192 - buffer.len) {
+        const size: c_int = @intCast(body.len + buffer.len);
+        if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_SNDBUF, &size, @sizeOf(c_int)) != 0)
+            return error.SocketOptionFailed;
+    }
     try send(fd, headers);
     try send(fd, body);
+}
+
+test "maximum inventory fits before the HTTP client starts reading" {
+    const t = std.testing;
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer close(pair[0]);
+    defer close(pair[1]);
+    try nonblocking(pair[0]);
+    const body: [compose.snapshot_max]u8 = @splat('x');
+    try respond(pair[0], "200 OK", &body);
 }
 
 pub const Request = struct {
@@ -366,7 +384,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         };
         count += 1;
     }
-    var buffer: [8192]u8 = undefined;
+    var buffer: [compose.snapshot_max]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     try std.json.Stringify.value(compose.Snapshot{
         .capacity = @intCast(self.pool.?.all().len),

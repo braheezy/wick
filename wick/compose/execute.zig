@@ -1,4 +1,4 @@
-// Only execute plans against Wick's pair endpoint. Container mutations use
+// Only execute plans against Wick's pool endpoint. Container mutations use
 // Engine v1.52 ContainerCreate/Start/Stop/Delete and full IDs from this session.
 const std = @import("std");
 const client = @import("../client.zig");
@@ -20,7 +20,7 @@ pub fn run(
 ) !void {
     if (!std.mem.startsWith(u8, options.host, "unix:///")) return error.ExpectedWickSocket;
     var engine = Engine{ .path = options.host["unix://".len..] };
-    var storage: [448]u8 = undefined;
+    var storage: [wire.query_max]u8 = undefined;
     var query = std.Io.Writer.fixed(&storage);
     if (options.command == .up or options.command == .plan) {
         const services = project.get("services").?.object;

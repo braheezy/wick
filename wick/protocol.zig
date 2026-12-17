@@ -68,8 +68,9 @@ pub const Request = struct {
     pub fn decode(frame: []const u8) !Request {
         if (frame.len != 8 and frame.len != 25) return error.InvalidRequest;
         if (!std.mem.eql(u8, frame[0..2], "1 ") or frame[5] != ' ' or
-            frame[frame.len - 1] != '\n' or !std.ascii.isDigit(frame[6])) return error.InvalidRequest;
+            frame[frame.len - 1] != '\n') return error.InvalidRequest;
         const mode = std.meta.stringToEnum(Mode, frame[2..5]) orelse return error.InvalidRequest;
+        if (!validId(mode, frame[6])) return error.InvalidRequest;
         var request = Request{ .mode = mode, .id = frame[6] };
         if (frame.len == 25) {
             if (!mode.image() or frame[7] != ' ') return error.InvalidRequest;
@@ -79,8 +80,15 @@ pub const Request = struct {
         return request;
     }
 
+    fn validId(mode: Mode, byte: u8) bool {
+        if (std.ascii.isDigit(byte)) return true;
+        if (mode != .DET and mode != .PUB) return false;
+        _ = slots.decode(byte, slots.max) catch return false;
+        return true;
+    }
+
     pub fn encode(self: Request, output: []u8) !usize {
-        std.debug.assert(std.ascii.isDigit(self.id));
+        std.debug.assert(validId(self.mode, self.id));
         if (self.unix_ns) |ns| {
             std.debug.assert(self.mode.image());
             return (try std.fmt.bufPrint(output, "1 {s} {c} {x:0>16}\n", .{ @tagName(self.mode), self.id, ns })).len;
@@ -102,6 +110,22 @@ test "Wick v1 operations round trip with fixed framing" {
     }
     for ([_][]const u8{ "", "1 BLD 0", "1 XXX 3\n", "2 RUN 1\n", "1 FUL x\n", "1 RUN 11\n" }) |bad| {
         try std.testing.expectError(error.InvalidRequest, Request.decode(bad));
+    }
+}
+
+test "pool IDs keep fixed launch framing and exclude the volume ACK" {
+    const t = std.testing;
+    var bytes: [32]u8 = undefined;
+    for ([_]Mode{ .DET, .PUB }) |mode| {
+        for (0..slots.max) |index| {
+            const req = Request{ .mode = mode, .id = slots.id(index), .unix_ns = 1 };
+            const len = try req.encode(&bytes);
+            try t.expectEqual(25, len);
+            try t.expectEqual(req, try Request.decode(bytes[0..len]));
+        }
+    }
+    for ([_][]const u8{ "1 DET V\n", "1 PUB x\n", "1 RUN a\n" }) |bad| {
+        try t.expectError(error.InvalidRequest, Request.decode(bad));
     }
 }
 
@@ -314,7 +338,7 @@ pub const ExecConfig = struct {
 };
 
 // The seven-byte legacy greetings always mean two slots. A space and
-// capacity digit before LF select a different bounded service pool.
+// decimal capacity before LF select a different bounded service pool.
 const slots = @import("slots.zig");
 pub const PoolMode = enum {
     PAIR,
@@ -329,8 +353,8 @@ pub const PoolMode = enum {
             output[6] = '\n';
             return 7;
         }
-        output[6..9].* = .{ ' ', slots.id(count - 1), '\n' };
-        return 9;
+        const tail = std.fmt.bufPrint(output[6..], " {d}\n", .{count}) catch unreachable;
+        return 6 + tail.len;
     }
 
     pub const Greeting = struct { mode: PoolMode, count: u8 };
@@ -339,8 +363,9 @@ pub const PoolMode = enum {
         if (frame.len < 6 or !std.mem.startsWith(u8, frame, "1 ")) return null;
         const mode = std.meta.stringToEnum(PoolMode, frame[2..6]) orelse return null;
         if (frame.len == 7 and frame[6] == '\n') return .{ .mode = mode, .count = slots.legacy };
-        if (frame.len != 9 or frame[6] != ' ' or frame[8] != '\n') return error.BadGreeting;
-        return .{ .mode = mode, .count = try slots.capacity(frame[7..8]) };
+        if (frame.len != 9 and frame.len != 10) return error.BadGreeting;
+        if (frame[6] != ' ' or frame[frame.len - 1] != '\n') return error.BadGreeting;
+        return .{ .mode = mode, .count = try slots.capacity(frame[7 .. frame.len - 1]) };
     }
 };
 
@@ -356,6 +381,6 @@ test "pool greetings preserve legacy wire bytes and reject unsupported capacitie
         }
     }
     try t.expectError(error.InvalidSlotCount, PoolMode.decode("1 PAIR 0\n"));
-    try t.expectError(error.BadGreeting, PoolMode.decode("1 PAIR 01\n"));
+    try t.expectError(error.InvalidSlotCount, PoolMode.decode("1 PAIR 01\n"));
     try t.expect(try PoolMode.decode("1 STOP\n") == null);
 }

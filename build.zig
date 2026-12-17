@@ -502,13 +502,14 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_tree });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = guest_tree });
     const signed_linux = signProbe(b, linux_probe);
-    const stack = b.step("wick-compose-stack", "Exercise native Compose on a disposable pair VM");
+    const stack = b.step("wick-compose-stack", "Exercise native Compose on disposable pool VMs");
     if (wick and nat and volumes and tree and root != null and !replay) {
         const test_stack = b.addSystemCommand(&.{ "python3", "-B" });
         test_stack.addFileArg(b.path("wick/compose/stack.py"));
         test_stack.addFileArg(signed_linux);
         test_stack.addArtifactArg(client);
         test_stack.addArg(root.?);
+        if (parity) test_stack.addArg("--scale");
         test_stack.addPassthruArgs();
         test_stack.stdio = .inherit;
         stack.dependOn(&test_stack.step);

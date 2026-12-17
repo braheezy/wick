@@ -1,31 +1,37 @@
-// Wick control v1 assigns one ASCII digit per detached service. Internal
-// indices are zero-based. Only the session's configured prefix is addressable.
+// Wick control v1 uses a single byte per service. Lowercase IDs keep
+// uppercase volume ACKs distinct and preserve all decimal run IDs.
 const std = @import("std");
 
-pub const max = 2;
+const ids = "123456789abcdefghijklmnopqrstuvw";
+pub const max = ids.len;
 pub const legacy = 2;
 
 comptime {
+    std.debug.assert(max == 32);
     std.debug.assert(legacy <= max);
-    std.debug.assert(max <= 9);
 }
 
 pub fn capacity(text: []const u8) !u8 {
-    if (text.len != 1 or text[0] < '1' or text[0] > '0' + max) {
-        return error.InvalidSlotCount;
+    if (text.len == 0 or text.len > 2 or text[0] == '0') return error.InvalidSlotCount;
+    var count: u8 = 0;
+    for (text) |digit| {
+        if (!std.ascii.isDigit(digit)) return error.InvalidSlotCount;
+        count = count * 10 + (digit - '0');
     }
-    return text[0] - '0';
+    if (count > max) return error.InvalidSlotCount;
+    return count;
 }
 
 pub fn id(index: usize) u8 {
     std.debug.assert(index < max);
-    return '1' + @as(u8, @intCast(index));
+    return ids[index];
 }
 
-pub fn decode(digit: u8, count: usize) !u8 {
+pub fn decode(byte: u8, count: usize) !u8 {
     std.debug.assert(count > 0 and count <= max);
-    if (digit < '1' or digit - '1' >= count) return error.UnknownService;
-    return digit - '1';
+    const index = std.mem.indexOfScalar(u8, ids[0..count], byte) orelse
+        return error.UnknownService;
+    return @intCast(index);
 }
 
 // Precompute all filesystem paths once. Preserve the unsuffixed first
@@ -35,6 +41,7 @@ pub fn paths(
     comptime numbered: bool,
     comptime suffix: []const u8,
 ) [max][:0]const u8 {
+    @setEvalBranchQuota(1000 * max);
     var result: [max][:0]const u8 = undefined;
     inline for (0..max) |i| {
         const tag = if (numbered) std.fmt.comptimePrint("{d}", .{i + 1}) else if (i == 0)
@@ -46,17 +53,19 @@ pub fn paths(
     return result;
 }
 
-test "capacity bounds external service digits and preserves v1 paths" {
+test "capacity bounds external service IDs and preserves v1 paths" {
     const t = std.testing;
-    for ([_][]const u8{ "", "0", "01", "-1", "10", "x" }) |bad| {
+    for ([_][]const u8{ "", "0", "01", "-1", "33", "99", "100", "+1", "x" }) |bad| {
         try t.expectError(error.InvalidSlotCount, capacity(bad));
     }
     for (1..max + 1) |count| {
         for (0..count) |i| try t.expectEqual(i, try decode(id(i), count));
         try t.expectError(error.UnknownService, decode('0', count));
-        try t.expectError(error.UnknownService, decode('1' + @as(u8, @intCast(count)), count));
+        try t.expectError(error.UnknownService, decode(if (count < max) id(count) else 'x', count));
     }
+    try t.expectError(error.UnknownService, decode('V', max));
     const names = paths("launch", false, "");
     try t.expectEqualStrings("launch", names[0]);
     try t.expectEqualStrings("launch-2", names[1]);
+    try t.expectEqualStrings("launch-32", names[max - 1]);
 }
