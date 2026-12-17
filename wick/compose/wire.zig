@@ -1,0 +1,99 @@
+// Wick pair API v1. GET /wick/compose/v1 reads both slots in one event-loop
+// turn. ContainerCreate.WickCompose carries identity, never a host path.
+const std = @import("std");
+const Str = []const u8;
+
+pub const route = "/wick/compose/v1";
+pub const slots = 2;
+pub const images_query = route ++ "?images=";
+
+pub const Image = struct { name: Str, digest: ?Str };
+
+pub const Owner = struct {
+    project: Str,
+    service: Str,
+    hash: Str,
+
+    pub fn name(self: Owner, buffer: *[64]u8) !Str {
+        if (self.project.len == 0 or !std.ascii.isAlphanumeric(self.project[0])) {
+            return error.InvalidProject;
+        }
+        for (self.project) |ch| {
+            if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '-' and ch != '_') {
+                return error.InvalidProject;
+            }
+        }
+        if (!@import("../discovery.zig").valid(self.service)) return error.InvalidService;
+        if (self.hash.len != 64) return error.InvalidHash;
+        for (self.hash) |ch| if (!std.ascii.isHex(ch)) return error.InvalidHash;
+        return std.fmt.bufPrint(buffer, "{s}-{s}-1", .{ self.project, self.service });
+    }
+
+    pub fn jsonStringifyLabels(self: Owner, writer: *std.json.Stringify) !void {
+        try writer.write(.{
+            .@"com.docker.compose.project" = self.project,
+            .@"com.docker.compose.service" = self.service,
+            .@"com.docker.compose.config-hash" = self.hash,
+        });
+    }
+};
+
+pub const Container = struct {
+    id: Str,
+    name: Str,
+    state: enum { created, running, exited },
+    owner: ?Owner,
+    digest: ?Str,
+    private: bool,
+    published: bool,
+    bound: bool,
+};
+
+pub const Snapshot = struct {
+    containers: []const Container,
+    images: []const Image,
+    volumes: bool,
+    publish: bool,
+    export_path: ?Str,
+    writable: bool,
+};
+
+// Stored inline because a detached slot outlives its decoded create request.
+pub const Identity = struct {
+    project_len: u8 = 0,
+    service_len: u8 = 0,
+    bytes: [64]u8 = undefined,
+    hash: [64]u8 = undefined,
+
+    pub fn init(owner: Owner, name: Str) !Identity {
+        var id: Identity = .{};
+        const expected = try owner.name(&id.bytes);
+        if (!std.mem.eql(u8, expected, name)) return error.InvalidComposeName;
+        id.project_len = @intCast(owner.project.len);
+        id.service_len = @intCast(owner.service.len);
+        @memcpy(&id.hash, owner.hash);
+        return id;
+    }
+
+    pub fn get(self: *const Identity) ?Owner {
+        if (self.project_len == 0) return null;
+        return .{
+            .project = self.bytes[0..self.project_len],
+            .service = self.bytes[self.project_len + 1 ..][0..self.service_len],
+            .hash = &self.hash,
+        };
+    }
+
+    pub fn jsonStringify(self: Identity, writer: *std.json.Stringify) !void {
+        if (self.get()) |owner| return owner.jsonStringifyLabels(writer);
+        try writer.beginObject();
+        try writer.endObject();
+    }
+};
+
+test "Docker decodes empty container labels as a string map" {
+    var bytes: [8]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try std.json.Stringify.value(Identity{}, .{}, &writer);
+    try std.testing.expectEqualStrings("{}", writer.buffered());
+}

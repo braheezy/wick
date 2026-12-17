@@ -36,7 +36,15 @@ pub const Defaults = struct {
     User: Str = "",
 };
 
+pub const Overrides = struct {
+    cmd: []const Str,
+    env: []const Str = &.{},
+    entrypoint: ?[]const Str = null,
+    clear_cmd: bool = false,
+};
+
 pub const Builder = struct {
+    overrides: Overrides = .{ .cmd = &.{} },
     base: ?Base = null,
     archive_only: bool = false,
     service_name: Str = "",
@@ -44,7 +52,6 @@ pub const Builder = struct {
     limits: Limits = .{},
     io: Io,
     file: Io.File,
-    cmd: []const Str,
     volume: ?@import("mount.zig").Named = null,
     remaining: usize = 64 * 1024 * 1024,
 
@@ -56,9 +63,16 @@ pub const Builder = struct {
     }
 
     pub fn start(self: *Builder, defaults: Defaults, layers: usize) !void {
-        const entry = defaults.Entrypoint orelse &.{};
-        const args = if (self.cmd.len > 0) self.cmd else defaults.Cmd orelse &.{};
-        const env = defaults.Env orelse &.{};
+        const override = self.overrides;
+        const entry = override.entrypoint orelse defaults.Entrypoint orelse &.{};
+        const args = if (override.clear_cmd or override.entrypoint != null or override.cmd.len > 0)
+            override.cmd
+        else
+            defaults.Cmd orelse &.{};
+        var env_storage: [64]Str = undefined;
+        const env = try mergeEnv(&env_storage, defaults.Env orelse &.{}, override.env);
+        for (entry) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
+        for (args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
         if (defaults.User.len != 0) return error.UnsupportedUser;
         var argv: [32]Str = undefined;
         const count = entry.len + args.len;
@@ -117,4 +131,27 @@ fn inflateLayer(compressed: Str, buffer: []u8) !Str {
     if (stream.avail_out == 0) return error.LayerTooLarge;
     if (result != z.Z_STREAM_END or stream.avail_in != 0) return error.InvalidGzip;
     return buffer[0 .. buffer.len - stream.avail_out];
+}
+
+pub fn mergeEnv(buffer: *[64]Str, base: []const Str, overrides: []const Str) ![]const Str {
+    if (base.len > buffer.len or overrides.len > buffer.len) return error.InvalidEnvironment;
+    var count = base.len;
+    @memcpy(buffer[0..count], base);
+    for (overrides) |entry| {
+        const key = std.mem.sliceTo(entry, '=');
+        if (key.len == 0 or key.len == entry.len or std.mem.findScalar(u8, entry, 0) != null) {
+            return error.InvalidEnvironment;
+        }
+        for (buffer[0..count]) |*existing| {
+            if (std.mem.eql(u8, std.mem.sliceTo(existing.*, '='), key)) {
+                existing.* = entry;
+                break;
+            }
+        } else {
+            if (count == buffer.len) return error.InvalidEnvironment;
+            buffer[count] = entry;
+            count += 1;
+        }
+    }
+    return buffer[0..count];
 }

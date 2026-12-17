@@ -502,6 +502,20 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_tree });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = guest_tree });
     const signed_linux = signProbe(b, linux_probe);
+    const stack = b.step("wick-compose-stack", "Exercise native Compose on a disposable pair VM");
+    if (wick and nat and volumes and tree and root != null and !replay) {
+        const test_stack = b.addSystemCommand(&.{ "python3", "-B" });
+        test_stack.addFileArg(b.path("wick/compose/stack.py"));
+        test_stack.addFileArg(signed_linux);
+        test_stack.addArtifactArg(client);
+        test_stack.addArg(root.?);
+        test_stack.addPassthruArgs();
+        test_stack.stdio = .inherit;
+        stack.dependOn(&test_stack.step);
+    } else {
+        const msg = "Use -Dwick=true -Dwick-nat=true -Dwick-volumes=true -Dtree=true -Dfs-root=...";
+        stack.dependOn(&b.addFail(msg).step);
+    }
     const run_linux = signedRun(b, signed_linux);
     if (wick or watch) run_linux.stdio = .inherit;
     if (root) |path| run_linux.addArg(path);

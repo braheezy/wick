@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 const services_max = 128;
 const Options = struct {
     fallback: Str,
+    directory: Str = "/",
     override: ?Str = null,
     diagnostic: ?*Diagnostic = null,
 };
@@ -31,7 +32,7 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
         const field = std.meta.stringToEnum(fields.Project, key) orelse
             return error.UnknownProjectField;
         switch (field) {
-            .services, .name => {},
+            .services, .name, .volumes => {},
             .version => if (project.get(key).? != .string) return error.InvalidVersion,
             else => return error.UnsupportedProjectField,
         }
@@ -63,7 +64,8 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
         diagnostic.* = .{};
         if (service.object.contains("networks")) network = true;
     }
-    try checkDependencies(services.object);
+    _ = try order(services.object);
+    try @import("resources.zig").normalize(arena, &project, options.directory);
     if (network) {
         var config: Map = .empty;
         const id = try std.fmt.allocPrint(arena, "{s}_default", .{name});
@@ -105,6 +107,11 @@ fn normalizeService(arena: Allocator, service: *Map, diagnostic: *Diagnostic) !v
             .network_mode => {
                 if (!std.mem.eql(u8, try string(v.*), "none")) return error.UnsupportedNetworkMode;
             },
+            .working_dir => {
+                if (!std.fs.path.isAbsolute(try string(v.*))) return error.InvalidWorkingDirectory;
+            },
+            .ports => try @import("resources.zig").ports(arena, v.*),
+            .volumes => {},
             .depends_on => v.* = try dependencies(arena, v.*),
             .environment => v.* = try environment(arena, v.*),
             else => return error.UnsupportedServiceField,
@@ -168,7 +175,8 @@ fn dependencies(arena: Allocator, value: Value) !Value {
 }
 
 // Each successful pass resolves at least one service, even in reverse order.
-fn checkDependencies(services: Map) !void {
+pub fn order(services: Map) ![services_max]u8 {
+    var indices: [services_max]u8 = undefined;
     var ready: [services_max]bool = @splat(false);
     std.debug.assert(services.count() <= ready.len);
     var count: usize = 0;
@@ -184,10 +192,11 @@ fn checkDependencies(services: Map) !void {
                 }
                 if (blocked) continue;
             }
+            indices[count] = @intCast(i);
             ready[i] = true;
             count += 1;
         }
-        if (count == services.count()) return;
+        if (count == services.count()) return indices;
         if (before == count) return error.DependencyCycle;
     }
     unreachable;

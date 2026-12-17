@@ -34,6 +34,14 @@ pub const Ref = struct {
     name: Str,
     tag: Str,
 
+    pub fn parseName(name: Str) !Ref {
+        var parts = std.mem.splitScalar(u8, name, ':');
+        const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
+        if (parts.next() != null) return error.InvalidReference;
+        try ref.validate();
+        return ref;
+    }
+
     pub fn validate(self: Ref) !void {
         // Single-component Docker Hub official images only. Never accept a path.
         for ([_]Str{ self.name, self.tag }) |part| {
@@ -195,10 +203,7 @@ pub const Store = struct {
     };
 
     pub fn resolve(self: Store, name: Str) !Digest {
-        var parts = std.mem.splitScalar(u8, name, ':');
-        const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
-        if (parts.next() != null) return error.InvalidReference;
-        try ref.validate();
+        const ref = try Ref.parseName(name);
         var buf: [210]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, "ref-{s}@{s}", .{ ref.name, ref.tag });
         const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
@@ -256,7 +261,7 @@ pub const Store = struct {
             .permissions = .fromMode(0o400),
         });
         defer output.deinit(self.io);
-        var builder = launch.Builder{ .io = self.io, .file = output.file, .cmd = &.{}, .archive_only = true };
+        var builder = launch.Builder{ .io = self.io, .file = output.file, .archive_only = true };
         const start = Io.Clock.awake.now(self.io);
         try self.build(digest, &builder);
         if (cache.digest != null) try output.replace(self.io) else try output.link(self.io);
@@ -268,14 +273,14 @@ pub const Store = struct {
     }
 
     pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
-        return self.stageMounted(dir, name, cmd, null, .{}, "", "", false, null);
+        return self.stageMounted(dir, name, .{ .cmd = cmd }, null, .{}, "", "", false, null);
     }
 
     pub fn stageMounted(
         self: Store,
         dir: Io.Dir,
         name: Str,
-        cmd: []const Str,
+        process: launch.Overrides,
         volume: ?@import("mount.zig").Named,
         limits: launch.Limits,
         cwd: Str,
@@ -295,7 +300,7 @@ pub const Store = struct {
         var builder = launch.Builder{
             .io = self.io,
             .file = output.file,
-            .cmd = cmd,
+            .overrides = process,
             .base = if (prepared != null) .{ .manifest = &digest, .diff_ids = &.{}, .overlay = prepared.?.overlay } else null,
             .volume = volume,
             .limits = limits,
@@ -456,7 +461,7 @@ test "staging verifies the diff ID and never replaces an occupied launch slot" {
     try tmp.dir.deleteFile(t.io, launch.path);
     var output = try tmp.dir.createFileAtomic(t.io, launch.path, .{});
     defer output.deinit(t.io);
-    var builder = launch.Builder{ .io = t.io, .file = output.file, .cmd = cmd };
+    var builder = launch.Builder{ .io = t.io, .file = output.file, .overrides = .{ .cmd = cmd } };
     try t.expectError(error.DiffMismatch, builder.append(Sample.layer, Sample.expected));
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.path, &header));
 }
@@ -467,7 +472,7 @@ test "layer inflation enforces the exact output budget and validates the gzip tr
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(t.io, "archive", .{});
     defer file.close(t.io);
-    var builder = launch.Builder{ .io = t.io, .file = file, .cmd = &.{}, .remaining = 1023 };
+    var builder = launch.Builder{ .io = t.io, .file = file, .remaining = 1023 };
     const digest = "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
     try t.expectError(error.LayerTooLarge, builder.append(Sample.layer, digest));
     builder.remaining = 1024;
@@ -564,7 +569,17 @@ test "prepared layers are slot-local and failed replacements preserve a verified
     try store.publish(&hash(Sample.layer), Sample.layer);
     try store.prepare(tmp.dir, false, hash(other), &cache);
     try t.expect(!cache.matches(digest));
-    try t.expectError(error.UnpreparedImage, store.stageMounted(tmp.dir, "example", &.{"true"}, null, .{}, "", "", false, &cache));
+    try t.expectError(error.UnpreparedImage, store.stageMounted(
+        tmp.dir,
+        "example",
+        .{ .cmd = &.{"true"} },
+        null,
+        .{},
+        "",
+        "",
+        false,
+        &cache,
+    ));
     cache.clear(t.io, tmp.dir, false);
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archive, &header));
 }

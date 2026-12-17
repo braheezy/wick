@@ -1,0 +1,164 @@
+"""Run native Compose against an isolated Wick pair. Never use the ambient engine."""
+from pathlib import Path
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def exercise(wick, root, host, restart):
+    env = dict(PATH=os.environ["PATH"], HOME=str(root), DOCKER_HOST=host,
+               DOCKER_CONFIG=str(root / "config"))
+
+    def invoke(*args, fail=False):
+        p = subprocess.run(args, cwd=root, env=env, text=True, capture_output=True, timeout=60)
+        if (p.returncode != 0) != fail or p.returncode < 0:
+            raise RuntimeError(args, p.returncode, p.stdout, p.stderr)
+        return p.stdout
+
+    def compose(*args, **kwargs):
+        return invoke(wick, "compose", *args, **kwargs)
+
+    def inspect(service):
+        return json.loads(invoke("docker", "inspect", f"trial-{service}-1"))[0]
+
+    def fetch():
+        for _ in range(40):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+            try:
+                conn.request("GET", "/")
+                response = conn.getresponse()
+                if response.status == 200 and response.read(32) == b"kept\n":
+                    return
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                conn.close()
+            time.sleep(0.05)
+        raise RuntimeError("private backend did not respond")
+
+    config = root / "compose.yaml"
+    if restart:
+        port = int(json.loads(config.read_text())["services"]["web"]["ports"][0].split(":")[1])
+        assert compose("ps").count("running") == 0
+        assert compose("up", "-d") == "create db\nstart db\ncreate web\nstart web\n"
+        fetch()
+        assert compose("down") == "stop web\nremove web\nstop db\nremove db\n"
+        print("Verified volume and image reuse after VM restart")
+        return port
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        port = busy.getsockname()[1]
+        serve = ("while :; do { printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 5\\r\\n\\r\\n'; "
+                 "cat /data/value; } | nc -l -p 8080 >/dev/null; done")
+        web = dict(image="alpine", working_dir="/src", volumes=["./src:/src:ro"],
+                   ports=[f"127.0.0.1:{port}:8080"], depends_on=["db"],
+                   command=["sh", "-ec", "while :; do nc -l -p 8080 -e nc db 8080; done"])
+        db = dict(image="alpine", volumes=["data:/data"], entrypoint=["sh", "-ec"],
+                  environment={"VALUE": "kept"}, command=["printenv VALUE >/data/value; " + serve])
+        project = dict(name="trial", services=dict(web=web, db=db), volumes=dict(data={}))
+        config.write_text(json.dumps(project))
+        expected = "create db\nstart db\ncreate web\nstart web\n"
+        assert compose("plan") == "pull db\n" + expected
+        assert compose("--dry-run", "up", "-d") == "pull db\n" + expected
+        assert not invoke("docker", "ps", "-aq")
+        compose("up", "-d", fail=True)
+        assert not invoke("docker", "ps", "-aq"), "partial startup leaked containers"
+    assert compose("up", "-d") == expected
+    fetch()
+    before = {s: inspect(s) for s in ("web", "db")}
+    assert before["web"]["Config"]["Labels"]["com.docker.compose.service"] == "web"
+    assert compose("ps").count("running") == 2
+    assert compose("up", "-d") == "keep db\nkeep web\n"
+    assert all(inspect(s)["Id"] == v["Id"] for s, v in before.items())
+    assert compose("-p", "other", "down") == ""
+    for value in ("first", "second"):
+        (root / "src" / "edit").write_text(value)
+        assert invoke("docker", "exec", "trial-web-1", "cat", "/src/edit") == value
+    db["image"] = "alpine:wick-compose-missing-test-tag"
+    config.write_text(json.dumps(project))
+    assert compose("plan").startswith("pull db\nstop db\n")
+    compose("up", "-d", fail=True)
+    fetch()
+    db["image"] = "alpine"
+    web["volumes"] = ["./unauthorized:/src:ro"]
+    config.write_text(json.dumps(project))
+    compose("up", "-d", fail=True)
+    assert all(inspect(s)["Id"] == v["Id"] for s, v in before.items())
+    web["volumes"] = ["./src:/src:ro"]
+    db.update(command=[serve], volumes=["data:/data:ro"])
+    config.write_text(json.dumps(project))
+    changed = "stop db\nremove db\ncreate db\nstart db\nkeep web\n"
+    assert compose("plan") == changed
+    assert compose("up", "-d") == changed
+    assert inspect("web")["Id"] == before["web"]["Id"]
+    assert inspect("db")["Id"] != before["db"]["Id"]
+    fetch()
+    teardown = "stop web\nremove web\nstop db\nremove db\n"
+    assert compose("--dry-run", "down") == teardown
+    assert compose("down") == teardown
+    assert not compose("down")
+    assert invoke("docker", "volume", "ls", "-q") == "trial_data\n"
+    assert compose("up", "-d") == expected
+    fetch()
+    # Leave both services running through signal shutdown.
+    print("Verified rollback, plan, up, ps, edits, DNS, HTTP, replacement, volume reuse and down")
+    return port
+
+
+def main(probe, wick, staging, kernel, seed):
+    if not __debug__:
+        raise RuntimeError("stack checks require Python assertions")
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+        root = Path(tmp)
+        (root / "src").mkdir()
+        (root / "store").mkdir()
+        disk = root / "disposable.ext4"
+        shutil.copyfile(seed, disk)
+        for restart in (False, True):
+            with tempfile.TemporaryDirectory(dir=staging) as stage:
+                boot([probe, stage, kernel], root, disk, wick, restart)
+        print("Alpine", (root / "store" / "ref-alpine@latest").read_text().strip())
+
+
+def boot(command, root, disk, wick, restart):
+    args = [*command, "pair", f"volumes={disk}",
+            f"project-ro={root / 'src'}", f"store={root / 'store'}"]
+    log = root / "vm.log"
+    with log.open("w") as output, subprocess.Popen(
+        args, stdout=output, stderr=subprocess.STDOUT
+    ) as vm:
+        try:
+            for _ in range(200):
+                text = log.read_text(errors="replace")
+                if "DOCKER_HOST=" in text:
+                    host = text.split("DOCKER_HOST=")[1].splitlines()[0].strip()
+                    break
+                if vm.poll() is not None:
+                    raise RuntimeError("VM failed to start")
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("VM startup timeout")
+            port = exercise(str(Path(wick).resolve()), root, host, restart)
+            vm.terminate()
+            if vm.wait(timeout=15) or "VM resources released" not in log.read_text():
+                raise RuntimeError("shutdown failed")
+            with socket.socket() as listener:
+                listener.settimeout(1)
+                if listener.connect_ex(("127.0.0.1", port)) == 0:
+                    raise RuntimeError("listener survived shutdown")
+        except BaseException:
+            vm.kill()
+            vm.wait()
+            print(log.read_text(errors="replace")[-2400:], file=sys.stderr)
+            raise
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

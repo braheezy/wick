@@ -1,6 +1,7 @@
 # Native Compose in Wick
 
-`wick/compose/` belongs to the native Wick client. Configuration runs locally
+`wick/compose/` contains the native planner, executor and shared engine
+protocol. Configuration runs locally
 without a Docker plugin, engine socket, VM or image pull. Docker Compose is the
 reference implementation for differential tests.
 
@@ -29,7 +30,10 @@ or runtime support.
 
 Services require an image. Supported forms include list commands and entrypoints,
 literal environment mappings or KEY=VALUE lists, short dependencies, the implicit
-default network and `network_mode: none`. The parser treats non-null scalars as
+default network and `network_mode: none`. Wick also accepts absolute working
+directories, short TCP port mappings, local named volumes and short bind syntax.
+Relative sources resolve against the file directory. Only a preauthorized export
+can be mounted. The configuration command never grants access. The parser treats non-null scalars as
 text. Use quoted strings for values subject to YAML type conversion. The parser
 rejects interpolation, aliases, explicit tags, multiple documents and unsupported
 fields. It has no .env loading, parent directory search or automatic overrides.
@@ -49,8 +53,8 @@ Limits are 256 KiB, 8,192 parser events, 16 levels and 128 services.
    upgrade. It prints the installed version, compares complete parsed JSON,
    compares service and image lines as multisets, checks quiet output and
    requires both CLIs to reject negative cases. Add fixtures for each supported
-   syntax. The initial baseline was Docker Compose 5.8.1 with four projects
-   and five invalid inputs. Keep checking the same release when changing Wick
+   syntax. Docker Compose 5.8.1 matched five projects
+   and six invalid inputs. Keep checking the same release when changing Wick
    to distinguish regressions from reference changes.
 3. Periodically run `zig build wick-compose-drift` with network access. It
    resolves upstream HEAD, prints the immutable schema URL and digest and
@@ -60,16 +64,90 @@ Limits are 256 KiB, 8,192 parser events, 16 levels and 128 services.
    and revision references and rerun both suites. The check never writes
    source files. Schema comparison cannot detect behavior-only changes.
 
-## Next acceptance tests
+## Planning and execution
 
-- Normalize the pair probe's loopback port, project bind and named volume.
-  Compare relative path resolution, lists and long syntax with Docker.
-  Authorize host paths independently before starting any service.
-- Implement `wick compose up -d`, `ps` and `down` against Wick's private socket.
-  Validate the entire project against engine capabilities before mutation.
-  Track project and service ownership, reconcile repeated starts and unwind
-  newly created resources after partial failure. Stop in reverse dependency order.
-- Run the two-service project from [the roadmap](PLAN.md) on disposable
-  stores. Verify DNS, HTTP, live edits, restart, volume survival, shutdown
-  in flight and cleanup without touching unrelated projects. Record these
-  hardware results separately from config tests.
+Point `DOCKER_HOST` at the private socket printed by a Wick pair session.
+The existing [volume probe](VOLUMES.md) describes disk preparation. To
+start a session with a single authorized read-only source, use absolute paths
+and empty private stage and store directories.
+
+```sh
+zig build linux-smoke -Dwick=true -Dtree=true -Dwick-volumes=true \
+  -Dwick-nat=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  "$kernel" pair "volumes=$work/working.ext4" "project-ro=$work/src" "store=$work/store"
+```
+
+In a second terminal with that socket and a Compose file, run the installed
+client. `plan` previews detached startup. Both dry runs consult the engine
+without pulling images or changing containers.
+
+```sh
+wick compose plan
+wick compose up -d
+wick compose ps
+wick compose --dry-run down
+wick compose down
+```
+
+[Docker's plan migration](https://github.com/docker/compose/issues/14081)
+separates plan production and execution.
+[Podman Compose's single-service update discussion](https://github.com/containers/podman-compose/issues/1177)
+shows a drawback of binding dependent containers to particular prerequisite
+IDs. Wick schedules startup in dependency order and teardown in reverse.
+The guest resolves a service by its DNS name even when its container changes.
+Short dependencies imply startup order only.
+
+1. `GET /wick/compose/v1` returns the pair's inventory, capabilities and,
+   with `?images=ref,ref`, local manifest digests. Only validated single-component
+   Docker Hub references are accepted. Slot metadata owns its strings.
+   Container names follow `project-service-1`. List and inspect expose project,
+   service and Wick's own configuration hash as Compose labels.
+2. The pure planner checks the whole project against the snapshot. It hashes
+   effective create settings with sorted environment entries. A running service
+   with equal settings and local digest is retained. Missing pulls are deduplicated
+   and run before any removal. Replacements reuse the freed slot. Wick retains
+   named volumes across `down` and leaves unlisted services alone.
+3. Execution uses Engine API v1.52 create, start, stop and delete. Full
+   container IDs scope mutations. On failure, stop and remove newly created
+   IDs in reverse order. A lost create response can leave an owned container
+   to reconcile on retry. A failed replacement after removal cannot restore
+   the prior container. There is no cross-client transaction or startup health
+   check. The snapshot can become stale during concurrent operations.
+
+The runtime supports two slots, one private network, one explicit 127.0.0.1 TCP
+publication, one export and one mount per service. A different project cannot
+join an occupied private network. Service names must be DNS labels, container
+names at most 64 bytes and resolved volume names at most 24 bytes. Use an
+explicit `127.0.0.1:HOST:TARGET` mapping. Wick refuses an unspecified host
+address at runtime. Only the selected local tag is compared. Remote tag
+updates require a separate pull. The pair worker can pause during registry
+requests. Managed container identity is session-local. Image and volume
+stores persist when the same paths are reused.
+
+## Hardware acceptance
+
+Use a disposable ext4 seed prepared as in [VOLUMES.md](VOLUMES.md).
+The test copies the seed, authorizes a fresh source directory and creates
+its own store. It requires Docker CLI, e2fsprogs for the seed, libslirp,
+a network connection for Alpine and the pinned ARM64 guest kernel.
+
+```sh
+zig build wick-compose-stack -Dwick=true -Dtree=true -Dwick-volumes=true \
+  -Dwick-nat=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  "$kernel" "$work/empty.ext4"
+```
+
+The fixture runs a loopback HTTP relay and a private backend. It exercises
+an occupied port during partial startup, repeated plans and starts, ownership
+isolation, environment and entrypoint overrides, service DNS, live source
+edits, denied mounts, a failed image pull with both slots full, selective
+replacement, reverse teardown and persistent data. The stock Docker CLI
+checks labels and IDs, reads edited files via exec and lists volumes.
+
+Verified on Apple Silicon with ReleaseSafe, the locked Linux 6.12.121 Image
+and Alpine ARM64 manifest
+`sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a`.
+After a signal shutdown with both services live, the listener closed.
+A second VM found no live containers, used the cached image, served the
+original data over HTTP and shut down cleanly. The fixture pulls the current
+Alpine tag on the first boot and reports its digest for subsequent comparisons.

@@ -15,6 +15,7 @@ const mounts = @import("mount.zig");
 const protocol = @import("protocol.zig");
 const publish = @import("publish.zig");
 pub const Nat = if (@hasDecl(c, "slirp_new")) @import("Nat.zig") else void;
+const compose = @import("compose/wire.zig");
 const Detached = @import("Detached.zig");
 const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
@@ -286,6 +287,60 @@ fn retains(self: *const Server, fd: i32) bool {
         self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
 }
 
+fn snapshot(self: *const Server, peer: *const Server, fd: i32, path: []const u8) !void {
+    var images: [compose.slots]compose.Image = undefined;
+    var digests: [compose.slots]@import("image.zig").Digest = undefined;
+    var image_count: usize = 0;
+    if (std.mem.startsWith(u8, path, compose.images_query)) {
+        const store = self.image_store orelse return error.MissingStore;
+        var names = std.mem.splitScalar(u8, path[compose.images_query.len..], ',');
+        while (names.next()) |name| {
+            if (image_count == compose.slots) return error.TooManyImages;
+            const i = image_count;
+            image_count += 1;
+            images[i] = .{ .name = name, .digest = null };
+            digests[i] = store.resolve(name) catch |err| {
+                if (err == error.FileNotFound) continue;
+                return err;
+            };
+            images[i].digest = &digests[i];
+        }
+    } else if (!std.mem.eql(u8, path, compose.route)) return error.InvalidQuery;
+    var containers: [compose.slots]compose.Container = undefined;
+    var count: usize = 0;
+    for ([_]*const Server{ self, peer }) |slot| {
+        if (slot.state == .empty) continue;
+        const d = &slot.detached;
+        containers[count] = .{
+            .id = &slot.identity,
+            .name = d.name[0..d.name_len],
+            .state = switch (slot.state) {
+                .empty => unreachable,
+                .created => .created,
+                .running => .running,
+                .exited => .exited,
+            },
+            .owner = d.identity.get(),
+            .digest = if (slot.prepared.digest) |*digest| digest else null,
+            .private = d.private,
+            .published = slot.binding != null,
+            .bound = d.project,
+        };
+        count += 1;
+    }
+    var buffer: [8192]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(compose.Snapshot{
+        .containers = containers[0..count],
+        .images = images[0..image_count],
+        .volumes = self.volumes,
+        .publish = self.nat != null,
+        .export_path = if (self.project) |project| project.path else null,
+        .writable = if (self.project) |project| project.writable else false,
+    }, .{}, &out);
+    try respond(fd, "200 OK", out.buffered());
+}
+
 pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const path = std.mem.sliceTo(request.path, '?');
     const post = std.mem.eql(u8, request.method, "POST");
@@ -294,6 +349,9 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         std.mem.eql(u8, path, "/containers/json"))
         return self.detached.list(self, fd, request.path);
     if (self.peer) |peer| {
+        if (std.mem.eql(u8, path, compose.route) and std.mem.eql(u8, request.method, "GET")) {
+            return self.snapshot(peer, fd, request.path);
+        }
         if (self.volume_store.op != .idle and !std.mem.eql(u8, path, "/_ping"))
             return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
         if (post and std.mem.eql(u8, request.path, "/wick/workspace/sync")) {
@@ -320,7 +378,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
                     return respond(fd, "409 Conflict", "{\"message\":\"container name in use\"}");
             }
         }
-        if (create or pull) {
+        // Pair image pulls update the shared store independently of slot
+        // occupancy. This lets a failed pull leave running services intact.
+        if (pull) return self.pullImage(fd, request.path);
+        if (create) {
             if (self.state != .empty) {
                 if (peer.state == .empty) return peer.handleSlot(fd, request, path, post);
                 return respond(fd, "409 Conflict", "{\"message\":\"both service slots occupied\"}");
@@ -358,6 +419,21 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
     try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
+fn pullImage(self: *Server, fd: i32, path: []const u8) !void {
+    const store = self.image_store orelse
+        return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
+    const ref = @import("pull.zig").fromQuery(path) catch
+        return respond(fd, "400 Bad Request", "{\"message\":\"Unsupported image reference\"}");
+    const digest = self.registry.download(store, ref) catch |err| {
+        std.log.warn("Wick pull failed: {s}", .{@errorName(err)});
+        return respond(fd, "502 Bad Gateway", "{\"message\":\"Image pull failed\"}");
+    };
+    var progress: [128]u8 = undefined;
+    const message = "{{\"status\":\"Digest: sha256:{s}\"}}\n";
+    const body = try std.fmt.bufPrint(&progress, message, .{&digest});
+    return respond(fd, "200 OK", body);
+}
+
 fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: bool) !void {
     if (self.serving() and post and std.mem.eql(u8, request.path, "/wick/shutdown")) {
         if (request.body.len != 0) return error.BadRequest;
@@ -372,19 +448,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
     if ((self.serving() or self.detached.enabled) and self.state != .empty and post and
         (std.mem.eql(u8, path, "/containers/create") or std.mem.eql(u8, path, "/images/create")))
         return respond(fd, "409 Conflict", "{\"message\":\"remove the current container first\"}");
-    if (post and std.mem.eql(u8, path, "/images/create")) {
-        const store = self.image_store orelse
-            return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
-        const ref = @import("pull.zig").fromQuery(request.path) catch
-            return respond(fd, "400 Bad Request", "{\"message\":\"Unsupported image reference\"}");
-        const digest = self.registry.download(store, ref) catch |err| {
-            std.log.warn("Wick pull failed: {s}", .{@errorName(err)});
-            return respond(fd, "502 Bad Gateway", "{\"message\":\"Image pull failed\"}");
-        };
-        var progress: [128]u8 = undefined;
-        const body = try std.fmt.bufPrint(&progress, "{{\"status\":\"Digest: sha256:{s}\"}}\n", .{&digest});
-        return respond(fd, "200 OK", body);
-    }
+    if (post and std.mem.eql(u8, path, "/images/create")) return self.pullImage(fd, request.path);
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
         if (self.staged) return error.StagingBusy;
         if (self.image_stage != null and self.atLimit()) return error.RunLimit;
@@ -397,6 +461,9 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             User: []const u8 = "",
             WorkingDir: []const u8 = "",
             Cmd: ?[]const []const u8 = null,
+            Env: ?[]const []const u8 = null,
+            Entrypoint: ?[]const []const u8 = null,
+            WickCompose: ?compose.Owner = null,
             HostConfig: @import("mount.zig").HostConfig,
             Volumes: ?std.json.Value = null,
         };
@@ -475,7 +542,24 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             try Detached.init(request.path, value.Image)
         else
             .{};
-        const service_name = if (private) detached.name[0..detached.name_len] else "";
+        const container_name = detached.name[0..detached.name_len];
+        if (value.WickCompose) |owner| {
+            if (self.slot == null or !image_run) return error.RequiresPair;
+            detached.identity = try compose.Identity.init(owner, container_name);
+        }
+        if (private) {
+            const sibling = self.primary orelse self.peer.?;
+            if (sibling.state != .empty and sibling.detached.private) {
+                const other = sibling.detached.identity.get();
+                const project = if (value.WickCompose) |o| o.project else "";
+                const existing = if (other) |o| o.project else "";
+                if (!std.mem.eql(u8, project, existing)) {
+                    return respond(fd, "409 Conflict", "{\"message\":\"network in use\"}");
+                }
+            }
+        }
+        const alias = if (value.WickCompose) |o| o.service else container_name;
+        const service_name = if (private) alias else "";
         if (private and !@import("discovery.zig").valid(service_name))
             return respond(fd, "400 Bad Request", "{\"message\":\"wick requires a DNS label as container name\"}");
         detached.private = private;
@@ -501,7 +585,22 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 }
                 try store.prepare(dir, self.slot == '2', digest, &self.prepared);
             }
-            store.stageMounted(dir, value.Image, args, named, limits, cwd, service_name, self.slot == '2', if (self.serving()) &self.prepared else null) catch |err| {
+            store.stageMounted(
+                dir,
+                value.Image,
+                .{
+                    .cmd = args,
+                    .env = value.Env orelse &.{},
+                    .entrypoint = value.Entrypoint,
+                    .clear_cmd = value.WickCompose != null and value.Cmd != null,
+                },
+                named,
+                limits,
+                cwd,
+                service_name,
+                self.slot == '2',
+                if (self.serving()) &self.prepared else null,
+            ) catch |err| {
                 if (err == error.FileNotFound)
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                 return err;

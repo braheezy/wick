@@ -1,20 +1,33 @@
 const std = @import("std");
 const c = @import("c");
+const plan = @import("plan.zig");
 const model = @import("model.zig");
 const Str = []const u8;
 const eq = std.mem.eql;
 
 pub const usage =
+    \\wick compose [-f FILE] [-p PROJECT] [--dry-run] plan | up -d | ps | down
     \\wick compose [-f FILE] [-p PROJECT] config [--format json | --services | --images | -q]
     \\
 ;
 
-pub fn config(arena: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io.Writer) !void {
+pub fn run(
+    arena: std.mem.Allocator,
+    args: []const [:0]const u8,
+    host: Str,
+    out: *std.Io.Writer,
+) !void {
     if (args.len == 1 and eq(u8, args[0], "--help")) return out.writeAll(usage);
     var file: ?[:0]const u8 = null;
     var project: ?Str = null;
     var i: usize = 0;
-    while (i < args.len and !eq(u8, args[i], "config")) : (i += 2) {
+    var dry = false;
+    while (i < args.len and std.mem.startsWith(u8, args[i], "-")) {
+        if (eq(u8, args[i], "--dry-run")) {
+            dry = true;
+            i += 1;
+            continue;
+        }
         if (i + 1 >= args.len) return error.Usage;
         const flag = args[i];
         if (eq(u8, flag, "-f") or eq(u8, flag, "--file")) {
@@ -23,12 +36,19 @@ pub fn config(arena: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io
         } else if (eq(u8, flag, "-p") or eq(u8, flag, "--project-name")) {
             project = args[i + 1];
         } else return error.Usage;
+        i += 2;
     }
     if (i == args.len) return error.Usage;
     const flags = args[i + 1 ..];
     const flag = if (flags.len == 0) "" else flags[0];
     const json = flags.len == 2 and eq(u8, flag, "--format") and eq(u8, flags[1], "json");
-    if (flags.len > 1 and !json) return error.Usage;
+    const command = std.meta.stringToEnum(plan.Command, args[i]);
+    if (command) |op| {
+        if (op == .up) {
+            if (flags.len != 1) return error.Usage;
+            if (!eq(u8, flag, "-d") and !eq(u8, flag, "--detach")) return error.Usage;
+        } else if (flags.len != 0) return error.Usage;
+    } else if (!eq(u8, args[i], "config") or (flags.len > 1 and !json)) return error.Usage;
 
     const path = file orelse try discover();
     const stdin = eq(u8, path, "-");
@@ -53,6 +73,7 @@ pub fn config(arena: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io
     var diagnostic: model.Diagnostic = .{};
     const result = model.normalize(arena, bytes[0..len], .{
         .fallback = fallback,
+        .directory = std.mem.span(absolute),
         .override = project,
         .diagnostic = &diagnostic,
     }) catch |err| {
@@ -60,6 +81,13 @@ pub fn config(arena: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io
         if (diagnostic.field) |key| std.debug.print("{f}: ", .{std.zig.fmtString(key)});
         return err;
     };
+    if (command) |op| {
+        return @import("execute.zig").run(arena, result.object, .{
+            .host = host,
+            .command = op,
+            .dry = dry or op == .plan,
+        }, out);
+    }
     if (json or flags.len == 0 or eq(u8, flag, "--format=json")) {
         try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
         try out.writeByte('\n');

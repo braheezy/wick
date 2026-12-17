@@ -9,6 +9,19 @@ import sys
 import tempfile
 
 CASES = {
+    "resources": """name: trial
+services:
+  web:
+    image: alpine
+    working_dir: /src
+    ports: ["127.0.0.1:18000:8080"]
+    volumes: ["./src:/src:ro"]
+  db:
+    image: alpine
+    volumes: ["data:/data"]
+volumes:
+  data:
+""",
     "pair": """name: Demo_Project
 services:
   web:
@@ -32,6 +45,7 @@ services:
 }
 
 INVALID = {
+    "undefined-volume": "services: {web: {image: alpine, volumes: ['missing:/data']}}",
     "cycle": "services: {a: {image: x, depends_on: [b]}, b: {image: x, depends_on: [a]}}",
     "missing": "services: {web: {image: alpine, depends_on: [db]}}",
     "typo": "services: {web: {imgae: alpine}}",

@@ -6,6 +6,7 @@ const Server = @import("server.zig");
 const protocol = @import("protocol.zig");
 
 enabled: bool = false,
+identity: @import("compose/wire.zig").Identity = .{},
 limits: @import("Limits.zig") = .{},
 volume: [@import("mount.zig").name_max]u8 = undefined,
 volume_len: usize = 0,
@@ -115,6 +116,7 @@ fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.Writ
         .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
         .Image = self.image[0..self.image_len],
         .Created = self.created_s,
+        .Labels = self.identity,
         .Ports = if (server.binding) |b| &[_]@import("publish.zig").ListPort{.{
             .PublicPort = b.host,
             .PrivatePort = b.guest,
@@ -156,6 +158,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{
             .Tty = false,
+            .Labels = self.identity,
             .Image = self.image[0..self.image_len],
             .User = @import("policy.zig").user,
         },

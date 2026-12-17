@@ -423,25 +423,7 @@ pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import(
     return execute(a, settings);
 }
 
-fn mergeEnv(buffer: *[64]Str, base: []const Str, overrides: []const Str) ![]const Str {
-    if (base.len > buffer.len or overrides.len > buffer.len) return error.InvalidEnvironment;
-    var count = base.len;
-    @memcpy(buffer[0..count], base);
-    for (overrides) |entry| {
-        const key = std.mem.sliceTo(entry, '=');
-        for (buffer[0..count]) |*existing| {
-            if (std.mem.eql(u8, std.mem.sliceTo(existing.*, '='), key)) {
-                existing.* = entry;
-                break;
-            }
-        } else {
-            if (count == buffer.len) return error.InvalidEnvironment;
-            buffer[count] = entry;
-            count += 1;
-        }
-    }
-    return buffer[0..count];
-}
+const mergeEnv = @import("launch.zig").mergeEnv;
 
 test "exec environment overrides exact keys and rejects excess variables" {
     var env: [64]Str = undefined;
