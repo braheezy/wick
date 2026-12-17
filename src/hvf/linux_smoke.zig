@@ -18,7 +18,9 @@ pub fn main(init: std.process.Init) !void {
         const staged = std.mem.startsWith(u8, option, "project-rw-staged=");
         trial.delay_read = std.mem.startsWith(u8, option, "project-rw-delay=");
         const writable = staged or trial.delay_read or std.mem.startsWith(u8, option, "project-rw=");
-        trial.place_reads = std.mem.startsWith(u8, option, "project-cache-vector=");
+        trial.auto_invalidate = std.mem.startsWith(u8, option, "project-cache-auto=");
+        trial.place_reads = trial.auto_invalidate or
+            std.mem.startsWith(u8, option, "project-cache-vector=");
         const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
         const replica = std.mem.startsWith(u8, option, "workspace-ro=");
         const sync = std.mem.startsWith(u8, option, "workspace-rw=");
@@ -531,6 +533,7 @@ const Trial = struct {
     pair: bool = false,
     project: ?[:0]const u8 = null,
     cache_probe: bool = false,
+    auto_invalidate: bool = false,
     place_reads: bool = false,
     delay_read: bool = false,
     project_writable: bool = false,
@@ -655,6 +658,7 @@ fn bootGuest(
     if (root) |dir| {
         devices.fs.backend = dir.backend();
         devices.fs.backend.?.place_reads = place;
+        devices.fs.backend.?.auto_invalidate = trial.auto_invalidate;
     }
     const scheduler = if (trial.policy == .scheduled)
         try std.heap.page_allocator.create(@import("wick").Scheduler)

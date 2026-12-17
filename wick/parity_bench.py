@@ -547,6 +547,70 @@ def bind_read(bench):
     return check_bind_visibility(bench, run) and fresh
 
 
+def check_cached_handles(bench):
+    """Order host changes after reads on four open, read-only descriptors."""
+    names = ("modified", "restored", "truncated", "renamed")
+    for name in names:
+        (bench.project / name).write_bytes(b"abcd")
+    script = """
+        cd /d
+        exec 3<modified 4<restored 5<truncated 6<renamed
+        byte() { dd bs=1 count=1 2>/dev/null; }
+        { byte <&3; byte <&4; byte <&5; byte <&6; } > /tmp/first
+        mv /tmp/first /tmp/ready
+        for i in $(seq 150); do
+            if test -e go; then
+                {
+                    byte <&3; echo .
+                    byte <&4; echo .
+                    byte <&5; echo .
+                    byte <&6; echo .
+                } > /tmp/next
+                cat modified restored truncated renamed >> /tmp/next
+                mv /tmp/next /tmp/result
+                sleep 60
+                exit 0
+            fi
+            sleep .02
+        done
+        exit 1
+    """
+
+    def receive(path):
+        return bench.cli("exec", bench.holder, "sh", "-ec",
+                         f"for i in $(seq 100); do if test -e {path}; then cat {path}; "
+                         "exit 0; fi; sleep .02; done; exit 1")
+
+    with bench.service(bench.holder, "--network", "none", "-v", f"{bench.project}:/d:ro",
+                       "alpine", "sh", "-ec", script):
+        if receive("/tmp/ready") != b"aaaa":
+            raise RuntimeError("held descriptor priming failed")
+        for name in names[:2]:
+            path = bench.project / name
+            stamp = path.stat()
+            with path.open("r+b") as stream:
+                stream.write(b"aXcd")
+            delta = 0 if name == "restored" else 2_000_000_000
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + delta))
+        (bench.project / "truncated").write_bytes(b"a")
+        swap = bench.project / "swap"
+        swap.write_bytes(b"next")
+        swap.replace(bench.project / "renamed")
+        (bench.project / "go").touch()
+        data = receive("/tmp/result")
+    parts = data.split(b".\n")
+    if len(parts) != 5:
+        raise RuntimeError(("unexpected probe output", data))
+    passed = True
+    expected_bytes = (b"X", b"X", b"", b"b", b"aXcdaXcdanext")
+    for name, actual, expected in zip((*names, "reopened"), parts, expected_bytes):
+        ok = actual == expected
+        bench.emit(name="storage.bind.held." + name, status="ok" if ok else "stale")
+        print("held", name, actual, ok, flush=True)
+        passed &= ok
+    return passed
+
+
 def check_bind_visibility(bench, run):
     # Keep a descriptor open across a host edit. The first byte primes the
     # same guest page as the next byte, even with readahead disabled.
@@ -611,7 +675,8 @@ def record_fill(bench, log):
 
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
-         cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False):
+         cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
+         auto_invalidate=False):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -631,6 +696,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 export = "project-rw-delay"
             elif staged:
                 export = "project-rw-staged"
+            elif auto_invalidate:
+                export = "project-cache-auto"
             elif place_reads:
                 export = "project-cache-vector"
             args.extend([f"volumes={root}/disk", f"{export}={project}"])
@@ -653,6 +720,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 bench.cache_probe = cache_probe
                 bench.prime = prime
                 result = runner(bench)
+                if auto_invalidate:
+                    result = check_cached_handles(bench) and result
                 for ref in store.glob("ref-*"):
                     print(ref.name, ref.read_text().strip(), flush=True)
                 vm.terminate()

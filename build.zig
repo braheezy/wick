@@ -860,16 +860,27 @@ fn addEmbedExample(
 
 // Keep Docker optional and send only the pinned build inputs to the builder.
 fn addKernel(b: *std.Build) void {
-    const step = b.step("kernel", "Build and verify the pinned ARM64 Linux Image with BuildKit");
     const rebuild = b.option(bool, "kernel-rebuild", "Recompile Linux from source") orelse false;
     const context = b.option([]const u8, "kernel-context", "Docker context for the Linux builder");
+    addKernelTarget(b, context, rebuild, false);
+    addKernelTarget(b, context, rebuild, true);
+}
+
+fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, ctime: bool) void {
+    const name = if (ctime) "kernel-ctime" else "kernel";
+    const step = b.step(name, if (ctime)
+        "Build the experimental change-time invalidation kernel"
+    else
+        "Build and verify the pinned ARM64 Linux Image with BuildKit");
     const inputs = b.addWriteFiles();
+    if (ctime) _ = inputs.addCopyFile(b.path("guest/kernel/ctime.sed"), "ctime.sed");
     for ([_][]const u8{ "Dockerfile", "packages.sha256", "wisp.config" }) |file| {
         _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
     }
     const compile = b.addSystemCommand(&.{"docker"});
-    if (context) |name| compile.addArgs(&.{ "--context", name });
+    if (context) |builder| compile.addArgs(&.{ "--context", builder });
     compile.addArgs(&.{ "buildx", "build", "--platform", "linux/arm64", "--quiet" });
+    if (ctime) compile.addArgs(&.{ "--target", "cache-test" });
     if (rebuild) {
         compile.has_side_effects = true;
         compile.addArgs(&.{ "--no-cache-filter", "build" });
@@ -880,10 +891,11 @@ fn addKernel(b: *std.Build) void {
 
     const verify = b.addSystemCommand(&.{ "/usr/bin/shasum", "-a", "256", "-c" });
     verify.setCwd(output);
-    verify.addFileArg2(b.path("guest/kernel/artifacts.sha256"), .{ .make_absolute = true });
+    const hashes = if (ctime) "guest/kernel/ctime.sha256" else "guest/kernel/artifacts.sha256";
+    verify.addFileArg2(b.path(hashes), .{ .make_absolute = true });
     verify.has_side_effects = true;
     for ([_][]const u8{ "Image", "config" }) |file| {
-        const install = b.addInstallFile(output.path(b, file), b.pathJoin(&.{ "kernel", file }));
+        const install = b.addInstallFile(output.path(b, file), b.pathJoin(&.{ name, file }));
         install.step.dependOn(&verify.step);
         step.dependOn(&install.step);
     }

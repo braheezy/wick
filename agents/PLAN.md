@@ -117,8 +117,12 @@ points to reply publication and time inside HVF between reads. The
 GiB with sendfile to /dev/null. [Direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
 now defaults on for eligible live project reads. The [guarded rerun](BENCHMARKS.md#guarded-live-reads)
 verified sibling inline exec progress under injected storage delay.
-Keep guest page caching experimental. Investigate host edit visibility
-on held descriptors before relying on warm guest pages. Measure contention
+The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
+caught restored-mtime edits with a separate ctime-aware kernel but
+revalidating on every read cost nearly half the warm throughput.
+Keep live binds direct. Evaluate guest-visible change generations with
+a conservative fallback for watch loss, racing fills and grant revocation.
+Measure contention
 between two filesystem clients and time spent waiting on the single worker.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.

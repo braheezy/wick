@@ -775,6 +775,61 @@ size. The second pass remains much slower than the third on both paths.
 Neither invokes the host filesystem again. These runs cannot distinguish
 guest memory behavior from host scheduling or page residency.
 
+## Held descriptor invalidation
+
+The read-only `--bind-auto` probe requests `FUSE_AUTO_INVAL_DATA` alongside
+asynchronous readahead and vectored placement. File attributes expire
+immediately. Linux 6.12.121 [fuse_cache_read_iter](https://github.com/gregkh/linux/blob/v6.12.121/fs/fuse/file.c)
+revalidates before buffered reads. [fuse_change_attributes_i](https://github.com/gregkh/linux/blob/v6.12.121/fs/fuse/inode.c)
+invalidates for a change in size or mtime. The separate [test kernel](KERNEL.md#change-time-experiment)
+also compares ctime. Both expose the host timestamps unchanged.
+
+Use the parity setup above. The stock command is a negative control.
+It reports `storage.bind.held.restored` as stale and exits unsuccessfully
+if the guest returns the old byte. Keep the raw files local.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image \
+  --bind-auto "$work/stock.jsonl" "$work/seed.ext4"
+for method in auto vector; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel-ctime/Image \
+    "--bind-$method" "$work/ctime-$method.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
+Fresh 2-vCPU, 8 GiB VMs, M3 Pro ReleaseSafe. Two empty launches
+precede the transfer. Warm MiB/s is the median of five 1 GiB reads
+with 1 MiB requests. The last three rows ran in order on the same
+experimental kernel build after stopping the kernel builder.
+
+| Kernel and policy | First MiB/s | Warm MiB/s | CPU s per 13 GiB | Restored mtime while open |
+| --- | ---: | ---: | ---: | --- |
+| Stock auto | 3342 | 11595 | 1.77 | stale |
+| Change time auto | 3413 | 11403 | 1.76 | fresh |
+| Change time vector | 3891 | 20848 | 1.03 | stable input only, untested |
+| Change time auto | 3510 | 11673 | 1.83 | fresh |
+
+A detached reader consumes the first byte from each of four files and
+signals readiness in guest-local storage. After the host edits the files
+and creates a marker, the reader consumes the next byte on each original
+descriptor. Ordinary overwrite, truncation to the current offset, old
+inode after atomic replacement and subsequent reopens passed on both
+kernels. Only the experimental kernel saw the same-size restored-mtime
+overwrite through the original descriptor.
+
+Both paths placed three GiB directly across the initial fill, refill
+and second file. Automatic validation cost roughly one GETATTR per MiB,
+with 15,497 total including the extra held-file test. The stable-input
+control recorded 95 without that test. The throughput gap is consistent
+with metadata round trips on cache hits. Avoid attributing the entire
+difference to host stat time alone.
+
+Keep this read-only and experimental. A ctime comparison cannot distinguish
+two changes with identical timestamp tuples. The test orders edits between
+reads and does not establish coherence during a fill, for mapped pages,
+or across grant revocation. Guest writes and concurrent bind clients
+need separate validation.
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

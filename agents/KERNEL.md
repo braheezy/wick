@@ -24,6 +24,18 @@ cache. It can reuse verified tools and the extracted source. Each build must
 match [both locked outputs](../guest/kernel/artifacts.sha256). Stopping Colima
 keeps its disk cache available for future builds.
 
+## Change time experiment
+
+`zig build kernel-ctime -Dkernel-context=colima-wisp-kernel` installs
+a separate image and config under `zig-out/kernel-ctime/`. The
+[BuildKit target](../guest/kernel/Dockerfile) checks the input and
+output hashes of the [Linux 6.12.121 edit](../guest/kernel/ctime.sed)
+and Zig verifies [both artifacts](../guest/kernel/ctime.sha256).
+The edit includes inode change time in the FUSE automatic invalidation
+decision for regular files without writeback caching. The stock target
+keeps its original locks and skips this stage. Use only for the
+[held descriptor probe](BENCHMARKS.md#held-descriptor-invalidation).
+
 ## Boot and test
 
 ```sh

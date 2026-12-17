@@ -24,6 +24,18 @@ RUN --network=none make -s KCONFIG_ALLCONFIG=/wisp.config allnoconfig && \
          END { exit failed }' .config /wisp.config
 ARG JOBS=6
 RUN --network=none make -s -j"$JOBS" Image
+# Experimental target only. Pin the input and result of the contextual
+# edit to Linux 6.12.121 fs/fuse/inode.c fuse_change_attributes_i.
+FROM build AS ctime
+COPY ctime.sed /ctime.sed
+RUN --network=none echo "b70989de9fee03586f7a8459a266d56856a2f87dc29d02559f543451a43e90d9  fs/fuse/inode.c" | sha256sum -c - && \
+    sed -i -f /ctime.sed fs/fuse/inode.c && \
+    echo "58f5704d7faa95edc04decc73c37c0902812eb037f7c0f71d6bf27c2f6f037ad  fs/fuse/inode.c" | sha256sum -c - && \
+    make -s -j"$JOBS" Image
+FROM scratch AS cache-test
+COPY --from=ctime /linux/arch/arm64/boot/Image /Image
+COPY --from=ctime /linux/.config /config
+
 FROM scratch
 COPY --from=build /linux/arch/arm64/boot/Image /Image
 COPY --from=build /linux/.config /config
