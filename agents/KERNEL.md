@@ -45,6 +45,10 @@ and `fs/fuse/fuse_i.h` before applying [the hooks](../guest/kernel/generation.se
 and [reader](../guest/kernel/generation.h). Zig checks the [separate locks](../guest/kernel/generation.sha256).
 Use only with the paired smoke host. See the [private ABI](NOTES.md#shared-read-validation)
 and [reproduction commands](BENCHMARKS.md#shared-read-validation).
+Use the updated host and image together for the [poll completion
+tests](BENCHMARKS.md#ordered-host-edits). Earlier generation images
+ignore the poll counter. The generation guest also rejects buffered
+mmap under automatic invalidation and routes splice through read_iter.
 The stock and change-time image hashes are unchanged.
 
 ## Boot and test

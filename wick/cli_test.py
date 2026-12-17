@@ -532,6 +532,9 @@ def run(probe, image, *options):
                                      runner=parity_bench.bind_delay)
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
                                  runner=parity_bench.bind_read, staged=True)
+    if program and len(options) == 4 and options[0] == "--bind-race":
+        import parity_bench
+        return parity_bench.race(probe, staging, program, image, *options[1:])
     if program and len(options) == 4 and options[0] == "--bind-copy":
         import parity_bench
         method = options[1]
@@ -543,10 +546,11 @@ def run(probe, image, *options):
                                  place_reads=method == "vector")
     if program and len(options) == 3 and options[0] in (
             "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto",
-            "--bind-generation", "--bind-delayed", "--bind-loss", "--bind-unbounded"):
+            "--bind-generation", "--bind-delayed", "--bind-loss", "--bind-unbounded",
+            "--bind-fence", "--bind-stalled"):
         import parity_bench
         policy = options[0].removeprefix("--bind-")
-        generation = policy if policy in ("generation", "delayed", "loss", "unbounded") else None
+        generation = policy if policy not in ("read", "cache", "primed", "vector", "auto") else None
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
                                  runner=parity_bench.bind_read, cache_probe=policy != "read",
                                  prime=policy not in ("read", "cache"),

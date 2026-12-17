@@ -23,6 +23,8 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.startsWith(u8, option, "project-cache-loss=")) trial.generations = .loss;
         if (std.mem.startsWith(u8, option, "project-cache-unbounded="))
             trial.generations = .unbounded;
+        if (std.mem.startsWith(u8, option, "project-cache-fence=")) trial.generations = .fence;
+        if (std.mem.startsWith(u8, option, "project-cache-stalled=")) trial.generations = .stalled;
         trial.auto_invalidate = trial.generations != null or
             std.mem.startsWith(u8, option, "project-cache-auto=");
         trial.place_reads = trial.auto_invalidate or

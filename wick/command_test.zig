@@ -6,6 +6,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
     if (std.mem.eql(u8, arg, "bind-prime")) return;
+    if (std.mem.eql(u8, arg, "bind-race")) return @import("bind_race.zig").run(io);
     if (std.mem.eql(u8, arg, "bind-read")) return transfer(io, false);
     if (std.mem.eql(u8, arg, "bind-sendfile")) return transfer(io, true);
     if (std.mem.eql(u8, arg, "verify-edit")) {

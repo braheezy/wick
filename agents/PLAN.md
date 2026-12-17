@@ -122,10 +122,13 @@ caught restored-mtime edits with a separate ctime-aware kernel but
 revalidating on every read cost nearly half the warm throughput.
 The [shared generation probe](BENCHMARKS.md#shared-read-validation)
 reached Kiri-class warm throughput on read-only inputs. Keep live binds
-direct. Measure sub-millisecond stale reads, racing fills, mmap and grant
-revocation before offering the bounded cache outside the benchmark.
-Measure contention
-between two filesystem clients and time spent waiting on the single worker.
+direct. [Ordered host edits](BENCHMARKS.md#ordered-host-edits) exposed
+stale bytes inside the 1 ms interval and on mapped pages. The poll
+completion check passed the stalled-watcher probe at higher CPU cost.
+Before expanding it, test racing fills and grant revocation, establish
+event ordering and measure contention between two filesystem clients.
+The experimental guest rejects buffered mmap. Explore demand-driven
+validation to reduce idle and active polling cost.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 

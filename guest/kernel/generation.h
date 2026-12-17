@@ -8,6 +8,7 @@ struct wisp_page {
 	u64 generation;
 	u64 lease;
 	u64 max_age_ns;
+	u64 completed_polls;
 };
 
 static const struct wisp_page *wisp_page;
@@ -24,6 +25,28 @@ static u64 wisp_lease(void)
 	return wisp_page ? smp_load_acquire(&wisp_page->lease) : 0;
 }
 
+// The first completion may belong to a poll already running at entry.
+// Wait for another completed poll or fall back to synchronous GETATTR.
+// Zero selects the original asynchronous control.
+static bool wisp_observed(u64 start)
+{
+	u64 entry = smp_load_acquire(&wisp_page->completed_polls);
+	unsigned int i;
+
+	if (!entry)
+		return true;
+	for (i = 0; i < 128; i++) {
+		u64 current_poll = smp_load_acquire(&wisp_page->completed_polls);
+
+		if (current_poll - entry >= 2)
+			return true;
+		if (ktime_get_ns() - start >= 3000)
+			break;
+		cpu_relax();
+	}
+	return false;
+}
+
 // An open file starts unvalidated. A racing change leaves the next
 // read on the normal attribute path. Do not replay a completed read.
 static ssize_t wisp_read(struct kiocb *iocb, struct iov_iter *to)
@@ -36,12 +59,13 @@ static ssize_t wisp_read(struct kiocb *iocb, struct iov_iter *to)
 
 	if (!(ff->wisp_lease & 1) || ff->wisp_lease != wisp_lease())
 		return -EACCES;
-	before = smp_load_acquire(&wisp_page->generation);
 	/* Age from the start of validation. A hit never renews the interval. */
 	now = ktime_get_ns();
 	limit = READ_ONCE(wisp_page->max_age_ns);
-	validate = !before || before != READ_ONCE(ff->wisp_generation) ||
-		   now - READ_ONCE(ff->wisp_checked_ns) >= limit;
+	validate = now - READ_ONCE(ff->wisp_checked_ns) >= limit ||
+		   !wisp_observed(now);
+	before = smp_load_acquire(&wisp_page->generation);
+	validate = validate || !before || before != READ_ONCE(ff->wisp_generation);
 	if (validate) {
 		int err = fuse_update_attributes(inode, iocb->ki_filp, STATX_SIZE);
 

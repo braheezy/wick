@@ -7,7 +7,7 @@ const c = std.c;
 const hvf = @import("hvf");
 const Word = std.atomic.Value(u64);
 
-pub const Mode = enum { normal, delayed, unbounded, loss };
+pub const Mode = enum { normal, delayed, unbounded, loss, fence, stalled };
 pub const tracked: u32 = 1 << 31;
 const page_bytes = 16384;
 const address = 0x30000000;
@@ -15,19 +15,22 @@ pub const Page = extern struct {
     generation: Word = .init(1),
     lease: Word = .init(0),
     max_age_ns: u64 = std.time.ns_per_ms,
-    padding: [page_bytes - 24]u8 = @splat(0),
+    completed_polls: Word = .init(0),
+    padding: [page_bytes - 32]u8 = @splat(0),
 };
 
 comptime {
     std.debug.assert(@sizeOf(Page) == page_bytes);
     std.debug.assert(@offsetOf(Page, "lease") == 8);
     std.debug.assert(@offsetOf(Page, "max_age_ns") == 16);
+    std.debug.assert(@offsetOf(Page, "completed_polls") == 24);
 }
 
 page: *align(page_bytes) Page,
 queue: c_int,
 mode: Mode = .normal,
 thread: ?std.Thread = null,
+requested: std.atomic.Value(bool) = .init(false),
 stopping: std.atomic.Value(bool) = .init(false),
 
 pub fn start(self: *Generation, io: std.Io, page: *align(page_bytes) Page, mode: Mode) !void {
@@ -38,6 +41,7 @@ pub fn start(self: *Generation, io: std.Io, page: *align(page_bytes) Page, mode:
     // where only the sticky zero should protect already-open handles.
     page.* = .{};
     if (mode == .unbounded or mode == .loss) page.max_age_ns = std.math.maxInt(u64);
+    if (mode == .fence or mode == .stalled) page.completed_polls = .init(1);
     self.* = .{ .queue = queue, .page = page, .mode = mode };
     self.thread = try std.Thread.spawn(.{}, listen, .{ self, io });
 }
@@ -54,14 +58,14 @@ pub fn stop(self: *Generation) void {
     self.thread.?.join();
     self.thread = null;
     if (c.close(self.queue) != 0) std.log.err("watch close failed", .{});
-    std.log.info("project generation={d} lease={d}", .{
-        self.page.generation.load(.acquire), self.page.lease.load(.acquire),
+    std.log.info("project generation={d} lease={d} polls={d}", .{
+        self.page.generation.load(.acquire), self.page.lease.load(.acquire), self.page.completed_polls.load(.acquire),
     });
 }
 
 pub fn watch(self: *Generation, fd: c_int) bool {
     if (self.page.generation.load(.acquire) == 0) return false;
-    @import("watch_fd.zig").watchFd(self.queue, fd, 0) catch {
+    @import("watch_fd.zig").watch64(self.queue, fd) catch {
         self.disable();
         return false;
     };
@@ -82,27 +86,56 @@ fn changed(self: *Generation) void {
         std.debug.assert(actual == 0);
 }
 
+// Each synchronous attribute check can request another bounded burst.
+// Idle readers cannot keep a core spinning. The guest falls back to
+// GETATTR if the listener is sleeping or the burst has ended.
+pub fn requestPolls(self: *Generation) void {
+    if (self.mode == .fence or self.mode == .stalled) self.requested.store(true, .release);
+}
+
 fn listen(self: *Generation, io: std.Io) void {
     // macOS 27.2 SDK sys/event.h. Closing the pinned descriptor removes
     // its watch. An open FUSE handle pins the descriptor through RELEASE.
-    var events: [128]c.Kevent = undefined;
-    const timeout = c.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
+    const fenced = self.mode == .fence or self.mode == .stalled;
+    const timeout = c.timespec{
+        .sec = 0,
+        .nsec = if (fenced) std.time.ns_per_ms else 20 * std.time.ns_per_ms,
+    };
+    var remaining: u16 = 0;
+    var events: [128]c.kevent64_s = undefined;
     while (!self.stopping.load(.acquire)) {
-        const n = c.kevent(self.queue, &events, 0, &events, events.len, &timeout);
+        if (fenced and self.requested.load(.acquire)) {
+            self.requested.store(false, .release);
+            remaining = 16384;
+        }
+        const immediate = remaining != 0;
+        const wait = if (immediate) null else &timeout;
+        remaining -|= 1;
+        const flags = c.KEVENT.FLAG{ .IMMEDIATE = immediate };
+        const n = c.kevent64(self.queue, &events, 0, &events, events.len, flags, wait);
         if (n < 0 or n == events.len) return self.disable();
-        if (n == 0) continue;
-        for (events[0..@intCast(n)]) |event| {
-            if (event.flags & (c.EV.ERROR | c.EV.EOF) != 0 or event.fflags & c.NOTE.REVOKE != 0)
-                return self.disable();
+        if (n != 0) {
+            for (events[0..@intCast(n)]) |event| {
+                if (event.flags & (c.EV.ERROR | c.EV.EOF) != 0) return self.disable();
+                if (event.fflags & c.NOTE.REVOKE != 0) return self.disable();
+            }
+            switch (self.mode) {
+                .normal, .fence => {},
+                .loss => return self.disable(),
+                .delayed, .unbounded, .stalled => {
+                    std.Io.sleep(io, .fromMilliseconds(250), .awake) catch return self.disable();
+                },
+            }
+            self.changed();
         }
-        switch (self.mode) {
-            .normal => {},
-            .loss => return self.disable(),
-            .delayed, .unbounded => {
-                std.Io.sleep(io, .fromMilliseconds(250), .awake) catch return self.disable();
-            },
+        // Publish only after processing every event from this poll. Never
+        // let the count wrap to the asynchronous control's sentinel.
+        if (fenced) {
+            const polls = &self.page.completed_polls;
+            const previous = polls.load(.monotonic);
+            if (previous == std.math.maxInt(u64)) return self.disable();
+            polls.store(previous + 1, .release);
         }
-        self.changed();
     }
 }
 
@@ -129,14 +162,30 @@ test "a watched file advances the shared generation and the worker joins" {
     defer file.close(t.io);
     var page: Page align(page_bytes) = .{};
     var state: Generation = undefined;
-    try state.start(t.io, &page, .normal);
-    defer state.stop();
-    try t.expect(state.watch(file.handle));
-    try file.writePositionalAll(t.io, "changed", 0);
-    for (0..100) |_| {
-        if (page.generation.load(.acquire) != 1) break;
-        try std.Io.sleep(t.io, .fromMilliseconds(5), .awake);
+    for ([_]Mode{ .normal, .fence, .loss }) |mode| {
+        try state.start(t.io, &page, mode);
+        defer state.stop();
+        try t.expect(state.watch(file.handle));
+        state.requestPolls();
+        try file.writePositionalAll(t.io, @tagName(mode), 0);
+        for (0..100) |_| {
+            if (page.generation.load(.acquire) != 1) break;
+            try std.Io.sleep(t.io, .fromMilliseconds(5), .awake);
+        }
+        if (mode == .loss) {
+            try t.expectEqual(0, page.generation.load(.acquire));
+            try t.expect(!state.watch(file.handle));
+            continue;
+        }
+        try t.expect(page.generation.load(.acquire) > 1);
+        try t.expectEqual(std.time.ns_per_ms, page.max_age_ns);
+        if (mode == .fence) {
+            const first = page.completed_polls.load(.acquire);
+            try t.expect(first != 0);
+            for (0..100) |_| {
+                if (page.completed_polls.load(.acquire) >= first + 2) break;
+                try std.Io.sleep(t.io, .fromMilliseconds(5), .awake);
+            } else return error.MissingPollCompletion;
+        } else try t.expectEqual(0, page.completed_polls.load(.acquire));
     }
-    try t.expect(page.generation.load(.acquire) > 1);
-    try t.expectEqual(std.time.ns_per_ms, page.max_age_ns);
 }

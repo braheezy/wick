@@ -603,9 +603,9 @@ It changes no live mount defaults.
 
 - The smoke process maps a zero-padded 16 KiB page read-only at IPA
   `0x30000000` before VM entry, below RAM and outside all queue ranges.
-  Linux maps the first 4 KiB as cacheable. Three aligned little-endian
-  u64 values at offsets 0, 8 and 16 hold the export generation, grant
-  number and maximum validation age in ns. Only the host writes this page.
+  Linux maps the first 4 KiB as cacheable. Four aligned little-endian
+  u64 values at offsets 0, 8, 16 and 24 hold the export generation,
+  grant number, maximum validation age in ns and completed poll counter. Only the host writes this page.
   Its static lifetime covers VM destruction even after failed startup.
 - Wick increments the grant at start and exit. Odd grants are active.
   The private bit 31 of FUSE OPEN output marks a watched buffered file.
@@ -623,10 +623,25 @@ It changes no live mount defaults.
   interval. An event during a fill forces another check on the next
   read. No completed bytes are replayed.
 
-The 1 ms age limits reuse of validation results. It cannot guarantee
-instant visibility of arbitrary host writes. The prototype only covers
-buffered reads. Test racing fills, mmap, concurrent readers and revocation
-with work in flight before considering broader use.
+The [poll completion experiment](BENCHMARKS.md#ordered-host-edits)
+addresses a stale interval observed with the 1 ms policy. A zero poll
+counter selects the original asynchronous control. In fence mode the
+guest samples a nonzero counter on a potential cache hit and waits for
+two completions. The first poll may already have started. Only the
+listener publishes completions, after processing every event in the
+batch. Linux reads the generation after observing the count. On timeout
+(3 µs budget or 128 attempts) it requests attributes. The 1 ms expiry
+still applies. An open-file GETATTR requests a burst of up to 16,384
+immediate kevent64 calls. The listener waits up to 1 ms between bursts
+when inactive. No guest-writable control memory is required.
+
+In the generation guest, buffered files on auto-invalidation mounts
+refuse mmap with ENODEV and splice uses copy_splice_read to reach the
+validated reader. Existing mapped pages bypass read validation entirely.
+This restriction reduces compatibility. Check racing fills, concurrent
+readers, timestamp collisions and grant changes in flight before any
+broader use. Two completed polls cannot prove the kernel delivered every
+host write event. Keep ordinary live mounts direct.
 
 ## 12. Correctness and security
 

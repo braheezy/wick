@@ -364,6 +364,61 @@ def populate_bind(path, prefix=b"", block=None):
     path.chmod(0o644)
 
 
+def race(probe, staging, program, image, policy, output, seed):
+    import image_fixture
+    if policy not in ("direct", "auto", "generation", "delayed", "loss", "fence", "stalled"):
+        raise ValueError("unknown race policy")
+
+    def run(bench):
+        image_fixture.seed(bench.root / "store", program)
+        mount = f"{bench.project}:/d:ro"
+
+        def guest(op):
+            return bench.cli("run", "--rm", "--network", "none", "-v", mount, "wick-test", op)
+
+        guest("bind-prime")
+        with (bench.project / "data").open("w+b", buffering=0) as data, \
+                (bench.project / "splice").open("w+b", buffering=0) as splice, \
+                (bench.project / "mapped").open("w+b", buffering=0) as mapped, \
+                (bench.project / "marker").open("wb", buffering=0) as marker, \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            data.truncate(4096)
+            mapped.truncate(4096)
+            splice.truncate(4096)
+            reader = pool.submit(guest, "bind-race")
+            # The guest rejects a late start and checks its own sample count.
+            time.sleep(.15)
+            for version in range(1, 201):
+                for stream in (data, splice, mapped):
+                    if os.pwrite(stream.fileno(), bytes([version]), 0) != 1:
+                        raise RuntimeError("short host write")
+                marker.truncate(version)
+                time.sleep(.0007)
+            raw = bytes.fromhex(reader.result().decode("ascii"))
+        if len(raw) != 11:
+            raise RuntimeError("invalid race report")
+        seen, stale, old_splice, old_map, final, final_map, err = raw[:7]
+        wait = int.from_bytes(raw[7:], "big")
+        if err:
+            final_map = None
+        if not 150 <= seen <= 200:
+            raise RuntimeError(("insufficient marker observations", seen))
+        if err not in (0, 19):  # Linux ARM64 ENODEV
+            raise RuntimeError(("unexpected mmap error", err))
+        valid = stale == 0 and old_splice == 0 and final == 200 and err == 19
+        bench.emit(name="storage.bind.race", policy=policy, samples=seen,
+                   status="ok" if valid else "stale", stale=stale, max_retry_us=wait,
+                   final=final, splice_stale=old_splice, mapped_stale=old_map,
+                   mapped_final=final_map, mmap_errno=err)
+        print("race", policy, seen, stale, wait, old_splice, old_map, final, final_map, err, flush=True)
+        return valid
+
+    return wick(probe, staging, image, "serve", output, seed, runner=run,
+                cache_probe=policy != "direct", auto_invalidate=policy == "auto",
+                generation=policy if policy not in ("direct", "auto") else None,
+                race_probe=True)
+
+
 def bind_copy(bench, program, method):
     import image_fixture
     image_fixture.seed(bench.root / "store", program)
@@ -674,7 +729,7 @@ def record_fill(bench, log):
                resident_mib=resident, host=ready[2] == b"true", guest=ready[3] == b"true")
 
 
-def check_generation(log, mode):
+def check_generation(log, mode, race_probe):
     # Fail a nominally fast test if a mismatched kernel silently ran
     # normal automatic invalidation, or the watcher stopped reporting.
     log.seek(0, 2)
@@ -685,7 +740,11 @@ def check_generation(log, mode):
     epoch, lease = map(int, match.groups())
     if lease == 0 or lease % 2 or epoch == 1 or (epoch == 0) != (mode == "loss"):
         raise RuntimeError(("unexpected watcher or grant state", epoch, lease))
-    if mode == "generation":
+    if mode in ("fence", "stalled"):
+        polls = re.search(rb"polls=(\d+)", report)
+        if polls is None or int(polls[1]) <= 1:
+            raise RuntimeError("host poll fence inactive")
+    if mode in ("generation", "fence") and not race_probe:
         attrs = re.search(rb"visibility lookup=\d+ getattr=(\d+)", report)
         if attrs is None or int(attrs[1]) >= 4096:
             raise RuntimeError("generation fast path inactive")
@@ -693,7 +752,7 @@ def check_generation(log, mode):
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
-         auto_invalidate=False, generation=None):
+         auto_invalidate=False, generation=None, race_probe=False):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -738,12 +797,12 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 bench.log_fd = log.fileno()
                 bench.cache_probe = cache_probe
                 bench.prime = prime
-                if generation in ("loss", "delayed", "unbounded"):
+                if not race_probe and generation in ("loss", "delayed", "unbounded", "stalled"):
                     bench.cli("pull", "-q", "alpine", timeout=300)
                     result = True
                 else:
                     result = runner(bench)
-                if auto_invalidate:
+                if auto_invalidate and not race_probe:
                     result = check_cached_handles(bench) and result
                 for ref in store.glob("ref-*"):
                     print(ref.name, ref.read_text().strip(), flush=True)
@@ -751,7 +810,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 if vm.wait(timeout=20):
                     raise RuntimeError("Wick shutdown failed")
                 if generation:
-                    check_generation(log, generation)
+                    check_generation(log, generation, race_probe)
                 if result is False:
                     raise RuntimeError("bind visibility or access check failed")
                 if after_shutdown:

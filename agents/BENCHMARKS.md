@@ -882,6 +882,79 @@ parity_wick -Dwick-volumes=true -- "$image" --bind-unbounded \
 python3 -B wick/parity_bench.py kiri-held "$HOME/.kiri/run/docker.sock" "$work/kiri-held.jsonl"
 ```
 
+## Ordered host edits
+
+The [offline race probe](../wick/bind_race.zig) holds three 4 KiB files
+open. The host writes a monotonically increasing byte to each file and
+only then extends a separate marker to that version. It requests a
+700 µs sleep between versions. The guest repeatedly stats the marker
+and reads the data. A byte below the observed marker is stale. A newer
+byte is legal. Ordinary pread and sendfile to a pipe use separate inodes.
+The mapping probe reads an independent inode with MAP_SHARED. The guest
+rejects late starts and the harness requires at least 150 of 200 versions.
+The marker adds a metadata round trip. These samples cannot establish
+a worst-case delay or cover arbitrary host write patterns.
+
+Before the guest guard, the shared mapping returned the original byte
+on all 200 observations in each of three normal generation runs. It
+was still stale after a 10 ms wait. The experimental generation kernel
+now rejects buffered mmap under automatic invalidation with ENODEV.
+It routes splice reads through the validated reader. The ordinary direct
+control already refused MAP_SHARED.
+
+| Policy | Versions observed | Stale pread | Stale sendfile |
+| --- | ---: | ---: | ---: |
+| Direct | 200 | 0 | 0 |
+| Per-read GETATTR | 200 | 0 | 0 |
+| Async generation, 1 ms | 200 | 0 | 0 |
+| Async, notification delayed 250 ms | 200 | 177 | 98 |
+| Watch loss | 200 | 0 | 0 |
+| Poll completion, four runs | 800 | 0 | 0 |
+| Poll completion, 250 ms stall, three runs | 600 | 0 | 0 |
+
+The delayed async control failed as intended. Its longest measured
+retry interval after a stale read was 945 µs. This measures time from
+detection until the required version or newer became visible. Each
+validation mode still depends on host metadata and event semantics.
+A read lease request on an isolated local file returned EPERM on this
+host even outside the sandbox.
+
+### Polling cost
+
+M3 Pro, two CPUs, 8 GiB, ReleaseSafe, same generation kernel and primed
+read-only Alpine protocol as above. Each row is a fresh VM in execution
+order. Warm and tail are median and minimum of five reads in MiB/s.
+
+| Mode | First | Warm | Tail | GETATTR | CPU s per 13 GiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fence | 3763 | 19576 | 19359 | 1385 | 1.87 |
+| Auto | 3521 | 11562 | 11425 | 15497 | 1.84 |
+| Generation | 3575 | 19201 | 18862 | 1437 | 1.18 |
+| Fence | 3499 | 18407 | 14657 | 1589 | 2.17 |
+
+An initial zero-timeout kevent implementation returned to GETATTR on
+almost every read. A local empty-queue control took about 12 µs per
+call versus 0.14 µs for kevent64 with KEVENT_FLAG_IMMEDIATE. The latter
+enabled the guest to observe two polls inside its 3 µs budget. Each
+fence VM still completed roughly eight million polls. Keep this a CPU
+cost experiment. See [publication order](NOTES.md#shared-read-validation).
+
+Use fresh output names and the parity helper and seed above. The race
+probe uses a local fixture. The throughput probe pulls Alpine.
+
+```sh
+image=zig-out/kernel-generation/Image
+for mode in direct auto generation loss fence stalled; do
+  parity_wick -Dwick-volumes=true -- "$image" --bind-race "$mode" \
+    "$work/race-$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+parity_wick -Dwick-volumes=true -- "$image" --bind-fence \
+  "$work/fence.jsonl" "$work/seed.ext4"
+# Negative control. A stale observation produces a nonzero exit.
+parity_wick -Dwick-volumes=true -- "$image" --bind-race delayed \
+  "$work/race-delayed.jsonl" "$work/seed.ext4"
+```
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

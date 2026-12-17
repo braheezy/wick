@@ -592,6 +592,9 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             }
             if (!self.requireFd(node, reply)) return;
             var stat: c.Stat = undefined;
+            if (self.changes) |changes| {
+                if (!node.directory and node.opens != 0) changes.requestPolls();
+            }
             const started = self.begin();
             const result = c.fstat(node.fd, &stat);
             self.end(.getattr, started);
