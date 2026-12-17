@@ -24,6 +24,17 @@ RUN --network=none make -s KCONFIG_ALLCONFIG=/wisp.config allnoconfig && \
          END { exit failed }' .config /wisp.config
 ARG JOBS=6
 RUN --network=none make -s -j"$JOBS" Image
+# Independent experiment on the unmodified Linux 6.12.121 build.
+FROM build AS pipeline
+COPY pipeline.h pipeline.sed /linux/fs/fuse/
+RUN --network=none echo "b6c99d119928f33f67988a194d0d85de6892cafdc081cd9f3d843690e43100b3  fs/fuse/file.c" | sha256sum -c - && \
+    sed -i -f fs/fuse/pipeline.sed fs/fuse/file.c && \
+    echo "df4ff4f88c69df5790c5b4f5e4c0e13993570ad49918822da93950ef7b65206f  fs/fuse/file.c" | sha256sum -c - && \
+    make -s -j"$JOBS" Image
+FROM scratch AS pipeline-test
+COPY --from=pipeline /linux/arch/arm64/boot/Image /Image
+COPY --from=pipeline /linux/.config /config
+
 # Experimental target only. Pin the input and result of the contextual
 # edit to Linux 6.12.121 fs/fuse/inode.c fuse_change_attributes_i.
 FROM build AS ctime

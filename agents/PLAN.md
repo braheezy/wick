@@ -132,9 +132,11 @@ found that aligned direct reads already target application pages.
 Host service alone consumes about 66 of the 68 ms/GiB budget for
 15,000 MiB/s. The [smaller read sweep](BENCHMARKS.md#smaller-direct-reads-and-guest-concurrency)
 verified overlap with two threads in one process. Smaller direct
-placements regressed several sizes. Keep them opt-in. A transparent
-single-reader speedup still needs a way to overlap work within one
-requested range without speculative reads or stale guest data.
+placements regressed several sizes. Keep them opt-in. The [paired guest](BENCHMARKS.md#paired-direct-reads)
+overlapped page preparation and release within a blocking read.
+It showed no consistent win and cannot accelerate a syscall that fits
+one request. Retain stock Linux. Prioritize host transfer time over
+more guest scheduling changes for the 1 MiB workload.
 Require live edit visibility on every candidate.
 The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but

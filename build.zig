@@ -875,21 +875,29 @@ fn addKernel(b: *std.Build) void {
     for (std.enums.values(Kernel)) |kind| addKernelTarget(b, context, rebuild, kind);
 }
 
-const Kernel = enum { stock, ctime, generation };
+const Kernel = enum { stock, ctime, generation, pipeline };
 
 fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Kernel) void {
     const name = switch (kind) {
         .stock => "kernel",
         .ctime => "kernel-ctime",
         .generation => "kernel-generation",
+        .pipeline => "kernel-pipeline",
     };
     const step = b.step(name, switch (kind) {
         .stock => "Build and verify the pinned ARM64 Linux Image with BuildKit",
         .ctime => "Build the experimental change-time invalidation kernel",
         .generation => "Build the shared generation probe kernel",
+        .pipeline => "Build the paired direct read probe kernel",
     });
     const inputs = b.addWriteFiles();
-    if (kind != .stock) _ = inputs.addCopyFile(b.path("guest/kernel/ctime.sed"), "ctime.sed");
+    if (kind == .ctime or kind == .generation) {
+        _ = inputs.addCopyFile(b.path("guest/kernel/ctime.sed"), "ctime.sed");
+    }
+    if (kind == .pipeline) {
+        _ = inputs.addCopyFile(b.path("guest/kernel/pipeline.h"), "pipeline.h");
+        _ = inputs.addCopyFile(b.path("guest/kernel/pipeline.sed"), "pipeline.sed");
+    }
     if (kind == .generation) {
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.h"), "generation.h");
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.sed"), "generation.sed");
@@ -904,6 +912,7 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
         .stock => {},
         .ctime => compile.addArgs(&.{ "--target", "cache-test" }),
         .generation => compile.addArgs(&.{ "--target", "generation-test" }),
+        .pipeline => compile.addArgs(&.{ "--target", "pipeline-test" }),
     }
     if (rebuild) {
         compile.has_side_effects = true;
@@ -919,6 +928,7 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
         .stock => "guest/kernel/artifacts.sha256",
         .ctime => "guest/kernel/ctime.sha256",
         .generation => "guest/kernel/generation.sha256",
+        .pipeline => "guest/kernel/pipeline.sha256",
     };
     verify.addFileArg2(b.path(hashes), .{ .make_absolute = true });
     verify.has_side_effects = true;

@@ -53,6 +53,21 @@ The generation guest also rejects buffered
 mmap under automatic invalidation and routes splice through read_iter.
 The stock and change-time image hashes are unchanged.
 
+## Paired direct read experiment
+
+Run `zig build kernel-pipeline -Dkernel-context=colima-wisp-kernel`.
+This target starts from the stock Linux 6.12.121 build, verifies
+`fs/fuse/file.c` before and after [the edit](../guest/kernel/pipeline.sed),
+and includes [the paired reader](../guest/kernel/pipeline.h).
+Zig verifies the [separate artifact locks](../guest/kernel/pipeline.sha256)
+before installing `zig-out/kernel-pipeline/Image` and its config.
+The config hash matches stock. Stop the builder before measuring.
+See the [guest checks and timings](BENCHMARKS.md#paired-direct-reads).
+
+Use this kernel only for experiments. It waits for accepted background
+requests to complete even if interrupted. Kill latency under a stalled
+backend and forced disconnect during a pair remain unverified.
+
 ## Boot and test
 
 ```sh

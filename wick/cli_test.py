@@ -545,6 +545,9 @@ def run(probe, image, *options):
     if program and len(options) == 4 and options[0] == "--bind-race":
         import parity_bench
         return parity_bench.race(probe, staging, program, image, *options[1:])
+    if program and len(options) == 4 and options[0] == "--bind-pipeline":
+        import parity_bench
+        return parity_bench.pipeline(probe, staging, image, program, *options[1:])
     if program and len(options) == 4 and options[0] == "--bind-sizes":
         import parity_bench
         return parity_bench.sizes(probe, staging, image, program, *options[1:])

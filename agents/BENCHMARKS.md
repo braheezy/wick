@@ -626,6 +626,52 @@ parity_wick -Dwick-volumes=true -Dfs-wide=true -Dfs-deep=true \
   -- zig-out/kernel/Image --bind-flow small "$work/small.jsonl" "$work/seed.ext4"
 ```
 
+### Paired direct reads
+
+[Build the isolated guest](KERNEL.md#paired-direct-read-experiment).
+The [paired path](NOTES.md#paired-direct-reads) overlaps preparation
+and release of two sets of pages within one blocking read. Host I/O
+remains ordered. Each trial runs the same offline ARM64 program on
+two vCPUs and 8 GiB, ReleaseSafe host, tracing off. Use the parity
+helper above. Repeat with `-Dfs-wide=true -Dfs-deep=true` for the
+1 MiB ceiling. Use distinct output paths for each run.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image \
+  --bind-pipeline stock "$work/stock.jsonl" "$work/seed.ext4"
+parity_wick -Dwick-volumes=true -- zig-out/kernel-pipeline/Image \
+  --bind-pipeline paired "$work/paired.jsonl" "$work/seed.ext4"
+```
+
+Each cell gives the median ms/GiB of three passes in one process for
+each fresh VM. The timer covers blocking read calls only. A fourth
+pass verifies every byte against a deterministic 4 MiB pattern.
+The host checks the kernel's first successful pair marker against
+the negotiated chunk and requires 12,894,340,338 project bytes.
+Boundary cases verify both sides of EOF, file position, untouched
+suffixes, a protected second half and a fully inaccessible destination.
+The experiment did not inject a host I/O error in the second half.
+
+| FUSE ceiling / kernel | 1 MiB syscall | 2 MiB syscall | 4 MiB syscall |
+| --- | ---: | ---: | ---: |
+| 512 KiB stock | 147.38 / 150.42 | 147.76 / 151.67 | 150.95 / 161.01 |
+| 512 KiB paired | 144.71 / 157.03 | 143.77 / 151.88 | 149.66 / 167.13 |
+| 1 MiB stock | 113.08 / 111.52 / 117.18 | 115.46 / 112.04 / 112.18 | 134.41 / 121.96 / 108.51 |
+| 1 MiB paired | 113.30 / 113.66 / 112.87 | 113.16 / 112.50 / 108.18 | 118.15 / 115.72 / 110.54 |
+
+The 512 KiB order was paired/stock/stock/paired. The 1 MiB order
+was stock/paired/paired/stock/paired/stock. At the wider ceiling
+a 1 MiB syscall never enters the paired path. Larger requests showed
+no consistent improvement across run orders.
+
+With 512 KiB requests, separate `--bind-flow pages` runs included
+Docker startup and the usual 1 MiB Alpine dd loop. Stock warm medians
+were 6,094 and 6,074 MiB/s. Paired reached 5,861 and 5,961 MiB/s.
+Both kernels passed ordered edits with restored mtime, replacement,
+held and reopened handles, mapped edits and byte verification. On the
+paired kernel sibling exec finished in 56.06 ms during the injected
+750 ms stall (`--bind-delay`). Keep the stock image as the default.
+
 ### Peer parking and guest cache trials
 
 Same host, image and 8 GiB profiles as above. With `-Dtree-handoff=true`,

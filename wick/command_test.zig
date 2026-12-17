@@ -6,6 +6,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
     if (std.mem.eql(u8, arg, "bind-prime")) return;
+    if (std.mem.eql(u8, arg, "bind-pipeline")) {
+        return @import("bind_pipeline.zig").run(io, args.next() orelse return error.NoSize);
+    }
     if (std.mem.eql(u8, arg, "bind-sizes")) {
         const size = args.next() orelse return error.NoSize;
         const lanes = args.next() orelse return error.NoLanes;

@@ -628,6 +628,34 @@ worker only finishes the reply. The VM owner alone publishes it, handles
 InterruptACK, updates the GIC and resets the transport while parked.
 Keep all these writes behind the barrier. See the [delivery measurements](BENCHMARKS.md#live-guest-reads-and-interrupt-delivery).
 
+### Paired direct reads
+
+The [experimental kernel](KERNEL.md#paired-direct-read-experiment) changes
+only blocking direct reads into a linear user buffer on the pinned
+VirtioFS path. Linux 6.12.121 `fs/fuse/file.c:fuse_direct_io` has already
+prepared the first request. Require a full page-aligned chunk and at
+least one more complete chunk within the same syscall. Keep writes,
+vectored I/O, async callers, splice and short requests on their usual path.
+
+1. Submit the first read with `fs/fuse/dev.c:fuse_simple_background`.
+   While it runs, use a copy of the iterator to pin the next chunk with
+   `FOLL_NOFAULT` via `lib/iov_iter.c:iov_iter_extract_user_pages`.
+   Discard partial preparations. The next ordinary iteration can fault
+   pages in if the first result warrants another read.
+2. Only a full first reply permits the second submission. On EOF or
+   error, release unused pins without dirtying them. Never issue a
+   speculative filesystem read. This avoids writes beyond a returned
+   prefix even if a host file shrinks and grows again.
+3. While the second read runs, dirty and release the first destination.
+   Finish the second through the usual iterator accounting, preserving
+   the first result on a later error. The completion callback only
+   records status and signals the reader. Drain every accepted request
+   before the stack completion expires. At most two chunks are pinned
+   per caller and only one request per caller is in flight.
+
+This changes neither the wire format nor the host's authorization and
+placement rules. It gives no snapshot guarantee across racing host writes.
+
 ### Shared read validation
 
 The [read-only experiment](BENCHMARKS.md#shared-read-validation) pairs

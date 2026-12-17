@@ -438,6 +438,55 @@ def race(probe, staging, program, image, policy, output, seed):
                 race_probe=True)
 
 
+def pipeline(probe, staging, kernel, program, mode, output, seed):
+    import image_fixture
+    if mode not in ("stock", "paired"):
+        raise ValueError(mode)
+    mib = 1024**2
+
+    def run(bench):
+        image_fixture.seed(bench.root / "store", program)
+        block = hashlib.shake_256(b"pair").digest(4 * mib)
+        with (bench.project / "f").open("xb") as stream:
+            for _ in range(256):
+                stream.write(block)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        def command(arg):
+            return bench.cli("run", "--rm", "--network", "none", "-v",
+                             f"{bench.project}:/d:ro", "wick-test", "bind-pipeline", arg)
+
+        command("check")
+        for size in (1, 2, 4):
+            times = list(map(int, command(str(size)).split()))
+            if len(times) != 3 or min(times) <= 0:
+                raise RuntimeError("invalid pipeline timing")
+            print(mode, size, times, flush=True)
+            for index, us in enumerate(times):
+                bench.emit(name=f"bind.pipeline.{size}", status="ok", method=mode,
+                           sample=index, ns=us * 1000, unit="MiB/s", value=1024e6 / us)
+
+    def record(bench, log, result):
+        log.seek(0)
+        markers, totals, chunks = [], [], []
+        for line in log:
+            if match := re.search(rb"wisp: paired direct read (\d+)", line):
+                markers.append(int(match[1]))
+            if match := re.fullmatch(rb"info: project live_bytes=(\d+)\s*", line):
+                totals.append(int(match[1]))
+            if match := re.fullmatch(rb"info: placement calls=\d+ spans=\d+ chunk=(\d+)\s*", line):
+                chunks.append(int(match[1]))
+        # Three timed passes and a verified pass per size, plus boundary tests.
+        expected = 12 * 1024 * mib + 9 * mib + 2 * 633
+        if totals != [expected] or len(chunks) != 1 or markers != (chunks if mode == "paired" else []):
+            raise RuntimeError(("pipeline verification", totals, expected, chunks, markers))
+        bench.emit(name="bind.pipeline.check", status="ok", method=mode,
+                   chunk=chunks[0], live_bytes=expected, paired=bool(markers))
+
+    return wick(probe, staging, kernel, "serve", output, seed, runner=run, after_shutdown=record)
+
+
 def sizes(probe, staging, kernel, program, method, output, seed):
     import image_fixture
     if method not in ("normal", "staged", "pages"):
