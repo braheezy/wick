@@ -9,6 +9,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var arg_memory: [1024]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&arg_memory);
     const args = init.args.toSlice(fixed.allocator()) catch std.process.exit(125);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "compose")) {
+        composeConfig(args[2..]) catch |err| {
+            std.debug.print("wick compose: {s}\n", .{@errorName(err)});
+            if (err == error.Usage) std.debug.print("{s}", .{@import("compose/cli.zig").usage});
+            std.process.exit(1);
+        };
+        return;
+    }
     const host = init.environ.getPosix("DOCKER_HOST") orelse "";
     if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 6 or args.len > 38 or
         !std.mem.eql(u8, args[1], "run") or !std.mem.eql(u8, args[2], "--rm") or
@@ -22,6 +30,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.process.exit(125);
     };
     std.process.exit(code);
+}
+
+fn composeConfig(args: []const [:0]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var output: std.Io.Writer.Allocating = .init(arena.allocator());
+    try @import("compose/cli.zig").config(arena.allocator(), args, &output.writer);
+    try writeAll(1, output.written());
 }
 
 fn run(path: Str, image: Str, args: []const [:0]const u8) !u8 {
@@ -188,3 +204,7 @@ const Response = struct {
         return error.TruncatedResponse;
     }
 };
+
+test {
+    _ = @import("compose/model.zig");
+}

@@ -1,0 +1,83 @@
+const std = @import("std");
+const c = @import("c");
+const model = @import("model.zig");
+const Str = []const u8;
+const eq = std.mem.eql;
+
+pub const usage =
+    \\wick compose [-f FILE] [-p PROJECT] config [--format json | --services | --images | -q]
+    \\
+;
+
+pub fn config(arena: std.mem.Allocator, args: []const [:0]const u8, out: *std.Io.Writer) !void {
+    if (args.len == 1 and eq(u8, args[0], "--help")) return out.writeAll(usage);
+    var file: ?[:0]const u8 = null;
+    var project: ?Str = null;
+    var i: usize = 0;
+    while (i < args.len and !eq(u8, args[i], "config")) : (i += 2) {
+        if (i + 1 >= args.len) return error.Usage;
+        const flag = args[i];
+        if (eq(u8, flag, "-f") or eq(u8, flag, "--file")) {
+            if (file != null) return error.MultipleFiles;
+            file = args[i + 1];
+        } else if (eq(u8, flag, "-p") or eq(u8, flag, "--project-name")) {
+            project = args[i + 1];
+        } else return error.Usage;
+    }
+    if (i == args.len) return error.Usage;
+    const flags = args[i + 1 ..];
+    const flag = if (flags.len == 0) "" else flags[0];
+    const json = flags.len == 2 and eq(u8, flag, "--format") and eq(u8, flags[1], "json");
+    if (flags.len > 1 and !json) return error.Usage;
+
+    const path = file orelse try discover();
+    const stdin = eq(u8, path, "-");
+    const fd = if (stdin) 0 else c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) return error.OpenProject;
+    defer if (!stdin) {
+        _ = c.close(fd);
+    };
+    const bytes = try arena.alloc(u8, @import("parse.zig").bytes_max + 1);
+    var len: usize = 0;
+    while (len < bytes.len) {
+        const n = c.read(fd, bytes[len..].ptr, bytes.len - len);
+        if (n < 0) return error.ReadProject;
+        if (n == 0) break;
+        len += @intCast(n);
+    }
+    const dir = std.fs.path.dirname(path) orelse ".";
+    const absolute = c.realpath((try arena.dupeSentinel(u8, dir, 0)).ptr, null) orelse
+        return error.ProjectDirectory;
+    defer c.free(absolute);
+    const fallback = std.fs.path.basename(std.mem.span(absolute));
+    var diagnostic: model.Diagnostic = .{};
+    const result = model.normalize(arena, bytes[0..len], .{
+        .fallback = fallback,
+        .override = project,
+        .diagnostic = &diagnostic,
+    }) catch |err| {
+        if (diagnostic.service) |key| std.debug.print("services.{f}: ", .{std.zig.fmtString(key)});
+        if (diagnostic.field) |key| std.debug.print("{f}: ", .{std.zig.fmtString(key)});
+        return err;
+    };
+    if (json or flags.len == 0 or eq(u8, flag, "--format=json")) {
+        try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
+        try out.writeByte('\n');
+    } else if (eq(u8, flag, "--services") or eq(u8, flag, "--images")) {
+        const services = result.object.get("services").?.object;
+        for (services.keys(), services.values()) |key, service| {
+            const image = service.object.get("image").?.string;
+            try out.print("{s}\n", .{if (eq(u8, flag, "--images")) image else key});
+        }
+    } else if (!eq(u8, flag, "-q") and !eq(u8, flag, "--quiet")) return error.Usage;
+}
+
+fn discover() ![:0]const u8 {
+    const names = [_][:0]const u8{
+        "compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml",
+    };
+    for (names) |name| {
+        if (c.access(name.ptr, c.F_OK) == 0) return name;
+    }
+    return error.ProjectNotFound;
+}

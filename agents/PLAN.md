@@ -1,6 +1,6 @@
 # Wisp and Wick product roadmap
 
-**Storage A–E implemented.** [Transport measurements](WORKSPACES.md#workspace-transport) favor staging small batches with the manifest. Shared pages remain experimental. [Parallel scans and session readiness](WORKSPACES.md#parallel-scans-and-session-readiness) reduced command latency. Full host discovery still dominates large command barriers. The [recent-file probe](WORKSPACES.md#recent-file-latency) met the 1 ms median and 5 ms p95 targets at 4,608 files. First edits and the 100,000-file tree remain slow. Keep Compose deferred.
+**Storage A–E implemented.** [Transport measurements](WORKSPACES.md#workspace-transport) favor staging small batches with the manifest. Shared pages remain experimental. [Parallel scans and session readiness](WORKSPACES.md#parallel-scans-and-session-readiness) reduced command latency. Full host discovery still dominates large command barriers. The [recent-file probe](WORKSPACES.md#recent-file-latency) met the 1 ms median and 5 ms p95 targets at 4,608 files. First edits and the 100,000-file tree remain slow. Track [native Compose support](COMPOSE.md) in parallel.
 
 [Bidirectional workspaces](WORKSPACES.md#bidirectional-checkpoints) merge host and guest edits with both service slots stopped. Running watchers remain on [read-only follow](WORKSPACES.md#continuous-workspaces) or live binds.
 
@@ -92,7 +92,7 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 ## 5. Docker performance parity (in progress)
 
 Run the [full Docker matrix](BENCHMARKS.md#docker-performance-parity)
-before expanding Compose. All 17 workloads are represented. Nine ran on
+for performance comparisons. All 17 workloads are represented. Nine ran on
 both engines, seven lack Wick support and nginx failed during pull.
 The two-vCPU, 8 GiB profile verified warm pull revalidation and brought
 volume reads close to Kiri. The [attached lifecycle](BENCHMARKS.md#attached-lifecycle)
@@ -147,9 +147,9 @@ that optimizations preserve isolation, output, exit codes and durability.
 
 ## 6. Validate a developer stack and compare performance
 
-After the architecture review, run a pinned Compose project with two services, service discovery, a published port, a source mount and persistent data. Verify `docker compose up`, edits, restart and `docker compose down`. Track buildx separately when a selected workflow needs it.
+Run a pinned [Wick Compose](COMPOSE.md) project with two services, service discovery, a published port, a source mount and persistent data. Verify `wick compose up`, edits, restart and `wick compose down`. Use Docker Compose as the reference. Track buildx separately when a selected workflow needs it.
 
-**Concurrent lifecycles verified in the [pair probe](DETACHED.md#two-detached-services).** Both services have independent image roots, cgroups, execs, logs and exit codes. A live project bind remained available while the other service was replaced. The opt-in [wick network](NETWORK.md#private-pair-network) carried HTTP in both directions on the same port. DNS followed slot replacement and an isolated container could not connect. The [integrated pair check](VOLUMES.md#two-service-check) published a frontend on loopback and relayed HTTP to a private backend by name. The backend reopened its saved data read-only after replacement. Both slot orders worked. Shutdown released the listener and volume disk. The [first comparison](BENCHMARKS.md) covers warm lifecycle, exec, concurrent creation and small-file access. Compose remains deferred.
+**Concurrent lifecycles verified in the [pair probe](DETACHED.md#two-detached-services).** Both services have independent image roots, cgroups, execs, logs and exit codes. A live project bind remained available while the other service was replaced. The opt-in [wick network](NETWORK.md#private-pair-network) carried HTTP in both directions on the same port. DNS followed slot replacement and an isolated container could not connect. The [integrated pair check](VOLUMES.md#two-service-check) published a frontend on loopback and relayed HTTP to a private backend by name. The backend reopened its saved data read-only after replacement. Both slot orders worked. Shutdown released the listener and volume disk. The [first comparison](BENCHMARKS.md) covers warm lifecycle, exec, concurrent creation and small-file access.
 
 **Comparison method.** Use the [pinned kiri-bench revision](https://github.com/libracoder/kiri-bench/tree/a4e471cfe584f8aaaf5ba0166d7a00c21835a12a) and run one engine at a time on the same Mac. Follow [Kiri’s four-engine methodology](https://docs.runkiri.com/benchmarks/) with the same Docker CLI, warm images, two CPUs and 8 GB per engine where supported. Use three warmups, 30 latency samples and five I/O samples. Keep raw results and report CLI timings separately from direct Engine API timings. Measure cold boot to agent readiness and uncached pulls separately.
 

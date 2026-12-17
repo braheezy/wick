@@ -158,7 +158,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "c", .module = bindings }},
         }),
     });
-    b.step("wick-client", "Install the native Wick run client")
+    addCompose(b, client);
+    b.step("wick-client", "Install the native Wick client")
         .dependOn(&b.addInstallArtifact(client, .{}).step);
     check.dependOn(&client.step);
     const client_tests = b.addTest(.{ .root_module = client.root_module });
@@ -1002,4 +1003,46 @@ fn boardTree(
     const dtb = dtc.addOutputFileArg("embed.dtb");
     dtc.addFileArg(dts);
     return dtb;
+}
+
+fn addCompose(b: *std.Build, client: *std.Build.Step.Compile) void {
+    const generator = b.addExecutable(.{
+        .name = "compose-fields",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wick/compose/generate.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const generate = b.addRunArtifact(generator);
+    const fields = generate.captureStdOut(.{ .basename = "fields.zig" });
+    client.root_module.addImport("compose_fields", b.createModule(.{ .root_source_file = fields }));
+
+    const yaml = b.dependency("libyaml", .{});
+    const header = b.addTranslateC(.{
+        .root_source_file = yaml.path("include/yaml.h"),
+        .target = client.root_module.resolved_target.?,
+        .optimize = client.root_module.optimize.?,
+        .link_libc = true,
+    });
+    client.root_module.addImport("yaml", b.createModule(.{ .root_source_file = header.getOutput() }));
+    client.root_module.addIncludePath(yaml.path("include"));
+    client.root_module.addCSourceFiles(.{
+        .root = yaml.path("src"),
+        .files = &.{ "api.c", "reader.c", "scanner.c", "parser.c" },
+        .flags = &.{
+            "-DYAML_VERSION_STRING=\"0.2.5\"",
+            "-DYAML_VERSION_MAJOR=0",
+            "-DYAML_VERSION_MINOR=2",
+            "-DYAML_VERSION_PATCH=5",
+        },
+    });
+
+    const drift = b.addSystemCommand(&.{"python3"});
+    drift.addFileArg(b.path("wick/compose/drift.py"));
+    b.step("wick-compose-drift", "Check upstream Compose schema").dependOn(&drift.step);
+
+    const compare = b.addSystemCommand(&.{"python3"});
+    compare.addFileArg(b.path("wick/compose/compare.py"));
+    compare.addArtifactArg(client);
+    b.step("wick-compose-test", "Compare Wick config with Docker Compose").dependOn(&compare.step);
 }
