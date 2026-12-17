@@ -40,12 +40,16 @@ pub const Devices = struct {
     handoff: ?*FsWorker.Handoff = null,
     spin_limit: u12 = 0,
     lookup_bursts: bool = false,
+    // Caller must guard all peer transports with &vm.reserved and exclude
+    // raw RAM access while busy. Ordinary embedders retain the exit barrier.
+    guarded_placement: bool = false,
 };
 
 pub const Exit = union(enum) { progress, power_off, mmio: Access };
 
 allocator: std.mem.Allocator,
 ram: []u8,
+reserved: []const std.posix.iovec = &.{},
 entry: u64,
 dtb_address: u64,
 block: ?*BlockWorker = null,
@@ -147,6 +151,7 @@ fn setup(self: *Vm, io: std.Io, devices: Devices) !void {
             .wake_id = id,
             .spin_limit = devices.spin_limit,
             .lookup_bursts = devices.lookup_bursts,
+            .reservation = if (devices.guarded_placement) &self.reserved else null,
             .handoff = devices.handoff,
         };
         try worker.start();
@@ -360,9 +365,8 @@ pub fn next(self: *Vm) !Exit {
             trace.?.parks +|= 1;
         }
     }
-    // No MMIO handling, owner access to guest RAM, or early exit until
-    // both the guest and any write-only host transfer have stopped.
-    if (placing) worker.?.endPlacement();
+    // Only guarded peers can run independently of the in-flight write.
+    if (placing and worker.?.reservation == null) worker.?.endPlacement();
     for (others) |*cpu| if (cpu.failure) |err| return err;
     return self.dispatch(null, try primary);
 }

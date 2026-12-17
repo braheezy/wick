@@ -1,6 +1,6 @@
 // The vCPU owns both rings. The worker borrows staged input, reply and
 // backend between submitted and finished. Optional write-only payload
-// vectors are lent only inside Vm.next. Shutdown joins before VM teardown.
+// vectors stay reserved through completion. Shutdown joins before VM teardown.
 const Worker = @This();
 const std = @import("std");
 const fs = @import("fs.zig");
@@ -29,6 +29,7 @@ input: [fs.input_max]u8 = undefined,
 reply: fs.Reply = .{},
 vectors: [vector_max]std.posix.iovec = undefined,
 deferred: bool = false,
+reservation: ?*[]const std.posix.iovec = null,
 resetting: bool = false,
 length: usize = 0,
 capacity: usize = 0,
@@ -123,13 +124,16 @@ pub fn beginPlacement(self: *Worker) bool {
     if (!self.deferred) return false;
     std.debug.assert(self.busy and !self.finished.isSet());
     self.deferred = false;
+    if (self.reservation) |pages| {
+        std.debug.assert(pages.*.len == 0);
+        pages.* = self.reply.vectors;
+    }
     self.submitted.set(self.io);
     return true;
 }
 
 pub fn endPlacement(self: *Worker) void {
     self.finished.waitUncancelable(self.io);
-    self.reply.vectors = &.{};
 }
 
 fn drain(self: *Worker) !void {
@@ -204,7 +208,7 @@ fn submit(self: *Worker) !void {
 // backend still checks access, file identity, handle and offset.
 fn preparePlacement(self: *Worker, chain: []const split.Buffer) bool {
     const backend = self.device.backend orelse return false;
-    if (!backend.place_reads or !backend.buffered_reads) return false;
+    if (!backend.place_reads) return false;
     const prefix = @sizeOf(fs.Input);
     if (self.index != 1 or self.length != prefix + @sizeOf(fs.abi.fuse_read_in)) return false;
     const header = fs.decode(fs.Input, self.input[0..prefix]);
@@ -249,6 +253,8 @@ fn readVectors(chain: []const split.Buffer, vectors: []std.posix.iovec) ?usize {
 
 fn publish(self: *Worker) !void {
     std.debug.assert(self.finished.isSet());
+    if (self.reservation) |pages| pages.* = &.{};
+    self.reply.vectors = &.{};
     if (self.handoff) |trace| trace.publishing = std.Io.Clock.awake.now(self.io);
     const staged = if (self.reply.placed) fs.Reply.header_size else self.written;
     self.reply.placed = false;
@@ -401,12 +407,14 @@ test "placement snapshots descriptors, publishes only the header and drains befo
     var device = fs.Device.init(ram, 0);
     device.backend = .{
         .context = &device,
-        .buffered_reads = true,
+        .buffered_reads = false,
         .place_reads = true,
         .request = Hooks.request,
         .reset = Hooks.reset,
     };
     var worker = Worker{ .device = &device, .io = t.io, .wake = Hooks.wake, .wake_id = 0 };
+    var reserved: []const std.posix.iovec = &.{};
+    worker.reservation = &reserved;
     for (0..3) |pass| {
         @memset(ram, 0);
         const input = fs.Input{ .len = 80, .opcode = fs.abi.FUSE_READ, .unique = 77 };
@@ -449,12 +457,16 @@ test "placement snapshots descriptors, publishes only the header and drains befo
             try worker.write(.status, 0);
         } else {
             try t.expect(worker.beginPlacement());
+            try t.expectEqual(128, reserved.len);
             if (pass == 1) {
                 worker.endPlacement();
+                try t.expectEqual(128, reserved.len);
                 try worker.poll();
+                try t.expectEqual(0, reserved.len);
             }
         }
         try worker.shutdown();
+        try t.expectEqual(0, reserved.len);
         try t.expectEqual(1, ram[5122]);
         try t.expectEqual(fs.Reply.size_max, std.mem.readInt(u32, ram[5128..5132], .little));
         try t.expectEqual(77, ram[8328]);

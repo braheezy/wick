@@ -405,6 +405,46 @@ def record_copy(bench, log, result):
         print(method, phase, "ms", round(ns / 1e6, 3), flush=True)
 
 
+def bind_delay(bench):
+    """Hold the first eligible live read and require a sibling exec before release."""
+    bench.cli("pull", "-q", "alpine", timeout=300)
+    data = hashlib.shake_256(b"slow read").digest(2 * 1024 * 1024)
+    (bench.project / "f").write_bytes(data)
+
+    def markers():
+        return os.pread(bench.log_fd, 65536, 0)
+
+    name = bench.prefix + "reader"
+    with bench.service(name, "--network", "none", "-v", f"{bench.project}:/d",
+                       "alpine", "sh", "-ec",
+                       "sleep 1; dd if=/d/f of=/d/out bs=1M 2>/dev/null; sleep 60"), \
+            bench.service(bench.holder, "--network", "none", "alpine", "sleep", "60"):
+        for _ in range(2500):
+            if b"placement delay begin" in markers():
+                break
+            time.sleep(.002)
+        else:
+            raise TimeoutError("no delayed read")
+        start = now()
+        result = bench.cli("exec", bench.holder, "echo", "progress")
+        elapsed = now() - start
+        if result != b"progress\n" or b"placement delay end" in markers():
+            raise RuntimeError(("sibling stalled or returned bad output", elapsed, result))
+        for _ in range(2500):
+            out = bench.project / "out"
+            if out.exists() and out.stat().st_size == len(data):
+                break
+            time.sleep(.002)
+        # A command too long for inline delivery still uses the staged path.
+        if bench.cli("exec", bench.holder, "echo", "after delayed placement") != b"after delayed placement\n":
+            raise RuntimeError("staged exec failed after placement")
+    if b"placement delay end" not in markers() or (bench.project / "out").read_bytes() != data:
+        raise RuntimeError("delayed read or guest write failed")
+    bench.emit(name="storage.bind.concurrent_exec", status="ok", ns=elapsed,
+               value=elapsed / 1e6, unit="ms")
+    print("exec during 750 ms read delay, ms", elapsed / 1e6, flush=True)
+
+
 def bind_read(bench):
     """Isolate the matrix's warm bind read from guest writes and registry timing."""
     bench.cli("pull", "-q", "alpine", timeout=300)
@@ -571,8 +611,9 @@ def record_fill(bench, log):
 
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
-         cache_probe=False, prime=False, after_shutdown=None, place_reads=False):
-    if mode not in MATRIX or (mode == "serve") != bool(seed):
+         cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False):
+    delay = runner is bind_delay
+    if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
             tempfile.TemporaryDirectory(dir=staging) as stage, \
@@ -586,7 +627,11 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
             project.chmod(0o777)
             shutil.copyfile(seed, root / "disk")
             export = "project-cache-probe" if cache_probe else "project-rw"
-            if place_reads:
+            if delay:
+                export = "project-rw-delay"
+            elif staged:
+                export = "project-rw-staged"
+            elif place_reads:
                 export = "project-cache-vector"
             args.extend([f"volumes={root}/disk", f"{export}={project}"])
         args.append(f"store={store}")
@@ -604,6 +649,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                     raise TimeoutError("no socket")
                 bench = Bench(mode, path, root, stream)
                 bench.vm_pid = vm.pid
+                bench.log_fd = log.fileno()
                 bench.cache_probe = cache_probe
                 bench.prime = prime
                 result = runner(bench)

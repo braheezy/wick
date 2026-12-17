@@ -129,6 +129,8 @@ free_fds: FreeFds = .full,
 cursor: usize = 0,
 peak_fds: usize = 0,
 read_bytes: u64 = 0,
+placed_bytes: u64 = 0,
+placement_delay: ?std.Io = null,
 evictions: u64 = 0,
 reopens: u64 = 0,
 scans: [max_dirs]Scan = @splat(.{}),
@@ -156,7 +158,6 @@ const ReadCache = struct {
     kept: u64 = 0,
     fills: u64 = 0,
     changes: u64 = 0,
-    placed_bytes: u64 = 0,
 
     fn drain(self: *ReadCache) bool {
         var events: [max_fds]c.Kevent = undefined;
@@ -214,8 +215,8 @@ pub fn enableCacheProbe(self: *Export) !void {
 }
 
 pub fn reportVisibility(self: *const Export) void {
+    std.log.info("project placed_bytes={d}", .{self.placed_bytes});
     if (self.cache) |cache| {
-        std.log.info("project placed_bytes={d}", .{cache.placed_bytes});
         std.log.info("project cache fills={d} kept={d} changes={d} read_bytes={d}", .{
             cache.fills, cache.kept, cache.changes, self.read_bytes,
         });
@@ -646,9 +647,17 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                 }
             }
             const started = self.begin();
-            // macOS 27.2 SDK sys/uio.h preadv(2). Never expose live exports
-            // or image staging files to the vectored placement probe.
-            const vector = self.cache != null and reply.vectors.len != 0 and size == Reply.payload_max;
+            // macOS 27.2 SDK sys/uio.h preadv(2). Placement is independent
+            // of guest caching. Only authorized project reads can use it.
+            const vector = self != owner and reply.vectors.len != 0 and size == Reply.payload_max;
+            if (vector) {
+                if (self.placement_delay) |io| {
+                    self.placement_delay = null;
+                    std.log.info("placement delay begin", .{});
+                    std.Io.sleep(io, .fromMilliseconds(750), .awake) catch return reply.fail(.IO);
+                    std.log.info("placement delay end", .{});
+                }
+            }
             const n = if (vector)
                 c.preadv(node.fd, reply.vectors.ptr, @intCast(reply.vectors.len), @intCast(read.offset))
             else
@@ -657,7 +666,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (n < 0) return reply.fail(.IO);
             if (vector) {
                 reply.placed = true;
-                self.cache.?.placed_bytes +|= @intCast(n);
+                self.placed_bytes +|= @intCast(n);
             }
             self.read_bytes +|= @intCast(n);
             reply.len += @intCast(n);
@@ -2033,7 +2042,6 @@ test "project placement preserves vector order, short EOF and access checks" {
     var tree = Export{};
     try tree.adoptProject(try pin(path));
     root.project = &tree;
-    try tree.enableCacheProbe();
     tree.access.store(1, .release);
     const data = try t.allocator.alloc(u8, Reply.payload_max);
     defer t.allocator.free(data);
@@ -2067,6 +2075,7 @@ test "project placement preserves vector order, short EOF and access checks" {
             if (bytes[(i + half) % data.len] != expected) return error.WrongPayload;
         }
     }
+    try t.expectEqual(data.len * 2 - 7, tree.placed_bytes);
     tree.access.store(0, .release);
     input.offset = 0;
     reply.* = .{ .vectors = &vectors };

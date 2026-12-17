@@ -56,6 +56,9 @@ const QueueState = struct {
 /// ring updates with guest execution. Async backends must snapshot request data before
 /// resuming and publish results only when the guest is stopped.
 pub const Transport = struct {
+    // Owner-only snapshot shared by devices in a VM with vectored FS
+    // reads. Never inspect a ring or payload while a DMA write owns it.
+    reserved: ?*const []const std.posix.iovec = null,
     device_id: u32,
     vendor_id: u32,
     device_features: u24,
@@ -151,13 +154,31 @@ pub const Transport = struct {
         return null;
     }
 
+    pub fn checkAccess(transport: *const Transport, bytes: []const u8) !void {
+        const reserved = transport.reserved orelse return;
+        if (bytes.len == 0) return;
+        const start = @intFromPtr(bytes.ptr);
+        for (reserved.*) |v| {
+            const page = @intFromPtr(v.base);
+            if (start < page + v.len and page < start + bytes.len)
+                return error.PlacementConflict;
+        }
+    }
+
     pub fn take(transport: *Transport, index: u8, scratch: []split.Buffer) !?[]split.Buffer {
         const queue = transport.activeQueue(index) orelse return null;
-        return queue.take(scratch) catch |failure| {
+        try transport.checkAccess(queue.available);
+        try transport.checkAccess(queue.descriptors);
+        try transport.checkAccess(queue.used);
+        const chain = queue.take(scratch) catch |failure| {
             transport.status |= status_needs_reset;
             transport.interrupt_status |= interrupt_config_change;
             return failure;
-        };
+        } orelse return null;
+        if (transport.reserved == null or transport.reserved.?.len == 0) return chain;
+        errdefer queue.untake();
+        for (chain) |buffer| try transport.checkAccess(buffer.bytes);
+        return chain;
     }
 
     pub fn complete(transport: *Transport, options: struct {
@@ -165,6 +186,8 @@ pub const Transport = struct {
         written_bytes: u32,
     }) !void {
         const queue = transport.activeQueue(options.index) orelse return error.QueueInactive;
+        try transport.checkAccess(queue.available);
+        try transport.checkAccess(queue.used);
         try queue.complete(options.written_bytes);
         const flags = std.mem.readInt(u16, queue.available[0..2], .little);
         if (flags & available_no_interrupt == 0) {
@@ -338,4 +361,39 @@ test "modern MMIO refuses a queue whose rings overlap" {
     try std.testing.expectError(error.OverlappingQueueRegions, transport.write(.queue_ready, 1));
     try std.testing.expectEqual(@as(u32, 0), transport.read(.queue_ready));
     try std.testing.expect(transport.read(.status) & status_needs_reset != 0);
+}
+
+test "placement excludes peer rings and payloads and permits unrelated progress" {
+    const t = std.testing;
+    var ram: [128]u8 = @splat(0);
+    ram[0] = 96;
+    ram[8] = 8;
+    ram[12] = 2;
+    ram[34] = 1;
+    var peer = Transport.init(.{ .device_id = 2, .vendor_id = 1, .ram = &ram, .ram_base = 0 });
+    peer.status = 15;
+    peer.queues[0].active = try split.Queue.init(&ram, 0, .{
+        .size = 2,
+        .descriptors = 0,
+        .available = 32,
+        .used = 48,
+    });
+    var pages = [_]std.posix.iovec{.{ .base = ram[0..].ptr, .len = 2 }};
+    const reserved: []const std.posix.iovec = &pages;
+    peer.reserved = &reserved;
+    var scratch: [2]split.Buffer = undefined;
+    for ([_]usize{ 0, 32, 48, 95, 103 }) |offset| {
+        pages[0].base = ram[offset..].ptr;
+        try t.expectError(error.PlacementConflict, peer.take(0, &scratch));
+        try t.expectEqual(0, peer.queues[0].active.?.inFlight());
+    }
+    pages[0].base = ram[104..].ptr;
+    const chain = (try peer.take(0, &scratch)).?;
+    try t.expectEqual(8, chain[0].bytes.len);
+    pages[0].base = ram[50..].ptr;
+    try t.expectError(error.PlacementConflict, peer.complete(.{ .index = 0, .written_bytes = 8 }));
+    try t.expectEqual(0, ram[50]);
+    pages[0].base = ram[104..].ptr;
+    try peer.complete(.{ .index = 0, .written_bytes = 8 });
+    try t.expectEqual(1, ram[50]);
 }

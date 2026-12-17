@@ -563,11 +563,11 @@ Kiri reports a 112 ms median from VM creation to agent readiness. Reproduce the 
 
 ### Direct placement probe
 
-The [read-only benchmark](BENCHMARKS.md#direct-placement-into-guest-pages)
-opts into host writes directly to guest READ payload pages. It assumes
-stable contents while open. Live binds and ordinary device users keep
-staging. The request, response header and used-ring update always stay
-under owner control.
+Live read-only and writable project mounts use [direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
+for eligible reads. This changes only where the host writes the payload.
+Live handles keep their existing visibility rules. Guest page caching
+remains a separate read-only experiment. Image files, replicas, shared
+uploads, bulk grants and balloon configurations retain staging.
 
 1. While CPUs are parked, the owner validates the split chain, copies
    the request and snapshots up to 128 writable 4 KiB pages. Require
@@ -580,16 +580,20 @@ under owner control.
    snapshot. The guest can change its memory but cannot redirect the
    destination after validation. The worker never interprets payload
    bytes or rereads descriptors. Keep the mapping alive through join.
-3. The owner parks peers and waits for placement completion before
-   returning any exit, including failures. Only then can host device
-   processing resume. Publish the staged header and actual used length,
-   including short reads. Reset or shutdown before reentry drains via
-   staging. Shutdown after submission waits before releasing the queue.
+3. The VM owner reserves those pages until publication. In the guarded
+   harness, peer devices check ring and payload ranges before access.
+   A conflicting chain rolls back its take and fails the operation.
+   Block completions recheck saved destinations. No raw RAM access
+   is permitted during placement. Other embedders wait for the worker
+   before returning an exit.
+4. Publish the staged header and actual used length, including short
+   reads, with CPUs parked after completion. Reset or shutdown before
+   reentry drains via staging. Shutdown after submission waits before
+   releasing the queue and mapping.
 
-This replaces one payload copy with a fixed vector array per worker
-and one vectored host call. It adds no per-request allocation or extra
-worker thread. A slow host read can delay unrelated exits and shutdown.
-Measure that stall before expanding the probe to other workloads.
+The fixed vector array adds no per-request allocation or thread.
+A slow read still occupies the single filesystem worker. Other
+filesystem requests and shutdown can wait for it.
 
 ## 12. Correctness and security
 

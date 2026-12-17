@@ -138,6 +138,8 @@ fn publish(self: *Worker) !void {
             if (!buffer.writable) continue;
             // Failed reads only initialize the status byte.
             if (i == request.end - 1 or request.written > 1) {
+                // The FS worker may have reserved pages since submission.
+                try self.device.transport.checkAccess(self.guest[i].bytes);
                 @memcpy(self.guest[i].bytes, buffer.bytes);
             }
         }

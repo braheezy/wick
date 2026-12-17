@@ -307,7 +307,28 @@ fn mountRoot(io: Io, second: bool, settings: launch.Settings, file: Io.File, off
     try extract(io, file, offset, settings);
 }
 
-pub fn run(io: Io, nat: bool, second: bool, setup: ?i32) !noreturn {
+// Linux v6.12 mmap(2), MAP_SHARED | MAP_ANONYMOUS. The launch child
+// copies its bounded record before execve closes the readiness channel.
+// Only the supervisor and trusted fork children retain the mapping.
+pub const LaunchRecord = struct {
+    len: usize,
+    bytes: [launch.settings_max]u8,
+
+    pub fn create() !*LaunchRecord {
+        const raw = linux.mmap(null, @sizeOf(LaunchRecord), .{ .READ = true, .WRITE = true }, .{
+            .TYPE = .SHARED,
+            .ANONYMOUS = true,
+        }, -1, 0);
+        if (linux.errno(raw) != .SUCCESS or raw == 0) return error.LaunchMapping;
+        return @ptrFromInt(raw);
+    }
+
+    pub fn destroy(self: *LaunchRecord) void {
+        if (linux.munmap(@ptrCast(self), @sizeOf(LaunchRecord)) != 0) std.process.exit(53);
+    }
+};
+
+pub fn run(io: Io, nat: bool, second: bool, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, if (second) "/image/src/" ++ launch.second_path else "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
     if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
@@ -318,6 +339,10 @@ pub fn run(io: Io, nat: bool, second: bool, setup: ?i32) !noreturn {
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const a = fixed.allocator();
     const settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
+    if (saved) |slot| {
+        @memcpy(slot.bytes[0..data.len], data);
+        slot.len = data.len;
+    }
     if (settings.layers > 32) return error.TooManyLayers;
     const group = try @import("cgroup.zig").prepare(settings.limits, second);
     const tree = if (settings.volume) |volume|
@@ -362,17 +387,17 @@ test "reject traversal and whiteouts targeting parent directories" {
 
 // Read only the original image settings. The exec child shares the live
 // tmpfs mount and must never extract layers or change its parent's root.
-pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import("protocol.zig").InlineExec, second: bool) !noreturn {
+pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import("protocol.zig").InlineExec, saved: *const LaunchRecord) !noreturn {
     const protocol = @import("protocol.zig");
-    const dir = try Io.Dir.cwd().openDir(io, "/image/src", .{});
-    const file = try dir.openFile(io, if (second) launch.second_path else launch.path, .{ .follow_symlinks = false });
-    var offset: u64 = launch.magic.len;
-    const data = try record(io, file, &offset, launch.settings_max);
-    file.close(io);
+    if (saved.len == 0 or saved.len > saved.bytes.len) return error.InvalidLength;
+    const data = saved.bytes[0..saved.len];
     var buf: [protocol.exec_max + 1]u8 = undefined;
-    const path = protocol.execPath(run_id, serial);
-    const body = if (inline_exec.len == 0) try dir.readFile(io, &path, &buf) else "";
-    dir.close(io);
+    const body = if (inline_exec.len == 0) blk: {
+        const dir = try Io.Dir.cwd().openDir(io, "/image/src", .{});
+        defer dir.close(io);
+        const path = protocol.execPath(run_id, serial);
+        break :blk try dir.readFile(io, &path, &buf);
+    } else "";
     if (body.len > protocol.exec_max) return error.ExecTooLarge;
     var scratch: [196608]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);

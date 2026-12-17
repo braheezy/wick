@@ -12,6 +12,7 @@ fd: i32,
 id: u8,
 pid: i32,
 target: i32,
+saved: *@import("rootfs.zig").LaunchRecord,
 pair: ?*Pair = null,
 pending: u8 = 0,
 upload: bool = false,
@@ -66,6 +67,8 @@ const Live = struct {
     fn start(fd: i32, id: u8, connected: bool, pair: ?*Pair) !Live {
         // The final writer closes on execve or startup failure. Do not join
         // the child's mount namespace while it is still assembling the root.
+        const saved = try @import("rootfs.zig").LaunchRecord.create();
+        errdefer saved.destroy();
         var ready: [2]i32 = undefined;
         if (pair != null) {
             if (linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &ready) != 0) return error.SocketPair;
@@ -76,7 +79,7 @@ const Live = struct {
             const second = pair != null and id == '2';
             const setup_fds = if (pair != null) ready else null;
             const mode: protocol.Mode = if (connected and pair == null) .NAT else .IMG;
-            break :blk try agent.spawnSlot(fd, mode, false, null, null, second, setup_fds);
+            break :blk try agent.spawnSlot(fd, mode, false, null, null, second, setup_fds, saved);
         };
         errdefer close(child.out);
         errdefer close(child.err);
@@ -95,7 +98,7 @@ const Live = struct {
             .ready = ready[0],
             .published = connected and pair != null,
             .polls = polls,
-            .service = .{ .fd = fd, .id = id, .pid = child.pid, .target = pidfd, .pair = pair },
+            .service = .{ .fd = fd, .id = id, .pid = child.pid, .target = pidfd, .saved = saved, .pair = pair },
         };
     }
 
@@ -140,6 +143,7 @@ const Live = struct {
         }
         if (live.service.execution) |*execution| execution.deinit();
         _ = live.job.abort();
+        live.service.saved.destroy();
         close(live.service.target);
         close(live.job.child.out);
         close(live.job.child.err);
@@ -251,7 +255,7 @@ fn launch(self: *Service, polls: *[3]linux.pollfd) !void {
     self.pending = 0;
     if (self.grace_ms >= 0) return self.report(125);
     try @import("disk_guest.zig").snapshot(self.upload);
-    const execution = ExecChild.spawn(self.fd, self.target, self.id, self.last, &self.inline_exec, self.pair != null and self.id == '2') catch
+    const execution = ExecChild.spawn(self.fd, self.target, self.id, self.last, &self.inline_exec, self.pair != null and self.id == '2', self.saved) catch
         return self.report(125);
     self.execution = execution;
     polls[0].fd = execution.job.child.out;

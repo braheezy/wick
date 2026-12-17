@@ -115,10 +115,11 @@ Bind setup was under half a millisecond. The [first transfer breakdown](BENCHMAR
 points to reply publication and time inside HVF between reads. The
 [guest copy control](BENCHMARKS.md#guest-copy-control) saved 62 ms per
 GiB with sendfile to /dev/null. [Direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
-improved ordinary first reads in the read-only probe. Keep staging as
-the default until slow storage, concurrent exits and the variable cost
-of cached rereads are understood. Check CPU cost under contention
-and profile exec start with one versus two CPUs at fixed RAM.
+now defaults on for eligible live project reads. The [guarded rerun](BENCHMARKS.md#guarded-live-reads)
+verified sibling inline exec progress under injected storage delay.
+Keep guest page caching experimental. Investigate host edit visibility
+on held descriptors before relying on warm guest pages. Measure contention
+between two filesystem clients and time spent waiting on the single worker.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 

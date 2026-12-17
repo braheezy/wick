@@ -15,7 +15,9 @@ pub fn main(init: std.process.Init) !void {
     defer if (trial.store) |dir| dir.close(init.io);
     if (trial.store != null and fs_enabled and args.len > expected) {
         const option = args[args.len - 1];
-        const writable = std.mem.startsWith(u8, option, "project-rw=");
+        const staged = std.mem.startsWith(u8, option, "project-rw-staged=");
+        trial.delay_read = std.mem.startsWith(u8, option, "project-rw-delay=");
+        const writable = staged or trial.delay_read or std.mem.startsWith(u8, option, "project-rw=");
         trial.place_reads = std.mem.startsWith(u8, option, "project-cache-vector=");
         const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
         const replica = std.mem.startsWith(u8, option, "workspace-ro=");
@@ -23,6 +25,7 @@ pub fn main(init: std.process.Init) !void {
         if (cached or sync or replica or writable or std.mem.startsWith(u8, option, "project-ro=")) {
             const offset = std.mem.indexOfScalar(u8, option, '=').? + 1;
             trial.cache_probe = cached;
+            if (!cached and !sync and !replica) trial.place_reads = !staged;
             const project = option[offset..];
             trial.replica = replica;
             if (!std.fs.path.isAbsolute(project)) return error.ExpectedAbsoluteProject;
@@ -289,6 +292,7 @@ pub fn main(init: std.process.Init) !void {
         } else try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
         root.?.project = project;
         if (trial.cache_probe) try project.enableCacheProbe();
+        if (trial.delay_read) project.placement_delay = init.io;
     }
     if (volume_path) |path| {
         if (root == null) return error.MissingStage;
@@ -528,6 +532,7 @@ const Trial = struct {
     project: ?[:0]const u8 = null,
     cache_probe: bool = false,
     place_reads: bool = false,
+    delay_read: bool = false,
     project_writable: bool = false,
     replica: bool = false,
     watch_budget: ?usize = null,
@@ -638,9 +643,18 @@ fn bootGuest(
     if (balloon_enabled) {
         devices.reclaim.device = @import("wisp").balloon.Device.init(ram, ram_base, &devices.reclaim.masks);
     }
+    // Shared uploads, bulk grants and ballooning access RAM outside MMIO.
+    const place = trial.place_reads and trial.transport != .shared and
+        trial.port == null and !balloon_enabled;
+    if (place) {
+        devices.control.transport.reserved = &vm.reserved;
+        devices.data.transport.reserved = &vm.reserved;
+        devices.net.transport.reserved = &vm.reserved;
+        device.transport.reserved = &vm.reserved;
+    }
     if (root) |dir| {
         devices.fs.backend = dir.backend();
-        devices.fs.backend.?.place_reads = trial.place_reads;
+        devices.fs.backend.?.place_reads = place;
     }
     const scheduler = if (trial.policy == .scheduled)
         try std.heap.page_allocator.create(@import("wick").Scheduler)
@@ -725,6 +739,7 @@ fn bootGuest(
         .fs = if (fs_enabled) &devices.fs else null,
         .handoff = if (trial.trace) &handoff else null,
         .spin_limit = trial.spin,
+        .guarded_placement = place,
         .lookup_bursts = trial.demand_only or trial.project != null,
     });
     if (wick_enabled) devices.session.start() catch |err| {
@@ -744,7 +759,7 @@ fn bootGuest(
         });
     }
     if (trial.trace) handoff.report();
-    if (trial.trace or trial.cache_probe) {
+    if (trial.trace or trial.cache_probe or place) {
         if (root) |dir| {
             if (dir.project) |project| project.reportVisibility();
         }

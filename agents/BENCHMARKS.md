@@ -17,6 +17,39 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Guarded live reads
+
+M3 Pro, two vCPUs, 8 GiB, same sampling rules as above. Docker 29.10.2,
+Kiri 0.3.2 and Wick ReleaseSafe. Alpine index `deacde40308b`, Wick
+manifest `b5ac4df5e996`. The Kiri run used a temporary iperf3 launcher
+to resolve its local library dependency. Each column gives median / slow tail.
+
+| Workload | Unit | Kiri | Wick |
+| --- | --- | ---: | ---: |
+| CLI run | ms | 15.865 / 16.256 | 15.128 / 15.514 |
+| CLI stdout | MiB/s | 289.544 / 288.759 | bounded lines |
+| CLI stdin | MiB/s | 150.362 / 148.648 | closed |
+| CLI build | ms | 414.626 / 487.311 | no BuildKit |
+| Warm pull | ms | 232.777 / 234.711 | 231.450 / 280.197 |
+| Parallel | containers/s | 174.171 / 172.863 | one attached slot |
+| Bind write | MiB/s | 1999.817 / 1968.842 | 2179.276 / 1912.096 |
+| Bind read | MiB/s | 19565.181 / 19224.722 | 6110.528 / 5942.650 |
+| Volume write | MiB/s | 662.988 / 486.805 | 1715.713 / 1519.839 |
+| Volume read | MiB/s | 23391.524 / 23108.995 | 21950.364 / 21748.538 |
+| CLI exec | ms | 14.271 / 16.166 | 14.781 / 19.344 |
+| API lifecycle | ms | 1.962 / 2.325 | 1.094 / 1.231 |
+| API exec | ms | 0.473 / 0.596 | 0.498 / 0.560 |
+| Density | containers/s | 21.922 / 21.228 | two detached slots |
+| iperf single | Gbit/s | 31.536 / 30.070 | registry restriction |
+| iperf parallel | Gbit/s | 38.775 / 38.572 | registry restriction |
+| HTTP connections | requests/s | 2965.390 / 2875.827 | nginx pull failed, InvalidSize |
+
+Five of nine shared medians favored Wick. Warm pull differed by less
+than 1% and had a worse tail. Volume writes varied from 1209 to 1716
+MiB/s between runs. Warm live bind reads remain the largest gap.
+Wick transferred eight GiB from the host across warmups and samples.
+The engines have different guest caching behavior.
+
 ### Full rerun after warm create optimization
 
 All 17 rows ran on Kiri. Wick completed nine, skipped seven known
@@ -658,8 +691,8 @@ The [worker](../src/virtio/FsWorker.zig) snapshots a full 512 KiB READ
 while all CPUs are parked. The [export](../src/hvf/Export.zig) uses macOS
 `preadv` to place file contents into 128 validated guest pages.
 The 16-byte FUSE reply header still uses staging. See the
-[ownership rules](NOTES.md#direct-placement-probe). Keep this opt-in
-while evaluating long host stalls and concurrent work.
+[ownership rules](NOTES.md#direct-placement-probe). The original experiment below used
+an opt-in read-only cache. Live placement now runs independently.
 
 M3 Pro, ReleaseSafe, two CPUs, sparse 8 GiB per fresh VM. Temporary
 synchronous controls with tracing took 355–398 ms staged and 329–381 ms
@@ -693,6 +726,54 @@ Rates in MiB/s. Each warm figure is the median of five reads.
 Both vector runs placed exactly three GiB directly. All four saw both
 edits and replacement and denied append. The first GiB still trails
 the earlier primed Kiri samples of 4,717–4,878 MiB/s.
+
+### Live placement controls
+
+With the parity helper and seed above, use a fresh output for every run.
+
+```sh
+for method in read staged delay; do
+  parity_wick -Dwick-volumes=true -- zig-out/kernel/Image \
+    "--bind-$method" "$work/live-$method.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
+Live/staged/live/staged, 8 GiB. Throughput in MiB/s, warm median of five.
+Both live runs placed exactly 13 GiB. Host edits, reopen and replacement
+checks passed. The live path keeps guest caching disabled.
+
+| Path | First GiB | Warm | Four reads in one container | CPU seconds per 13 GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Live | 4595 | 5732 | 6434 | 2.57 |
+| Staged | 4398 | 5087 | 5375 | 2.95 |
+| Live | 4960 | 5929 | 6686 | 2.54 |
+| Staged | 4209 | 5043 | 5575 | 2.93 |
+
+The delay probe sleeps 750 ms once inside an eligible host read. A
+second detached Alpine container must complete an inline exec between
+the worker's begin and end markers. The reader copies 2 MiB back to
+the writable mount for byte comparison. Initially sibling exec took
+767 ms because it reopened launch settings on the same filesystem.
+Keeping a bounded settings record per live slot cut this to 47.5 and
+49.3 ms. The second run also verified staged exec after release.
+Commands requiring staged data can still wait on the filesystem.
+
+Repeated the offline cached control in vector/read/read/vector order
+with tracing disabled, then again with `-Dwick-fill=sparse` for 2 GiB.
+Each VM served exactly one GiB via FUSE and verified the data. Times
+in ms, two samples per cell in execution order.
+
+| RAM | Path | First | Readback | Third |
+| --- | --- | ---: | ---: | ---: |
+| 8 GiB | Staged | 300, 299 | 195, 185 | 46, 46 |
+| 8 GiB | Vector | 238, 234 | 189, 188 | 31, 48 |
+| 2 GiB | Staged | 302, 294 | 190, 197 | 62, 55 |
+| 2 GiB | Vector | 228, 234 | 187, 192 | 35, 47 |
+
+The earlier vector-specific reread penalty did not repeat at either
+size. The second pass remains much slower than the third on both paths.
+Neither invokes the host filesystem again. These runs cannot distinguish
+guest memory behavior from host scheduling or page residency.
 
 ## Attached lifecycle
 
