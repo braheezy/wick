@@ -1,5 +1,62 @@
 # Guest-native workspaces
 
+## Snapshot change discovery
+
+Use `snapshot-base=N project-discover=/absolute/path` for an explicit
+read-only publication boundary without a writer-supplied list. Start
+at zero with a fresh private store. Supply only the last successful
+generation on later boots. The harness rejects change records in this
+mode. Pause writers while preparing the tree. Edits after capture
+become eligible at the next boot. Running containers keep the same
+immutable view. No watcher runs between boots.
+
+[Discovery](../src/hvf/Snapshot.zig) claims the private generation
+and sorts each directory's previous entries by exact name bytes.
+Match each source name and kind exactly once to catch case changes,
+deletions and directory changes even on a case-insensitive volume.
+Any layout mismatch discards partial work and repeats capture with
+a fresh source cursor. A failed scan cannot publish a generation.
+
+For regular files through 64 KiB, compare mode, size, mtime and every
+byte before reuse. Larger files always get a fresh APFS clone. The
+threshold is an experimental bound on comparison work. Inode and
+ctime belong to the clone. Directory metadata remains synthetic.
+The walk retains the capture bounds of 4096 entries and depth 16.
+Scratch storage includes at most 4 MiB of component buffers and two
+64 KiB read buffers, released before guest startup. The scan inspects
+every entry even on unchanged trees. See [measurements](BENCHMARKS.md#snapshot-change-discovery).
+
+## Managed snapshot batches
+
+The [snapshot experiment](NOTES.md#read-only-project-snapshots)
+retains host APFS clones across serial VM sessions. A cooperating
+supervisor supplies a complete batch to [Wick](../wick/Workspace.zig)
+before the VM boots. This path shares neither the guest replica manifest
+nor the watcher queue. The ext4 and tmpfs workflows below are unchanged.
+
+For example, after generation 1 exits cleanly, pass these arguments
+between the volume and store options in the parity smoke harness.
+
+```sh
+snapshot-base=1 snapshot-count=2 replace=src/a replace=src/b "project-publish=$source_dir"
+```
+
+The count is the writer's expected number of distinct records before
+delivery. Use `snapshot-count=0` only for a known unchanged tree.
+Omit the count if the writer cannot reconstruct history. Report layout
+changes with `snapshot-count=1 tree-changed`. Missing counts, count
+mismatches, duplicates, more than 256 records and explicit layout
+changes all select full capture. A count cannot detect substitution
+of a different path or an edit absent from the writer's own records.
+
+The host must claim the exact previous generation even when rebuilding.
+If a replacement discovers an added, deleted or retyped path, abandon
+all partial edits and rebuild from the pinned source. Cleanup and capture
+run before the guest starts. Unsafe sources, startup errors and stale
+generations fail closed. After a failed claim check the supervisor's
+generation and active session. After a failed update discard the private
+store. See the [recovery probe](BENCHMARKS.md#workspace-batch-recovery).
+
 ## Native read-only workspaces
 
 Wick offers disposable tmpfs and [persistent ext4](#persistent-disk-workspaces)

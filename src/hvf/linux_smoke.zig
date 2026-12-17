@@ -5,6 +5,9 @@ pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.toSlice(gpa);
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
+    var base: ?u64 = null;
+    var automatic = false;
+    var batch: @import("wick").Workspace.SnapshotBatch = undefined;
     if (wick_enabled and !@import("options").replay and !cache_enabled and args.len > expected) {
         const last = args[args.len - 1];
         if (std.mem.startsWith(u8, last, "store=")) {
@@ -19,7 +22,9 @@ pub fn main(init: std.process.Init) !void {
         const option = args[args.len - 1];
         const staged = std.mem.startsWith(u8, option, "project-rw-staged=");
         trial.delay_read = std.mem.startsWith(u8, option, "project-rw-delay=");
-        const writable = staged or trial.delay_read or std.mem.startsWith(u8, option, "project-rw=");
+        trial.merge_reads = std.mem.startsWith(u8, option, "project-rw-merge=");
+        const writable = staged or trial.delay_read or trial.merge_reads or
+            std.mem.startsWith(u8, option, "project-rw=");
         if (std.mem.startsWith(u8, option, "project-cache-generation=")) trial.generations = .normal;
         if (std.mem.startsWith(u8, option, "project-cache-delayed=")) trial.generations = .delayed;
         if (std.mem.startsWith(u8, option, "project-cache-loss=")) trial.generations = .loss;
@@ -32,7 +37,10 @@ pub fn main(init: std.process.Init) !void {
             trial.generations = .demand_loss;
         trial.auto_invalidate = trial.generations != null or
             std.mem.startsWith(u8, option, "project-cache-auto=");
-        trial.snapshot = std.mem.startsWith(u8, option, "project-snapshot=");
+        automatic = std.mem.startsWith(u8, option, "project-discover=");
+        const publish = automatic or std.mem.startsWith(u8, option, "project-publish=");
+        trial.advise = publish or std.mem.startsWith(u8, option, "project-snapshot=");
+        trial.snapshot = trial.advise or std.mem.startsWith(u8, option, "project-snapshot-plain=");
         trial.place_reads = trial.snapshot or trial.auto_invalidate or
             std.mem.startsWith(u8, option, "project-cache-vector=");
         const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
@@ -50,6 +58,30 @@ pub fn main(init: std.process.Init) !void {
             trial.spin = @import("options").project_spin;
             trial.project = project;
             trial.project_writable = writable or sync;
+            if (publish) {
+                const end = args.len - 1;
+                var index = end;
+                while (index > expected) {
+                    const record = args[index - 1];
+                    if (!std.mem.startsWith(u8, record, "replace=") and
+                        !std.mem.eql(u8, record, "tree-changed")) break;
+                    index -= 1;
+                }
+                const records = args[index..end];
+                const seal = "snapshot-count=";
+                var declared: ?u32 = null;
+                if (index > expected and std.mem.startsWith(u8, args[index - 1], seal)) {
+                    index -= 1;
+                    declared = try std.fmt.parseInt(u32, args[index][seal.len..], 10);
+                }
+                const key = "snapshot-base=";
+                if (index <= expected or !std.mem.startsWith(u8, args[index - 1], key))
+                    return error.MissingBase;
+                base = try std.fmt.parseInt(u64, args[index - 1][key.len..], 10);
+                if (automatic and (declared != null or records.len != 0)) return error.InvalidBatch;
+                try batch.prepare(base.?, declared, records);
+                args = args[0..index];
+            }
             if (sync) {
                 const state = "workspace-state=";
                 if (!volumes_enabled or args.len <= expected + 1 or
@@ -263,7 +295,13 @@ pub fn main(init: std.process.Init) !void {
     }
     var captured = false;
     defer if (captured) Snapshot.remove(init.io, trial.store.?);
-    defer if (root) |dir| dir.deinit();
+    var publication: Snapshot.Publication = undefined;
+    var active = false;
+    defer if (active) publication.dir.close(init.io);
+    var released = false;
+    defer if (!released) {
+        if (root) |dir| dir.deinit();
+    };
     var grant = std.atomic.Value(u8).init(0);
     var writeback: @import("wick").Writeback = undefined;
     var source_root: ?std.Io.Dir = null;
@@ -317,18 +355,33 @@ pub fn main(init: std.process.Init) !void {
             const source = try Export.pinProject(init.io, path, root.?, trial.store.?, volume_path);
             defer source.close(init.io);
             var snapshot = Snapshot{ .io = init.io, .store = trial.store.?, .source = source };
-            const dest = try snapshot.capture();
-            captured = true;
+            const dest = if (base) |generation| blk: {
+                if (volume_path == null) return error.MissingVolumeDisk;
+                snapshot.automatic = automatic;
+                const reason = if (automatic) "discover" else @tagName(batch.reason);
+                std.log.info("workspace batch={s}", .{reason});
+                const tree = try publication.begin(&snapshot, generation, batch.replacements());
+                active = true;
+                break :blk tree;
+            } else try snapshot.capture();
+            captured = !active;
             errdefer dest.close(init.io);
             try project.adoptProject(dest);
         } else try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
         root.?.project = project;
         if (trial.cache_probe) try project.enableCacheProbe(trial.snapshot);
+        project.advise = trial.advise;
         if (trial.delay_read) project.placement_delay = init.io;
     }
     if (volume_path) |path| {
         if (root == null) return error.MissingStage;
-        return volumeSession(init.io, image, root.?, trial, lose_exit, path);
+        try volumeSession(init.io, image, root.?, trial, lose_exit, path);
+        if (active) {
+            root.?.deinit();
+            released = true;
+            try publication.finish();
+        }
+        return;
     }
     if (!block_enabled) {
         if (@import("options").vm_recovery and @import("options").idle_sample and !wick_enabled and !fs_enabled) {
@@ -549,10 +602,12 @@ const Trial = struct {
     slot_count: ?u8 = null,
     project: ?[:0]const u8 = null,
     snapshot: bool = false,
+    advise: bool = false,
     cache_probe: bool = false,
     auto_invalidate: bool = false,
     generations: ?Generation.Mode = null,
     place_reads: bool = false,
+    merge_reads: bool = false,
     delay_read: bool = false,
     project_writable: bool = false,
     replica: bool = false,
@@ -691,6 +746,7 @@ fn bootGuest(
         }
         devices.fs.backend = dir.backend();
         devices.fs.backend.?.place_reads = place;
+        devices.fs.backend.?.merge_reads = trial.merge_reads;
         devices.fs.backend.?.auto_invalidate = trial.auto_invalidate;
     }
     const scheduler = if (trial.policy == .scheduled)
@@ -773,6 +829,8 @@ fn bootGuest(
             .address = Generation.validate_address,
             .context = changes,
             .read = Generation.validate,
+        } else if (fs_enabled and @import("options").fs_local_status) blk: {
+            break :blk @import("wisp").Board.fsStatus(&devices.fs);
         } else null,
         .block = if (block_enabled) &device else null,
         .fs = if (fs_enabled) &devices.fs else null,
@@ -804,7 +862,7 @@ fn bootGuest(
         });
     }
     if (trial.trace) handoff.report();
-    if (trial.trace or trial.cache_probe or place) {
+    if (trial.trace or trial.cache_probe or place or trial.project_writable) {
         if (root) |dir| {
             if (dir.project) |project| project.reportVisibility();
         }
@@ -1131,6 +1189,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
                 if (fs_enabled) {
                     if (!wick_enabled and vm.fs.?.read_bytes == 0) return error.MissingFixtureRead;
                     if (wick_enabled and (cache_enabled or !@import("options").replay or @import("options").fail_start)) {
+                        std.log.info("placement queued={d}", .{vm.fs.?.queued_reads});
                         std.log.info("Wick filesystem submissions={d}", .{vm.fs.?.submissions});
                     } else if (@import("options").incremental) {
                         std.log.info("cycle submissions={d}", .{vm.fs.?.submissions});

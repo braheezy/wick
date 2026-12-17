@@ -465,6 +465,76 @@ pub fn publish(self: *Workspace) !void {
     return error.WorkspaceChanging;
 }
 
+// Only the sole writer can seal a complete set of replacements. Watcher
+// hints cannot certify an unchanged file across sessions.
+pub const SnapshotBatch = struct {
+    pub const limit = 256;
+    pub const Reason = enum { initial, complete, lost, incomplete, overflow, topology };
+
+    reason: Reason,
+    paths: [limit][:0]const u8 = undefined,
+    count: usize = 0,
+
+    pub fn prepare(
+        self: *SnapshotBatch,
+        base: u64,
+        declared: ?u32,
+        records: []const [:0]const u8,
+    ) !void {
+        if (base == 0) {
+            if (records.len != 0) return error.InvalidBatch;
+            self.* = .{ .reason = .initial };
+            return;
+        }
+        self.* = .{ .reason = .lost };
+        const expected = declared orelse return;
+        if (expected != records.len) {
+            self.reason = .incomplete;
+            return;
+        }
+        if (expected > limit) {
+            self.reason = .overflow;
+            return;
+        }
+        const prefix = "replace=";
+        for (records) |record| {
+            if (std.mem.eql(u8, record, "tree-changed")) {
+                self.reason = .topology;
+                self.count = 0;
+                return;
+            }
+            if (!std.mem.startsWith(u8, record, prefix)) return error.InvalidEdit;
+            const path = record[prefix.len..];
+            if (path.len == 0 or path.len > 1023) return error.InvalidEdit;
+            self.paths[self.count] = path;
+            self.count += 1;
+        }
+        // Replacement order is immaterial for a quiescent source. Sort
+        // borrowed slices so a repeated record cannot hide a missing one.
+        const paths = self.paths[0..self.count];
+        if (paths.len > 1) {
+            std.mem.sort([:0]const u8, paths, {}, less);
+            for (paths[0 .. paths.len - 1], paths[1..]) |left, right| {
+                if (std.mem.eql(u8, left, right)) {
+                    self.reason = .incomplete;
+                    self.count = 0;
+                    return;
+                }
+            }
+        }
+        self.reason = .complete;
+    }
+
+    fn less(_: void, left: [:0]const u8, right: [:0]const u8) bool {
+        return std.mem.lessThan(u8, left, right);
+    }
+
+    pub fn replacements(self: *const SnapshotBatch) ?[]const [:0]const u8 {
+        if (self.reason != .complete) return null;
+        return self.paths[0..self.count];
+    }
+};
+
 test "pinned workspace retries a rejected change and keeps unchanged watches" {
     const t = std.testing;
     var source = t.tmpDir(.{ .iterate = true });
@@ -823,4 +893,29 @@ test "recent vnode hints survive replacement and shutdown with a pending wake" {
             try t.expectEqual(wire.hash("cdef"[turn..]), entry.digest.?);
         }
     }
+}
+
+test "only complete managed writer batches allow snapshot reuse" {
+    const t = std.testing;
+    var batch: SnapshotBatch = undefined;
+    const edits = &[_][:0]const u8{"replace=p/a"};
+    try batch.prepare(1, 1, edits);
+    try t.expectEqualStrings("p/a", batch.replacements().?[0]);
+    try batch.prepare(1, 2, edits);
+    try t.expectEqual(.incomplete, batch.reason);
+    try t.expect(batch.replacements() == null);
+    try batch.prepare(1, 2, &.{ "replace=a", "replace=a" });
+    try t.expectEqual(.incomplete, batch.reason);
+    try batch.prepare(1, null, &.{});
+    try t.expect(batch.replacements() == null);
+    try batch.prepare(1, 0, &.{});
+    try t.expectEqual(0, batch.replacements().?.len);
+    try batch.prepare(1, 2, &.{ "replace=a", "tree-changed" });
+    try t.expectEqual(.topology, batch.reason);
+    try t.expect(batch.replacements() == null);
+    var many: [SnapshotBatch.limit + 1][:0]const u8 = undefined;
+    @memset(&many, "replace=a");
+    try batch.prepare(1, many.len, &many);
+    try t.expectEqual(.overflow, batch.reason);
+    try t.expectError(error.InvalidEdit, batch.prepare(1, 1, &.{"replace="}));
 }

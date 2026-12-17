@@ -94,6 +94,13 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 Run the [full Docker matrix](BENCHMARKS.md#docker-performance-parity)
 for performance comparisons. All 17 workloads are represented. Nine ran on
 both engines, seven lack Wick support and nginx failed during pull.
+The [Kiri 0.3.3 rerun](BENCHMARKS.md#comparison-after-snapshot-discovery)
+favored Wick on four shared medians. The [Lua probe](BENCHMARKS.md#developer-workloads-after-snapshot-discovery)
+measured 23 ms per verified save and rebuild with a running tmpfs
+replica, but 659 ms to install and build on first use. Profile initial
+replica population and repeated small-file opens before tuning more
+sequential transfers.
+
 The two-vCPU, 8 GiB profile verified warm pull revalidation and brought
 volume reads close to Kiri. The [attached lifecycle](BENCHMARKS.md#attached-lifecycle)
 now uses pidfd readiness. Keep the native Wick client and stock Docker
@@ -114,9 +121,19 @@ cut first launch to 59–67 ms with system zlib and guest ARM SHA-256.
 Bind setup was under half a millisecond. The [first transfer breakdown](BENCHMARKS.md#first-transfer-breakdown)
 points to reply publication and time inside HVF between reads. The
 [guest copy control](BENCHMARKS.md#guest-copy-control) saved 62 ms per
-GiB with sendfile to /dev/null. [Direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
+GiB with sendfile to /dev/null on cached mounts. [Direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
 now defaults on for eligible live project reads. The [guarded rerun](BENCHMARKS.md#guarded-live-reads)
 verified sibling inline exec progress under injected storage delay.
+The [live transfer matrix](BENCHMARKS.md#live-read-transfer-matrix)
+identifies larger requests as the main single-reader win and deeper
+queues as useful for concurrent readers. Keep both opt-in pending
+mixed small-file, memory and tail-latency checks. The [live guest probe](BENCHMARKS.md#live-guest-reads-and-interrupt-delivery)
+found that aligned direct reads already target application pages.
+Host service alone consumes about 66 of the 68 ms/GiB budget for
+15,000 MiB/s. Measure overlap across one blocking application's reads
+before committing to a guest change. Benchmark common smaller read
+sizes separately since they still use staged replies.
+Require live edit visibility on every candidate.
 The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but
 revalidating on every read cost nearly half the warm throughput.
@@ -134,9 +151,17 @@ experiments to immutable inputs or writers that participate in invalidation.
 Keep direct reads as the correctness control for arbitrary host writers.
 [Read-only APFS snapshots](BENCHMARKS.md#read-only-project-snapshots)
 verified stable inputs across launches with the stock guest and no
-watcher. Measure many-file capture cost and isolate the slower first
-clone read before broadening this opt-in mode. For mutable managed
-inputs, require writer coordination before reusing guest pages.
+watcher. [Rolling read-ahead](BENCHMARKS.md#snapshot-read-ahead)
+reduced median first-read time from 350 to 301 ms per GiB. Capturing
+4043 entries cost 360–368 ms. [Managed publication](BENCHMARKS.md#managed-snapshot-publication)
+reused a fixed tree across fresh VMs in a median 0.151 ms unchanged
+and 0.352 ms for one mapped edit. Keep snapshots opt-in. [Workspace batch recovery](BENCHMARKS.md#workspace-batch-recovery)
+recaptures on missing history and layout changes. [Snapshot discovery](BENCHMARKS.md#snapshot-change-discovery)
+allows a quiescent source without a writer-supplied batch. It walks
+every entry. Keep the declared batch path for cooperating writers.
+Before product use establish how to pause edits during capture or
+obtain a consistent source view.
+Guest pages remain private to each VM.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.
 

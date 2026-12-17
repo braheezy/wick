@@ -525,6 +525,9 @@ def run(probe, image, *options):
     program = None
     if image == "--image-test":
         staging, program, image, *options = options
+    if program and len(options) == 5 and options[0] == "--developer":
+        import developer_bench
+        return developer_bench.wick(probe, staging, image, *options[1:])
     if program and len(options) == 3 and options[0] in ("--bind-delay", "--bind-staged"):
         import parity_bench
         if options[0] == "--bind-delay":
@@ -532,29 +535,39 @@ def run(probe, image, *options):
                                      runner=parity_bench.bind_delay)
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
                                  runner=parity_bench.bind_read, staged=True)
+    if program and len(options) == 3 and options[0] in ("--bind-publication", "--bind-discovery"):
+        import parity_bench
+        return parity_bench.publications(probe, staging, image, *options[1:],
+                                         discover=options[0] == "--bind-discovery")
+    if program and len(options) == 4 and options[0] == "--bind-flow":
+        import parity_bench
+        return parity_bench.flow(probe, staging, image, *options[1:])
     if program and len(options) == 4 and options[0] == "--bind-race":
         import parity_bench
         return parity_bench.race(probe, staging, program, image, *options[1:])
     if program and len(options) == 4 and options[0] == "--bind-copy":
         import parity_bench
         method = options[1]
-        if method not in ("read", "sendfile", "vector"):
-            raise ValueError("expected read, sendfile or vector")
+        if method not in ("read", "sendfile", "vector", "live-read", "live-sendfile"):
+            raise ValueError("unknown bind copy method")
         return parity_bench.wick(probe, staging, image, "serve", *options[2:],
                                  runner=lambda bench: parity_bench.bind_copy(bench, program, method),
-                                 cache_probe=True, after_shutdown=parity_bench.record_copy,
+                                 cache_probe=not method.startswith("live-"),
+                                 after_shutdown=parity_bench.record_copy,
                                  place_reads=method == "vector")
     if program and len(options) == 3 and options[0] in (
-            "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto", "--bind-snapshot",
+            "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto",
+            "--bind-snapshot", "--bind-snapshot-warm", "--bind-snapshot-many", "--bind-snapshot-plain",
             "--bind-generation", "--bind-delayed", "--bind-loss", "--bind-unbounded",
             "--bind-fence", "--bind-stalled", "--bind-demand", "--bind-demand-loss"):
         import parity_bench
         policy = options[0].removeprefix("--bind-")
-        generation = policy if policy not in ("read", "cache", "primed", "vector", "auto", "snapshot") else None
+        snapshot = policy if policy.startswith("snapshot") else None
+        generation = None if snapshot or policy in ("read", "cache", "primed", "vector", "auto") else policy
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
                                  runner=parity_bench.bind_read, cache_probe=policy != "read",
                                  prime=policy not in ("read", "cache"),
-                                 place_reads=policy == "vector", snapshot=policy == "snapshot",
+                                 place_reads=policy == "vector", snapshot=snapshot,
                                  auto_invalidate=policy == "auto" or generation is not None,
                                  generation=generation)
     if program and len(options) in (3, 4) and options[0] == "--lifecycle":

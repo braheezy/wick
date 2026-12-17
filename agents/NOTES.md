@@ -572,8 +572,11 @@ uploads, bulk grants and balloon configurations retain staging.
 1. While CPUs are parked, the owner validates the split chain, copies
    the request and snapshots up to 128 writable 4 KiB pages. Require
    an independent header, distinct aligned pages and an exact full
-   payload. Other layouts follow normal staging. The duplicate check
-   costs at most 8,128 page-address comparisons per full read.
+   payload. Other layouts follow normal staging. A 4096-bit filter
+   skips the duplicate search for previously unseen page buckets.
+   Hits require an exact address check against earlier pages, including
+   distinct pages 16 MiB apart. The worst case still costs 8,128
+   comparisons, or 32,640 for the experimental 256-page limit.
 2. Defer submission until the last host access to guest RAM before
    reentry. The worker checks access and file handle as usual. Its
    only guest memory operation is a write through the fixed iovec
@@ -594,6 +597,29 @@ uploads, bulk grants and balloon configurations retain staging.
 The fixed vector array adds no per-request allocation or thread.
 A slow read still occupies the single filesystem worker. Other
 filesystem requests and shutdown can wait for it.
+
+The [live transfer controls](BENCHMARKS.md#live-read-transfer-matrix)
+use the ordinary stock guest. `-Dfs-wide=true` doubles the negotiated
+read ceiling to 256 guest pages and the FS ring to 512 descriptors.
+`-Dfs-deep=true` doubles that ring again, or doubles the original
+256-entry ring alone. Other devices advertise and enforce 256 entries.
+The shared split queue scratch capacity grows in experimental builds.
+The wider reply reserves an extra 512 KiB per worker. The worker
+continues to own one request at a time. Concurrent readers may queue
+a successor while the worker is busy. A single blocking read still
+waits for each response. On `project-rw-merge=` the owner combines
+only adjacent, ascending destination pages after validation. Reservation,
+write and release cover exactly the same bytes as the original vector.
+No live host file mapping is retained in the guest.
+
+With `-Dfs-local-status=true` the harness can use the existing bounded
+vCPU read callback for the board's VirtioFS InterruptStatus register
+(Virtio 1.3 §4.2.2). The generation validation register takes priority
+when configured. Only aligned 32-bit loads qualify. From peer release
+through the last park acknowledgement the register is immutable. The
+worker only finishes the reply. The VM owner alone publishes it, handles
+InterruptACK, updates the GIC and resets the transport while parked.
+Keep all these writes behind the barrier. See the [delivery measurements](BENCHMARKS.md#live-guest-reads-and-interrupt-delivery).
 
 ### Shared read validation
 
@@ -678,6 +704,43 @@ startup failure. A crash can leave `.wick-input` in the store. Refuse
 a collision without reusing or deleting the existing contents.
 Keep this [benchmark](BENCHMARKS.md#read-only-project-snapshots) separate
 from live Docker bind semantics.
+
+Sequential snapshot reads use [bounded read-ahead](BENCHMARKS.md#snapshot-read-ahead).
+The export worker tracks the previous full vector read end and file
+size per descriptor slot. The first OPEN of a stream resets both.
+Two adjacent 512 KiB requests allow one macOS F_RDADVISE hint for
+512 KiB starting 2 MiB ahead of the current offset. Skip hints beyond
+EOF. The kernel handles any asynchronous work on the host file.
+No guest memory is loaned to the hint. Failure disables hints until
+a fresh open and the regular preadv still runs. The
+`project-snapshot-plain=` control omits hints.
+
+[Managed publication](BENCHMARKS.md#managed-snapshot-publication) is
+a separate smoke mode. The supervisor owns one private disposable store
+per pinned source root. Pass `snapshot-base=0 project-publish=/absolute/path`
+to capture once. For subsequent boots supply the previous generation
+and a [managed workspace batch](WORKSPACES.md#managed-snapshot-batches).
+The sole writer must report every changed regular file, preserve exact
+path spelling and pause writes during preparation. Missing history
+or layout changes trigger recapture under the same exclusive claim.
+A writer reporting a false but internally consistent list can still
+leave stale data. Never promote watcher hints to complete batches.
+
+For a quiescent tree without a change list,
+[snapshot discovery](WORKSPACES.md#snapshot-change-discovery)
+compares small files directly and always reclones large files. Use
+`project-discover=` in place of `project-publish=`. Neither mode
+tracks edits during guest execution.
+
+An exclusive rename under `.wick-publication` claims the previous
+directory by source device, inode and generation. Only this private
+tree may be updated. Confined source opens reject links and each
+replacement requires a regular file already in the captured tree.
+After clean volume shutdown and export teardown, another exclusive
+rename makes the next generation available. Failures can strand a
+private tree, so the supervisor discards the whole disposable store.
+This protocol assumes trusted local state and provides no crash
+durability. Every VM starts with a cold guest page cache.
 
 ## 12. Correctness and security
 

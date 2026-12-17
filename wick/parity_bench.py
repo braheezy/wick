@@ -450,7 +450,7 @@ def bind_copy(bench, program, method):
 
     run("prime")
     run("prime")
-    operation = "read" if method == "vector" else method
+    operation = "read" if method == "vector" else method.removeprefix("live-")
     times = [int(value) * 1000 for value in run(operation).split()]
     if len(times) != 3 or min(times) <= 0:
         raise RuntimeError("invalid guest timings")
@@ -459,23 +459,32 @@ def bind_copy(bench, program, method):
 
 def record_copy(bench, log, result):
     log.seek(0)
+    method, times = result
+    live = method.startswith("live-")
     counts = []
     placed = []
+    reads = []
+    pattern = (rb"info: project live_bytes=(\d+)\s*" if live
+               else rb"info: project cache .* read_bytes=(\d+)\s*")
     for line in log:
         if match := re.fullmatch(rb"info: project placed_bytes=(\d+)\s*", line):
             placed.append(int(match[1]))
-        if match := re.fullmatch(rb"info: project cache .* read_bytes=(\d+)\s*", line):
+        if match := re.fullmatch(rb"info: visibility .* read=(\d+) list=\d+\s*", line):
+            reads.append(int(match[1]))
+        if match := re.fullmatch(pattern, line):
             counts.append(int(match[1]))
-    if counts != [1024 ** 3]:
-        raise RuntimeError(("expected exactly one GiB of project reads", counts))
-    method, times = result
-    if placed != (counts if method == "vector" else [0]):
+    # Live reads include two readbacks and a full untimed verification pass.
+    gib = 1024 ** 3
+    if counts != [(4 if live else 1) * gib] or len(reads) != 1 or not reads[0]:
+        raise RuntimeError(("unexpected project reads", counts, reads))
+    required = {"vector": gib, "live-read": 4 * gib, "live-sendfile": 3 * gib}
+    if placed != [required.get(method, 0)]:
         raise RuntimeError(("unexpected direct placement", placed))
     for phase, ns in zip(("first", "readback", "warm"), times):
-        op = "sendfile" if phase == "first" and method == "sendfile" else "read"
+        op = "sendfile" if phase == "first" and method.endswith("sendfile") else "read"
         bench.emit(name="storage.bind.copy." + phase, method=method, operation=op,
                    status="ok", ns=ns, value=1024e9 / ns, unit="MiB/s", total_fuse_bytes=counts[0],
-                   placed_bytes=placed[0])
+                   placed_bytes=placed[0], total_fuse_reads=reads[0])
         print(method, phase, "ms", round(ns / 1e6, 3), flush=True)
 
 
@@ -519,6 +528,252 @@ def bind_delay(bench):
     print("exec during 750 ms read delay, ms", elapsed / 1e6, flush=True)
 
 
+def snapshot_files():
+    for directory in range(40):
+        for index in range(100):
+            path = f"pkg{directory}/file{index}"
+            yield path, path.encode().ljust(4096, b"!")
+
+
+def publications(probe, staging, kernel, output, seed, discover=False):
+    """Act as the sole writer and serialize complete batches with VM exits."""
+    import mmap
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
+            tempfile.TemporaryDirectory(dir=staging) as stage, open(output, "x") as stream:
+        root = Path(name)
+        project, store = root / "project", root / "store"
+        project.mkdir()
+        store.mkdir(mode=0o700)
+        shutil.copyfile(seed, root / "disk")
+        populate_bind(project / "f", prefix=b"first")
+        (project / "sub").mkdir()
+        (project / "sub/input").write_bytes(b"original")
+        expected = dict(snapshot_files())
+        for path, contents in expected.items():
+            target = project / path
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(contents)
+        paths = list(expected)[:100]
+        scenarios = (("initial", 0), ("complete", 0), ("complete", 1), ("complete", 100),
+                     ("incomplete", 2), ("rename", 1), ("lost", 1), ("complete", 0))
+        if discover:
+            scenarios = (("initial", 0), ("unchanged", 0), ("mapped", 1), ("atomic", 100),
+                         ("rename", 1), ("large", 0), ("unchanged", 0))
+        prefix = "first"
+        for base, (scenario, count) in enumerate(scenarios):
+            reason = "complete" if scenario == "rename" else scenario
+            changes = paths[:count]
+            for path in changes:
+                target = project / path
+                expected[path] = bytes([65 + base]) * 4096
+                if count == 1:
+                    stamp = target.stat()
+                    with target.open("r+b") as file, mmap.mmap(file.fileno(), 4096) as view:
+                        view[:] = expected[path]
+                    if discover:
+                        os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                        if target.stat().st_mtime_ns != stamp.st_mtime_ns:
+                            raise RuntimeError("failed to restore mapped file mtime")
+                else:
+                    temp = project / "replacement"
+                    temp.write_bytes(expected[path])
+                    temp.replace(target)
+            seal = [f"snapshot-count={count}"]
+            if reason == "lost":
+                seal, changes = [], []
+            if reason == "incomplete":
+                changes = changes[1:]
+            if scenario == "rename":
+                # A rename following a valid replacement forces a complete rebuild.
+                old, new = "pkg1/file0", "pkg1/renamed"
+                (project / old).rename(project / new)
+                expected[new] = expected.pop(old)
+                changes += [old, new]
+                seal = [f"snapshot-count={len(changes)}"]
+            if scenario == "large":
+                prefix = "later"
+                with (project / "f").open("r+b") as file:
+                    file.write(prefix.encode())
+            options = [*seal, *("replace=" + path for path in changes), f"project-publish={project}"]
+            if discover:
+                options = [f"project-discover={project}"]
+                reason = "discover"
+            args = [probe, stage, kernel, "serve", f"volumes={root}/disk",
+                    f"snapshot-base={base}", *options, f"store={store}"]
+            with tempfile.TemporaryFile() as log, subprocess.Popen(
+                    args, stdout=log, stderr=subprocess.STDOUT) as vm:
+                try:
+                    for _ in range(400):
+                        text = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
+                        if "DOCKER_HOST=unix://" in text:
+                            socket_path = text.split("DOCKER_HOST=unix://")[1].splitlines()[0]
+                            break
+                        if vm.poll() is not None:
+                            raise RuntimeError(text[-1200:])
+                        time.sleep(.05)
+                    else:
+                        raise TimeoutError("no publication socket")
+                    bench = Bench("serve", socket_path, root, stream)
+                    if not base:
+                        bench.cli("pull", "-q", "alpine", timeout=300)
+                    match = re.search(
+                        r"publication generation=(\d+) edits=(\d+) ns=(\d+) rebuilt=(true|false)", text)
+                    rebuild = scenario in ("initial", "rename") if discover else scenario != "complete"
+                    cloned = None
+                    if discover and not rebuild:
+                        scan = re.search(r"discovery reused=(\d+) cloned=(\d+)", text)
+                        if not scan or tuple(map(int, scan.groups())) != (4001-count, count+1):
+                            raise RuntimeError("incorrect discovery totals: " + text[:500])
+                        cloned = int(scan[2])
+                    accepted = len(changes) if reason == "complete" else 0
+                    if (not match or tuple(map(int, match.groups()[:2])) != (base + 1, accepted)
+                            or (match[4] == "true") != rebuild or f"workspace batch={reason}" not in text):
+                        raise RuntimeError("wrong publication")
+                    active = store / ".wick-publication" / ".wick-input"
+                    for path, contents in expected.items():
+                        if (active / path).read_bytes() != contents:
+                            raise RuntimeError("incorrect clone " + path)
+                    # Compare the full digest in Linux to fit the short output protocol.
+                    digest = hashlib.sha256()
+                    for path in sorted(expected):
+                        digest.update(expected[path])
+                    cmd = (f'cd /d; test "$(head -c5 f)" = {prefix}; '
+                           f'test "$(cat pkg*/* | sha256sum)" = "{digest.hexdigest()}  -"; echo ok')
+                    upcoming, edits = scenarios[base + 1] if base + 1 < len(scenarios) else ("", 0)
+                    for attempt in range(2):
+                        if attempt and edits and upcoming != "mapped":
+                            (project / paths[0]).write_bytes(b"?" * 4096)
+                        result = bench.cli("run", "--rm", "--network", "none", "-v",
+                                           f"{project}:/d:ro", "alpine", "sh", "-ec", cmd)
+                        if result != b"ok\n":
+                            raise RuntimeError("guest read wrong generation")
+                    vm.terminate()
+                    if vm.wait(timeout=20) or active.exists():
+                        raise RuntimeError("generation handoff failed")
+                    ns = int(match[3])
+                    metric = "storage.bind.discovery" if discover else "storage.bind.publication"
+                    bench.emit(name=metric, status="ok", generation=base+1, cloned=cloned,
+                               edits=count if discover else accepted, reason=reason,
+                               scenario=scenario, rebuilt=rebuild,
+                               ns=ns, value=ns / 1e6, unit="ms")
+                    print("generation", base+1, reason, "rebuilt", rebuild, "ms", ns / 1e6, flush=True)
+                except Exception:
+                    print(os.pread(log.fileno(), 65536, 0).decode(errors="replace")[-2500:])
+                    raise
+                finally:
+                    if vm.poll() is None:
+                        vm.kill()
+                    vm.wait()
+
+
+def snapshot_host_reads(bench, source):
+    # macOS UBC control. Match the 512 KiB guest transfer size and
+    # reuse the destination buffer. Only the first pass primes the clone.
+    clone = bench.root / "store" / ".wick-input" / "f"
+    block = bytearray(512 * 1024)
+    for label, path in (("clone", clone), ("repeat", clone), ("source", source)):
+        with path.open("rb", buffering=0) as stream:
+            start = now()
+            for _ in range(2048):
+                if stream.readinto(block) != len(block):
+                    raise RuntimeError("short snapshot host read")
+            ns = now() - start
+        bench.emit(name="storage.bind.host." + label, status="ok", ns=ns,
+                   value=ns / 1e6, unit="ms")
+        print("host read", label, "ms", round(ns / 1e6, 3), flush=True)
+
+
+def host_flow(output):
+    """Warm macOS file into reusable shared memory, without guest or virtqueues."""
+    import mmap
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
+        bench = Bench("host", "", Path(name), stream)
+        source = bench.root / "source"
+        populate_bind(source)
+        with source.open("rb", buffering=0) as file:
+            for size in (512 * 1024, 1024 * 1024):
+                with mmap.mmap(-1, size) as target:
+                    for span in (4096, size):
+                        vectors = [memoryview(target)[i:i+span] for i in range(0, size, span)]
+                        def copy():
+                            for offset in range(0, 1024**3, size):
+                                if os.preadv(file.fileno(), vectors, offset) != size:
+                                    raise RuntimeError("short host read")
+                        try:
+                            label = f"flow.host.{size}.{span}"
+                            if not bench.measure(label, copy, "MiB/s", 1024):
+                                raise RuntimeError("host copy failed")
+                        finally:
+                            for vector in vectors:
+                                vector.release()
+
+
+def flow(probe, staging, kernel, method, output, seed):
+    if method not in ("pages", "merge", "staged"):
+        raise ValueError(method)
+    reader_counts = (2, 4)
+    pattern_bytes = 8 * 1024**2 + 317
+
+    def run(bench):
+        if not bind_read(bench):
+            return False
+
+        def command(cmd):
+            return bench.cli("run", "--rm", "--network", "none", "-v",
+                             f"{bench.project}:/d", "alpine", "sh", "-ec", cmd)
+
+        for readers in reader_counts:
+            count = 1024 // readers
+            parts = [f"dd if=/d/f of=/dev/null bs=1M count={count} skip={n*count} 2>/dev/null & p{n}=$!"
+                     for n in range(readers)]
+            cmd = "; ".join(parts + [f"wait $p{n}" for n in range(readers)])
+            if not bench.measure(f"flow.readers.{readers}", lambda: command(cmd), "MiB/s", 1024):
+                raise RuntimeError("parallel read failed")
+        # Verify page order, partial EOF and a mapped mutation across both chunk sizes.
+        import mmap
+        probe = bench.project / "pattern"
+        probe.write_bytes(os.urandom(pattern_bytes))
+        stamp = probe.stat()
+        with probe.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as view:
+            for turn in range(2):
+                if turn:
+                    for i in (1048575, 1048576):
+                        view[i] ^= 0xff
+                    os.utime(probe, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                command("dd if=/d/pattern of=/d/copy bs=1M 2>/dev/null")
+                if (bench.project / "copy").read_bytes() != view[:]:
+                    raise RuntimeError("incorrect live transfer")
+        return True
+
+    def record(bench, log, result):
+        log.seek(0)
+        placed = queued = counters = None
+        for line in log:
+            if match := re.fullmatch(rb"info: project placed_bytes=(\d+)\s*", line):
+                placed = int(match[1])
+            if match := re.fullmatch(rb"info: placement queued=(\d+)\s*", line):
+                queued = int(match[1])
+            if match := re.fullmatch(rb"info: placement calls=(\d+) spans=(\d+) chunk=(\d+)\s*", line):
+                counters = tuple(map(int, match.groups()))
+        # First pass, warm single reads, four passes in one invocation and
+        # one GiB split between the children of each parallel invocation.
+        passes = 1 + WARMUPS + samples("storage.bind.read") + 4
+        passes += sum(WARMUPS + samples(f"flow.readers.{n}") for n in reader_counts)
+        expected = 0 if method == "staged" else passes * 1024**3 + 2 * pattern_bytes
+        if placed != expected:
+            raise RuntimeError(("unexpected direct bytes", placed, expected))
+        if queued is None or (counters is None) != (method == "staged"):
+            raise RuntimeError(("unexpected placement counters", queued, counters))
+        calls, spans, chunk = counters or (0, 0, 0)
+        if calls:
+            print("calls", calls, "queued", queued, "spans/read", spans/calls, "chunk", chunk, flush=True)
+        bench.emit(name="flow.placement", status="ok", calls=calls, spans=spans, queued=queued,
+                   placed=placed, chunk=chunk, method=method)
+
+    return wick(probe, staging, kernel, "serve", output, seed, runner=run,
+                staged=method == "staged", merge=method == "merge", after_shutdown=record)
+
+
 def bind_read(bench):
     """Isolate the matrix's warm bind read from guest writes and registry timing."""
     bench.cli("pull", "-q", "alpine", timeout=300)
@@ -533,6 +788,10 @@ def bind_read(bench):
                 raise RuntimeError("missing host edit")
         (bench.project / "sub" / "input").unlink()
         (bench.project / "added").touch()
+        if bench.snapshot == "snapshot-many":
+            for path, contents in snapshot_files():
+                if (bench.root / "store" / ".wick-input" / path).read_bytes() != contents:
+                    raise RuntimeError("incorrect cloned file: " + path)
     else:
         populate_bind(source)
 
@@ -559,6 +818,8 @@ def bind_read(bench):
             bench.emit(name=f"storage.bind.launch.{phase}", status="ok", ns=ns,
                        value=ns / 1e6, unit="ms")
             print(phase, "empty bind launch ms", round(ns / 1e6, 3), flush=True)
+    if bench.snapshot == "snapshot-warm":
+        snapshot_host_reads(bench, source)
     if not bench.external:
         cpu_start, rss_before = vm_usage()
     start = now()
@@ -802,7 +1063,7 @@ def check_generation(log, mode, race_probe):
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
-         auto_invalidate=False, generation=None, race_probe=False, snapshot=False):
+         auto_invalidate=False, generation=None, race_probe=False, snapshot=False, merge=False):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -819,12 +1080,20 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
             shutil.copyfile(seed, root / "disk")
             export = "project-cache-probe" if cache_probe else "project-rw"
             if snapshot:
-                export = "project-snapshot"
+                hints = snapshot in ("snapshot", "snapshot-many")
+                export = "project-snapshot" if hints else "project-snapshot-plain"
                 populate_bind(project / "f", prefix=b"first")
                 (project / "sub").mkdir()
                 (project / "sub" / "input").write_bytes(b"original")
+                if snapshot == "snapshot-many":
+                    for path, contents in snapshot_files():
+                        target = project / path
+                        target.parent.mkdir(exist_ok=True)
+                        target.write_bytes(contents)
             elif delay:
                 export = "project-rw-delay"
+            elif merge:
+                export = "project-rw-merge"
             elif staged:
                 export = "project-rw-staged"
             elif generation:
@@ -870,15 +1139,24 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                         raise RuntimeError("snapshot leaked after shutdown")
                     log.seek(0)
                     match = next((m for line in log if (m := re.fullmatch(
-                        rb"info: snapshot entries=3 bytes=1073741832 ns=(\d+)\s*", line))), None)
-                    if match is None:
-                        raise RuntimeError("missing snapshot capture")
+                        rb"info: snapshot entries=(\d+) bytes=(\d+) ns=(\d+)\s*", line))), None)
+                    expected = (4043, 1073741832 + 4000 * 4096) if snapshot == "snapshot-many" else (3, 1073741832)
+                    if match is None or tuple(map(int, match.groups()[:2])) != expected:
+                        raise RuntimeError("missing or incomplete snapshot capture")
+                    advised = 0
+                    if hints:
+                        advice = next((m for line in log if (m := re.fullmatch(
+                            rb"info: snapshot advised=(\d+)\s*", line))), None)
+                        if advice is None or not 1 <= int(advice[1]) <= 2048:
+                            raise RuntimeError("invalid snapshot read-ahead count")
+                        advised = int(advice[1])
                     if not any(re.fullmatch(
                             rb"info: project cache fills=0 kept=[1-9]\d* changes=0 read_bytes=1073741832\s*",
                             line) for line in log):
                         raise RuntimeError("snapshot cache did not serve repeat reads")
-                    ns = int(match[1])
+                    ns = int(match[3])
                     bench.emit(name="storage.bind.capture", status="ok", ns=ns,
+                               entries=expected[0], size_bytes=expected[1], policy=snapshot, hints=advised,
                                value=ns / 1e6, unit="ms")
                     print("snapshot capture ms", ns / 1e6, flush=True)
                 if generation:
@@ -905,6 +1183,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["host-flow"]:
+        sys.exit(host_flow(*sys.argv[2:]))
     if sys.argv[1:2] == ["compare"]:
         sys.exit(compare(*sys.argv[2:]))
     _, engine, socket_path, output = sys.argv

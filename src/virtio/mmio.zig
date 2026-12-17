@@ -66,6 +66,7 @@ pub const Transport = struct {
     ram_base: u64,
     queues: [2]QueueState = @splat(.{}),
     queue_count: u8,
+    queue_limit: u16 = split.size_default,
     device_features_select: u32 = 0,
     driver_features_select: u32 = 0,
     driver_features: u64 = 0,
@@ -106,7 +107,7 @@ pub const Transport = struct {
                 else => 0,
             },
             .queue_size_max => if (transport.queue_select < transport.queue_count)
-                split.size_max
+                transport.queue_limit
             else
                 0,
             .queue_ready => if (transport.queue_select < transport.queue_count)
@@ -267,6 +268,10 @@ pub const Transport = struct {
             .used_low => slot.layout.used = addressWord(slot.layout.used, value, 0),
             .used_high => slot.layout.used = addressWord(slot.layout.used, value, 32),
             .queue_ready => if (value == 1 and transport.status & status_features_ok != 0) {
+                if (slot.layout.size > transport.queue_limit) {
+                    transport.status |= status_needs_reset;
+                    return error.InvalidQueueSize;
+                }
                 slot.active = split.Queue.init(
                     transport.ram,
                     transport.ram_base,
@@ -396,4 +401,19 @@ test "placement excludes peer rings and payloads and permits unrelated progress"
     pages[0].base = ram[104..].ptr;
     try peer.complete(.{ .index = 0, .written_bytes = 8 });
     try t.expectEqual(1, ram[50]);
+}
+
+test "larger FS rings do not expand the advertised limit on other devices" {
+    var ram: [64]u8 = undefined;
+    var device = Transport.init(.{
+        .device_id = 2,
+        .vendor_id = 0x575350,
+        .ram = &ram,
+        .ram_base = 0,
+    });
+    try std.testing.expectEqual(256, device.read(.queue_size_max));
+    device.status = status_features_ok;
+    _ = try device.write(.queue_size, 512);
+    try std.testing.expectError(error.InvalidQueueSize, device.write(.queue_ready, 1));
+    try std.testing.expect(device.queues[0].active == null);
 }

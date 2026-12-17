@@ -17,6 +17,12 @@ pub fn build(b: *std.Build) void {
     });
     const virtio_abi = b.createModule(.{ .root_source_file = device_headers.getOutput() });
     wisp.addImport("virtio_abi", virtio_abi);
+    const transfer = b.addOptions();
+    const wide = b.option(bool, "fs-wide", "Probe 1 MiB virtiofs reads") orelse false;
+    const deep = b.option(bool, "fs-deep", "Double virtiofs queue depth") orelse false;
+    transfer.addOption(bool, "wide", wide);
+    transfer.addOption(bool, "deep", deep);
+    wisp.addOptions("transfer", transfer);
 
     const groups = b.option(u16, "tree-groups", "Tree packages, 12 files each (1-384)") orelse 8;
     const tree_options = b.addOptions();
@@ -71,6 +77,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    block_bench.root_module.addOptions("transfer", transfer);
     const measure = b.addRunArtifact(block_bench);
     measure.stdio = .inherit;
     b.step("bench-block", "Measure split-ring block worker throughput and latency")
@@ -91,6 +98,7 @@ pub fn build(b: *std.Build) void {
     });
     if (coverage) {
         tests.root_module.addImport("virtio_abi", virtio_abi);
+        tests.root_module.addOptions("transfer", transfer);
         if (runtime) |object| {
             tests.root_module.addObjectFile(object);
         } else {
@@ -319,6 +327,8 @@ pub fn build(b: *std.Build) void {
     options.addOption(u12, "project_spin", spin_override orelse 2048);
     if ((handoff or spin != 0) and !tree) linux_smoke.dependOn(&b.addFail("worker trials require tree").step);
     options.addOption(bool, "tree_handoff", handoff);
+    const local_status = b.option(bool, "fs-local-status", "Read FS IRQ status on the vCPU");
+    options.addOption(bool, "fs_local_status", local_status orelse false);
     options.addOption(u12, "tree_spin", spin);
     const refresh = b.option(bool, "tree-refresh", "Keep verified cached names valid under pressure") orelse false;
     if (refresh and !entries) linux_smoke.dependOn(&b.addFail("tree-refresh requires tree-entries").step);
