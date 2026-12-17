@@ -11,7 +11,7 @@ const Bridge = @This();
 fd: i32 = -1,
 index: i32 = 0,
 
-pub fn join(fd: i32, name: []const u8, second: bool) !void {
+pub fn join(fd: i32, name: []const u8, slot_index: u8) !void {
     if (!dns.valid(name)) return error.InvalidName;
     if (linux.sendto(fd, name.ptr, name.len, linux.MSG.NOSIGNAL, null, 0) != name.len) return error.SetupFailed;
     var reply: [1]u8 = undefined;
@@ -20,7 +20,7 @@ pub fn join(fd: i32, name: []const u8, second: bool) !void {
     // Only the published service receives the VM's virtio NIC. Its
     // connected route reaches the forwarder without a default route.
     if (reply[0] == 'P') try net.configureLink("eth0", @import("link.zig").guest);
-    try net.configureLink("svc0", dns.addresses[@intFromBool(second)]);
+    try net.configureLink("svc0", dns.addresses[slot_index]);
 }
 
 fn init(self: *Bridge) !void {
@@ -49,7 +49,7 @@ fn init(self: *Bridge) !void {
     self.* = .{ .fd = fd, .index = req.ifru.ivalue };
 }
 
-pub fn respond(self: Bridge, names: [2][]const u8) void {
+pub fn respond(self: Bridge, names: []const []const u8) void {
     var buf: [512]u8 = undefined;
     var from: linux.sockaddr.in = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
@@ -102,11 +102,11 @@ comptime {
     std.debug.assert(@offsetOf(Request, "info") == 44 and @sizeOf(Request) == 112);
 }
 
-pub fn attach(self: *Bridge, pid: i32, second: bool, published: bool) !void {
+pub fn attach(self: *Bridge, pid: i32, slot_index: u8, published: bool) !void {
     if (self.fd < 0) try self.init();
     if (published) try moveUplink(pid);
     // Preserve neighbors' ARP entries across slot reuse.
-    const peer = Peer{ .pid = pid, .mac = .{ 2, 0, 0, 0, 1, dns.addresses[@intFromBool(second)][3], 0, 0 } };
+    const peer = Peer{ .pid = pid, .mac = .{ 2, 0, 0, 0, 1, dns.addresses[slot_index][3], 0, 0 } };
     const request = Request{ .index = self.index, .info = .{ .data = .{ .peer = peer } } };
     try submit(std.mem.asBytes(&request));
 }

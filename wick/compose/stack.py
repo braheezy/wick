@@ -1,4 +1,4 @@
-"""Run native Compose against an isolated Wick pair. Never use the ambient engine."""
+"""Run native Compose against isolated Wick pools. Never use the ambient engine."""
 from pathlib import Path
 import http.client
 import json
@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-def exercise(wick, root, host, restart):
+def exercise(wick, root, host, mode):
     env = dict(PATH=os.environ["PATH"], HOME=str(root), DOCKER_HOST=host,
                DOCKER_CONFIG=str(root / "config"))
 
@@ -43,7 +43,23 @@ def exercise(wick, root, host, restart):
         raise RuntimeError("private backend did not respond")
 
     config = root / "compose.yaml"
-    if restart:
+    if mode == "slots=1":
+        compose("up", "-d", fail=True)
+        assert not invoke("docker", "ps", "-aq")
+        data = json.loads(config.read_text())
+        del data["services"]["web"]
+        config.write_text(json.dumps(data))
+        assert compose("up", "-d") == "create db\nstart db\n"
+        first = inspect("db")["Id"]
+        invoke("docker", "create", "--name", "extra", "alpine", "true", fail=True)
+        assert invoke("docker", "exec", "trial-db-1", "cat", "/data/value") == "kept\n"
+        assert compose("down") == "stop db\nremove db\n"
+        assert compose("up", "-d") == "create db\nstart db\n"
+        assert inspect("db")["Id"] != first
+        invoke("docker", "inspect", first, fail=True)
+        print("Verified single-slot admission, execution, reuse and stale ID rejection")
+        return None
+    if mode == "slots=2":
         port = int(json.loads(config.read_text())["services"]["web"]["ports"][0].split(":")[1])
         assert compose("ps").count("running") == 0
         assert compose("up", "-d") == "create db\nstart db\ncreate web\nstart web\n"
@@ -121,14 +137,14 @@ def main(probe, wick, staging, kernel, seed):
         (root / "store").mkdir()
         disk = root / "disposable.ext4"
         shutil.copyfile(seed, disk)
-        for restart in (False, True):
+        for mode in ("pair", "slots=2", "slots=1"):
             with tempfile.TemporaryDirectory(dir=staging) as stage:
-                boot([probe, stage, kernel], root, disk, wick, restart)
+                boot([probe, stage, kernel], root, disk, wick, mode)
         print("Alpine", (root / "store" / "ref-alpine@latest").read_text().strip())
 
 
-def boot(command, root, disk, wick, restart):
-    args = [*command, "pair", f"volumes={disk}",
+def boot(command, root, disk, wick, mode):
+    args = [*command, mode, f"volumes={disk}",
             f"project-ro={root / 'src'}", f"store={root / 'store'}"]
     log = root / "vm.log"
     with log.open("w") as output, subprocess.Popen(
@@ -145,10 +161,12 @@ def boot(command, root, disk, wick, restart):
                 time.sleep(0.05)
             else:
                 raise RuntimeError("VM startup timeout")
-            port = exercise(str(Path(wick).resolve()), root, host, restart)
+            port = exercise(str(Path(wick).resolve()), root, host, mode)
             vm.terminate()
             if vm.wait(timeout=15) or "VM resources released" not in log.read_text():
                 raise RuntimeError("shutdown failed")
+            if port is None:
+                return
             with socket.socket() as listener:
                 listener.settimeout(1)
                 if listener.connect_ex(("127.0.0.1", port)) == 0:

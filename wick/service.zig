@@ -2,6 +2,7 @@
 // kill and wait4. The guest agent owns the child until it has been reaped.
 const std = @import("std");
 const linux = std.os.linux;
+const limits = @import("slots.zig");
 const protocol = @import("protocol.zig");
 const agent = @import("agent.zig");
 const Job = @import("supervisor.zig").Job;
@@ -10,10 +11,11 @@ const ExecChild = @import("ExecChild.zig");
 
 fd: i32,
 id: u8,
+slot_index: u8,
 pid: i32,
 target: i32,
 saved: *@import("rootfs.zig").LaunchRecord,
-pair: ?*Pair = null,
+pool: ?*Pool = null,
 pending: u8 = 0,
 upload: bool = false,
 last: u8 = 0,
@@ -48,7 +50,7 @@ const Live = struct {
     name: [63]u8 = undefined,
     name_len: usize = 0,
 
-    fn setup(live: *Live, pair: *Pair) !void {
+    fn setup(live: *Live, pool: *Pool) !void {
         const count = linux.recvfrom(live.ready, &live.name, live.name.len, linux.MSG.TRUNC, null, null);
         if (linux.errno(count) == .INTR) return;
         if (count == 0 or linux.errno(count) == .CONNRESET) {
@@ -56,7 +58,7 @@ const Live = struct {
             return;
         }
         if (count > live.name.len or live.name_len != 0 or !@import("discovery.zig").valid(live.name[0..count])) return error.BadSetup;
-        pair.bridge.attach(live.service.pid, live.service.id == '2', live.published) catch |err| {
+        pool.bridge.attach(live.service.pid, live.service.slot_index, live.published) catch |err| {
             std.debug.print("bridge {s}\n", .{@errorName(err)});
             _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
             return;
@@ -64,22 +66,31 @@ const Live = struct {
         if (linux.sendto(live.ready, if (live.published) "P" else "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
     }
 
-    fn start(fd: i32, id: u8, connected: bool, pair: ?*Pair) !Live {
+    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool) !Live {
         // The final writer closes on execve or startup failure. Do not join
         // the child's mount namespace while it is still assembling the root.
         const saved = try @import("rootfs.zig").LaunchRecord.create();
         errdefer saved.destroy();
         var ready: [2]i32 = undefined;
-        if (pair != null) {
+        if (pool != null) {
             if (linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &ready) != 0) return error.SocketPair;
         } else if (linux.pipe2(&ready, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
         errdefer close(ready[0]);
+        const slot_index = if (pool) |p| try limits.decode(id, p.slots.len) else 0;
         const child = blk: {
             defer close(ready[1]);
-            const second = pair != null and id == '2';
-            const setup_fds = if (pair != null) ready else null;
-            const mode: protocol.Mode = if (connected and pair == null) .NAT else .IMG;
-            break :blk try agent.spawnSlot(fd, mode, false, null, null, second, setup_fds, saved);
+            const setup_fds = if (pool != null) ready else null;
+            const mode: protocol.Mode = if (connected and pool == null) .NAT else .IMG;
+            break :blk try agent.spawnSlot(
+                fd,
+                mode,
+                false,
+                null,
+                null,
+                slot_index,
+                setup_fds,
+                saved,
+            );
         };
         errdefer close(child.out);
         errdefer close(child.err);
@@ -89,16 +100,24 @@ const Live = struct {
         if (raw > std.math.maxInt(i32)) return error.PidfdFailed;
         const pidfd: i32 = @intCast(raw);
         var polls: [9]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
-        if (pair == null) polls[0].fd = fd;
+        if (pool == null) polls[0].fd = fd;
         polls[1].fd = child.out;
         polls[2].fd = child.err;
         polls[4].fd = ready[0];
         return .{
             .job = job,
             .ready = ready[0],
-            .published = connected and pair != null,
+            .published = connected and pool != null,
             .polls = polls,
-            .service = .{ .fd = fd, .id = id, .pid = child.pid, .target = pidfd, .saved = saved, .pair = pair },
+            .service = .{
+                .fd = fd,
+                .id = id,
+                .slot_index = slot_index,
+                .pid = child.pid,
+                .target = pidfd,
+                .saved = saved,
+                .pool = pool,
+            },
         };
     }
 
@@ -165,7 +184,7 @@ const Live = struct {
         if (polls[3].revents != 0) return true;
         if (polls[8].revents != 0) try self.reportRefresh(try live.reapRefresh(false));
         if (polls[4].revents != 0) {
-            if (self.pair) |pair| try live.setup(pair) else polls[4].fd = -1;
+            if (self.pool) |pool| try live.setup(pool) else polls[4].fd = -1;
         }
         for (polls[1..3], "OE") |*pipe, kind| {
             if (pipe.revents != 0) try self.drain(pipe, kind, null);
@@ -224,7 +243,7 @@ fn control(self: *Service, awaiting_ack: bool) !bool {
 fn command(self: *Service, buf: []const u8) !void {
     const n = buf.len;
     if (n == 6 and std.mem.eql(u8, buf[0..4], "1 R ")) {
-        if (self.pair == null or !self.pair.?.volumes or self.refresh_pending or
+        if (self.pool == null or !self.pool.?.volumes or self.refresh_pending or
             self.refresh_pid > 0) return error.BadServiceCommand;
         self.refresh_pending = true;
         return;
@@ -255,7 +274,15 @@ fn launch(self: *Service, polls: *[3]linux.pollfd) !void {
     self.pending = 0;
     if (self.grace_ms >= 0) return self.report(125);
     try @import("disk_guest.zig").snapshot(self.upload);
-    const execution = ExecChild.spawn(self.fd, self.target, self.id, self.last, &self.inline_exec, self.pair != null and self.id == '2', self.saved) catch
+    const execution = ExecChild.spawn(
+        self.fd,
+        self.target,
+        self.id,
+        self.last,
+        &self.inline_exec,
+        self.slot_index,
+        self.saved,
+    ) catch
         return self.report(125);
     self.execution = execution;
     polls[0].fd = execution.job.child.out;
@@ -274,7 +301,7 @@ fn report(self: *Service, code: u8) !void {
 }
 
 fn send(self: *Service, line: []const u8) !void {
-    if (self.pair) |pair| return pair.send(self.id, line);
+    if (self.pool) |pool| return pool.send(self.id, line);
     if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
     // One exec and one stop may cross the acknowledgement.
     for (0..3) |_| {
@@ -310,7 +337,7 @@ fn drain(self: *Service, pipe: *linux.pollfd, kind: u8, execution: ?*ExecChild) 
 
 // One console reader and one outstanding guest reply. Slot reuse is fenced
 // by the host's exit acknowledgement, including commands crossing that exit.
-const Pair = struct {
+const Pool = struct {
     volumes: bool,
     network: bool,
     mutation: [32]u8 = undefined,
@@ -318,17 +345,22 @@ const Pair = struct {
     writeback: bool = false,
     bridge: @import("bridge.zig") = .{},
     fd: i32,
-    slots: [2]?Live = .{ null, null },
+    slots: []?Live,
     seeded: bool = false,
     done: bool = false,
 
-    fn receive(self: *Pair, awaiting: ?u8) !bool {
+    fn occupied(self: *const Pool) bool {
+        for (self.slots) |*slot| if (slot.* != null) return true;
+        return false;
+    }
+
+    fn receive(self: *Pool, awaiting: ?u8) !bool {
         var buf: [32]u8 = undefined;
         const n = linux.read(self.fd, &buf, buf.len);
         if (n < 6 or n > buf.len or buf[n - 1] != '\n') return error.BadServiceCommand;
         const line = buf[0..n];
         if (std.mem.eql(u8, line, "1 STOP\n")) {
-            if (self.slots[0] != null or self.slots[1] != null) return error.EarlyStop;
+            if (self.occupied()) return error.EarlyStop;
             self.done = true;
             return true;
         }
@@ -348,7 +380,7 @@ const Pair = struct {
         if (n == 25) {
             const request = try protocol.Request.decode(line);
             if (request.mode != .DET and !(self.network and request.mode == .PUB)) return error.BadServiceCommand;
-            const slot = &self.slots[try protocol.slotIndex(request.id)];
+            const slot = &self.slots[try limits.decode(request.id, self.slots.len)];
             if (slot.* != null) return error.DuplicateStart;
             if (!self.seeded) {
                 try agent.seedClock(request.unix_ns.?);
@@ -357,24 +389,24 @@ const Pair = struct {
             slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self);
             return false;
         }
-        const slot = &self.slots[try protocol.slotIndex(line[4])];
+        const slot = &self.slots[try limits.decode(line[4], self.slots.len)];
         if (slot.*) |*live| {
             try live.service.command(line);
         } else if (awaiting != line[4]) return error.UnknownService;
         return false;
     }
 
-    fn send(self: *Pair, id: u8, line: []const u8) !void {
+    fn send(self: *Pool, id: u8, line: []const u8) !void {
         if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
         // Each slot admits at most one start, one exec, one refresh and one stop before ACK.
         // One shared volume mutation may also cross the acknowledgement.
-        for (0..10) |_| if (try self.receive(id)) return;
+        for (0..4 * self.slots.len + 2) |_| if (try self.receive(id)) return;
         return error.MissingAck;
     }
 
-    fn checkpoint(self: *Pair, frame: []const u8) []const u8 {
+    fn checkpoint(self: *Pool, frame: []const u8) []const u8 {
         const reject = "1 V !\n";
-        if (!self.writeback or self.slots[0] != null or self.slots[1] != null) return reject;
+        if (!self.writeback or self.occupied()) return reject;
         const apply = std.mem.eql(u8, frame, "1 V W apply\n");
         const initial = std.mem.eql(u8, frame, "1 V W init\n");
         if (!apply and !initial and !std.mem.eql(u8, frame, "1 V W scan\n")) return reject;
@@ -386,7 +418,7 @@ const Pair = struct {
         return "1 V +\n";
     }
 
-    fn cycle(self: *Pair) !bool {
+    fn cycle(self: *Pool) !bool {
         if (self.mutation_len != 0) {
             const frame = self.mutation[0..self.mutation_len];
             const reply: []const u8 = if (std.mem.startsWith(u8, frame, "1 V W "))
@@ -399,31 +431,34 @@ const Pair = struct {
             try self.send('V', reply);
             return self.done;
         }
-        var polls: [20]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+        const width = @typeInfo(@FieldType(Live, "polls")).array.len;
+        var storage: [2 + width * limits.max]linux.pollfd = undefined;
+        const polls = storage[0 .. 2 + width * self.slots.len];
+        @memset(polls, .{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
         polls[0].fd = self.fd;
-        polls[19].fd = self.bridge.fd;
+        polls[1].fd = self.bridge.fd;
         var delay: i32 = -1;
-        for (&self.slots, 0..) |*slot, i| {
+        for (self.slots, 0..) |*slot, i| {
             const live = if (slot.*) |*live| live else continue;
             const ms = try live.prepare();
             if (ms >= 0 and (delay < 0 or ms < delay)) delay = ms;
-            @memcpy(polls[1 + 9 * i ..][0..9], &live.polls);
+            @memcpy(polls[2 + width * i ..][0..width], &live.polls);
         }
-        const count = linux.poll(&polls, polls.len, delay);
+        const count = linux.poll(polls.ptr, polls.len, delay);
         if (linux.errno(count) == .INTR) return false;
         if (count > polls.len) return error.ServicePoll;
         if (polls[0].revents != 0 and try self.receive(null)) return true;
-        if (polls[19].revents != 0) {
-            var names: [2][]const u8 = .{ "", "" };
-            for (&self.slots, 0..) |*slot, i| {
+        if (polls[1].revents != 0) {
+            var names: [limits.max][]const u8 = @splat("");
+            for (self.slots, 0..) |*slot, i| {
                 const live = if (slot.*) |*live| live else continue;
                 if (live.polls[4].fd < 0) names[i] = live.name[0..live.name_len];
             }
-            self.bridge.respond(names);
+            self.bridge.respond(names[0..self.slots.len]);
         }
-        for (&self.slots, 0..) |*slot, i| {
+        for (self.slots, 0..) |*slot, i| {
             const live = if (slot.*) |*live| live else continue;
-            for (&live.polls, polls[1 + 9 * i ..][0..9]) |*item, event| {
+            for (&live.polls, polls[2 + width * i ..][0..width]) |*item, event| {
                 item.revents = event.revents;
             }
             if (!try live.step()) continue;
@@ -431,7 +466,7 @@ const Pair = struct {
             const id = live.service.id;
             live.deinit();
             slot.* = null;
-            try @import("cgroup.zig").cleanup(id == '2');
+            try @import("cgroup.zig").cleanup(@intCast(i));
             // Persist even unexported changes before acknowledging stop.
             if (self.writeback) {
                 const io = std.Io.Threaded.global_single_threaded.io();
@@ -448,17 +483,24 @@ const Pair = struct {
     }
 };
 
-pub fn servePair(fd: i32, volumes: bool, network: bool, writeback: bool) !void {
+pub fn servePool(
+    fd: i32,
+    volumes: bool,
+    network: bool,
+    greeting: protocol.PoolMode.Greeting,
+) !void {
+    var records: [limits.max]?Live = @splat(null);
     try @import("cgroup.zig").init();
-    var pair = Pair{
+    var pool = Pool{
         .fd = fd,
         .volumes = volumes,
         .network = network,
-        .writeback = writeback,
+        .writeback = greeting.mode == .SYNC,
+        .slots = records[0..greeting.count],
     };
-    defer if (pair.bridge.fd >= 0) close(pair.bridge.fd);
-    defer for (&pair.slots) |*slot| {
+    defer if (pool.bridge.fd >= 0) close(pool.bridge.fd);
+    defer for (pool.slots) |*slot| {
         if (slot.*) |*live| live.deinit();
     };
-    while (!pair.done and !try pair.cycle()) {}
+    while (!pool.done and !try pool.cycle()) {}
 }

@@ -102,10 +102,16 @@ pub fn main(init: std.process.Init) !void {
         args = args[0 .. args.len - 1];
     }
     if (trial.store != null and fs_enabled and args.len == expected + 1 and
-        (std.mem.eql(u8, args[expected], "serve") or std.mem.eql(u8, args[expected], "pair")))
+        (std.mem.eql(u8, args[expected], "serve") or std.mem.eql(u8, args[expected], "pair") or
+            std.mem.startsWith(u8, args[expected], "slots=")))
     {
-        trial.pair = std.mem.eql(u8, args[expected], "pair");
-        if (trial.pair and (net_enabled or balloon_enabled))
+        const mode = args[expected];
+        if (std.mem.eql(u8, mode, "pair")) {
+            trial.slot_count = @import("wick").slots.legacy;
+        } else if (std.mem.startsWith(u8, mode, "slots=")) {
+            trial.slot_count = try @import("wick").slots.capacity(mode["slots=".len..]);
+        }
+        if (trial.slot_count != null and (net_enabled or balloon_enabled))
             return error.UnsupportedPairOptions;
         trial.serve = true;
         args = args[0..expected];
@@ -269,7 +275,7 @@ pub fn main(init: std.process.Init) !void {
         const project = try gpa.create(Export);
         project.* = .{};
         if (trial.state_path) |state_path| {
-            if (!trial.pair) return error.RequiresPair;
+            if (trial.slot_count == null) return error.RequiresPair;
             source_root = try Export.pinProject(init.io, path, root.?, trial.store.?, volume_path);
             state_root = try Export.pinProject(
                 init.io,
@@ -482,7 +488,7 @@ fn imageSession(
         if (trial.watch_budget) |budget| workspace.watch_budget = budget;
         workspace.use_bulk = trial.workspace_bulk;
         workspace.persistent = trial.workspace_disk;
-        if (trial.profile_disk and !trial.pair) return error.RequiresPair;
+        if (trial.profile_disk and trial.slot_count == null) return error.RequiresPair;
         workspace.trace_follow = trial.trace_follow;
         workspace.profile_disk = trial.profile_disk;
         workspace.transport = trial.transport;
@@ -490,7 +496,7 @@ fn imageSession(
     }
     defer if (trial.replica) workspace.deinit();
     const feed = if (wick_enabled and volumes_enabled and trial.follow) blk: {
-        if (!trial.pair) return error.RequiresPair;
+        if (trial.slot_count == null) return error.RequiresPair;
         try workspace.subscribe(trial.project.?);
         workspace.enableRecent();
         break :blk feed_open(trial.project.?.ptr, &workspace) orelse return error.WorkspaceFeed;
@@ -512,25 +518,10 @@ fn imageSession(
     }
     server.image_stage = stage;
     server.prepared.overlay = trial.overlay;
-    var peer: @import("wick") = undefined;
-    if (trial.pair) {
-        peer = .{
-            .listener = server.listener,
-            .shutdown_fd = signals.fd,
-            .slot = '2',
-            .primary = &server,
-            .prepared = .{ .overlay = trial.overlay },
-            .volumes = volumes_enabled,
-            .image_stage = stage,
-            .project = server.project,
-            .workspace = server.workspace,
-            .writeback = server.writeback,
-        };
-        server.slot = '1';
-        server.peer = &peer;
-    }
-    defer if (trial.pair) peer.deinit();
     server.volumes = volumes_enabled;
+    var pool: @import("wick").Pool = undefined;
+    if (trial.slot_count) |count| try pool.init(std.heap.page_allocator, &server, count);
+    defer if (trial.slot_count != null) pool.deinit(std.heap.page_allocator);
     server.lose_exit = lose_exit;
     trial.foreground = &server;
     for (0..2) |attempt| {
@@ -538,7 +529,7 @@ fn imageSession(
             // Linux 6.12 may reset the console before PSCI poweroff. Either
             // exit invalidates the guest. Never replay the interrupted job.
             if (err != error.GuestDisconnected and err != error.ControlReset) return err;
-            if (trial.pair) return err;
+            if (trial.slot_count != null) return err;
             const backend = root.backend();
             backend.reset(backend.context);
             try server.guestLost();
@@ -555,7 +546,7 @@ fn imageSession(
 const Trial = struct {
     serve: bool = false,
     overlay: bool = true,
-    pair: bool = false,
+    slot_count: ?u8 = null,
     project: ?[:0]const u8 = null,
     snapshot: bool = false,
     cache_probe: bool = false,
@@ -719,9 +710,8 @@ fn bootGuest(
                 trial.policy != .clients and scheduler == null);
         }
         if (trial.store) |dir| {
-            server.image_store = .{ .io = io, .allocator = std.heap.page_allocator, .dir = dir };
+            server.setImageStore(.{ .io = io, .allocator = std.heap.page_allocator, .dir = dir });
         }
-        if (server.peer) |sibling| sibling.image_store = server.image_store;
         server.source = if (trial.store == null) trial.source else null;
         server.fail_start = @import("options").fail_start and iteration == 0;
         server.cache = cache_enabled;
@@ -771,13 +761,11 @@ fn bootGuest(
     if (nat_enabled) {
         nat.* = .{ .context = vm, .wake = wakeVm };
         try nat.init();
-        server.nat = nat;
-        if (server.peer) |sibling| sibling.nat = nat;
+        server.setNat(nat);
         devices.net.backend = .{ .context = nat, .exchange = Nat.transmit, .queued = true };
     }
     defer if (nat_enabled) {
-        server.nat = null;
-        if (server.peer) |sibling| sibling.nat = null;
+        server.setNat(null);
         nat.deinit();
     };
     try vm.start(io, .{

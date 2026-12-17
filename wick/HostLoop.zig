@@ -1,5 +1,5 @@
 // libxev 451a2bc0 src/backend/kqueue.zig, ReadBuffer.slice and Loop.run.
-// The pair worker owns every completion and partial request. Callbacks only
+// The pool worker owns every completion and partial request. Callbacks only
 // record readiness. Dispatch happens after run returns, before reusing a slot.
 const HostLoop = @This();
 const std = @import("std");
@@ -82,7 +82,7 @@ const Follow = struct {
     }
 
     fn active(server: *Server) ?*Server {
-        for ([_]*Server{ server, server.peer.? }) |slot| {
+        for (server.pool.?.all()) |slot| {
             if (slot.state == .running and slot.detached.project) return slot;
         }
         return null;
@@ -135,7 +135,7 @@ const Preparation = struct {
     dir: std.Io.Dir = undefined,
     cache: image.Prepared = .{},
     digest: ?image.Digest = null,
-    second: bool = false,
+    slot_index: u8 = 0,
     result: anyerror!void = {},
     signal: [2]i32 = .{ -1, -1 },
     watch: Watch = .{},
@@ -145,7 +145,7 @@ const Preparation = struct {
 
     fn run(self: *Preparation) void {
         self.result = if (self.digest) |digest|
-            self.store.prepare(self.dir, self.second, digest, &self.cache)
+            self.store.prepare(self.dir, self.slot_index, digest, &self.cache)
         else
             self.target.workspace.?.publish();
         Server.close(self.signal[1]); // EOF wakes the one-shot read.
@@ -159,7 +159,7 @@ const Preparation = struct {
         self.dir = target.image_stage.?;
         self.cache = target.prepared;
         self.digest = target.preparation.?.digest;
-        self.second = target.slot == '2';
+        self.slot_index = target.index;
         @memcpy(self.buffer[0..bytes.len], bytes);
         self.count = bytes.len;
         if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0) return error.SocketPairFailed;
@@ -252,7 +252,7 @@ pub fn destroy(self: *HostLoop) void {
     if (self.follow.scans != 0) std.log.info("workspace scans={d}", .{self.follow.scans});
     if (self.preparation.thread != null) {
         const target = self.preparation.target;
-        self.preparation.finish(target.primary orelse target, true);
+        self.preparation.finish(target.primary(), true);
     }
     for (&self.clients) |*client| Server.close(client.fd);
     std.heap.page_allocator.destroy(self);
@@ -327,8 +327,8 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 if (!client.watch.ready) continue;
                 try client.handle(&self.loop, server);
                 if (self.preparation.thread == null) {
-                    const target = if (server.preparation != null) server else server.peer.?;
-                    if (target.preparation) |job| {
+                    if (server.pool.?.preparing()) |target| {
+                        const job = target.preparation.?;
                         self.preparation.start(&self.loop, target, client.buffer[0..client.count]) catch {
                             target.preparation = null;
                             Server.respond(job.fd, "503 Service Unavailable", "{}") catch {};
@@ -381,7 +381,6 @@ test "shutdown joins outstanding base preparation before releasing the request" 
     defer Server.close(sockets[1]);
     var target = Server{
         .listener = -1,
-        .slot = '1',
         .image_stage = tmp.dir,
         .image_store = .{ .io = t.io, .dir = tmp.dir, .allocator = std.heap.page_allocator },
         .preparation = .{ .fd = sockets[0], .digest = @as(@import("image.zig").Digest, @splat('0')) },
@@ -408,7 +407,6 @@ test "shutdown joins workspace scan and releases its reserved client" {
     defer Server.close(sockets[1]);
     var target = Server{
         .listener = -1,
-        .slot = '1',
         .state = .running,
         .image_stage = stage.dir,
         .image_store = .{ .io = t.io, .dir = stage.dir, .allocator = std.heap.page_allocator },

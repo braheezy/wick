@@ -1,10 +1,10 @@
-// Wick pair API v1. GET /wick/compose/v1 reads both slots in one event-loop
+// Wick pair API v1. GET /wick/compose/v1 reads the pool in one event-loop
 // turn. ContainerCreate.WickCompose carries identity, never a host path.
 const std = @import("std");
 const Str = []const u8;
 
 pub const route = "/wick/compose/v1";
-pub const slots = 2;
+pub const slots = @import("../slots.zig").max;
 pub const images_query = route ++ "?images=";
 
 pub const Image = struct { name: Str, digest: ?Str };
@@ -50,6 +50,7 @@ pub const Container = struct {
 };
 
 pub const Snapshot = struct {
+    capacity: u8 = @import("../slots.zig").legacy,
     containers: []const Container,
     images: []const Image,
     volumes: bool,

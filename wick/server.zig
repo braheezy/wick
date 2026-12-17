@@ -8,6 +8,8 @@ pub const Bulk = @import("Bulk.zig");
 pub const Port = @import("binary.zig").Port;
 pub const Session = @import("Session.zig");
 const Server = @This();
+pub const Pool = @import("Pool.zig");
+pub const slots = @import("slots.zig");
 pub const Writeback = @import("Writeback.zig");
 pub const Workspace = @import("Workspace.zig");
 pub const echo = @import("echo.zig");
@@ -21,11 +23,8 @@ const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, ed
 
 listener: i32,
 writeback: ?*Writeback = null,
-// The primary owns the listener. Only its lifecycle worker touches the
-// sibling record, which borrows the listener, store and shutdown descriptor.
-peer: ?*Server = null,
-primary: ?*Server = null,
-slot: ?u8 = null,
+pool: ?*Pool = null,
+index: u8 = 0,
 start_pending: bool = false,
 refresh: enum { idle, pending, sent } = .idle,
 refresh_failures: u8 = 0,
@@ -123,7 +122,9 @@ pub fn deinit(self: *Server) void {
     self.registry.deinit();
     self.execution.finish(self, 125);
     self.clearStage();
-    if (self.image_stage) |dir| if (self.image_store) |store| self.prepared.clear(store.io, dir, self.slot == '2');
+    if (self.image_stage) |dir| {
+        if (self.image_store) |store| self.prepared.clear(store.io, dir, self.index);
+    }
     close(self.attached);
     close(self.waiting);
     close(self.detached.stop_fd);
@@ -133,7 +134,7 @@ pub fn deinit(self: *Server) void {
         for (self.peers) |peer| close(peer);
         return;
     }
-    if (self.slot == '2' or self.job_id != null or self.inputs != null) return; // Borrowed listener.
+    if (self.index != 0 or self.job_id != null or self.inputs != null) return; // Borrowed listener.
     close(self.listener);
     unlink(&self.path);
     removeDir(&self.directory);
@@ -281,13 +282,50 @@ fn owns(self: *Server, path: []const u8) bool {
         self.detached.matches(path) != null;
 }
 
+// Install shared backends before starting the worker and detach NAT after join.
+pub fn setImageStore(self: *Server, store: @import("image.zig").Store) void {
+    std.debug.assert(self.index == 0);
+    self.image_store = store;
+    if (self.pool) |pool| {
+        for (pool.extra) |*record| record.image_store = store;
+    }
+}
+
+pub fn setNat(self: *Server, nat: ?*Nat) void {
+    std.debug.assert(self.index == 0);
+    self.nat = nat;
+    if (self.pool) |pool| {
+        for (pool.extra) |*record| record.nat = nat;
+    }
+}
+
+pub fn primary(self: *Server) *Server {
+    return if (self.pool) |pool| pool.records[0] else self;
+}
+
+fn otherOwner(self: *Server, path: []const u8) ?*Server {
+    const pool = self.pool orelse return null;
+    for (pool.all()[1..]) |record| {
+        if (record.owns(path)) return record;
+    }
+    return null;
+}
+
+fn awaitingInspect(self: *Server) bool {
+    if (self.execution.awaiting_inspect) return true;
+    if (self.pool) |pool| {
+        for (pool.extra) |*record| if (record.execution.awaiting_inspect) return true;
+    }
+    return false;
+}
+
 fn retains(self: *const Server, fd: i32) bool {
     if (self.preparation) |job| if (job.fd == fd) return true;
     return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or
         self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
 }
 
-fn snapshot(self: *const Server, peer: *const Server, fd: i32, path: []const u8) !void {
+fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     var images: [compose.slots]compose.Image = undefined;
     var digests: [compose.slots]@import("image.zig").Digest = undefined;
     var image_count: usize = 0;
@@ -308,7 +346,7 @@ fn snapshot(self: *const Server, peer: *const Server, fd: i32, path: []const u8)
     } else if (!std.mem.eql(u8, path, compose.route)) return error.InvalidQuery;
     var containers: [compose.slots]compose.Container = undefined;
     var count: usize = 0;
-    for ([_]*const Server{ self, peer }) |slot| {
+    for (self.pool.?.all()) |slot| {
         if (slot.state == .empty) continue;
         const d = &slot.detached;
         containers[count] = .{
@@ -331,6 +369,7 @@ fn snapshot(self: *const Server, peer: *const Server, fd: i32, path: []const u8)
     var buffer: [8192]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     try std.json.Stringify.value(compose.Snapshot{
+        .capacity = @intCast(self.pool.?.all().len),
         .containers = containers[0..count],
         .images = images[0..image_count],
         .volumes = self.volumes,
@@ -348,16 +387,15 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     if (self.image_stage != null and std.mem.eql(u8, request.method, "GET") and
         std.mem.eql(u8, path, "/containers/json"))
         return self.detached.list(self, fd, request.path);
-    if (self.peer) |peer| {
+    if (self.pool) |pool| {
         if (std.mem.eql(u8, path, compose.route) and std.mem.eql(u8, request.method, "GET")) {
-            return self.snapshot(peer, fd, request.path);
+            return self.snapshot(fd, request.path);
         }
         if (self.volume_store.op != .idle and !std.mem.eql(u8, path, "/_ping"))
             return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
         if (post and std.mem.eql(u8, request.path, "/wick/workspace/sync")) {
             const wb = self.writeback orelse return error.NoExport;
-            if (self.state == .running or peer.state == .running or
-                self.preparation != null or peer.preparation != null)
+            if (pool.running() or pool.preparing() != null)
                 return respond(fd, "409 Conflict", "{\"message\":\"stop services first\"}");
             try wb.begin();
             self.volume_store.op = if (wb.initial) .initialize else .snapshot;
@@ -367,26 +405,22 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         const create = post and std.mem.eql(u8, path, "/containers/create");
         const pull = post and std.mem.eql(u8, path, "/images/create");
         if ((create or pull or std.mem.startsWith(u8, path, "/volumes/")) and
-            (self.preparation != null or peer.preparation != null))
+            pool.preparing() != null)
             return respond(fd, "409 Conflict", "{\"message\":\"preparation in progress\"}");
-        if (create) {
-            const candidate = try Detached.init(request.path, "");
-            const name = candidate.name[0..candidate.name_len];
-            for ([_]*Server{ self, peer }) |record| {
-                if (record.state != .empty and name.len > 0 and
-                    std.ascii.eqlIgnoreCase(name, record.detached.name[0..record.detached.name_len]))
-                    return respond(fd, "409 Conflict", "{\"message\":\"container name in use\"}");
-            }
-        }
-        // Pair image pulls update the shared store independently of slot
-        // occupancy. This lets a failed pull leave running services intact.
+        // Pulling updates the shared store independently of slot occupancy.
         if (pull) return self.pullImage(fd, request.path);
         if (create) {
-            if (self.state != .empty) {
-                if (peer.state == .empty) return peer.handleSlot(fd, request, path, post);
-                return respond(fd, "409 Conflict", "{\"message\":\"both service slots occupied\"}");
-            }
-        } else if (peer.owns(path)) return peer.handleSlot(fd, request, path, post);
+            const candidate = try Detached.init(request.path, "");
+            const record = pool.available(candidate.name[0..candidate.name_len]) catch |err| {
+                const body = switch (err) {
+                    error.NameInUse => "{\"message\":\"container name in use\"}",
+                    error.NoFreeSlot => "{\"message\":\"all service slots occupied\"}",
+                };
+                return respond(fd, "409 Conflict", body);
+            };
+            return record.handleSlot(fd, request, path, post);
+        }
+        if (self.otherOwner(path)) |record| return record.handleSlot(fd, request, path, post);
     }
     return self.handleSlot(fd, request, path, post);
 }
@@ -394,18 +428,17 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
 pub fn awaitWorkspace(self: *Server, fd: i32) !bool {
     if (!self.detached.project) return false;
     const workspace = self.workspace orelse return false;
-    if (self.slot == null) {
+    if (self.pool == null) {
         try workspace.publish();
         return false;
     }
-    // Pair sessions share the coordinator. Only the reserved request may
+    // Pooled sessions share the coordinator. Only the reserved request may
     // resume after join. Other slots may keep running unrelated commands.
     if (self.preparation) |job| {
         if (job.fd == fd and job.digest == null) return false;
         return error.PreparationBusy;
     }
-    const sibling = self.primary orelse self.peer.?;
-    if (sibling.preparation != null) return error.PreparationBusy;
+    if (self.pool.?.preparing() != null) return error.PreparationBusy;
     if (!try workspace.needsScan()) return false;
     self.preparation = .{ .fd = fd, .digest = null };
     return true;
@@ -475,7 +508,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         );
         defer config.deinit();
         const value = config.value;
-        if (self.slot != null and (value.AttachStdout or value.AttachStderr or value.AttachStdin))
+        if (self.pool != null and (value.AttachStdout or value.AttachStderr or value.AttachStdin))
             return error.DetachedOnly;
         const connected = std.mem.eql(u8, value.HostConfig.NetworkMode, "wick-local");
         const args = value.Cmd orelse &.{};
@@ -500,13 +533,14 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         const net = value.HostConfig.NetworkMode;
         const standard = std.mem.eql(u8, net, "none") or
             (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
-        const private = self.slot != null and image_run and std.mem.eql(u8, net, "wick");
+        const private = self.pool != null and image_run and std.mem.eql(u8, net, "wick");
         if ((!standard and !connected and !private) or has_volumes or value.Tty or
             (!image_run and args.len != 0 and fixture == null))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
         }
-        const can_publish = self.nat != null and image_run and (if (self.slot != null) private else !std.mem.eql(u8, net, "none"));
+        const publishable = if (self.pool != null) private else !std.mem.eql(u8, net, "none");
+        const can_publish = self.nat != null and image_run and publishable;
         const limits = @import("Limits.zig").parse(value.HostConfig) catch {
             const message = "{\"message\":\"invalid or unsupported limits\"}";
             return respond(fd, "400 Bad Request", message);
@@ -514,12 +548,12 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         if (!image_run and limits.enabled()) return error.UnsupportedLimits;
         const binding = publish.parse(value.HostConfig, can_publish) catch
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
-        const online = can_publish and (self.slot == null or binding != null);
-        if (online and self.slot != null) {
-            const sibling = self.primary orelse self.peer.?;
+        const online = can_publish and (self.pool == null or binding != null);
+        if (online and self.pool != null) for (self.pool.?.all()) |sibling| {
+            if (sibling == self) continue;
             if (sibling.online and (sibling.state == .running or sibling.state == .created))
                 return respond(fd, "409 Conflict", "{\"message\":\"published interface in use\"}");
-        }
+        };
         const named = if (image_run)
             try mounts.imageMount(value.HostConfig, self.project, self.volumes)
         else
@@ -544,11 +578,11 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             .{};
         const container_name = detached.name[0..detached.name_len];
         if (value.WickCompose) |owner| {
-            if (self.slot == null or !image_run) return error.RequiresPair;
+            if (self.pool == null or !image_run) return error.RequiresPair;
             detached.identity = try compose.Identity.init(owner, container_name);
         }
-        if (private) {
-            const sibling = self.primary orelse self.peer.?;
+        if (private) for (self.pool.?.all()) |sibling| {
+            if (sibling == self) continue;
             if (sibling.state != .empty and sibling.detached.private) {
                 const other = sibling.detached.identity.get();
                 const project = if (value.WickCompose) |o| o.project else "";
@@ -557,7 +591,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     return respond(fd, "409 Conflict", "{\"message\":\"network in use\"}");
                 }
             }
-        }
+        };
         const alias = if (value.WickCompose) |o| o.service else container_name;
         const service_name = if (private) alias else "";
         if (private and !@import("discovery.zig").valid(service_name))
@@ -578,12 +612,12 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                         return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                     return err;
                 };
-                if (self.slot != null and !self.prepared.matches(digest)) {
+                if (self.pool != null and !self.prepared.matches(digest)) {
                     if (self.preparation != null) return error.ImageChanged;
                     self.preparation = .{ .fd = fd, .digest = digest };
                     return;
                 }
-                try store.prepare(dir, self.slot == '2', digest, &self.prepared);
+                try store.prepare(dir, self.index, digest, &self.prepared);
             }
             store.stageMounted(
                 dir,
@@ -598,7 +632,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 limits,
                 cwd,
                 service_name,
-                self.slot == '2',
+                self.index,
                 if (self.serving()) &self.prepared else null,
             ) catch |err| {
                 if (err == error.FileNotFound)
@@ -608,14 +642,16 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             self.staged = true;
         }
         errdefer self.clearStage();
-        const next = self.slot orelse if (self.number == '9') '1' else self.number + 1;
+        const next = if (self.pool != null)
+            slots.id(self.index)
+        else if (self.number == '9') '1' else self.number + 1;
         try self.assignId(next);
         const pending = if (named != null and !bind)
-            try (self.primary orelse self).volume_store.mount(fd, named.?.name)
+            try self.primary().volume_store.mount(fd, named.?.name)
         else
             false;
         if (pending) {
-            (self.primary orelse self).volume_store.second = self.slot == '2';
+            self.primary().volume_store.slot_index = self.index;
         } else try self.created(fd);
         self.execution = .{};
         self.detached = detached;
@@ -667,7 +703,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             (self.state == .created or (self.scheduled and self.state == .running)) and
             self.attached < 0)
         {
-            if (self.slot != null) return error.DetachedOnly;
+            if (self.pool != null) return error.DetachedOnly;
             try send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
                 "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
             self.attached = fd;
@@ -715,7 +751,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     std.debug.assert(previous & 1 == 0);
                 }
             }
-            self.start_pending = self.slot != null;
+            self.start_pending = self.pool != null;
             self.detached.enabled = detach;
             self.state = .running;
             return;
@@ -815,7 +851,11 @@ pub fn acceptRequest(self: *Server) !void {
 }
 
 pub fn releaseClient(self: *Server, fd: i32) void {
-    if (!self.retains(fd) and (self.peer == null or !self.peer.?.retains(fd))) close(fd);
+    if (self.retains(fd)) return;
+    if (self.pool) |pool| {
+        for (pool.extra) |*record| if (record.retains(fd)) return;
+    }
+    close(fd);
 }
 
 pub fn dispatch(self: *Server, fd: i32, request: Request) !void {
@@ -844,7 +884,7 @@ fn clearStage(self: *Server) void {
     if (!self.staged) return;
     const io = self.image_store.?.io;
     const dir = self.image_stage.?;
-    dir.deleteFile(io, if (self.slot == '2') @import("launch.zig").second_path else @import("launch.zig").path) catch |err| {
+    dir.deleteFile(io, @import("launch.zig").paths[self.index]) catch |err| {
         std.log.warn("image staging cleanup failed: {s}", .{@errorName(err)});
         return;
     };
@@ -934,7 +974,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         try self.finish(self.exit_code);
         if (self.replay) try self.verify();
         if (self.automatic) self.state = .empty;
-        if (self.slot != null) {
+        if (self.pool != null) {
             output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
             return 6;
         }
@@ -969,9 +1009,8 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
 pub fn drainExec(self: *Server) void {
     const io = self.image_store.?.io;
     const start = std.Io.Clock.awake.now(io);
-    for (0..4) |_| {
-        if (!self.execution.awaiting_inspect and
-            (self.peer == null or !self.peer.?.execution.awaiting_inspect)) return;
+    for (0..2 * slots.max) |_| {
+        if (!self.awaitingInspect()) return;
         waitFor(self.listener, self.cancel, -1, remaining(io, start)) catch return;
         const fd = self.acceptReady() catch return;
         defer close(fd);
@@ -984,7 +1023,7 @@ pub fn drainExec(self: *Server) void {
             count += @intCast(n);
             const req = (Request.parse(&buffer, count) catch break) orelse continue;
             if (std.mem.eql(u8, req.method, "GET") and std.mem.startsWith(u8, req.path, "/exec/")) {
-                const target = if (self.peer != null and self.peer.?.owns(req.path)) self.peer.? else self;
+                const target = self.otherOwner(req.path) orelse self;
                 target.execution.handle(target, fd, req, req.path) catch break;
             } else respond(fd, "503 Service Unavailable", "{}") catch break;
             break;

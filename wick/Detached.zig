@@ -96,12 +96,12 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     try result.writeByte('[');
     if (server.state != .empty and (all or server.state == .running))
         try self.writeEntry(server, &result);
-    if (server.peer) |peer| {
+    if (server.pool) |pool| for (pool.extra) |*peer| {
         if (peer.state != .empty and (all or peer.state == .running)) {
             if (result.buffered().len > 1) try result.writeByte(',');
             try peer.detached.writeEntry(peer, &result);
         }
-    }
+    };
     try result.writeByte(']');
     try Server.respond(fd, "200 OK", result.buffered());
 }

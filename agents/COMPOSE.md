@@ -66,7 +66,7 @@ Limits are 256 KiB, 8,192 parser events, 16 levels and 128 services.
 
 ## Planning and execution
 
-Point `DOCKER_HOST` at the private socket printed by a Wick pair session.
+Point `DOCKER_HOST` at the private socket printed by a Wick service pool.
 The existing [volume probe](VOLUMES.md) describes disk preparation. To
 start a session with a single authorized read-only source, use absolute paths
 and empty private stage and store directories.
@@ -74,7 +74,7 @@ and empty private stage and store directories.
 ```sh
 zig build linux-smoke -Dwick=true -Dtree=true -Dwick-volumes=true \
   -Dwick-nat=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
-  "$kernel" pair "volumes=$work/working.ext4" "project-ro=$work/src" "store=$work/store"
+  "$kernel" slots=2 "volumes=$work/working.ext4" "project-ro=$work/src" "store=$work/store"
 ```
 
 In a second terminal with that socket and a Compose file, run the installed
@@ -97,8 +97,8 @@ IDs. Wick schedules startup in dependency order and teardown in reverse.
 The guest resolves a service by its DNS name even when its container changes.
 Short dependencies imply startup order only.
 
-1. `GET /wick/compose/v1` returns the pair's inventory, capabilities and,
-   with `?images=ref,ref`, local manifest digests. Only validated single-component
+1. `GET /wick/compose/v1` returns the pool's capacity, inventory and capabilities.
+   Add `?images=ref,ref` to request local manifest digests. Only validated single-component
    Docker Hub references are accepted. Slot metadata owns its strings.
    Container names follow `project-service-1`. List and inspect expose project,
    service and Wick's own configuration hash as Compose labels.
@@ -114,13 +114,14 @@ Short dependencies imply startup order only.
    the prior container. There is no cross-client transaction or startup health
    check. The snapshot can become stale during concurrent operations.
 
-The runtime supports two slots, one private network, one explicit 127.0.0.1 TCP
+The [pool](DETACHED.md#configurable-service-pool) supports one or two slots,
+one private network, one explicit 127.0.0.1 TCP
 publication, one export and one mount per service. A different project cannot
 join an occupied private network. Service names must be DNS labels, container
 names at most 64 bytes and resolved volume names at most 24 bytes. Use an
 explicit `127.0.0.1:HOST:TARGET` mapping. Wick refuses an unspecified host
 address at runtime. Only the selected local tag is compared. Remote tag
-updates require a separate pull. The pair worker can pause during registry
+updates require a separate pull. The lifecycle worker can pause during registry
 requests. Managed container identity is session-local. Image and volume
 stores persist when the same paths are reused.
 
@@ -151,3 +152,9 @@ After a signal shutdown with both services live, the listener closed.
 A second VM found no live containers, used the cached image, served the
 original data over HTTP and shut down cleanly. The fixture pulls the current
 Alpine tag on the first boot and reports its digest for subsequent comparisons.
+
+The pool regression runs three successive boots using `pair`, `slots=2` and
+`slots=1`. The final boot rejects the two-service project before creating
+anything. A single service can read the persisted data, fill the available
+capacity and start again with a fresh ID after removal. Docker cannot inspect
+the retired ID.

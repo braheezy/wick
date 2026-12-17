@@ -7,14 +7,14 @@ const Io = std.Io;
 const Str = []const u8;
 pub const magic = "WICKIMG1";
 pub const archive = "wick-base";
-pub const second_archive = "wick-base-2";
+pub const archives = @import("slots.zig").paths(archive, false, "");
 pub const Base = struct {
     manifest: Str,
     overlay: bool = true,
     diff_ids: []const Str,
 };
 pub const path = "launch";
-pub const second_path = "launch-2";
+pub const paths = @import("slots.zig").paths(path, false, "");
 pub const settings_max = 16384;
 pub const tar_max = 32 * 1024 * 1024;
 pub const Limits = @import("Limits.zig");

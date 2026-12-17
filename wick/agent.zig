@@ -140,16 +140,16 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             if (!cache or balloon or network) return error.UnsupportedSession;
             return @import("supervisor.zig").serve(fd, frame[0..size]);
         }
-        const sync = volumes and size == 7 and std.mem.eql(u8, frame[0..7], "1 SYNC\n");
-        const pages = volumes and size == 7 and std.mem.eql(u8, frame[0..7], "1 PAGE\n");
-        const pair = size == 7 and std.mem.eql(u8, frame[0..7], "1 PAIR\n");
-        if (index == 0 and (pages or sync or pair)) {
-            if (cache or balloon) return error.UnsupportedSession;
-            try @import("rootfs.zig").initBases(true);
-            if (pair) try mountSource();
-            if (pages) try @import("disk_guest.zig").map();
-            defer if (pages) @import("disk_guest.zig").unmap();
-            return @import("service.zig").servePair(fd, volumes, network, sync);
+        if (index == 0 and size <= frame.len) {
+            if (try protocol.PoolMode.decode(frame[0..size])) |greeting| {
+                if (cache or balloon) return error.UnsupportedSession;
+                if (greeting.mode != .PAIR and !volumes) return error.UnsupportedSession;
+                try @import("rootfs.zig").initBases(greeting.count);
+                if (greeting.mode == .PAIR) try mountSource();
+                if (greeting.mode == .PAGE) try @import("disk_guest.zig").map();
+                defer if (greeting.mode == .PAGE) @import("disk_guest.zig").unmap();
+                return @import("service.zig").servePool(fd, volumes, network, greeting);
+            }
         }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) {
             if (trace_lifecycle) try reportLifecycle();
@@ -170,7 +170,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         }
         if (!image and index >= protocol.runs_max) return error.RunLimit;
         if (!cgroup_mounted and image) {
-            try @import("rootfs.zig").initBases(false);
+            try @import("rootfs.zig").initBases(1);
             try cgroup.init();
             try mountSource();
             cgroup_mounted = true;
@@ -178,7 +178,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         if (detached) {
             const online = request.mode == .PUB;
             const code = @import("service.zig").serve(fd, request.id, online) catch 125;
-            try cgroup.cleanup(false);
+            try cgroup.cleanup(0);
             try reportExit(fd, request.id, code);
             previous_service = request.id;
             continue;
@@ -192,7 +192,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
             const io = std.Io.Threaded.global_single_threaded.io();
             var streams: [2]ImageOutput = .{ .{}, .{} };
             if (try collect(io, child, &streams) != 0) return error.FailedLossProbe;
-            try cgroup.cleanup(false);
+            try cgroup.cleanup(0);
             return;
         }
         try run(fd, request.id, request.mode, cache);
@@ -325,11 +325,11 @@ fn waitExit(pid: i32, remaining_ms: i32) !void {
 fn runImage(fd: i32, id: u8, io: std.Io, child: Child) !void {
     var streams: [2]ImageOutput = .{ .{}, .{} };
     const code = collect(io, child, &streams) catch |err| {
-        try cgroup.cleanup(false);
+        try cgroup.cleanup(0);
         return reportExit(fd, id, if (err == error.CommandTimeout) 124 else 125);
     };
     if (trace_lifecycle) completions +|= 1;
-    try cgroup.cleanup(false);
+    try cgroup.cleanup(0);
     for (&streams, "OE") |*stream, kind| {
         if (stream.len == 0) continue;
         var line: [32]u8 = undefined;
@@ -394,10 +394,19 @@ pub fn spawnFixture(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8) !Chil
 }
 
 pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32) !Child {
-    return spawnSlot(fd, mode, cache, arg, input, false, null, null);
+    return spawnSlot(fd, mode, cache, arg, input, 0, null, null);
 }
 
-pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32, second: bool, setup: ?[2]i32, saved: ?*@import("rootfs.zig").LaunchRecord) !Child {
+pub fn spawnSlot(
+    fd: i32,
+    mode: Mode,
+    cache: bool,
+    arg: ?[*:0]const u8,
+    input: ?i32,
+    slot_index: u8,
+    setup: ?[2]i32,
+    saved: ?*@import("rootfs.zig").LaunchRecord,
+) !Child {
     const mounted = mode != .RUN;
     if (shared_source and !mode.image()) return error.UnsupportedSession;
     const volume = mode.volume();
@@ -449,7 +458,13 @@ pub fn spawnSlot(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?
         }
         if (mode == .IMG or mode == .NAT) {
             if (mode == .NAT) @import("network.zig").configureNat() catch std.process.exit(40);
-            @import("rootfs.zig").run(io, mode == .NAT, second, if (setup) |ends| ends[1] else null, saved) catch |err| {
+            @import("rootfs.zig").run(
+                io,
+                mode == .NAT,
+                slot_index,
+                if (setup) |ends| ends[1] else null,
+                saved,
+            ) catch |err| {
                 std.debug.print("{s}\n", .{@errorName(err)});
                 std.process.exit(126);
             };

@@ -292,6 +292,66 @@ After layer extraction, the launcher mounts a private 64 KiB tmpfs at
 and urandom only. The image root and project mounts retain NODEV. The
 offline policy check exercises null and zero in the service and exec child.
 
+## Configurable service pool
+
+Select `slots=1` or `slots=2` in the same argument position as `pair` below.
+The capacity is fixed for the lifetime of the VM. `pair` still selects two,
+and `serve` keeps the serial foreground and detached paths. Both pool sizes
+use the same kqueue worker, detached lifecycle, private bridge, and Compose
+snapshot API. A created or exited container still occupies a slot until
+removal. Preparation reserves its slot until the worker joins. The service
+limit is independent of the eight partial HTTP requests and the single
+outstanding preparation job.
+
+[Pool.zig](../wick/Pool.zig) allocates extra records once at startup and
+keeps their addresses stable. The first record owns the shared listener and
+volume inventory. The session joins workers before releasing extra records
+and finally closing the listener. The vCPU owner only reads the fixed
+capacity and atomic control mailboxes while the lifecycle worker is active.
+[slots.zig](../wick/slots.zig) defines the bounds, console digit mapping
+and compile-time paths. The guest polls nine descriptors per configured
+slot plus the console and bridge. DNS and cgroup operations use the same
+zero-based index as the staged archive and OverlayFS lower.
+
+Wick v1 preserves the two-slot greetings `1 PAIR`, `1 PAGE` and `1 SYNC`
+followed by LF. Other capacities append a space and one decimal digit before
+LF, currently only `1`. Both endpoints validate service digits against the
+selected capacity. Phase 1 retains the existing per-slot exit ACK fence,
+random container IDs and independent image caches. Counts above two are
+rejected. Going beyond nine needs a wider wire ID and a review of frame,
+poll, image and guest memory budgets.
+
+### Two-slot performance check
+
+Apple Silicon, ReleaseSafe, one vCPU, 256 MiB, Linux 6.12.121-wisp,
+Docker CLI 29.10.2, Alpine ARM64
+`sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a`.
+Run the `wick-cli` command below with `--architecture pair /absolute/output.csv`
+in place of `--pair`. Each run used three warmups and 30 samples per
+operation. Times are median / p95 in milliseconds. The baseline binary
+was built from a97d83d. The first pass ran baseline then pool. After cleanup
+of the integration code the second pass ran the final pool then baseline.
+
+| Operation | Baseline 1 | Pool 1 | Final pool | Baseline 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Warm API create through removal | 1.459 / 1.764 | 1.386 / 1.516 | 1.640 / 1.933 | 1.630 / 1.998 |
+| Idle API exec | 0.534 / 0.615 | 0.504 / 0.529 | 0.568 / 0.628 | 0.549 / 0.656 |
+| Exec during sibling image cache miss | 0.821 / 1.048 | 0.613 / 0.816 | 0.740 / 1.018 | 0.792 / 1.024 |
+
+The final comparison put the lifecycle median within 1% and idle exec
+within 4% of the baseline. All 30 competing cold creates were still busy
+when the client submitted exec 2 ms later. Run-to-run variation was larger
+than the lifecycle difference. These measurements establish a two-slot
+control for later scaling work.
+
+With `-Dwick-parity=true` (two vCPUs and 8 GiB), a separate pool-first
+comparison used the same fixture and sample counts. Warm lifecycle was
+1.988 / 2.281 ms against 1.970 / 2.243 ms before the refactor. Idle exec
+was 0.665 / 0.728 ms against 0.652 / 0.712 ms. Exec during sibling image
+cache misses was 0.830 / 0.951 ms against 0.842 / 0.984 ms. These small
+differences do not establish a speedup. The two profiles change both RAM
+and CPU count, so compare builds within each profile.
+
 ## Two detached services
 
 Use the opt-in `pair` session for two simultaneous image workloads on one

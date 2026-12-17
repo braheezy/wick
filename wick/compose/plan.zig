@@ -47,7 +47,8 @@ fn find(snapshot: wire.Snapshot, project: Str, service: Str) !?wire.Container {
 }
 
 pub fn validate(snapshot: wire.Snapshot) !void {
-    if (snapshot.containers.len > wire.slots or snapshot.images.len > wire.slots) {
+    if (snapshot.capacity == 0 or snapshot.capacity > wire.slots) return error.InvalidCapacity;
+    if (snapshot.containers.len > snapshot.capacity or snapshot.images.len > wire.slots) {
         return error.InvalidSnapshot;
     }
     for (snapshot.containers, 0..) |container, i| {
@@ -82,7 +83,7 @@ pub fn build(
         if (container.published) budget.published = true;
         if (container.bound) budget.bound = true;
     }
-    if (command != .down and services.count() + budget.count > wire.slots) {
+    if (command != .down and services.count() + budget.count > snapshot.capacity) {
         return error.InsufficientServiceSlots;
     }
 
@@ -305,6 +306,14 @@ test "plan deduplicates pulls, retains equivalent settings and detects changed i
         .export_path = null,
         .writable = false,
     };
+    snapshot.capacity = 1;
+    try std.testing.expectError(error.InsufficientServiceSlots, build(
+        arena,
+        project.object,
+        snapshot,
+        .up,
+    ));
+    snapshot.capacity = 2;
     const steps = try build(arena, project.object, snapshot, .up);
     try std.testing.expectEqual(5, steps.len);
     try std.testing.expectEqual(Action.pull, steps[0].action);

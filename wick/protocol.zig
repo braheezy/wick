@@ -313,9 +313,49 @@ pub const ExecConfig = struct {
     }
 };
 
-pub fn slotIndex(id: u8) !usize {
-    return switch (id) {
-        '1', '2' => id - '1',
-        else => error.UnknownService,
-    };
+// The seven-byte legacy greetings always mean two slots. A space and
+// capacity digit before LF select a different bounded service pool.
+const slots = @import("slots.zig");
+pub const PoolMode = enum {
+    PAIR,
+    PAGE,
+    SYNC,
+
+    pub fn encode(self: PoolMode, output: *[32]u8, count: usize) usize {
+        std.debug.assert(count > 0 and count <= slots.max);
+        @memcpy(output[0..2], "1 ");
+        @memcpy(output[2..6], @tagName(self));
+        if (count == slots.legacy) {
+            output[6] = '\n';
+            return 7;
+        }
+        output[6..9].* = .{ ' ', slots.id(count - 1), '\n' };
+        return 9;
+    }
+
+    pub const Greeting = struct { mode: PoolMode, count: u8 };
+
+    pub fn decode(frame: []const u8) !?Greeting {
+        if (frame.len < 6 or !std.mem.startsWith(u8, frame, "1 ")) return null;
+        const mode = std.meta.stringToEnum(PoolMode, frame[2..6]) orelse return null;
+        if (frame.len == 7 and frame[6] == '\n') return .{ .mode = mode, .count = slots.legacy };
+        if (frame.len != 9 or frame[6] != ' ' or frame[8] != '\n') return error.BadGreeting;
+        return .{ .mode = mode, .count = try slots.capacity(frame[7..8]) };
+    }
+};
+
+test "pool greetings preserve legacy wire bytes and reject unsupported capacities" {
+    var output: [32]u8 = undefined;
+    const t = std.testing;
+    for ([_]PoolMode{ .PAIR, .PAGE, .SYNC }) |mode| {
+        for (1..slots.max + 1) |count| {
+            const len = mode.encode(&output, count);
+            const decoded = (try PoolMode.decode(output[0..len])).?;
+            try t.expectEqual(count, decoded.count);
+            try t.expectEqual(mode, decoded.mode);
+        }
+    }
+    try t.expectError(error.InvalidSlotCount, PoolMode.decode("1 PAIR 0\n"));
+    try t.expectError(error.BadGreeting, PoolMode.decode("1 PAIR 01\n"));
+    try t.expect(try PoolMode.decode("1 STOP\n") == null);
 }

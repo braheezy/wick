@@ -179,11 +179,17 @@ fn devices(io: Io, root: Io.Dir) !void {
 // Linux v6.12.121 Documentation/filesystems/overlayfs.rst. PID 1 owns
 // one bounded lower per slot. Only a new launcher on an idle slot may
 // invalidate it. The upper and work directories die with the namespace.
-const bases = [_][:0]const u8{ "/base1", "/base2" };
+const slots = @import("slots.zig");
+const bases = slots.paths("/base", true, "");
+const trees = slots.paths("/base", true, "/tree");
+const overlays = slots.paths("lowerdir=/base", true, "/tree,upperdir=/mnt/upper,workdir=/mnt/work");
+const archives = slots.paths("/image/src/" ++ launch.archive, false, "");
+const launches = slots.paths("/image/src/" ++ launch.path, false, "");
 const flags_root = linux.MS.NODEV | linux.MS.NOSUID;
 
-pub fn initBases(pair: bool) !void {
-    for (bases[0..@as(usize, if (pair) 2 else 1)]) |path| {
+pub fn initBases(count: u8) !void {
+    std.debug.assert(count > 0 and count <= slots.max);
+    for (bases[0..count]) |path| {
         if (linux.mkdirat(linux.AT.FDCWD, path.ptr, 0o700) != 0) return error.BaseDirectory;
         if (linux.mount("tmpfs", path.ptr, "tmpfs", flags_root, @intFromPtr("size=72m,nr_inodes=32768,mode=0700")) != 0)
             return error.BaseMount;
@@ -209,8 +215,8 @@ fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void
     }
 }
 
-fn archive(io: Io, second: bool) !Io.File {
-    const path = if (second) "/image/src/" ++ launch.second_archive else "/image/src/" ++ launch.archive;
+fn archive(io: Io, slot_index: u8) !Io.File {
+    const path = archives[slot_index];
     return Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
 }
 
@@ -218,16 +224,16 @@ fn enter(path: [*:0]const u8) !void {
     if (linux.chroot(path) != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
 }
 
-fn populate(io: Io, second: bool, settings: launch.Settings) !void {
-    const file = try archive(io, second);
+fn populate(io: Io, slot_index: u8, settings: launch.Settings) !void {
+    const file = try archive(io, slot_index);
     defer file.close(io);
-    try enter(if (second) "/base2/tree" else "/base1/tree");
+    try enter(trees[slot_index].ptr);
     var offset: u64 = 0;
     try extract(io, file, &offset, settings);
 }
 
-fn ensureBase(io: Io, second: bool, settings: launch.Settings) !void {
-    const path = bases[@intFromBool(second)];
+fn ensureBase(io: Io, slot_index: u8, settings: launch.Settings) !void {
+    const path = bases[slot_index];
     const dir = try Io.Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false });
     defer dir.close(io);
     var buf: [65]u8 = undefined;
@@ -245,7 +251,7 @@ fn ensureBase(io: Io, second: bool, settings: launch.Settings) !void {
     const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
     if (pid > std.math.maxInt(i32)) return error.CloneFailed;
     if (pid == 0) {
-        populate(io, second, settings) catch |err| {
+        populate(io, slot_index, settings) catch |err| {
             std.debug.print("{s}\n", .{@errorName(err)});
             std.process.exit(126);
         };
@@ -280,23 +286,22 @@ fn mountWritable(lower: ?[:0]const u8) !void {
     if (linux.mount("tmpfs", "/mnt", "tmpfs", flags_root, @intFromPtr(data.ptr)) != 0) return error.MountFailed;
 }
 
-fn mountRoot(io: Io, second: bool, settings: launch.Settings, file: Io.File, offset: *u64) !void {
+fn mountRoot(io: Io, slot_index: u8, settings: launch.Settings, file: Io.File, offset: *u64) !void {
     if (settings.base) |base| {
         if (base.manifest.len != 64 or base.diff_ids.len != settings.layers) return error.InvalidBase;
         if (base.overlay) {
-            try ensureBase(io, second, settings);
-            try mountWritable(bases[@intFromBool(second)]);
+            try ensureBase(io, slot_index, settings);
+            try mountWritable(bases[slot_index]);
             const tmp = try Io.Dir.openDirAbsolute(io, "/mnt", .{});
             defer tmp.close(io);
             for ([_]Str{ "upper", "work", "merged" }) |name| try tmp.createDir(io, name, .default_dir);
-            const suffix = "/tree,upperdir=/mnt/upper,workdir=/mnt/work";
-            const options = if (second) "lowerdir=/base2" ++ suffix else "lowerdir=/base1" ++ suffix;
+            const options = overlays[slot_index];
             if (linux.mount("overlay", "/mnt/merged", "overlay", flags_root, @intFromPtr(options.ptr)) != 0)
                 return error.OverlayMount;
             return enter("/mnt/merged");
         }
         try mountWritable(null);
-        const layers = try archive(io, second);
+        const layers = try archive(io, slot_index);
         defer layers.close(io);
         try enter("/mnt");
         var start: u64 = 0;
@@ -328,8 +333,8 @@ pub const LaunchRecord = struct {
     }
 };
 
-pub fn run(io: Io, nat: bool, second: bool, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
-    const file = try Io.Dir.cwd().openFile(io, if (second) "/image/src/" ++ launch.second_path else "/image/src/" ++ launch.path, .{ .follow_symlinks = false });
+pub fn run(io: Io, nat: bool, slot_index: u8, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
+    const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
     if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
         return error.InvalidMagic;
@@ -344,17 +349,21 @@ pub fn run(io: Io, nat: bool, second: bool, setup: ?i32, saved: ?*LaunchRecord) 
         slot.len = data.len;
     }
     if (settings.layers > 32) return error.TooManyLayers;
-    const group = try @import("cgroup.zig").prepare(settings.limits, second);
+    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index);
     const tree = if (settings.volume) |volume|
         try @import("volume_guest.zig").prepare(io, volume)
     else
         null;
-    try mountRoot(io, second, settings, file, &offset);
+    try mountRoot(io, slot_index, settings, file, &offset);
     const root = Io.Dir.cwd();
     file.close(io);
     try devices(io, root);
     const private = settings.service_name.len != 0;
-    if (private) try @import("bridge.zig").join(setup orelse return error.NoBridge, settings.service_name, second);
+    if (private) try @import("bridge.zig").join(
+        setup orelse return error.NoBridge,
+        settings.service_name,
+        slot_index,
+    );
     if (nat or private) {
         root.createDir(io, "etc", .default_dir) catch |err| {
             if (err != error.PathAlreadyExists) return err;

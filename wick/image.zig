@@ -21,9 +21,9 @@ pub const Prepared = struct {
         return if (self.digest) |current| eq(&current, &digest) else false;
     }
 
-    pub fn clear(self: *Prepared, io: Io, dir: Io.Dir, second: bool) void {
+    pub fn clear(self: *Prepared, io: Io, dir: Io.Dir, slot_index: u8) void {
         if (self.digest == null) return;
-        dir.deleteFile(io, if (second) launch.second_archive else launch.archive) catch |err| {
+        dir.deleteFile(io, launch.archives[slot_index]) catch |err| {
             std.log.warn("base cleanup failed: {s}", .{@errorName(err)});
         };
         self.digest = null;
@@ -253,9 +253,15 @@ pub const Store = struct {
     }
 
     // One owner per idle slot. Only publish after every diff ID passes.
-    pub fn prepare(self: Store, dir: Io.Dir, second: bool, digest: Digest, cache: *Prepared) !void {
+    pub fn prepare(
+        self: Store,
+        dir: Io.Dir,
+        slot_index: u8,
+        digest: Digest,
+        cache: *Prepared,
+    ) !void {
         if (cache.matches(digest)) return;
-        const path = if (second) launch.second_archive else launch.archive;
+        const path = launch.archives[slot_index];
         var output = try dir.createFileAtomic(self.io, path, .{
             .replace = cache.digest != null,
             .permissions = .fromMode(0o400),
@@ -268,12 +274,12 @@ pub const Store = struct {
         cache.digest = digest;
         const elapsed = start.durationTo(Io.Clock.awake.now(self.io));
         std.log.info("prepared base slot={d} tar_bytes={d} ns={d}", .{
-            @as(u8, @intFromBool(second)) + 1, 64 * 1024 * 1024 - builder.remaining, elapsed.toNanoseconds(),
+            slot_index + 1, 64 * 1024 * 1024 - builder.remaining, elapsed.toNanoseconds(),
         });
     }
 
     pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
-        return self.stageMounted(dir, name, .{ .cmd = cmd }, null, .{}, "", "", false, null);
+        return self.stageMounted(dir, name, .{ .cmd = cmd }, null, .{}, "", "", 0, null);
     }
 
     pub fn stageMounted(
@@ -285,14 +291,14 @@ pub const Store = struct {
         limits: launch.Limits,
         cwd: Str,
         service_name: Str,
-        second: bool,
+        slot_index: u8,
         prepared: ?*Prepared,
     ) !void {
         const digest = try self.resolve(name);
         if (prepared) |cache| {
             if (!cache.matches(digest)) return error.UnpreparedImage;
         }
-        var output = try dir.createFileAtomic(self.io, if (second) launch.second_path else launch.path, .{
+        var output = try dir.createFileAtomic(self.io, launch.paths[slot_index], .{
             .replace = false,
             .permissions = .fromMode(0o600),
         });
@@ -553,21 +559,21 @@ test "prepared layers are slot-local and failed replacements preserve a verified
     var sample = Sample{};
     const digest = try store.pull(.{ .name = "example", .tag = "latest" }, &sample);
     var cache = Prepared{};
-    try store.prepare(tmp.dir, false, digest, &cache);
+    try store.prepare(tmp.dir, 0, digest, &cache);
     try t.expect(cache.matches(digest));
     var header: [4]u8 = undefined;
     _ = try tmp.dir.readFile(t.io, launch.archive, &header);
     try t.expectEqual(1024, std.mem.readInt(u32, &header, .little));
-    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.second_archive, &header));
+    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archives[1], &header));
 
     const other = Sample.manifest ++ " ";
     try store.publish(&hash(other), other);
     try store.publish(&hash(Sample.layer), "damaged");
-    try t.expectError(error.CorruptCache, store.prepare(tmp.dir, false, hash(other), &cache));
+    try t.expectError(error.CorruptCache, store.prepare(tmp.dir, 0, hash(other), &cache));
     try t.expect(cache.matches(digest));
-    try store.prepare(tmp.dir, false, digest, &cache);
+    try store.prepare(tmp.dir, 0, digest, &cache);
     try store.publish(&hash(Sample.layer), Sample.layer);
-    try store.prepare(tmp.dir, false, hash(other), &cache);
+    try store.prepare(tmp.dir, 0, hash(other), &cache);
     try t.expect(!cache.matches(digest));
     try t.expectError(error.UnpreparedImage, store.stageMounted(
         tmp.dir,
@@ -577,9 +583,9 @@ test "prepared layers are slot-local and failed replacements preserve a verified
         .{},
         "",
         "",
-        false,
+        0,
         &cache,
     ));
-    cache.clear(t.io, tmp.dir, false);
+    cache.clear(t.io, tmp.dir, 0);
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archive, &header));
 }
