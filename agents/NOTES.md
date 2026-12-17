@@ -700,6 +700,12 @@ or layout changes trigger recapture under the same exclusive claim.
 A writer reporting a false but internally consistent list can still
 leave stale data. Never promote watcher hints to complete batches.
 
+For a quiescent tree without a change list,
+[snapshot discovery](WORKSPACES.md#snapshot-change-discovery)
+compares small files directly and always reclones large files. Use
+`project-discover=` in place of `project-publish=`. Neither mode
+tracks edits during guest execution.
+
 An exclusive rename under `.wick-publication` claims the previous
 directory by source device, inode and generation. Only this private
 tree may be updated. Confined source opens reject links and each

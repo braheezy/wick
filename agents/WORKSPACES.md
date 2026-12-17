@@ -1,5 +1,31 @@
 # Guest-native workspaces
 
+## Snapshot change discovery
+
+Use `snapshot-base=N project-discover=/absolute/path` for an explicit
+read-only publication boundary without a writer-supplied list. Start
+at zero with a fresh private store. Supply only the last successful
+generation on later boots. The harness rejects change records in this
+mode. Pause writers while preparing the tree. Edits after capture
+become eligible at the next boot. Running containers keep the same
+immutable view. No watcher runs between boots.
+
+[Discovery](../src/hvf/Snapshot.zig) claims the private generation
+and sorts each directory's previous entries by exact name bytes.
+Match each source name and kind exactly once to catch case changes,
+deletions and directory changes even on a case-insensitive volume.
+Any layout mismatch discards partial work and repeats capture with
+a fresh source cursor. A failed scan cannot publish a generation.
+
+For regular files through 64 KiB, compare mode, size, mtime and every
+byte before reuse. Larger files always get a fresh APFS clone. The
+threshold is an experimental bound on comparison work. Inode and
+ctime belong to the clone. Directory metadata remains synthetic.
+The walk retains the capture bounds of 4096 entries and depth 16.
+Scratch storage includes at most 4 MiB of component buffers and two
+64 KiB read buffers, released before guest startup. The scan inspects
+every entry even on unchanged trees. See [measurements](BENCHMARKS.md#snapshot-change-discovery).
+
 ## Managed snapshot batches
 
 The [snapshot experiment](NOTES.md#read-only-project-snapshots)

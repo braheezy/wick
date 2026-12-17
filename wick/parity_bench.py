@@ -526,7 +526,7 @@ def snapshot_files():
             yield path, path.encode().ljust(4096, b"!")
 
 
-def publications(probe, staging, kernel, output, seed):
+def publications(probe, staging, kernel, output, seed, discover=False):
     """Act as the sole writer and serialize complete batches with VM exits."""
     import mmap
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, \
@@ -547,6 +547,10 @@ def publications(probe, staging, kernel, output, seed):
         paths = list(expected)[:100]
         scenarios = (("initial", 0), ("complete", 0), ("complete", 1), ("complete", 100),
                      ("incomplete", 2), ("rename", 1), ("lost", 1), ("complete", 0))
+        if discover:
+            scenarios = (("initial", 0), ("unchanged", 0), ("mapped", 1), ("atomic", 100),
+                         ("rename", 1), ("large", 0), ("unchanged", 0))
+        prefix = "first"
         for base, (scenario, count) in enumerate(scenarios):
             reason = "complete" if scenario == "rename" else scenario
             changes = paths[:count]
@@ -554,8 +558,13 @@ def publications(probe, staging, kernel, output, seed):
                 target = project / path
                 expected[path] = bytes([65 + base]) * 4096
                 if count == 1:
+                    stamp = target.stat()
                     with target.open("r+b") as file, mmap.mmap(file.fileno(), 4096) as view:
                         view[:] = expected[path]
+                    if discover:
+                        os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                        if target.stat().st_mtime_ns != stamp.st_mtime_ns:
+                            raise RuntimeError("failed to restore mapped file mtime")
                 else:
                     temp = project / "replacement"
                     temp.write_bytes(expected[path])
@@ -572,9 +581,16 @@ def publications(probe, staging, kernel, output, seed):
                 expected[new] = expected.pop(old)
                 changes += [old, new]
                 seal = [f"snapshot-count={len(changes)}"]
+            if scenario == "large":
+                prefix = "later"
+                with (project / "f").open("r+b") as file:
+                    file.write(prefix.encode())
+            options = [*seal, *("replace=" + path for path in changes), f"project-publish={project}"]
+            if discover:
+                options = [f"project-discover={project}"]
+                reason = "discover"
             args = [probe, stage, kernel, "serve", f"volumes={root}/disk",
-                    f"snapshot-base={base}", *seal, *("replace=" + path for path in changes),
-                    f"project-publish={project}", f"store={store}"]
+                    f"snapshot-base={base}", *options, f"store={store}"]
             with tempfile.TemporaryFile() as log, subprocess.Popen(
                     args, stdout=log, stderr=subprocess.STDOUT) as vm:
                 try:
@@ -593,7 +609,13 @@ def publications(probe, staging, kernel, output, seed):
                         bench.cli("pull", "-q", "alpine", timeout=300)
                     match = re.search(
                         r"publication generation=(\d+) edits=(\d+) ns=(\d+) rebuilt=(true|false)", text)
-                    rebuild = scenario != "complete"
+                    rebuild = scenario in ("initial", "rename") if discover else scenario != "complete"
+                    cloned = None
+                    if discover and not rebuild:
+                        scan = re.search(r"discovery reused=(\d+) cloned=(\d+)", text)
+                        if not scan or tuple(map(int, scan.groups())) != (4001-count, count+1):
+                            raise RuntimeError("incorrect discovery totals: " + text[:500])
+                        cloned = int(scan[2])
                     accepted = len(changes) if reason == "complete" else 0
                     if (not match or tuple(map(int, match.groups()[:2])) != (base + 1, accepted)
                             or (match[4] == "true") != rebuild or f"workspace batch={reason}" not in text):
@@ -606,10 +628,11 @@ def publications(probe, staging, kernel, output, seed):
                     digest = hashlib.sha256()
                     for path in sorted(expected):
                         digest.update(expected[path])
-                    cmd = ('cd /d; test "$(head -c5 f)" = first; '
+                    cmd = (f'cd /d; test "$(head -c5 f)" = {prefix}; '
                            f'test "$(cat pkg*/* | sha256sum)" = "{digest.hexdigest()}  -"; echo ok')
+                    upcoming, edits = scenarios[base + 1] if base + 1 < len(scenarios) else ("", 0)
                     for attempt in range(2):
-                        if attempt == 1 and base + 1 < len(scenarios) and scenarios[base + 1][1]:
+                        if attempt and edits and upcoming != "mapped":
                             (project / paths[0]).write_bytes(b"?" * 4096)
                         result = bench.cli("run", "--rm", "--network", "none", "-v",
                                            f"{project}:/d:ro", "alpine", "sh", "-ec", cmd)
@@ -619,8 +642,10 @@ def publications(probe, staging, kernel, output, seed):
                     if vm.wait(timeout=20) or active.exists():
                         raise RuntimeError("generation handoff failed")
                     ns = int(match[3])
-                    bench.emit(name="storage.bind.publication", status="ok", generation=base+1,
-                               edits=accepted, reason=reason, scenario=scenario, rebuilt=rebuild,
+                    metric = "storage.bind.discovery" if discover else "storage.bind.publication"
+                    bench.emit(name=metric, status="ok", generation=base+1, cloned=cloned,
+                               edits=count if discover else accepted, reason=reason,
+                               scenario=scenario, rebuilt=rebuild,
                                ns=ns, value=ns / 1e6, unit="ms")
                     print("generation", base+1, reason, "rebuilt", rebuild, "ms", ns / 1e6, flush=True)
                 except Exception:

@@ -1137,6 +1137,42 @@ Generations 2–6 include an unpublished write between the two reads.
 The host checked each small clone. This single run tests recovery
 behavior and gives no tail latency estimate.
 
+## Snapshot change discovery
+
+Repeat the 4,043-entry fixture with no change records. Use a fresh
+output path for each run.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-discovery \
+  "$work/discovery.jsonl" "$work/seed.ext4"
+```
+
+Three completed runs on Apple Silicon with the stock guest, two vCPUs
+and 8 GiB. Each row measures preparation before boot. Each VM runs two
+Alpine containers checking the large file prefix and the combined digest
+of all 4,000 package files. The host verifies each package clone and
+checks the clone and reuse counts. The mapped edit restores mtime.
+One earlier attempt lost the Docker socket before the first pull and
+produced no samples.
+
+| Scenario | Median ms | Range ms | Files recloned |
+| --- | ---: | ---: | ---: |
+| Initial capture | 358.92 | 355.01–372.46 | 4002 |
+| Unchanged | 157.42 | 156.59–158.33 | 1 |
+| One mapped edit | 156.68 | 156.60–158.31 | 2 |
+| 100 atomic replacements | 170.66 | 169.49–173.60 | 101 |
+| Replacement and rename | 621.58 | 609.83–627.39 | Full rebuild |
+| Changed 1 GiB prefix | 159.19 | 156.48–159.37 | 1 |
+| Unchanged after recovery | 157.89 | 154.33–162.16 | 1 |
+
+[Discovery](WORKSPACES.md#snapshot-change-discovery) saved 56% of
+initial capture time on an unchanged tree. The 1 GiB input always
+gets a fresh clone. Every scan still opens the small files on both
+sides. A trusted writer supplying an empty batch took 0.151 ms in
+the earlier publication runs. A rename costs more than initial
+capture because the scan discards the old tree before recapturing.
+These results apply to paused writers and exclude boot and guest reads.
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick

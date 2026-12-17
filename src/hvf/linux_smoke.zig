@@ -6,6 +6,7 @@ pub fn main(init: std.process.Init) !void {
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
     var base: ?u64 = null;
+    var automatic = false;
     var batch: @import("wick").Workspace.SnapshotBatch = undefined;
     if (wick_enabled and !@import("options").replay and !cache_enabled and args.len > expected) {
         const last = args[args.len - 1];
@@ -34,7 +35,8 @@ pub fn main(init: std.process.Init) !void {
             trial.generations = .demand_loss;
         trial.auto_invalidate = trial.generations != null or
             std.mem.startsWith(u8, option, "project-cache-auto=");
-        const publish = std.mem.startsWith(u8, option, "project-publish=");
+        automatic = std.mem.startsWith(u8, option, "project-discover=");
+        const publish = automatic or std.mem.startsWith(u8, option, "project-publish=");
         trial.advise = publish or std.mem.startsWith(u8, option, "project-snapshot=");
         trial.snapshot = trial.advise or std.mem.startsWith(u8, option, "project-snapshot-plain=");
         trial.place_reads = trial.snapshot or trial.auto_invalidate or
@@ -74,6 +76,7 @@ pub fn main(init: std.process.Init) !void {
                 if (index <= expected or !std.mem.startsWith(u8, args[index - 1], key))
                     return error.MissingBase;
                 base = try std.fmt.parseInt(u64, args[index - 1][key.len..], 10);
+                if (automatic and (declared != null or records.len != 0)) return error.InvalidBatch;
                 try batch.prepare(base.?, declared, records);
                 args = args[0..index];
             }
@@ -346,7 +349,9 @@ pub fn main(init: std.process.Init) !void {
             var snapshot = Snapshot{ .io = init.io, .store = trial.store.?, .source = source };
             const dest = if (base) |generation| blk: {
                 if (volume_path == null) return error.MissingVolumeDisk;
-                std.log.info("workspace batch={s}", .{@tagName(batch.reason)});
+                snapshot.automatic = automatic;
+                const reason = if (automatic) "discover" else @tagName(batch.reason);
+                std.log.info("workspace batch={s}", .{reason});
                 const tree = try publication.begin(&snapshot, generation, batch.replacements());
                 active = true;
                 break :blk tree;
