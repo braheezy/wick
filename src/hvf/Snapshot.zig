@@ -124,16 +124,16 @@ pub const Publication = struct {
     next_len: usize = 0,
 
     const private = ".wick-publication";
-    const prefix = "replace=";
     const limit = 256;
 
     pub fn begin(
         self: *Publication,
         snapshot: *Snapshot,
         base: u64,
-        edits: []const [:0]const u8,
+        changes: ?[]const [:0]const u8,
     ) !Io.Dir {
         const start = Io.Clock.awake.now(snapshot.io);
+        const edits = changes orelse &.{};
         if (edits.len > limit or (base == 0 and edits.len != 0)) return error.InvalidBatch;
         const next = try std.math.add(u64, base, 1);
         var stat: c.Stat = undefined;
@@ -146,19 +146,25 @@ pub const Publication = struct {
         if (base == 0) try snapshot.store.createDir(io, private, .fromMode(0o700));
         self.dir = try snapshot.store.openDir(io, private, .{ .follow_symlinks = false });
         errdefer self.dir.close(io);
-        var initial = snapshot.*;
-        initial.store = self.dir;
-        const dest = if (base == 0) try initial.capture() else blk: {
+        var fresh = snapshot.*;
+        fresh.store = self.dir;
+        var rebuild = base == 0 or changes == null;
+        if (base != 0) {
             var buf: [96]u8 = undefined;
             const previous = try std.fmt.bufPrintSentinel(&buf, pattern, identity ++ .{base}, 0);
             try self.move(previous, name);
-            break :blk try self.dir.openDir(io, name, .{ .follow_symlinks = false });
-        };
-        errdefer dest.close(io);
-        for (edits) |edit| try replace(snapshot.source, dest, edit);
+            if (!rebuild) rebuild = !try self.apply(snapshot, edits);
+            // Only the exclusively claimed tree may be discarded. A failed
+            // recapture leaves no ready generation for another session.
+            if (rebuild) try self.dir.deleteTree(io, name);
+        }
+        const dest = if (rebuild)
+            try fresh.capture()
+        else
+            try self.dir.openDir(io, name, .{ .follow_symlinks = false });
         const elapsed = start.durationTo(Io.Clock.awake.now(io));
-        std.log.info("publication generation={d} edits={d} ns={d}", .{
-            next, edits.len, elapsed.toNanoseconds(),
+        std.log.info("publication generation={d} edits={d} ns={d} rebuilt={}", .{
+            next, edits.len, elapsed.toNanoseconds(), rebuild,
         });
         return dest;
     }
@@ -174,9 +180,20 @@ pub const Publication = struct {
         try self.move(name, self.next[0..self.next_len :0]);
     }
 
-    fn replace(source: Io.Dir, dest: Io.Dir, edit: [:0]const u8) !void {
-        if (!std.mem.startsWith(u8, edit, prefix)) return error.InvalidEdit;
-        const path = edit[prefix.len..];
+    fn apply(self: *Publication, snapshot: *Snapshot, edits: []const [:0]const u8) !bool {
+        if (edits.len == 0) return true;
+        const dest = try self.dir.openDir(snapshot.io, name, .{ .follow_symlinks = false });
+        defer dest.close(snapshot.io);
+        for (edits) |path| {
+            replace(snapshot.source, dest, path) catch |err| switch (err) {
+                error.TreeChanged => return false,
+                else => return err,
+            };
+        }
+        return true;
+    }
+
+    fn replace(source: Io.Dir, dest: Io.Dir, path: [:0]const u8) !void {
         if (path.len >= @sizeOf(@import("PathPool.zig").Buffer)) return error.InvalidEdit;
         var parts = std.mem.splitScalar(u8, path, '/');
         var depth: usize = 0;
@@ -197,10 +214,15 @@ pub const Publication = struct {
 
     fn regular(dir: Io.Dir, path: [:0]const u8) !c.fd_t {
         const fd = c.openat(dir.handle, path.ptr, @bitCast(confined));
-        if (fd < 0) return error.OpenEntry;
+        if (fd < 0) {
+            const code = c._errno().*;
+            if (code == sdk.ENOENT or code == sdk.ENOTDIR) return error.TreeChanged;
+            return error.OpenEntry;
+        }
         errdefer if (c.close(fd) != 0) std.log.err("entry close failed", .{});
         var stat: c.Stat = undefined;
         if (c.fstat(fd, &stat) != 0) return error.StatEntry;
+        if (c.S.ISDIR(stat.mode)) return error.TreeChanged;
         if (!c.S.ISREG(stat.mode) or stat.nlink != 1) return error.UnsupportedEntry;
         return fd;
     }
@@ -222,7 +244,7 @@ test "publication consumes each generation once and never serves partial edits" 
     try t.expectError(error.GenerationUnavailable, other.begin(&snapshot, 1, &.{}));
     try session.finish();
     try source.dir.writeFile(t.io, .{ .sub_path = "f", .data = "later" });
-    const second = try other.begin(&snapshot, 1, &.{"replace=f"});
+    const second = try other.begin(&snapshot, 1, &.{"f"});
     defer other.dir.close(t.io);
     {
         defer second.close(t.io);
@@ -234,7 +256,7 @@ test "publication consumes each generation once and never serves partial edits" 
     var failed: Publication = undefined;
     try t.expectError(error.GenerationUnavailable, failed.begin(&snapshot, 1, &.{}));
     try t.expectError(error.InvalidEdit, failed.begin(&snapshot, 2, &.{
-        "replace=f", "replace=../escape",
+        "f", "../escape",
     }));
     for (2..4) |base| {
         try t.expectError(error.GenerationUnavailable, failed.begin(&snapshot, base, &.{}));
@@ -250,9 +272,9 @@ test "publication rejects invalid batches, source switches and linked replacemen
     var snapshot = Snapshot{ .io = t.io, .source = source.dir, .store = store.dir };
     var session: Publication = undefined;
     var overflow: [Publication.limit + 1][:0]const u8 = undefined;
-    @memset(&overflow, "replace=f");
+    @memset(&overflow, "f");
     try t.expectError(error.InvalidBatch, session.begin(&snapshot, 1, &overflow));
-    try t.expectError(error.InvalidBatch, session.begin(&snapshot, 0, &.{"replace=f"}));
+    try t.expectError(error.InvalidBatch, session.begin(&snapshot, 0, &.{"f"}));
     try t.expectError(error.Overflow, session.begin(&snapshot, std.math.maxInt(u64), &.{}));
     try source.dir.writeFile(t.io, .{ .sub_path = "f", .data = "input" });
     const dest = try session.begin(&snapshot, 0, &.{});
@@ -266,6 +288,49 @@ test "publication rejects invalid batches, source switches and linked replacemen
     try source.dir.deleteFile(t.io, "f");
     try source.dir.symLink(t.io, "target", "f", .{});
     try source.dir.writeFile(t.io, .{ .sub_path = "target", .data = "secret" });
-    try t.expectError(error.OpenEntry, next.begin(&snapshot, 1, &.{"replace=f"}));
+    try t.expectError(error.OpenEntry, next.begin(&snapshot, 1, &.{"f"}));
     try t.expectError(error.GenerationUnavailable, next.begin(&snapshot, 2, &.{}));
+}
+
+test "recapture discards partial replacements and fails closed on unsafe source" {
+    const t = std.testing;
+    var source = t.tmpDir(.{});
+    defer source.cleanup();
+    var store = t.tmpDir(.{});
+    defer store.cleanup();
+    try source.dir.writeFile(t.io, .{ .sub_path = "a", .data = "first" });
+    try source.dir.writeFile(t.io, .{ .sub_path = "b", .data = "second" });
+    for (0..4) |base| {
+        const input = try source.dir.openDir(t.io, ".", .{ .iterate = true });
+        defer input.close(t.io);
+        var snapshot = Snapshot{ .io = t.io, .source = input, .store = store.dir };
+        var session: Publication = undefined;
+        if (base == 2) {
+            try source.dir.symLink(t.io, "a", "link", .{});
+            try t.expectError(error.UnsupportedEntry, session.begin(&snapshot, base, null));
+            continue;
+        }
+        if (base == 3) {
+            try t.expectError(error.GenerationUnavailable, session.begin(&snapshot, base, null));
+            continue;
+        }
+        if (base == 1) {
+            try source.dir.writeFile(t.io, .{ .sub_path = "a", .data = "new" });
+            try source.dir.rename("b", source.dir, "c", t.io);
+        }
+        const edits: ?[]const [:0]const u8 = if (base == 0) null else &.{ "a", "b", "c" };
+        const tree = try session.begin(&snapshot, base, edits);
+        defer session.dir.close(t.io);
+        {
+            defer tree.close(t.io);
+            if (base == 1) {
+                try t.expectError(error.FileNotFound, tree.access(t.io, "b", .{}));
+                try tree.access(t.io, "c", .{});
+                const data = try tree.readFileAlloc(t.io, "a", t.allocator, .limited(8));
+                defer t.allocator.free(data);
+                try t.expectEqualStrings("new", data);
+            }
+        }
+        try session.finish();
+    }
 }

@@ -545,7 +545,10 @@ def publications(probe, staging, kernel, output, seed):
             target.parent.mkdir(exist_ok=True)
             target.write_bytes(contents)
         paths = list(expected)[:100]
-        for base, count in enumerate((0, 0, 1, 100)):
+        scenarios = (("initial", 0), ("complete", 0), ("complete", 1), ("complete", 100),
+                     ("incomplete", 2), ("rename", 1), ("lost", 1), ("complete", 0))
+        for base, (scenario, count) in enumerate(scenarios):
+            reason = "complete" if scenario == "rename" else scenario
             changes = paths[:count]
             for path in changes:
                 target = project / path
@@ -557,8 +560,20 @@ def publications(probe, staging, kernel, output, seed):
                     temp = project / "replacement"
                     temp.write_bytes(expected[path])
                     temp.replace(target)
+            seal = [f"snapshot-count={count}"]
+            if reason == "lost":
+                seal, changes = [], []
+            if reason == "incomplete":
+                changes = changes[1:]
+            if scenario == "rename":
+                # A rename following a valid replacement forces a complete rebuild.
+                old, new = "pkg1/file0", "pkg1/renamed"
+                (project / old).rename(project / new)
+                expected[new] = expected.pop(old)
+                changes += [old, new]
+                seal = [f"snapshot-count={len(changes)}"]
             args = [probe, stage, kernel, "serve", f"volumes={root}/disk",
-                    f"snapshot-base={base}", *("replace=" + path for path in changes),
+                    f"snapshot-base={base}", *seal, *("replace=" + path for path in changes),
                     f"project-publish={project}", f"store={store}"]
             with tempfile.TemporaryFile() as log, subprocess.Popen(
                     args, stdout=log, stderr=subprocess.STDOUT) as vm:
@@ -576,8 +591,12 @@ def publications(probe, staging, kernel, output, seed):
                     bench = Bench("serve", socket_path, root, stream)
                     if not base:
                         bench.cli("pull", "-q", "alpine", timeout=300)
-                    match = re.search(r"publication generation=(\d+) edits=(\d+) ns=(\d+)", text)
-                    if not match or tuple(map(int, match.groups()[:2])) != (base + 1, count):
+                    match = re.search(
+                        r"publication generation=(\d+) edits=(\d+) ns=(\d+) rebuilt=(true|false)", text)
+                    rebuild = scenario != "complete"
+                    accepted = len(changes) if reason == "complete" else 0
+                    if (not match or tuple(map(int, match.groups()[:2])) != (base + 1, accepted)
+                            or (match[4] == "true") != rebuild or f"workspace batch={reason}" not in text):
                         raise RuntimeError("wrong publication")
                     active = store / ".wick-publication" / ".wick-input"
                     for path, contents in expected.items():
@@ -590,7 +609,7 @@ def publications(probe, staging, kernel, output, seed):
                     cmd = ('cd /d; test "$(head -c5 f)" = first; '
                            f'test "$(cat pkg*/* | sha256sum)" = "{digest.hexdigest()}  -"; echo ok')
                     for attempt in range(2):
-                        if attempt == 1 and base >= 1:
+                        if attempt == 1 and base + 1 < len(scenarios) and scenarios[base + 1][1]:
                             (project / paths[0]).write_bytes(b"?" * 4096)
                         result = bench.cli("run", "--rm", "--network", "none", "-v",
                                            f"{project}:/d:ro", "alpine", "sh", "-ec", cmd)
@@ -601,8 +620,9 @@ def publications(probe, staging, kernel, output, seed):
                         raise RuntimeError("generation handoff failed")
                     ns = int(match[3])
                     bench.emit(name="storage.bind.publication", status="ok", generation=base+1,
-                               edits=count, ns=ns, value=ns / 1e6, unit="ms")
-                    print("generation", base+1, "edits", count, "ms", ns / 1e6, flush=True)
+                               edits=accepted, reason=reason, scenario=scenario, rebuilt=rebuild,
+                               ns=ns, value=ns / 1e6, unit="ms")
+                    print("generation", base+1, reason, "rebuilt", rebuild, "ms", ns / 1e6, flush=True)
                 except Exception:
                     print(os.pread(log.fileno(), 65536, 0).decode(errors="replace")[-2500:])
                     raise

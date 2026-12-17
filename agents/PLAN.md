@@ -138,9 +138,10 @@ watcher. [Rolling read-ahead](BENCHMARKS.md#snapshot-read-ahead)
 reduced median first-read time from 350 to 301 ms per GiB. Capturing
 4043 entries cost 360–368 ms. [Managed publication](BENCHMARKS.md#managed-snapshot-publication)
 reused a fixed tree across fresh VMs in a median 0.151 ms unchanged
-and 0.352 ms for one mapped edit. Keep snapshots opt-in. The benchmark
-writer supplies the complete change list. Before product use, require
-a coordinated writer and full recapture on lost history or tree changes.
+and 0.352 ms for one mapped edit. Keep snapshots opt-in. [Workspace batch recovery](BENCHMARKS.md#workspace-batch-recovery)
+recaptures on missing history and layout changes. The benchmark still
+owns the writer. Product use needs a writer that can account for every
+change and pause writes during capture.
 Guest pages remain private to each VM.
 Track streaming, concurrent slots,
 BuildKit, image compatibility and stats as separate coverage gaps.

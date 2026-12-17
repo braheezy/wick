@@ -691,13 +691,14 @@ a fresh open and the regular preadv still runs. The
 
 [Managed publication](BENCHMARKS.md#managed-snapshot-publication) is
 a separate smoke mode. The supervisor owns one private disposable store
-per fixed source tree. Pass `snapshot-base=0 project-publish=/absolute/path`
-to capture once. For each subsequent boot supply the previous generation
-and up to 256 `replace=relative/path` arguments between the two options.
-The sole writer must supply every changed regular file, preserve exact
-path spelling and pause writes during preparation. Use a new store for
-topology changes, unknown history, failure or restart after a crash.
-An omitted edit deliberately leaves the captured file unchanged.
+per pinned source root. Pass `snapshot-base=0 project-publish=/absolute/path`
+to capture once. For subsequent boots supply the previous generation
+and a [managed workspace batch](WORKSPACES.md#managed-snapshot-batches).
+The sole writer must report every changed regular file, preserve exact
+path spelling and pause writes during preparation. Missing history
+or layout changes trigger recapture under the same exclusive claim.
+A writer reporting a false but internally consistent list can still
+leave stale data. Never promote watcher hints to complete batches.
 
 An exclusive rename under `.wick-publication` claims the previous
 directory by source device, inode and generation. Only this private

@@ -6,7 +6,7 @@ pub fn main(init: std.process.Init) !void {
     const expected: usize = if (cache_enabled) 4 else if (@import("options").host_fs) 3 else 2;
     var trial = Trial{};
     var base: ?u64 = null;
-    var edits: []const [:0]const u8 = &.{};
+    var batch: @import("wick").Workspace.SnapshotBatch = undefined;
     if (wick_enabled and !@import("options").replay and !cache_enabled and args.len > expected) {
         const last = args[args.len - 1];
         if (std.mem.startsWith(u8, last, "store=")) {
@@ -57,13 +57,24 @@ pub fn main(init: std.process.Init) !void {
             if (publish) {
                 const end = args.len - 1;
                 var index = end;
-                while (index > expected and
-                    std.mem.startsWith(u8, args[index - 1], "replace=")) index -= 1;
+                while (index > expected) {
+                    const record = args[index - 1];
+                    if (!std.mem.startsWith(u8, record, "replace=") and
+                        !std.mem.eql(u8, record, "tree-changed")) break;
+                    index -= 1;
+                }
+                const records = args[index..end];
+                const seal = "snapshot-count=";
+                var declared: ?u32 = null;
+                if (index > expected and std.mem.startsWith(u8, args[index - 1], seal)) {
+                    index -= 1;
+                    declared = try std.fmt.parseInt(u32, args[index][seal.len..], 10);
+                }
                 const key = "snapshot-base=";
                 if (index <= expected or !std.mem.startsWith(u8, args[index - 1], key))
                     return error.MissingBase;
                 base = try std.fmt.parseInt(u64, args[index - 1][key.len..], 10);
-                edits = args[index..end];
+                try batch.prepare(base.?, declared, records);
                 args = args[0..index];
             }
             if (sync) {
@@ -335,7 +346,8 @@ pub fn main(init: std.process.Init) !void {
             var snapshot = Snapshot{ .io = init.io, .store = trial.store.?, .source = source };
             const dest = if (base) |generation| blk: {
                 if (volume_path == null) return error.MissingVolumeDisk;
-                const tree = try publication.begin(&snapshot, generation, edits);
+                std.log.info("workspace batch={s}", .{@tagName(batch.reason)});
+                const tree = try publication.begin(&snapshot, generation, batch.replacements());
                 active = true;
                 break :blk tree;
             } else try snapshot.capture();

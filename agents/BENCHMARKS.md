@@ -1113,6 +1113,30 @@ parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-publication \
   "$work/publication.jsonl" "$work/seed.ext4"
 ```
 
+## Workspace batch recovery
+
+The same `--bind-publication` command now runs eight successive VMs.
+The supervisor supplies [declared batches](WORKSPACES.md#managed-snapshot-batches).
+The final local run measured these preparation times on the fixture
+above. The timer starts after Wick parses and sorts the records.
+
+| Generation | Scenario | Rebuilt | ms |
+| --- | --- | --- | ---: |
+| 1 | Initial | Yes | 396.086 |
+| 2 | Unchanged | No | 0.155 |
+| 3 | One mapped edit | No | 0.405 |
+| 4 | 100 replacements | No | 20.243 |
+| 5 | One of two records dropped | Yes | 554.751 |
+| 6 | Replacement followed by rename | Yes | 560.076 |
+| 7 | Missing history after mapped edit | Yes | 534.409 |
+| 8 | Unchanged after recovery | No | 0.146 |
+
+Recovery includes deleting the old private tree. Both containers per
+boot verified the large file prefix and the combined small-file digest.
+Generations 2–6 include an unpublished write between the two reads.
+The host checked each small clone. This single run tests recovery
+behavior and gives no tail latency estimate.
+
 ## Attached lifecycle
 
 The [native macOS client](../wick/client.zig) targets a running Wick
