@@ -1,15 +1,36 @@
 const std = @import("std");
 const c = @import("c");
+const wire = @import("wire.zig");
 const plan = @import("plan.zig");
 const model = @import("model.zig");
 const Str = []const u8;
 const eq = std.mem.eql;
 
 pub const usage =
-    \\wick compose [-f FILE] [-p PROJECT] [--dry-run] plan | up -d | ps | down
+    \\wick compose [-f FILE] [-p PROJECT] [--dry-run] [--parallel N] plan | up -d | ps | down
     \\wick compose [-f FILE] [-p PROJECT] config [--format json | --services | --images | -q]
     \\
 ;
+
+// Docker Compose 5.8.1 --help. -1 removes the client limit. The engine
+// always imposes its own bound on the number of outstanding preparations.
+fn parallelLimit(value: Str) !u8 {
+    if (eq(u8, value, "-1")) return wire.parallel_max;
+    for (value) |byte| if (!std.ascii.isDigit(byte)) return error.Usage;
+    const n = std.fmt.parseInt(u32, value, 10) catch return error.Usage;
+    if (n == 0) return error.Usage;
+    return @intCast(@min(n, wire.parallel_max));
+}
+
+test "parallel flag clamps to the preparation budget" {
+    const t = std.testing;
+    try t.expectEqual(1, try parallelLimit("1"));
+    try t.expectEqual(wire.parallel_max, try parallelLimit("-1"));
+    try t.expectEqual(wire.parallel_max, try parallelLimit("1024"));
+    for ([_]Str{ "", "0", "1_0", "-2", "x" }) |bad| {
+        try t.expectError(error.Usage, parallelLimit(bad));
+    }
+}
 
 pub fn run(
     arena: std.mem.Allocator,
@@ -22,15 +43,25 @@ pub fn run(
     var project: ?Str = null;
     var i: usize = 0;
     var dry = false;
+    var parallel: ?u8 = null;
     while (i < args.len and std.mem.startsWith(u8, args[i], "-")) {
         if (eq(u8, args[i], "--dry-run")) {
             dry = true;
             i += 1;
             continue;
         }
+        if (std.mem.startsWith(u8, args[i], "--parallel=")) {
+            if (parallel != null) return error.Usage;
+            parallel = try parallelLimit(args[i]["--parallel=".len..]);
+            i += 1;
+            continue;
+        }
         if (i + 1 >= args.len) return error.Usage;
         const flag = args[i];
-        if (eq(u8, flag, "-f") or eq(u8, flag, "--file")) {
+        if (eq(u8, flag, "--parallel")) {
+            if (parallel != null) return error.Usage;
+            parallel = try parallelLimit(args[i + 1]);
+        } else if (eq(u8, flag, "-f") or eq(u8, flag, "--file")) {
             if (file != null) return error.MultipleFiles;
             file = args[i + 1];
         } else if (eq(u8, flag, "-p") or eq(u8, flag, "--project-name")) {
@@ -84,6 +115,7 @@ pub fn run(
     if (command) |op| {
         return @import("execute.zig").run(arena, result.object, .{
             .host = host,
+            .parallel = parallel orelse wire.parallel_default,
             .command = op,
             .dry = dry or op == .plan,
         }, out);

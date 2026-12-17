@@ -8,6 +8,7 @@ const Str = []const u8;
 
 const Options = struct {
     host: Str,
+    parallel: u8,
     command: plan.Command,
     dry: bool,
 };
@@ -52,7 +53,7 @@ pub fn run(
     const steps = try plan.build(arena, project, snapshot, options.command);
     for (steps) |step| try out.print("{s} {s}\n", .{ @tagName(step.action), step.service });
     if (!options.dry) {
-        const limit = std.math.clamp(snapshot.parallelism, 1, wire.parallel_max);
+        const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
         try apply(steps, &engine, limit);
     }
 }

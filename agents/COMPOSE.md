@@ -109,7 +109,7 @@ Short dependencies imply startup order only.
    named volumes across `down` and leaves unlisted services alone.
 3. Execution uses Engine API v1.52 create, start, stop and delete. Full
    container IDs scope mutations. The snapshot advertises `parallelism`
-   up to four, defaulting to one for older servers. Consecutive independent
+   up to eight, defaulting to one for older servers. Consecutive independent
    create/start pairs for distinct image references run concurrently.
    A dependency within the batch, a mount, a repeated image or a keep step
    ends the batch. Mount-bearing services run individually. Each client
@@ -234,3 +234,71 @@ start acknowledgement, in milliseconds.
 
 This measures local preparation and launch scheduling. Registry downloads,
 health checks and application readiness are outside the timed interval.
+
+### Scaling benchmark
+
+Use `wick compose --parallel 2 up -d` to limit independent create/start
+pairs. Wick accepts positive limits and `-1` for the maximum available.
+The session caps concurrency at eight or the configured slot count,
+whichever is smaller. Pulls and teardown stay serial.
+
+The offline benchmark uses a disposable 32-slot VM. It needs an empty
+staging directory and the pinned Linux kernel. The output CSV must be a
+new file. The optional final argument selects 1 to 32 rounds (default 4).
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/stage"
+zig build wick-compose-bench -Dwick=true -Dtree=true -Dwick-parity=true \
+  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  "$kernel" "$work/scale.csv" 8
+```
+
+Each service runs a local two-layer ARM64 fixture with a 4 MiB zero-filled
+file and networking disabled. Distinct manifests differ only by trailing
+JSON whitespace. A shared-image control uses one manifest for all services.
+After one untimed cold/warm pair, rounds alternate size order and rotate
+parallelism. A cold trial requires one verified archive build per distinct
+manifest. Its immediate warm restart must build none. Every trial checks
+the number of retained services on a repeated up and an empty inventory
+after down. The timer includes CLI process startup. The CSV records four
+intervals in nanoseconds.
+
+- `up_ns` ends at the final start response and CLI exit.
+- `ready_ns` starts at the same instant and ends after observing every
+  fixture's stdout marker via Engine logs. Each process checks its layer
+  contents and installs a TERM handler first. This includes polling overhead.
+- `keep_ns` covers a separate idempotent up.
+- `down_ns` covers serial stop and removal.
+
+#### Results on Apple M3 Pro
+
+ReleaseSafe, 11-core M3 Pro, 18 GiB host RAM, Linux 6.12.121-wisp,
+two vCPUs and 8 GiB guest RAM. [Raw CSV](compose-samples.csv) covers
+eight rounds, 368 measured lifecycles and 4,848 service starts. Each cell
+shows median cold up / observed readiness in milliseconds with one
+distinct manifest per service.
+
+| Services | Parallel 1 | Parallel 2 | Parallel 4 | Parallel 8 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 13.9 / 20.3 | | | |
+| 2 | 24.6 / 30.4 | 15.4 / 25.5 | | |
+| 4 | 44.1 / 50.7 | 26.5 / 36.0 | 17.8 / 37.5 | |
+| 8 | 87.1 / 93.7 | 51.5 / 61.3 | 33.0 / 63.4 | 29.6 / 62.3 |
+| 16 | 170.4 / 175.9 | 96.2 / 108.0 | 64.2 / 106.7 | 53.1 / 111.6 |
+| 32 | 330.2 / 337.2 | 196.7 / 207.5 | 121.4 / 191.0 | 106.5 / 208.5 |
+
+Wick defaults to four. At 32 services this gave the shortest time to
+observe all ready markers. Eight reduced command latency by 14.9 ms,
+but added 17.5 ms to observed readiness. At four-way concurrency the warm
+32-service medians were 13.5 ms for up, 22.5 ms for readiness, 4.9 ms to
+keep all services and 14.4 ms for down. With one shared image the cold
+32-service trial took 23.2 ms for up and 34.1 ms for readiness. These
+measurements exclude network setup, registry pulls and application-specific
+initialization. The guest has only two vCPUs and results may change with
+other CPU configurations or layer contents.
+
+The initial matrix exposed a partial console TX frame racing a queued
+start. The VM owner now checks the same readiness condition as the console
+before taking a pending command. Only completed runs after this change
+contribute to the table.

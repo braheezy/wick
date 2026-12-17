@@ -1106,7 +1106,7 @@ fn run(io: std.Io, started: std.Io.Timestamp, devices: *Devices) !bool {
         }
         if (devices.trial.interrupt_idle and console.sampled) return error.MissedIdleStop;
         if (wick_enabled) {
-            const writable = devices.control.state == .waiting;
+            const writable = devices.control.canRespond();
             if (try devices.session.pollControl(writable)) |bytes| {
                 if (devices.trial.port) |port| {
                     if (devices.control.sink == null) {

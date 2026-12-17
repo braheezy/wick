@@ -70,10 +70,16 @@ pub const Device = struct {
         try self.flush(&scratch);
     }
 
+    // Check before consuming a pending command. A guest TX frame may
+    // span multiple kicks while the state still reads waiting.
+    pub fn canRespond(self: *const Device) bool {
+        return self.state == .waiting and self.length == 0;
+    }
+
     // Complete a deferred handler response on the vCPU owner. The guest may
     // post its receive buffer later, in which case the next kick flushes it.
     pub fn respond(self: *Device, bytes: []const u8) !void {
-        if (self.state != .waiting or self.length != 0 or bytes.len == 0 or
+        if (!self.canRespond() or bytes.len == 0 or
             bytes.len > self.outgoing.len) return error.InvalidDeferredResponse;
         @memcpy(self.outgoing[0..bytes.len], bytes);
         self.outgoing_len = bytes.len;
@@ -222,9 +228,12 @@ test "partial TX defers notification and a stalled RX survives the next request"
     device.handler = .{ .context = &ram, .exchange = Deferred.exchange };
     device.state = .waiting;
     try device.receive('P');
+    try std.testing.expect(!device.canRespond());
     try std.testing.expectError(error.InvalidDeferredResponse, device.respond("A\n"));
     for ("0001\n") |byte| try device.receive(byte);
+    try std.testing.expect(device.canRespond());
     try device.respond("A\n");
+    try std.testing.expect(!device.canRespond());
     for ("P0002\n") |byte| try device.receive(byte);
     try std.testing.expect(device.state == .sending);
     try std.testing.expectEqualStrings("A\n", device.outgoing[0..device.outgoing_len]);

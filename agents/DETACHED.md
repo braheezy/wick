@@ -37,7 +37,7 @@ in round-robin order. A changed tag can coexist with its pinned old digest.
 Failed preparation leaves the previous archive intact. The pool removes
 all archives at shutdown. Use a fresh empty stage after a crash.
 
-The pool accepts up to four concurrent preparation requests. The lifecycle
+The pool accepts up to eight concurrent preparation requests. The lifecycle
 worker reserves each name, service slot, cache entry and client descriptor
 before spawning a thread. Each distinct digest gets one writer with a
 private request buffer and cache record. A second client for the same
@@ -321,7 +321,7 @@ and `serve` keeps the serial foreground and detached paths. All pool sizes
 use the same kqueue worker, detached lifecycle, private bridge, and Compose
 snapshot API. A created or exited container still occupies a slot until
 removal. Preparation reserves its slot until the worker joins. The service
-limit is independent of the eight partial HTTP requests and four
+limit is independent of the eight partial HTTP requests and eight
 outstanding preparation requests.
 
 [Pool.zig](../wick/Pool.zig) allocates extra records once at startup and

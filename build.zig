@@ -534,6 +534,7 @@ pub fn build(b: *std.Build) void {
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);
 
+    const compose_bench = b.step("wick-compose-bench", "Measure Compose scaling on a disposable pool VM");
     const cli = b.step("wick-cli", "Exercise foreground and detached runs with the installed Docker CLI");
     if (wick and !replay and (!fs or (tree and root != null)) and (!block or volumes) and seed == null) {
         const test_cli = b.addSystemCommand(&.{ "python3", "-B" });
@@ -548,12 +549,28 @@ pub fn build(b: *std.Build) void {
             test_cli.addArg("--image-test");
             test_cli.addArg(path);
             test_cli.addArtifactArg(demo);
+            if (parity and tree and !volumes and !nat) {
+                const measure_compose = b.addSystemCommand(&.{ "python3", "-B" });
+                measure_compose.addFileArg(b.path("wick/compose_bench.py"));
+                measure_compose.addFileArg(signed_linux);
+                measure_compose.addArtifactArg(client);
+                measure_compose.addArtifactArg(demo);
+                measure_compose.addArg(path);
+                measure_compose.addPassthruArgs();
+                measure_compose.stdio = .inherit;
+                compose_bench.dependOn(&measure_compose.step);
+            }
         }
         test_cli.addPassthruArgs();
         test_cli.stdio = .inherit;
         cli.dependOn(&test_cli.step);
     } else {
         cli.dependOn(&b.addFail("Use -Dwick=true with default VM settings").step);
+    }
+
+    if (compose_bench.dependencies.items.len == 0) {
+        const msg = "Use -Dwick=true -Dtree=true -Dwick-parity=true -Dfs-root=...";
+        compose_bench.dependOn(&b.addFail(msg).step);
     }
 
     const cache_bench = b.step("cache-bench", "Verify cold, warm, restarted and edited Wick cache workloads");

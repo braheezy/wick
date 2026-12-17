@@ -198,7 +198,8 @@ test "pending replacements reserve names and hide old digests until join" {
     const t = std.testing;
     var root = Server{ .listener = -1 };
     var pool: Pool = undefined;
-    try pool.init(t.allocator, &root, 5);
+    const limit = @import("compose/wire.zig").parallel_max;
+    try pool.init(t.allocator, &root, limit + 1);
     defer pool.deinit(t.allocator);
     const old: image.Digest = @splat('a');
     const next: image.Digest = @splat('b');
@@ -210,12 +211,12 @@ test "pending replacements reserve names and hide old digests until join" {
     try t.expect(!pool.admits(true));
     try t.expectEqual(0, pool.selectBase(next));
     try t.expectEqual(1, pool.selectBase(old));
-    for (pool.all()[1..4], 1..) |record, i| {
+    for (pool.all()[1..limit], 1..) |record, i| {
         record.base_index = @intCast(i);
         record.preparation = .{ .fd = -1, .digest = old, .exclusive = false };
     }
     try t.expect(!pool.admits(false));
-    for (pool.all()[1..4]) |record| record.preparation = null;
+    for (pool.all()[1..limit]) |record| record.preparation = null;
     root.preparation.?.exclusive = true;
     try t.expect(!pool.admits(false));
     root.preparation = null;

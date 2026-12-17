@@ -221,4 +221,5 @@ test {
     _ = @import("compose/model.zig");
     _ = @import("compose/plan.zig");
     _ = @import("compose/execute.zig");
+    _ = @import("compose/cli.zig");
 }

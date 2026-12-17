@@ -4,7 +4,8 @@ const std = @import("std");
 const Str = []const u8;
 
 pub const route = "/wick/compose/v1";
-pub const parallel_max = 4;
+pub const parallel_max = 8;
+pub const parallel_default = 4;
 pub const slots = @import("../slots.zig").max;
 // Per image, two 96-byte components, a colon and a separator.
 // Snapshot includes one owned container and one image per slot plus export path.
