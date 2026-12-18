@@ -8,6 +8,12 @@ object files and builder layers. The compile uses six jobs. Wisp itself only
 needs the uncompressed Image. Normal builds, pure tests and VM launches never
 invoke Docker to build a kernel.
 
+For [Wick streaming and PTYs](DETACHED.md#streaming-and-terminals),
+`zig build kernel-stream` uses the same locked inputs with `CONFIG_UIO=y`
+and `CONFIG_UIO_PDRV_GENIRQ=y`. It verifies [both hashes](../guest/kernel/stream.sha256)
+before installing `zig-out/kernel-stream/{Image,config}`. The stock kernel
+and its lock remain unchanged.
+
 To select a named builder without changing the active Docker context, use
 `-Dkernel-context=NAME`. For example, on a Mac with Colima and Docker Buildx,
 the following commands create and stop an isolated Linux builder.

@@ -10,6 +10,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var fixed = std.heap.FixedBufferAllocator.init(&arg_memory);
     const args = init.args.toSlice(fixed.allocator()) catch std.process.exit(125);
     const host = init.environ.getPosix("DOCKER_HOST") orelse "";
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "compose")) {
+        composeCommand(args[2..], host) catch |err| {
+            std.debug.print("wick compose: {s}\n", .{@errorName(err)});
+            if (err == error.Usage) std.debug.print("{s}", .{@import("compose/cli.zig").usage});
+            std.process.exit(1);
+        };
+        return;
+    }
     if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 6 or args.len > 38 or
         !std.mem.eql(u8, args[1], "run") or !std.mem.eql(u8, args[2], "--rm") or
         !std.mem.eql(u8, args[3], "--network") or !std.mem.eql(u8, args[4], "none"))
@@ -24,6 +32,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.process.exit(code);
 }
 
+fn composeCommand(args: []const [:0]const u8, host: Str) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var output: std.Io.Writer.Allocating = .init(arena.allocator());
+    try @import("compose/cli.zig").run(arena.allocator(), args, host, &output.writer);
+    try writeAll(1, output.written());
+}
+
 fn run(path: Str, image: Str, args: []const [:0]const u8) !u8 {
     var storage: [8192]u8 = undefined;
     var body = std.Io.Writer.fixed(&storage);
@@ -35,7 +51,7 @@ fn run(path: Str, image: Str, args: []const [:0]const u8) !u8 {
         .HostConfig = .{ .NetworkMode = "none", .AutoRemove = true },
     }, .{}, &body);
     var response = Response{};
-    const id = try create(path, image, body.buffered(), &response);
+    const id = try create(path, image, "/create", body.buffered(), &response);
     const attach = try response.post(path, &id, "/attach?stream=1&stdout=1&stderr=1", "", 101);
     defer _ = c.close(attach);
     if (response.len != 0) return error.EarlyOutput;
@@ -53,11 +69,11 @@ fn run(path: Str, image: Str, args: []const [:0]const u8) !u8 {
     return result.value.StatusCode;
 }
 
-fn create(path: Str, image: Str, body: Str, response: *Response) ![64]u8 {
-    const fd = response.post(path, "", "/create", body, 201) catch |err| blk: {
+pub fn create(path: Str, image: Str, route: Str, body: Str, response: *Response) ![64]u8 {
+    const fd = response.post(path, "", route, body, 201) catch |err| blk: {
         if (err != error.MissingImage) return err;
         try pull(path, image, response);
-        break :blk try response.post(path, "", "/create", body, 201);
+        break :blk try response.post(path, "", route, body, 201);
     };
     defer _ = c.close(fd);
     try response.finish(fd);
@@ -72,11 +88,8 @@ fn parseId(id: Str) ![64]u8 {
     return id[0..64].*;
 }
 
-fn pull(path: Str, image: Str, response: *Response) !void {
-    var parts = std.mem.splitScalar(u8, image, ':');
-    const ref = @import("image.zig").Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
-    if (parts.next() != null) return error.InvalidReference;
-    try ref.validate();
+pub fn pull(path: Str, image: Str, response: *Response) !void {
+    const ref = try @import("image.zig").Ref.parseName(image);
     var buf: [256]u8 = undefined;
     const route = try std.fmt.bufPrint(&buf, "/images/create?fromImage={s}&tag={s}", .{ ref.name, ref.tag });
     const fd = try response.post(path, "", route, "", 200);
@@ -131,8 +144,8 @@ test "reject malformed status lines, path injection and truncated attach frames"
         try t.expectError(error.InvalidFrame, streams(frame));
 }
 
-const Response = struct {
-    data: [4096]u8 = undefined,
+pub const Response = struct {
+    data: [@import("compose/wire.zig").snapshot_max + 1024]u8 = undefined,
     len: usize = 0,
 
     fn read(self: *Response, fd: i32) !bool {
@@ -149,6 +162,23 @@ const Response = struct {
     }
 
     fn post(self: *Response, path: Str, id: Str, action: Str, body: Str, expected: u16) !i32 {
+        const base: Str = if (std.mem.startsWith(u8, action, "/images/")) "" else "/containers";
+        const separator: Str = if (id.len == 0) "" else "/";
+        var buffer: [384]u8 = undefined;
+        const route = try std.fmt.bufPrint(&buffer, "{s}{s}{s}{s}", .{
+            base, separator, id, action,
+        });
+        return self.open(path, "POST", route, body, expected);
+    }
+
+    pub fn request(self: *Response, path: Str, method: Str, route: Str, expected: u16) !Str {
+        const fd = try self.open(path, method, route, "", expected);
+        defer _ = c.close(fd);
+        try self.finish(fd);
+        return self.data[0..self.len];
+    }
+
+    fn open(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16) !i32 {
         var address = std.mem.zeroes(c.struct_sockaddr_un);
         if (path.len >= address.sun_path.len) return error.PathTooLong;
         address.sun_family = c.AF_UNIX;
@@ -164,16 +194,14 @@ const Response = struct {
         }
         if (c.connect(fd, @ptrCast(&address), address.sun_len) != 0) return error.ConnectionFailed;
         const connection: Str = if (expected == 101) "Upgrade\r\nUpgrade: tcp" else "close";
-        const base: Str = if (std.mem.startsWith(u8, action, "/images/")) "" else "/containers";
-        var header: [512]u8 = undefined;
-        const separator: Str = if (id.len == 0) "" else "/";
-        const request = try std.fmt.bufPrint(
+        var header: [@import("compose/wire.zig").query_max + 512]u8 = undefined;
+        const message = try std.fmt.bufPrint(
             &header,
-            "POST /v1.52{s}{s}{s}{s} HTTP/1.1\r\nHost: localhost\r\nConnection: {s}\r\n" ++
+            "{s} /v1.52{s} HTTP/1.1\r\nHost: localhost\r\nConnection: {s}\r\n" ++
                 "Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n",
-            .{ base, separator, id, action, connection, body.len },
+            .{ method, route, connection, body.len },
         );
-        try writeAll(fd, request);
+        try writeAll(fd, message);
         try writeAll(fd, body);
         self.len = 0;
         while (try self.read(fd)) {
@@ -188,3 +216,10 @@ const Response = struct {
         return error.TruncatedResponse;
     }
 };
+
+test {
+    _ = @import("compose/model.zig");
+    _ = @import("compose/plan.zig");
+    _ = @import("compose/execute.zig");
+    _ = @import("compose/cli.zig");
+}

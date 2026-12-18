@@ -1,0 +1,98 @@
+// Docker Engine API v1.52 ContainerStats, stream=false. The session worker
+// owns one retained client per slot until the final sample or service exit.
+const std = @import("std");
+const Server = @import("server.zig");
+const Sample = @import("protocol.zig").Sample;
+const Stats = @This();
+
+const Cpu = struct {
+    cpu_usage: struct { total_usage: u64 = 0 } = .{},
+    system_cpu_usage: u64 = 0,
+    online_cpus: u32 = 0,
+};
+
+fd: i32 = -1,
+pending: u8 = 0,
+remaining: u8 = 0,
+previous: Cpu = .{},
+
+fn count(path: []const u8) !u8 {
+    const query = std.mem.indexOfScalar(u8, path, '?') orelse return error.UnsupportedQuery;
+    var fields = std.mem.splitScalar(u8, path[query + 1 ..], '&');
+    var stream = false;
+    var once: ?bool = null;
+    while (fields.next()) |field| {
+        if (!stream and (std.mem.eql(u8, field, "stream=false") or std.mem.eql(u8, field, "stream=0"))) {
+            stream = true;
+        } else if (once == null and (std.mem.eql(u8, field, "one-shot=true") or std.mem.eql(u8, field, "one-shot=1"))) {
+            once = true;
+        } else if (once == null and (std.mem.eql(u8, field, "one-shot=false") or std.mem.eql(u8, field, "one-shot=0"))) {
+            once = false;
+        } else return error.UnsupportedQuery;
+    }
+    if (!stream) return error.UnsupportedQuery;
+    return if (once orelse false) 1 else 2;
+}
+
+pub fn request(self: *Stats, server: *Server, fd: i32, path: []const u8) !void {
+    if (server.pool == null) return error.UnsupportedQuery;
+    if (server.state != .running or self.fd >= 0)
+        return Server.respond(fd, "409 Conflict", "{\"message\":\"stats unavailable\"}");
+    const n = try count(path);
+    self.* = .{ .fd = fd, .pending = n, .remaining = n };
+}
+
+fn complete(self: *Stats, status: []const u8, body: []const u8) void {
+    Server.respond(self.fd, status, body) catch |err| {
+        std.log.debug("stats client closed: {s}", .{@errorName(err)});
+    };
+    Server.close(self.fd);
+    self.* = .{};
+}
+
+pub fn cancel(self: *Stats) void {
+    if (self.fd >= 0) self.complete("409 Conflict", "{\"message\":\"container exited\"}");
+}
+
+pub fn frame(self: *Stats, server: *Server, data: []const u8) !void {
+    if (self.fd < 0 or self.pending != 0 or self.remaining == 0) return error.BadGuestFrame;
+    if (std.mem.eql(u8, data, "!"))
+        return self.complete("500 Internal Server Error", "{\"message\":\"cgroup read failed\"}");
+    const sample = try Sample.decode(data);
+    const primary = server.primary();
+    const ns = std.Io.Clock.awake.now(server.image_store.?.io).nanoseconds;
+    const cpu = Cpu{
+        .cpu_usage = .{ .total_usage = @as(u64, sample.cpu_us) * 1000 },
+        // Estimate aggregate capacity from elapsed time and fixed guest vCPUs.
+        .system_cpu_usage = @intCast(ns * primary.guest_cpus),
+        .online_cpus = primary.guest_cpus,
+    };
+    self.remaining -= 1;
+    if (self.remaining != 0) {
+        self.previous = cpu;
+        return;
+    }
+    const d = &server.detached;
+    const limit = d.limits.memory_bytes;
+    var buffer: [1024]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try std.json.Stringify.value(.{
+        .id = &server.identity,
+        .name = d.name[0..d.name_len],
+        .cpu_stats = cpu,
+        .precpu_stats = self.previous,
+        .memory_stats = .{
+            .usage = @as(u64, sample.memory_kib) * 1024,
+            .limit = if (limit == 0) primary.guest_bytes else @min(limit, primary.guest_bytes),
+        },
+        .pids_stats = .{ .current = sample.pids, .limit = d.limits.pids orelse 0 },
+    }, .{}, &writer);
+    self.complete("200 OK", writer.buffered());
+}
+
+test "stats requires explicit non-streaming mode" {
+    try std.testing.expectEqual(2, try count("/stats?stream=false"));
+    try std.testing.expectEqual(1, try count("/stats?one-shot=true&stream=0"));
+    for ([_][]const u8{ "/stats", "/stats?stream=true", "/stats?one-shot=true", "/stats?stream=false&stream=0" }) |path|
+        try std.testing.expectError(error.UnsupportedQuery, count(path));
+}

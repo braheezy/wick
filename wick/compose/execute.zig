@@ -1,0 +1,222 @@
+// Only execute plans against Wick's pool endpoint. Container mutations use
+// Engine v1.52 ContainerCreate/Start/Stop/Delete and full IDs from this session.
+const std = @import("std");
+const client = @import("../client.zig");
+const plan = @import("plan.zig");
+const wire = @import("wire.zig");
+const Str = []const u8;
+
+const Options = struct {
+    host: Str,
+    parallel: u8,
+    command: plan.Command,
+    dry: bool,
+};
+
+pub fn run(
+    arena: std.mem.Allocator,
+    project: std.json.ObjectMap,
+    options: Options,
+    out: *std.Io.Writer,
+) !void {
+    if (!std.mem.startsWith(u8, options.host, "unix:///")) return error.ExpectedWickSocket;
+    var engine = Engine{ .path = options.host["unix://".len..] };
+    var storage: [wire.query_max]u8 = undefined;
+    var query = std.Io.Writer.fixed(&storage);
+    if (options.command == .up or options.command == .plan) {
+        const services = project.get("services").?.object;
+        if (services.count() > wire.slots) return error.InsufficientServiceSlots;
+        try query.writeAll(wire.images_query);
+        for (services.values(), 0..) |service, i| {
+            const image = service.object.get("image").?.string;
+            _ = try @import("../image.zig").Ref.parseName(image);
+            if (i != 0) try query.writeByte(',');
+            try query.writeAll(image);
+        }
+    } else try query.writeAll(wire.route);
+    const data = try engine.response.request(engine.path, "GET", query.buffered(), 200);
+    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, data, .{
+        .allocate = .alloc_always,
+    });
+    if (options.command == .ps) {
+        try plan.validate(snapshot);
+        try out.writeAll("NAME\tSERVICE\tSTATE\n");
+        for (snapshot.containers) |record| {
+            const owner = record.owner orelse continue;
+            if (!std.mem.eql(u8, owner.project, project.get("name").?.string)) continue;
+            try out.print("{s}\t{s}\t{s}\n", .{
+                record.name, owner.service, @tagName(record.state),
+            });
+        }
+        return;
+    }
+    const steps = try plan.build(arena, project, snapshot, options.command);
+    for (steps) |step| try out.print("{s} {s}\n", .{ @tagName(step.action), step.service });
+    if (!options.dry) {
+        const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
+        try apply(steps, &engine, limit);
+    }
+}
+
+const Engine = struct {
+    path: Str,
+    response: client.Response = .{},
+
+    fn pull(self: *Engine, image: Str) !void {
+        try client.pull(self.path, image, &self.response);
+    }
+
+    fn create(self: *Engine, req: plan.Request) ![64]u8 {
+        return client.create(self.path, req.image, req.route, req.body, &self.response);
+    }
+
+    fn mutate(self: *Engine, action: plan.Action, id: Str) !void {
+        var buffer: [128]u8 = undefined;
+        const suffix: Str = switch (action) {
+            .start => "/start",
+            .stop => "/stop?t=2",
+            .remove => "",
+            else => unreachable,
+        };
+        const method: Str = if (action == .remove) "DELETE" else "POST";
+        const path = try std.fmt.bufPrint(&buffer, "/containers/{s}{s}", .{ id, suffix });
+        _ = try self.response.request(self.path, method, path, 204);
+    }
+};
+
+// The plan is topologically sorted. Stop before the first dependency on
+// this batch, mount barrier or repeated image (one preparation suffices).
+fn batchLen(steps: []const plan.Step, limit: usize) usize {
+    std.debug.assert(limit > 0 and limit <= wire.parallel_max);
+    var n: usize = 0;
+    while (n < limit and 2 * n < steps.len) : (n += 1) {
+        const step = steps[2 * n];
+        if (step.action != .create) break;
+        std.debug.assert(steps[2 * n + 1].action == .start);
+        const req = step.request.?;
+        if (req.mounted) return @max(n, 1);
+        for (0..n) |i| {
+            const earlier = steps[2 * i];
+            if (std.mem.eql(u8, req.image, earlier.request.?.image)) return n;
+            for (req.dependencies) |dep| {
+                if (std.mem.eql(u8, dep, earlier.service)) return n;
+            }
+        }
+    }
+    std.debug.assert(n > 0);
+    return n;
+}
+
+// Each thread borrows immutable plan bytes until join and uses a private
+// HTTP response buffer. Keep the ID even when start fails.
+const Launch = struct {
+    request: plan.Request,
+    thread: ?std.Thread = null,
+    id: ?[64]u8 = null,
+    failure: ?anyerror = null,
+
+    fn run(self: *Launch, path: Str) void {
+        var engine = Engine{ .path = path };
+        self.id = engine.create(self.request) catch |err| {
+            self.failure = err;
+            return;
+        };
+        engine.mutate(.start, &self.id.?) catch |err| {
+            self.failure = err;
+        };
+    }
+};
+
+// Roll back only IDs returned by this invocation. A failed start can leave
+// a created, running or exited container, so still attempt removal after stop.
+fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
+    var created: [wire.slots][64]u8 = undefined;
+    var count: usize = 0;
+    errdefer {
+        while (count != 0) {
+            count -= 1;
+            const id = &created[count];
+            engine.mutate(.stop, id) catch |err| {
+                if (err != error.RequestRejected) std.log.warn("rollback stop: {t}", .{err});
+            };
+            engine.mutate(.remove, id) catch |err| {
+                std.log.warn("rollback remove {s}: {t}", .{ id, err });
+            };
+        }
+    }
+    var index: usize = 0;
+    while (index < steps.len) {
+        const step = steps[index];
+        if (step.action != .create) {
+            errdefer std.debug.print("{s} {s} failed\n", .{ @tagName(step.action), step.service });
+            switch (step.action) {
+                .pull => try engine.pull(step.request.?.image),
+                .keep => {},
+                .stop, .remove => try engine.mutate(step.action, step.id.?),
+                .create, .start => unreachable,
+            }
+            index += 1;
+            continue;
+        }
+        const n = batchLen(steps[index..], limit);
+        var storage: [wire.parallel_max]Launch = undefined;
+        const jobs = storage[0..n];
+        for (jobs, 0..) |*job, i| job.* = .{ .request = steps[index + i * 2].request.? };
+        for (jobs[1..]) |*job| {
+            job.thread = std.Thread.spawn(.{}, Launch.run, .{ job, engine.path }) catch {
+                job.run(engine.path);
+                continue;
+            };
+        }
+        jobs[0].run(engine.path);
+        // Join every sibling before propagating any error. Record successful
+        // creates in plan order so rollback stays deterministic.
+        for (jobs) |*job| {
+            if (job.thread) |thread| thread.join();
+            if (job.id) |id| {
+                std.debug.assert(count < created.len);
+                created[count] = id;
+                count += 1;
+            }
+        }
+        for (jobs) |*job| {
+            if (job.failure) |err| {
+                const action: Str = if (job.id == null) "create" else "start";
+                std.debug.print("{s} {s} failed\n", .{ action, job.request.owner.service });
+                return err;
+            }
+        }
+        index += n * 2;
+    }
+}
+
+test "startup batches respect dependencies, mount barriers, images and host capacity" {
+    const t = std.testing;
+    var storage: [8]plan.Step = undefined;
+    for ([_]Str{ "db", "cache", "api", "web" }, 0..) |name, i| {
+        storage[2 * i] = .{
+            .action = .create,
+            .service = name,
+            .request = .{
+                .owner = .{ .project = "demo", .service = name, .hash = "" },
+                .image = name,
+                .route = "",
+                .body = "",
+                .dependencies = &.{},
+                .mounted = false,
+            },
+        };
+        storage[2 * i + 1] = .{ .action = .start, .service = name };
+    }
+    try t.expectEqual(4, batchLen(&storage, 4));
+    try t.expectEqual(2, batchLen(&storage, 2));
+    storage[4].request.?.dependencies = &.{"db"};
+    try t.expectEqual(2, batchLen(&storage, 4));
+    try t.expectEqual(2, batchLen(storage[4..], 4));
+    storage[4].request.?.dependencies = &.{};
+    storage[4].request.?.mounted = true;
+    try t.expectEqual(2, batchLen(&storage, 4));
+    try t.expectEqual(1, batchLen(storage[4..], 4));
+    storage[2].request.?.image = "db";
+    try t.expectEqual(1, batchLen(&storage, 4));
+}

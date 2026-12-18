@@ -1,4 +1,10 @@
 const std = @import("std");
+// Linux v6.12.121 kernel/signal.c. Namespace PID 1 needs a handler to
+// receive SIGTERM. Exit directly without touching the interrupted runtime.
+fn terminate(_: std.os.linux.SIG) callconv(.c) void {
+    std.os.linux.exit(0);
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     const cwd = std.Io.Dir.cwd();
@@ -135,6 +141,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const result = try std.fmt.bufPrint(&buf, "{d} {d}\n", .{ a, b });
         try std.Io.File.stdout().writeStreamingAll(io, result);
         return;
+    }
+    if (std.mem.eql(u8, arg, "scale")) {
+        if (std.os.linux.sigaction(.TERM, &.{
+            .handler = .{ .handler = terminate },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        }, null) != 0) return error.SignalHandler;
+        try std.Io.File.stdout().writeStreamingAll(io, "ready\n");
+        try std.Io.sleep(io, .fromSeconds(60), .awake);
+        return error.MissedStop;
     }
     if (std.mem.eql(u8, arg, "service")) {
         try std.Io.File.stdout().writeStreamingAll(io, "service started\nsecond line\n");

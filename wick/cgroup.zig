@@ -6,8 +6,12 @@ const std = @import("std");
 const linux = std.os.linux;
 const Limits = @import("Limits.zig");
 const root = "/wick-cgroup";
-const first_group = root ++ "/work";
-const second_group = root ++ "/work-2";
+const slots = @import("slots.zig");
+const groups = slots.paths(root ++ "/work", false, "");
+const pids = slots.paths(root ++ "/work", false, "/pids.max");
+const memory = slots.paths(root ++ "/work", false, "/memory.max");
+const cpu = slots.paths(root ++ "/work", false, "/cpu.max");
+const procs = slots.paths(root ++ "/work", false, "/cgroup.procs");
 const control = root ++ "/cgroup.subtree_control";
 
 pub fn init() !void {
@@ -37,25 +41,22 @@ fn set(path: [*:0]const u8, comptime fmt: []const u8, args: anytype) !void {
 
 // Open the membership file before chroot. Charge the workload after
 // staging so that tar buffers do not consume the application budget.
-pub fn prepare(limits: Limits, second: bool) !?i32 {
-    return if (second) prepareAt(second_group, limits) else prepareAt(first_group, limits);
-}
-
-fn prepareAt(comptime group: [:0]const u8, limits: Limits) !?i32 {
+pub fn prepare(limits: Limits, slot_index: u8, pooled: bool) !?i32 {
+    const group = groups[slot_index];
     try limits.validate();
-    if (!limits.enabled()) return null;
-    if (limits.pids != null) try set(control, "+pids", .{});
-    if (limits.memory_bytes != 0) try set(control, "+memory", .{});
+    if (!pooled and !limits.enabled()) return null;
+    if (!pooled and limits.pids != null) try set(control, "+pids", .{});
+    if (!pooled and limits.memory_bytes != 0) try set(control, "+memory", .{});
     if (limits.nano_cpus != 0) try set(control, "+cpu", .{});
-    if (linux.mkdirat(linux.AT.FDCWD, group, 0o700) != 0) return error.CgroupCreate;
-    if (limits.pids) |count| try set(group ++ "/pids.max", "{d}", .{count});
+    if (linux.mkdirat(linux.AT.FDCWD, group.ptr, 0o700) != 0) return error.CgroupCreate;
+    if (limits.pids) |count| try set(pids[slot_index].ptr, "{d}", .{count});
     if (limits.memory_bytes != 0) {
-        try set(group ++ "/memory.max", "{d}", .{limits.memory_bytes});
+        try set(memory[slot_index].ptr, "{d}", .{limits.memory_bytes});
     }
     if (limits.nano_cpus != 0) {
-        try set(group ++ "/cpu.max", "{d} {d}", .{ limits.quotaUs(), Limits.period_us });
+        try set(cpu[slot_index].ptr, "{d} {d}", .{ limits.quotaUs(), Limits.period_us });
     }
-    return try open(group ++ "/cgroup.procs");
+    return try open(procs[slot_index].ptr);
 }
 
 pub fn join(fd: i32) !void {
@@ -63,19 +64,19 @@ pub fn join(fd: i32) !void {
     if (linux.write(fd, "0", 1) != 1) return error.CgroupJoin;
 }
 
-pub fn cleanup(second: bool) !void {
-    const group = if (second) second_group else first_group;
-    const result = linux.unlinkat(linux.AT.FDCWD, group, linux.AT.REMOVEDIR);
+pub fn cleanup(slot_index: u8) !void {
+    const group = groups[slot_index];
+    const result = linux.unlinkat(linux.AT.FDCWD, group.ptr, linux.AT.REMOVEDIR);
     if (result != 0 and linux.errno(result) != .NOENT) return error.CgroupBusy;
 }
 
 // Linux 6.12.121 include/uapi/linux/sched.h, struct clone_args version 2.
 // Migration via cgroup.procs can exceed pids.max. Fork directly into the
 // service group so the kernel accounts the child before it starts.
-pub fn forkExec(second: bool) !i32 {
-    const group = if (second) second_group else first_group;
+pub fn forkExec(slot_index: u8) !i32 {
+    const group = groups[slot_index];
     const flags = linux.O{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
-    const raw = linux.openat(linux.AT.FDCWD, group, flags, 0);
+    const raw = linux.openat(linux.AT.FDCWD, group.ptr, flags, 0);
     if (linux.errno(raw) == .NOENT) {
         const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
         if (pid > std.math.maxInt(i32)) return error.ForkFailed;
@@ -104,4 +105,37 @@ pub fn forkExec(second: bool) !i32 {
     if (linux.errno(pid) == .AGAIN) return error.ProcessLimit;
     if (pid > std.math.maxInt(i32)) return error.CloneIntoGroup;
     return @intCast(pid);
+}
+
+pub fn initPool() !void {
+    try init();
+    try set(control, "+pids +memory", .{});
+}
+
+fn counter(path: [*:0]const u8, prefix: []const u8) !u64 {
+    const raw = linux.openat(linux.AT.FDCWD, path, .{ .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (raw > std.math.maxInt(i32)) return error.CgroupOpen;
+    const fd: i32 = @intCast(raw);
+    defer close(fd);
+    var buffer: [512]u8 = undefined;
+    const n = linux.read(fd, &buffer, buffer.len);
+    if (n > buffer.len) return error.CgroupRead;
+    var lines = std.mem.splitScalar(u8, buffer[0..n], '\n');
+    while (lines.next()) |line| {
+        if (lines.index == null) break;
+        if (std.mem.startsWith(u8, line, prefix))
+            return std.fmt.parseInt(u64, line[prefix.len..], 10);
+    }
+    return error.CgroupCounter;
+}
+
+pub fn sample(index: u8) !@import("protocol.zig").Sample {
+    const usage = slots.paths(root ++ "/work", false, "/cpu.stat");
+    const resident = slots.paths(root ++ "/work", false, "/memory.current");
+    const tasks = slots.paths(root ++ "/work", false, "/pids.current");
+    return .{
+        .cpu_us = std.math.cast(u48, try counter(usage[index].ptr, "usage_usec ")) orelse return error.Overflow,
+        .memory_kib = std.math.cast(u32, (try counter(resident[index].ptr, "")) / 1024) orelse return error.Overflow,
+        .pids = std.math.cast(u16, try counter(tasks[index].ptr, "")) orelse return error.Overflow,
+    };
 }

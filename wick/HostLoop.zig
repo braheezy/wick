@@ -1,5 +1,5 @@
 // libxev 451a2bc0 src/backend/kqueue.zig, ReadBuffer.slice and Loop.run.
-// The pair worker owns every completion and partial request. Callbacks only
+// The pool worker owns every completion and partial request. Callbacks only
 // record readiness. Dispatch happens after run returns, before reusing a slot.
 const HostLoop = @This();
 const std = @import("std");
@@ -7,15 +7,15 @@ const c = @import("c");
 const xev = @import("xev").Kqueue;
 const Server = @import("server.zig");
 const idle_ms = 15_000;
-const max_clients = 8;
+const min_clients = 8;
 
 loop: xev.Loop,
 cancel: Watch = .{},
 guest: Watch = .{ .persistent = true },
 shutdown: Watch = .{},
 listener: Watch = .{},
-clients: [max_clients]Client = @splat(.{}),
-preparation: Preparation = .{},
+clients: []Client = &.{},
+preparations: [@import("compose/wire.zig").parallel_max]Preparation = @splat(.{}),
 follow: Follow = .{},
 timer: xev.Completion = .{},
 timer_armed: bool = false,
@@ -82,7 +82,7 @@ const Follow = struct {
     }
 
     fn active(server: *Server) ?*Server {
-        for ([_]*Server{ server, server.peer.? }) |slot| {
+        for (server.pool.?.all()) |slot| {
             if (slot.state == .running and slot.detached.project) return slot;
         }
         return null;
@@ -124,18 +124,18 @@ const Follow = struct {
     }
 };
 
-// One client image build or workspace scan at a time. A scan borrows
+// One writer per base. Followers keep their own requests. A scan borrows
 // the coordinator until join. Client and slot state stay on the lifecycle
 // worker. Teardown joins before closing the directory descriptors.
 const Preparation = struct {
     const image = @import("image.zig");
     thread: ?std.Thread = null,
+    leader: ?*Preparation = null,
     target: *Server = undefined,
     store: image.Store = undefined,
     dir: std.Io.Dir = undefined,
     cache: image.Prepared = .{},
     digest: ?image.Digest = null,
-    second: bool = false,
     result: anyerror!void = {},
     signal: [2]i32 = .{ -1, -1 },
     watch: Watch = .{},
@@ -145,37 +145,57 @@ const Preparation = struct {
 
     fn run(self: *Preparation) void {
         self.result = if (self.digest) |digest|
-            self.store.prepare(self.dir, self.second, digest, &self.cache)
+            self.store.prepare(self.dir, digest, &self.cache)
         else
             self.target.workspace.?.publish();
         Server.close(self.signal[1]); // EOF wakes the one-shot read.
     }
 
-    fn start(self: *Preparation, loop: *xev.Loop, target: *Server, bytes: []const u8) !void {
+    fn start(self: *Preparation, host: *HostLoop, target: *Server, bytes: []const u8) !void {
         std.debug.assert(self.thread == null);
         if (target.preparation.?.digest != null) std.debug.assert(target.state == .empty);
         self.target = target;
         self.store = target.image_store.?;
         self.dir = target.image_stage.?;
-        self.cache = target.prepared;
+        self.cache = target.imageBase().*;
         self.digest = target.preparation.?.digest;
-        self.second = target.slot == '2';
         @memcpy(self.buffer[0..bytes.len], bytes);
         self.count = bytes.len;
+        if (self.digest) |digest| {
+            for (&host.preparations) |*other| {
+                if (other.thread == null) continue;
+                if (other.target.base_index != target.base_index) continue;
+                std.debug.assert(std.mem.eql(u8, &digest, &other.digest.?));
+                self.leader = other;
+                return;
+            }
+        }
         if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0) return error.SocketPairFailed;
         errdefer for (self.signal) |fd| Server.close(fd);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
-        self.watch.arm(loop, self.signal[0], &self.byte);
+        self.watch.arm(&host.loop, self.signal[0], &self.byte);
     }
 
-    fn finish(self: *Preparation, server: *Server, cancelled: bool) void {
+    fn finish(self: *Preparation, host: *HostLoop, cancelled: bool) void {
         const thread = self.thread orelse return;
         thread.join();
         self.thread = null;
         Server.close(self.signal[0]);
         self.watch.ready = false;
         const target = self.target;
-        if (self.digest != null) target.prepared = self.cache;
+        if (self.digest != null) target.imageBase().* = self.cache;
+        self.complete(cancelled);
+        for (&host.preparations) |*other| {
+            if (other.leader != self) continue;
+            other.leader = null;
+            other.result = self.result;
+            other.complete(cancelled);
+        }
+    }
+
+    fn complete(self: *Preparation, cancelled: bool) void {
+        const target = self.target;
+        const server = target.primary();
         const fd = target.preparation.?.fd;
         defer server.releaseClient(fd);
         defer target.preparation = null;
@@ -234,7 +254,13 @@ const Client = struct {
 pub fn create(server: *Server, notify: i32) !*HostLoop {
     const self = try std.heap.page_allocator.create(HostLoop);
     errdefer std.heap.page_allocator.destroy(self);
-    self.* = .{ .loop = try xev.Loop.init(.{}) };
+    // A multi-container Docker command may connect every slot before
+    // sending its first complete request. Keep read buffers stable until join.
+    const capacity = @max(min_clients, server.pool.?.all().len);
+    const clients = try std.heap.page_allocator.alloc(Client, capacity);
+    errdefer std.heap.page_allocator.free(clients);
+    @memset(clients, .{});
+    self.* = .{ .loop = try xev.Loop.init(.{}), .clients = clients };
     if (server.workspace) |ws| {
         if (ws.events[0] >= 0) self.follow.event.arm(&self.loop, ws.events[0], &self.follow.byte);
     }
@@ -250,11 +276,9 @@ pub fn destroy(self: *HostLoop) void {
     self.loop.deinit();
     if (self.follow.worker != null) self.follow.join();
     if (self.follow.scans != 0) std.log.info("workspace scans={d}", .{self.follow.scans});
-    if (self.preparation.thread != null) {
-        const target = self.preparation.target;
-        self.preparation.finish(target.primary orelse target, true);
-    }
-    for (&self.clients) |*client| Server.close(client.fd);
+    for (&self.preparations) |*job| job.finish(self, true);
+    for (self.clients) |*client| Server.close(client.fd);
+    std.heap.page_allocator.free(self.clients);
     std.heap.page_allocator.destroy(self);
 }
 
@@ -268,7 +292,7 @@ fn deadlines(self: *HostLoop) !void {
     if (self.timer_armed) return;
     var delay: ?u64 = null;
     const now = self.loop.now();
-    for (&self.clients) |*client| {
+    for (self.clients) |*client| {
         if (client.fd < 0 or client.deadline_ms == 0) continue;
         if (client.deadline_ms <= now) {
             // Wake the pending read with EOF. Keep its fd and storage until
@@ -293,7 +317,7 @@ fn accept(self: *HostLoop, server: *Server) !void {
         error.WouldBlock => return,
         else => return err,
     };
-    for (&self.clients) |*client| {
+    for (self.clients) |*client| {
         if (client.fd >= 0) continue;
         client.fd = fd;
         client.count = 0;
@@ -318,23 +342,30 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 server.stopping = true;
                 return .client;
             }
-            if (self.preparation.watch.ready) {
-                self.preparation.finish(server, false);
+            for (&self.preparations) |*job| {
+                if (!job.watch.ready) continue;
+                job.finish(self, false);
                 return .client;
             }
             if (try self.follow.step(&self.loop, server)) return .client;
-            for (&self.clients) |*client| {
+            for (self.clients) |*client| {
                 if (!client.watch.ready) continue;
+                const fd = client.fd;
                 try client.handle(&self.loop, server);
-                if (self.preparation.thread == null) {
-                    const target = if (server.preparation != null) server else server.peer.?;
-                    if (target.preparation) |job| {
-                        self.preparation.start(&self.loop, target, client.buffer[0..client.count]) catch {
-                            target.preparation = null;
-                            Server.respond(job.fd, "503 Service Unavailable", "{}") catch {};
-                            Server.close(job.fd);
-                        };
-                    }
+                // Only this request can have made a new reservation. A prior
+                // worker may still be writing a different base.
+                for (server.pool.?.all()) |target| {
+                    const reservation = target.preparation orelse continue;
+                    if (reservation.fd != fd) continue;
+                    const job = for (&self.preparations) |*candidate| {
+                        if (candidate.thread == null and candidate.leader == null) break candidate;
+                    } else unreachable;
+                    job.start(self, target, client.buffer[0..client.count]) catch {
+                        target.preparation = null;
+                        Server.respond(fd, "503 Service Unavailable", "{}") catch {};
+                        Server.close(fd);
+                    };
+                    break;
                 }
                 return .client;
             }
@@ -351,7 +382,8 @@ test "idle reader retires through EOF before its completion storage is reused" {
     var sockets: [2]i32 = undefined;
     try t.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets) == 0);
     defer Server.close(sockets[1]);
-    var host = HostLoop{ .loop = try xev.Loop.init(.{}) };
+    var clients: [1]Client = .{.{}};
+    var host = HostLoop{ .loop = try xev.Loop.init(.{}), .clients = &clients };
     const client = &host.clients[0];
     client.fd = sockets[0];
     defer Server.close(client.fd);
@@ -372,27 +404,44 @@ test "idle reader retires through EOF before its completion storage is reused" {
     try t.expectEqual(-1, client.fd);
 }
 
-test "shutdown joins outstanding base preparation before releasing the request" {
+test "shutdown joins distinct writers and releases coalesced clients" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    var sockets: [2]i32 = undefined;
-    try t.expect(c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets) == 0);
-    defer Server.close(sockets[1]);
-    var target = Server{
+    var root = Server{
         .listener = -1,
-        .slot = '1',
         .image_stage = tmp.dir,
         .image_store = .{ .io = t.io, .dir = tmp.dir, .allocator = std.heap.page_allocator },
-        .preparation = .{ .fd = sockets[0], .digest = @as(@import("image.zig").Digest, @splat('0')) },
     };
-    const host = try std.heap.page_allocator.create(HostLoop);
-    host.* = .{ .loop = try xev.Loop.init(.{}) };
-    try host.preparation.start(&host.loop, &target, "");
-    host.destroy();
-    try t.expect(target.preparation == null and target.state == .empty);
-    var byte: u8 = undefined;
-    try t.expectEqual(0, c.recv(sockets[1], &byte, 1, c.MSG_DONTWAIT));
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &root, 4);
+    defer pool.deinit(t.allocator);
+    var peers: [4]i32 = @splat(-1);
+    defer for (peers) |fd| Server.close(fd);
+    {
+        const host = try std.heap.page_allocator.create(HostLoop);
+        host.* = .{ .loop = try xev.Loop.init(.{}) };
+        defer host.destroy();
+        for (pool.all(), 0..) |target, i| {
+            var sockets: [2]i32 = undefined;
+            try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets));
+            peers[i] = sockets[1];
+            const digest: @import("image.zig").Digest = @splat(if (i % 2 == 0) 'a' else 'b');
+            target.base_index = pool.selectBase(digest);
+            target.preparation = .{ .fd = sockets[0], .digest = digest, .exclusive = false };
+            try host.preparations[i].start(host, target, "");
+        }
+        for (0..2) |i| {
+            try t.expect(host.preparations[i].thread != null);
+            try t.expect(host.preparations[i + 2].leader == &host.preparations[i]);
+            try t.expect(host.preparations[i + 2].thread == null);
+        }
+    }
+    for (pool.all(), peers) |target, fd| {
+        try t.expect(target.preparation == null and target.state == .empty);
+        var byte: u8 = undefined;
+        try t.expectEqual(0, c.recv(fd, &byte, 1, c.MSG_DONTWAIT));
+    }
 }
 
 test "shutdown joins workspace scan and releases its reserved client" {
@@ -408,7 +457,6 @@ test "shutdown joins workspace scan and releases its reserved client" {
     defer Server.close(sockets[1]);
     var target = Server{
         .listener = -1,
-        .slot = '1',
         .state = .running,
         .image_stage = stage.dir,
         .image_store = .{ .io = t.io, .dir = stage.dir, .allocator = std.heap.page_allocator },
@@ -417,7 +465,7 @@ test "shutdown joins workspace scan and releases its reserved client" {
     };
     const loop = try std.heap.page_allocator.create(HostLoop);
     loop.* = .{ .loop = try xev.Loop.init(.{}) };
-    try loop.preparation.start(&loop.loop, &target, "");
+    try loop.preparations[0].start(loop, &target, "");
     loop.destroy();
     try t.expect(target.preparation == null and target.state == .running);
     var byte: u8 = undefined;

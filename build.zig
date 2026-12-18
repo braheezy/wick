@@ -166,7 +166,8 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "c", .module = bindings }},
         }),
     });
-    b.step("wick-client", "Install the native Wick run client")
+    addCompose(b, client);
+    b.step("wick-client", "Install the native Wick client")
         .dependOn(&b.addInstallArtifact(client, .{}).step);
     check.dependOn(&client.step);
     const client_tests = b.addTest(.{ .root_module = client.root_module });
@@ -511,6 +512,21 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_tree });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = guest_tree });
     const signed_linux = signProbe(b, linux_probe);
+    const stack = b.step("wick-compose-stack", "Exercise native Compose on disposable pool VMs");
+    if (wick and nat and volumes and tree and root != null and !replay) {
+        const test_stack = b.addSystemCommand(&.{ "python3", "-B" });
+        test_stack.addFileArg(b.path("wick/compose/stack.py"));
+        test_stack.addFileArg(signed_linux);
+        test_stack.addArtifactArg(client);
+        test_stack.addArg(root.?);
+        if (parity) test_stack.addArg("--scale");
+        test_stack.addPassthruArgs();
+        test_stack.stdio = .inherit;
+        stack.dependOn(&test_stack.step);
+    } else {
+        const msg = "Use -Dwick=true -Dwick-nat=true -Dwick-volumes=true -Dtree=true -Dfs-root=...";
+        stack.dependOn(&b.addFail(msg).step);
+    }
     const run_linux = signedRun(b, signed_linux);
     if (wick or watch) run_linux.stdio = .inherit;
     if (root) |path| run_linux.addArg(path);
@@ -518,6 +534,7 @@ pub fn build(b: *std.Build) void {
     run_linux.addPassthruArgs();
     linux_smoke.dependOn(&run_linux.step);
 
+    const compose_bench = b.step("wick-compose-bench", "Measure Compose scaling on a disposable pool VM");
     const cli = b.step("wick-cli", "Exercise foreground and detached runs with the installed Docker CLI");
     if (wick and !replay and (!fs or (tree and root != null)) and (!block or volumes) and seed == null) {
         const test_cli = b.addSystemCommand(&.{ "python3", "-B" });
@@ -532,12 +549,28 @@ pub fn build(b: *std.Build) void {
             test_cli.addArg("--image-test");
             test_cli.addArg(path);
             test_cli.addArtifactArg(demo);
+            if (parity and tree and !volumes and !nat) {
+                const measure_compose = b.addSystemCommand(&.{ "python3", "-B" });
+                measure_compose.addFileArg(b.path("wick/compose_bench.py"));
+                measure_compose.addFileArg(signed_linux);
+                measure_compose.addArtifactArg(client);
+                measure_compose.addArtifactArg(demo);
+                measure_compose.addArg(path);
+                measure_compose.addPassthruArgs();
+                measure_compose.stdio = .inherit;
+                compose_bench.dependOn(&measure_compose.step);
+            }
         }
         test_cli.addPassthruArgs();
         test_cli.stdio = .inherit;
         cli.dependOn(&test_cli.step);
     } else {
         cli.dependOn(&b.addFail("Use -Dwick=true with default VM settings").step);
+    }
+
+    if (compose_bench.dependencies.items.len == 0) {
+        const msg = "Use -Dwick=true -Dtree=true -Dwick-parity=true -Dfs-root=...";
+        compose_bench.dependOn(&b.addFail(msg).step);
     }
 
     const cache_bench = b.step("cache-bench", "Verify cold, warm, restarted and edited Wick cache workloads");
@@ -875,17 +908,19 @@ fn addKernel(b: *std.Build) void {
     for (std.enums.values(Kernel)) |kind| addKernelTarget(b, context, rebuild, kind);
 }
 
-const Kernel = enum { stock, ctime, generation, pipeline };
+const Kernel = enum { stock, stream, ctime, generation, pipeline };
 
 fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Kernel) void {
     const name = switch (kind) {
         .stock => "kernel",
+        .stream => "kernel-stream",
         .ctime => "kernel-ctime",
         .generation => "kernel-generation",
         .pipeline => "kernel-pipeline",
     };
     const step = b.step(name, switch (kind) {
         .stock => "Build and verify the pinned ARM64 Linux Image with BuildKit",
+        .stream => "Build the pinned ARM64 Linux Image with UIO for Wick streams",
         .ctime => "Build the experimental change-time invalidation kernel",
         .generation => "Build the shared generation probe kernel",
         .pipeline => "Build the paired direct read probe kernel",
@@ -903,13 +938,16 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.sed"), "generation.sed");
     }
     for ([_][]const u8{ "Dockerfile", "packages.sha256", "wisp.config" }) |file| {
-        _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
+        if (kind == .stream and std.mem.eql(u8, file, "wisp.config")) {
+            _ = inputs.add(file, @embedFile("guest/kernel/wisp.config") ++
+                "\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n");
+        } else _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
     }
     const compile = b.addSystemCommand(&.{"docker"});
     if (context) |builder| compile.addArgs(&.{ "--context", builder });
     compile.addArgs(&.{ "buildx", "build", "--platform", "linux/arm64", "--quiet" });
     switch (kind) {
-        .stock => {},
+        .stock, .stream => {},
         .ctime => compile.addArgs(&.{ "--target", "cache-test" }),
         .generation => compile.addArgs(&.{ "--target", "generation-test" }),
         .pipeline => compile.addArgs(&.{ "--target", "pipeline-test" }),
@@ -926,6 +964,7 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
     verify.setCwd(output);
     const hashes = switch (kind) {
         .stock => "guest/kernel/artifacts.sha256",
+        .stream => "guest/kernel/stream.sha256",
         .ctime => "guest/kernel/ctime.sha256",
         .generation => "guest/kernel/generation.sha256",
         .pipeline => "guest/kernel/pipeline.sha256",
@@ -1022,4 +1061,46 @@ fn boardTree(
     const dtb = dtc.addOutputFileArg("embed.dtb");
     dtc.addFileArg(dts);
     return dtb;
+}
+
+fn addCompose(b: *std.Build, client: *std.Build.Step.Compile) void {
+    const generator = b.addExecutable(.{
+        .name = "compose-fields",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wick/compose/generate.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const generate = b.addRunArtifact(generator);
+    const fields = generate.captureStdOut(.{ .basename = "fields.zig" });
+    client.root_module.addImport("compose_fields", b.createModule(.{ .root_source_file = fields }));
+
+    const yaml = b.dependency("libyaml", .{});
+    const header = b.addTranslateC(.{
+        .root_source_file = yaml.path("include/yaml.h"),
+        .target = client.root_module.resolved_target.?,
+        .optimize = client.root_module.optimize.?,
+        .link_libc = true,
+    });
+    client.root_module.addImport("yaml", b.createModule(.{ .root_source_file = header.getOutput() }));
+    client.root_module.addIncludePath(yaml.path("include"));
+    client.root_module.addCSourceFiles(.{
+        .root = yaml.path("src"),
+        .files = &.{ "api.c", "reader.c", "scanner.c", "parser.c" },
+        .flags = &.{
+            "-DYAML_VERSION_STRING=\"0.2.5\"",
+            "-DYAML_VERSION_MAJOR=0",
+            "-DYAML_VERSION_MINOR=2",
+            "-DYAML_VERSION_PATCH=5",
+        },
+    });
+
+    const drift = b.addSystemCommand(&.{"python3"});
+    drift.addFileArg(b.path("wick/compose/drift.py"));
+    b.step("wick-compose-drift", "Check upstream Compose schema").dependOn(&drift.step);
+
+    const compare = b.addSystemCommand(&.{"python3"});
+    compare.addFileArg(b.path("wick/compose/compare.py"));
+    compare.addArtifactArg(client);
+    b.step("wick-compose-test", "Compare Wick config with Docker Compose").dependOn(&compare.step);
 }

@@ -21,24 +21,44 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 
 ## Image base lifetime
 
-The `serve` and `pair` probes keep one image per slot for the session.
+Serial `serve` keeps one image. A pool of N services caches up to N
+distinct image manifests. All slots referencing the same manifest share
+one verified host archive and one extracted guest lower.
 The host resolves the tag on each create. It checks the manifest and
 config digests and sends new arguments, limits, mounts and service name
 in each launch file. A miss verifies compressed layers and uncompressed
 diff IDs before committing a read-only archive in the private stage.
-The files `wick-base` and `wick-base-2` hold at most 64 MiB of layer payloads
-each, plus length prefixes. They survive container removal and disappear
-at normal shutdown. Use a fresh empty stage after a crash.
+Each archive (`wick-base`, `wick-base-2`, etc.) holds at most 64 MiB of
+layer payloads plus length prefixes. The launch record carries a separate
+zero-based base index. Created, running and exited containers pin the
+referenced entry until removal. The lifecycle worker derives pins from
+the occupied slots, fills unused entries first and evicts idle entries
+in round-robin order. A changed tag can coexist with its pinned old digest.
+Failed preparation leaves the previous archive intact. The pool removes
+all archives at shutdown. Use a fresh empty stage after a crash.
 
-Pair mode admits one preparation at a time. The lifecycle worker reserves
-the slot and client, then lets the preparation thread verify and publish
-the archive. Other creates, pulls and volume mutations can receive 409.
-Existing services can exec, stop and report exits. The worker joins before
-replaying the request on its reserved slot. Shutdown joins outstanding
-work and releases the client without starting a new container. Pulls
-still run synchronously. Single-service mode prepares synchronously.
+The pool accepts up to eight concurrent preparation requests. The lifecycle
+worker reserves each name, service slot, cache entry and client descriptor
+before spawning a thread. Each distinct digest gets one writer with a
+private request buffer and cache record. A second client for the same
+digest waits for that writer. Until join, lookup skips the previous digest
+of any entry being replaced. This prevents a launch from opening a new
+archive using the previous manifest.
 
-PID 1 owns a bounded tmpfs lower per slot. On a manifest change the launcher
+One kqueue completion wakes the lifecycle worker per writer. After join it
+publishes the result and revalidates each reserved create independently.
+The lifecycle worker still owns all container state, port and network
+checks, volume inventory and start commands. Shutdown joins writers and
+releases their waiting clients without creating new containers.
+Mount-bearing creates and workspace scans require exclusive admission.
+Pulls and volume mutations may receive 409 during preparation. Existing
+services can exec, stop and report exits. Registry pulls and serial
+`serve` preparation still run synchronously.
+
+PID 1 owns a bounded tmpfs lower per cache entry. Launchers take an exclusive
+flock on the entry's directory through marker inspection and publication.
+The extractor inherits the lock so another launcher cannot rebuild the tree
+while extraction is in flight. On a manifest change the launcher
 invalidates the old marker, verifies the archive's diff IDs and applies
 whiteouts in a child chroot. Only a complete extraction gets a ready marker.
 A fresh tmpfs upper and work directory belong to each mount namespace.
@@ -131,8 +151,85 @@ and plain kill send KILL immediately. Stop completes after observed exit.
 
 Docker Engine API v1.52 support here covers full IDs and simple names,
 unfiltered ps and ps -a, selected inspect fields, snapshot logs, wait, stop,
-kill and removal after exit. Follow, log tail selection, forced removal,
-and restart persistence remain outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
+kill, removal after exit and forced removal of running detached containers.
+`docker rm -f` sends KILL and completes after reaping. Follow, log tail
+selection and restart persistence remain outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
+
+## Attached runs in a service pool
+
+`docker run --rm --network none alpine true` can run concurrently up to
+the configured pool capacity. Docker Engine API v1.52 ContainerAttach
+accepts `stream=1` with `stdout=1`, `stderr=1` or both before start.
+Each slot owns one upgraded connection and separate wait connections.
+With the stock kernel the worker forwards at most 4 KiB across both
+streams. An exit frame ending in `!` marks overflow. Wick reports 125
+to a still-attached run. Detached services keep their original exit code.
+
+### Streaming and terminals
+
+Build the [UIO kernel](KERNEL.md) with `zig build kernel-stream` and pass
+`zig-out/kernel-stream/Image` to the same `pair` or `slots=N` invocation.
+The pool negotiates streaming at boot. The serial session and workspace
+transports using PAGE or SYNC keep their original protocols. The live
+Docker CLI check uses a disposable VM and pulls Alpine.
+
+```sh
+stage=$(mktemp -d /private/tmp/wick-stream.XXXXXXXX)
+zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true \
+  -Dfs-root="$stage" -Doptimize=ReleaseSafe -- zig-out/kernel-stream/Image --streams
+```
+
+Engine v1.52 ContainerAttach with `stdin=1` connects the upgraded socket
+to guest fd 0. A socket half-close sends EOF after the queued bytes.
+Stdout and stderr retain Docker multiplex headers. Only the first 4 KiB
+are retained for logs. A slow reader applies backpressure to that service.
+Stop and shutdown can discard a blocked packet. A clean exit with
+incomplete delivery reports 125.
+
+For `docker run -it`, PID 1 opens a PTY in a private devpts mount. The
+child becomes a session leader and takes the controlling terminal before
+dropping privileges. The guest terminal driver handles echo, canonical
+input and Ctrl-C. Output is one raw stream. ContainerResize updates
+TIOCSWINSZ, and Docker's WINCH request is forwarded. A PTY has no pipe
+half-close, so stdin EOF injects a single Ctrl-D. Arbitrary raw terminal
+modes need their own exit sequence. Live attachment after start and
+interactive exec remain outside this path.
+
+Wick control v1 advertises UIO with `1 HELLO IO`. The host selects
+`1 PIPE` only when the reserved region is available to the pool.
+A streaming start appends a space and one mode digit to DET or PUB
+(1 output, 2 duplex, 3 terminal, 4 interactive terminal). PID 1 owns
+the first 128 KiB of the [UIO window](NOTES.md) until it sends
+`1 B <slot> <kind><length>`. O and E publish output, I requests input
+and P retries a blocked write. I and P carry zero length. The VM owner
+validates the frame and snapshots output before handing it to the worker.
+The worker uses nonblocking sockets and holds at most one unsent packet
+per slot. The owner copies input before replying `1 b <slot> <result>`.
+A dash means retry, 1 acknowledges output, and input returns a byte
+count with zero for EOF. Only one transfer is outstanding across the pool.
+Resize is `1 W <slot> <hex>` with rows in the high 16 bits and columns in
+the low 16 bits. Omitting the packed dimensions forwards WINCH.
+
+## Service statistics
+
+For running pooled services, `docker stats --no-stream NAME...` uses
+Engine API v1.52 ContainerStats with `stream=false`. One request per slot
+can wait for samples. A second concurrent request or an exit during
+sampling returns 409. PID 1 takes two cgroup samples one second apart
+using the existing poll loop. The slots sample concurrently. The API
+also accepts `one-shot=true` with `stream=false` for a single reading.
+
+Wick control v1 sends `1 S <slot> <count>` with count 1 or 2. Each
+`1 s <slot> <data>` reply carries 24 hex digits in big-endian field order
+(48-bit CPU microseconds, 32-bit memory KiB, 16-bit task count) or `!`
+on read or range failure. Each reply uses the normal slot ACK. Exit
+retires any outstanding request before reuse.
+
+[Stats.zig](../wick/Stats.zig) reports CPU time, memory usage and task
+counts from `cpu.stat`, `memory.current` and `pids.current`. Aggregate CPU
+capacity uses host elapsed time times configured guest vCPUs. Unlimited
+memory uses configured guest RAM. Streaming, network and block I/O
+counters are unsupported. Docker can display zeros for omitted fields.
 
 ## Running commands inside a service
 
@@ -200,8 +297,8 @@ controller unlimited within the VM. A PID limit of -1 also means unlimited.
 Use the three flags above. Custom CPU periods, quotas, shares, CPU sets,
 swap limits, memory reservations and cgroup parents are rejected.
 
-PID 1 mounts cgroup v2 outside the container root. Each limited workload gets
-a fresh group. The launcher joins after extraction and before dropping
+PID 1 mounts cgroup v2 outside the container root. Each pooled service and
+each limited serial workload gets a fresh group. The launcher joins after extraction and before dropping
 privileges. Staging memory and existing tmpfs image pages remain outside the
 workload budget. Exec uses Linux `clone3(CLONE_INTO_CGROUP)` so even the first
 task of an exec must fit. At a full PID limit, exec returns 126. The privileged
@@ -292,12 +389,84 @@ After layer extraction, the launcher mounts a private 64 KiB tmpfs at
 and urandom only. The image root and project mounts retain NODEV. The
 offline policy check exercises null and zero in the service and exec child.
 
+## Configurable service pool
+
+Select `slots=N` with a decimal count from 1 through 32 in the same argument
+position as `pair` below.
+The capacity is fixed for the lifetime of the VM. `pair` still selects two,
+and `serve` keeps the serial foreground and detached paths. All pool sizes
+use the same kqueue worker, detached lifecycle, private bridge, and Compose
+snapshot API. A created or exited container still occupies a slot until
+removal. Preparation reserves its slot until the worker joins. The HTTP worker
+allows one partial request per configured slot with a minimum of eight
+readers. The preparation queue still admits eight outstanding requests.
+
+[Pool.zig](../wick/Pool.zig) allocates extra records once at startup and
+keeps their addresses stable. The first record owns the shared listener and
+volume inventory. The session joins workers before releasing extra records
+and finally closing the listener. The vCPU owner only reads the fixed
+capacity and atomic control mailboxes while the lifecycle worker is active.
+[slots.zig](../wick/slots.zig) defines the bounds, console ID mapping
+and compile-time paths. The guest polls ten descriptors per configured
+slot plus the console and bridge. DNS and cgroup operations use the
+service slot index. The staged archive and OverlayFS lower use the
+[shared base index](#image-base-lifetime).
+
+Wick v1 preserves the two-slot greetings `1 PAIR`, `1 PAGE` and `1 SYNC`
+followed by LF. Other capacities append a space and a canonical decimal
+count before LF, for example `1 PAIR 32`. Commands and acknowledgements
+still carry a single byte. Slots 1 through 9 use ASCII digits and slots
+10 through 32 use lowercase `a` through `w`. Uppercase `V` remains reserved
+for volume replies. Both endpoints reject IDs outside the negotiated pool.
+Paths use decimal numbers, including `/base32`. The last private address
+is 10.74.0.33. A full pool polls at most 322 descriptors.
+
+Use `-Dwick-parity=true` (two vCPUs and 8 GiB) for large pools. Capacity
+limits admission, without reserving RAM for application processes. Each
+cached manifest uses a guest tmpfs lower capped at 72 MiB. With 32 distinct
+images those lowers alone could use 2.25 GiB.
+The 256 MiB profile can exhaust guest RAM well before the slot limit.
+The [Compose fixture](COMPOSE.md#hardware-acceptance) exercises the larger
+pools with both shared images and concurrent preparations.
+
+### Two-slot performance check
+
+Apple Silicon, ReleaseSafe, one vCPU, 256 MiB, Linux 6.12.121-wisp,
+Docker CLI 29.10.2, Alpine ARM64
+`sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a`.
+Run the `wick-cli` command below with `--architecture pair /absolute/output.csv`
+in place of `--pair`. Each run used three warmups and 30 samples per
+operation. Times are median / p95 in milliseconds. The baseline binary
+was built from a97d83d. The first pass ran baseline then pool. After cleanup
+of the integration code the second pass ran the final pool then baseline.
+
+| Operation | Baseline 1 | Pool 1 | Final pool | Baseline 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Warm API create through removal | 1.459 / 1.764 | 1.386 / 1.516 | 1.640 / 1.933 | 1.630 / 1.998 |
+| Idle API exec | 0.534 / 0.615 | 0.504 / 0.529 | 0.568 / 0.628 | 0.549 / 0.656 |
+| Exec during sibling image cache miss | 0.821 / 1.048 | 0.613 / 0.816 | 0.740 / 1.018 | 0.792 / 1.024 |
+
+The final comparison put the lifecycle median within 1% and idle exec
+within 4% of the baseline. All 30 competing cold creates were still busy
+when the client submitted exec 2 ms later. Run-to-run variation was larger
+than the lifecycle difference. These measurements establish a two-slot
+control for later scaling work.
+
+With `-Dwick-parity=true` (two vCPUs and 8 GiB), a separate pool-first
+comparison used the same fixture and sample counts. Warm lifecycle was
+1.988 / 2.281 ms against 1.970 / 2.243 ms before the refactor. Idle exec
+was 0.665 / 0.728 ms against 0.652 / 0.712 ms. Exec during sibling image
+cache misses was 0.830 / 0.951 ms against 0.842 / 0.984 ms. These small
+differences do not establish a speedup. The two profiles change both RAM
+and CPU count, so compare builds within each profile.
+
 ## Two detached services
 
 Use the opt-in `pair` session for two simultaneous image workloads on one
 Docker socket in one ARM64 VM. The normal `serve` session still handles
 foreground commands, published ports and persistent volumes. Pair mode
-accepts detached starts only. Each service has a private network namespace.
+supports both detached and [attached runs](#attached-runs-in-a-service-pool).
+Each service has a private network namespace.
 Choose `--network wick` on both to enable the [private bridge and DNS](NETWORK.md#private-pair-network).
 Default and `none` stay isolated. Enable [pair publishing and volumes](VOLUMES.md#two-service-check)
 to expose one service on loopback and attach persistent data. Use trusted
@@ -365,8 +534,8 @@ completion so late EOF cannot target a reused descriptor.
 
 Callbacks record readiness. The lifecycle worker dispatches one request
 at a time and transfers retained descriptors to the existing wait, stop
-or exec state. A partial request no longer occupies the worker. Pulling
-and staging an image still run synchronously. After cancellation the owner
+or exec state. A partial request no longer occupies the worker. Pulls and final launch-file staging
+remain synchronous. Archive preparation runs on separate threads. After cancellation the owner
 joins the worker before destroying the loop and closing partial requests.
 
 The live `--pair` check holds a partial request open during Docker exec,

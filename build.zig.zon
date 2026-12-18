@@ -8,6 +8,10 @@
             .url = "https://github.com/mitchellh/libxev/archive/451a2bc03644c2b70fb28a808313d12989bfa8e3.tar.gz",
             .hash = "libxev-0.0.0-86vtc8QQFACz0sVc7U-VDiDIgH-XfBuEY5JpABLjHNpn",
         },
+        .libyaml = .{
+            .url = "https://github.com/yaml/libyaml/archive/refs/tags/0.2.5.tar.gz",
+            .hash = "N-V-__8AAFisCAAMQCHLFuzfjTcHCY_2lOFAyfksvXa7HzDL",
+        },
     },
     .paths = .{
         "build.zig",

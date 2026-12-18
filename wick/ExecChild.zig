@@ -12,7 +12,15 @@ serial: u8,
 sent: usize = 0,
 overflow: bool = false,
 
-pub fn spawn(console: i32, target: i32, run_id: u8, serial: u8, inline_exec: *const @import("protocol.zig").InlineExec, second: bool, saved: *const @import("rootfs.zig").LaunchRecord) !ExecChild {
+pub fn spawn(
+    console: i32,
+    target: i32,
+    run_id: u8,
+    serial: u8,
+    inline_exec: *const @import("protocol.zig").InlineExec,
+    slot_index: u8,
+    saved: *const @import("rootfs.zig").LaunchRecord,
+) !ExecChild {
     var out: [2]i32 = undefined;
     var err: [2]i32 = undefined;
     if (linux.pipe2(&out, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
@@ -32,7 +40,7 @@ pub fn spawn(console: i32, target: i32, run_id: u8, serial: u8, inline_exec: *co
         if (linux.dup3(out[1], 1, 0) != 1 or linux.dup3(err[1], 2, 0) != 2) std.process.exit(125);
         close(out[1]);
         close(err[1]);
-        const code = enter(target, run_id, serial, inline_exec, second, saved) catch |failure| {
+        const code = enter(target, run_id, serial, inline_exec, slot_index, saved) catch |failure| {
             std.debug.print("exec: {s}\n", .{@errorName(failure)});
             std.process.exit(126);
         };
@@ -60,11 +68,18 @@ pub fn fork(pidfd: *i32) !i32 {
     return @intCast(pid);
 }
 
-fn enter(target: i32, run_id: u8, serial: u8, inline_exec: *const @import("protocol.zig").InlineExec, second: bool, saved: *const @import("rootfs.zig").LaunchRecord) !u8 {
+fn enter(
+    target: i32,
+    run_id: u8,
+    serial: u8,
+    inline_exec: *const @import("protocol.zig").InlineExec,
+    slot_index: u8,
+    saved: *const @import("rootfs.zig").LaunchRecord,
+) !u8 {
     const flags = linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWNET |
         linux.CLONE.NEWIPC | linux.CLONE.NEWUTS;
     if (linux.setns(target, flags) != 0) return error.JoinFailed;
-    const pid = try @import("cgroup.zig").forkExec(second);
+    const pid = try @import("cgroup.zig").forkExec(slot_index);
     if (pid == 0) {
         const io = std.Io.Threaded.global_single_threaded.io();
         try @import("rootfs.zig").execExisting(io, run_id, serial, inline_exec, saved);

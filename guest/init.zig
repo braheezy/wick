@@ -59,8 +59,10 @@ fn checkControl() void {
     settings.lflag.ECHO = false;
     settings.lflag.ICANON = true;
     if (linux.ioctl(fd, linux.T.CSETS, @intFromPtr(&settings)) != 0) std.process.exit(14);
-    const hello = "1 HELLO\n";
-    if (linux.write(fd, hello, hello.len) != hello.len) std.process.exit(15);
+    const has_uio = @import("options").wick and
+        linux.faccessat(linux.AT.FDCWD, "/dev/uio0", linux.F_OK, 0) == 0;
+    const hello: []const u8 = if (has_uio) "1 HELLO IO\n" else "1 HELLO\n";
+    if (linux.write(fd, hello.ptr, hello.len) != hello.len) std.process.exit(15);
     if (@import("options").wick) {
         const options = @import("options");
         const network = options.network or options.nat;

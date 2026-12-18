@@ -22,18 +22,15 @@ import time
 from architecture_bench import request, now, WARMUPS, SAMPLES
 
 MATRIX = {
-    "serve": ("cli.run", "cli.stdout", "cli.stdin", "cli.build", "cli.pull.warm",
-              "cli.parallel", "storage.bind.write", "storage.bind.read",
+    "serve": ("cli.run", "cli.build", "cli.pull.warm",
+              "storage.bind.write", "storage.bind.read",
               "storage.volume.write", "storage.volume.read"),
-    "pair": ("cli.exec", "api.lifecycle", "api.exec", "resources.density"),
+    "pair": ("cli.exec", "api.lifecycle", "api.exec", "resources.density", "cli.parallel", "cli.stdout", "cli.stdin"),
     "nat": ("network.iperf.single", "network.iperf.parallel", "network.http.connections"),
 }
+DENSITY = 20
 GAPS = {
-    "cli.stdout": "attached image output is a bounded text line per stream",
-    "cli.stdin": "image stdin is closed",
     "cli.build": "no BuildKit endpoint",
-    "cli.parallel": "four attached runs exceed single attached slot",
-    "resources.density": "two detached slots and no stats endpoint",
     "network.iperf.single": "registry restricted to Docker Hub library images",
     "network.iperf.parallel": "registry restricted to Docker Hub library images",
 }
@@ -71,8 +68,22 @@ def summary(path, mode, names):
 def compare(kiri, serve, pair, nat):
     baseline = summary(kiri, "kiri", sum(MATRIX.values(), ()))
     print("workload unit kiri wick wick_speed/kiri_speed")
+    # Historical serial runs contain unsupported rows now measured by
+    # the pool. Accept those files and prefer the current pool results.
+    moved = {"cli.parallel", "cli.stdout", "cli.stdin"}
+    with open(serve) as stream:
+        legacy = moved.intersection(json.loads(line)["name"] for line in stream)
+    with open(pair) as stream:
+        pooled = moved.intersection(json.loads(line)["name"] for line in stream)
     for mode, path in (("serve", serve), ("pair", pair), ("nat", nat)):
-        for name, (unit, value) in summary(path, mode, MATRIX[mode]).items():
+        names = MATRIX[mode]
+        if mode == "serve":
+            names += tuple(sorted(legacy))
+        if mode == "pair":
+            names = tuple(name for name in names if name not in legacy - pooled)
+        for name, (unit, value) in summary(path, mode, names).items():
+            if mode == "serve" and name in pooled:
+                continue
             other, ref = baseline[name]
             if ref is None or value is None:
                 print(name, other if ref else unit, round(ref, 3) if ref else other,
@@ -204,18 +215,23 @@ class Bench:
             self.measure("cli.exec", lambda: self.cli("exec", self.holder, "true", discard=True))
             self.measure("api.lifecycle", self.lifecycle)
             self.measure("api.exec", self.execute, check=self.inspect)
-        self.measure("resources.density", self.density, "containers/s", 20)
+        self.measure("resources.density", self.density, "containers/s", DENSITY)
+        if not self.external:
+            self.measure("cli.parallel", self.parallel, "containers/s", 4)
+            self.streams()
 
     def density(self):
         names = []
         try:
-            for i in range(20):
+            for i in range(DENSITY):
                 name = self.prefix + "d" + str(i)
                 self.cli("run", "-d", "--name", name, "alpine", "sleep", "3600")
                 names.append(name)
             stats = self.cli("stats", "--no-stream", "--format", "{{json .}}", *names)
             rows = [json.loads(line) for line in stats.splitlines()]
-            if len(rows) != len(names):
+            if (len(rows) != len(names) or {row["Name"] for row in rows} != set(names)
+                    or any(int(row["PIDs"]) < 1 or row["MemUsage"].startswith("0B ")
+                           for row in rows)):
                 raise RuntimeError("incomplete stats")
             self.emit(name="resources.density", status="stats", stats=rows)
         finally:
@@ -237,10 +253,20 @@ class Bench:
             return
         self.measure(label+".read", read, "MiB/s", 1024)
 
-    def serve(self):
-        def run():
-            self.cli("run", "--rm", "--network", "none", "alpine", "true", discard=True)
-        self.measure("cli.run", run)
+    def attached(self):
+        self.cli("run", "--rm", "--network", "none", "alpine", "true", discard=True)
+
+    def parallel(self):
+        with ThreadPoolExecutor(4) as pool:
+            tasks = [pool.submit(self.attached) for _ in range(4)]
+            for task in tasks:
+                task.result()
+
+    def streams(self):
+        if not self.external and b"Wick streaming capacity=" not in os.pread(self.log_fd, 65536, 0):
+            for name in ("cli.stdout", "cli.stdin"):
+                self.skip(name, "requires the kernel-stream UIO build")
+            return
         size = 200 * 1024 * 1024
         self.measure("cli.stdout", lambda: self.cli("run", "--rm", "alpine", "head",
                      "-c", str(size), "/dev/zero", discard=True, timeout=300), "MiB/s", 200)
@@ -249,12 +275,12 @@ class Bench:
             if int(result.strip()) != size:
                 raise RuntimeError("short stdin")
         self.measure("cli.stdin", stdin, "MiB/s", 200)
-        def parallel():
-            with ThreadPoolExecutor(4) as pool:
-                tasks = [pool.submit(run) for _ in range(4)]
-                for task in tasks:
-                    task.result()
-        self.measure("cli.parallel", parallel, "containers/s", 4)
+
+    def serve(self):
+        self.measure("cli.run", self.attached)
+        if self.external:
+            self.streams()
+            self.measure("cli.parallel", self.parallel, "containers/s", 4)
         self.storage("bind", str(self.project))
         vol = self.prefix + "v"
         try:
@@ -1191,7 +1217,10 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
         project, store = root / "project", root / "store"
         project.mkdir(mode=0o700)
         store.mkdir(mode=0o700)
-        args = [probe, stage, kernel, "pair" if mode == "pair" else "serve"]
+        policy = "pair" if mode == "pair" else "serve"
+        if mode == "pair" and runner is Bench.run:
+            policy = f"slots={DENSITY}"
+        args = [probe, stage, kernel, policy]
         if seed:
             project.chmod(0o777)
             shutil.copyfile(seed, root / "disk")
@@ -1291,7 +1320,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                     vm.kill()
                 vm.wait()
                 log.seek(0)
-                summaries = (b"info: prepared base ", b"info: pull ", b"info: tree handoff read ", b"info: fill ", b"info: tree read_run=")
+                summaries = (b"info: attach bytes=", b"info: prepared base ", b"info: pull ", b"info: tree handoff read ", b"info: fill ", b"info: tree read_run=")
                 for line in log:
                     if line.startswith(summaries):
                         print(line.decode().strip())

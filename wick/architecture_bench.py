@@ -128,6 +128,15 @@ def measure(path, project, root, output, mode, extract=False, replica=False):
         cli("run", "-d", "--name", holder, "--network", "none", "alpine", "sleep", "600")
         try:
             print("guest", cli("exec", holder, "uname", "-rm").decode().strip(), flush=True)
+            if mode == "pair":
+                # The holder pins Alpine. Give the same layers another valid
+                # manifest digest so the timed cold create still misses.
+                store = root / "store"
+                digest = (store / "ref-alpine@latest").read_text().removeprefix("sha256:")
+                manifest = (store / digest).read_bytes() + b" "
+                cold = hashlib.sha256(manifest).hexdigest()
+                (store / cold).write_bytes(manifest)
+                (store / "ref-wick-cold@latest").write_text("sha256:" + cold)
             for i in range(-WARMUPS, SAMPLES):
                 record(i, execute())
                 timed(i, "cli.exec", b"", "exec", holder, "true")
@@ -145,7 +154,8 @@ def measure(path, project, root, output, mode, extract=False, replica=False):
                             if prefix_name:
                                 lifecycle(i + WARMUPS, image="wick-test")
                             sent = threading.Event()
-                            pending = pool.submit(lifecycle, i + WARMUPS, sent)
+                            image = "wick-cold" if prefix_name else "alpine"
+                            pending = pool.submit(lifecycle, i + WARMUPS, sent, image)
                             if not sent.wait(5):
                                 raise TimeoutError("create did not start")
                             time.sleep(0.002)

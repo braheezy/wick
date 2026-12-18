@@ -14,6 +14,7 @@ const image_max = 128 * 1024 * 1024;
 pub const Digest = [64]u8;
 
 pub const Prepared = struct {
+    index: u8 = 0,
     digest: ?Digest = null,
     overlay: bool = true,
 
@@ -21,9 +22,9 @@ pub const Prepared = struct {
         return if (self.digest) |current| eq(&current, &digest) else false;
     }
 
-    pub fn clear(self: *Prepared, io: Io, dir: Io.Dir, second: bool) void {
+    pub fn clear(self: *Prepared, io: Io, dir: Io.Dir) void {
         if (self.digest == null) return;
-        dir.deleteFile(io, if (second) launch.second_archive else launch.archive) catch |err| {
+        dir.deleteFile(io, launch.archives[self.index]) catch |err| {
             std.log.warn("base cleanup failed: {s}", .{@errorName(err)});
         };
         self.digest = null;
@@ -33,6 +34,14 @@ pub const Prepared = struct {
 pub const Ref = struct {
     name: Str,
     tag: Str,
+
+    pub fn parseName(name: Str) !Ref {
+        var parts = std.mem.splitScalar(u8, name, ':');
+        const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
+        if (parts.next() != null) return error.InvalidReference;
+        try ref.validate();
+        return ref;
+    }
 
     pub fn validate(self: Ref) !void {
         // Single-component Docker Hub official images only. Never accept a path.
@@ -195,10 +204,7 @@ pub const Store = struct {
     };
 
     pub fn resolve(self: Store, name: Str) !Digest {
-        var parts = std.mem.splitScalar(u8, name, ':');
-        const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
-        if (parts.next() != null) return error.InvalidReference;
-        try ref.validate();
+        const ref = try Ref.parseName(name);
         var buf: [210]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, "ref-{s}@{s}", .{ ref.name, ref.tag });
         const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
@@ -247,47 +253,52 @@ pub const Store = struct {
         try self.verify(Offline{}, manifest, arena, builder);
     }
 
-    // One owner per idle slot. Only publish after every diff ID passes.
-    pub fn prepare(self: Store, dir: Io.Dir, second: bool, digest: Digest, cache: *Prepared) !void {
+    // One owner per unpinned base. Only publish after every diff ID passes.
+    pub fn prepare(
+        self: Store,
+        dir: Io.Dir,
+        digest: Digest,
+        cache: *Prepared,
+    ) !void {
         if (cache.matches(digest)) return;
-        const path = if (second) launch.second_archive else launch.archive;
+        const path = launch.archives[cache.index];
         var output = try dir.createFileAtomic(self.io, path, .{
             .replace = cache.digest != null,
             .permissions = .fromMode(0o400),
         });
         defer output.deinit(self.io);
-        var builder = launch.Builder{ .io = self.io, .file = output.file, .cmd = &.{}, .archive_only = true };
+        var builder = launch.Builder{ .io = self.io, .file = output.file, .archive_only = true };
         const start = Io.Clock.awake.now(self.io);
         try self.build(digest, &builder);
         if (cache.digest != null) try output.replace(self.io) else try output.link(self.io);
         cache.digest = digest;
         const elapsed = start.durationTo(Io.Clock.awake.now(self.io));
         std.log.info("prepared base slot={d} tar_bytes={d} ns={d}", .{
-            @as(u8, @intFromBool(second)) + 1, 64 * 1024 * 1024 - builder.remaining, elapsed.toNanoseconds(),
+            cache.index + 1, 64 * 1024 * 1024 - builder.remaining, elapsed.toNanoseconds(),
         });
     }
 
     pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
-        return self.stageMounted(dir, name, cmd, null, .{}, "", "", false, null);
+        return self.stageMounted(dir, name, .{ .cmd = cmd }, null, .{}, "", "", 0, null);
     }
 
     pub fn stageMounted(
         self: Store,
         dir: Io.Dir,
         name: Str,
-        cmd: []const Str,
+        process: launch.Overrides,
         volume: ?@import("mount.zig").Named,
         limits: launch.Limits,
         cwd: Str,
         service_name: Str,
-        second: bool,
+        slot_index: u8,
         prepared: ?*Prepared,
     ) !void {
         const digest = try self.resolve(name);
         if (prepared) |cache| {
             if (!cache.matches(digest)) return error.UnpreparedImage;
         }
-        var output = try dir.createFileAtomic(self.io, if (second) launch.second_path else launch.path, .{
+        var output = try dir.createFileAtomic(self.io, launch.paths[slot_index], .{
             .replace = false,
             .permissions = .fromMode(0o600),
         });
@@ -295,8 +306,13 @@ pub const Store = struct {
         var builder = launch.Builder{
             .io = self.io,
             .file = output.file,
-            .cmd = cmd,
-            .base = if (prepared != null) .{ .manifest = &digest, .diff_ids = &.{}, .overlay = prepared.?.overlay } else null,
+            .overrides = process,
+            .base = if (prepared) |base| .{
+                .index = base.index,
+                .manifest = &digest,
+                .diff_ids = &.{},
+                .overlay = base.overlay,
+            } else null,
             .volume = volume,
             .limits = limits,
             .cwd = cwd,
@@ -456,7 +472,7 @@ test "staging verifies the diff ID and never replaces an occupied launch slot" {
     try tmp.dir.deleteFile(t.io, launch.path);
     var output = try tmp.dir.createFileAtomic(t.io, launch.path, .{});
     defer output.deinit(t.io);
-    var builder = launch.Builder{ .io = t.io, .file = output.file, .cmd = cmd };
+    var builder = launch.Builder{ .io = t.io, .file = output.file, .overrides = .{ .cmd = cmd } };
     try t.expectError(error.DiffMismatch, builder.append(Sample.layer, Sample.expected));
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.path, &header));
 }
@@ -467,7 +483,7 @@ test "layer inflation enforces the exact output budget and validates the gzip tr
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(t.io, "archive", .{});
     defer file.close(t.io);
-    var builder = launch.Builder{ .io = t.io, .file = file, .cmd = &.{}, .remaining = 1023 };
+    var builder = launch.Builder{ .io = t.io, .file = file, .remaining = 1023 };
     const digest = "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
     try t.expectError(error.LayerTooLarge, builder.append(Sample.layer, digest));
     builder.remaining = 1024;
@@ -540,7 +556,7 @@ test "a small manifest with a large parsed config retries before writing setting
     try t.expectEqual(data.len - 12, std.mem.readInt(u32, data[8..12], .little));
 }
 
-test "prepared layers are slot-local and failed replacements preserve a verified archive" {
+test "failed base replacements preserve a verified archive" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -548,23 +564,33 @@ test "prepared layers are slot-local and failed replacements preserve a verified
     var sample = Sample{};
     const digest = try store.pull(.{ .name = "example", .tag = "latest" }, &sample);
     var cache = Prepared{};
-    try store.prepare(tmp.dir, false, digest, &cache);
+    try store.prepare(tmp.dir, digest, &cache);
     try t.expect(cache.matches(digest));
     var header: [4]u8 = undefined;
     _ = try tmp.dir.readFile(t.io, launch.archive, &header);
     try t.expectEqual(1024, std.mem.readInt(u32, &header, .little));
-    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.second_archive, &header));
+    try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archives[1], &header));
 
     const other = Sample.manifest ++ " ";
     try store.publish(&hash(other), other);
     try store.publish(&hash(Sample.layer), "damaged");
-    try t.expectError(error.CorruptCache, store.prepare(tmp.dir, false, hash(other), &cache));
+    try t.expectError(error.CorruptCache, store.prepare(tmp.dir, hash(other), &cache));
     try t.expect(cache.matches(digest));
-    try store.prepare(tmp.dir, false, digest, &cache);
+    try store.prepare(tmp.dir, digest, &cache);
     try store.publish(&hash(Sample.layer), Sample.layer);
-    try store.prepare(tmp.dir, false, hash(other), &cache);
+    try store.prepare(tmp.dir, hash(other), &cache);
     try t.expect(!cache.matches(digest));
-    try t.expectError(error.UnpreparedImage, store.stageMounted(tmp.dir, "example", &.{"true"}, null, .{}, "", "", false, &cache));
-    cache.clear(t.io, tmp.dir, false);
+    try t.expectError(error.UnpreparedImage, store.stageMounted(
+        tmp.dir,
+        "example",
+        .{ .cmd = &.{"true"} },
+        null,
+        .{},
+        "",
+        "",
+        0,
+        &cache,
+    ));
+    cache.clear(t.io, tmp.dir);
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archive, &header));
 }

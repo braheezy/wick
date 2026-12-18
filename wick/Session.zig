@@ -5,6 +5,7 @@ const c = @import("c");
 const Server = @import("server.zig");
 const Request = @import("protocol.zig").Request;
 const Session = @This();
+const stream_wire = @import("stream_wire.zig");
 const HostLoop = @import("HostLoop.zig");
 pub const BuildStream = @import("BuildStream.zig");
 
@@ -16,6 +17,8 @@ io: std.Io,
 server: *Server,
 bulk: ?*Server.Bulk = null,
 region: ?*const @import("ring.zig").Region = null,
+stream_pages: ?*Server.ring.Region = null,
+transfer: @import("Attach.zig").Transfer = .{},
 grant: ?@import("ring.zig").Grant = null,
 arrival_armed: bool = false,
 kill_sent: bool = false,
@@ -33,12 +36,12 @@ notify: [2]i32 = .{ -1, -1 },
 detached: bool = false,
 failed: std.atomic.Value(bool) = .init(false),
 signal_frame: [32]u8 = undefined,
-commands: [2]Commands = @splat(.{}),
+commands: [Server.slots.max]Commands = @splat(.{}),
 // Worker owns the buffer until publication. Only a guest reply permits reuse.
 volume_command: [32]u8 = undefined,
 volume_len: std.atomic.Value(usize) = .init(0),
 volume_pending: bool = false,
-pair_done: std.atomic.Value(bool) = .init(false),
+pool_done: std.atomic.Value(bool) = .init(false),
 host_loop: ?*HostLoop = null,
 submit: std.Io.Event = .unset,
 ready: std.Io.Event = .unset,
@@ -54,7 +57,7 @@ count: usize = 0,
 response: [32]u8 = undefined,
 result: anyerror!usize = undefined,
 
-// The two slots share one exclusive workspace grant. Only the stopped
+// The active slots share one exclusive workspace grant. Only the stopped
 // vCPU owner writes guest pages, immediately before delivering the exec.
 pub fn setUpload(self: *Session, pages: *Server.ring.Region) void {
     for (&self.commands) |*commands| commands.pages = pages;
@@ -70,7 +73,7 @@ pub fn start(self: *Session) !void {
         if (c.socketpair(c.AF_UNIX, c.SOCK_DGRAM, 0, &self.notify) != 0)
             return error.SocketPairFailed;
     }
-    if (self.server.peer != null) {
+    if (self.server.pool != null) {
         try Server.nonblocking(self.server.listener);
         self.host_loop = try HostLoop.create(self.server, self.notify[0]);
     }
@@ -116,14 +119,15 @@ fn work(self: *Session) void {
         self.submit.reset();
         if (self.closing.load(.acquire)) return;
         // Retire unsent control requests before accepting a new generation.
-        if (self.server.peer == null and self.notify[0] >= 0 and self.count == 1 and self.lengths[0] >= 3 and
-            self.frames[0][2] == 'X')
+        if (self.server.pool == null and self.notify[0] >= 0 and self.count == 1 and
+            self.lengths[0] >= 3 and self.frames[0][2] == 'X')
         {
             self.commands[0].retire();
         }
         self.result = self.process();
-        const listen = (self.server.peer != null and self.server.volume_store.op != .scan) or (self.notify[0] >= 0 and
-            self.server.detached.enabled and self.server.state == .running);
+        const pooled = self.server.pool != null and self.server.volume_store.op != .scan;
+        const listen = pooled or (self.notify[0] >= 0 and self.server.detached.enabled and
+            self.server.state == .running);
         self.ready.set(self.io);
         self.wake(self.context);
         if (listen) self.waitDetached() catch {
@@ -162,16 +166,18 @@ fn waitDetached(self: *Session) !void {
             } else try server.acceptRequest();
         }
         var pending = try self.commands[0].publish(server, server.stopping, self.io);
-        if (server.peer) |peer| {
-            if (try self.commands[1].publish(peer, server.stopping, self.io)) pending = true;
+        if (server.pool) |pool| {
+            for (pool.extra, 1..) |*record, i| {
+                if (try self.commands[i].publish(record, server.stopping, self.io)) pending = true;
+            }
             if (!self.volume_pending and server.volume_store.op != .idle) {
                 const len = try server.volume_store.command(&self.volume_command);
                 self.volume_pending = true;
                 self.volume_len.store(len, .release);
                 pending = true;
             }
-            if (!self.volume_pending and server.stopping and server.state != .running and peer.state != .running) {
-                self.pair_done.store(true, .release);
+            if (!self.volume_pending and server.stopping and !pool.running()) {
+                self.pool_done.store(true, .release);
                 pending = true;
             }
         }
@@ -189,8 +195,8 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
     if (self.failed.load(.acquire)) return error.DetachedWorkerFailed;
     if (!writable) return null;
     if (!self.detached or self.phase != .running) return self.poll();
-    if (self.server.peer != null) {
-        if (self.pair_done.load(.acquire)) {
+    if (self.server.pool != null) {
+        if (self.pool_done.load(.acquire)) {
             self.phase = .done;
             return "1 STOP\n";
         }
@@ -199,8 +205,9 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
             @memcpy(self.signal_frame[0..len], self.volume_command[0..len]);
             return self.signal_frame[0..len];
         }
-        for (&self.commands, "12") |*commands, id| {
-            if (try commands.take(id, &self.signal_frame)) |bytes| return bytes;
+        const count = self.server.pool.?.all().len;
+        for (self.commands[0..count], 0..) |*commands, i| {
+            if (try commands.take(Server.slots.id(i), &self.signal_frame)) |bytes| return bytes;
         }
         return null;
     }
@@ -233,7 +240,7 @@ fn process(self: *Session) !usize {
         const line = self.frames[index][0..self.lengths[index]];
         if (self.overlap) |*jobs| return jobs.step(self.io, self.server, line, &self.response);
         var server = self.server;
-        if (server.peer) |peer| {
+        if (server.pool) |pool| {
             const hello = std.mem.eql(u8, line, "1 HELLO");
             if (hello or std.mem.startsWith(u8, line, "1 V ")) {
                 const catalog = &server.volume_store;
@@ -242,28 +249,41 @@ fn process(self: *Session) !usize {
                 } else {
                     if (catalog.op != .scan and (!self.volume_pending or self.volume_len.load(.acquire) != 0))
                         return error.UnexpectedVolumeReply;
-                    const target = if (catalog.second) peer else server;
+                    const target = pool.all()[catalog.slot_index];
                     try catalog.reply(target, line[4..]);
                     if (catalog.op == .apply) return catalog.command(&self.response);
                     if (self.volume_pending) {
                         self.volume_pending = false;
-                        const stopping = server.stopping and server.state != .running and peer.state != .running;
+                        const stopping = server.stopping and !pool.running();
                         const reply: []const u8 = if (stopping) "1 STOP\n" else "1 A V\n";
                         @memcpy(self.response[0..reply.len], reply);
                         return reply.len;
                     }
                 }
                 if (catalog.op == .scan) return catalog.command(&self.response);
-                if (self.commands[0].pages != null) {
-                    @memcpy(self.response[0..7], "1 PAGE\n");
-                    return 7;
-                }
-                const mode = if (server.writeback != null) "1 SYNC\n" else "1 PAIR\n";
-                @memcpy(self.response[0..7], mode);
-                return 7;
+                const mode: @import("protocol.zig").PoolMode = if (self.commands[0].pages != null)
+                    .PAGE
+                else if (server.streams)
+                    .PIPE
+                else if (server.writeback != null)
+                    .SYNC
+                else
+                    .PAIR;
+                if (mode == .PIPE) std.log.info("Wick streaming capacity={d}", .{stream_wire.capacity});
+                return mode.encode(&self.response, pool.all().len);
             }
-            const slot = try @import("protocol.zig").slotIndex(line[4]);
-            if (slot == 1) server = peer;
+            const slot = try Server.slots.decode(line[4], pool.all().len);
+            server = pool.all()[slot];
+            if (line[2] == 'B') {
+                const result = try server.detached.attach.exchange(server, &self.transfer);
+                const reply = if (result) |n|
+                    try std.fmt.bufPrint(&self.response, "1 b {c} {d}\n", .{ server.number, n })
+                else
+                    try std.fmt.bufPrint(&self.response, "1 b {c} -\n", .{server.number});
+                return reply.len;
+            }
+            if (line[2] == 's' and self.commands[slot].stats.load(.acquire) != 0)
+                return error.BadGuestFrame;
             if (line[2] == 'r' and self.commands[slot].refresh.load(.acquire))
                 return error.BadGuestFrame;
             if (line[2] == 'X') {
@@ -271,8 +291,8 @@ fn process(self: *Session) !usize {
             }
         }
         const size = try Server.exchange(server, line, &self.response);
-        if (self.server.peer) |peer| {
-            if (!self.volume_pending and self.server.stopping and self.server.state != .running and peer.state != .running) {
+        if (self.server.pool) |pool| {
+            if (!self.volume_pending and self.server.stopping and !pool.running()) {
                 self.server.drainExec();
                 @memcpy(self.response[0..7], "1 STOP\n");
                 return 7;
@@ -291,7 +311,12 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.ready.reset();
     self.count = 0;
     const bytes = self.response[0..try self.result];
-    if (self.server.peer != null) {
+    if (self.transfer.input_len != 0) {
+        const n = self.transfer.input_len;
+        @memcpy(self.stream_pages.?[0..n], self.transfer.packet[8..][0..n]);
+        self.transfer.input_len = 0;
+    }
+    if (self.server.pool != null) {
         if (std.mem.startsWith(u8, bytes, "1 V W ")) {
             self.phase = .running;
             return bytes;
@@ -383,14 +408,17 @@ pub fn submitFixture(context: *anyopaque, line: []const u8, _: []u8) !usize {
     return 0;
 }
 
-pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
+pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
     const self: *Session = @ptrCast(@alignCast(context));
+    const capable = self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO");
+    const line = if (capable) incoming[0..7] else incoming;
+    if (capable and self.stream_pages != null) self.server.streams = true;
     switch (self.phase) {
         .pending, .done => return error.ControlBusy,
         .volume => if (!std.mem.startsWith(u8, line, "1 V ")) return error.BadGuestFrame,
         .opening => if (!std.mem.eql(u8, line, "1 HELLO")) return error.ExpectedHello,
         .running => if (self.overlap == null) frames: {
-            if (self.server.peer != null and self.server.volumes and
+            if (self.server.pool != null and self.server.volumes and
                 (std.mem.eql(u8, line, "1 V +") or std.mem.eql(u8, line, "1 V !") or
                     std.mem.eql(u8, line, "1 V C"))) break :frames;
             if (self.memory == .ready and std.mem.eql(u8, line, "1 IDLE")) {
@@ -404,12 +432,19 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
             }
             if (line.len < 7 or !std.mem.startsWith(u8, line, "1 ") or
                 line[3] != ' ' or line[5] != ' ') return error.BadGuestFrame;
-            if (self.server.peer != null) {
-                _ = try @import("protocol.zig").slotIndex(line[4]);
+            if (self.server.pool) |pool| {
+                _ = try Server.slots.decode(line[4], pool.all().len);
             } else if (line[4] != self.number) return error.BadGuestFrame;
             switch (line[2]) {
+                'B' => {
+                    if (!self.detached or !self.server.streams or self.count != 0) return error.BadGuestFrame;
+                    const pages = self.stream_pages orelse return error.BadGuestFrame;
+                    const frame = try stream_wire.Frame.decode(line[6..]);
+                    self.transfer.frame = frame;
+                    @memcpy(self.transfer.packet[8..][0..frame.size], pages[0..frame.size]);
+                },
                 'X', 'O', 'E' => {},
-                'x', 'o', 'e', 'r' => if (!self.detached) return error.BadGuestFrame,
+                'x', 'o', 'e', 'r', 's' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
             }
         },
@@ -429,7 +464,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
     }
     if (self.detached) {
         if (c.send(self.notify[1], "!", 1, c.MSG_DONTWAIT) != 1) return error.NotifyFailed;
-        if (!stream and self.server.peer == null) self.detached = false;
+        if (!stream and self.server.pool == null) self.detached = false;
     }
     self.phase = .pending;
     self.submit.set(self.io);
@@ -925,12 +960,16 @@ test "detached stop survives backpressure and is delivered once to the current r
 // Bounded single-producer mailboxes. Snapshot later operations first so
 // acquiring them also observes the preceding start for the same slot.
 const Commands = struct {
+    stream_mode: stream_wire.Mode = .none,
+    winch: std.atomic.Value(bool) = .init(false),
+    resize: std.atomic.Value(u32) = .init(0),
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
     pages: ?*Server.ring.Region = null,
     upload: []const u8 = &.{},
     inline_exec: @import("protocol.zig").InlineExec = .{},
     refresh: std.atomic.Value(bool) = .init(false),
+    stats: std.atomic.Value(u8) = .init(0),
     stop: std.atomic.Value(u8) = .init(0),
 
     fn publish(self: *Commands, record: *Server, stopping: bool, io: std.Io) !bool {
@@ -941,7 +980,23 @@ const Commands = struct {
             const ns = std.Io.Clock.real.now(io).nanoseconds;
             const timestamp = std.math.cast(u63, ns) orelse return error.InvalidHostTime;
             const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
+            self.stream_mode = record.detached.attach.mode;
             self.start.store(publish_bit | timestamp, .release);
+            pending = true;
+        }
+        if (record.detached.attach.winch) {
+            record.detached.attach.winch = false;
+            self.winch.store(true, .release);
+            pending = true;
+        }
+        if (record.detached.attach.size) |size| {
+            record.detached.attach.size = null;
+            self.resize.store(size, .release);
+            pending = true;
+        }
+        if (record.detached.stats.pending != 0) {
+            self.stats.store(record.detached.stats.pending, .release);
+            record.detached.stats.pending = 0;
             pending = true;
         }
         if (record.refresh == .pending and !stopping) {
@@ -974,16 +1029,32 @@ const Commands = struct {
         self.refresh.store(false, .release);
         self.exec.store(0, .release);
         self.stop.store(0, .release);
+        self.stats.store(0, .release);
+        self.resize.store(0, .release);
+        self.winch.store(false, .release);
     }
 
     fn take(self: *Commands, id: u8, output: *[32]u8) !?[]const u8 {
         const stopping = self.stop.load(.acquire) != 0;
+        const winch = self.winch.load(.acquire);
+        const resizing = self.resize.load(.acquire) != 0;
+        const sampling = self.stats.load(.acquire) != 0;
         const refreshing = self.refresh.load(.acquire);
         const executing = self.exec.load(.acquire) != 0;
         if (self.start.load(.acquire) != 0) {
             const ns = self.start.swap(0, .acquire);
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
-            return output[0..try request.encode(output)];
+            const n = try request.encode(output);
+            if (self.stream_mode == .none) return output[0..n];
+            std.debug.assert(n == 25);
+            output[24..27].* = .{ ' ', @backingInt(self.stream_mode), '\n' };
+            return output[0..27];
+        }
+        if (winch and self.winch.swap(false, .acquire))
+            return try std.fmt.bufPrint(output, "1 W {c}\n", .{id});
+        if (resizing) {
+            const size = self.resize.swap(0, .acquire);
+            if (size != 0) return try std.fmt.bufPrint(output, "1 W {c} {x}\n", .{ id, size });
         }
         if (executing) {
             const serial = self.exec.swap(0, .acquire);
@@ -996,6 +1067,10 @@ const Commands = struct {
                 @memcpy(pages[4..][0..self.upload.len], self.upload);
                 return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}{s}\n", .{ id, serial, self.inline_exec.suffix() });
             }
+        }
+        if (sampling) {
+            const n = self.stats.swap(0, .acquire);
+            if (n != 0) return try std.fmt.bufPrint(output, "1 S {c} {d}\n", .{ id, n });
         }
         if (refreshing and self.refresh.swap(false, .acquire))
             return try std.fmt.bufPrint(output, "1 R {c}\n", .{id});
@@ -1012,8 +1087,13 @@ test "pair commands preserve start before exec and stop across backpressure" {
     const Wake = struct {
         fn notify(_: *anyopaque) void {}
     };
-    var peer = Server{ .listener = -1, .slot = '2', .state = .running, .start_pending = true };
-    var primary = Server{ .listener = -1, .slot = '1', .peer = &peer, .state = .running };
+    var primary = Server{ .listener = -1, .state = .running };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &primary, 2);
+    defer pool.deinit(t.allocator);
+    const peer = pool.records[1];
+    peer.state = .running;
+    peer.start_pending = true;
     var session = Session{
         .io = t.io,
         .server = &primary,
@@ -1026,8 +1106,8 @@ test "pair commands preserve start before exec and stop across backpressure" {
     peer.execution.pending = true;
     peer.execution.serial = 7;
     peer.detached.grace = 0;
-    try t.expect(try session.commands[1].publish(&peer, false, t.io));
-    try t.expect(!try session.commands[1].publish(&peer, false, t.io));
+    try t.expect(try session.commands[1].publish(peer, false, t.io));
+    try t.expect(!try session.commands[1].publish(peer, false, t.io));
     try t.expect(try session.pollControl(false) == null);
     const launch = try Request.decode((try session.pollControl(true)).?);
     try t.expect(launch.mode == .DET and launch.id == '2' and launch.unix_ns != null);
@@ -1036,7 +1116,7 @@ test "pair commands preserve start before exec and stop across backpressure" {
     try t.expect(try session.pollControl(true) == null);
     peer.online = true;
     peer.start_pending = true;
-    try t.expect(try session.commands[1].publish(&peer, false, t.io));
+    try t.expect(try session.commands[1].publish(peer, false, t.io));
     const published = try Request.decode((try session.pollControl(true)).?);
     try t.expect(published.mode == .PUB and published.id == '2' and published.unix_ns != null);
     try t.expectError(error.UnknownService, exchange(&session, "1 X 0 0", &.{}));
@@ -1049,9 +1129,14 @@ test "pair exit acknowledges only the exiting slot and retires its unsent contro
     const Wake = struct {
         fn notify(_: *anyopaque) void {}
     };
-    var peer = Server{ .listener = -1, .slot = '2', .state = .running, .number = '2' };
+    var primary = Server{ .listener = -1, .state = .running, .number = '1' };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &primary, 2);
+    defer pool.deinit(t.allocator);
+    const peer = pool.records[1];
+    peer.state = .running;
+    peer.number = '2';
     peer.detached.enabled = true;
-    var primary = Server{ .listener = -1, .slot = '1', .peer = &peer, .state = .running, .number = '1' };
     var session = Session{
         .io = t.io,
         .server = &primary,
@@ -1084,8 +1169,12 @@ test "pair volume scan precedes service starts and failed create only cancels it
             return session.response[0..try session.process()];
         }
     };
-    var peer = Server{ .listener = -1, .slot = '2' };
-    var primary = Server{ .listener = -1, .slot = '1', .peer = &peer, .volumes = true };
+    var primary = Server{ .listener = -1, .volumes = true };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &primary, 2);
+    defer pool.deinit(t.allocator);
+    const peer = pool.records[1];
+
     var session = Session{
         .io = t.io,
         .server = &primary,
@@ -1101,7 +1190,7 @@ test "pair volume scan precedes service starts and failed create only cancels it
     peer.state = .created;
     const catalog = &primary.volume_store;
     try t.expect(try catalog.mount(-1, "fresh"));
-    catalog.second = true;
+    catalog.slot_index = 1;
     session.phase = .running;
     session.detached = true;
     session.volume_pending = true;
@@ -1112,13 +1201,13 @@ test "pair volume scan precedes service starts and failed create only cancels it
     try t.expect(try session.pollControl(true) == null);
     try t.expectEqualStrings("1 A V\n", try Harness.frame(&session, "1 V !"));
     try t.expect(primary.state == .running and peer.state == .empty);
-    try t.expect(!catalog.second and catalog.count == 1 and !session.volume_pending);
+    try t.expect(catalog.slot_index == 0 and catalog.count == 1 and !session.volume_pending);
     try t.expectError(error.UnexpectedVolumeReply, Harness.frame(&session, "1 V +"));
 }
 
 test "refresh is acknowledged once, independently of exec and retired with the slot" {
     const t = std.testing;
-    var slot = Server{ .listener = -1, .slot = '2', .state = .running, .number = '2' };
+    var slot = Server{ .listener = -1, .index = 1, .state = .running, .number = '2' };
     slot.refresh = .pending;
     var commands = Commands{};
     var output: [32]u8 = undefined;
@@ -1151,5 +1240,54 @@ test "workspace pages are populated only when delivering a live exec" {
     commands.inline_exec = try @import("protocol.zig").InlineExec.decode(" echo ok");
     commands.exec.store(3, .release);
     try t.expectEqualStrings("1 M 1 03 echo ok\n", (try commands.take('1', &output)).?);
+    try t.expect(try commands.take('1', &output) == null);
+}
+
+test "one-slot session ignores inactive mailboxes and rejects out-of-pool replies" {
+    const t = std.testing;
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var server = Server{ .listener = -1 };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &server, 1);
+    defer pool.deinit(t.allocator);
+    var session = Session{
+        .io = t.io,
+        .server = &server,
+        .context = &server,
+        .wake = Wake.notify,
+        .count = 1,
+        .notify = .{ 0, -1 },
+    };
+    const hello = "1 HELLO";
+    @memcpy(session.frames[0][0..hello.len], hello);
+    session.lengths[0] = hello.len;
+    const size = try session.process();
+    try t.expectEqualStrings("1 PAIR 1\n", session.response[0..size]);
+    session.phase = .running;
+    session.detached = true;
+    session.count = 0;
+    session.commands[1].stop.store(1, .release);
+    try t.expect(try session.pollControl(true) == null);
+    try t.expectError(error.UnknownService, exchange(&session, "1 X 2 0", &.{}));
+    try t.expect(session.phase == .running and session.count == 0);
+    try t.expectEqual(1, session.commands[1].stop.load(.acquire));
+}
+
+test "stats controls deliver once and retire before slot reuse" {
+    const t = std.testing;
+    var slot = Server{ .listener = -1, .state = .running, .number = '1' };
+    var commands = Commands{};
+    var output: [32]u8 = undefined;
+    try t.expectError(error.BadGuestFrame, Server.exchange(&slot, "1 s 1 !", &output));
+    slot.detached.stats.pending = 2;
+    try t.expect(try commands.publish(&slot, false, t.io));
+    try t.expect(!try commands.publish(&slot, false, t.io));
+    try t.expectEqualStrings("1 S 1 2\n", (try commands.take('1', &output)).?);
+    try t.expect(try commands.take('1', &output) == null);
+    slot.detached.stats.pending = 1;
+    try t.expect(try commands.publish(&slot, false, t.io));
+    commands.retire();
     try t.expect(try commands.take('1', &output) == null);
 }
