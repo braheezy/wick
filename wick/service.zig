@@ -424,6 +424,51 @@ const Pool = struct {
     seeded: bool = false,
     done: bool = false,
 
+    // Linux 6.12.121 include/uapi/linux/eventpoll.h. Only PID 1 mutates
+    // registrations. Park stable detached services until a pipe, pidfd or
+    // control command needs them. Remove every watch before slot reuse.
+    epoll: i32,
+    active: std.StaticBitSet(limits.max) = .empty,
+    received_work: bool = false,
+
+    fn watchIdle(self: *Pool, index: usize, op: u32) !void {
+        const live = &self.slots[index].?;
+        var event = linux.epoll_event{ .events = linux.EPOLL.IN, .data = .{ .u64 = index } };
+        for (live.polls[1..4]) |pipe| {
+            if (pipe.fd < 0) continue;
+            if (linux.epoll_ctl(self.epoll, op, pipe.fd, &event) != 0)
+                return error.ServiceWatch;
+        }
+    }
+
+    fn activate(self: *Pool, index: usize) !void {
+        if (self.active.isSet(index)) return;
+        try self.watchIdle(index, linux.EPOLL.CTL_DEL);
+        self.active.set(index);
+    }
+
+    fn park(self: *Pool, index: usize) !void {
+        const live = &self.slots[index].?;
+        const service = &live.service;
+        if (live.polls[4].fd >= 0 or service.channel.mode != .none) return;
+        if (service.grace_ms >= 0 or service.samples != 0) return;
+        if (service.pending != 0 or service.execution != null) return;
+        if (service.refresh_pending or service.refresh_pid >= 0) return;
+        if (live.polls[1].fd < 0 and live.polls[2].fd < 0) live.polls[3].fd = service.target;
+        try self.watchIdle(index, linux.EPOLL.CTL_ADD);
+        self.active.unset(index);
+    }
+
+    fn wakeIdle(self: *Pool) !void {
+        // Collect the entire batch before processing commands. Multiple
+        // pipes may wake one slot. Level readiness survives the next poll.
+        var events: [64]linux.epoll_event = undefined;
+        const n = linux.epoll_wait(self.epoll, &events, events.len, 0);
+        if (linux.errno(n) == .INTR) return;
+        if (n > events.len) return error.ServicePoll;
+        for (events[0..n]) |event| try self.activate(event.data.u64);
+    }
+
     fn occupied(self: *const Pool) bool {
         for (self.slots) |*slot| if (slot.* != null) return true;
         return false;
@@ -450,6 +495,7 @@ const Pool = struct {
             if (awaiting == null or awaiting.? != line[4]) return error.BadAck;
             return true;
         }
+        self.received_work = true;
         // A volume request may cross an outstanding service ACK. Delay
         // its reply until the console is free again.
         if (self.volumes and std.mem.startsWith(u8, line, "1 V ")) {
@@ -478,10 +524,12 @@ const Pool = struct {
                 self.seeded = true;
             }
             slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode);
+            self.active.set(slot.*.?.service.slot_index);
             return false;
         }
         const slot = &self.slots[try limits.decode(line[4], self.slots.len)];
         if (slot.*) |*live| {
+            try self.activate(live.service.slot_index);
             try live.service.command(line);
         } else if (awaiting != line[4]) return error.UnknownService;
         return false;
@@ -532,26 +580,39 @@ const Pool = struct {
             return self.done;
         }
         const width = @typeInfo(@FieldType(Live, "polls")).array.len;
-        var storage: [2 + width * limits.max]linux.pollfd = undefined;
-        const polls = storage[0 .. 2 + width * self.slots.len];
-        @memset(polls, .{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
-        polls[0].fd = self.fd;
-        polls[1].fd = self.bridge.fd;
+        // poll counts disabled entries against RLIMIT_NOFILE. Pack only
+        // active descriptors and scatter back before accepting new starts.
+        var storage: [3 + width * limits.max]linux.pollfd = undefined;
+        var sources: [width * limits.max]*linux.pollfd = undefined;
+        for (storage[0..3], [_]i32{ self.fd, self.bridge.fd, self.epoll }) |*item, fd| {
+            item.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+        }
+        var used: usize = 3;
         var delay: i32 = -1;
-        for (self.slots, 0..) |*slot, i| {
-            const live = if (slot.*) |*live| live else continue;
-            const ms = try live.prepare();
-            if (ms >= 0 and (delay < 0 or ms < delay)) delay = ms;
-            const events = polls[2 + width * i ..][0..width];
-            @memcpy(events, &live.polls);
-            if (live.service.channel.blocked) {
-                events[1].fd = -1;
-                events[2].fd = -1;
+        self.received_work = false;
+        const batch = self.active;
+        var prepare = batch.iterator(.{});
+        while (prepare.next()) |i| {
+            const live = &self.slots[i].?;
+            delay = Channel.minimum(delay, try live.prepare());
+            for (&live.polls, 0..) |*item, j| {
+                item.revents = 0;
+                if (item.fd < 0) continue;
+                if ((j == 1 or j == 2) and live.service.channel.blocked) continue;
+                sources[used - 3] = item;
+                storage[used] = item.*;
+                used += 1;
             }
         }
+        // A failed launch or refresh can send a reply during prepare.
+        // Commands read before its ACK may need a new descriptor or timer.
+        if (self.received_work) return false;
+        const polls = storage[0..used];
         const count = linux.poll(polls.ptr, polls.len, delay);
         if (linux.errno(count) == .INTR) return false;
         if (count > polls.len) return error.ServicePoll;
+        for (polls[3..], sources[0 .. used - 3]) |event, item| item.revents = event.revents;
+        if (polls[2].revents != 0) try self.wakeIdle();
         if (polls[0].revents != 0 and try self.receive(null)) return true;
         if (polls[1].revents != 0) {
             var names: [limits.max][]const u8 = @splat("");
@@ -561,12 +622,15 @@ const Pool = struct {
             }
             self.bridge.respond(names[0..self.slots.len]);
         }
-        for (self.slots, 0..) |*slot, i| {
-            const live = if (slot.*) |*live| live else continue;
-            for (&live.polls, polls[2 + width * i ..][0..width]) |*item, event| {
-                item.revents = event.revents;
+        var dispatch = batch.iterator(.{});
+        while (dispatch.next()) |i| {
+            const slot = &self.slots[i];
+            const live = &slot.*.?;
+            if (!try live.step()) {
+                try self.park(i);
+                continue;
             }
-            if (!try live.step()) continue;
+            self.active.unset(i);
             const code = try live.job.reap();
             const id = live.service.id;
             const suffix: []const u8 = if (live.service.log_overflow) "!" else "";
@@ -595,14 +659,22 @@ pub fn servePool(
     network: bool,
     greeting: protocol.PoolMode.Greeting,
 ) !void {
-    var records: [limits.max]?Live = @splat(null);
+    const allocator = std.heap.page_allocator;
+    const records = try allocator.alloc(?Live, greeting.count);
+    defer allocator.free(records);
+    @memset(records, null);
+    const raw = linux.epoll_create1(linux.EPOLL.CLOEXEC);
+    if (raw > std.math.maxInt(i32)) return error.ServiceWatch;
+    const epoll: i32 = @intCast(raw);
+    defer close(epoll);
     try @import("cgroup.zig").initPool();
     var pool = Pool{
         .fd = fd,
         .volumes = volumes,
         .network = network,
         .writeback = greeting.mode == .SYNC,
-        .slots = records[0..greeting.count],
+        .slots = records,
+        .epoll = epoll,
     };
     if (greeting.mode == .PIPE) {
         try Channel.mount();

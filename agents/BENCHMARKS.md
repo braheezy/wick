@@ -132,6 +132,39 @@ measured **163.703 / 149.449**. Kiri was not rerun. The separate
 [four-slot overlap test](DETACHED.md#attached-runs-in-a-service-pool)
 checks that all four commands can make progress before any exits.
 
+### Idle service capacity
+
+Use the [pair parity command](#reproduce) with
+`--capacity 128 /absolute/output.jsonl` replacing `--parity pair FILE`.
+The test boots a disposable VM, pulls Alpine, and starts network-disabled
+`sleep 3600` containers sequentially through the Docker API. Each checkpoint
+checks inventory and executes `true` in the last container. At capacity it
+also checks all stats rows, HTTP 409 on overflow, replacement with a new
+identity, HTTP 404 for the retired identity and empty inventory after cleanup.
+
+Apple Silicon M3 Pro, ReleaseSafe, streaming kernel, two vCPUs, 8 GiB.
+Each row uses macOS `proc_pid_rusage` for the whole VM process. CPU is
+the change in user and system time over two idle seconds as a percentage
+of one core. Exec is the median of 21 API create and start pairs with
+exit status checked outside the timer. JSONL retains individual timings.
+
+| Running | RSS MiB | Physical footprint MiB | Idle CPU % | API exec ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 260.0 | 253.8 | 0.0291 | — |
+| 1 | 287.5 | 281.3 | 0.0467 | 1.468 |
+| 10 | 291.8 | 285.6 | 0.0455 | 1.602 |
+| 32 | 299.9 | 293.8 | 0.0482 | 1.638 |
+| 64 | 312.4 | 306.3 | 0.0356 | 1.558 |
+| 100 | 328.2 | 322.0 | 0.0500 | 1.697 |
+| 128 | 339.2 | 333.1 | 0.0306 | 1.580 |
+
+With 32 configured slots and 32 sleepers, physical footprint was 287.1 MiB
+on `f7a313e` and 287.4 MiB with the larger pool support. The 20-container
+parity run reached 41.195 containers/s. The short idle samples and varying
+exec timings do not establish a speedup. Shared image pages, guest caches
+and runtime allocations all contribute to the footprint. Active services,
+independent images and heavy concurrent execs need separate measurements.
+
 ### Density after reducing stats latency
 
 Use the [pair parity command](#reproduce). The baseline used Wick
@@ -150,7 +183,7 @@ batch including validation and cleanup.
 
 The [stats change](DETACHED.md#service-statistics) saves about 905 ms
 in the stats command. Startup and removal varied separately. This test
-measures batch throughput at fixed concurrency. The pool limit remains
+measures batch throughput at fixed concurrency. The pool limit at the time was
 32. Earlier Kiri results used that engine's own sampling policy.
 
 The live `--pair` check runs a busy loop with a half-CPU quota. It

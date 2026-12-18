@@ -450,7 +450,7 @@ offline policy check exercises null and zero in the service and exec child.
 
 ## Configurable service pool
 
-Select `slots=N` with a decimal count from 1 through 32 in the same argument
+Select `slots=N` with a decimal count from 1 through 128 in the same argument
 position as `pair` below.
 The capacity is fixed for the lifetime of the VM. `pair` still selects two,
 and `serve` keeps the serial foreground and detached paths. All pool sizes
@@ -466,8 +466,16 @@ volume inventory. The session joins workers before releasing extra records
 and finally closing the listener. The vCPU owner only reads the fixed
 capacity and atomic control mailboxes while the lifecycle worker is active.
 [slots.zig](../wick/slots.zig) defines the bounds, console ID mapping
-and compile-time paths. The guest polls ten descriptors per configured
-slot plus the console and bridge. DNS and cgroup operations use the
+and compile-time paths. The worker still checks records after an event.
+It publishes ready bits after writing commands. The vCPU claims those
+bits in 64-slot groups and drains ordered commands across backpressure.
+
+Guest PID 1 allocates records for the negotiated count at startup. It parks
+idle detached services in Linux epoll, watching output pipes until both
+close, then the pidfd. Readiness or a command removes those watches before
+processing or reuse. The outer poll includes console, bridge, epoll and
+only active descriptors for setup, timers, streams and child processes.
+DNS and cgroup operations use the
 service slot index. The staged archive and OverlayFS lower use the
 [shared base index](#image-base-lifetime).
 
@@ -475,15 +483,17 @@ Wick v1 preserves the two-slot greetings `1 PAIR`, `1 PAGE` and `1 SYNC`
 followed by LF. Other capacities append a space and a canonical decimal
 count before LF, for example `1 PAIR 32`. Commands and acknowledgements
 still carry a single byte. Slots 1 through 9 use ASCII digits and slots
-10 through 32 use lowercase `a` through `w`. Uppercase `V` remains reserved
+10 through 32 use lowercase `a` through `w`. Slots 33 through 128 use raw bytes
+`0x80` through `0xdf` on the binary console. Uppercase `V` remains reserved
 for volume replies. Both endpoints reject IDs outside the negotiated pool.
 Paths use decimal numbers, including `/base32`. The last private address
-is 10.74.0.33. A full pool polls at most 322 descriptors.
+is 10.74.0.129.
 
 Use `-Dwick-parity=true` (two vCPUs and 8 GiB) for large pools. Capacity
 limits admission, without reserving RAM for application processes. Each
 cached manifest uses a guest tmpfs lower capped at 72 MiB. With 32 distinct
 images those lowers alone could use 2.25 GiB.
+The [capacity check](BENCHMARKS.md#idle-service-capacity) uses one shared image.
 The 256 MiB profile can exhaust guest RAM well before the slot limit.
 The [Compose fixture](COMPOSE.md#hardware-acceptance) exercises the larger
 pools with both shared images and concurrent preparations.

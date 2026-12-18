@@ -98,7 +98,12 @@ tails. BuildKit is unsupported and stock nginx cannot write its cache
 directory. The largest gaps were live bind reads and container density.
 [Stats sampling](BENCHMARKS.md#density-after-reducing-stats-latency)
 subsequently reduced the 20-container stats phase from 1,029 to 122–124 ms.
-Measure memory and idle CPU separately for capacity work.
+The [capacity check](BENCHMARKS.md#idle-service-capacity) verified 128 idle
+Alpine services sharing one image. For 500 and 1,000 services, first widen
+the wire ID and network range, budget descriptors and memory, and measure
+host record scans. Keep resource admission separate from wire capacity.
+Exercise simultaneous starts, exits, log traffic and mixed images before
+raising the default.
 The [Lua probe](BENCHMARKS.md#developer-workloads-after-snapshot-discovery)
 measured 23 ms per verified save and rebuild with a running tmpfs
 replica, but 659 ms to install and build on first use. Profile initial

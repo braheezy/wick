@@ -122,7 +122,7 @@ Short dependencies imply startup order only.
    the prior container. There is no cross-client transaction or startup health
    check. The snapshot can become stale during concurrent operations.
 
-The [pool](DETACHED.md#configurable-service-pool) supports 1 to 32 slots,
+The [pool](DETACHED.md#configurable-service-pool) supports 1 to 128 slots,
 one private network, one explicit 127.0.0.1 TCP
 publication, one export and one mount per service. A different project cannot
 join an occupied private network. Service names must be DNS labels, container

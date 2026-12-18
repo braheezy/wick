@@ -5,6 +5,7 @@ const c = @import("c");
 const Server = @import("server.zig");
 const Request = @import("protocol.zig").Request;
 const Session = @This();
+const word_count = (Server.slots.max + 63) / 64;
 const stream_wire = @import("stream_wire.zig");
 const HostLoop = @import("HostLoop.zig");
 pub const BuildStream = @import("BuildStream.zig");
@@ -37,6 +38,10 @@ detached: bool = false,
 failed: std.atomic.Value(bool) = .init(false),
 signal_frame: [32]u8 = undefined,
 commands: [Server.slots.max]Commands = @splat(.{}),
+// The worker publishes after filling a mailbox. Only the vCPU owner
+// touches draining. A stale bit is harmless after retire clears the data.
+published: [word_count]std.atomic.Value(u64) = @splat(.init(0)),
+draining: [word_count]u64 = @splat(0),
 // Worker owns the buffer until publication. Only a guest reply permits reuse.
 volume_command: [32]u8 = undefined,
 volume_len: std.atomic.Value(usize) = .init(0),
@@ -165,10 +170,10 @@ fn waitDetached(self: *Session) !void {
                 server.stopping = true;
             } else try server.acceptRequest();
         }
-        var pending = try self.commands[0].publish(server, server.stopping, self.io);
+        var pending = try self.publishSlot(server);
         if (server.pool) |pool| {
-            for (pool.extra, 1..) |*record, i| {
-                if (try self.commands[i].publish(record, server.stopping, self.io)) pending = true;
+            for (pool.extra) |*record| {
+                if (try self.publishSlot(record)) pending = true;
             }
             if (!self.volume_pending and server.volume_store.op != .idle) {
                 const len = try server.volume_store.command(&self.volume_command);
@@ -183,6 +188,16 @@ fn waitDetached(self: *Session) !void {
         }
         if (pending) self.wake(self.context);
     }
+}
+
+fn publishSlot(self: *Session, record: *Server) !bool {
+    const i = record.index;
+    if (!try self.commands[i].publish(record, self.server.stopping, self.io)) return false;
+    if (self.server.pool != null) {
+        const bit = @as(u64, 1) << @intCast(i % 64);
+        _ = self.published[i / 64].fetchOr(bit, .release);
+    }
+    return true;
 }
 
 fn consumeNotify(self: *Session) !void {
@@ -205,9 +220,18 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
             @memcpy(self.signal_frame[0..len], self.volume_command[0..len]);
             return self.signal_frame[0..len];
         }
-        const count = self.server.pool.?.all().len;
-        for (self.commands[0..count], 0..) |*commands, i| {
-            if (try commands.take(Server.slots.id(i), &self.signal_frame)) |bytes| return bytes;
+        // Claim a batch before draining it. Concurrent publications stay
+        // in the atomic word. Revisit a slot until all ordered commands
+        // have been sent, even if several arrived under one bit.
+        for (&self.published, &self.draining, 0..) |*word, *mask, group| {
+            if (word.load(.acquire) != 0) mask.* |= word.swap(0, .acquire);
+            while (mask.* != 0) {
+                const i = group * 64 + @ctz(mask.*);
+                std.debug.assert(i < self.server.pool.?.all().len);
+                if (try self.commands[i].take(Server.slots.id(i), &self.signal_frame)) |bytes|
+                    return bytes;
+                mask.* &= mask.* - 1;
+            }
         }
         return null;
     }
@@ -1106,8 +1130,8 @@ test "pair commands preserve start before exec and stop across backpressure" {
     peer.execution.pending = true;
     peer.execution.serial = 7;
     peer.detached.grace = 0;
-    try t.expect(try session.commands[1].publish(peer, false, t.io));
-    try t.expect(!try session.commands[1].publish(peer, false, t.io));
+    try t.expect(try session.publishSlot(peer));
+    try t.expect(!try session.publishSlot(peer));
     try t.expect(try session.pollControl(false) == null);
     const launch = try Request.decode((try session.pollControl(true)).?);
     try t.expect(launch.mode == .DET and launch.id == '2' and launch.unix_ns != null);
@@ -1116,7 +1140,7 @@ test "pair commands preserve start before exec and stop across backpressure" {
     try t.expect(try session.pollControl(true) == null);
     peer.online = true;
     peer.start_pending = true;
-    try t.expect(try session.commands[1].publish(peer, false, t.io));
+    try t.expect(try session.publishSlot(peer));
     const published = try Request.decode((try session.pollControl(true)).?);
     try t.expect(published.mode == .PUB and published.id == '2' and published.unix_ns != null);
     try t.expectError(error.UnknownService, exchange(&session, "1 X 0 0", &.{}));
@@ -1290,4 +1314,38 @@ test "stats controls deliver once and retire before slot reuse" {
     try t.expect(try commands.publish(&slot, false, t.io));
     commands.retire();
     try t.expect(try commands.take('1', &output) == null);
+}
+
+test "ready words span the pool and skip retired commands under backpressure" {
+    const t = std.testing;
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var primary = Server{ .listener = -1 };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &primary, Server.slots.max);
+    defer pool.deinit(t.allocator);
+    var session = Session{
+        .io = t.io,
+        .server = &primary,
+        .context = &primary,
+        .wake = Wake.notify,
+        .phase = .running,
+        .detached = true,
+        .notify = .{ 0, -1 },
+    };
+    for ([_]usize{ 127, 64, 63, 62 }) |index| {
+        const record = pool.records[index];
+        record.state = .running;
+        record.detached.grace = 0;
+        try t.expect(try session.publishSlot(record));
+    }
+    session.commands[62].retire();
+    try t.expect(try session.pollControl(false) == null);
+    for ([_]usize{ 63, 64, 127 }) |index| {
+        var expected = "1 K ? 0\n".*;
+        expected[4] = Server.slots.id(index);
+        try t.expectEqualStrings(&expected, (try session.pollControl(true)).?);
+    }
+    try t.expect(try session.pollControl(true) == null);
 }

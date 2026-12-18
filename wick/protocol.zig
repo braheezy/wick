@@ -364,7 +364,7 @@ pub const PoolMode = enum {
         if (frame.len < 6 or !std.mem.startsWith(u8, frame, "1 ")) return null;
         const mode = std.meta.stringToEnum(PoolMode, frame[2..6]) orelse return null;
         if (frame.len == 7 and frame[6] == '\n') return .{ .mode = mode, .count = slots.legacy };
-        if (frame.len != 9 and frame.len != 10) return error.BadGreeting;
+        if (frame.len < 9 or frame.len > 11) return error.BadGreeting;
         if (frame[6] != ' ' or frame[frame.len - 1] != '\n') return error.BadGreeting;
         return .{ .mode = mode, .count = try slots.capacity(frame[7 .. frame.len - 1]) };
     }

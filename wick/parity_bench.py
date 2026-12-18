@@ -1463,7 +1463,7 @@ def publisher_pair(enabled):
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
          auto_invalidate=False, generation=None, race_probe=False, snapshot=False, merge=False, small_reads=False,
-         parallel_reads=False, direct_export=None):
+         parallel_reads=False, direct_export=None, slots=None):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -1477,6 +1477,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
         policy = "pair" if mode == "pair" else "serve"
         if mode == "pair" and runner is Bench.run:
             policy = f"slots={DENSITY}"
+        if slots is not None:
+            policy = f"slots={slots}"
         args = [probe, stage, kernel, policy]
         if seed:
             project.chmod(0o777)
