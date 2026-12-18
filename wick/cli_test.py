@@ -565,7 +565,7 @@ def run(probe, image, *options):
     if program and len(options) == 3 and options[0] in (
             "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto",
             "--bind-snapshot", "--bind-snapshot-warm", "--bind-snapshot-many", "--bind-snapshot-plain",
-            "--bind-generation", "--bind-delayed", "--bind-loss", "--bind-unbounded",
+            "--bind-managed", "--bind-generation", "--bind-delayed", "--bind-loss", "--bind-unbounded",
             "--bind-fence", "--bind-stalled", "--bind-demand", "--bind-demand-loss"):
         import parity_bench
         policy = options[0].removeprefix("--bind-")

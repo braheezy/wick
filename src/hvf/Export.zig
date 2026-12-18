@@ -233,11 +233,11 @@ const ReadCache = struct {
     }
 };
 
-pub fn enableCacheProbe(self: *Export, snapshot: bool) !void {
+pub fn enableCacheProbe(self: *Export, watchless: bool) !void {
     std.debug.assert(self.nodes[0].id == project_id and self.cache == null);
     const cache = try std.heap.page_allocator.create(ReadCache);
     errdefer std.heap.page_allocator.destroy(cache);
-    const queue = if (snapshot) null else c.kqueue();
+    const queue = if (watchless) null else c.kqueue();
     if (queue) |fd| if (fd < 0) return error.CacheWatch;
     cache.* = .{ .queue = queue };
     self.cache = cache;
@@ -679,15 +679,19 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (self.cache) |cache| {
                 const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
                 if (cache.queue == null) {
-                    std.debug.assert(self.changes == null);
                     if (self.advise and node.opens == 0)
                         cache.streams[node.fd_slot] = .{ .limit = @intCast(@max(stat.size, 0)) };
                     cache.kept +|= 1;
                     flags = abi.FOPEN_KEEP_CACHE;
                 } else flags = cache.flags(node, stat);
                 if (self.changes) |changes| {
-                    if (flags & abi.FOPEN_DIRECT_IO == 0 and changes.watch(node.fd))
+                    if (changes.mode == .managed) {
+                        std.debug.assert(cache.queue == null and !self.writable());
+                        if (changes.page.generation.load(.acquire) == 0) return reply.fail(.STALE);
+                        flags |= Generation.tracked | Generation.managed;
+                    } else if (flags & abi.FOPEN_DIRECT_IO == 0 and changes.watch(node.fd)) {
                         flags |= Generation.tracked;
+                    }
                 }
             }
             node.opens += 1;

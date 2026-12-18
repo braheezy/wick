@@ -57,6 +57,8 @@ may ignore the poll counter or lack the [demand register](NOTES.md#shared-read-v
 The demand probe checks that the guest actually issued requests.
 The generation guest also rejects buffered
 mmap under automatic invalidation and routes splice through read_iter.
+The [managed probe](NOTES.md#cooperative-generation-cache) requires the
+matching generation image and adds a shared epoch per FUSE inode.
 The stock and change-time image hashes are unchanged.
 
 ## Paired direct read experiment

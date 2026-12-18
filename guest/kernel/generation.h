@@ -3,6 +3,7 @@
 #include <linux/io.h>
 
 #define WISP_TRACKED BIT(31)
+#define WISP_MANAGED BIT(30)
 
 struct wisp_page {
 	u64 generation;
@@ -53,6 +54,46 @@ static bool wisp_observed(u64 start)
 	return false;
 }
 
+/*
+ * Cooperative host writers publish after the last store, before signalling
+ * completion. Overlapping reads may see either version. A later read must
+ * discard even clean, same-size pages with unchanged host timestamps.
+ * fuse_alloc_inode zeroes the private epoch. Serialize misses across opens
+ * and wait for locked readahead folios before publishing the new epoch.
+ */
+static ssize_t wisp_managed_read(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct file *file = iocb->ki_filp;
+	struct fuse_file *ff = file->private_data;
+	struct inode *inode = file_inode(file);
+	struct fuse_inode *fi = get_fuse_inode(inode);
+	u64 epoch = smp_load_acquire(&wisp_page->generation);
+	int err = 0;
+
+	if (!epoch)
+		return -ESTALE;
+	if (smp_load_acquire(&fi->wisp_epoch) != epoch) {
+		inode_lock(inode);
+		epoch = smp_load_acquire(&wisp_page->generation);
+		if (!epoch) {
+			err = -ESTALE;
+		} else if (fi->wisp_epoch != epoch) {
+			fuse_invalidate_attr(inode);
+			err = fuse_update_attributes(inode, file, STATX_SIZE);
+			if (!err)
+				err = invalidate_inode_pages2(inode->i_mapping);
+			if (!err)
+				smp_store_release(&fi->wisp_epoch, epoch);
+		}
+		inode_unlock(inode);
+		if (err)
+			return err;
+		if (ff->wisp_lease != wisp_lease())
+			return -EACCES;
+	}
+	return generic_file_read_iter(iocb, to);
+}
+
 // An open file starts unvalidated. A racing change leaves the next
 // read on the normal attribute path. Do not replay a completed read.
 static ssize_t wisp_read(struct kiocb *iocb, struct iov_iter *to)
@@ -65,6 +106,8 @@ static ssize_t wisp_read(struct kiocb *iocb, struct iov_iter *to)
 
 	if (!(ff->wisp_lease & 1) || ff->wisp_lease != wisp_lease())
 		return -EACCES;
+	if (ff->open_flags & WISP_MANAGED)
+		return wisp_managed_read(iocb, to);
 	/* Age from the start of validation. A hit never renews the interval. */
 	now = ktime_get_ns();
 	limit = READ_ONCE(wisp_page->max_age_ns);

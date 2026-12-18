@@ -1547,6 +1547,52 @@ parity_wick -Dwick-volumes=true -- "$image" --bind-race demand-mapped \
   "$work/race-demand-mapped.jsonl" "$work/seed.ext4"
 ```
 
+### Cooperative generation cache
+
+Apple Silicon, ReleaseSafe, 2 vCPUs, 8 GiB, paired generation kernel.
+The [publisher](NOTES.md#cooperative-generation-cache) acknowledges
+completed batches before the harness advances the marker. The final
+offline runs saw all 200 markers each. Times include the Python socket
+round trip, excluding the edits and any subsequent guest refill.
+
+| Host writer | Median ack µs | p95 µs | Stale pread | Stale splice |
+| --- | ---: | ---: | ---: | ---: |
+| pwrite | 13.46 | 20.08 | 0/200 | 0/200 |
+| shared mapping | 13.33 | 33.25 | 0/200 | 0/200 |
+
+Both reached generation 201 with zero watcher polls. The guest denied
+buffered mmap with ENODEV. The primed Alpine run verified restored
+timestamps, truncation, old handles across rename, reopen, read-only
+access and failure of both cached and fresh reads after publisher loss.
+
+| 1 GiB read | MiB/s |
+| --- | ---: |
+| First | 3,848 |
+| Warm median of five launches | 19,772 |
+| Slowest warm launch | 19,566 |
+| Four reads in one launch | 27,354 |
+| Full read after edit | 4,488 |
+
+VM CPU time was 1.13 s for 13 GiB. The first two development runs
+measured 19,075 and 19,927 MiB/s warm medians. Warm throughput is in
+the range of earlier Kiri samples under different writer guarantees.
+Any publication forces every accessed inode to revalidate and discard
+its pages on next read, including files untouched by that batch.
+Keep ordinary mounts direct. No concurrent reader stress or general
+host write interception is claimed.
+
+Use the parity helper and disposable seed above with fresh outputs.
+
+```sh
+image=zig-out/kernel-generation/Image
+for mode in managed managed-mapped; do
+  parity_wick -Dwick-volumes=true -- "$image" --bind-race "$mode" \
+    "$work/race-$mode.jsonl" "$work/seed.ext4" || exit 1
+done
+parity_wick -Dwick-volumes=true -- "$image" --bind-managed \
+  "$work/managed.jsonl" "$work/seed.ext4"
+```
+
 ### Read-only project snapshots
 
 M3 Pro, 2 vCPUs, 8 GiB, ReleaseSafe, stock kernel, primed Alpine.

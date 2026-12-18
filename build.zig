@@ -509,6 +509,9 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
     const ring_tree = if (parity) boardTree(b, cpus, memory, .ring) else ring_dtb;
     const guest_tree = if (parity) boardTree(b, cpus, memory, .wick) else dtb;
+    linux_probe.root_module.addAnonymousImport("generation_lock", .{
+        .root_source_file = b.path("guest/kernel/generation.sha256"),
+    });
     linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_tree });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = guest_tree });
     const signed_linux = signProbe(b, linux_probe);

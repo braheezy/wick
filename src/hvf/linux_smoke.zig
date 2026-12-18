@@ -28,6 +28,7 @@ pub fn main(init: std.process.Init) !void {
         const writable = staged or trial.delay_read or trial.merge_reads or trial.small_reads or
             trial.parallel_reads or
             std.mem.startsWith(u8, option, "project-rw=");
+        if (std.mem.startsWith(u8, option, "project-cache-managed=")) trial.generations = .managed;
         if (std.mem.startsWith(u8, option, "project-cache-generation=")) trial.generations = .normal;
         if (std.mem.startsWith(u8, option, "project-cache-delayed=")) trial.generations = .delayed;
         if (std.mem.startsWith(u8, option, "project-cache-loss=")) trial.generations = .loss;
@@ -262,6 +263,13 @@ pub fn main(init: std.process.Init) !void {
         gpa,
         .limited(dtb_offset),
     );
+    if (trial.generations == .managed) {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(image, &hash, .{});
+        const expected_hash = @embedFile("generation_lock")[0..64];
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), expected_hash))
+            return error.ExpectedManagedKernel;
+    }
     if (@import("options").vm_recovery) {
         try @import("vm_recovery.zig").verify(init.io, .{
             .kernel = image,
@@ -372,7 +380,7 @@ pub fn main(init: std.process.Init) !void {
             try project.adoptProject(dest);
         } else try project.openProject(init.io, path, root.?, trial.store.?, volume_path);
         root.?.project = project;
-        if (trial.cache_probe) try project.enableCacheProbe(trial.snapshot);
+        if (trial.cache_probe) try project.enableCacheProbe(trial.snapshot or trial.generations == .managed);
         project.advise = trial.advise;
         project.parallel = trial.parallel_reads;
         if (trial.delay_read) project.placement_delay = init.io;

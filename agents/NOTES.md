@@ -735,6 +735,36 @@ readers, timestamp collisions and grant changes in flight before any
 broader use. Two completed polls cannot prove the kernel delivered every
 host write event. Keep ordinary live mounts direct.
 
+### Cooperative generation cache
+
+The [managed probe](BENCHMARKS.md#cooperative-generation-cache) is for a
+single trusted host publisher and a read-only guest. Every content or size
+change must participate, including writes through previously mapped pages.
+[Gray and Cheriton on leases](https://web.stanford.edu/class/cs240/readings/leases.pdf)
+explain why a lease needs control over writes. [RFC 8881 §10.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-10.2)
+also covers modifications outside the caching protocol. A macOS read lease
+on a disposable file returned EPERM on this host. The smoke process cannot
+enforce participation by arbitrary editors. Keep ordinary binds direct.
+
+- `project-cache-managed=/absolute/path` checks the kernel against the
+  generation Image lock before boot. OPEN sets private bits 31 and 30.
+  The publisher lends the host a private duplex socket on stdin. After
+  finishing a batch, send ASCII P and wait for P before reporting completion
+  to a reader. One blocking worker advances the shared export generation
+  before acknowledging. No watcher, polling, timestamp checks or MMIO
+  validation on hits. Shutdown interrupts the socket and joins the worker.
+- Linux 6.12.121 fs/fuse/inode.c fuse_alloc_inode zeroes the private
+  inode epoch. The first reader of a new generation takes the inode lock,
+  resamples the generation, refreshes attributes and calls
+  invalidate_inode_pages2 even on equal timestamps. Publish the sampled
+  epoch only on success. All descriptors for that inode share the result.
+  Reads overlapping a batch can see partial edits. No atomic snapshot,
+  directory transaction or guarantee of immediate visibility before ack.
+- Bad commands, lost transport and counter exhaustion retire the session
+  with generation zero. After detection, new opens and managed reads fail.
+  The host cannot retract bytes already returned or an in-flight read.
+  A silent writer that omits P is undetectable. Use only with the harness.
+
 ### Read-only project snapshots
 
 The optional smoke argument `project-snapshot=/absolute/path` keeps

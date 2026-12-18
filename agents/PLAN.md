@@ -158,6 +158,11 @@ removed the polling thread and nearly halved CPU cost versus the fence.
 Host mapped writes stayed stale even with per-read GETATTR. Limit cache
 experiments to immutable inputs or writers that participate in invalidation.
 Keep direct reads as the correctness control for arbitrary host writers.
+The [cooperative generation cache](BENCHMARKS.md#cooperative-generation-cache)
+passed ordered mapped writes with an explicit host publication barrier.
+Before adapting it to managed workspaces, enforce exclusive publication,
+stress concurrent fills and grant changes, and measure unrelated-file
+refills from export-wide invalidation.
 [Read-only APFS snapshots](BENCHMARKS.md#read-only-project-snapshots)
 verified stable inputs across launches with the stock guest and no
 watcher. [Rolling read-ahead](BENCHMARKS.md#snapshot-read-ahead)

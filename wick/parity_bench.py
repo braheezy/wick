@@ -99,6 +99,7 @@ class Bench:
     def __init__(self, mode, path, root, output):
         self.mode, self.path, self.root, self.output = mode, path, root, output
         self.external = mode == "kiri"
+        self.publisher = None
         self.snapshot = False
         self.cache_probe = False
         self.prime = False
@@ -109,6 +110,12 @@ class Bench:
         self.holder = self.prefix + "hold"
         self.rows = set()
         self.counter = 0
+
+    def publish(self):
+        if self.publisher is not None:
+            self.publisher.sendall(b"P")
+            if self.publisher.recv(1) != b"P":
+                raise RuntimeError("missing host publication acknowledgement")
 
     def emit(self, **fields):
         print(json.dumps(dict(mode=self.mode, **fields)), file=self.output, flush=True)
@@ -398,7 +405,7 @@ def race(probe, staging, program, image, policy, output, seed):
     host_mapped = policy.endswith("-mapped")
     policy = policy.removesuffix("-mapped")
     if policy not in ("direct", "auto", "generation", "delayed", "loss", "fence",
-                      "stalled", "demand", "demand-loss"):
+                      "stalled", "demand", "demand-loss", "managed"):
         raise ValueError("unknown race policy")
 
     def run(bench):
@@ -424,6 +431,7 @@ def race(probe, staging, program, image, policy, output, seed):
             reader = pool.submit(guest, "bind-race-mapped" if host_mapped else "bind-race")
             # The guest rejects a late start and checks its own sample count.
             time.sleep(.15)
+            publications = []
             for version in range(1, 201):
                 value = bytes([version])
                 if host_mapped:
@@ -435,9 +443,19 @@ def race(probe, staging, program, image, policy, output, seed):
                     for stream in streams:
                         if os.pwrite(stream.fileno(), value, 0) != 1:
                             raise RuntimeError("short host write")
+                if bench.publisher is not None:
+                    start = now()
+                    bench.publish()
+                    publications.append(now() - start)
                 marker.truncate(version)
                 time.sleep(.0007)
             raw = bytes.fromhex(reader.result().decode("ascii"))
+        if publications:
+            median_us = statistics.median(publications) / 1000
+            p95_us = sorted(publications)[math.ceil(.95 * len(publications)) - 1] / 1000
+            bench.emit(name="storage.bind.publish", policy=policy, status="ok",
+                       samples=len(publications), median_us=median_us, p95_us=p95_us)
+            print("publication us median", median_us, "p95", p95_us, flush=True)
         if len(raw) != 11:
             raise RuntimeError("invalid race report")
         seen, stale, old_splice, old_map, final, final_map, err = raw[:7]
@@ -1017,6 +1035,7 @@ def bind_read(bench):
         stream.seek(524287)
         stream.write(b"XY")
     os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    bench.publish()
     observed = run("dd if=/d/f bs=1 skip=524287 count=2 2>/dev/null | od -An -tx1")
     fresh = observed.split() == [b"58", b"59"]
     bench.emit(name="storage.bind.edit", status="ok" if fresh else "stale")
@@ -1028,6 +1047,7 @@ def bind_read(bench):
             stream.seek(524287)
             stream.write(b"AB")
         os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        bench.publish()
         start = now()
         read()
         refill_ns = now() - start
@@ -1048,6 +1068,7 @@ def bind_read(bench):
                    value=1024e9 / second_ns, unit="MiB/s")
         print("second file MiB/s", round(1024e9 / second_ns, 3), flush=True)
         second.replace(source)
+        bench.publish()
         replaced = run("head -c5 /d/f") == b"next\n"
         denied = run("if (echo x >>/d/f) 2>/dev/null; then echo wrote; else echo denied; fi")
         read_only = denied == b"denied\n" and source.stat().st_size == stamp.st_size
@@ -1064,6 +1085,21 @@ def check_cached_handles(bench):
     names = ("modified", "restored", "truncated", "renamed")
     for name in names:
         (bench.project / name).write_bytes(b"abcd")
+    loss_check = """
+            for j in $(seq 150); do
+                if test -e lost; then
+                    if byte <&3 > /tmp/old; then exit 1; fi
+                    test ! -s /tmp/old
+                    if cat modified > /tmp/new 2>/dev/null; then exit 1; fi
+                    test ! -s /tmp/new
+                    touch /tmp/denied
+                    sleep 60
+                    exit 0
+                fi
+                sleep .02
+            done
+            exit 1
+        """ if bench.publisher is not None else ""
     script = """
         cd /d
         exec 3<modified 4<restored 5<truncated 6<renamed
@@ -1080,6 +1116,7 @@ def check_cached_handles(bench):
                 } > /tmp/next
                 cat modified restored truncated renamed >> /tmp/next
                 mv /tmp/next /tmp/result
+                """ + loss_check + """
                 sleep 60
                 exit 0
             fi
@@ -1108,8 +1145,17 @@ def check_cached_handles(bench):
         swap = bench.project / "swap"
         swap.write_bytes(b"next")
         swap.replace(bench.project / "renamed")
+        bench.publish()
         (bench.project / "go").touch()
         data = receive("/tmp/result")
+        if bench.publisher is not None:
+            bench.publisher.shutdown(socket.SHUT_WR)
+            if bench.publisher.recv(1):
+                raise RuntimeError("unexpected publication in flight")
+            (bench.project / "lost").touch()
+            receive("/tmp/denied")
+            bench.emit(name="storage.bind.publisher_loss", status="ok")
+            print("publisher loss denied held and new reads", flush=True)
     parts = data.split(b".\n")
     if len(parts) != 5:
         raise RuntimeError(("unexpected probe output", data))
@@ -1195,7 +1241,10 @@ def check_generation(log, mode, race_probe):
     if match is None:
         raise RuntimeError("missing generation counters")
     epoch, lease = map(int, match.groups())
-    if lease == 0 or lease % 2 or epoch == 1 or (epoch == 0) != (mode in ("loss", "demand-loss")):
+    lost = mode in ("loss", "demand-loss") or (mode == "managed" and not race_probe)
+    if mode == "managed" and race_probe and epoch != 201:
+        raise RuntimeError(("unexpected publication count", epoch))
+    if lease == 0 or lease % 2 or epoch == 1 or (epoch == 0) != lost:
         raise RuntimeError(("unexpected watcher or grant state", epoch, lease))
     if mode in ("fence", "stalled"):
         polls = re.search(rb"polls=(\d+)", report)
@@ -1207,10 +1256,21 @@ def check_generation(log, mode, race_probe):
             raise RuntimeError("missing guest validation requests")
         if mode == "demand-loss" and int(count[1]) != 8:
             raise RuntimeError("watch failure did not disable the fast path")
-    if mode in ("generation", "fence", "demand") and not race_probe:
+    if mode in ("generation", "fence", "demand", "managed") and not race_probe:
         attrs = re.search(rb"visibility lookup=\d+ getattr=(\d+)", report)
         if attrs is None or int(attrs[1]) >= 4096:
             raise RuntimeError("generation fast path inactive")
+
+
+@contextmanager
+def publisher_pair(enabled):
+    if not enabled:
+        yield None, None
+        return
+    writer, host = socket.socketpair()
+    with writer, host:
+        writer.settimeout(3)
+        yield writer, host
 
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
@@ -1264,7 +1324,10 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 export = "project-cache-vector"
             args.extend([f"volumes={root}/disk", f"{export}={project}"])
         args.append(f"store={store}")
-        with subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT) as vm:
+        with publisher_pair(generation == "managed") as (writer, host), \
+                subprocess.Popen(args, stdin=host, stdout=log, stderr=subprocess.STDOUT) as vm:
+            if host is not None:
+                host.close()
             try:
                 for _ in range(300):
                     text = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
@@ -1279,6 +1342,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 bench = Bench(mode, path, root, stream)
                 bench.vm_pid = vm.pid
                 bench.log_fd = log.fileno()
+                bench.publisher = writer
                 bench.snapshot = snapshot
                 bench.cache_probe = cache_probe
                 bench.prime = prime

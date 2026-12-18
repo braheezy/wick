@@ -7,11 +7,12 @@ const c = std.c;
 const hvf = @import("hvf");
 const Word = std.atomic.Value(u64);
 
-pub const Mode = enum { normal, delayed, unbounded, loss, fence, stalled, demand, demand_loss };
+pub const Mode = enum { normal, delayed, unbounded, loss, fence, stalled, demand, demand_loss, managed };
 
 pub fn onDemand(mode: Mode) bool {
     return mode == .demand or mode == .demand_loss;
 }
+pub const managed: u32 = 1 << 30;
 pub const tracked: u32 = 1 << 31;
 const page_bytes = 16384;
 const address = 0x30000000;
@@ -44,6 +45,16 @@ requested: std.atomic.Value(bool) = .init(false),
 stopping: std.atomic.Value(bool) = .init(false),
 
 pub fn start(self: *Generation, io: std.Io, page: *align(page_bytes) Page, mode: Mode) !void {
+    if (mode == .managed) {
+        // The smoke harness lends stdin as a private duplex socket until join.
+        const yes: c_int = 1;
+        if (c.setsockopt(0, c.SOL.SOCKET, c.SO.NOSIGPIPE, &yes, @sizeOf(c_int)) != 0)
+            return error.ExpectedPublisherSocket;
+        page.* = .{};
+        self.* = .{ .page = page, .queue = -1, .mode = mode };
+        self.thread = try std.Thread.spawn(.{}, publish, .{self});
+        return;
+    }
     const queue = c.kqueue();
     if (queue < 0) return error.CacheWatch;
     errdefer if (c.close(queue) != 0) std.log.err("watch close failed", .{});
@@ -72,13 +83,43 @@ pub fn map(self: *Generation) !void {
 // Join after the FS worker has stopped registering watches.
 pub fn stop(self: *Generation) void {
     self.stopping.store(true, .release);
+    if (self.mode == .managed) {
+        // A publisher that already disconnected has retired the generation.
+        if (self.page.generation.load(.acquire) != 0 and c.shutdown(0, c.SHUT.RDWR) != 0)
+            std.log.warn("publisher shutdown failed", .{});
+    }
     if (self.thread) |thread| thread.join();
     self.thread = null;
-    if (c.close(self.queue) != 0) std.log.err("watch close failed", .{});
+    if (self.queue >= 0 and c.close(self.queue) != 0) std.log.err("watch close failed", .{});
     if (onDemand(self.mode)) std.log.info("project validation_requests={d}", .{self.requests});
     std.log.info("project generation={d} lease={d} polls={d}", .{
         self.page.generation.load(.acquire), self.page.lease.load(.acquire), self.page.completed_polls.load(.acquire),
     });
+}
+
+// A single trusted writer sends P after completing a batch. Only the
+// echoed P establishes completion. EOF or protocol loss poisons all reads.
+fn publish(self: *Generation) void {
+    defer if (!self.stopping.load(.acquire)) {
+        self.disable();
+        // A half-close lets the harness observe poison before testing reads.
+        if (c.shutdown(0, c.SHUT.WR) != 0) std.log.warn("publisher disconnected", .{});
+    };
+    while (!self.stopping.load(.acquire)) {
+        var command: [1]u8 = undefined;
+        if (c.read(0, &command, 1) != 1 or !self.commit(command[0])) return;
+        if (c.write(0, &command, 1) != 1) return;
+    }
+}
+
+fn commit(self: *Generation, command: u8) bool {
+    std.debug.assert(self.mode == .managed);
+    if (command != 'P') {
+        self.disable();
+        return false;
+    }
+    self.changed();
+    return self.page.generation.load(.acquire) != 0;
 }
 
 pub fn watch(self: *Generation, fd: c_int) bool {
@@ -91,7 +132,7 @@ pub fn watch(self: *Generation, fd: c_int) bool {
 }
 
 fn disable(self: *Generation) void {
-    // Zero is sticky. Already-open handles revert to GETATTR on every read.
+    // Zero is sticky. Managed reads fail, watcher probes revert to GETATTR.
     self.page.generation.store(0, .release);
 }
 
@@ -99,7 +140,7 @@ fn changed(self: *Generation) void {
     const word = &self.page.generation;
     const previous = word.load(.acquire);
     if (previous == 0) return;
-    // Exactly one consumer increments. A concurrent disable must win.
+    // Exactly one consumer increments. Wrap poisons the page. A concurrent disable wins.
     if (word.cmpxchgStrong(previous, previous +% 1, .acq_rel, .acquire)) |actual|
         std.debug.assert(actual == 0);
 }
@@ -170,7 +211,7 @@ fn listen(self: *Generation, io: std.Io) void {
         if (n != 0) {
             switch (self.mode) {
                 .normal, .fence => {},
-                .demand, .demand_loss => unreachable,
+                .demand, .demand_loss, .managed => unreachable,
                 .loss => return self.disable(),
                 .delayed, .unbounded, .stalled => {
                     std.Io.sleep(io, .fromMilliseconds(250), .awake) catch return self.disable();
@@ -280,4 +321,14 @@ test "demand loss is sticky and incomplete batches are rejected" {
     try t.expect(!validBatch(&events, 2));
     events[0].fflags = c.NOTE.REVOKE;
     try t.expect(!validBatch(&events, 1));
+}
+
+test "a malformed publication permanently disables managed reads" {
+    var page: Page align(page_bytes) = .{};
+    var state = Generation{ .page = &page, .queue = -1, .mode = .managed };
+    try std.testing.expect(state.commit('P'));
+    try std.testing.expectEqual(2, page.generation.load(.acquire));
+    try std.testing.expect(!state.commit('?'));
+    try std.testing.expect(!state.commit('P'));
+    try std.testing.expectEqual(0, page.generation.load(.acquire));
 }

@@ -6,6 +6,8 @@
 1063a\
 	struct fuse_file *ff = iocb->ki_filp->private_data;\
 \
+	if ((ff->open_flags \& WISP_MANAGED) && (!fc->auto_inval_data || !wisp_page))\
+		return -EIO;\
 	if (fc->auto_inval_data && wisp_page && (ff->open_flags \& WISP_TRACKED))\
 		return wisp_read(iocb, to);
 1799s/ff->open_flags \& FOPEN_DIRECT_IO/(ff->open_flags \& FOPEN_DIRECT_IO) || ff->fm->fc->auto_inval_data/
