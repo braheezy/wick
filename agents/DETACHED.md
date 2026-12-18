@@ -175,7 +175,9 @@ budgets. Accepted clients still have a 15-second read inactivity timeout.
 A successful start acknowledges dispatch. Inspect and wait report
 subsequent failures. State and logs live in memory until removal or teardown.
 
-Each sustained create gets a random 256-bit Docker ID. Wick accepts the
+Each sustained create gets a 256-bit Docker ID. Pooled IDs use 240 random
+bits and a 16-bit routing hint. The worker verifies the full identity before
+dispatch, including the random portion carried in exec IDs. Wick accepts the
 full ID, its 12-character prefix and the assigned name. Names shaped
 like either ID are reserved. The single outstanding console exchange
 reuses digits 1–9 after exit. Network queues use a separate 64-bit
@@ -450,7 +452,7 @@ offline policy check exercises null and zero in the service and exec child.
 
 ## Configurable service pool
 
-Select `slots=N` with a decimal count from 1 through 128 in the same argument
+Select `slots=N` with a decimal count from 1 through 1000 in the same argument
 position as `pair` below.
 The capacity is fixed for the lifetime of the VM. `pair` still selects two,
 and `serve` keeps the serial foreground and detached paths. All pool sizes
@@ -466,8 +468,10 @@ volume inventory. The session joins workers before releasing extra records
 and finally closing the listener. The vCPU owner only reads the fixed
 capacity and atomic control mailboxes while the lifecycle worker is active.
 [slots.zig](../wick/slots.zig) defines the bounds, console ID mapping
-and compile-time paths. The worker still checks records after an event.
-It publishes ready bits after writing commands. The vCPU claims those
+and compile-time paths. The kqueue worker tracks ready readers and touched
+slots in bitsets. Only touched slots publish commands after a request.
+Shutdown visits the whole pool. Creation, name and short-ID lookup, DNS,
+and inventory can still scan records. The vCPU claims those
 bits in 64-slot groups and drains ordered commands across backpressure.
 
 Guest PID 1 allocates records for the negotiated count at startup. It parks
@@ -481,16 +485,26 @@ service slot index. The staged archive and OverlayFS lower use the
 
 Wick v1 preserves the two-slot greetings `1 PAIR`, `1 PAGE` and `1 SYNC`
 followed by LF. Other capacities append a space and a canonical decimal
-count before LF, for example `1 PAIR 32`. Commands and acknowledgements
-still carry a single byte. Slots 1 through 9 use ASCII digits and slots
+count before LF, for example `1 PAIR 1000`. For pooled service frames in
+both directions, byte offset 1 selects a bank of 128 slots. The original
+space selects bank zero and ASCII `1` through `7` select the rest.
+Volume and session commands retain their space. Each bank repeats the
+same local IDs. Slots 1 through 9 use ASCII digits and slots
 10 through 32 use lowercase `a` through `w`. Slots 33 through 128 use raw bytes
 `0x80` through `0xdf` on the binary console. Uppercase `V` remains reserved
 for volume replies. Both endpoints reject IDs outside the negotiated pool.
-Paths use decimal numbers, including `/base32`. The last private address
-is 10.74.0.129.
+Staged exec filenames include the bank, local ID and serial in hex. The
+private subnet is 10.74.0.0/22 and slot 1000 uses 10.74.3.233. The veth
+MAC includes both variable address bytes.
 
-Use `-Dwick-parity=true` (two vCPUs and 8 GiB) for large pools. Capacity
-limits admission, without reserving RAM for application processes. Each
+Use `-Dwick-parity=true` (two vCPUs and 8 GiB) for large pools. The launcher
+checks for 128 MiB plus 1 MiB per slot in guest RAM and a host descriptor
+limit of at least 128 plus three per slot. Guest PID 1 raises its file limit
+when needed to cover 64 plus 16 descriptors per slot. These startup checks
+estimate overhead for shared-image sleepers. They do not reserve resources
+or account for arbitrary application memory and simultaneous attachments.
+The pool keeps at most 128 distinct image bases. A new digest returns
+HTTP 409 when all bases are pinned. Existing digests remain reusable. Each
 cached manifest uses a guest tmpfs lower capped at 72 MiB. With 32 distinct
 images those lowers alone could use 2.25 GiB.
 The [capacity check](BENCHMARKS.md#idle-service-capacity) uses one shared image.

@@ -601,7 +601,7 @@ fn imageSession(
     server.prepared.overlay = trial.overlay;
     server.volumes = volumes_enabled;
     var pool: @import("wick").Pool = undefined;
-    if (trial.slot_count) |count| try pool.init(std.heap.page_allocator, &server, count);
+    if (trial.slot_count) |count| try pool.admit(std.heap.page_allocator, &server, count, @import("options").ram_mib);
     defer if (trial.slot_count != null) pool.deinit(std.heap.page_allocator);
     server.lose_exit = lose_exit;
     trial.foreground = &server;
@@ -627,7 +627,7 @@ fn imageSession(
 const Trial = struct {
     serve: bool = false,
     overlay: bool = true,
-    slot_count: ?u8 = null,
+    slot_count: ?u16 = null,
     project: ?[:0]const u8 = null,
     snapshot: bool = false,
     advise: bool = false,

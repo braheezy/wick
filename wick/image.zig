@@ -348,7 +348,7 @@ pub const Store = struct {
         limits: launch.Limits,
         cwd: Str,
         service_name: Str,
-        slot_index: u8,
+        slot_index: u16,
         prepared: ?*Prepared,
     ) !void {
         const digest = try self.resolve(name);

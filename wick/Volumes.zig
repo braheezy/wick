@@ -39,7 +39,7 @@ const View = struct {
 
 names: [mounts.volumes_max]Name = undefined,
 count: usize = 0,
-slot_index: u8 = 0,
+slot_index: u16 = 0,
 op: enum { idle, scan, create, mount, remove, initialize, snapshot, apply } = .idle,
 fd: i32 = -1,
 pending: Name = .{},

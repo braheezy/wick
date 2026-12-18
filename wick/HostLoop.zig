@@ -8,6 +8,7 @@ const xev = @import("xev").Kqueue;
 const Server = @import("server.zig");
 const idle_ms = 15_000;
 const min_clients = 8;
+const Readers = std.StaticBitSet(Server.slots.max);
 
 loop: xev.Loop,
 cancel: Watch = .{},
@@ -15,6 +16,9 @@ guest: Watch = .{ .persistent = true },
 shutdown: Watch = .{},
 listener: Watch = .{},
 clients: []Client = &.{},
+ready: Readers = .empty,
+occupied: Readers = .empty,
+
 preparations: [@import("compose/wire.zig").parallel_max]Preparation = @splat(.{}),
 follow: Follow = .{},
 timer: xev.Completion = .{},
@@ -25,6 +29,8 @@ const Watch = struct {
     ready: bool = false,
     persistent: bool = false,
     bytes: usize = 0,
+    readers: ?*Readers = null,
+    index: usize = 0,
 
     fn arm(self: *Watch, loop: *xev.Loop, fd: i32, buffer: []u8) void {
         std.debug.assert(fd >= 0);
@@ -41,6 +47,7 @@ const Watch = struct {
         const self: *Watch = @ptrCast(@alignCast(ctx.?));
         self.bytes = result.read catch 0;
         self.ready = true;
+        if (self.readers) |bits| bits.set(self.index);
         return if (self.persistent) .rearm else .disarm;
     }
 };
@@ -107,6 +114,7 @@ const Follow = struct {
             std.debug.assert(target.refresh == .idle);
             ws.trace("dispatch");
             target.refresh = .pending;
+            server.pool.?.dirty.set(target.index);
             return true;
         }
         if (!self.event.ready) return false;
@@ -261,6 +269,10 @@ pub fn create(server: *Server, notify: i32) !*HostLoop {
     errdefer std.heap.page_allocator.free(clients);
     @memset(clients, .{});
     self.* = .{ .loop = try xev.Loop.init(.{}), .clients = clients };
+    for (clients, 0..) |*client, i| {
+        client.watch.readers = &self.ready;
+        client.watch.index = i;
+    }
     if (server.workspace) |ws| {
         if (ws.events[0] >= 0) self.follow.event.arm(&self.loop, ws.events[0], &self.follow.byte);
     }
@@ -292,7 +304,9 @@ fn deadlines(self: *HostLoop) !void {
     if (self.timer_armed) return;
     var delay: ?u64 = null;
     const now = self.loop.now();
-    for (self.clients) |*client| {
+    var readers = self.occupied.iterator(.{});
+    while (readers.next()) |i| {
+        const client = &self.clients[i];
         if (client.fd < 0 or client.deadline_ms == 0) continue;
         if (client.deadline_ms <= now) {
             // Wake the pending read with EOF. Keep its fd and storage until
@@ -313,19 +327,27 @@ fn deadlines(self: *HostLoop) !void {
 
 fn accept(self: *HostLoop, server: *Server) !void {
     self.listener.arm(&self.loop, server.listener, &.{});
-    const fd = server.acceptReady() catch |err| switch (err) {
-        error.WouldBlock => return,
-        else => return err,
-    };
-    for (self.clients) |*client| {
-        if (client.fd >= 0) continue;
+    // Drain the nonblocking listener before parsing requests. Bound each
+    // burst by the negotiated reader count so a flood cannot starve reads.
+    var free = self.occupied.iterator(.{ .kind = .unset });
+    for (0..self.clients.len) |_| {
+        const fd = server.acceptReady() catch |err| switch (err) {
+            error.WouldBlock => return,
+            else => return err,
+        };
+        const i = free.next() orelse self.clients.len;
+        if (i >= self.clients.len) {
+            Server.respond(fd, "503 Service Unavailable", "{}") catch {};
+            Server.close(fd);
+            return;
+        }
+        self.occupied.set(i);
+        const client = &self.clients[i];
+        std.debug.assert(client.fd < 0);
         client.fd = fd;
         client.count = 0;
         client.read(&self.loop);
-        return;
     }
-    Server.respond(fd, "503 Service Unavailable", "{}") catch {};
-    Server.close(fd);
 }
 
 // Return after one complete client action or one guest notification.
@@ -348,15 +370,20 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 return .client;
             }
             if (try self.follow.step(&self.loop, server)) return .client;
-            for (self.clients) |*client| {
-                if (!client.watch.ready) continue;
+            if (self.listener.ready) try self.accept(server);
+            if (self.ready.findFirstSet()) |i| {
+                self.ready.unset(i);
+                const client = &self.clients[i];
+                std.debug.assert(client.watch.ready);
                 const fd = client.fd;
+                server.pool.?.target = null;
                 try client.handle(&self.loop, server);
+                if (client.fd < 0) self.occupied.unset(i);
                 // Only this request can have made a new reservation. A prior
                 // worker may still be writing a different base.
-                for (server.pool.?.all()) |target| {
-                    const reservation = target.preparation orelse continue;
-                    if (reservation.fd != fd) continue;
+                const target = server.pool.?.target orelse return .client;
+                if (target.preparation) |reservation| {
+                    if (reservation.fd != fd) return .client;
                     const job = for (&self.preparations) |*candidate| {
                         if (candidate.thread == null and candidate.leader == null) break candidate;
                     } else unreachable;
@@ -365,11 +392,9 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                         Server.respond(fd, "503 Service Unavailable", "{}") catch {};
                         Server.close(fd);
                     };
-                    break;
                 }
                 return .client;
             }
-            if (self.listener.ready) try self.accept(server);
             try self.deadlines();
         }
         try self.loop.run(.once);
@@ -385,6 +410,7 @@ test "idle reader retires through EOF before its completion storage is reused" {
     var clients: [1]Client = .{.{}};
     var host = HostLoop{ .loop = try xev.Loop.init(.{}), .clients = &clients };
     const client = &host.clients[0];
+    host.occupied.set(0);
     client.fd = sockets[0];
     defer Server.close(client.fd);
     defer host.loop.deinit();
@@ -427,7 +453,7 @@ test "shutdown joins distinct writers and releases coalesced clients" {
             try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets));
             peers[i] = sockets[1];
             const digest: @import("image.zig").Digest = @splat(if (i % 2 == 0) 'a' else 'b');
-            target.base_index = pool.selectBase(digest);
+            target.base_index = try pool.selectBase(digest);
             target.preparation = .{ .fd = sockets[0], .digest = digest, .exclusive = false };
             try host.preparations[i].start(host, target, "");
         }

@@ -83,7 +83,7 @@ pub const Request = struct {
     fn validId(mode: Mode, byte: u8) bool {
         if (std.ascii.isDigit(byte)) return true;
         if (mode != .DET and mode != .PUB) return false;
-        _ = slots.decode(byte, slots.max) catch return false;
+        _ = slots.decode(byte, slots.bank_size) catch return false;
         return true;
     }
 
@@ -299,9 +299,9 @@ pub fn nextSerial(last: u8) u8 {
     return if (last == 255) 1 else last + 1;
 }
 
-pub fn execPath(run: u8, serial: u8) [9]u8 {
-    var path: [9]u8 = undefined;
-    _ = std.fmt.bufPrint(&path, "exec-{c}-{x:0>2}", .{ run, serial }) catch unreachable;
+pub fn execPath(run: u8, serial: u8, slot: u16) [12]u8 {
+    var path: [12]u8 = undefined;
+    _ = std.fmt.bufPrint(&path, "exec-{x:0>2}{x:0>2}-{x:0>2}", .{ slot / slots.bank_size, run, serial }) catch unreachable;
     return path;
 }
 
@@ -358,13 +358,13 @@ pub const PoolMode = enum {
         return 6 + tail.len;
     }
 
-    pub const Greeting = struct { mode: PoolMode, count: u8 };
+    pub const Greeting = struct { mode: PoolMode, count: u16 };
 
     pub fn decode(frame: []const u8) !?Greeting {
         if (frame.len < 6 or !std.mem.startsWith(u8, frame, "1 ")) return null;
         const mode = std.meta.stringToEnum(PoolMode, frame[2..6]) orelse return null;
         if (frame.len == 7 and frame[6] == '\n') return .{ .mode = mode, .count = slots.legacy };
-        if (frame.len < 9 or frame.len > 11) return error.BadGreeting;
+        if (frame.len < 9 or frame.len > 12) return error.BadGreeting;
         if (frame[6] != ' ' or frame[frame.len - 1] != '\n') return error.BadGreeting;
         return .{ .mode = mode, .count = try slots.capacity(frame[7 .. frame.len - 1]) };
     }

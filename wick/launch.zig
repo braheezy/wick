@@ -22,7 +22,7 @@ pub const Budget = struct {
     archive: usize,
 
     // Leave space for concurrent extraction, private roots and guest RAM.
-    pub fn forSession(ram_mib: usize, count: u8) Budget {
+    pub fn forSession(ram_mib: usize, count: u16) Budget {
         std.debug.assert(count > 0 and count <= @import("slots.zig").max);
         return forGuest(ram_mib >= 8192 and count <= 8);
     }

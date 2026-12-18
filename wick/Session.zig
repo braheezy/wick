@@ -170,11 +170,14 @@ fn waitDetached(self: *Session) !void {
                 server.stopping = true;
             } else try server.acceptRequest();
         }
-        var pending = try self.publishSlot(server);
+        var pending = false;
         if (server.pool) |pool| {
-            for (pool.extra) |*record| {
-                if (try self.publishSlot(record)) pending = true;
+            if (server.stopping) pool.dirty.setRangeValue(.{ .start = 0, .end = pool.all().len }, true);
+            var touched = pool.dirty.iterator(.{});
+            while (touched.next()) |i| {
+                if (try self.publishSlot(pool.records[i])) pending = true;
             }
+            pool.dirty = .empty;
             if (!self.volume_pending and server.volume_store.op != .idle) {
                 const len = try server.volume_store.command(&self.volume_command);
                 self.volume_pending = true;
@@ -185,7 +188,7 @@ fn waitDetached(self: *Session) !void {
                 self.pool_done.store(true, .release);
                 pending = true;
             }
-        }
+        } else pending = try self.publishSlot(server);
         if (pending) self.wake(self.context);
     }
 }
@@ -228,8 +231,10 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
             while (mask.* != 0) {
                 const i = group * 64 + @ctz(mask.*);
                 std.debug.assert(i < self.server.pool.?.all().len);
-                if (try self.commands[i].take(Server.slots.id(i), &self.signal_frame)) |bytes|
+                if (try self.commands[i].take(Server.slots.id(i), &self.signal_frame)) |bytes| {
+                    self.signal_frame[1] = Server.slots.bank(i);
                     return bytes;
+                }
                 mask.* &= mask.* - 1;
             }
         }
@@ -296,14 +301,16 @@ fn process(self: *Session) !usize {
                 if (mode == .PIPE) std.log.info("Wick streaming capacity={d}", .{stream_wire.capacity});
                 return mode.encode(&self.response, pool.all().len);
             }
-            const slot = try Server.slots.decode(line[4], pool.all().len);
+            const slot = try Server.slots.resolve(line[1], line[4], pool.all().len);
             server = pool.all()[slot];
+            line[1] = ' ';
             if (line[2] == 'B') {
                 const result = try server.detached.attach.exchange(server, &self.transfer);
                 const reply = if (result) |n|
                     try std.fmt.bufPrint(&self.response, "1 b {c} {d}\n", .{ server.number, n })
                 else
                     try std.fmt.bufPrint(&self.response, "1 b {c} -\n", .{server.number});
+                self.response[1] = Server.slots.bank(slot);
                 return reply.len;
             }
             if (line[2] == 's' and self.commands[slot].stats.load(.acquire) != 0)
@@ -315,6 +322,8 @@ fn process(self: *Session) !usize {
             }
         }
         const size = try Server.exchange(server, line, &self.response);
+        if (server.pool != null and size == 6 and std.mem.startsWith(u8, &self.response, "1 A "))
+            self.response[1] = Server.slots.bank(server.index);
         if (self.server.pool) |pool| {
             if (!self.volume_pending and self.server.stopping and !pool.running()) {
                 self.server.drainExec();
@@ -454,11 +463,11 @@ pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
                 if (self.connected) self.cpu_start = std.Io.Clock.cpu_process.now(self.io);
                 return 0;
             }
-            if (line.len < 7 or !std.mem.startsWith(u8, line, "1 ") or
+            if (line.len < 7 or line[0] != '1' or
                 line[3] != ' ' or line[5] != ' ') return error.BadGuestFrame;
             if (self.server.pool) |pool| {
-                _ = try Server.slots.decode(line[4], pool.all().len);
-            } else if (line[4] != self.number) return error.BadGuestFrame;
+                _ = try Server.slots.resolve(line[1], line[4], pool.all().len);
+            } else if (line[1] != ' ' or line[4] != self.number) return error.BadGuestFrame;
             switch (line[2]) {
                 'B' => {
                     if (!self.detached or !self.server.streams or self.count != 0) return error.BadGuestFrame;
@@ -1334,7 +1343,7 @@ test "ready words span the pool and skip retired commands under backpressure" {
         .detached = true,
         .notify = .{ 0, -1 },
     };
-    for ([_]usize{ 127, 64, 63, 62 }) |index| {
+    for ([_]usize{ 999, 128, 127, 64, 63, 62 }) |index| {
         const record = pool.records[index];
         record.state = .running;
         record.detached.grace = 0;
@@ -1342,8 +1351,9 @@ test "ready words span the pool and skip retired commands under backpressure" {
     }
     session.commands[62].retire();
     try t.expect(try session.pollControl(false) == null);
-    for ([_]usize{ 63, 64, 127 }) |index| {
+    for ([_]usize{ 63, 64, 127, 128, 999 }) |index| {
         var expected = "1 K ? 0\n".*;
+        expected[1] = Server.slots.bank(index);
         expected[4] = Server.slots.id(index);
         try t.expectEqualStrings(&expected, (try session.pollControl(true)).?);
     }

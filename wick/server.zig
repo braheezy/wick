@@ -27,7 +27,7 @@ pool: ?*Pool = null,
 streams: bool = false,
 guest_bytes: u64 = 0,
 guest_cpus: u32 = 1,
-index: u8 = 0,
+index: u16 = 0,
 start_pending: bool = false,
 refresh: enum { idle, pending, sent } = .idle,
 refresh_failures: u8 = 0,
@@ -286,6 +286,9 @@ fn assignId(self: *Server, next: u8) !void {
         const store = self.image_store orelse return error.MissingStore;
         var nonce: [32]u8 = undefined;
         try store.io.randomSecure(&nonce);
+        // A routing hint survives in both full Docker and exec IDs.
+        // Always verify the complete identity, including the random 240 bits.
+        if (self.pool != null) std.mem.writeInt(u16, nonce[30..32], self.index, .big);
         self.identity = std.fmt.bytesToHex(nonce, .lower);
     } else {
         const id = self.job_id orelse (next - '0');
@@ -342,6 +345,18 @@ pub fn primary(self: *Server) *Server {
 
 fn otherOwner(self: *Server, path: []const u8) ?*Server {
     const pool = self.pool orelse return null;
+    const exec = std.mem.startsWith(u8, path, "/exec/");
+    const prefix: []const u8 = if (exec) "/exec/" else "/containers/";
+    if (!std.mem.startsWith(u8, path, prefix)) return null;
+    const key = std.mem.sliceTo(path[prefix.len..], '/');
+    if (key.len == 64) {
+        const end: usize = if (exec) 48 else 64;
+        if (std.fmt.parseInt(u16, key[end - 4 .. end], 16)) |index| {
+            if (index < pool.all().len and pool.records[index].owns(path))
+                return pool.records[index];
+        } else |_| {}
+    }
+    // Preserve names, short IDs and fixtures without a routing hint.
     for (pool.all()[1..]) |record| {
         if (record.owns(path)) return record;
     }
@@ -403,8 +418,9 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         };
         count += 1;
     }
-    var buffer: [compose.snapshot_max]u8 = undefined;
-    var out = std.Io.Writer.fixed(&buffer);
+    const buffer = try std.heap.page_allocator.alloc(u8, compose.snapshot_max);
+    defer std.heap.page_allocator.free(buffer);
+    var out = std.Io.Writer.fixed(buffer);
     try std.json.Stringify.value(compose.Snapshot{
         .parallelism = @min(compose.parallel_max, self.pool.?.all().len),
         .capacity = @intCast(self.pool.?.all().len),
@@ -507,6 +523,10 @@ fn pullImage(self: *Server, fd: i32, path: []const u8) !void {
 }
 
 fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: bool) !void {
+    if (self.pool) |pool| {
+        pool.target = self;
+        pool.dirty.set(self.index);
+    }
     if (self.serving() and post and std.mem.eql(u8, request.path, "/wick/shutdown")) {
         if (request.body.len != 0) return error.BadRequest;
         self.stopping = true;
@@ -662,7 +682,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                         if (!pool.admits(named != null)) {
                             return respond(fd, "409 Conflict", "{\"message\":\"preparation busy\"}");
                         }
-                        self.base_index = pool.selectBase(digest);
+                        self.base_index = pool.selectBase(digest) catch
+                            return respond(fd, "409 Conflict", "{\"message\":\"all image bases pinned\"}");
                         if (!self.imageBase().matches(digest)) {
                             self.preparation = .{
                                 .fd = fd,
@@ -932,7 +953,7 @@ pub fn acceptRequest(self: *Server) !void {
 pub fn releaseClient(self: *Server, fd: i32) void {
     if (self.retains(fd)) return;
     if (self.pool) |pool| {
-        for (pool.extra) |*record| if (record.retains(fd)) return;
+        if (pool.target) |record| if (record.retains(fd)) return;
     }
     close(fd);
 }

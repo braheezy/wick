@@ -261,15 +261,15 @@ const flags_root = linux.MS.NODEV | linux.MS.NOSUID;
 // Set by PID 1 before cloning launchers. Children inherit the session bound.
 var base_count: u8 = 0;
 
-pub fn initBases(count: u8) !void {
+pub fn initBases(count: u16) !void {
     std.debug.assert(count > 0 and count <= slots.max);
     budget = .forSession(@import("diagnostics").ram_mib, count);
-    for (bases[0..count]) |path| {
+    base_count = @intCast(@min(count, slots.base_max));
+    for (bases[0..base_count]) |path| {
         if (linux.mkdirat(linux.AT.FDCWD, path.ptr, 0o700) != 0) return error.BaseDirectory;
         if (linux.mount("tmpfs", path.ptr, "tmpfs", flags_root, @intFromPtr(rootOptions("0700").ptr)) != 0)
             return error.BaseMount;
     }
-    base_count = count;
 }
 
 fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void {
@@ -418,7 +418,7 @@ pub const LaunchRecord = struct {
     }
 };
 
-pub fn run(io: Io, nat: bool, slot_index: u8, setup: ?i32, saved: ?*LaunchRecord, terminal: bool) !noreturn {
+pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord, terminal: bool) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
     if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
@@ -485,7 +485,7 @@ test "reject traversal and whiteouts targeting parent directories" {
 
 // Read only the original image settings. The exec child shares the live
 // tmpfs mount and must never extract layers or change its parent's root.
-pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import("protocol.zig").InlineExec, saved: *const LaunchRecord) !noreturn {
+pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import("protocol.zig").InlineExec, saved: *const LaunchRecord, slot: u16) !noreturn {
     const protocol = @import("protocol.zig");
     if (saved.len == 0 or saved.len > saved.bytes.len) return error.InvalidLength;
     const data = saved.bytes[0..saved.len];
@@ -493,7 +493,7 @@ pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import(
     const body = if (inline_exec.len == 0) blk: {
         const dir = try Io.Dir.cwd().openDir(io, "/image/src", .{});
         defer dir.close(io);
-        const path = protocol.execPath(run_id, serial);
+        const path = protocol.execPath(run_id, serial, slot);
         break :blk try dir.readFile(io, &path, &buf);
     } else "";
     if (body.len > protocol.exec_max) return error.ExecTooLarge;

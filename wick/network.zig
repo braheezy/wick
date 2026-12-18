@@ -37,13 +37,17 @@ pub fn configure(mode: Mode) !void {
 }
 
 pub fn configureLink(name: []const u8, ip: ?[4]u8) !void {
+    return configureSubnet(name, ip, .{ 255, 255, 255, 0 });
+}
+
+pub fn configureSubnet(name: []const u8, ip: ?[4]u8, mask: [4]u8) !void {
     const fd = try socket();
     defer close(fd);
     var req = interface(name);
     if (ip) |local| {
         @memcpy(std.mem.asBytes(&req.ifru.addr), std.mem.asBytes(&address(local, 0)));
         if (linux.ioctl(fd, linux.SIOCSIFADDR, @intFromPtr(&req)) != 0) return error.AssignAddress;
-        @memcpy(std.mem.asBytes(&req.ifru.netmask), std.mem.asBytes(&address(.{ 255, 255, 255, 0 }, 0)));
+        @memcpy(std.mem.asBytes(&req.ifru.netmask), std.mem.asBytes(&address(mask, 0)));
         if (linux.ioctl(fd, linux.SIOCSIFNETMASK, @intFromPtr(&req)) != 0) return error.Netmask;
     }
     if (linux.ioctl(fd, linux.SIOCGIFFLAGS, @intFromPtr(&req)) != 0) return error.NoLink;

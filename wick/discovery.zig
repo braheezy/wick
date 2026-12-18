@@ -1,10 +1,12 @@
 const std = @import("std");
 const Str = []const u8;
 
+pub const mask = [4]u8{ 255, 255, 252, 0 };
 pub const gateway = [4]u8{ 10, 74, 0, 1 };
 pub const addresses = blk: {
+    @setEvalBranchQuota(5000);
     var table: [@import("slots.zig").max][4]u8 = undefined;
-    for (&table, 0..) |*ip, i| ip.* = .{ 10, 74, 0, @intCast(i + 2) };
+    for (&table, 0..) |*ip, i| ip.* = .{ 10, 74, @intCast((i + 2) >> 8), @truncate(i + 2) };
     break :blk table;
 };
 

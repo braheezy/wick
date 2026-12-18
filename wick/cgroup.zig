@@ -41,7 +41,7 @@ fn set(path: [*:0]const u8, comptime fmt: []const u8, args: anytype) !void {
 
 // Open the membership file before chroot. Charge the workload after
 // staging so that tar buffers do not consume the application budget.
-pub fn prepare(limits: Limits, slot_index: u8, pooled: bool) !?i32 {
+pub fn prepare(limits: Limits, slot_index: u16, pooled: bool) !?i32 {
     const group = groups[slot_index];
     try limits.validate();
     if (!pooled and !limits.enabled()) return null;
@@ -64,7 +64,7 @@ pub fn join(fd: i32) !void {
     if (linux.write(fd, "0", 1) != 1) return error.CgroupJoin;
 }
 
-pub fn cleanup(slot_index: u8) !void {
+pub fn cleanup(slot_index: u16) !void {
     const group = groups[slot_index];
     const result = linux.unlinkat(linux.AT.FDCWD, group.ptr, linux.AT.REMOVEDIR);
     if (result != 0 and linux.errno(result) != .NOENT) return error.CgroupBusy;
@@ -73,7 +73,7 @@ pub fn cleanup(slot_index: u8) !void {
 // Linux 6.12.121 include/uapi/linux/sched.h, struct clone_args version 2.
 // Migration via cgroup.procs can exceed pids.max. Fork directly into the
 // service group so the kernel accounts the child before it starts.
-pub fn forkExec(slot_index: u8) !i32 {
+pub fn forkExec(slot_index: u16) !i32 {
     const group = groups[slot_index];
     const flags = linux.O{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
     const raw = linux.openat(linux.AT.FDCWD, group.ptr, flags, 0);
@@ -129,7 +129,7 @@ fn counter(path: [*:0]const u8, prefix: []const u8) !u64 {
     return error.CgroupCounter;
 }
 
-pub fn sample(index: u8, kind: enum { baseline, current }) !@import("protocol.zig").Sample {
+pub fn sample(index: u16, kind: enum { baseline, current }) !@import("protocol.zig").Sample {
     const usage = slots.paths(root ++ "/work", false, "/cpu.stat");
     const resident = slots.paths(root ++ "/work", false, "/memory.current");
     const tasks = slots.paths(root ++ "/work", false, "/pids.current");

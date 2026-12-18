@@ -132,6 +132,48 @@ measured **163.703 / 149.449**. Kiri was not rerun. The separate
 [four-slot overlap test](DETACHED.md#attached-runs-in-a-service-pool)
 checks that all four commands can make progress before any exits.
 
+### Thousand-container capacity
+
+Use the same [capacity harness](#idle-service-capacity) with
+`--capacity 1000 /absolute/output.jsonl`. This keeps a single 1,000-slot
+VM for the whole run. Stats requests are grouped in batches of up to
+128, with one verified row per running ID. Use `--capacity-burst 500 FILE`
+to issue a single Docker stats command at saturation. Both modes check
+overflow, replacement, stale ID rejection, and teardown. The harness
+also checks private files through staged exec in slots 128 apart.
+
+Apple Silicon M3 Pro, ReleaseSafe, two vCPUs, 8 GiB, streaming guest
+kernel, shared Alpine image and no container networking. CPU is a
+two-second observation of the VM process in units of one core. Exec times
+cover the two API calls to create and start `true` in the last slot.
+The separate exit inspection must succeed. Launch timings in JSONL cover
+dispatch and can precede application readiness.
+
+| Running | Physical footprint MiB | Idle CPU % | API exec median ms |
+| ---: | ---: | ---: | ---: |
+| 0 | 297.9 | 0.0453 | — |
+| 1 | 325.4 | 0.0589 | 0.877 |
+| 128 | 373.1 | 0.0426 | 1.405 |
+| 256 | 425.4 | 0.0213 | 1.725 |
+| 500 | 542.9 | 0.0166 | 0.960 |
+| 750 | 671.1 | 0.0241 | 1.970 |
+| 1000 | 813.9 | 0.0353 | 1.876 |
+
+The VM footprint grew by about 0.49 MiB per sleeper from 1 to 1,000.
+The empty VM already includes configured capacity. These measurements
+do not predict memory for distinct images or actively working containers.
+A repeat with the cross-bank private-file check reached 816.5 MiB, 0.064%
+idle CPU and 1.548 ms median API exec at 1,000. The separate 20-container
+parity benchmark measured 40.740 containers/s, compared with 41.195 in
+the previous run. These runs measure capacity and show no throughput gain.
+
+The Mac reported `kern.ipc.somaxconn=128`. Early all-at-once Docker stats
+runs lost connections at both 500 and 1,000 while the VM stayed responsive.
+Draining the nonblocking listener before dispatching ready clients allowed
+both a 500-container burst and a 1,000-container burst to complete without
+changing host socket settings. Each passed once on the final build. These
+checks cannot guarantee arbitrary bursts will fit the kernel backlog.
+
 ### Idle service capacity
 
 Use the [pair parity command](#reproduce) with

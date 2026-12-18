@@ -98,12 +98,14 @@ tails. BuildKit is unsupported and stock nginx cannot write its cache
 directory. The largest gaps were live bind reads and container density.
 [Stats sampling](BENCHMARKS.md#density-after-reducing-stats-latency)
 subsequently reduced the 20-container stats phase from 1,029 to 122–124 ms.
-The [capacity check](BENCHMARKS.md#idle-service-capacity) verified 128 idle
-Alpine services sharing one image. For 500 and 1,000 services, first widen
-the wire ID and network range, budget descriptors and memory, and measure
-host record scans. Keep resource admission separate from wire capacity.
-Exercise simultaneous starts, exits, log traffic and mixed images before
-raising the default.
+The [capacity check](BENCHMARKS.md#thousand-container-capacity) verified
+1,000 idle Alpine containers sharing one image with two vCPUs and 8 GiB.
+Wick checks guest memory and descriptor budgets at startup. Full-ID requests
+use a verified routing hint. Publication and reader dispatch visit touched
+records. Creation, name and prefix lookup still scan the pool. Measure these
+paths under churn, mixed images, concurrent starts, exits and log traffic
+before increasing the default. Evaluate active resource usage separately
+from idle capacity.
 The [Lua probe](BENCHMARKS.md#developer-workloads-after-snapshot-discovery)
 measured 23 ms per verified save and rebuild with a running tmpfs
 replica, but 659 ms to install and build on first use. Profile initial

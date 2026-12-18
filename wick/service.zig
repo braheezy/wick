@@ -13,7 +13,7 @@ const ExecChild = @import("ExecChild.zig");
 
 fd: i32,
 id: u8,
-slot_index: u8,
+slot_index: u16,
 pid: i32,
 target: i32,
 saved: *@import("rootfs.zig").LaunchRecord,
@@ -35,7 +35,7 @@ stop_at: std.Io.Timestamp = .zero,
 killed: bool = false,
 
 pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
-    var live = try Live.start(fd, id, connected, null, .none);
+    var live = try Live.start(fd, id, connected, null, .none, 0);
     defer live.deinit();
     while (true) {
         const timeout_ms = try live.prepare();
@@ -72,7 +72,7 @@ const Live = struct {
         if (linux.sendto(live.ready, if (live.published) "P" else "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
     }
 
-    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode) !Live {
+    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16) !Live {
         // The final writer closes on execve or startup failure. Do not join
         // the child's mount namespace while it is still assembling the root.
         const saved = try @import("rootfs.zig").LaunchRecord.create();
@@ -82,7 +82,7 @@ const Live = struct {
             if (linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &ready) != 0) return error.SocketPair;
         } else if (linux.pipe2(&ready, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
         errdefer close(ready[0]);
-        const slot_index = if (pool) |p| try limits.decode(id, p.slots.len) else 0;
+
         var channel = Channel{ .mode = stream_mode };
         errdefer channel.deinit(false);
         var child = blk: {
@@ -213,14 +213,14 @@ const Live = struct {
             try self.reportSample();
         if (self.channel.mode != .none) {
             const pool = self.pool.?;
-            try self.channel.inputStep(pool, self.id, polls[9].revents != 0);
-            try self.channel.retry(pool, self.id);
+            try self.channel.inputStep(pool, self.slot_index, polls[9].revents != 0);
+            try self.channel.retry(pool, self.slot_index);
         }
         for (polls[1..3], "OE") |*pipe, kind| {
             if (pipe.revents == 0 or self.channel.blocked) continue;
             if (self.channel.mode == .none) {
                 try self.drain(pipe, kind, null);
-            } else try self.channel.drain(self.pool.?, self.id, pipe, kind);
+            } else try self.channel.drain(self.pool.?, self.slot_index, pipe, kind);
         }
         if (self.execution) |*execution| {
             for (polls[5..7], "oe") |*pipe, kind| {
@@ -373,7 +373,7 @@ fn report(self: *Service, code: u8) !void {
 }
 
 fn send(self: *Service, line: []const u8) !void {
-    if (self.pool) |pool| return pool.send(self.id, line);
+    if (self.pool) |pool| return pool.send(self.id, self.slot_index, line);
     if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
     // One exec and one stop may cross the acknowledgement.
     for (0..3) |_| {
@@ -474,25 +474,29 @@ const Pool = struct {
         return false;
     }
 
-    fn receive(self: *Pool, awaiting: ?u8) !bool {
+    fn receive(self: *Pool, awaiting: ?u8, expected_bank: u8) !bool {
         var buf: [32]u8 = undefined;
         const n = linux.read(self.fd, &buf, buf.len);
         if (n < 6 or n > buf.len or buf[n - 1] != '\n') return error.BadServiceCommand;
         const line = buf[0..n];
+        const tag = line[1];
+        if (tag != ' ' and (line[2] == 'V' or std.mem.eql(u8, line[2..], "STOP\n")))
+            return error.BadServiceCommand;
+        line[1] = ' ';
         if (std.mem.eql(u8, line, "1 STOP\n")) {
             if (self.occupied()) return error.EarlyStop;
             self.done = true;
             return true;
         }
         if (n >= 8 and std.mem.startsWith(u8, line, "1 b ")) {
-            if (!self.transferring or awaiting != line[4] or line[5] != ' ') return error.BadAck;
+            if (!self.transferring or expected_bank != tag or awaiting != line[4] or line[5] != ' ') return error.BadAck;
             const text = line[6 .. n - 1];
             self.result = if (std.mem.eql(u8, text, "-")) null else try stream.length(text);
             return true;
         }
         if (n == 6 and std.mem.startsWith(u8, line, "1 A ")) {
             if (self.transferring) return error.BadAck;
-            if (awaiting == null or awaiting.? != line[4]) return error.BadAck;
+            if (expected_bank != tag or awaiting == null or awaiting.? != line[4]) return error.BadAck;
             return true;
         }
         self.received_work = true;
@@ -517,38 +521,43 @@ const Pool = struct {
             }
             const request = try protocol.Request.decode(buf[0..25]);
             if (request.mode != .DET and !(self.network and request.mode == .PUB)) return error.BadServiceCommand;
-            const slot = &self.slots[try limits.decode(request.id, self.slots.len)];
+            const index = try limits.resolve(tag, request.id, self.slots.len);
+            const slot = &self.slots[index];
             if (slot.* != null) return error.DuplicateStart;
             if (!self.seeded) {
                 try agent.seedClock(request.unix_ns.?);
                 self.seeded = true;
             }
-            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode);
+            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index);
             self.active.set(slot.*.?.service.slot_index);
             return false;
         }
-        const slot = &self.slots[try limits.decode(line[4], self.slots.len)];
+        const slot = &self.slots[try limits.resolve(tag, line[4], self.slots.len)];
         if (slot.*) |*live| {
             try self.activate(live.service.slot_index);
             try live.service.command(line);
-        } else if (awaiting != line[4]) return error.UnknownService;
+        } else if (expected_bank != tag or awaiting != line[4]) return error.UnknownService;
         return false;
     }
 
-    pub fn transfer(self: *Pool, id: u8, kind: u8, size: usize) !?usize {
+    pub fn transfer(self: *Pool, index: u16, kind: u8, size: usize) !?usize {
         std.debug.assert(!self.transferring and self.pages != null);
         self.transferring = true;
         defer self.transferring = false;
         var frame: [32]u8 = undefined;
-        try self.send(id, try std.fmt.bufPrint(&frame, "1 B {c} {c}{d}\n", .{ id, kind, size }));
+        const id = limits.id(index);
+        try self.send(id, index, try std.fmt.bufPrint(&frame, "1 B {c} {c}{d}\n", .{ id, kind, size }));
         return self.result;
     }
 
-    fn send(self: *Pool, id: u8, line: []const u8) !void {
-        if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
+    fn send(self: *Pool, id: u8, index: usize, line: []const u8) !void {
+        var frame: [32]u8 = undefined;
+        @memcpy(frame[0..line.len], line);
+        frame[1] = limits.bank(index);
+        if (linux.write(self.fd, &frame, line.len) != line.len) return error.Disconnected;
         // Each slot admits at most one start, one exec, one refresh, one stats request, one resize, one WINCH and one stop before ACK.
         // One shared volume mutation may also cross the acknowledgement.
-        for (0..7 * self.slots.len + 2) |_| if (try self.receive(id)) return;
+        for (0..7 * self.slots.len + 2) |_| if (try self.receive(id, frame[1])) return;
         return error.MissingAck;
     }
 
@@ -576,7 +585,7 @@ const Pool = struct {
             else
                 "1 V !\n";
             self.mutation_len = 0;
-            try self.send('V', reply);
+            try self.send('V', 0, reply);
             return self.done;
         }
         const width = @typeInfo(@FieldType(Live, "polls")).array.len;
@@ -613,7 +622,7 @@ const Pool = struct {
         if (count > polls.len) return error.ServicePoll;
         for (polls[3..], sources[0 .. used - 3]) |event, item| item.revents = event.revents;
         if (polls[2].revents != 0) try self.wakeIdle();
-        if (polls[0].revents != 0 and try self.receive(null)) return true;
+        if (polls[0].revents != 0 and try self.receive(null, ' ')) return true;
         if (polls[1].revents != 0) {
             var names: [limits.max][]const u8 = @splat("");
             for (self.slots, 0..) |*slot, i| {
@@ -647,7 +656,7 @@ const Pool = struct {
                 if (linux.syncfs(disk.handle) != 0) return error.CheckpointSync;
             }
             var buf: [32]u8 = undefined;
-            try self.send(id, try std.fmt.bufPrint(&buf, "1 X {c} {d}{s}\n", .{ id, code, suffix }));
+            try self.send(id, i, try std.fmt.bufPrint(&buf, "1 X {c} {d}{s}\n", .{ id, code, suffix }));
         }
         return false;
     }
@@ -660,6 +669,16 @@ pub fn servePool(
     greeting: protocol.PoolMode.Greeting,
 ) !void {
     const allocator = std.heap.page_allocator;
+    // Linux 6.12.121 include/uapi/asm-generic/resource.h. Reserve room
+    // for setup, streams, pidfds, exec and refresh before admitting work.
+    var files: linux.rlimit = undefined;
+    if (linux.getrlimit(.NOFILE, &files) != 0) return error.DescriptorBudget;
+    const required = 64 + @as(usize, greeting.count) * 16;
+    if (files.cur < required) {
+        files.cur = required;
+        files.max = @max(files.max, required);
+        if (linux.setrlimit(.NOFILE, &files) != 0) return error.DescriptorBudget;
+    }
     const records = try allocator.alloc(?Live, greeting.count);
     defer allocator.free(records);
     @memset(records, null);

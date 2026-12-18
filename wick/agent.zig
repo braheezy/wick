@@ -403,7 +403,7 @@ pub fn spawnSlot(
     cache: bool,
     arg: ?[*:0]const u8,
     input: ?i32,
-    slot_index: u8,
+    slot_index: u16,
     setup: ?[2]i32,
     saved: ?*@import("rootfs.zig").LaunchRecord,
     terminal: bool,

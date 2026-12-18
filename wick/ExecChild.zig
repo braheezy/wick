@@ -18,7 +18,7 @@ pub fn spawn(
     run_id: u8,
     serial: u8,
     inline_exec: *const @import("protocol.zig").InlineExec,
-    slot_index: u8,
+    slot_index: u16,
     saved: *const @import("rootfs.zig").LaunchRecord,
 ) !ExecChild {
     var out: [2]i32 = undefined;
@@ -73,7 +73,7 @@ fn enter(
     run_id: u8,
     serial: u8,
     inline_exec: *const @import("protocol.zig").InlineExec,
-    slot_index: u8,
+    slot_index: u16,
     saved: *const @import("rootfs.zig").LaunchRecord,
 ) !u8 {
     const flags = linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWNET |
@@ -82,7 +82,7 @@ fn enter(
     const pid = try @import("cgroup.zig").forkExec(slot_index);
     if (pid == 0) {
         const io = std.Io.Threaded.global_single_threaded.io();
-        try @import("rootfs.zig").execExisting(io, run_id, serial, inline_exec, saved);
+        try @import("rootfs.zig").execExisting(io, run_id, serial, inline_exec, saved, slot_index);
     }
     var status: i32 = 0;
     if (linux.wait4(pid, &status, 0, null) != @as(usize, @intCast(pid))) return error.WaitFailed;

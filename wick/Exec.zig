@@ -48,7 +48,7 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     errdefer self.finish(server, 125);
     self.inline_exec = protocol.InlineExec.pack(parsed.value);
     if (self.inline_exec.len == 0) {
-        const path = protocol.execPath(server.number, self.serial);
+        const path = protocol.execPath(server.number, self.serial, server.index);
         const file = try server.image_stage.?.createFile(io, &path, .{
             .exclusive = true,
             .permissions = .fromMode(0o600),
@@ -156,7 +156,7 @@ pub fn frame(self: *Exec, server: *Server, kind: u8, data: []const u8) !void {
 pub fn finish(self: *Exec, server: *Server, code: u8) void {
     if (self.state == .empty) return;
     if (self.staged) {
-        const path = protocol.execPath(server.number, self.serial);
+        const path = protocol.execPath(server.number, self.serial, server.index);
         server.image_stage.?.deleteFile(server.image_store.?.io, &path) catch |err| {
             std.log.warn("exec staging cleanup failed: {s}", .{@errorName(err)});
         };
@@ -219,7 +219,7 @@ test "reject unsupported exec options and invalid arguments before staging" {
     cfg = valid;
     cfg.WorkingDir = "relative";
     try std.testing.expectError(error.InvalidDirectory, cfg.validate());
-    try std.testing.expectEqualStrings("exec-3-ff", &protocol.execPath('3', 255));
+    try std.testing.expectEqualStrings("exec-0033-ff", &protocol.execPath('3', 255, 0));
 }
 
 test "exec inspection expires exactly when the circular history slot is reused" {

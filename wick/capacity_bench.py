@@ -57,7 +57,7 @@ def observe(bench, ids, launch_ms):
           round(idle, 4), "API exec ms", median, flush=True)
 
 
-def run(bench, count):
+def run(bench, count, burst=False):
     bench.cli("pull", "-q", "alpine", timeout=300)
     ids = []
 
@@ -72,18 +72,32 @@ def run(bench, count):
 
     try:
         observe(bench, ids, 0)
-        for step in sorted({1, 10, 32, 64, 100, count}):
+        for step in sorted({1, 10, 32, 64, 100, 128, 256, 500, 750, count}):
             if step > count:
                 continue
             start = time.monotonic_ns()
             while len(ids) < step:
                 launch()
             observe(bench, ids, (time.monotonic_ns() - start) / 1e6)
-        stats = bench.cli("stats", "--no-stream", "--format", "{{json .}}", *ids)
-        rows = [json.loads(row) for row in stats.splitlines()]
+        # Slots in different banks share a local ID. Exercise staged exec
+        # through the Docker CLI and verify that their private roots differ.
+        if count > 128:
+            marker = "/tmp/wick-bank-test"
+            bench.cli("exec", ids[-1], "sh", "-ec", "echo last >" + marker)
+            bench.cli("exec", ids[-129], "sh", "-ec", "test ! -e " + marker)
+            if bench.cli("exec", ids[-1], "cat", marker) != b"last\n":
+                raise RuntimeError("cross-bank exec mismatch")
+        # Measure population independently of the CLI's connection fan-out.
+        width = count if burst else min(count, 128)
+        rows = []
+        for offset in range(0, count, width):
+            batch = ids[offset:offset + width]
+            stats = bench.cli("stats", "--no-stream", "--format", "{{json .}}", *batch)
+            rows.extend(json.loads(row) for row in stats.splitlines())
         if (len(rows) != count or {r["ID"] for r in rows} != {key[:12] for key in ids}
                 or any(int(r["PIDs"]) < 1 for r in rows)):
             raise RuntimeError(("incomplete service counters", len(rows)))
+        bench.emit(name="capacity.stats", status="ok", containers=count, batch_size=width)
         try:
             launch()
         except RuntimeError as exc:

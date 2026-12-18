@@ -130,7 +130,7 @@ fn words(pages: *ring.Region) *volatile [wire.capacity / 8]u64 {
     return @ptrCast(@alignCast(pages));
 }
 
-pub fn inputStep(self: *Channel, pool: anytype, id: u8, writable: bool) !void {
+pub fn inputStep(self: *Channel, pool: anytype, id: u16, writable: bool) !void {
     const buffer = self.buffer orelse return;
     if (self.pos == self.end) {
         if (delay(self.last_read, backoff(self.read_misses)) > 0) return;
@@ -163,7 +163,7 @@ pub fn inputStep(self: *Channel, pool: anytype, id: u8, writable: bool) !void {
     if (self.pos == self.end and self.input_eof) self.eof();
 }
 
-pub fn retry(self: *Channel, pool: anytype, id: u8) !void {
+pub fn retry(self: *Channel, pool: anytype, id: u16) !void {
     if (!self.blocked or delay(self.last_write, backoff(self.write_misses)) > 0) return;
     self.blocked = (try pool.transfer(id, 'P', 0)) == null;
     if (self.blocked) {
@@ -199,7 +199,7 @@ fn collect(fd: i32, batch: bool) !usize {
     return used;
 }
 
-pub fn drain(self: *Channel, pool: anytype, id: u8, pipe: *linux.pollfd, kind: u8) !void {
+pub fn drain(self: *Channel, pool: anytype, id: u16, pipe: *linux.pollfd, kind: u8) !void {
     const n = collect(pipe.fd, self.mode == .output and kind == 'O') catch |err| switch (err) {
         error.WouldBlock => return,
         error.Hangup => if (self.mode.terminal()) @as(usize, 0) else return err,

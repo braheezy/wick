@@ -57,7 +57,7 @@ pub const Container = struct {
 
 pub const Snapshot = struct {
     parallelism: u8 = 1,
-    capacity: u8 = @import("../slots.zig").legacy,
+    capacity: u16 = @import("../slots.zig").legacy,
     containers: []const Container,
     images: []const Image,
     volumes: bool,
