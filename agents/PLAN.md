@@ -158,8 +158,10 @@ The experimental guest rejects buffered mmap. [Demand validation](BENCHMARKS.md#
 removed the polling thread and nearly halved CPU cost versus the fence.
 Host mapped writes stayed stale even with per-read GETATTR. The [balanced policy](BENCHMARKS.md#balanced-read-only-binds) now runs by
 default for serial read-only projects with the paired generation kernel.
-Warm throughput approached Kiri. Reduce sustained refill cost and measure
-concurrent writers and readers before extending it to more configurations.
+Warm throughput approached Kiri. [Staggered expiry](BENCHMARKS.md#read-only-refill-latency)
+reduced the longest stalls but lowered sustained throughput. Keep whole-inode
+expiry. Prioritize reducing the bytes transferred on unchanged refills and
+measure concurrent writers and readers before extending the policy.
 Preserve the expiry for silent mapped edits.
 Keep direct reads as the correctness control for arbitrary host writers.
 The [cooperative generation cache](BENCHMARKS.md#cooperative-generation-cache)

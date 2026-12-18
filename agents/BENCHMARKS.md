@@ -1678,6 +1678,52 @@ python3 -B wick/parity_bench.py kiri-balanced "$HOME/.kiri/run/docker.sock" "$wo
 kiri engine stop
 ```
 
+### Read-only refill latency
+
+Use the balanced command above. After the unchanged 80 GiB sustained
+loop the harness times 60 more one-GiB reads in separate containers.
+Each duration includes Docker CLI startup, launch and teardown. The
+aggregate rate divides 60 GiB by the sum of those durations. Each row
+uses a fresh Wick VM on the same host with 2 vCPUs and 8 GiB. Throughput
+is MiB/s. The final three columns are milliseconds across 60 launches.
+
+| Expiry | Warm (5) | Sustained | Aggregate | Median | p95 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whole inode | 18257 | 23020 | 13867 | 57.1 | 243.9 | 258.0 |
+| Whole inode | 15474 | 21485 | 13988 | 57.2 | 182.0 | 253.6 |
+| Whole inode, final control | 18418 | 22420 | 13187 | 59.6 | 252.0 | 270.3 |
+| Eight regions | 11857 | 20536 | 14109 | 65.7 | 105.3 | 117.5 |
+| Eight regions | 13538 | 18940 | 12704 | 63.8 | 145.8 | 162.9 |
+| Four regions | 9705 | 20482 | 14083 | 58.4 | 119.3 | 138.1 |
+| Four regions | 11944 | 21169 | 14006 | 58.0 | 157.7 | 177.5 |
+| Two regions | 15860 | 20300 | 12612 | 61.0 | 183.1 | 219.0 |
+| Two regions | 15811 | 21317 | 14134 | 57.8 | 163.3 | 172.9 |
+| Two regions | 15878 | 21402 | 14083 | 56.9 | 169.4 | 185.2 |
+
+The trials split the first GiB evenly with the final range covering the
+rest of the file. Each region expired one second after refresh. Initial
+deadlines started at one second and decreased by 62.5 ms per region
+for eight and four regions, or 125 ms for two. A generation change still
+invalidated the whole inode. The variable was timing of silent-write
+revalidation. More regions moved stalls into the short warm sample.
+The long loop and 60 launches show how often a user pays for refills.
+
+Keep whole-inode expiry. Two regions cut the worst observed launch from
+270 to 219 ms, but 24 of 180 launches took over 150 ms versus 16 of 180
+for the control. Averaging the three runs per policy, sustained throughput
+fell from 22,308 to 21,006 MiB/s and repeated launch throughput stayed
+near 13,600 MiB/s. The final whole-inode control still reached 22,420 MiB/s
+sustained. The host served about 12 GiB across each full control run and
+12–12.5 GiB with two regions. Splitting expiry spread the cost across
+launches without reducing the amount of data fetched.
+
+The extended balanced fixture also primes two 3 MiB reads on a sparse
+file, crossing 512 MiB and starting at 1074 MiB. Host stores on already
+dirty mappings change bytes on both sides of the boundary and in the
+distant range. All three two-region runs and the final control saw all
+three new bytes after 1.1 seconds. The immediate single-MiB mapped
+check remained stale. Keep this case when changing expiry or refill.
+
 ### Cooperative generation cache
 
 Apple Silicon, ReleaseSafe, 2 vCPUs, 8 GiB, paired generation kernel.

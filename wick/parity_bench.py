@@ -1040,6 +1040,7 @@ def bind_read(bench):
         bench.emit(name="storage.bind.sustained", status="ok", ns=ns,
                    value=81920e9 / ns, unit="MiB/s")
         print("80 GiB sustained MiB/s", round(81920e9 / ns, 3), flush=True)
+        measure_refills(bench, read)
     if bench.snapshot:
         if run("test ! -e /d/added; head -c5 /d/f; echo") != b"first\n":
             raise RuntimeError("mapped edit leaked into snapshot")
@@ -1105,10 +1106,75 @@ def bind_read(bench):
     return check_bind_visibility(bench, run) and fresh
 
 
+def measure_refills(bench, read):
+    """Include launch and teardown. Keep this separate from the single-container soak."""
+    times = []
+    for _ in range(60):
+        start = now()
+        read()
+        times.append((now() - start) / 1e6)
+    median = statistics.median(times)
+    p95 = sorted(times)[math.ceil(.95 * len(times)) - 1]
+    rate = 1024 * 1000 / statistics.mean(times)
+    bench.emit(name="storage.bind.passes", status="ok", unit="ms", samples=times,
+               median=median, p95=p95, maximum=max(times), mib_per_s=rate)
+    print("pass median/p95/max ms", round(median, 2), round(p95, 2), round(max(times), 2),
+          "aggregate MiB/s", round(rate), flush=True)
+
+
 def receive_probe(bench, path):
     return bench.cli("exec", bench.holder, "sh", "-ec",
                      f"for i in $(seq 200); do if test -e {path}; then cat {path}; "
                      "exit 0; fi; sleep .02; done; exit 1")
+
+
+def check_region_expiry(bench):
+    """Read across the 512 MiB boundary and beyond the last region boundary."""
+    import mmap
+    source = bench.project / "regions"
+    mib = 1024 * 1024
+    offsets = (510 * mib, 513 * mib - 1, 1074 * mib)
+    script = """
+        cd /d
+        sample() {
+            dd if=regions bs=3M skip=170 count=1 of=/tmp/blob 2>/dev/null
+            test "$(wc -c </tmp/blob)" = 3145728
+            head -c1 /tmp/blob
+            tail -c1 /tmp/blob
+            dd if=regions bs=3M skip=358 count=1 of=/tmp/blob 2>/dev/null
+            test "$(wc -c </tmp/blob)" = 3145728
+            head -c1 /tmp/blob
+        }
+        sample >/tmp/first
+        mv /tmp/first /tmp/ready
+        for i in $(seq 150); do
+            if test -e regions-go; then
+                sleep 1.1
+                sample >/tmp/next
+                mv /tmp/next /tmp/result
+                sleep 60
+                exit 0
+            fi
+            sleep .02
+        done
+        exit 1
+    """
+    with source.open("w+b") as stream:
+        stream.truncate(1077 * mib)
+        with mmap.mmap(stream.fileno(), 0) as view:
+            for offset in offsets:
+                view[offset] = ord("A")
+            with bench.service(bench.holder, "--network", "none", "-v", f"{bench.project}:/d:ro",
+                               "alpine", "sh", "-ec", script):
+                if receive_probe(bench, "/tmp/ready") != b"AAA":
+                    raise RuntimeError("region priming failed")
+                for offset in offsets:
+                    view[offset] = ord("B")
+                (bench.project / "regions-go").touch()
+                result = receive_probe(bench, "/tmp/result")
+    bench.emit(name="storage.bind.regions", status="ok" if result == b"BBB" else "stale")
+    print("region expiry", result, flush=True)
+    return result == b"BBB"
 
 
 def check_bulk(bench, mapped, allow_delay=False):
@@ -1344,7 +1410,7 @@ def check_generation(log, mode, race_probe):
     if mode == "balanced" and not race_probe:
         data = re.search(rb"project cache .*read_bytes=(\d+)", report)
         if data is None or int(data[1]) >= 48 * 1024**3:
-            raise RuntimeError("expected cache hits across the 80 GiB soak")
+            raise RuntimeError("expected cache hits across the sustained and repeated reads")
     if mode in ("generation", "fence", "demand", "managed") and not race_probe:
         attrs = re.search(rb"visibility lookup=\d+ getattr=(\d+)", report)
         if attrs is None or int(attrs[1]) >= 4096:
@@ -1450,6 +1516,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                     if generation in ("balanced", "balanced-loss"):
                         result = check_bulk(bench, False) and result
                         result = check_bulk(bench, True, allow_delay=bench.soak) and result
+                        if bench.soak:
+                            result = check_region_expiry(bench) and result
                 for ref in store.glob("ref-*"):
                     print(ref.name, ref.read_text().strip(), flush=True)
                 vm.terminate()
