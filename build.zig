@@ -908,33 +908,38 @@ fn addKernel(b: *std.Build) void {
     for (std.enums.values(Kernel)) |kind| addKernelTarget(b, context, rebuild, kind);
 }
 
-const Kernel = enum { stock, ctime, generation };
+const Kernel = enum { stock, stream, ctime, generation };
 
 fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Kernel) void {
     const name = switch (kind) {
         .stock => "kernel",
+        .stream => "kernel-stream",
         .ctime => "kernel-ctime",
         .generation => "kernel-generation",
     };
     const step = b.step(name, switch (kind) {
         .stock => "Build and verify the pinned ARM64 Linux Image with BuildKit",
+        .stream => "Build the pinned ARM64 Linux Image with UIO for Wick streams",
         .ctime => "Build the experimental change-time invalidation kernel",
         .generation => "Build the shared generation probe kernel",
     });
     const inputs = b.addWriteFiles();
-    if (kind != .stock) _ = inputs.addCopyFile(b.path("guest/kernel/ctime.sed"), "ctime.sed");
+    if (kind == .ctime or kind == .generation) _ = inputs.addCopyFile(b.path("guest/kernel/ctime.sed"), "ctime.sed");
     if (kind == .generation) {
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.h"), "generation.h");
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.sed"), "generation.sed");
     }
     for ([_][]const u8{ "Dockerfile", "packages.sha256", "wisp.config" }) |file| {
-        _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
+        if (kind == .stream and std.mem.eql(u8, file, "wisp.config")) {
+            _ = inputs.add(file, @embedFile("guest/kernel/wisp.config") ++
+                "\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n");
+        } else _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
     }
     const compile = b.addSystemCommand(&.{"docker"});
     if (context) |builder| compile.addArgs(&.{ "--context", builder });
     compile.addArgs(&.{ "buildx", "build", "--platform", "linux/arm64", "--quiet" });
     switch (kind) {
-        .stock => {},
+        .stock, .stream => {},
         .ctime => compile.addArgs(&.{ "--target", "cache-test" }),
         .generation => compile.addArgs(&.{ "--target", "generation-test" }),
     }
@@ -950,6 +955,7 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
     verify.setCwd(output);
     const hashes = switch (kind) {
         .stock => "guest/kernel/artifacts.sha256",
+        .stream => "guest/kernel/stream.sha256",
         .ctime => "guest/kernel/ctime.sha256",
         .generation => "guest/kernel/generation.sha256",
     };

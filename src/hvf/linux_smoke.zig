@@ -652,6 +652,10 @@ const Trial = struct {
     trace: bool = @import("options").tree_handoff,
 };
 
+fn streamPool(trial: Trial) bool {
+    return trial.slot_count != null and !trial.profile_disk and trial.writeback == null;
+}
+
 fn bootOnce(
     io: std.Io,
     image: []const u8,
@@ -664,7 +668,7 @@ fn bootOnce(
         .kernel = image,
         .cpu_count = @import("options").cpus,
         .ram_mib = @import("options").ram_mib,
-        .dtb = if (trial.profile_disk or trial.port == .ring) @embedFile("ring_dtb") else dtb,
+        .dtb = if (streamPool(trial) or trial.profile_disk or trial.port == .ring) @embedFile("ring_dtb") else dtb,
         .initramfs = initramfs,
     });
     var changes: Generation = undefined;
@@ -776,6 +780,10 @@ fn bootGuest(
         server.network = net_enabled;
         server.persistent = trial.persistent;
         devices.session = .{ .io = io, .server = server, .context = vm, .wake = wakeVm };
+        if (streamPool(trial)) {
+            const ring = @import("wick").ring;
+            devices.session.stream_pages = ram[ring.address - ram_base ..][0..ring.size];
+        }
         if (trial.transport == .shared) {
             const ring = @import("wick").ring;
             devices.session.setUpload(ram[ring.address - ram_base ..][0..ring.size]);

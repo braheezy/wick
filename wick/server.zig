@@ -24,6 +24,7 @@ const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, ed
 listener: i32,
 writeback: ?*Writeback = null,
 pool: ?*Pool = null,
+streams: bool = false,
 guest_bytes: u64 = 0,
 guest_cpus: u32 = 1,
 index: u8 = 0,
@@ -141,6 +142,7 @@ pub fn deinit(self: *Server) void {
     if (self.image_stage) |dir| {
         if (self.image_store) |store| self.prepared.clear(store.io, dir);
     }
+    self.detached.attach.clear();
     close(self.attached);
     close(self.waiting);
     close(self.detached.stop_fd);
@@ -545,7 +547,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         );
         defer config.deinit();
         const value = config.value;
-        if (self.pool != null and (value.AttachStdin or value.OpenStdin))
+        const streaming = self.primary().streams;
+        if (!streaming and self.pool != null and (value.AttachStdin or value.OpenStdin))
             return error.UnsupportedStdin;
         const connected = std.mem.eql(u8, value.HostConfig.NetworkMode, "wick-local");
         const args = value.Cmd orelse &.{};
@@ -571,7 +574,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         const standard = std.mem.eql(u8, net, "none") or
             (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
         const private = self.pool != null and image_run and std.mem.eql(u8, net, "wick");
-        if ((!standard and !connected and !private) or has_volumes or value.Tty or
+        if ((!standard and !connected and !private) or has_volumes or (value.Tty and !streaming) or
             (!image_run and args.len != 0 and fixture == null))
         {
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
@@ -613,6 +616,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             try Detached.init(request.path, value.Image)
         else
             .{};
+        detached.tty = value.Tty;
+        detached.open_stdin = value.OpenStdin or value.AttachStdin;
         const container_name = detached.name[0..detached.name_len];
         if (value.WickCompose) |owner| {
             if (self.pool == null or !image_run) return error.RequiresPair;
@@ -754,13 +759,23 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             (self.state == .created or (self.scheduled and self.state == .running)) and
             self.attached < 0)
         {
+            if (self.primary().streams) {
+                // Darwin sys/socket.h (macOS 27.2 SDK). Absorb several
+                // transfers while the peer drains a previous packet.
+                const size: c_int = 4 * @import("stream_wire.zig").capacity;
+                for ([_]c_int{ c.SO_SNDBUF, c.SO_RCVBUF }) |option| {
+                    if (c.setsockopt(fd, c.SOL_SOCKET, option, &size, @sizeOf(c_int)) != 0)
+                        return error.SocketOptionFailed;
+                }
+            }
             if (self.pool != null) try self.detached.selectStreams(request.path);
             errdefer {
+                self.detached.attach_stdin = false;
                 self.detached.attach_stdout = false;
                 self.detached.attach_stderr = false;
             }
-            try send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
-                "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
+            const upgrade = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.";
+            try send(fd, if (self.detached.tty) upgrade ++ "raw-stream\r\n\r\n" else upgrade ++ "multiplexed-stream\r\n\r\n");
             self.attached = fd;
             return;
         }
@@ -807,6 +822,12 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     const previous = lease.fetchAdd(1, .release);
                     std.debug.assert(previous & 1 == 0);
                 }
+            }
+            if (self.primary().streams and (self.attached >= 0 or self.detached.tty)) {
+                const input = self.detached.attach_stdin;
+                self.detached.attach.mode = if (self.detached.tty)
+                    (if (input) .interactive else .tty)
+                else if (input) .duplex else .output;
             }
             self.start_pending = self.pool != null;
             self.detached.enabled = supervised;
@@ -1366,6 +1387,10 @@ fn finishClients(self: *Server) !void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    const attach = &self.detached.attach;
+    if (attach.total >= 16 * 1024 * 1024)
+        std.log.info("attach bytes={d} requests={d} retries={d}", .{ attach.total, attach.requests, attach.retries });
+    self.detached.attach.clear();
     self.detached.stats.cancel();
     self.refresh = .idle;
     self.refresh_failures = 0;

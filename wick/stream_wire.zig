@@ -1,0 +1,55 @@
+// Wick pool v1 PIPE. One console transaction grants PID 1 exclusive use of
+// the first 128 KiB until it publishes B, then the VM owner until reply b.
+// No guest addresses. Only a bounded length and slot ID cross the console.
+const std = @import("std");
+
+pub const capacity = 128 * 1024;
+pub const Buffer = [capacity]u8;
+comptime {
+    std.debug.assert(capacity <= @import("ring.zig").size);
+}
+
+pub const Mode = enum(u8) {
+    none = '0',
+    output = '1',
+    duplex = '2',
+    tty = '3',
+    interactive = '4',
+    pub fn input(self: Mode) bool {
+        return self == .duplex or self == .interactive;
+    }
+    pub fn terminal(self: Mode) bool {
+        return self == .tty or self == .interactive;
+    }
+};
+
+pub fn length(text: []const u8) !usize {
+    if (text.len == 0 or text.len > 6) return error.BadStreamLength;
+    for (text) |ch| if (!std.ascii.isDigit(ch)) return error.BadStreamLength;
+    const n = try std.fmt.parseInt(usize, text, 10);
+    if (n > capacity) return error.BadStreamLength;
+    return n;
+}
+
+pub const Frame = struct {
+    kind: u8,
+    size: usize,
+    pub fn decode(payload: []const u8) !Frame {
+        if (payload.len < 2) return error.BadStreamFrame;
+        const n = try length(payload[1..]);
+        switch (payload[0]) {
+            'O', 'E' => if (n == 0) return error.BadStreamFrame,
+            'I', 'P' => if (n != 0) return error.BadStreamFrame,
+            else => return error.BadStreamFrame,
+        }
+        return .{ .kind = payload[0], .size = n };
+    }
+};
+
+test "pool stream sizes are validated before touching shared pages" {
+    try std.testing.expectEqual(capacity, (try Frame.decode("O131072")).size);
+    try std.testing.expectError(error.BadStreamLength, Frame.decode("E131073"));
+    try std.testing.expectError(error.BadStreamLength, Frame.decode("E1_2"));
+    for ([_][]const u8{ "", "I1", "P3", "O0", "X0" }) |bad|
+        try std.testing.expectError(error.BadStreamFrame, Frame.decode(bad));
+}

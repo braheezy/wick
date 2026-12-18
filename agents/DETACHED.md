@@ -161,17 +161,54 @@ selection and restart persistence remain outside this workflow. See [networking]
 the configured pool capacity. Docker Engine API v1.52 ContainerAttach
 accepts `stream=1` with `stdout=1`, `stderr=1` or both before start.
 Each slot owns one upgraded connection and separate wait connections.
-The worker forwards the selected bytes using Docker's non-TTY stream
-headers. A closed or stalled reader releases only its attach connection.
-The guest keeps draining the pipes and the service remains observable.
+With the stock kernel the worker forwards at most 4 KiB across both
+streams. An exit frame ending in `!` marks overflow. Wick reports 125
+to a still-attached run. Detached services keep their original exit code.
 
-The same 4 KiB combined log limit applies. In pooled Wick control v1 an
-exit frame ending in `!` means the guest drained additional output.
-Wick reports 125 to a still-attached run on overflow. Detached services
-keep their original exit code. Stdin, TTY and attaching after start
-remain unsupported. The scale test holds four attached commands open,
-checks capacity and releases them in reverse order. It also checks
-binary output, stderr, status, automatic removal and the exact byte limit.
+### Streaming and terminals
+
+Build the [UIO kernel](KERNEL.md) with `zig build kernel-stream` and pass
+`zig-out/kernel-stream/Image` to the same `pair` or `slots=N` invocation.
+The pool negotiates streaming at boot. The serial session and workspace
+transports using PAGE or SYNC keep their original protocols. The live
+Docker CLI check uses a disposable VM and pulls Alpine.
+
+```sh
+stage=$(mktemp -d /private/tmp/wick-stream.XXXXXXXX)
+zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true \
+  -Dfs-root="$stage" -Doptimize=ReleaseSafe -- zig-out/kernel-stream/Image --streams
+```
+
+Engine v1.52 ContainerAttach with `stdin=1` connects the upgraded socket
+to guest fd 0. A socket half-close sends EOF after the queued bytes.
+Stdout and stderr retain Docker multiplex headers. Only the first 4 KiB
+are retained for logs. A slow reader applies backpressure to that service.
+Stop and shutdown can discard a blocked packet. A clean exit with
+incomplete delivery reports 125.
+
+For `docker run -it`, PID 1 opens a PTY in a private devpts mount. The
+child becomes a session leader and takes the controlling terminal before
+dropping privileges. The guest terminal driver handles echo, canonical
+input and Ctrl-C. Output is one raw stream. ContainerResize updates
+TIOCSWINSZ, and Docker's WINCH request is forwarded. A PTY has no pipe
+half-close, so stdin EOF injects a single Ctrl-D. Arbitrary raw terminal
+modes need their own exit sequence. Live attachment after start and
+interactive exec remain outside this path.
+
+Wick control v1 advertises UIO with `1 HELLO IO`. The host selects
+`1 PIPE` only when the reserved region is available to the pool.
+A streaming start appends a space and one mode digit to DET or PUB
+(1 output, 2 duplex, 3 terminal, 4 interactive terminal). PID 1 owns
+the first 128 KiB of the [UIO window](NOTES.md) until it sends
+`1 B <slot> <kind><length>`. O and E publish output, I requests input
+and P retries a blocked write. I and P carry zero length. The VM owner
+validates the frame and snapshots output before handing it to the worker.
+The worker uses nonblocking sockets and holds at most one unsent packet
+per slot. The owner copies input before replying `1 b <slot> <result>`.
+A dash means retry, 1 acknowledges output, and input returns a byte
+count with zero for EOF. Only one transfer is outstanding across the pool.
+Resize is `1 W <slot> <hex>` with rows in the high 16 bits and columns in
+the low 16 bits. Omitting the packed dimensions forwards WINCH.
 
 ## Service statistics
 
@@ -370,7 +407,7 @@ volume inventory. The session joins workers before releasing extra records
 and finally closing the listener. The vCPU owner only reads the fixed
 capacity and atomic control mailboxes while the lifecycle worker is active.
 [slots.zig](../wick/slots.zig) defines the bounds, console ID mapping
-and compile-time paths. The guest polls nine descriptors per configured
+and compile-time paths. The guest polls ten descriptors per configured
 slot plus the console and bridge. DNS and cgroup operations use the
 service slot index. The staged archive and OverlayFS lower use the
 [shared base index](#image-base-lifetime).
@@ -382,7 +419,7 @@ still carry a single byte. Slots 1 through 9 use ASCII digits and slots
 10 through 32 use lowercase `a` through `w`. Uppercase `V` remains reserved
 for volume replies. Both endpoints reject IDs outside the negotiated pool.
 Paths use decimal numbers, including `/base32`. The last private address
-is 10.74.0.33. A full pool polls at most 290 descriptors.
+is 10.74.0.33. A full pool polls at most 322 descriptors.
 
 Use `-Dwick-parity=true` (two vCPUs and 8 GiB) for large pools. Capacity
 limits admission, without reserving RAM for application processes. Each

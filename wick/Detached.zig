@@ -6,6 +6,10 @@ const Server = @import("server.zig");
 const protocol = @import("protocol.zig");
 
 enabled: bool = false,
+attach: @import("Attach.zig") = .{},
+tty: bool = false,
+open_stdin: bool = false,
+attach_stdin: bool = false,
 attach_stdout: bool = false,
 attach_stderr: bool = false,
 identity: @import("compose/wire.zig").Identity = .{},
@@ -74,11 +78,14 @@ pub fn selectStreams(self: *Detached, path: []const u8) !void {
     const at = std.mem.indexOfScalar(u8, path, '?') orelse return error.MissingStream;
     var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');
     var stream = false;
+    var input = false;
     var out = false;
     var err = false;
     while (fields.next()) |field| {
         if (!stream and std.mem.eql(u8, field, "stream=1")) {
             stream = true;
+        } else if (self.open_stdin and !input and std.mem.eql(u8, field, "stdin=1")) {
+            input = true;
         } else if (!out and std.mem.eql(u8, field, "stdout=1")) {
             out = true;
         } else if (!err and std.mem.eql(u8, field, "stderr=1")) {
@@ -86,6 +93,7 @@ pub fn selectStreams(self: *Detached, path: []const u8) !void {
         } else return error.UnsupportedQuery;
     }
     if (!stream or (!out and !err)) return error.MissingStream;
+    self.attach_stdin = input;
     self.attach_stdout = out;
     self.attach_stderr = err;
 }
@@ -114,6 +122,7 @@ pub fn exitStatus(self: *const Detached, data: []const u8, pooled: bool) !u8 {
     if (digits.len == 0 or digits.len > 3) return error.BadGuestFrame;
     for (digits) |digit| if (!std.ascii.isDigit(digit)) return error.BadGuestFrame;
     const code = std.fmt.parseInt(u8, digits, 10) catch return error.BadGuestFrame;
+    if (code == 0 and self.attach.truncated) return 125;
     if (overflow and (self.attach_stdout or self.attach_stderr)) return 125;
     return code;
 }
@@ -211,7 +220,8 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{
-            .Tty = false,
+            .Tty = self.tty,
+            .OpenStdin = self.open_stdin,
             .Labels = self.identity,
             .Image = self.image[0..self.image_len],
             .User = @import("policy.zig").user,
@@ -249,6 +259,11 @@ fn logs(self: *const Detached, fd: i32, path: []const u8) !void {
         else if (!std.mem.eql(u8, arg, "tail=all")) return error.UnsupportedLogOption;
     }
     if (!out and !err) return error.MissingStream;
+    if (self.tty) {
+        try Server.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n" ++
+            "Content-Type: application/vnd.docker.raw-stream\r\n\r\n");
+        return Server.send(fd, self.data[0..self.used]);
+    }
     try Server.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n" ++
         "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
     // One bounded send even when every byte changes streams.
@@ -303,6 +318,16 @@ pub fn handle(
         try self.logs(fd, request.path);
     } else if (get and std.mem.eql(u8, action, "/stats")) {
         try self.stats.request(server, fd, request.path);
+    } else if (post and std.mem.eql(u8, action, "/resize")) {
+        if (!self.tty or server.state != .running) return error.NotTerminal;
+        self.attach.size = try terminalSize(request.path);
+        try Server.respond(fd, "200 OK", "");
+    } else if (post and kill and self.tty and server.state == .running and
+        (std.mem.endsWith(u8, request.path, "?signal=WINCH") or
+            std.mem.endsWith(u8, request.path, "?signal=SIGWINCH")))
+    {
+        self.attach.winch = true;
+        try Server.respond(fd, "204 No Content", "");
     } else if (post and (kill or std.mem.eql(u8, action, "/stop"))) {
         if (server.state != .running or self.stop_fd >= 0) {
             try Server.respond(fd, "409 Conflict", "{\"message\":\"cannot stop container\"}");
@@ -388,4 +413,30 @@ test "pooled attach rejects unsupported streams and distinguishes log truncation
     try t.expectEqual(7, try service.exitStatus("7", true));
     try t.expectEqual(125, try service.exitStatus("0!", true));
     try t.expectError(error.BadGuestFrame, service.exitStatus("256", true));
+}
+
+// Engine API v1.52 ContainerResize. Pack two Linux winsize fields.
+fn terminalSize(path: []const u8) !u32 {
+    const at = std.mem.indexOfScalar(u8, path, '?') orelse return error.BadSize;
+    var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');
+    var width: u16 = 0;
+    var height: u16 = 0;
+    while (fields.next()) |field| {
+        if (field.len < 3 or field[1] != '=') return error.BadSize;
+        for (field[2..]) |ch| if (!std.ascii.isDigit(ch)) return error.BadSize;
+        const n = try std.fmt.parseInt(u16, field[2..], 10);
+        if (n == 0) return error.BadSize;
+        if (field[0] == 'h' and height == 0) height = n else if (field[0] == 'w' and width == 0) width = n else return error.BadSize;
+    }
+    if (height == 0 or width == 0) return error.BadSize;
+    return (@as(u32, height) << 16) | width;
+}
+
+test "terminal dimensions require two distinct nonzero u16 fields" {
+    const t = std.testing;
+    try t.expectEqual(37 << 16 | 117, try terminalSize("/resize?w=117&h=37"));
+    try t.expectEqual(25 << 16 | 82, try terminalSize("/resize?h=25&w=82"));
+    try t.expectError(error.Overflow, terminalSize("/resize?w=65536&h=1"));
+    for ([_][]const u8{ "/resize", "/resize?h=0&w=2", "/resize?w=1&w=2", "/resize?h=1", "/resize?h=-1&w=2" }) |path|
+        try t.expectError(error.BadSize, terminalSize(path));
 }

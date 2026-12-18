@@ -342,6 +342,7 @@ pub const ExecConfig = struct {
 const slots = @import("slots.zig");
 pub const PoolMode = enum {
     PAIR,
+    PIPE,
     PAGE,
     SYNC,
 
@@ -372,7 +373,7 @@ pub const PoolMode = enum {
 test "pool greetings preserve legacy wire bytes and reject unsupported capacities" {
     var output: [32]u8 = undefined;
     const t = std.testing;
-    for ([_]PoolMode{ .PAIR, .PAGE, .SYNC }) |mode| {
+    for ([_]PoolMode{ .PAIR, .PIPE, .PAGE, .SYNC }) |mode| {
         for (1..slots.max + 1) |count| {
             const len = mode.encode(&output, count);
             const decoded = (try PoolMode.decode(output[0..len])).?;

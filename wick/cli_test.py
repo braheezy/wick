@@ -573,6 +573,11 @@ def run(probe, image, *options):
     if program and len(options) in (3, 4) and options[0] == "--lifecycle":
         import lifecycle_bench
         return lifecycle_bench.run(probe, staging, image, *options[1:])
+    if program and len(options) == 1 and options[0] == "--streams":
+        import attach_test, parity_bench
+        with tempfile.TemporaryDirectory() as tmp:
+            return parity_bench.wick(probe, staging, image, "pair", Path(tmp) / "check.jsonl",
+                                     runner=attach_test.run)
     if program and len(options) in (3, 4) and options[0] == "--parity":
         import parity_bench
         return parity_bench.wick(probe, staging, image, *options[1:])

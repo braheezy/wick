@@ -143,9 +143,9 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         if (index == 0 and size <= frame.len) {
             if (try protocol.PoolMode.decode(frame[0..size])) |greeting| {
                 if (cache or balloon) return error.UnsupportedSession;
-                if (greeting.mode != .PAIR and !volumes) return error.UnsupportedSession;
+                if (greeting.mode != .PAIR and greeting.mode != .PIPE and !volumes) return error.UnsupportedSession;
                 try @import("rootfs.zig").initBases(greeting.count);
-                if (greeting.mode == .PAIR) try mountSource();
+                if (greeting.mode == .PAIR or greeting.mode == .PIPE) try mountSource();
                 if (greeting.mode == .PAGE) try @import("disk_guest.zig").map();
                 defer if (greeting.mode == .PAGE) @import("disk_guest.zig").unmap();
                 return @import("service.zig").servePool(fd, volumes, network, greeting);
@@ -394,7 +394,7 @@ pub fn spawnFixture(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8) !Chil
 }
 
 pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, input: ?i32) !Child {
-    return spawnSlot(fd, mode, cache, arg, input, 0, null, null);
+    return spawnSlot(fd, mode, cache, arg, input, 0, null, null, false);
 }
 
 pub fn spawnSlot(
@@ -406,6 +406,7 @@ pub fn spawnSlot(
     slot_index: u8,
     setup: ?[2]i32,
     saved: ?*@import("rootfs.zig").LaunchRecord,
+    terminal: bool,
 ) !Child {
     const mounted = mode != .RUN;
     if (shared_source and !mode.image()) return error.UnsupportedSession;
@@ -443,8 +444,13 @@ pub fn spawnSlot(
             if (linux.dup3(source, 0, 0) != 0) std.process.exit(32);
             close(source);
         }
-        if (linux.dup3(output[1], 1, 0) != 1) std.process.exit(32);
-        if (linux.dup3(diagnostic[1], 2, 0) != 2) std.process.exit(33);
+        if (terminal) {
+            // Linux 6.12.121 drivers/tty/tty_jobctrl.c, TIOCSCTTY.
+            if (linux.setsid() > std.math.maxInt(i32) or linux.ioctl(0, linux.T.IOCSCTTY, 0) != 0)
+                std.process.exit(32);
+        }
+        if (linux.dup3(if (terminal) 0 else output[1], 1, 0) != 1) std.process.exit(32);
+        if (linux.dup3(if (terminal) 0 else diagnostic[1], 2, 0) != 2) std.process.exit(33);
         close(output[1]);
         close(diagnostic[1]);
         // Fixture and workspace protocols retain their independent mounts.
@@ -464,6 +470,7 @@ pub fn spawnSlot(
                 slot_index,
                 if (setup) |ends| ends[1] else null,
                 saved,
+                terminal,
             ) catch |err| {
                 std.debug.print("{s}\n", .{@errorName(err)});
                 std.process.exit(126);

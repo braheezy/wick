@@ -152,7 +152,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
 // Linux v6.12 Documentation/admin-guide/devices.txt, character major 1.
 // Leave NODEV on the image. Only this private tmpfs contains device nodes.
 // No image process runs between checking the mountpoint and mounting it.
-fn devices(io: Io, root: Io.Dir) !void {
+fn devices(io: Io, root: Io.Dir, terminal: bool) !void {
     root.createDir(io, "dev", .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
@@ -169,6 +169,9 @@ fn devices(io: Io, root: Io.Dir) !void {
     };
     const mask = linux.syscall1(.umask, 0);
     defer _ = linux.syscall1(.umask, mask);
+    // Linux Documentation/admin-guide/devices.txt, major 5 minor 0.
+    if (terminal and linux.mknodat(linux.AT.FDCWD, "/dev/tty", linux.S.IFCHR | 0o666, 5 << 8) != 0)
+        return error.DeviceNode;
     for (nodes) |node| {
         const dev = @as(linux.dev_t, 1 << 8) | node.minor;
         if (linux.mknodat(linux.AT.FDCWD, node.path.ptr, linux.S.IFCHR | 0o666, dev) != 0)
@@ -346,7 +349,7 @@ pub const LaunchRecord = struct {
     }
 };
 
-pub fn run(io: Io, nat: bool, slot_index: u8, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
+pub fn run(io: Io, nat: bool, slot_index: u8, setup: ?i32, saved: ?*LaunchRecord, terminal: bool) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
     if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
@@ -370,7 +373,7 @@ pub fn run(io: Io, nat: bool, slot_index: u8, setup: ?i32, saved: ?*LaunchRecord
     try mountRoot(io, settings, file, &offset);
     const root = Io.Dir.cwd();
     file.close(io);
-    try devices(io, root);
+    try devices(io, root, terminal);
     const private = settings.service_name.len != 0;
     if (private) try @import("bridge.zig").join(
         setup orelse return error.NoBridge,

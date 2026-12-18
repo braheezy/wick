@@ -5,6 +5,7 @@ const c = @import("c");
 const Server = @import("server.zig");
 const Request = @import("protocol.zig").Request;
 const Session = @This();
+const stream_wire = @import("stream_wire.zig");
 const HostLoop = @import("HostLoop.zig");
 pub const BuildStream = @import("BuildStream.zig");
 
@@ -16,6 +17,8 @@ io: std.Io,
 server: *Server,
 bulk: ?*Server.Bulk = null,
 region: ?*const @import("ring.zig").Region = null,
+stream_pages: ?*Server.ring.Region = null,
+transfer: @import("Attach.zig").Transfer = .{},
 grant: ?@import("ring.zig").Grant = null,
 arrival_armed: bool = false,
 kill_sent: bool = false,
@@ -260,14 +263,25 @@ fn process(self: *Session) !usize {
                 if (catalog.op == .scan) return catalog.command(&self.response);
                 const mode: @import("protocol.zig").PoolMode = if (self.commands[0].pages != null)
                     .PAGE
+                else if (server.streams)
+                    .PIPE
                 else if (server.writeback != null)
                     .SYNC
                 else
                     .PAIR;
+                if (mode == .PIPE) std.log.info("Wick streaming capacity={d}", .{stream_wire.capacity});
                 return mode.encode(&self.response, pool.all().len);
             }
             const slot = try Server.slots.decode(line[4], pool.all().len);
             server = pool.all()[slot];
+            if (line[2] == 'B') {
+                const result = try server.detached.attach.exchange(server, &self.transfer);
+                const reply = if (result) |n|
+                    try std.fmt.bufPrint(&self.response, "1 b {c} {d}\n", .{ server.number, n })
+                else
+                    try std.fmt.bufPrint(&self.response, "1 b {c} -\n", .{server.number});
+                return reply.len;
+            }
             if (line[2] == 's' and self.commands[slot].stats.load(.acquire) != 0)
                 return error.BadGuestFrame;
             if (line[2] == 'r' and self.commands[slot].refresh.load(.acquire))
@@ -297,6 +311,11 @@ pub fn poll(self: *Session) !?[]const u8 {
     self.ready.reset();
     self.count = 0;
     const bytes = self.response[0..try self.result];
+    if (self.transfer.input_len != 0) {
+        const n = self.transfer.input_len;
+        @memcpy(self.stream_pages.?[0..n], self.transfer.packet[8..][0..n]);
+        self.transfer.input_len = 0;
+    }
     if (self.server.pool != null) {
         if (std.mem.startsWith(u8, bytes, "1 V W ")) {
             self.phase = .running;
@@ -389,8 +408,11 @@ pub fn submitFixture(context: *anyopaque, line: []const u8, _: []u8) !usize {
     return 0;
 }
 
-pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
+pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
     const self: *Session = @ptrCast(@alignCast(context));
+    const capable = self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO");
+    const line = if (capable) incoming[0..7] else incoming;
+    if (capable and self.stream_pages != null) self.server.streams = true;
     switch (self.phase) {
         .pending, .done => return error.ControlBusy,
         .volume => if (!std.mem.startsWith(u8, line, "1 V ")) return error.BadGuestFrame,
@@ -414,6 +436,13 @@ pub fn exchange(context: *anyopaque, line: []const u8, _: []u8) !usize {
                 _ = try Server.slots.decode(line[4], pool.all().len);
             } else if (line[4] != self.number) return error.BadGuestFrame;
             switch (line[2]) {
+                'B' => {
+                    if (!self.detached or !self.server.streams or self.count != 0) return error.BadGuestFrame;
+                    const pages = self.stream_pages orelse return error.BadGuestFrame;
+                    const frame = try stream_wire.Frame.decode(line[6..]);
+                    self.transfer.frame = frame;
+                    @memcpy(self.transfer.packet[8..][0..frame.size], pages[0..frame.size]);
+                },
                 'X', 'O', 'E' => {},
                 'x', 'o', 'e', 'r', 's' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
@@ -931,6 +960,9 @@ test "detached stop survives backpressure and is delivered once to the current r
 // Bounded single-producer mailboxes. Snapshot later operations first so
 // acquiring them also observes the preceding start for the same slot.
 const Commands = struct {
+    stream_mode: stream_wire.Mode = .none,
+    winch: std.atomic.Value(bool) = .init(false),
+    resize: std.atomic.Value(u32) = .init(0),
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
     pages: ?*Server.ring.Region = null,
@@ -948,7 +980,18 @@ const Commands = struct {
             const ns = std.Io.Clock.real.now(io).nanoseconds;
             const timestamp = std.math.cast(u63, ns) orelse return error.InvalidHostTime;
             const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
+            self.stream_mode = record.detached.attach.mode;
             self.start.store(publish_bit | timestamp, .release);
+            pending = true;
+        }
+        if (record.detached.attach.winch) {
+            record.detached.attach.winch = false;
+            self.winch.store(true, .release);
+            pending = true;
+        }
+        if (record.detached.attach.size) |size| {
+            record.detached.attach.size = null;
+            self.resize.store(size, .release);
             pending = true;
         }
         if (record.detached.stats.pending != 0) {
@@ -987,17 +1030,31 @@ const Commands = struct {
         self.exec.store(0, .release);
         self.stop.store(0, .release);
         self.stats.store(0, .release);
+        self.resize.store(0, .release);
+        self.winch.store(false, .release);
     }
 
     fn take(self: *Commands, id: u8, output: *[32]u8) !?[]const u8 {
         const stopping = self.stop.load(.acquire) != 0;
+        const winch = self.winch.load(.acquire);
+        const resizing = self.resize.load(.acquire) != 0;
         const sampling = self.stats.load(.acquire) != 0;
         const refreshing = self.refresh.load(.acquire);
         const executing = self.exec.load(.acquire) != 0;
         if (self.start.load(.acquire) != 0) {
             const ns = self.start.swap(0, .acquire);
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
-            return output[0..try request.encode(output)];
+            const n = try request.encode(output);
+            if (self.stream_mode == .none) return output[0..n];
+            std.debug.assert(n == 25);
+            output[24..27].* = .{ ' ', @backingInt(self.stream_mode), '\n' };
+            return output[0..27];
+        }
+        if (winch and self.winch.swap(false, .acquire))
+            return try std.fmt.bufPrint(output, "1 W {c}\n", .{id});
+        if (resizing) {
+            const size = self.resize.swap(0, .acquire);
+            if (size != 0) return try std.fmt.bufPrint(output, "1 W {c} {x}\n", .{ id, size });
         }
         if (executing) {
             const serial = self.exec.swap(0, .acquire);

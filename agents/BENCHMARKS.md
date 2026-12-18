@@ -17,6 +17,29 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Pooled stdin and stdout
+
+The [streaming pool](DETACHED.md#streaming-and-terminals) ran both
+200 MiB CLI workloads with Docker 29.10.2, Alpine manifest `b5ac4df5e996`,
+ReleaseSafe, M3 Pro, two vCPUs, 8 GiB and the pinned Linux 6.12.121
+UIO build. The harness discards stdout and checks the guest byte count
+for stdin. The separate `--streams` check verifies random bytes in both
+directions, stream separation, concurrent use, PTYs and backpressure.
+Kiri values are historical from the comparison below.
+
+Each cell shows median / slow tail in MiB/s.
+
+| CLI workload | Wick first run | Wick repeat | Kiri 0.3.3 |
+| --- | ---: | ---: | ---: |
+| stdout | 252.026 / 247.657 | 261.623 / 258.757 | 294.055 / 291.849 |
+| stdin | 147.273 / 143.786 | 144.790 / 144.352 | 144.073 / 143.655 |
+
+Increasing the window alone left stdout near 40 MiB/s. The guest
+published over 110,000 small packets per 200 MiB. Bounded batching
+for output-only pipes reduced that to about 1,600. Interactive input
+and PTYs bypass this wait. Coalescing bursts from the Docker socket
+raised stdin from 119.5 to 147.3 MiB/s in successive runs.
+
 ### Four concurrent attached runs
 
 The [pair parity command](#reproduce) now includes `cli.parallel` in
@@ -383,7 +406,8 @@ repeat both engines together before claiming parity.
 ### Reproduce
 
 Use a disposable, idle Kiri engine. Install Docker CLI, buildx, iperf3
-and e2fsprogs, and prepare `zig-out/kernel/Image` as for the pair probe.
+and e2fsprogs. Prepare `zig-out/kernel/Image` and `zig-out/kernel-stream/Image`
+with `zig build kernel kernel-stream`. The stock pool skips the two bulk I/O rows.
 BuildKit state and pulled images can remain cached. Use fresh output paths.
 
 ```sh
@@ -396,7 +420,7 @@ kiri engine stop
 parity_wick() {
   zig build wick-cli -Dwick=true -Dwick-parity=true -Dtree=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe "$@"
 }
-parity_wick -- zig-out/kernel/Image --parity pair "$work/pair.jsonl"
+parity_wick -- zig-out/kernel-stream/Image --parity pair "$work/pair.jsonl"
 parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --parity serve "$work/serve.jsonl" "$work/seed.ext4"
 parity_wick -Dwick-nat=true -- zig-out/kernel/Image --parity nat "$work/nat.jsonl"
 python3 -B wick/parity_bench.py compare "$work/kiri.jsonl" "$work/serve.jsonl" "$work/pair.jsonl" "$work/nat.jsonl"

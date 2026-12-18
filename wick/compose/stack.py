@@ -13,7 +13,7 @@ import tempfile
 import time
 
 
-def attached_runs(env, invoke):
+def attached_runs(env, invoke, streaming):
     # Each child stays alive until all four have delivered output. Releasing
     # them in reverse order checks stream ownership across independent exits.
     children = {}
@@ -44,10 +44,10 @@ def attached_runs(env, invoke):
             child.kill()
             child.wait(timeout=5)
     assert not invoke("docker", "ps", "-aq")
-    for size, code in ((4096, 0), (4097, 125)):
+    for size, code in ((4096, 0), (4097, 0 if streaming else 125)):
         result = subprocess.run(["docker", "run", "--rm", "alpine", "head", "-c",
                                  str(size), "/dev/zero"], env=env, capture_output=True, timeout=15)
-        assert result.stdout == bytes(4096) and result.returncode == code, (size, result.returncode)
+        assert result.stdout == bytes(size if streaming else 4096) and result.returncode == code, (size, result.returncode)
     assert not invoke("docker", "ps", "-aq")
     print("Verified four overlapping attached runs, stream isolation, exit codes and output bounds")
 
@@ -186,7 +186,7 @@ def exercise(wick, root, host, mode, stage):
         assert compose("down").count("remove ") == count
         assert not invoke("docker", "ps", "-aq")
         if count == 4:
-            attached_runs(env, invoke)
+            attached_runs(env, invoke, "Wick streaming capacity=" in (root / "vm.log").read_text())
         start = time.monotonic()
         assert compose("up", "-d").count("start ") == count
         warm = time.monotonic() - start
