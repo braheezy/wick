@@ -24,7 +24,9 @@ pub fn main(init: std.process.Init) !void {
         trial.delay_read = std.mem.startsWith(u8, option, "project-rw-delay=");
         trial.merge_reads = std.mem.startsWith(u8, option, "project-rw-merge=");
         trial.small_reads = std.mem.startsWith(u8, option, "project-rw-pages=");
+        trial.parallel_reads = std.mem.startsWith(u8, option, "project-rw-parallel=");
         const writable = staged or trial.delay_read or trial.merge_reads or trial.small_reads or
+            trial.parallel_reads or
             std.mem.startsWith(u8, option, "project-rw=");
         if (std.mem.startsWith(u8, option, "project-cache-generation=")) trial.generations = .normal;
         if (std.mem.startsWith(u8, option, "project-cache-delayed=")) trial.generations = .delayed;
@@ -372,6 +374,7 @@ pub fn main(init: std.process.Init) !void {
         root.?.project = project;
         if (trial.cache_probe) try project.enableCacheProbe(trial.snapshot);
         project.advise = trial.advise;
+        project.parallel = trial.parallel_reads;
         if (trial.delay_read) project.placement_delay = init.io;
     }
     if (volume_path) |path| {
@@ -609,6 +612,7 @@ const Trial = struct {
     generations: ?Generation.Mode = null,
     place_reads: bool = false,
     merge_reads: bool = false,
+    parallel_reads: bool = false,
     small_reads: bool = false,
     delay_read: bool = false,
     project_writable: bool = false,

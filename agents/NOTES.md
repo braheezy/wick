@@ -628,6 +628,23 @@ worker only finishes the reply. The VM owner alone publishes it, handles
 InterruptACK, updates the GIC and resets the transport while parked.
 Keep all these writes behind the barrier. See the [delivery measurements](BENCHMARKS.md#live-guest-reads-and-interrupt-delivery).
 
+### Parallel host reads
+
+The [host experiment](BENCHMARKS.md#parallel-host-reads) selects
+`project-rw-parallel=` on the smoke host. For full unmerged page
+vectors only, the FS worker borrows the open descriptor, reserved
+guest pages and its existing reply buffer until both positional reads
+return. macOS 27.2 SDK `dispatch/queue.h` defines the synchronous
+`dispatch_apply_f` join. No callback outlives the request.
+
+The prefix writes the first five eighths directly. The suffix reads
+into host scratch. A short or failed prefix discards the suffix.
+A failed suffix returns only the successful prefix. Otherwise copy
+exactly the suffix bytes received, in validated descriptor order.
+The guest cannot redirect the transfer while it runs. Keep the
+single-call default. Two reads can observe different versions during
+a concurrent write, and a delayed suffix can hold up a short prefix.
+
 ### Paired direct reads
 
 The [experimental kernel](KERNEL.md#paired-direct-read-experiment) changes

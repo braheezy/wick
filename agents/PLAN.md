@@ -135,8 +135,10 @@ verified overlap with two threads in one process. Smaller direct
 placements regressed several sizes. Keep them opt-in. The [paired guest](BENCHMARKS.md#paired-direct-reads)
 overlapped page preparation and release within a blocking read.
 It showed no consistent win and cannot accelerate a syscall that fits
-one request. Retain stock Linux. Prioritize host transfer time over
-more guest scheduling changes for the 1 MiB workload.
+one request. Retain stock Linux. The [parallel host trial](BENCHMARKS.md#parallel-host-reads)
+improved median single-reader throughput by 4.1% at 16.4% more
+VM CPU time. Keep single-call preadv for live binds. Two separate
+reads can observe different versions under concurrent writes.
 Require live edit visibility on every candidate.
 The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but

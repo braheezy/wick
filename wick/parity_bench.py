@@ -846,7 +846,7 @@ def host_flow(output):
 
 
 def flow(probe, staging, kernel, method, output, seed):
-    if method not in ("pages", "merge", "staged", "small"):
+    if method not in ("pages", "merge", "staged", "small", "parallel"):
         raise ValueError(method)
     reader_counts = (2, 4)
     pattern_bytes = 8 * 1024**2 + 317
@@ -885,12 +885,14 @@ def flow(probe, staging, kernel, method, output, seed):
 
     def record(bench, log, result):
         log.seek(0)
-        placed = queued = counters = None
+        placed = queued = counters = parallel = None
         for line in log:
             if match := re.fullmatch(rb"info: project placed_bytes=(\d+)\s*", line):
                 placed = int(match[1])
             if match := re.fullmatch(rb"info: placement queued=(\d+)\s*", line):
                 queued = int(match[1])
+            if match := re.fullmatch(rb"info: parallel calls=(\d+) tail_bytes=(\d+)\s*", line):
+                parallel = tuple(map(int, match.groups()))
             if match := re.fullmatch(rb"info: placement calls=(\d+) spans=(\d+) chunk=(\d+)\s*", line):
                 counters = tuple(map(int, match.groups()))
         # First pass, warm single reads, four passes in one invocation and
@@ -907,14 +909,21 @@ def flow(probe, staging, kernel, method, output, seed):
         if queued is None or (counters is None) != (method == "staged"):
             raise RuntimeError(("unexpected placement counters", queued, counters))
         calls, spans, chunk = counters or (0, 0, 0)
+        copied = 0
+        if method == "parallel":
+            # The partial EOFs stop within the prefix.
+            copied = (expected - 2 * 317) * 3 // 8
+            if parallel != (calls, copied):
+                raise RuntimeError(("unexpected parallel reads", parallel, calls, copied))
         if calls:
             print("calls", calls, "queued", queued, "spans/read", spans/calls, "chunk", chunk, flush=True)
         bench.emit(name="flow.placement", status="ok", calls=calls, spans=spans, queued=queued,
-                   placed=placed, chunk=chunk, method=method)
+                   placed=placed, chunk=chunk, method=method, copied_tail_bytes=copied)
 
     return wick(probe, staging, kernel, "serve", output, seed, runner=run,
                 staged=method == "staged", merge=method == "merge",
-                small_reads=method == "small", after_shutdown=record)
+                small_reads=method == "small", parallel_reads=method == "parallel",
+                after_shutdown=record)
 
 
 def bind_read(bench):
@@ -1206,7 +1215,8 @@ def check_generation(log, mode, race_probe):
 
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
-         auto_invalidate=False, generation=None, race_probe=False, snapshot=False, merge=False, small_reads=False):
+         auto_invalidate=False, generation=None, race_probe=False, snapshot=False, merge=False, small_reads=False,
+         parallel_reads=False):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -1238,6 +1248,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                         target.write_bytes(contents)
             elif delay:
                 export = "project-rw-delay"
+            elif parallel_reads:
+                export = "project-rw-parallel"
             elif small_reads:
                 export = "project-rw-pages"
             elif merge:

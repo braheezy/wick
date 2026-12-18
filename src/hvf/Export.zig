@@ -1,6 +1,7 @@
 // macOS 27.2 SDK sys/fcntl.h, sys/stat.h and dirent.h. Resolve every child
 // from the original root in one kernel path walk, never from a moved parent fd.
 const Export = @This();
+const ParallelRead = @import("ParallelRead.zig");
 const Generation = @import("Generation.zig");
 const std = @import("std");
 const c = std.c;
@@ -132,6 +133,9 @@ peak_fds: usize = 0,
 read_bytes: u64 = 0,
 placed_bytes: u64 = 0,
 placed_calls: u64 = 0,
+parallel: bool = false,
+parallel_calls: u64 = 0,
+tail_bytes: u64 = 0,
 placed_spans: u64 = 0,
 placement_delay: ?std.Io = null,
 evictions: u64 = 0,
@@ -241,6 +245,11 @@ pub fn enableCacheProbe(self: *Export, snapshot: bool) !void {
 
 pub fn reportVisibility(self: *const Export) void {
     if (self.advise) std.log.info("snapshot advised={d}", .{self.advised});
+    if (self.parallel) {
+        std.log.info("parallel calls={d} tail_bytes={d}", .{
+            self.parallel_calls, self.tail_bytes,
+        });
+    }
     if (self.placed_calls != 0) {
         std.log.info("placement calls={d} spans={d} chunk={d}", .{
             self.placed_calls, self.placed_spans, Reply.payload_max,
@@ -722,13 +731,20 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                 }
             }
             if (self.advise and vector) self.readAhead(node, read.offset);
-            const n = if (vector)
+            const parallel = vector and self.parallel and ParallelRead.eligible(reply, read.offset);
+            const n = if (parallel)
+                ParallelRead.read(node.fd, read.offset, reply)
+            else if (vector)
                 c.preadv(node.fd, reply.vectors.ptr, @intCast(reply.vectors.len), @intCast(read.offset))
             else
                 c.pread(node.fd, reply.payload().ptr, size, @intCast(read.offset));
             self.end(.read, started);
             if (n < 0) return reply.fail(.IO);
             if (vector) {
+                if (parallel) {
+                    self.parallel_calls +|= 1;
+                    self.tail_bytes +|= @as(u64, @intCast(n)) -| ParallelRead.head_bytes;
+                }
                 reply.placed = true;
                 self.placed_bytes +|= @intCast(n);
                 self.placed_calls +|= 1;

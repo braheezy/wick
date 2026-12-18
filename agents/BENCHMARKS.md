@@ -562,6 +562,52 @@ are ordered edits. Concurrent writers can still race the read. Direct
 runs require 31,155,290,746 placed bytes including the partial EOFs.
 The staged control requires zero. No guest file cache is enabled.
 
+### Parallel host reads
+
+M3 Pro, stock Linux 6.12.121-wisp, 2 vCPUs, 8 GiB, ReleaseSafe,
+1 MiB requests and a 1,024 entry ring. Use the [transfer matrix](#live-read-transfer-matrix)
+setup. Run one VM at a time with a fresh output per run.
+
+```sh
+for method in pages parallel; do
+  parity_wick -Dwick-volumes=true -Dfs-wide=true -Dfs-deep=true \
+    -- zig-out/kernel/Image --bind-flow "$method" "$work/host-$method.jsonl" "$work/seed.ext4" || exit 1
+done
+```
+
+A temporary native host control used a warm 1 GiB file and a reused
+1 MiB destination with 256 page vectors permuted by stride 37. Median
+of five passes was 56.2 ms for preadv and 42.0 ms for two half-size
+preadv calls writing directly. The latter can overwrite bytes after a
+short first read, so it was only measured on a fixed scratch file.
+Staging the suffix took 61.7 ms at 50/50. The 640/384 KiB split took
+53.6 ms in a separate sweep. See [ownership and short reads](NOTES.md#parallel-host-reads).
+
+Tracing off, MiB/s. First is one pass per VM. Warm rates are medians
+of five Docker invocations after three warmups. Multiple readers divide
+one GiB. CPU seconds cover 13 GiB of single-reader work. Excluded one
+serial trial that overlapped the Zig build checks.
+
+| Path | First | One reader | Two readers | Four readers | CPU s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Serial | 4,800 | 7,985 | 9,933 | 9,835 | 1.79 |
+| Parallel | 6,224 | 7,971 | 10,253 | 9,950 | 2.09 |
+| Serial | 5,907 | 8,116 | 9,993 | 9,726 | 1.76 |
+| Parallel | 6,366 | 8,484 | 10,551 | 9,951 | 2.05 |
+| Parallel | 6,407 | 8,451 | 10,721 | 10,126 | 2.06 |
+| Serial | 5,717 | 8,145 | 9,851 | 9,397 | 1.77 |
+
+Median of VM medians improved 4.1% for one reader and 6.2% for two.
+Median CPU time rose 16.4%. Each parallel run joined 29,729 pairs,
+with 11,683,233,792 bytes copied from scratch out of 31,155,290,746
+delivered to guest pages. Ordered edits, atomic replacement, held
+descriptors, mapped edits and byte comparisons with short EOF passed.
+
+Separate runs with `-Dtree-handoff=true` measured seven warm 1,024-call
+passes per mode. Median worker service fell from 59.84 to 54.64 ms/GiB.
+The request span fell from 108.60 to 102.99 ms/GiB. Keep this opt-in
+given CPU cost and the possibility of mixed versions during racing writes.
+
 ### Live guest reads and interrupt delivery
 
 Same hardware, VM and 1 MiB / 1,024 descriptor configuration as the
