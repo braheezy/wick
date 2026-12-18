@@ -139,6 +139,9 @@ one request. Retain stock Linux. The [parallel host trial](BENCHMARKS.md#paralle
 improved median single-reader throughput by 4.1% at 16.4% more
 VM CPU time. Keep single-call preadv for live binds. Two separate
 reads can observe different versions under concurrent writes.
+The [mapped host probe](BENCHMARKS.md#mapped-host-copies) found that Mach
+copies can succeed past EOF and cost more than preadv with scratch.
+Reserve raw mapped copy experiments for immutable inputs.
 Require live edit visibility on every candidate.
 The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but

@@ -562,6 +562,37 @@ are ordered edits. Concurrent writers can still race the read. Direct
 runs require 31,155,290,746 placed bytes including the partial EOFs.
 The staged control requires zero. No guest file cache is enabled.
 
+### Mapped host copies
+
+Run `zig run wick/mapped_bench.zig -lc -O ReleaseSafe` on macOS.
+The [host probe](../wick/mapped_bench.zig) creates and unlinks a private
+file, then tests visibility and truncation before populating a fixed
+1 GiB fixture. No guest RAM or live project files are involved.
+
+On the M3 Pro, Mach reads saw both a shared mapped edit and a pwrite.
+After truncation to 317 bytes, `mach_vm_read_overwrite` still reported
+a full 4 KiB copy at offset zero, with a zero byte at offset 317.
+`pread` returned 317. A Mach copy at offset 65,536 failed. A successful
+VM copy cannot supply the FUSE read length. Checking size before and
+after a copy can miss truncation and regrowth between the checks.
+
+Two independent runs, median milliseconds of five passes after two
+warmups, alternating method order. Each 1 MiB chunk goes to 256 reused
+4 KiB destinations permuted by stride 37. Verify the final chunk after
+each pass. Raw mapped loads only run on the fixed, private fixture.
+
+| Host path | 64 MiB | 1 GiB |
+| --- | ---: | ---: |
+| preadv | 3.98 / 3.92 | 66.28 / 65.21 |
+| Raw mapped copy | 2.40 / 2.45 | 39.15 / 37.12 |
+| Mach per destination | 12.26 / 11.92 | — |
+| Mach to scratch offset by 64 bytes, then scatter | 10.37 / 10.40 | — |
+| Mach to aligned scratch, then scatter | 6.53 / 6.44 | — |
+| Aligned with two size checks per chunk | 6.57 / 6.37 | — |
+
+Keep preadv for live binds. Only revisit raw mapping for sources whose
+size and backing lifetime are controlled through the last read.
+
 ### Parallel host reads
 
 M3 Pro, stock Linux 6.12.121-wisp, 2 vCPUs, 8 GiB, ReleaseSafe,
