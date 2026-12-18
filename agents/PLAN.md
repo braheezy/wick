@@ -160,8 +160,10 @@ Host mapped writes stayed stale even with per-read GETATTR. The [balanced policy
 default for serial read-only projects with the paired generation kernel.
 Warm throughput approached Kiri. [Staggered expiry](BENCHMARKS.md#read-only-refill-latency)
 reduced the longest stalls but lowered sustained throughput. Keep whole-inode
-expiry. Prioritize reducing the bytes transferred on unchanged refills and
-measure concurrent writers and readers before extending the policy.
+expiry. [Scoped invalidation](BENCHMARKS.md#unrelated-bind-edits) now
+avoids most refills of unchanged files when another watched file changes.
+Keep measuring the cost of expiry on an unchanged tree separately. Test
+concurrent writers and readers before extending the policy.
 Preserve the expiry for silent mapped edits.
 Keep direct reads as the correctness control for arbitrary host writers.
 The [cooperative generation cache](BENCHMARKS.md#cooperative-generation-cache)

@@ -1040,6 +1040,7 @@ def bind_read(bench):
         bench.emit(name="storage.bind.sustained", status="ok", ns=ns,
                    value=81920e9 / ns, unit="MiB/s")
         print("80 GiB sustained MiB/s", round(81920e9 / ns, 3), flush=True)
+        measure_neighbor(bench, run, read)
         measure_refills(bench, read)
     if bench.snapshot:
         if run("test ! -e /d/added; head -c5 /d/f; echo") != b"first\n":
@@ -1104,6 +1105,28 @@ def bind_read(bench):
         print("read-only append denied", read_only, flush=True)
         return fresh and refill_ok and replaced and read_only
     return check_bind_visibility(bench, run) and fresh
+
+
+def measure_neighbor(bench, run, read):
+    """Rewrite a watched neighbor before each read of the unchanged GiB."""
+    neighbor = bench.project / "neighbor"
+    times = []
+    with neighbor.open("w+b", buffering=0) as writer:
+        for version in range(9):
+            value = f"{version}\n".encode()
+            if os.pwrite(writer.fileno(), value, 0) != len(value):
+                raise RuntimeError("short neighbor write")
+            observed = run("cat /d/neighbor")
+            if observed != value:
+                raise RuntimeError(("stale neighbor", observed, value))
+            start = now()
+            read()
+            if version:
+                times.append((now() - start) / 1e6)
+    rate = 1024 * 1000 / statistics.mean(times)
+    bench.emit(name="storage.bind.neighbor", status="ok", unit="MiB/s", value=rate,
+               samples_ms=times)
+    print("neighbor edits MiB/s", round(rate), "ms", [round(t) for t in times], flush=True)
 
 
 def measure_refills(bench, read):
@@ -1408,6 +1431,9 @@ def check_generation(log, mode, race_probe):
         if mode in ("demand-loss", "balanced-loss") and int(count[1]) != 8:
             raise RuntimeError("watch failure did not disable the fast path")
     if mode == "balanced" and not race_probe:
+        # Each of eight distinct edits precedes its own validation drain.
+        if epoch < 9:
+            raise RuntimeError("missing neighbor change notifications")
         data = re.search(rb"project cache .*read_bytes=(\d+)", report)
         if data is None or int(data[1]) >= 48 * 1024**3:
             raise RuntimeError("expected cache hits across the sustained and repeated reads")

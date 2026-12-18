@@ -677,14 +677,16 @@ placement rules. It gives no snapshot guarantee across racing host writes.
 
 The [read-only experiment](BENCHMARKS.md#shared-read-validation) pairs
 [Generation.zig](../src/hvf/Generation.zig) with the [experimental guest](../guest/kernel/generation.h).
-It changes no live mount defaults.
+The paired serial host selects [balanced validation](#balanced-read-only-binds) for read-only projects.
 
 - The smoke process maps a zero-padded 16 KiB page read-only at IPA
   `0x30000000` before VM entry, below RAM and outside all queue ranges.
-  Linux maps the first 4 KiB as cacheable. Five aligned little-endian
+  Linux maps the full structure as cacheable. Five aligned little-endian
   u64 values at offsets 0, 8, 16, 24 and 32 hold the export generation,
   grant number, maximum validation age in ns, completed poll counter
-  and demand flag. Only the host writes this page.
+  and demand flag. At offset 40 the balanced reader uses 1,024 more
+  aligned u64 stamps. The 8,232-byte structure spans three 4 KiB guest
+  pages. Only the host writes this memory.
   Its static lifetime covers VM destruction even after failed startup.
 - Wick increments the grant at start and exit. Odd grants are active.
   The private bit 31 of FUSE OPEN output marks a watched buffered file.
@@ -750,10 +752,20 @@ up to 64 KiB or files with known size up to 64 KiB go straight to FUSE.
 Larger requests use demand validation and a supplemental attribute check
 about once per millisecond per open. Watch failure, contention or loss of
 validation takes the direct path. Generation zero disables cache reuse
-until shutdown. The generation is export-wide, so unrelated edits can
-force refills.
+until shutdown.
 
-On generation change or one second after starting validation, the next
+The host passes the FUSE node ID as the vnode filter's kevent64 user
+data. For each event in a valid batch, it stores the batch generation
+in the slot indexed by the low ten bits of that ID. It releases the
+validation lock after publishing every affected stamp. Linux uses the
+same index from `ff->nodeid` both before and under the inode lock.
+Two IDs sharing a slot invalidate together. There is no eviction or
+ownership transfer, and a lost watch poisons the whole table through
+the global zero check. The independent OPEN checks remain in place.
+The managed publisher still advances the whole export. See the
+[neighbor edit benchmark](BENCHMARKS.md#unrelated-bind-edits).
+
+On a bucket change or one second after starting validation, the next
 bulk read refreshes size and discards the inode's clean pages under the
 inode lock. Hits never extend the deadline. A host store through an
 existing writable mapping can escape both vnode events and timestamp

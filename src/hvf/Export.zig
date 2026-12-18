@@ -689,7 +689,9 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                         std.debug.assert(cache.queue == null and !self.writable());
                         if (changes.page.generation.load(.acquire) == 0) return reply.fail(.STALE);
                         flags |= Generation.tracked | Generation.managed;
-                    } else if (flags & abi.FOPEN_DIRECT_IO == 0 and changes.watch(node.fd)) {
+                    } else if (flags & abi.FOPEN_DIRECT_IO == 0 and
+                        changes.watch(node.fd, node.id))
+                    {
                         flags |= Generation.tracked;
                         if (Generation.isBalanced(changes.mode)) flags |= Generation.balanced;
                     } else if (Generation.isBalanced(changes.mode)) {

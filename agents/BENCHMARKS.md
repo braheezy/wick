@@ -1724,6 +1724,44 @@ distant range. All three two-region runs and the final control saw all
 three new bytes after 1.1 seconds. The immediate single-MiB mapped
 check remained stale. Keep this case when changing expiry or refill.
 
+### Unrelated bind edits
+
+Run the [balanced command](#balanced-read-only-binds) with the paired
+kernel. After the 80 GiB loop, prime a small file and the existing 1 GiB
+input. Before each of eight timed reads, overwrite the small file in
+place and verify the new version in a separate container. Time only the
+unchanged GiB read including container launch. The neighbor rate divides
+8 GiB by the sum of the eight durations. Each row uses a fresh VM,
+2 vCPUs, 8 GiB and ReleaseSafe. The control used the host and kernel
+from fea5d80 with this same Python fixture.
+
+| Validation scope | Neighbor MiB/s | Warm MiB/s | Sustained MiB/s | Host placement GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Whole export | 4043 | 18593 | 23117 | 19.02 |
+| Whole export | 4099 | 18556 | 23239 | 19.86 |
+| Whole export, repeat | 4058 | 18651 | 22744 | 19.47 |
+| Node buckets | 11906 | 16505 | 19728 | 13.02 |
+| Node buckets | 11958 | 15787 | 19374 | 13.02 |
+| Node buckets, repeat | 12879 | 18637 | 23316 | 12.02 |
+
+The repeats ran back to back after the first four runs. Mean throughput
+after unrelated edits rose from 4,067 to 12,248 MiB/s. Host placement
+covers the entire fixture, including the 80 GiB loop, 60 launches and
+visibility probes. The reduction is consistent with avoiding repeated
+full-file transfers. The one-second deadline can still force a refill
+during the eight reads. Unchanged-file throughput varied. Sustained
+rates averaged 23,033 versus 20,806 MiB/s and the final pair reversed
+the difference. Recheck under controlled host load before attributing
+the difference to validation cost.
+
+The [balanced reader](NOTES.md#balanced-read-only-binds) still observed
+ordinary edits on held files. Mapped edits were stale on the immediate
+bulk read and visible after 1.1 seconds. The small pread and sendfile
+probes saw 200 versions each for ordinary and mapped edits without a
+stale byte. The managed control saw 200 mapped versions. Injecting
+watcher loss on validation eight switched both bulk probes to fresh
+direct reads. Host tests cover collisions and multiple events in a batch.
+
 ### Cooperative generation cache
 
 Apple Silicon, ReleaseSafe, 2 vCPUs, 8 GiB, paired generation kernel.

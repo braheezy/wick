@@ -14,14 +14,18 @@ struct wisp_page {
 	u64 max_age_ns;
 	u64 completed_polls;
 	u64 demand;
+	u64 buckets[1024];
 };
+
+static_assert(offsetof(struct wisp_page, buckets) == 40);
+static_assert(sizeof(struct wisp_page) <= SZ_16K);
 
 static const struct wisp_page *wisp_page;
 static void __iomem *wisp_validate;
 
 static int __init wisp_map(void)
 {
-	wisp_page = ioremap_cache(0x30000000, PAGE_SIZE);
+	wisp_page = ioremap_cache(0x30000000, sizeof(*wisp_page));
 	/* Private Wisp ABI. An aligned 32-bit read requests one check. */
 	wisp_validate = ioremap(0x30004000, PAGE_SIZE);
 	return 0;
@@ -70,6 +74,19 @@ static bool wisp_expired(struct fuse_inode *fi, u64 epoch, bool balanced)
 	       (balanced && ktime_get_ns() >= smp_load_acquire(&fi->wisp_until_ns));
 }
 
+/* Linux 6.12.121 fuse_file_open stores the FUSE node ID in ff->nodeid.
+ * Aliases in the fixed table invalidate together. Global zero still
+ * disables all buckets. Managed publishers always cover the whole tree. */
+static u64 wisp_epoch(struct fuse_file *ff)
+{
+	u64 generation = smp_load_acquire(&wisp_page->generation);
+	unsigned int bucket = ff->nodeid % ARRAY_SIZE(wisp_page->buckets);
+
+	if (!generation || !(ff->open_flags & WISP_BALANCED))
+		return generation;
+	return smp_load_acquire(&wisp_page->buckets[bucket]);
+}
+
 static ssize_t wisp_epoch_read(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
@@ -86,12 +103,12 @@ static ssize_t wisp_epoch_read(struct kiocb *iocb, struct iov_iter *to)
 	if (balanced && (iov_iter_count(to) <= SZ_64K ||
 			 i_size_read(inode) <= SZ_64K || !wisp_observed(now)))
 		return fuse_direct_read_iter(iocb, to);
-	epoch = smp_load_acquire(&wisp_page->generation);
+	epoch = wisp_epoch(ff);
 	if (!epoch)
 		return balanced ? fuse_direct_read_iter(iocb, to) : -ESTALE;
 	if (wisp_expired(fi, epoch, balanced)) {
 		inode_lock(inode);
-		epoch = smp_load_acquire(&wisp_page->generation);
+		epoch = wisp_epoch(ff);
 		if (!epoch) {
 			err = -ESTALE;
 		} else if (wisp_expired(fi, epoch, balanced)) {

@@ -21,6 +21,8 @@ pub const balanced: u32 = 1 << 29;
 pub const managed: u32 = 1 << 30;
 pub const tracked: u32 = 1 << 31;
 const page_bytes = 16384;
+const bucket_count = 1024;
+const buckets_offset = 40;
 const address = 0x30000000;
 // Unmapped IPA. The requesting vCPU handles this 32-bit load.
 pub const validate_address = address + page_bytes;
@@ -30,11 +32,14 @@ pub const Page = extern struct {
     max_age_ns: u64 = std.time.ns_per_ms,
     completed_polls: Word = .init(0),
     demand: u64 = 0,
-    padding: [page_bytes - 40]u8 = @splat(0),
+    // A collision only forces an extra refill. No table ownership or eviction.
+    buckets: [bucket_count]Word = @splat(.init(1)),
+    padding: [page_bytes - buckets_offset - bucket_count * @sizeOf(Word)]u8 = @splat(0),
 };
 
 comptime {
     std.debug.assert(@sizeOf(Page) == page_bytes);
+    std.debug.assert(@offsetOf(Page, "buckets") == buckets_offset);
     std.debug.assert(@offsetOf(Page, "lease") == 8);
     std.debug.assert(@offsetOf(Page, "max_age_ns") == 16);
     std.debug.assert(@offsetOf(Page, "completed_polls") == 24);
@@ -128,9 +133,9 @@ fn commit(self: *Generation, command: u8) bool {
     return self.page.generation.load(.acquire) != 0;
 }
 
-pub fn watch(self: *Generation, fd: c_int) bool {
+pub fn watch(self: *Generation, fd: c_int, node_id: u64) bool {
     if (self.page.generation.load(.acquire) == 0) return false;
-    @import("watch_fd.zig").watch64(self.queue, fd) catch {
+    @import("watch_fd.zig").watch64(self.queue, fd, node_id) catch {
         self.disable();
         return false;
     };
@@ -173,7 +178,18 @@ pub fn validate(context: *anyopaque) u32 {
         self.disable();
         return 0;
     }
-    if (n != 0) self.changed();
+    if (n != 0) {
+        self.changed();
+        if (isBalanced(self.mode)) {
+            // validate owns the queue until every affected bucket is published.
+            // One batch gets one stamp. Global zero overrides all local stamps.
+            const epoch = self.page.generation.load(.acquire);
+            for (events[0..@intCast(n)]) |event| {
+                const index = event.udata % bucket_count;
+                self.page.buckets[index].store(epoch, .release);
+            }
+        }
+    }
     return @intFromBool(self.page.generation.load(.acquire) != 0);
 }
 
@@ -246,7 +262,7 @@ test "an exhausted or failed generation stays disabled" {
     state.changed();
     try std.testing.expectEqual(0, page.generation.load(.acquire));
     page.generation.store(1, .release);
-    try std.testing.expect(!state.watch(0));
+    try std.testing.expect(!state.watch(0, 1));
     state.changed();
     try std.testing.expectEqual(0, page.generation.load(.acquire));
 }
@@ -262,7 +278,7 @@ test "a watched file advances the shared generation and the worker joins" {
     for ([_]Mode{ .normal, .fence, .loss }) |mode| {
         try state.start(t.io, &page, mode);
         defer state.stop();
-        try t.expect(state.watch(file.handle));
+        try t.expect(state.watch(file.handle, 1));
         state.requestPolls();
         try file.writePositionalAll(t.io, @tagName(mode), 0);
         for (0..100) |_| {
@@ -271,7 +287,7 @@ test "a watched file advances the shared generation and the worker joins" {
         }
         if (mode == .loss) {
             try t.expectEqual(0, page.generation.load(.acquire));
-            try t.expect(!state.watch(file.handle));
+            try t.expect(!state.watch(file.handle, 1));
             continue;
         }
         try t.expect(page.generation.load(.acquire) > 1);
@@ -299,7 +315,7 @@ test "demand consumes changes only on request and declines contention" {
         try state.start(t.io, &page, mode);
         defer state.stop();
         try t.expect(state.thread == null);
-        try t.expect(state.watch(file.handle));
+        try t.expect(state.watch(file.handle, 1));
         try file.writePositionalAll(t.io, "edit", 0);
         state.checking.store(true, .release);
         try t.expectEqual(0, validate(&state));
@@ -341,4 +357,38 @@ test "a malformed publication permanently disables managed reads" {
     try std.testing.expect(!state.commit('?'));
     try std.testing.expect(!state.commit('P'));
     try std.testing.expectEqual(0, page.generation.load(.acquire));
+}
+
+test "balanced event batches stamp only the affected buckets, including collisions" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const first = try tmp.dir.createFile(t.io, "first", .{});
+    defer first.close(t.io);
+    const second = try tmp.dir.createFile(t.io, "second", .{});
+    defer second.close(t.io);
+    const alias = try tmp.dir.createFile(t.io, "alias", .{});
+    defer alias.close(t.io);
+    var page: Page align(page_bytes) = .{};
+    var state: Generation = undefined;
+    try state.start(t.io, &page, .balanced);
+    defer state.stop();
+    const node_id: u64 = (1 << 62) + 23;
+    try t.expect(state.watch(first.handle, node_id));
+    try t.expect(state.watch(second.handle, node_id + 1));
+    try t.expect(state.watch(alias.handle, node_id + bucket_count));
+
+    try first.writePositionalAll(t.io, "first", 0);
+    try second.writePositionalAll(t.io, "second", 0);
+    try t.expectEqual(1, validate(&state));
+    try t.expectEqual(2, page.buckets[23].load(.acquire));
+    try t.expectEqual(2, page.buckets[24].load(.acquire));
+    try t.expectEqual(1, page.buckets[25].load(.acquire));
+
+    try alias.writePositionalAll(t.io, "collision", 0);
+    try t.expectEqual(1, validate(&state));
+    try t.expectEqual(3, page.buckets[23].load(.acquire));
+    try t.expectEqual(2, page.buckets[24].load(.acquire));
+    try t.expectEqual(1, validate(&state));
+    try t.expectEqual(3, page.generation.load(.acquire));
 }
