@@ -92,10 +92,11 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 ## 5. Docker performance parity (in progress)
 
 Run the [full Docker matrix](BENCHMARKS.md#docker-performance-parity)
-for performance comparisons. All 17 workloads are represented. Nine ran on
-both engines, seven lack Wick support and nginx failed during pull.
-The [Kiri 0.3.3 rerun](BENCHMARKS.md#comparison-after-snapshot-discovery)
-favored Wick on four shared medians. The [Lua probe](BENCHMARKS.md#developer-workloads-after-snapshot-discovery)
+for performance comparisons. The [December 17 rerun](BENCHMARKS.md#full-comparison-after-image-compatibility)
+covered all 17 workloads. Wick led 8 of 15 shared medians and 6 slow
+tails. BuildKit is unsupported and stock nginx cannot write its cache
+directory. The largest gaps were live bind reads and container density.
+The [Lua probe](BENCHMARKS.md#developer-workloads-after-snapshot-discovery)
 measured 23 ms per verified save and rebuild with a running tmpfs
 replica, but 659 ms to install and build on first use. Profile initial
 replica population and repeated small-file opens before tuning more
@@ -110,8 +111,8 @@ showed large gaps in bind reads and exec start. [Larger direct reads](BENCHMARKS
 more than doubled two-vCPU throughput. [Bounded peer waits](BENCHMARKS.md#peer-parking-and-guest-cache-trials)
 added 8% in paired runs. A [persistent guest mount](BENCHMARKS.md#persistent-mount-results)
 now supports reuse between containers in a read-only benchmark with
-host invalidation on reopen. Keep direct reads for live binds until a
-held descriptor can reliably observe concurrent edits. [Mount-specific readahead](BENCHMARKS.md#first-buffered-read)
+host invalidation on reopen. Keep direct reads for live binds requiring
+immediate visibility. [Mount-specific readahead](BENCHMARKS.md#first-buffered-read)
 reduced the initial fill to about 2,048 requests per GiB. [First-touch controls](BENCHMARKS.md#first-touch-controls)
 favor sparse startup. Host preparation improved first reads but added more
 startup time and memory. [First launch and first transfer](BENCHMARKS.md#first-launch-and-first-transfer)
@@ -147,7 +148,7 @@ The [held descriptor experiment](BENCHMARKS.md#held-descriptor-invalidation)
 caught restored-mtime edits with a separate ctime-aware kernel but
 revalidating on every read cost nearly half the warm throughput.
 The [shared generation probe](BENCHMARKS.md#shared-read-validation)
-reached Kiri-class warm throughput on read-only inputs. Keep live binds
+reached Kiri-class warm throughput on read-only inputs. Stock live binds stay
 direct. [Ordered host edits](BENCHMARKS.md#ordered-host-edits) exposed
 stale bytes inside the 1 ms interval and on mapped pages. The poll
 completion check passed the stalled-watcher probe at higher CPU cost.
@@ -155,8 +156,11 @@ Before expanding it, test racing fills and grant revocation, establish
 event ordering and measure contention between two filesystem clients.
 The experimental guest rejects buffered mmap. [Demand validation](BENCHMARKS.md#demand-driven-validation)
 removed the polling thread and nearly halved CPU cost versus the fence.
-Host mapped writes stayed stale even with per-read GETATTR. Limit cache
-experiments to immutable inputs or writers that participate in invalidation.
+Host mapped writes stayed stale even with per-read GETATTR. The [balanced policy](BENCHMARKS.md#balanced-read-only-binds) now runs by
+default for serial read-only projects with the paired generation kernel.
+Warm throughput approached Kiri. Reduce sustained refill cost and measure
+concurrent writers and readers before extending it to more configurations.
+Preserve the expiry for silent mapped edits.
 Keep direct reads as the correctness control for arbitrary host writers.
 The [cooperative generation cache](BENCHMARKS.md#cooperative-generation-cache)
 passed ordered mapped writes with an explicit host publication barrier.
@@ -177,7 +181,7 @@ Before product use establish how to pause edits during capture or
 obtain a consistent source view.
 Guest pages remain private to each VM.
 The [six-image check](DETACHED.md#docker-hub-image-compatibility) passed
-on the streaming pool. Rerun the full matrix with the pooled stream,
+on the streaming pool. The full matrix now includes the pooled stream,
 concurrency and stats rows. Keep the stock nginx failure visible until
 its default paths work under the container user policy. Track BuildKit
 and PostgreSQL initialization separately.

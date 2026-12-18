@@ -101,6 +101,7 @@ class Bench:
         self.snapshot = False
         self.cache_probe = False
         self.prime = False
+        self.soak = False
         self.prefix = "wp" + secrets.token_hex(5)
         self.env = dict(PATH=os.environ["PATH"], HOME=str(root),
                         DOCKER_CONFIG=str(root / "config"), DOCKER_HOST="unix://" + path)
@@ -419,8 +420,8 @@ def race(probe, staging, program, image, policy, output, seed):
     from contextlib import ExitStack
     host_mapped = policy.endswith("-mapped")
     policy = policy.removesuffix("-mapped")
-    if policy not in ("direct", "auto", "generation", "delayed", "loss", "fence",
-                      "stalled", "demand", "demand-loss", "managed"):
+    if policy not in ("direct", "strict", "stock", "auto", "generation", "delayed", "loss", "fence",
+                      "stalled", "demand", "demand-loss", "managed", "balanced"):
         raise ValueError("unknown race policy")
 
     def run(bench):
@@ -491,9 +492,11 @@ def race(probe, staging, program, image, policy, output, seed):
         print("race", policy, seen, stale, wait, old_splice, old_map, final, final_map, err, flush=True)
         return valid
 
+    direct = {"strict": "project-direct", "stock": "project-ro"}.get(policy)
     return wick(probe, staging, image, "serve", output, seed, runner=run,
-                cache_probe=policy != "direct", auto_invalidate=policy == "auto",
-                generation=policy if policy not in ("direct", "auto") else None,
+                cache_probe=not direct and policy != "direct", auto_invalidate=policy == "auto",
+                direct_export=direct,
+                generation=None if direct or policy in ("direct", "auto") else policy,
                 race_probe=True)
 
 
@@ -1030,6 +1033,13 @@ def bind_read(bench):
     bench.emit(name="storage.bind.batch", status="ok", ns=batch_ns,
                value=4096e9 / batch_ns, unit="MiB/s")
     print("four reads in one container MiB/s", round(4096e9 / batch_ns, 3), flush=True)
+    if bench.soak:
+        start = now()
+        run("for i in $(seq 80); do dd if=/d/f of=/dev/null bs=1M 2>/dev/null; done")
+        ns = now() - start
+        bench.emit(name="storage.bind.sustained", status="ok", ns=ns,
+                   value=81920e9 / ns, unit="MiB/s")
+        print("80 GiB sustained MiB/s", round(81920e9 / ns, 3), flush=True)
     if bench.snapshot:
         if run("test ! -e /d/added; head -c5 /d/f; echo") != b"first\n":
             raise RuntimeError("mapped edit leaked into snapshot")
@@ -1095,6 +1105,68 @@ def bind_read(bench):
     return check_bind_visibility(bench, run) and fresh
 
 
+def receive_probe(bench, path):
+    return bench.cli("exec", bench.holder, "sh", "-ec",
+                     f"for i in $(seq 200); do if test -e {path}; then cat {path}; "
+                     "exit 0; fi; sleep .02; done; exit 1")
+
+
+def check_bulk(bench, mapped, allow_delay=False):
+    """Prime a full MiB, then read offset zero through two pre-existing opens."""
+    import mmap
+    writer = "mapped" if mapped else "pwrite"
+    source = bench.project / ("bulk-" + writer)
+    marker = source.name + "-go"
+    source.write_bytes(b"A" * 1048576)
+    script = """
+        cd /d
+        exec 3<"$1" 4<"$1"
+        sample() {
+            dd bs=1M count=1 of=/tmp/blob 2>/dev/null
+            test "$(wc -c </tmp/blob)" = 1048576
+            head -c1 /tmp/blob
+        }
+        sample <"$1" > /tmp/first
+        mv /tmp/first /tmp/ready
+        for i in $(seq 150); do
+            if test -e "$2"; then
+                sample <&3 >/tmp/next
+                sleep 1.1
+                sample <&4 >>/tmp/next
+                mv /tmp/next /tmp/result
+                sleep 60
+                exit 0
+            fi
+            sleep .02
+        done
+        exit 1
+    """
+
+    with source.open("r+b") as stream, mmap.mmap(stream.fileno(), 4096) as view:
+        view[0] = ord("A")  # Dirty before priming, keep the mapping live.
+        with bench.service(bench.holder, "--network", "none", "-v", f"{bench.project}:/d:ro",
+                           "alpine", "sh", "-ec", script, "sh", source.name, marker):
+            if receive_probe(bench, "/tmp/ready") != b"A":
+                raise RuntimeError("bulk read priming failed")
+            if mapped:
+                view[0] = ord("B")
+            else:
+                stamp = source.stat()
+                os.pwrite(stream.fileno(), b"B", 0)
+                os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            if os.pread(stream.fileno(), 1, 0) != b"B":
+                raise RuntimeError("missing bulk host edit")
+            (bench.project / marker).touch()
+            observed = receive_probe(bench, "/tmp/result")
+    if observed not in (b"AA", b"AB", b"BA", b"BB"):
+        raise RuntimeError(("unexpected bulk read", observed))
+    for phase, value in zip(("immediate", "late"), observed):
+        bench.emit(name=f"storage.bind.bulk.{writer}.{phase}",
+                   status="ok" if value == ord("B") else "stale")
+    print("bulk", writer, observed, flush=True)
+    return observed == b"BB" or (mapped and allow_delay and observed == b"AB")
+
+
 def check_cached_handles(bench):
     """Order host changes after reads on four open, read-only descriptors."""
     names = ("modified", "restored", "truncated", "renamed")
@@ -1140,14 +1212,9 @@ def check_cached_handles(bench):
         exit 1
     """
 
-    def receive(path):
-        return bench.cli("exec", bench.holder, "sh", "-ec",
-                         f"for i in $(seq 100); do if test -e {path}; then cat {path}; "
-                         "exit 0; fi; sleep .02; done; exit 1")
-
     with bench.service(bench.holder, "--network", "none", "-v", f"{bench.project}:/d:ro",
                        "alpine", "sh", "-ec", script):
-        if receive("/tmp/ready") != b"aaaa":
+        if receive_probe(bench, "/tmp/ready") != b"aaaa":
             raise RuntimeError("held descriptor priming failed")
         for name in names[:2]:
             path = bench.project / name
@@ -1162,13 +1229,13 @@ def check_cached_handles(bench):
         swap.replace(bench.project / "renamed")
         bench.publish()
         (bench.project / "go").touch()
-        data = receive("/tmp/result")
+        data = receive_probe(bench, "/tmp/result")
         if bench.publisher is not None:
             bench.publisher.shutdown(socket.SHUT_WR)
             if bench.publisher.recv(1):
                 raise RuntimeError("unexpected publication in flight")
             (bench.project / "lost").touch()
-            receive("/tmp/denied")
+            receive_probe(bench, "/tmp/denied")
             bench.emit(name="storage.bind.publisher_loss", status="ok")
             print("publisher loss denied held and new reads", flush=True)
     parts = data.split(b".\n")
@@ -1256,21 +1323,28 @@ def check_generation(log, mode, race_probe):
     if match is None:
         raise RuntimeError("missing generation counters")
     epoch, lease = map(int, match.groups())
-    lost = mode in ("loss", "demand-loss") or (mode == "managed" and not race_probe)
+    lost = mode in ("loss", "demand-loss", "balanced-loss") or (mode == "managed" and not race_probe)
     if mode == "managed" and race_probe and epoch != 201:
         raise RuntimeError(("unexpected publication count", epoch))
-    if lease == 0 or lease % 2 or epoch == 1 or (epoch == 0) != lost:
+    bypass = mode == "balanced" and race_probe
+    if lease == 0 or lease % 2 or (epoch == 1 and not bypass) or (epoch == 0) != lost:
         raise RuntimeError(("unexpected watcher or grant state", epoch, lease))
+    if bypass and not re.search(rb"validation_requests=0\b", report):
+        raise RuntimeError("small reads did not bypass the cache")
     if mode in ("fence", "stalled"):
         polls = re.search(rb"polls=(\d+)", report)
         if polls is None or int(polls[1]) <= 1:
             raise RuntimeError("host poll fence inactive")
-    if mode in ("demand", "demand-loss"):
+    if mode in ("demand", "demand-loss", "balanced", "balanced-loss") and not bypass:
         count = re.search(rb"validation_requests=(\d+)", report)
         if count is None or int(count[1]) < 8:
             raise RuntimeError("missing guest validation requests")
-        if mode == "demand-loss" and int(count[1]) != 8:
+        if mode in ("demand-loss", "balanced-loss") and int(count[1]) != 8:
             raise RuntimeError("watch failure did not disable the fast path")
+    if mode == "balanced" and not race_probe:
+        data = re.search(rb"project cache .*read_bytes=(\d+)", report)
+        if data is None or int(data[1]) >= 48 * 1024**3:
+            raise RuntimeError("expected cache hits across the 80 GiB soak")
     if mode in ("generation", "fence", "demand", "managed") and not race_probe:
         attrs = re.search(rb"visibility lookup=\d+ getattr=(\d+)", report)
         if attrs is None or int(attrs[1]) >= 4096:
@@ -1291,7 +1365,7 @@ def publisher_pair(enabled):
 def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
          cache_probe=False, prime=False, after_shutdown=None, place_reads=False, staged=False,
          auto_invalidate=False, generation=None, race_probe=False, snapshot=False, merge=False, small_reads=False,
-         parallel_reads=False):
+         parallel_reads=False, direct_export=None):
     delay = runner is bind_delay
     if mode not in MATRIX or (mode == "serve" or delay) != bool(seed):
         raise ValueError("expected pair, nat or serve with a disposable ext4 seed")
@@ -1310,7 +1384,9 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
             project.chmod(0o777)
             shutil.copyfile(seed, root / "disk")
             export = "project-cache-probe" if cache_probe else "project-rw"
-            if snapshot:
+            if direct_export:
+                export = direct_export
+            elif snapshot:
                 hints = snapshot in ("snapshot", "snapshot-many")
                 export = "project-snapshot" if hints else "project-snapshot-plain"
                 populate_bind(project / "f", prefix=b"first")
@@ -1331,6 +1407,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 export = "project-rw-merge"
             elif staged:
                 export = "project-rw-staged"
+            elif generation == "balanced":
+                export = "project-ro"
             elif generation:
                 export = "project-cache-" + generation
             elif auto_invalidate:
@@ -1360,6 +1438,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 bench.publisher = writer
                 bench.snapshot = snapshot
                 bench.cache_probe = cache_probe
+                bench.soak = generation == "balanced"
                 bench.prime = prime
                 if not race_probe and generation in ("loss", "delayed", "unbounded", "stalled"):
                     bench.cli("pull", "-q", "alpine", timeout=300)
@@ -1368,6 +1447,9 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                     result = runner(bench)
                 if auto_invalidate and not race_probe:
                     result = check_cached_handles(bench) and result
+                    if generation in ("balanced", "balanced-loss"):
+                        result = check_bulk(bench, False) and result
+                        result = check_bulk(bench, True, allow_delay=bench.soak) and result
                 for ref in store.glob("ref-*"):
                     print(ref.name, ref.read_text().strip(), flush=True)
                 vm.terminate()
@@ -1398,6 +1480,10 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                                entries=expected[0], size_bytes=expected[1], policy=snapshot, hints=advised,
                                value=ns / 1e6, unit="ms")
                     print("snapshot capture ms", ns / 1e6, flush=True)
+                if direct_export:
+                    log.seek(0)
+                    if any(b"project generation=" in line for line in log):
+                        raise RuntimeError("expected direct project")
                 if generation:
                     check_generation(log, generation, race_probe)
                 if result is False:
@@ -1427,7 +1513,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["compare"]:
         sys.exit(compare(*sys.argv[2:]))
     _, engine, socket_path, output = sys.argv
-    engines = ("kiri", "kiri-read", "kiri-cache", "kiri-primed", "kiri-held")
+    engines = ("kiri", "kiri-read", "kiri-cache", "kiri-primed", "kiri-held", "kiri-balanced")
     if engine not in engines or not Path(socket_path).is_socket():
         raise ValueError("expected kiri and explicit Unix socket")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
@@ -1443,11 +1529,16 @@ if __name__ == "__main__":
         bench = Bench("kiri", socket_path, root, stream)
         if engine != "kiri":
             bench.cache_probe = engine != "kiri-read"
-            bench.prime = engine in ("kiri-primed", "kiri-held")
-            if not bind_read(bench):
+            bench.prime = engine in ("kiri-primed", "kiri-held", "kiri-balanced")
+            bench.soak = engine == "kiri-balanced"
+            result = bind_read(bench)
+            if engine in ("kiri-held", "kiri-balanced"):
+                result = check_cached_handles(bench) and result
+            if bench.soak:
+                result = check_bulk(bench, False) and result
+                result = check_bulk(bench, True, allow_delay=True) and result
+            if not result:
                 raise RuntimeError("bind visibility or access check failed")
-            if engine == "kiri-held" and not check_cached_handles(bench):
-                raise RuntimeError("held descriptor check failed")
         else:
             bench.run()
 

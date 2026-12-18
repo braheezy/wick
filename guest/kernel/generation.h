@@ -1,9 +1,12 @@
 // Linux 6.12.121 fs/fuse/file.c. Private test ABI with src/hvf/Generation.zig.
-// Only the paired Wisp guest may interpret bit 31 on a buffered OPEN.
+// Only the paired Wisp guest may interpret these private flags on a buffered OPEN.
 #include <linux/io.h>
 
 #define WISP_TRACKED BIT(31)
 #define WISP_MANAGED BIT(30)
+#define WISP_BALANCED BIT(29)
+
+static ssize_t fuse_direct_read_iter(struct kiocb *iocb, struct iov_iter *to);
 
 struct wisp_page {
 	u64 generation;
@@ -61,35 +64,60 @@ static bool wisp_observed(u64 start)
  * fuse_alloc_inode zeroes the private epoch. Serialize misses across opens
  * and wait for locked readahead folios before publishing the new epoch.
  */
-static ssize_t wisp_managed_read(struct kiocb *iocb, struct iov_iter *to)
+static bool wisp_expired(struct fuse_inode *fi, u64 epoch, bool balanced)
+{
+	return smp_load_acquire(&fi->wisp_epoch) != epoch ||
+	       (balanced && ktime_get_ns() >= smp_load_acquire(&fi->wisp_until_ns));
+}
+
+static ssize_t wisp_epoch_read(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
 	struct fuse_file *ff = file->private_data;
 	struct inode *inode = file_inode(file);
 	struct fuse_inode *fi = get_fuse_inode(inode);
-	u64 epoch = smp_load_acquire(&wisp_page->generation);
+	bool balanced = ff->open_flags & WISP_BALANCED;
+	u64 epoch, now = balanced ? ktime_get_ns() : 0;
 	int err = 0;
 
+	/* Small transfers and uncertain observations bypass all cached data.
+	 * Large reads amortize the trap. Even an invisible mapped writer must
+	 * eventually be observed, so hits never advance the inode deadline. */
+	if (balanced && (iov_iter_count(to) <= SZ_64K ||
+			 i_size_read(inode) <= SZ_64K || !wisp_observed(now)))
+		return fuse_direct_read_iter(iocb, to);
+	epoch = smp_load_acquire(&wisp_page->generation);
 	if (!epoch)
-		return -ESTALE;
-	if (smp_load_acquire(&fi->wisp_epoch) != epoch) {
+		return balanced ? fuse_direct_read_iter(iocb, to) : -ESTALE;
+	if (wisp_expired(fi, epoch, balanced)) {
 		inode_lock(inode);
 		epoch = smp_load_acquire(&wisp_page->generation);
 		if (!epoch) {
 			err = -ESTALE;
-		} else if (fi->wisp_epoch != epoch) {
+		} else if (wisp_expired(fi, epoch, balanced)) {
 			fuse_invalidate_attr(inode);
 			err = fuse_update_attributes(inode, file, STATX_SIZE);
 			if (!err)
 				err = invalidate_inode_pages2(inode->i_mapping);
-			if (!err)
+			if (!err) {
+				if (balanced) {
+					WRITE_ONCE(ff->wisp_checked_ns, now);
+					smp_store_release(&fi->wisp_until_ns, now + NSEC_PER_SEC);
+				}
 				smp_store_release(&fi->wisp_epoch, epoch);
+			}
 		}
 		inode_unlock(inode);
-		if (err)
-			return err;
 		if (ff->wisp_lease != wisp_lease())
 			return -EACCES;
+		if (err)
+			return balanced ? fuse_direct_read_iter(iocb, to) : err;
+	}
+	if (balanced && now - READ_ONCE(ff->wisp_checked_ns) >= NSEC_PER_MSEC) {
+		err = fuse_update_attributes(inode, file, STATX_SIZE);
+		if (err)
+			return err;
+		WRITE_ONCE(ff->wisp_checked_ns, now);
 	}
 	return generic_file_read_iter(iocb, to);
 }
@@ -106,8 +134,8 @@ static ssize_t wisp_read(struct kiocb *iocb, struct iov_iter *to)
 
 	if (!(ff->wisp_lease & 1) || ff->wisp_lease != wisp_lease())
 		return -EACCES;
-	if (ff->open_flags & WISP_MANAGED)
-		return wisp_managed_read(iocb, to);
+	if (ff->open_flags & (WISP_MANAGED | WISP_BALANCED))
+		return wisp_epoch_read(iocb, to);
 	/* Age from the start of validation. A hit never renews the interval. */
 	now = ktime_get_ns();
 	limit = READ_ONCE(wisp_page->max_age_ns);

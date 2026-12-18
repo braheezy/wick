@@ -3,7 +3,7 @@
 ## Docker performance parity
 
 [Harness](../wick/parity_bench.py) based on [kiri-bench 1.1.0, lines 265–549](https://github.com/libracoder/kiri-bench/blob/a4e471cfe584f8aaaf5ba0166d7a00c21835a12a/kiri_bench.py#L265-L549).
-M3 Pro, Docker CLI 29.10.2, Linux ARM64 Alpine manifest
+Original baseline on M3 Pro, Docker CLI 29.10.2, Linux ARM64 Alpine manifest
 `sha256:ca854714302d4ae20c984954864dd1e314230ddbf2164d78300429d975f9c306`.
 One engine at a time. Kiri 0.3.2 Linux 6.18.58 and Wick ReleaseSafe
 Linux 6.12.121-wisp both used two vCPUs and 8 GiB configured RAM for
@@ -16,6 +16,61 @@ subject to each backend's durability semantics.
 Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
+
+### Full comparison after image compatibility
+
+December 17, 2026. Wick `a060bba` ReleaseSafe ran first, then Kiri 0.3.3.
+Apple M3 Pro, Docker CLI 29.10.2, two vCPUs and 8 GiB configured per VM.
+Wick used Linux 6.12.121-wisp with the stock kernel for serial and NAT
+workloads and the streaming kernel for the 20-slot pool. Kiri used
+Linux 6.18-kiri with dynamic ballooning. Verified the Linux ARM64
+manifests in Kiri's registry indexes against the Wick store for Alpine
+`b5ac4df5e996`, nginx `a8fb18930226` and iperf3 `ca9a67845f80`.
+The live bind uses ordinary direct reads. The cooperative cache and
+native Wick CLI are outside this [Docker comparison](#reproduce).
+
+Wick led 8 of 15 shared medians and 6 of 15 slow tails. Kiri completed
+all 17 workloads. Cells show median / slow tail. The last column gives
+Wick speed divided by Kiri speed using medians. Higher than one favors
+Wick. Small differences are descriptive for this run.
+
+| Workload | Unit | Kiri | Wick | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| cli.run | ms | 22.185 / 29.253 | 17.316 / 20.012 | 1.281× |
+| cli.build | ms | 450.328 / 544.981 | unsupported | — |
+| cli.pull.warm | ms | 170.788 / 176.831 | 201.382 / 240.923 | 0.848× |
+| storage.bind.write | MiB/s | 1466.341 / 1300.591 | 1994.609 / 1512.271 | 1.360× |
+| storage.bind.read | MiB/s | 16130.387 / 15031.009 | 5755.924 / 5358.455 | 0.357× |
+| storage.volume.write | MiB/s | 1773.036 / 1108.959 | 1472.614 / 1363.641 | 0.831× |
+| storage.volume.read | MiB/s | 18478.974 / 18248.457 | 19827.862 / 17914.143 | 1.073× |
+| cli.exec | ms | 17.495 / 18.965 | 16.943 / 21.305 | 1.033× |
+| api.lifecycle | ms | 3.781 / 5.006 | 1.549 / 2.513 | 2.441× |
+| api.exec | ms | 0.776 / 1.141 | 0.608 / 0.754 | 1.277× |
+| resources.density | containers/s | 19.973 / 19.565 | 13.791 / 13.757 | 0.691× |
+| cli.parallel | containers/s | 121.117 / 114.639 | 106.197 / 100.358 | 0.877× |
+| cli.stdout | MiB/s | 265.965 / 242.307 | 240.182 / 234.868 | 0.903× |
+| cli.stdin | MiB/s | 134.723 / 134.345 | 129.467 / 121.637 | 0.961× |
+| network.iperf.single | Gbit/s | 4.494 / 4.310 | 6.671 / 6.194 | 1.485× |
+| network.iperf.parallel | Gbit/s | 6.514 / 6.472 | 6.892 / 4.482 | 1.058× |
+| network.http.connections | requests/s | 1912.284 / 1823.554 | failed | — |
+
+- The lifecycle result includes create, start, wait and remove. Median
+  start was 92 µs on Wick and 1,885 µs on Kiri. Wait went the other way
+  at 951 and 285 µs. Compare total time because the engines acknowledge
+  start at different points in the lifecycle.
+- Live bind reads remain the largest ratio gap at 2.80× in Kiri's favor.
+  The 20-container density test includes stats and cleanup. Wick handled
+  31% fewer containers per second. CLI exec and volume reads favored
+  Wick at the median and Kiri in the slow tail.
+- Both iperf rows use the complete Wick network repeat. The first
+  single-stream median was 7.030 Gbit/s, then the four-stream client
+  exited with status 1 during the last warmup. The cause is unknown.
+  The repeat and Kiri used the same iperf3 3.22.1 launcher with JSON
+  capture. Rates come from the receiver.
+- Wick has no BuildKit endpoint. Stock nginx exited with permission
+  denied creating /var/cache/nginx/client_temp on both runs. Keep
+  the custom [HTTP check](DETACHED.md#docker-hub-image-compatibility)
+  separate from this row.
 
 ### Network after Docker Hub namespace support
 
@@ -1565,6 +1620,62 @@ done
 # Negative control. Also reproducible with auto-mapped and fence-mapped.
 parity_wick -Dwick-volumes=true -- "$image" --bind-race demand-mapped \
   "$work/race-demand-mapped.jsonl" "$work/seed.ext4"
+```
+
+### Balanced read-only binds
+
+Two fresh VMs per engine, 2 vCPUs and 8 GiB, ReleaseSafe Wick and Kiri
+0.3.3. Each primed Alpine run reads a 1 GiB host file with 1 MiB dd
+requests on a read-only bind. Warm is the median of five separate runs
+after three warmups. Batch and sustained run four and eighty passes
+respectively inside one container. All values are MiB/s. This isolates
+read-only binds from the writable Docker parity workload.
+
+| Engine | First | Warm | Warm minimum | Batch | Sustained | After edit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wick | 3868 | 19052 | 17914 | 20977 | 22485 | 4137 |
+| Wick | 3242 | 18475 | 4435 | 20727 | 23321 | 4105 |
+| Kiri | 4722 | 19905 | 18693 | 26992 | 31387 | 4174 |
+| Kiri | 4569 | 18220 | 16751 | 26835 | 29674 | 4552 |
+
+The warm medians overlap. Wick averaged 25% less throughput over 80 GiB.
+The one-second expiry can put a full refill on a single read. Inspect
+the minimum as well as the median. Both Wick runs passed held overwrite,
+restored mtime, truncation, rename and reopen. Both Kiri runs missed the
+first three and returned stale restored contents on reopen.
+
+For bulk visibility, prime 1 MiB, change byte zero on the host, then read
+the whole MiB from offset zero on two already-open descriptors, once
+after the marker and again after sleeping 1.1 s. A restored-time pwrite
+was immediately visible on both Wick runs and one Kiri run. The other
+Kiri run missed both observations. A store through an already dirty host
+mapping was initially stale on both engines. Only Wick saw the new byte
+on the second observation in both runs. Record the first miss even when
+the delayed check passes. Injecting watcher loss at request eight made
+both edits immediately visible on Wick through direct fallback.
+
+Small pread and sendfile checks had zero stale observations across
+188 ordinary and 199 mapped versions with zero validation traps. The
+direct override passed 200 mapped versions and the stock image passed
+198. The managed control passed 199 with explicit publication.
+
+Use the parity setup above. The Kiri command exits unsuccessfully on
+stale data after recording all probes. The balanced command uses
+`project-ro` and verifies guest requests and actual host byte counts.
+
+```sh
+zig build kernel-generation -Dkernel-context=colima-wisp-kernel
+image=zig-out/kernel-generation/Image
+for mode in balanced balanced-loss; do
+  parity_wick -Dwick-volumes=true -- "$image" "--bind-$mode" "$work/$mode.jsonl" "$work/seed.ext4"
+done
+for mode in balanced balanced-mapped strict-mapped managed-mapped; do
+  parity_wick -Dwick-volumes=true -- "$image" --bind-race "$mode" "$work/race-$mode.jsonl" "$work/seed.ext4"
+done
+parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-race stock-mapped "$work/stock.jsonl" "$work/seed.ext4"
+kiri engine start
+python3 -B wick/parity_bench.py kiri-balanced "$HOME/.kiri/run/docker.sock" "$work/kiri-balanced.jsonl"
+kiri engine stop
 ```
 
 ### Cooperative generation cache

@@ -733,7 +733,35 @@ validated reader. Existing mapped pages bypass read validation entirely.
 This restriction reduces compatibility. Check racing fills, concurrent
 readers, timestamp collisions and grant changes in flight before any
 broader use. Two completed polls cannot prove the kernel delivered every
-host write event. Keep ordinary live mounts direct.
+host write event. Keep stock mounts direct.
+
+### Balanced read-only binds
+
+The serial Wick `serve` host selects this policy for `project-ro=/absolute/path`
+only when the loaded Image matches the [generation lock](../guest/kernel/generation.sha256).
+Use `project-direct=/absolute/path` for read-only access with direct data
+reads even on that image. Stock kernels, pooled servers and writable
+exports keep their existing paths. A Docker `:ro` request inside a writable
+export does not select the cache.
+
+The [Linux reader](../guest/kernel/generation.h) uses private OPEN bits
+31 and 29 for watched files. Check the grant before reading. Requests
+up to 64 KiB or files with known size up to 64 KiB go straight to FUSE.
+Larger requests use demand validation and a supplemental attribute check
+about once per millisecond per open. Watch failure, contention or loss of
+validation takes the direct path. Generation zero disables cache reuse
+until shutdown. The generation is export-wide, so unrelated edits can
+force refills.
+
+On generation change or one second after starting validation, the next
+bulk read refreshes size and discards the inode's clean pages under the
+inode lock. Hits never extend the deadline. A host store through an
+existing writable mapping can escape both vnode events and timestamp
+checks. During that interval even a direct small read can see newer data
+than a subsequent large read. The deadline limits reuse, without providing
+a strict consistency guarantee for reads or fills in flight. Guest mmap
+on buffered handles remains disabled. Use direct reads where stale data
+is unacceptable. See [measurements](BENCHMARKS.md#balanced-read-only-binds).
 
 ### Cooperative generation cache
 
@@ -744,7 +772,7 @@ change must participate, including writes through previously mapped pages.
 explain why a lease needs control over writes. [RFC 8881 §10.2](https://www.rfc-editor.org/rfc/rfc8881.html#section-10.2)
 also covers modifications outside the caching protocol. A macOS read lease
 on a disposable file returned EPERM on this host. The smoke process cannot
-enforce participation by arbitrary editors. Keep ordinary binds direct.
+enforce participation by arbitrary editors. Use direct reads for strict visibility.
 
 - `project-cache-managed=/absolute/path` checks the kernel against the
   generation Image lock before boot. OPEN sets private bits 31 and 30.

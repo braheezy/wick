@@ -7,11 +7,17 @@ const c = std.c;
 const hvf = @import("hvf");
 const Word = std.atomic.Value(u64);
 
-pub const Mode = enum { normal, delayed, unbounded, loss, fence, stalled, demand, demand_loss, managed };
+pub const Mode = enum { normal, delayed, unbounded, loss, fence, stalled, demand, demand_loss, balanced, balanced_loss, managed };
 
 pub fn onDemand(mode: Mode) bool {
-    return mode == .demand or mode == .demand_loss;
+    return mode == .demand or mode == .demand_loss or isBalanced(mode);
 }
+
+pub fn isBalanced(mode: Mode) bool {
+    return mode == .balanced or mode == .balanced_loss;
+}
+
+pub const balanced: u32 = 1 << 29;
 pub const managed: u32 = 1 << 30;
 pub const tracked: u32 = 1 << 31;
 const page_bytes = 16384;
@@ -132,7 +138,7 @@ pub fn watch(self: *Generation, fd: c_int) bool {
 }
 
 fn disable(self: *Generation) void {
-    // Zero is sticky. Managed reads fail, watcher probes revert to GETATTR.
+    // Zero is sticky. Managed reads fail, balanced reads bypass cache.
     self.page.generation.store(0, .release);
 }
 
@@ -151,13 +157,13 @@ pub fn validate(context: *anyopaque) u32 {
     const self: *Generation = @ptrCast(@alignCast(context));
     std.debug.assert(onDemand(self.mode));
     // Do not authorize a second CPU while the first owns an unpublished
-    // batch. Contention takes the synchronous GETATTR path immediately.
+    // batch. Contention takes the synchronous FUSE path immediately.
     if (self.checking.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return 0;
     defer self.checking.store(false, .release);
     std.debug.assert(self.thread == null);
     if (self.page.generation.load(.acquire) == 0) return 0;
     self.requests +|= 1;
-    if (self.mode == .demand_loss and self.requests == 8) {
+    if ((self.mode == .demand_loss or self.mode == .balanced_loss) and self.requests == 8) {
         self.disable();
         return 0;
     }
@@ -211,7 +217,7 @@ fn listen(self: *Generation, io: std.Io) void {
         if (n != 0) {
             switch (self.mode) {
                 .normal, .fence => {},
-                .demand, .demand_loss, .managed => unreachable,
+                .demand, .demand_loss, .balanced, .balanced_loss, .managed => unreachable,
                 .loss => return self.disable(),
                 .delayed, .unbounded, .stalled => {
                     std.Io.sleep(io, .fromMilliseconds(250), .awake) catch return self.disable();
@@ -289,32 +295,36 @@ test "demand consumes changes only on request and declines contention" {
     defer file.close(t.io);
     var page: Page align(page_bytes) = .{};
     var state: Generation = undefined;
-    try state.start(t.io, &page, .demand);
-    defer state.stop();
-    try t.expect(state.thread == null);
-    try t.expect(state.watch(file.handle));
-    try file.writePositionalAll(t.io, "edit", 0);
-    state.checking.store(true, .release);
-    try t.expectEqual(0, validate(&state));
-    try t.expectEqual(0, state.requests);
-    try t.expectEqual(1, page.generation.load(.acquire));
-    state.checking.store(false, .release);
-    try t.expectEqual(1, validate(&state));
-    try t.expectEqual(2, page.generation.load(.acquire));
-    try t.expectEqual(1, state.requests);
+    for ([_]Mode{ .demand, .balanced }) |mode| {
+        try state.start(t.io, &page, mode);
+        defer state.stop();
+        try t.expect(state.thread == null);
+        try t.expect(state.watch(file.handle));
+        try file.writePositionalAll(t.io, "edit", 0);
+        state.checking.store(true, .release);
+        try t.expectEqual(0, validate(&state));
+        try t.expectEqual(0, state.requests);
+        try t.expectEqual(1, page.generation.load(.acquire));
+        state.checking.store(false, .release);
+        try t.expectEqual(1, validate(&state));
+        try t.expectEqual(2, page.generation.load(.acquire));
+        try t.expectEqual(1, state.requests);
+    }
 }
 
 test "demand loss is sticky and incomplete batches are rejected" {
     const t = std.testing;
     var page: Page align(page_bytes) = .{};
     var state: Generation = undefined;
-    try state.start(t.io, &page, .demand_loss);
-    defer state.stop();
-    for (0..7) |_| try t.expectEqual(1, validate(&state));
-    try t.expectEqual(0, validate(&state));
-    try t.expectEqual(0, validate(&state));
-    try t.expectEqual(8, state.requests);
-    try t.expectEqual(0, page.generation.load(.acquire));
+    for ([_]Mode{ .demand_loss, .balanced_loss }) |mode| {
+        try state.start(t.io, &page, mode);
+        defer state.stop();
+        for (0..7) |_| try t.expectEqual(1, validate(&state));
+        try t.expectEqual(0, validate(&state));
+        try t.expectEqual(0, validate(&state));
+        try t.expectEqual(8, state.requests);
+        try t.expectEqual(0, page.generation.load(.acquire));
+    }
 
     var events = std.mem.zeroes([2]c.kevent64_s);
     try t.expect(!validBatch(&events, -1));

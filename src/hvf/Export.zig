@@ -691,6 +691,9 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                         flags |= Generation.tracked | Generation.managed;
                     } else if (flags & abi.FOPEN_DIRECT_IO == 0 and changes.watch(node.fd)) {
                         flags |= Generation.tracked;
+                        if (Generation.isBalanced(changes.mode)) flags |= Generation.balanced;
+                    } else if (Generation.isBalanced(changes.mode)) {
+                        flags = abi.FOPEN_DIRECT_IO;
                     }
                 }
             }

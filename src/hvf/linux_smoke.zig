@@ -7,6 +7,7 @@ pub fn main(init: std.process.Init) !void {
     var trial = Trial{};
     var base: ?u64 = null;
     var automatic = false;
+    var live_read_only = false;
     var batch: @import("wick").Workspace.SnapshotBatch = undefined;
     if (wick_enabled and !@import("options").replay and !cache_enabled and args.len > expected) {
         const last = args[args.len - 1];
@@ -28,6 +29,9 @@ pub fn main(init: std.process.Init) !void {
         const writable = staged or trial.delay_read or trial.merge_reads or trial.small_reads or
             trial.parallel_reads or
             std.mem.startsWith(u8, option, "project-rw=");
+        live_read_only = std.mem.startsWith(u8, option, "project-ro=");
+        if (std.mem.startsWith(u8, option, "project-cache-balanced-loss="))
+            trial.generations = .balanced_loss;
         if (std.mem.startsWith(u8, option, "project-cache-managed=")) trial.generations = .managed;
         if (std.mem.startsWith(u8, option, "project-cache-generation=")) trial.generations = .normal;
         if (std.mem.startsWith(u8, option, "project-cache-delayed=")) trial.generations = .delayed;
@@ -50,7 +54,9 @@ pub fn main(init: std.process.Init) !void {
         const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
         const replica = std.mem.startsWith(u8, option, "workspace-ro=");
         const sync = std.mem.startsWith(u8, option, "workspace-rw=");
-        if (cached or sync or replica or writable or std.mem.startsWith(u8, option, "project-ro=")) {
+        if (cached or sync or replica or writable or live_read_only or
+            std.mem.startsWith(u8, option, "project-direct="))
+        {
             const offset = std.mem.indexOfScalar(u8, option, '=').? + 1;
             trial.cache_probe = cached;
             if (!cached and !sync and !replica) trial.place_reads = !staged;
@@ -263,12 +269,22 @@ pub fn main(init: std.process.Init) !void {
         gpa,
         .limited(dtb_offset),
     );
-    if (trial.generations == .managed) {
+    // Private OPEN bits require the exact paired reader. Unrecognized images
+    // and pooled sessions retain the direct read-only policy.
+    const candidate = live_read_only and trial.serve and trial.slot_count == null;
+    if (candidate or trial.generations == .managed or trial.generations == .balanced_loss) {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(image, &hash, .{});
         const expected_hash = @embedFile("generation_lock")[0..64];
-        if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), expected_hash))
-            return error.ExpectedManagedKernel;
+        const paired = std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), expected_hash);
+        if (!paired and trial.generations == .managed) return error.ExpectedManagedKernel;
+        if (!paired and trial.generations == .balanced_loss) return error.ExpectedBalancedKernel;
+        if (candidate and paired) {
+            trial.generations = .balanced;
+            trial.auto_invalidate = true;
+            trial.cache_probe = true;
+            std.log.info("live read-only project uses balanced cache", .{});
+        }
     }
     if (@import("options").vm_recovery) {
         try @import("vm_recovery.zig").verify(init.io, .{

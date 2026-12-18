@@ -48,7 +48,7 @@ COPY generation.h generation.sed /linux/fs/fuse/
 RUN --network=none echo "b6c99d119928f33f67988a194d0d85de6892cafdc081cd9f3d843690e43100b3  fs/fuse/file.c" | sha256sum -c - && \
     echo "8d23215c2987d80cdcc79443176e613ffb096a010871a168b1d1c53ad3b92d28  fs/fuse/fuse_i.h" | sha256sum -c - && \
     sed -i -f fs/fuse/generation.sed fs/fuse/file.c && \
-    sed -i -e '92a\	u64 wisp_epoch;' -e '239a\	u64 wisp_generation, wisp_lease, wisp_checked_ns;' fs/fuse/fuse_i.h && \
+    sed -i -e '92a\	u64 wisp_epoch, wisp_until_ns;' -e '239a\	u64 wisp_generation, wisp_lease, wisp_checked_ns;' fs/fuse/fuse_i.h && \
     make -s -j"$JOBS" Image
 FROM scratch AS generation-test
 COPY --from=generation /linux/arch/arm64/boot/Image /Image
