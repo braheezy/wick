@@ -96,6 +96,9 @@ for performance comparisons. The [December 17 rerun](BENCHMARKS.md#full-comparis
 covered all 17 workloads. Wick led 8 of 15 shared medians and 6 slow
 tails. BuildKit is unsupported and stock nginx cannot write its cache
 directory. The largest gaps were live bind reads and container density.
+[Stats sampling](BENCHMARKS.md#density-after-reducing-stats-latency)
+subsequently reduced the 20-container stats phase from 1,029 to 122–124 ms.
+Measure memory and idle CPU separately for capacity work.
 The [Lua probe](BENCHMARKS.md#developer-workloads-after-snapshot-discovery)
 measured 23 ms per verified save and rebuild with a running tmpfs
 replica, but 659 ms to install and build on first use. Profile initial

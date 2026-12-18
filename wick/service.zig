@@ -254,14 +254,22 @@ fn signal(self: *Service, sig: linux.SIG) !void {
     if (result != 0 and linux.errno(result) != .SRCH) return error.SignalFailed;
 }
 
+// Cover a full guest CPU quota period so a throttled service contributes
+// both its running and throttled intervals. Only pending pairs arm a timer.
+const sample_interval_ms = @divExact(@import("Limits.zig").period_us, std.time.us_per_ms);
+
 fn sampleDelay(self: *Service) i32 {
     const first = self.first_sample orelse return 0;
-    return @intCast(@max(0, 1000 - first.durationTo(now()).toMilliseconds()));
+    return @intCast(@max(0, sample_interval_ms - first.durationTo(now()).toMilliseconds()));
 }
 
 fn reportSample(self: *Service) !void {
     var buf: [32]u8 = undefined;
-    const value = @import("cgroup.zig").sample(self.slot_index) catch {
+    std.debug.assert(self.samples == 1 or self.samples == 2);
+    const value = @import("cgroup.zig").sample(
+        self.slot_index,
+        if (self.samples == 2) .baseline else .current,
+    ) catch {
         self.samples = 0;
         self.first_sample = null;
         return self.send(try std.fmt.bufPrint(&buf, "1 s {c} !\n", .{self.id}));

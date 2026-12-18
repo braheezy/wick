@@ -129,12 +129,16 @@ fn counter(path: [*:0]const u8, prefix: []const u8) !u64 {
     return error.CgroupCounter;
 }
 
-pub fn sample(index: u8) !@import("protocol.zig").Sample {
+pub fn sample(index: u8, kind: enum { baseline, current }) !@import("protocol.zig").Sample {
     const usage = slots.paths(root ++ "/work", false, "/cpu.stat");
     const resident = slots.paths(root ++ "/work", false, "/memory.current");
     const tasks = slots.paths(root ++ "/work", false, "/pids.current");
+    const cpu_us = std.math.cast(u48, try counter(usage[index].ptr, "usage_usec ")) orelse
+        return error.Overflow;
+    // Docker Engine v1.52 ContainerStats consumes only CPU for precpu_stats.
+    if (kind == .baseline) return .{ .cpu_us = cpu_us, .memory_kib = 0, .pids = 0 };
     return .{
-        .cpu_us = std.math.cast(u48, try counter(usage[index].ptr, "usage_usec ")) orelse return error.Overflow,
+        .cpu_us = cpu_us,
         .memory_kib = std.math.cast(u32, (try counter(resident[index].ptr, "")) / 1024) orelse return error.Overflow,
         .pids = std.math.cast(u16, try counter(tasks[index].ptr, "")) orelse return error.Overflow,
     };

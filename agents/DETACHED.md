@@ -263,14 +263,19 @@ the low 16 bits. Omitting the packed dimensions forwards WINCH.
 For running pooled services, `docker stats --no-stream NAME...` uses
 Engine API v1.52 ContainerStats with `stream=false`. One request per slot
 can wait for samples. A second concurrent request or an exit during
-sampling returns 409. PID 1 takes two cgroup samples one second apart
-using the existing poll loop. The slots sample concurrently. The API
-also accepts `one-shot=true` with `stream=false` for a single reading.
+sampling returns 409. PID 1 takes two fresh CPU readings one guest
+CPU quota period apart (currently 100 ms, see [Limits.zig](../wick/Limits.zig)).
+The existing poll loop schedules only pending pairs and services the slots
+concurrently. The shorter interval gives less smoothing on bursty work.
+The API also accepts `one-shot=true` with `stream=false` for a single
+full reading and zero previous CPU counters.
 
 Wick control v1 sends `1 S <slot> <count>` with count 1 or 2. Each
 `1 s <slot> <data>` reply carries 24 hex digits in big-endian field order
 (48-bit CPU microseconds, 32-bit memory KiB, 16-bit task count) or `!`
-on read or range failure. Each reply uses the normal slot ACK. Exit
+on read or range failure. The first reply of a pair reads only cpu.stat
+and zeroes the unused memory and PID fields. The final or single reply
+reads all three counters. Each reply uses the normal slot ACK. Exit
 retires any outstanding request before reuse.
 
 [Stats.zig](../wick/Stats.zig) reports CPU time, memory usage and task

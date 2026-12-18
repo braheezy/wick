@@ -141,6 +141,38 @@ def run(vm, docker, env, stage, mode):
             child.kill()
 
 
+def check_busy_stats(cli, request):
+    """Bracket fresh two-sample requests with independent cumulative readings."""
+    path = "/v1.52/containers/limited/stats?stream=false"
+
+    def snapshot():
+        sample = json.loads(request("GET", path + "&one-shot=true", 200))
+        return sample["cpu_stats"]["cpu_usage"]["total_usage"], time.monotonic_ns()
+
+    percentages = []
+    for _ in range(3):
+        start_cpu, start = snapshot()
+        sample = json.loads(request("GET", path, 200))
+        end_cpu, end = snapshot()
+        previous, current = sample["precpu_stats"], sample["cpu_stats"]
+        before = previous["cpu_usage"]["total_usage"]
+        after = current["cpu_usage"]["total_usage"]
+        capacity = current["system_cpu_usage"] - previous["system_cpu_usage"]
+        if (not start_cpu <= before <= after <= end_cpu or before == 0 or capacity <= 0
+                or previous["online_cpus"] != current["online_cpus"]
+                or not current["online_cpus"] or sample["pids_stats"]["current"] != 1
+                or sample["memory_stats"]["usage"] <= 0):
+            raise RuntimeError(("invalid paired stats", start_cpu, sample, end_cpu))
+        # Keep load-dependent percentages diagnostic. A fresh cgroup can burst.
+        reported = 100 * (after - before) * current["online_cpus"] / capacity
+        bracket = 100 * (end_cpu - start_cpu) / (end - start)
+        percentages.append((round(reported, 2), round(bracket, 2)))
+    cpu = cli("stats", "--no-stream", "--format", "{{.CPUPerc}}", "limited")
+    if not float(cpu.strip().removesuffix(b"%")) > 0:
+        raise RuntimeError(("busy service reported no CPU", cpu))
+    print("half-CPU (reported, bracket) and CLI", percentages, cpu.strip(), flush=True)
+
+
 def pair(cli, request, docker, env, work):
     def start(name, *options):
         return cli("run", "-d", "--network", "wick", "--name", name, *options, "alpine", "sh", "-ec",
@@ -217,6 +249,7 @@ def pair(cli, request, docker, env, work):
     sample = json.loads(request("GET", stats + "?one-shot=true&stream=false", 200))
     if (sample["id"] != a or sample["memory_stats"]["limit"] != 32 * 1024**2
             or sample["pids_stats"]["limit"] != 8 or sample["pids_stats"]["current"] < 1
+            or sample["precpu_stats"]["system_cpu_usage"] != 0
             or sample["cpu_stats"]["cpu_usage"]["total_usage"] <= 0):
         raise RuntimeError(("bad service counters", sample))
     request("DELETE", "/v1.52/containers/solo", 409)
@@ -232,11 +265,9 @@ def pair(cli, request, docker, env, work):
             if response.status != 409:
                 raise RuntimeError(("stats survived exit", response.status))
     request("GET", "/v1.52/containers/solo/json", 404)
-    cli("run", "-d", "--name", "limited", "--pids-limit=1", "alpine",
+    cli("run", "-d", "--name", "limited", "--pids-limit=1", "--cpus=0.5", "alpine",
         "sh", "-c", "while :; do :; done")
-    cpu = cli("stats", "--no-stream", "--format", "{{.CPUPerc}}", "limited")
-    if not float(cpu.strip().removesuffix(b"%")) > 0:
-        raise RuntimeError(("busy service reported no CPU", cpu))
+    check_busy_stats(cli, request)
     print("verified pooled stats, limits, forced removal and stats cancellation", flush=True)
     denied = subprocess.run([docker, "exec", "limited", "true"], env=env, capture_output=True, timeout=5)
     if denied.returncode not in (125, 126):

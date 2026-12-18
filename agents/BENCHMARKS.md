@@ -132,6 +132,41 @@ measured **163.703 / 149.449**. Kiri was not rerun. The separate
 [four-slot overlap test](DETACHED.md#attached-runs-in-a-service-pool)
 checks that all four commands can make progress before any exits.
 
+### Density after reducing stats latency
+
+Use the [pair parity command](#reproduce). The baseline used Wick
+`d06e579` with the same phase instrumentation. Each run used a fresh
+20-slot VM, ReleaseSafe, the streaming guest kernel, two vCPUs, 8 GiB,
+Docker CLI 29.10.2 and Alpine `b5ac4df5e996`. Each returned 160 stats
+rows over three warmups and five measured batches. The timed phases
+are independent medians in ms. Rates cover the entire 20-container
+batch including validation and cleanup.
+
+| Sampling interval | Start 20 | Stats | Remove 20 | Containers/s median / slow tail |
+| --- | ---: | ---: | ---: | ---: |
+| 1 s | 375.01 | 1029.13 | 44.38 | 13.809 / 13.752 |
+| 100 ms | 332.29 | 122.03 | 19.39 | 42.016 / 40.269 |
+| 100 ms repeat | 340.75 | 124.00 | 25.61 | 40.839 / 40.285 |
+
+The [stats change](DETACHED.md#service-statistics) saves about 905 ms
+in the stats command. Startup and removal varied separately. This test
+measures batch throughput at fixed concurrency. The pool limit remains
+32. Earlier Kiri results used that engine's own sampling policy.
+
+The live `--pair` check runs a busy loop with a half-CPU quota. It
+brackets each two-sample request with one-shot cumulative counters and
+measures the outer interval with the client's monotonic clock. The
+reported percentages were within 1.8 percentage points of the outer
+measurements across nine observations in three VMs. One first reading
+reached 98.97% with 98.68% over the outer interval. Subsequent readings
+ranged from 46.70% to 49.81%. These short windows show startup bursts
+that a one-second sample smooths out. The test checks counter ordering
+and positive capacity and records load-dependent percentages.
+
+The later DNS check intermittently failed with `bad address gamma:8080`
+after replacing alpha. It reproduced with the pre-change binary as well.
+The stats checks had completed successfully on those runs.
+
 ### Density with pooled service statistics
 
 December 16, 2026. Wick ReleaseSafe on the M3 Pro, two vCPUs and 8 GiB,
@@ -145,7 +180,7 @@ Kiri was not rerun.
 Each iteration includes 20 serial detached Alpine starts, a single
 `docker stats --no-stream` across all names and `docker rm -f` for all
 20. Each run returned 160 distinct container IDs with positive memory
-and PID counts across three warmups and five measurements. The [one-second sampling interval](DETACHED.md#service-statistics)
+and PID counts across three warmups and five measurements. The original one-second sampling interval
 accounts for about a second of Wick's 1.38–1.40 s median iteration. This
 workload measures the whole lifecycle including sampling.
 

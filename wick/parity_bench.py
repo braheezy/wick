@@ -235,21 +235,27 @@ class Bench:
 
     def density(self):
         names = []
+        start = now()
         try:
             for i in range(DENSITY):
                 name = self.prefix + "d" + str(i)
                 self.cli("run", "-d", "--name", name, "alpine", "sleep", "3600")
                 names.append(name)
+            started = now()
             stats = self.cli("stats", "--no-stream", "--format", "{{json .}}", *names)
+            sampled = now()
             rows = [json.loads(line) for line in stats.splitlines()]
             if (len(rows) != len(names) or {row["Name"] for row in rows} != set(names)
                     or any(int(row["PIDs"]) < 1 or row["MemUsage"].startswith("0B ")
                            for row in rows)):
                 raise RuntimeError("incomplete stats")
             self.emit(name="resources.density", status="stats", stats=rows)
+            checked = now()
         finally:
             if names:
                 self.cli("rm", "-f", *names)
+        return dict(start=started-start, stats=sampled-started,
+                    check=checked-sampled, remove=now()-checked)
 
     def storage(self, kind, source):
         mount = ("-v", source + ":/d")
