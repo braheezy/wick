@@ -43,7 +43,7 @@ const Index = struct {
 const Hub = struct {
     index: *Index,
     client: *std.http.Client,
-    repository: Str,
+    ref: image.Ref,
     bearer: Str,
     unchanged: bool = false,
 
@@ -51,12 +51,12 @@ const Hub = struct {
         var path: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(
             &path,
-            "https://registry-1.docker.io/v2/library/{s}/{s}/{s}",
-            .{ self.repository, @tagName(route), selector },
+            "https://registry-1.docker.io/v2/{s}{s}/{s}/{s}",
+            .{ self.ref.prefix(), self.ref.name, @tagName(route), selector },
         );
         const media = if (route == .manifests) accept else "application/octet-stream";
         const root = route == .manifests and std.mem.indexOfScalar(u8, selector, ':') == null;
-        const cached = root and self.index.matches(self.repository, selector);
+        const cached = root and self.index.matches(self.ref.name, selector);
         const headers = [_]std.http.Header{
             .{ .name = "Authorization", .value = self.bearer },
             .{ .name = "Accept", .value = media },
@@ -70,7 +70,7 @@ const Hub = struct {
             self.unchanged = true;
             return self.index.len;
         };
-        if (root) self.index.save(self.repository, selector, buf[0..n]);
+        if (root) self.index.save(self.ref.name, selector, buf[0..n]);
         return n;
     }
 };
@@ -195,7 +195,7 @@ pub const Registry = struct {
         var source = Hub{
             .index = self.index.?,
             .client = &self.client.?,
-            .repository = ref.name,
+            .ref = ref,
             .bearer = self.auth[0..self.auth_len],
         };
         const digest = try store.pull(ref, &source);
@@ -212,8 +212,8 @@ pub const Registry = struct {
         var path: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(
             &path,
-            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/{s}:pull",
-            .{ref.name},
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:{s}{s}:pull",
+            .{ ref.prefix(), ref.name },
         );
         var body: [16384]u8 = undefined;
         const n = try fetch(&self.client.?, url, &.{}, &body, false);
@@ -285,41 +285,60 @@ pub fn main(init: std.process.Init) !void {
     defer dir.close(init.io);
     var registry = Registry{};
     defer registry.deinit();
+    const ref = try image.Ref.init(args[2], args[3]);
     const digest = try registry.download(
         .{ .io = init.io, .allocator = init.gpa, .dir = dir },
-        .{ .name = args[2], .tag = args[3] },
+        ref,
     );
-    std.debug.print("docker.io/library/{s}:{s} linux/arm64 sha256:{s}\n", .{
-        args[2], args[3], &digest,
+    std.debug.print("docker.io/{s}{s}:{s} linux/arm64 sha256:{s}\n", .{
+        ref.prefix(), ref.name, ref.tag, &digest,
     });
 }
 
 // Docker Engine API v1.52 ImageCreate. Accept the canonical form emitted
-// by CLI 29.10.2 for docker run, plus the unqualified official image form.
-pub fn fromQuery(path: Str) !image.Ref {
+// by CLI 29.10.2 and plain slashes from the native client.
+pub fn fromQuery(path: Str, decoded: *[106]u8) !image.Ref {
     const prefix = "/images/create?fromImage=";
     if (!std.mem.startsWith(u8, path, prefix)) return error.InvalidReference;
     var parts = std.mem.splitSequence(u8, path[prefix.len..], "&tag=");
     const name = parts.first();
     const tag = parts.next() orelse return error.InvalidReference;
     if (parts.next() != null) return error.InvalidReference;
-    const official = "docker.io%2Flibrary%2F";
-    const ref = image.Ref{
-        .name = if (std.mem.startsWith(u8, name, official)) name[official.len..] else name,
-        .tag = tag,
-    };
-    try ref.validate();
-    return ref;
+    var used: usize = 0;
+    var rest = name;
+    while (rest.len > 0) {
+        if (used == decoded.len) return error.InvalidReference;
+        if (std.mem.startsWith(u8, rest, "%2F") or std.mem.startsWith(u8, rest, "%2f")) {
+            decoded[used] = '/';
+            rest = rest[3..];
+        } else {
+            decoded[used] = rest[0];
+            rest = rest[1..];
+        }
+        used += 1;
+    }
+    return image.Ref.init(decoded[0..used], tag);
 }
 
 test "Docker Hub pull query cannot select a different registry or inject parameters" {
     const t = std.testing;
     const prefix = "/images/create?fromImage=";
-    const ref = try fromQuery(prefix ++ "docker.io%2Flibrary%2Falpine&tag=latest");
+    var decoded: [106]u8 = undefined;
+    const ref = try fromQuery(prefix ++ "docker.io%2Flibrary%2Falpine&tag=latest", &decoded);
     try t.expectEqualStrings("alpine", ref.name);
     try t.expectEqualStrings("latest", ref.tag);
     for ([_]Str{
-        "bad%2Falpine&tag=latest",
+        "docker.io%2Fnetworkstatic%2Fiperf3", "networkstatic%2fiperf3", "networkstatic/iperf3",
+    }) |name| {
+        var buf: [128]u8 = undefined;
+        const query = try std.fmt.bufPrint(&buf, prefix ++ "{s}&tag=latest", .{name});
+        const user = try fromQuery(query, &decoded);
+        try t.expectEqualStrings("networkstatic/iperf3", user.name);
+    }
+    for ([_]Str{
+        "bad.io%2Falpine&tag=latest",
+        "x%252Fy&tag=latest",
+        "x%2F..%2Fa&tag=latest",
         "alpine&tag=latest&tag=b",
         "alpine&tag=../a",
         "alpine&tag=a&platform=amd64",
@@ -327,6 +346,6 @@ test "Docker Hub pull query cannot select a different registry or inject paramet
     }) |suffix| {
         var buf: [128]u8 = undefined;
         const query = try std.fmt.bufPrint(&buf, prefix ++ "{s}", .{suffix});
-        try t.expectError(error.InvalidReference, fromQuery(query));
+        try t.expectError(error.InvalidReference, fromQuery(query, &decoded));
     }
 }

@@ -59,13 +59,60 @@ fn remove(io: Io, root: Io.Dir, path: Str) !void {
     }
 }
 
+// POSIX.1-2017 pax, ustar header typeflag 1. Zig 0.17 tar.Iterator
+// checks the checksum and size before reporting TarUnsupportedHeader.
+// Accept only a bare, zero-length link. Never ignore a PAX/GNU override.
+fn hardLink(
+    io: Io,
+    root: Io.Dir,
+    header: *const [512]u8,
+    whiteouts: bool,
+) !void {
+    if (header[156] != '1' or header[345] != 0) return error.TarUnsupportedHeader;
+    for (header[124..136]) |c| {
+        if (c != 0 and c != '0' and c != ' ') return error.BadLink;
+    }
+    const path = linkPath(header[0..100]);
+    const target = linkPath(header[157..257]);
+    try safe(path);
+    try safe(target);
+    const name = std.fs.path.basename(path);
+    if (std.mem.startsWith(u8, name, ".wh.")) return error.InvalidWhiteout;
+    if (std.mem.eql(u8, path, target)) return error.BadLink;
+    if (whiteouts) return;
+
+    // The extractor is the sole writer. Walk both sides without following
+    // symlinks and require an already materialized regular file.
+    const src = try parent(io, root, target);
+    defer src.close(io);
+    const base = std.fs.path.basename(target);
+    const stat = try src.statFile(io, base, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.BadLink;
+    const dst = try parent(io, root, path);
+    defer dst.close(io);
+    try dst.deleteTree(io, name);
+    try src.hardLink(base, dst, name, io, .{ .follow_symlinks = false });
+}
+
+fn linkPath(field: Str) Str {
+    const value = std.mem.sliceTo(field, 0);
+    return if (std.mem.startsWith(u8, value, "./")) value[2..] else value;
+}
+
 fn apply(io: Io, root: Io.Dir, tar: Str, whiteouts: bool) !void {
     var input = Io.Reader.fixed(tar);
     var name_buf: [1024]u8 = undefined;
     var link_buf: [1024]u8 = undefined;
     var it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
     for (0..16384) |_| {
-        const item = try it.next() orelse return;
+        const skipped = it.unread_file_bytes +| it.padding;
+        const before = input.bufferedLen();
+        const item = (it.next() catch |err| {
+            if (err != error.TarUnsupportedHeader) return err;
+            if (before - input.bufferedLen() != skipped +| 512) return err;
+            try hardLink(io, root, &it.header_buffer, whiteouts);
+            continue;
+        }) orelse return;
         var path = std.mem.trimEnd(u8, item.name, "/");
         if (std.mem.startsWith(u8, path, "./")) path = path[2..];
         if (item.kind == .directory and std.mem.eql(u8, path, ".")) continue;
@@ -149,6 +196,20 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
     std.process.exit(127);
 }
 
+// Linux 6.12.121 fs/proc/root.c, subset=pid. Mount only after clone
+// created the container PID and mount namespaces. Hide global proc files
+// and keep the per-process view read-only, including during later execs.
+fn processes(io: Io, root: Io.Dir) !void {
+    root.createDir(io, "proc", .default_dir) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+    };
+    const target = try root.openDir(io, "proc", .{ .follow_symlinks = false, .iterate = true });
+    target.close(io);
+    const flags = linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC | linux.MS.RDONLY;
+    if (linux.mount("proc", "/proc", "proc", flags, @intFromPtr("subset=pid")) != 0)
+        return error.ProcessMount;
+}
+
 // Linux v6.12 Documentation/admin-guide/devices.txt, character major 1.
 // Leave NODEV on the image. Only this private tmpfs contains device nodes.
 // No image process runs between checking the mountpoint and mounting it.
@@ -188,6 +249,13 @@ const trees = slots.paths("/base", true, "/tree");
 const overlays = slots.paths("lowerdir=/base", true, "/tree,upperdir=/mnt/upper,workdir=/mnt/work");
 const archives = slots.paths("/image/src/" ++ launch.archive, false, "");
 const launches = slots.paths("/image/src/" ++ launch.path, false, "");
+var budget = launch.Budget.forGuest(false);
+
+fn rootOptions(comptime mode: []const u8) [:0]const u8 {
+    const suffix = ",nr_inodes=32768,mode=" ++ mode;
+    if (budget.archive == launch.Budget.forGuest(true).archive) return "size=384m" ++ suffix;
+    return "size=72m" ++ suffix;
+}
 const flags_root = linux.MS.NODEV | linux.MS.NOSUID;
 
 // Set by PID 1 before cloning launchers. Children inherit the session bound.
@@ -195,9 +263,10 @@ var base_count: u8 = 0;
 
 pub fn initBases(count: u8) !void {
     std.debug.assert(count > 0 and count <= slots.max);
+    budget = .forSession(@import("diagnostics").ram_mib, count);
     for (bases[0..count]) |path| {
         if (linux.mkdirat(linux.AT.FDCWD, path.ptr, 0o700) != 0) return error.BaseDirectory;
-        if (linux.mount("tmpfs", path.ptr, "tmpfs", flags_root, @intFromPtr("size=72m,nr_inodes=32768,mode=0700")) != 0)
+        if (linux.mount("tmpfs", path.ptr, "tmpfs", flags_root, @intFromPtr(rootOptions("0700").ptr)) != 0)
             return error.BaseMount;
     }
     base_count = count;
@@ -205,9 +274,9 @@ pub fn initBases(count: u8) !void {
 
 fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void {
     const root = Io.Dir.cwd();
-    var remaining: usize = 64 * 1024 * 1024;
+    var remaining = budget.archive;
     for (0..settings.layers) |i| {
-        const tar = try record(io, file, offset, @min(remaining, launch.tar_max));
+        const tar = try record(io, file, offset, @min(remaining, budget.layer));
         defer std.heap.page_allocator.free(tar);
         remaining -= tar.len;
         if (settings.base) |base| {
@@ -285,7 +354,7 @@ fn ensureBase(io: Io, base_index: u8, settings: launch.Settings) !void {
 // against the original per-slot tmpfs budget. Zero would mean unlimited.
 fn mountWritable(lower: ?[:0]const u8) !void {
     var options: [96]u8 = undefined;
-    var data: [:0]const u8 = "size=72m,nr_inodes=32768,mode=0755";
+    var data: [:0]const u8 = rootOptions("0755");
     if (lower) |path| {
         const Stats = @import("guest_abi").struct_statfs;
         comptime {
@@ -374,7 +443,11 @@ pub fn run(io: Io, nat: bool, slot_index: u8, setup: ?i32, saved: ?*LaunchRecord
     const root = Io.Dir.cwd();
     file.close(io);
     try devices(io, root, terminal);
+    try processes(io, root);
     const private = settings.service_name.len != 0;
+    // IMG owns a fresh CLONE_NEWNET namespace. NAT and bridge setup
+    // already bring up lo. Isolated services also need local IPC over TCP.
+    if (!nat and !private) try @import("network.zig").configure(.LOC);
     if (private) try @import("bridge.zig").join(
         setup orelse return error.NoBridge,
         settings.service_name,
@@ -459,4 +532,32 @@ test "exec environment overrides exact keys and rejects excess variables" {
     try std.testing.expectEqualStrings("NEW=yes", merged[2]);
     const full: [64]Str = @splat("A=old");
     try std.testing.expectError(error.InvalidEnvironment, mergeEnv(&env, &full, &.{"B=2"}));
+}
+
+test "hard links require an existing regular file within the extraction root" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.writeFile(t.io, .{ .sub_path = "file", .data = "abc" });
+    try dir.symLink(t.io, "file", "link", .{});
+    var header: [512]u8 = @splat(0);
+    header[156] = '1';
+    @memcpy(header[0..5], "alias");
+    @memcpy(header[157..161], "file");
+    try hardLink(t.io, dir, &header, true);
+    try t.expectError(error.FileNotFound, dir.statFile(t.io, "alias", .{}));
+    try hardLink(t.io, dir, &header, false);
+    const src = try dir.statFile(t.io, "file", .{});
+    const dst = try dir.statFile(t.io, "alias", .{});
+    try t.expectEqual(src.inode, dst.inode);
+    @memcpy(header[157..161], "link");
+    try t.expectError(error.BadLink, hardLink(t.io, dir, &header, false));
+    @memcpy(header[157..161], "../x");
+    try t.expectError(error.BadPath, hardLink(t.io, dir, &header, false));
+    @memcpy(header[157..161], "file");
+    header[124] = '1';
+    try t.expectError(error.BadLink, hardLink(t.io, dir, &header, false));
+    header[156] = '3';
+    try t.expectError(error.TarUnsupportedHeader, hardLink(t.io, dir, &header, false));
 }

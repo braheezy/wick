@@ -31,8 +31,6 @@ MATRIX = {
 DENSITY = 20
 GAPS = {
     "cli.build": "no BuildKit endpoint",
-    "network.iperf.single": "registry restricted to Docker Hub library images",
-    "network.iperf.parallel": "registry restricted to Docker Hub library images",
 }
 
 
@@ -175,7 +173,14 @@ class Bench:
             yield
         finally:
             try:
-                self.cli("kill", name)
+                try:
+                    self.cli("kill", name)
+                except RuntimeError:
+                    # A service can exit before cleanup. Preserve the workload
+                    # failure and continue only after confirming that exit.
+                    state = self.api("GET", f"/containers/{name}/json")["State"]
+                    if state["Status"] != "exited":
+                        raise
             finally:
                 self.cli("rm", name)
 
@@ -317,9 +322,9 @@ class Bench:
 
     def network(self, http):
         names = MATRIX["nat"][2:] if http else MATRIX["nat"][:2]
-        if not http and (not self.external or not shutil.which("iperf3")):
+        if not http and not shutil.which("iperf3"):
             for name in names:
-                self.skip(name, "missing iperf3" if self.external else GAPS[name])
+                self.skip(name, "missing iperf3")
             return
         try:
             image = "nginx:alpine" if http else "networkstatic/iperf3"
@@ -330,7 +335,8 @@ class Bench:
             args = ["-p", f"127.0.0.1:{port}:{80 if http else 5201}", image]
             if not http:
                 args.append("-s")
-            with self.service(self.prefix+("web" if http else "iperf"), *args):
+            service = self.prefix + ("web" if http else "iperf")
+            with self.service(service, *args):
                 if http:
                     def get():
                         conn = HTTPConnection("127.0.0.1", port, timeout=10)
@@ -341,12 +347,21 @@ class Bench:
                                 raise RuntimeError(response.status)
                         finally:
                             conn.close()
-                    for _ in range(150):
+                    for attempt in range(150):
                         try:
                             get()
                             break
                         except OSError:
+                            if attempt % 10 == 0:
+                                state = self.api("GET", f"/containers/{service}/json")["State"]
+                                if state["Status"] == "exited":
+                                    logs = subprocess.run(["docker", "logs", service], env=self.env,
+                                                          capture_output=True, timeout=10, check=True)
+                                    detail = (logs.stdout + logs.stderr)[-350:].decode(errors="replace")
+                                    raise RuntimeError(("nginx exited", state["ExitCode"], detail))
                             time.sleep(.1)
+                    else:
+                        raise TimeoutError("nginx did not become ready")
                     def batch():
                         for _ in range(200):
                             get()
@@ -1386,7 +1401,7 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
                 if generation:
                     check_generation(log, generation, race_probe)
                 if result is False:
-                    raise RuntimeError("bind visibility or access check failed")
+                    raise RuntimeError(f"{runner.__module__}.{runner.__name__} failed")
                 if after_shutdown:
                     after_shutdown(bench, log, result)
                 if cache_probe:

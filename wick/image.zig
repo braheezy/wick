@@ -8,7 +8,7 @@ const metadata_max = 512 * 1024;
 const scratch_max = 8 * 1024 * 1024;
 const small_manifest_max = 16 * 1024;
 const small_scratch_bytes = 64 * 1024;
-const layer_max = 16 * 1024 * 1024;
+const layer_max = 128 * 1024 * 1024;
 const layers_max = 32;
 const image_max = 128 * 1024 * 1024;
 pub const Digest = [64]u8;
@@ -37,23 +37,73 @@ pub const Ref = struct {
 
     pub fn parseName(name: Str) !Ref {
         var parts = std.mem.splitScalar(u8, name, ':');
-        const ref = Ref{ .name = parts.first(), .tag = parts.next() orelse "latest" };
+        const repository = parts.first();
+        const tag = parts.next() orelse "latest";
         if (parts.next() != null) return error.InvalidReference;
+        return init(repository, tag);
+    }
+
+    pub fn init(repository: Str, tag: Str) !Ref {
+        const hub = "docker.io/";
+        const path = if (std.mem.startsWith(u8, repository, hub)) repository[hub.len..] else repository;
+        const official = "library/";
+        var name = path;
+        if (std.mem.startsWith(u8, path, official)) {
+            name = path[official.len..];
+            if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidReference;
+        }
+        const ref = Ref{ .name = name, .tag = tag };
         try ref.validate();
         return ref;
     }
 
+    // Docker distribution/reference v0.6.0 regexp.go, restricted to Docker
+    // Hub with one optional namespace. A dotted first component is a host.
     pub fn validate(self: Ref) !void {
-        // Single-component Docker Hub official images only. Never accept a path.
-        for ([_]Str{ self.name, self.tag }) |part| {
-            if (part.len == 0 or part.len > 96) return error.InvalidReference;
-            if (!std.ascii.isAlphanumeric(part[0])) return error.InvalidReference;
-            for (part) |c| {
-                if (std.ascii.isAlphanumeric(c)) continue;
-                if (c != '-' and c != '_' and c != '.') return error.InvalidReference;
+        if (self.name.len == 0 or self.name.len > 96) return error.InvalidReference;
+        if (self.tag.len == 0 or self.tag.len > 96) return error.InvalidReference;
+        if (!std.ascii.isAlphanumeric(self.tag[0]) and self.tag[0] != '_') return error.InvalidReference;
+        for (self.tag) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.')
+                return error.InvalidReference;
+        }
+        if (std.mem.indexOfScalar(u8, self.name, '/')) |slash| {
+            const namespace = self.name[0..slash];
+            if (std.mem.indexOfScalar(u8, namespace, '.') != null or
+                eq(namespace, "localhost") or eq(namespace, "library")) return error.InvalidReference;
+            try component(namespace);
+            try component(self.name[slash + 1 ..]);
+        } else try component(self.name);
+    }
+
+    fn component(part: Str) !void {
+        var i: usize = 0;
+        while (true) {
+            const start = i;
+            while (i < part.len and (std.ascii.isLower(part[i]) or std.ascii.isDigit(part[i]))) i += 1;
+            if (start == i) return error.InvalidReference;
+            if (i == part.len) return;
+            switch (part[i]) {
+                '.' => i += 1,
+                '_' => i += if (i + 1 < part.len and part[i + 1] == '_') @as(usize, 2) else 1,
+                '-' => while (i < part.len and part[i] == '-') {
+                    i += 1;
+                },
+                else => return error.InvalidReference,
             }
         }
-        for (self.name) |c| if (std.ascii.isUpper(c)) return error.InvalidReference;
+    }
+
+    pub fn prefix(self: Ref) Str {
+        return if (std.mem.indexOfScalar(u8, self.name, '/') == null) "library/" else "";
+    }
+
+    // @ cannot occur in a validated repository or tag. Keep old official keys.
+    fn filename(self: Ref, buffer: *[210]u8) !Str {
+        try self.validate();
+        const path = try std.fmt.bufPrint(buffer, "ref-{s}@{s}", .{ self.name, self.tag });
+        if (std.mem.indexOfScalar(u8, path, '/')) |slash| buffer[slash] = '@';
+        return path;
     }
 };
 
@@ -119,6 +169,7 @@ pub const Store = struct {
     io: Io,
     dir: Io.Dir,
     allocator: Allocator,
+    budget: launch.Budget = .forGuest(false),
 
     fn publish(self: Store, name: Str, data: Str) !void {
         var file = try self.dir.createFileAtomic(self.io, name, .{
@@ -206,7 +257,7 @@ pub const Store = struct {
     pub fn resolve(self: Store, name: Str) !Digest {
         const ref = try Ref.parseName(name);
         var buf: [210]u8 = undefined;
-        const path = try std.fmt.bufPrint(&buf, "ref-{s}@{s}", .{ ref.name, ref.tag });
+        const path = try ref.filename(&buf);
         const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
         defer file.close(self.io);
         var raw: [72]u8 = undefined;
@@ -267,14 +318,20 @@ pub const Store = struct {
             .permissions = .fromMode(0o400),
         });
         defer output.deinit(self.io);
-        var builder = launch.Builder{ .io = self.io, .file = output.file, .archive_only = true };
+        var builder = launch.Builder{
+            .io = self.io,
+            .file = output.file,
+            .archive_only = true,
+            .remaining = self.budget.archive,
+            .layer_max = self.budget.layer,
+        };
         const start = Io.Clock.awake.now(self.io);
         try self.build(digest, &builder);
         if (cache.digest != null) try output.replace(self.io) else try output.link(self.io);
         cache.digest = digest;
         const elapsed = start.durationTo(Io.Clock.awake.now(self.io));
         std.log.info("prepared base slot={d} tar_bytes={d} ns={d}", .{
-            cache.index + 1, 64 * 1024 * 1024 - builder.remaining, elapsed.toNanoseconds(),
+            cache.index + 1, self.budget.archive - builder.remaining, elapsed.toNanoseconds(),
         });
     }
 
@@ -307,6 +364,8 @@ pub const Store = struct {
             .io = self.io,
             .file = output.file,
             .overrides = process,
+            .remaining = self.budget.archive,
+            .layer_max = self.budget.layer,
             .base = if (prepared) |base| .{
                 .index = base.index,
                 .manifest = &digest,
@@ -337,7 +396,7 @@ pub const Store = struct {
         try self.verify(source, manifest, arena, null);
         // The reference is the only commit point. Failed refreshes leave it untouched.
         var path: [210]u8 = undefined;
-        const name = try std.fmt.bufPrint(&path, "ref-{s}@{s}", .{ ref.name, ref.tag });
+        const name = try ref.filename(&path);
         try self.publish(name, descriptor.digest);
         return key(descriptor.digest);
     }
@@ -435,7 +494,7 @@ test "ARM64 pull verifies cached content and commits only after complete downloa
 
 test "reject paths, unsupported platforms and excessive descriptor sizes" {
     const t = std.testing;
-    for ([_]Str{ "../etc", "a/b", "a?x", "a@b", "" }) |name| {
+    for ([_]Str{ "../etc", "a/b/c", "a//b", "/b", "a/", "a/..", "ghcr.io/x", "localhost/x", "a?x", "a@b", "" }) |name| {
         const ref = Ref{ .name = name, .tag = "latest" };
         try t.expectError(error.InvalidReference, ref.validate());
     }
@@ -593,4 +652,28 @@ test "failed base replacements preserve a verified archive" {
     ));
     cache.clear(t.io, tmp.dir);
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archive, &header));
+}
+
+test "Docker Hub canonical names have distinct flat references" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    var sample = Sample{};
+    const ref = try Ref.parseName("docker.io/networkstatic/iperf3");
+    try t.expectEqualStrings("", ref.prefix());
+    const digest = try store.pull(ref, &sample);
+    try t.expectEqual(digest, try store.resolve("networkstatic/iperf3:latest"));
+    try t.expectEqual(digest, try store.resolve("docker.io/networkstatic/iperf3"));
+    try t.expectError(error.FileNotFound, store.resolve("iperf3"));
+    try t.expectError(error.FileNotFound, store.resolve("other/iperf3"));
+    var path: [210]u8 = undefined;
+    try t.expectEqualStrings("ref-networkstatic@iperf3@latest", try ref.filename(&path));
+    const official = try Ref.parseName("docker.io/library/alpine");
+    try t.expectEqualStrings("library/", official.prefix());
+    try t.expectEqualStrings("ref-alpine@latest", try official.filename(&path));
+    for ([_]Str{
+        "a/b/c",           "a/...x",           "a/.b",                      "a/b.",                    "a/b:tag/part",                   "a/B",
+        "a/b@sha256:1234", "localhost:5000/x", "docker.io/library/other/x", &@as([97]u8, @splat('a')), "a:" ++ @as([97]u8, @splat('t')),
+    }) |invalid| try t.expectError(error.InvalidReference, Ref.parseName(invalid));
 }

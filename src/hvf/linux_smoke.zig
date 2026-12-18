@@ -670,6 +670,31 @@ fn streamPool(trial: Trial) bool {
     return trial.slot_count != null and !trial.profile_disk and trial.writeback == null;
 }
 
+// Devicetree v0.4 §5.3 FDT_PROP. Resolve the single private placeholder
+// in each trusted build artifact at compile time. Linux 6.12.121
+// drivers/of/fdt.c consumes /chosen/rng-seed before normal device setup.
+fn seedGuest(io: std.Io, vm: *Vm, comptime tree: []const u8) !void {
+    const name = "wisp-rng";
+    const size = 32;
+    const strings = comptime std.mem.readInt(u32, tree[12..16], .big);
+    const offset = comptime std.mem.indexOf(u8, tree[strings..], name ++ "\x00").?;
+    const property = comptime blk: {
+        @setEvalBranchQuota(100000);
+        var header: [12]u8 = undefined;
+        std.mem.writeInt(u32, header[0..4], 3, .big);
+        std.mem.writeInt(u32, header[4..8], size, .big);
+        std.mem.writeInt(u32, header[8..12], @intCast(offset), .big);
+        const index = std.mem.indexOf(u8, tree[0..strings], &header).?;
+        const value = index + header.len;
+        std.debug.assert(value + size <= strings);
+        std.debug.assert(std.mem.indexOf(u8, tree[value..strings], &header) == null);
+        break :blk value;
+    };
+    const copy = vm.ram[vm.dtb_address - ram_base ..][0..tree.len];
+    try io.randomSecure(copy[property..][0..size]);
+    @memcpy(copy[strings + offset ..][0..name.len], "rng-seed");
+}
+
 fn bootOnce(
     io: std.Io,
     image: []const u8,
@@ -678,13 +703,19 @@ fn bootOnce(
     root: ?*Export,
     trial: Trial,
 ) !void {
+    const ring_tree = streamPool(trial) or trial.profile_disk or trial.port == .ring;
     const vm = try Vm.init(std.heap.page_allocator, .{
         .kernel = image,
         .cpu_count = @import("options").cpus,
         .ram_mib = @import("options").ram_mib,
-        .dtb = if (streamPool(trial) or trial.profile_disk or trial.port == .ring) @embedFile("ring_dtb") else dtb,
+        .dtb = if (ring_tree) @embedFile("ring_dtb") else dtb,
         .initramfs = initramfs,
     });
+    const seeded = if (ring_tree) seedGuest(io, vm, @embedFile("ring_dtb")) else seedGuest(io, vm, dtb);
+    seeded catch |err| {
+        try vm.deinit();
+        return err;
+    };
     var changes: Generation = undefined;
     if (trial.generations) |mode| {
         changes.start(io, &generation_page, mode) catch |err| {
@@ -787,7 +818,12 @@ fn bootGuest(
         if (trial.store) |dir| {
             server.guest_bytes = ram.len;
             server.guest_cpus = @import("options").cpus;
-            server.setImageStore(.{ .io = io, .allocator = std.heap.page_allocator, .dir = dir });
+            server.setImageStore(.{
+                .io = io,
+                .allocator = std.heap.page_allocator,
+                .dir = dir,
+                .budget = .forSession(@import("options").ram_mib, trial.slot_count orelse 1),
+            });
         }
         server.source = if (trial.store == null) trial.source else null;
         server.fail_start = @import("options").fail_start and iteration == 0;

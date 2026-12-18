@@ -585,6 +585,11 @@ def run(probe, image, *options):
         with tempfile.TemporaryDirectory() as tmp:
             return parity_bench.wick(probe, staging, image, "pair", Path(tmp) / "check.jsonl",
                                      runner=attach_test.run)
+    if program and len(options) == 2 and options[0] == "--image-compat":
+        import image_compat, parity_bench
+        def compatibility(bench):
+            return image_compat.run(bench, program)
+        return parity_bench.wick(probe, staging, image, "pair", options[1], runner=compatibility)
     if program and len(options) in (3, 4) and options[0] == "--parity":
         import parity_bench
         return parity_bench.wick(probe, staging, image, *options[1:])

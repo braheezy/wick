@@ -42,6 +42,16 @@ decision for regular files without writeback caching. The stock target
 keeps its original locks and skips this stage. Use only for the
 [held descriptor probe](BENCHMARKS.md#held-descriptor-invalidation).
 
+## Boot entropy
+
+The smoke loader fills a private 32-byte property in each VM's copy of
+the device tree using Zig Io.randomSecure. Only after success does it
+rename the property to rng-seed. The source template carries no trusted
+seed. Linux 6.12.121 [drivers/of/fdt.c](https://github.com/torvalds/linux/blob/v6.12/drivers/of/fdt.c)
+passes this to [drivers/char/random.c](https://github.com/torvalds/linux/blob/v6.12/drivers/char/random.c).
+Embedders still supply their own DTB. The [image check](DETACHED.md#docker-hub-image-compatibility)
+requires nonblocking random bytes before any registry work.
+
 ## Shared generation experiment
 
 Build with `zig build kernel-generation -Dkernel-context=colima-wisp-kernel`.

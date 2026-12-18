@@ -154,6 +154,7 @@ pub const Named = struct {
         var parts = std.mem.splitScalar(u8, self.target[1..], '/');
         var depth: usize = 0;
         while (parts.next()) |part| {
+            if (depth == 0 and std.mem.eql(u8, part, "proc")) return error.InvalidVolumeTarget;
             if (depth >= 16 or part.len == 0 or std.mem.eql(u8, part, ".") or
                 std.mem.eql(u8, part, "..")) return error.InvalidVolumeTarget;
             for (part) |ch| if (ch < 32 or ch == ':') return error.InvalidVolumeTarget;
@@ -332,4 +333,11 @@ test "writeback requires a separate explicit disk-backed grant and keeps host pa
     try t.expect((try imageMount(host, project, true)).?.read_only);
     host.Binds = &.{"/work/sub:/src"};
     try t.expectError(error.NoExport, imageMount(host, project, true));
+}
+
+test "project and volume targets cannot shadow the process mount" {
+    for ([_][]const u8{ "/proc", "/proc/self", "/proc/self/fd" }) |target| {
+        const mount = Named{ .name = "data", .target = target };
+        try std.testing.expectError(error.InvalidVolumeTarget, mount.validate());
+    }
 }

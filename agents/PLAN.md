@@ -43,7 +43,7 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Recovery.** Named-socket checks also passed for missing executables and stderr (`--failures`) and a lost guest exit followed by a fresh VM (`--disconnect`). Wick retires the interrupted ID, returns 125 and never retries the command. The connected adapter also verified `--timeout`, `--overflow` and `--repeat`.
 
-**Scope.** Anonymous Docker Hub official images, multi-platform indexes and SHA-256 gzip layers. Sustained sessions share a verified image base by manifest digest with a private writable OverlayFS upper. One-shot probes still extract directly into tmpfs. The probe supports one foreground command at a time, UID/GID 65534, isolated networking, five seconds including extraction and one newline-terminated line of up to 24 bytes per stream. General OCI and Docker compatibility remain open.
+**Scope.** Anonymous Docker Hub official and [namespaced images](DETACHED.md#docker-hub-image-compatibility), multi-platform indexes and SHA-256 gzip layers. Sustained sessions share a verified image base by manifest digest with a private writable OverlayFS upper. One-shot probes still extract directly into tmpfs. The probe supports one foreground command at a time, UID/GID 65534, isolated networking, five seconds including extraction and one newline-terminated line of up to 24 bytes per stream. General OCI and Docker compatibility remain open.
 
 ## 2. Make Wisp independently usable (verified)
 
@@ -176,8 +176,11 @@ every entry. Keep the declared batch path for cooperating writers.
 Before product use establish how to pause edits during capture or
 obtain a consistent source view.
 Guest pages remain private to each VM.
-Track streaming, concurrent slots,
-BuildKit, image compatibility and stats as separate coverage gaps.
+The [six-image check](DETACHED.md#docker-hub-image-compatibility) passed
+on the streaming pool. Rerun the full matrix with the pooled stream,
+concurrency and stats rows. Keep the stock nginx failure visible until
+its default paths work under the container user policy. Track BuildKit
+and PostgreSQL initialization separately.
 
 **Exit criteria.** Reproduce all 17 workloads on both engines, report
 median and slow tail with matching resources and cache conditions, and

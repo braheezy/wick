@@ -19,6 +19,52 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 - `--detached-limits` checks rejection of port publishing, drains 256 KiB of
   stdout, verifies the first 4096 bytes and kills an auto-removed service.
 
+## Docker Hub image compatibility
+
+The [image check](../wick/image_compat.py) uses Docker CLI 29.10.2, two
+streaming slots, two vCPUs, 8 GiB and a new store. The offline first
+command checks nonblocking getrandom, PID 1, readable /proc/self/smaps
+and absence of /proc/sys. Then pull each public tag and run its supplied
+entrypoint. The extra loopback checks use a shell entrypoint and private
+temporary files under UID 65534. Raw results stay outside the repository.
+
+```sh
+work=$(mktemp -d /private/tmp/wick-images.XXXXXXXX)
+mkdir "$work/stage"
+zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true \
+  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  zig-out/kernel-stream/Image --image-compat "$work/images.jsonl"
+```
+
+| Docker Hub tag | ARM64 manifest prefix | Verified behavior |
+| --- | --- | --- |
+| nginx:alpine | a8fb18930226 | nginx 1.31.11, HTTP response on guest loopback with writable paths and port 8080 |
+| networkstatic/iperf3:latest | ca9a67845f80 | iperf3 3.22.1, 1 MiB TCP transfer inside the container |
+| redis:alpine | 7477cffdefe5 | Redis 8.12.2, PING, SET, GET and clean shutdown with persistence disabled |
+| postgres:alpine | 0a6a3fe9e27c | postgres 19.0 version command only |
+| node:alpine | 594ed0eb08e2 | JavaScript reports arm64 and computes 42 |
+| python:slim | e0bb59531389 | Python reports aarch64 and computes 42 |
+
+These tags can move. The harness prints the resolved manifest digests.
+The stock nginx service still fails on its default cache directory under
+the fixed UID. Database initialization and durable writes were outside
+this check. No image-specific privileges or Redis safety overrides apply.
+
+Docker Hub references allow an optional `docker.io/` prefix and one
+namespace. Official names normalize to the old cache key. A namespaced
+reference uses `ref-namespace@repository@tag` with no path separator.
+The bearer, registry URL and conditional index lookup all use the same
+repository identity. Other registries, private credentials, arbitrary
+nested names and digest references remain unsupported.
+
+Keep the 128 MiB compressed total across at most 32 layers. The old
+16 MiB per-layer ceiling rejected nginx. Each layer may now use the
+remaining compressed budget. Gzip ISIZE only bounds the initial allocation.
+Check stream termination, trailer and diff ID before writing a record.
+The guest accepts ordinary zero-size USTAR hard links to existing regular
+files. Both paths must remain inside the extraction root. Reject symlink
+targets, traversal, forward links and extended hard-link headers.
+
 ## Image base lifetime
 
 Serial `serve` keeps one image. A pool of N services caches up to N
@@ -28,8 +74,10 @@ The host resolves the tag on each create. It checks the manifest and
 config digests and sends new arguments, limits, mounts and service name
 in each launch file. A miss verifies compressed layers and uncompressed
 diff IDs before committing a read-only archive in the private stage.
-Each archive (`wick-base`, `wick-base-2`, etc.) holds at most 64 MiB of
-layer payloads plus length prefixes. The launch record carries a separate
+The shared [budget](../wick/launch.zig) permits 320 MiB per unpacked
+layer and 352 MiB per archive on 8 GiB guests with up to eight slots.
+Smaller guests and denser pools retain 32 MiB per layer and 64 MiB per
+archive. Length prefixes are separate. The launch record carries a separate
 zero-based base index. Created, running and exited containers pin the
 referenced entry until removal. The lifecycle worker derives pins from
 the occupied slots, fills unused entries first and evicts idle entries
@@ -63,7 +111,7 @@ invalidates the old marker, verifies the archive's diff IDs and applies
 whiteouts in a child chroot. Only a complete extraction gets a ready marker.
 A fresh tmpfs upper and work directory belong to each mount namespace.
 The upper receives the remaining space and inode budget after the lower
-is charged against 72 MiB and 32,768 inodes per slot. Exec joins the live
+is charged against 72 MiB (384 MiB for the larger profile) and 32,768 inodes per slot. Exec joins the live
 merged mount. No writable state is reused. Base pages are outside container
 cgroups. Named volumes and project grants remain separate mounts.
 
@@ -326,6 +374,12 @@ memory and exec checks. The [volume service](VOLUMES.md) exercises budgets
 together with network publication, data persistence and clean restart.
 
 ## Image process policy
+
+Each image gets a read-only, nosuid, nodev, noexec proc mount with
+`subset=pid` in its PID and mount namespaces. Mount targets at or below
+/proc are reserved. Redis uses [its ARM64 copy-on-write check](https://github.com/redis/redis/blob/unstable/src/syscheck.c)
+to read /proc/self/smaps. Isolated network namespaces bring up loopback
+without an external interface.
 
 The [guest launcher](../wick/isolation.zig) applies the same restrictions
 before each image command and each exec. It clears the capability bounding

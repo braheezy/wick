@@ -493,7 +493,8 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
 fn pullImage(self: *Server, fd: i32, path: []const u8) !void {
     const store = self.image_store orelse
         return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
-    const ref = @import("pull.zig").fromQuery(path) catch
+    var decoded: [106]u8 = undefined;
+    const ref = @import("pull.zig").fromQuery(path, &decoded) catch
         return respond(fd, "400 Bad Request", "{\"message\":\"Unsupported image reference\"}");
     const digest = self.registry.download(store, ref) catch |err| {
         std.log.warn("Wick pull failed: {s}", .{@errorName(err)});

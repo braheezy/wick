@@ -457,6 +457,7 @@ pub fn build(b: *std.Build) void {
     const memory = boot.calculate(ram_mib) catch unreachable;
     options.addOption(u8, "cpus", cpus);
     options.addOption(u16, "ram_mib", ram_mib);
+    diagnostics.addOption(u16, "ram_mib", ram_mib);
     const dtb = dtc.addOutputFileArg("wisp.dtb");
     dtc.addFileArg(b.path(if (incremental) "guest/incremental.dts" else "guest/platform.dts"));
     if (incremental) dtc.addFileInput(b.path("guest/platform.dts"));

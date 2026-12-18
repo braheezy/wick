@@ -17,7 +17,22 @@ pub const Base = struct {
 pub const path = "launch";
 pub const paths = @import("slots.zig").paths(path, false, "");
 pub const settings_max = 16384;
-pub const tar_max = 32 * 1024 * 1024;
+pub const Budget = struct {
+    layer: usize,
+    archive: usize,
+
+    // Leave space for concurrent extraction, private roots and guest RAM.
+    pub fn forSession(ram_mib: usize, count: u8) Budget {
+        std.debug.assert(count > 0 and count <= @import("slots.zig").max);
+        return forGuest(ram_mib >= 8192 and count <= 8);
+    }
+
+    pub fn forGuest(large: bool) Budget {
+        const mib = 1024 * 1024;
+        if (large) return .{ .layer = 320 * mib, .archive = 352 * mib };
+        return .{ .layer = 32 * mib, .archive = 64 * mib };
+    }
+};
 pub const Limits = @import("Limits.zig");
 pub const Settings = struct {
     base: ?Base = null,
@@ -54,7 +69,8 @@ pub const Builder = struct {
     io: Io,
     file: Io.File,
     volume: ?@import("mount.zig").Named = null,
-    remaining: usize = 64 * 1024 * 1024,
+    remaining: usize = Budget.forGuest(false).archive,
+    layer_max: usize = Budget.forGuest(false).layer,
 
     fn record(self: *Builder, data: Str) !void {
         var size: [4]u8 = undefined;
@@ -100,9 +116,17 @@ pub const Builder = struct {
 
     pub fn append(self: *Builder, compressed: Str, expected: Str) !void {
         const allocator = std.heap.page_allocator;
-        const buffer = try allocator.alloc(u8, @min(self.remaining, tar_max) + 1);
+        // RFC 1952 §2.3.1 ISIZE is a hint only. Bound it before allocation
+        // and still verify the complete single member, trailer and diff ID.
+        if (compressed.len < 18) return error.InvalidGzip;
+        const size = std.mem.readInt(u32, compressed[compressed.len - 4 ..][0..4], .little);
+        const limit = @min(self.remaining, self.layer_max);
+        const buffer = try allocator.alloc(u8, @min(size, limit) + 1);
         defer allocator.free(buffer);
-        const tar = try inflateLayer(compressed, buffer);
+        const tar = inflateLayer(compressed, buffer) catch |err| {
+            if (err == error.LayerTooLarge and size < limit) return error.InvalidGzip;
+            return err;
+        };
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(tar, &digest, .{});
         if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected)) return error.DiffMismatch;
@@ -115,7 +139,7 @@ pub const Builder = struct {
 // member with a valid trailer. An extra byte detects oversized output.
 fn inflateLayer(compressed: Str, buffer: []u8) !Str {
     const z = @import("zlib");
-    std.debug.assert(buffer.len > 0 and buffer.len <= tar_max + 1);
+    std.debug.assert(buffer.len > 0 and buffer.len <= Budget.forGuest(true).layer + 1);
     if (compressed.len > std.math.maxInt(c_uint)) return error.LayerTooLarge;
     var stream: z.z_stream = .{};
     const gzip_window_bits = 15 + 16;
@@ -155,4 +179,11 @@ pub fn mergeEnv(buffer: *[64]Str, base: []const Str, overrides: []const Str) ![]
         }
     }
     return buffer[0..count];
+}
+
+test "compact and dense guests retain small archive budgets" {
+    const t = std.testing;
+    try t.expectEqual(Budget.forGuest(false), Budget.forSession(256, 1));
+    try t.expectEqual(Budget.forGuest(false), Budget.forSession(8192, 9));
+    try t.expectEqual(Budget.forGuest(true), Budget.forSession(8192, 8));
 }

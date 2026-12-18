@@ -17,6 +17,26 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Network after Docker Hub namespace support
+
+The [image compatibility check](DETACHED.md#docker-hub-image-compatibility)
+unblocked the two iperf rows. Reran only the [nat command](#reproduce)
+on Apple Silicon with the stock pinned kernel, ReleaseSafe, two vCPUs,
+8 GiB, Docker CLI 29.10.2, host iperf3 3.22.1 on PATH and ARM64
+networkstatic/iperf3 manifest ca9a67845f80. Five 5-second samples after
+three warmups, one disposable Wick VM, no simultaneous Kiri run.
+
+| Workload | Median Gbit/s | Slowest Gbit/s |
+| --- | ---: | ---: |
+| Single stream | 7.510 | 7.435 |
+| Four streams | 6.924 | 3.210 |
+
+The four-stream tail warrants a repeat before drawing conclusions.
+The default nginx:alpine pull succeeded. The service exited with code 1
+creating /var/cache/nginx/client_temp under UID 65534. Keep this row
+failed. The separate loopback HTTP check changes the configuration and
+does not supply a comparable throughput measurement.
+
 ### Pooled stdin and stdout
 
 The [streaming pool](DETACHED.md#streaming-and-terminals) ran both

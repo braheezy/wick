@@ -7,6 +7,8 @@
     interrupt-parent = <&gic>;
 
     chosen {
+        // Inert until the smoke loader supplies fresh entropy at boot.
+        wisp-rng = <0 0 0 0 0 0 0 0>;
         bootargs = "console=ttyS0,115200 earlycon=uart8250,mmio,0x09000000 rdinit=/init";
         stdout-path = "/serial@9000000";
         linux,initrd-start = <0 0x4fe00000>;

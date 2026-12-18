@@ -11,6 +11,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.next();
     const arg = args.next() orelse return error.NoArg;
+    if (std.mem.eql(u8, arg, "image-boot")) {
+        // Linux 6.12.121 include/uapi/linux/random.h GRND_NONBLOCK.
+        var bytes: [32]u8 = undefined;
+        if (std.os.linux.getrandom(&bytes, bytes.len, 1) != bytes.len) return error.RandomNotReady;
+        const maps = try cwd.openFile(io, "/proc/self/smaps", .{});
+        defer maps.close(io);
+        if (cwd.statFile(io, "/proc/sys", .{})) |_| {
+            return error.GlobalProcVisible;
+        } else |err| if (err != error.FileNotFound) return err;
+        if (std.os.linux.getpid() != 1) return error.MissingPidNamespace;
+        return std.Io.File.stdout().writeStreamingAll(io, "ready\n");
+    }
     if (std.mem.eql(u8, arg, "bind-prime")) return;
     if (std.mem.eql(u8, arg, "bind-pipeline")) {
         return @import("bind_pipeline.zig").run(io, args.next() orelse return error.NoSize);
