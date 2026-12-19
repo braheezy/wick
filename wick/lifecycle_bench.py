@@ -11,9 +11,11 @@ from architecture_bench import WARMUPS, now
 import parity_bench
 
 
-def subscribe(stack, path, route, upgrade):
+def subscribe(stack, path, route, upgrade, *, duplex=False, send_buffer=None):
     sock = stack.enter_context(socket.socket(socket.AF_UNIX))
     sock.settimeout(10)
+    if send_buffer:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, send_buffer)
     sock.connect(path)
     extra = "Connection: Upgrade\r\nUpgrade: tcp" if upgrade else "Connection: close"
     sock.sendall((f"POST /v1.52{route} HTTP/1.1\r\nHost: localhost\r\n"
@@ -24,7 +26,7 @@ def subscribe(stack, path, route, upgrade):
         raise RuntimeError((route, status))
     for _ in range(32):
         if stream.readline(512) == b"\r\n":
-            return stream
+            return (stream, sock) if duplex else stream
     raise RuntimeError("invalid headers")
 
 

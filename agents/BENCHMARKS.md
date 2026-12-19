@@ -92,6 +92,51 @@ creating /var/cache/nginx/client_temp under UID 65534. Keep this row
 failed. The separate loopback HTTP check changes the configuration and
 does not supply a comparable throughput measurement.
 
+### ARM64 attach throughput
+
+Baseline `3399ad8` and the optimized build used the same M3 Pro, two
+vCPUs, 8 GiB, 20 slots, ReleaseSafe, streaming kernel, Docker 29.10.2
+and Alpine `b5ac4df5e996`. Each entry is the median of five runs after
+three warmups in MiB/s. CLI rows use the unchanged 200 MiB pair matrix.
+Direct API rows use 64 MiB per direction, including container lifecycle.
+Concurrent rates sum both directions over the elapsed time until both exit.
+
+| Workload | Baseline | Optimized | Optimized repeat |
+| --- | ---: | ---: | ---: |
+| CLI stdout, head | 247.2 | 332.7 | 314.2 |
+| CLI stdin, wc | 138.0 | 149.8 | 149.0 |
+| API stdout, head | 248.5 | 300.3 | 296.4 |
+| API stdout, dd | 773.5 | 1327.0 | 1192.1 |
+| API stdin, wc | 247.4 | 249.8 | 261.5 |
+| API stdin, cat to /dev/null | 772.0 | 1205.0 | 1334.1 |
+| Concurrent dd and wc | 474.1 | 449.4 | 440.5 |
+
+A subsequent matched pair added two simultaneous bulk transfers. Aggregate
+dd plus cat rose from 879.7 to 1,345.3 MiB/s and median VM CPU time fell
+from 180 to 129 ms. The mixed dd plus wc regression reproduced at 491.6
+versus 452.8 MiB/s, with CPU time rising from 387 to 447 ms. Both mixed
+runs required 512 stdout transfers and 514 stdin and result exchanges per
+typical sample. Profile guest scheduling and pipe contention under mixed
+load before changing the shared-memory protocol.
+
+Use the [pair command](#reproduce) with `--stream-bench /absolute/out.jsonl`
+in place of `--parity pair FILE`. The harness records wall time and VM
+process CPU time via macOS `proc_pid_rusage`. Each run checks stream
+framing, exit code and byte counts for head, dd and wc. The cat sink
+checks successful writes, EOF and a completion marker. Use `--streams`
+for byte equality, including an independent SHA-256 check on a random
+4 MiB plus 8,193 byte output, terminal handling and backpressure.
+
+The [guest batching and copy changes](DETACHED.md#streaming-and-terminals)
+reduce small-write overhead and double the aligned transfer width. The
+median number of attach requests for CLI stdin fell from 17,219 to
+10,903 and 11,017. A separate worker read-ahead experiment added a
+per-stream buffer and showed little benefit for the CLI. It was dropped.
+Guest-only controls reached about 390–400 MiB/s for head to /dev/null
+and 236–242 MiB/s for dd piped into wc. The CLI matrix measures real
+program costs as well as transport. A larger ring alone cannot remove
+those costs. Kiri was not rerun for this pass.
+
 ### Pooled stdin and stdout
 
 The [streaming pool](DETACHED.md#streaming-and-terminals) ran both

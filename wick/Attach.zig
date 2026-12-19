@@ -53,8 +53,12 @@ fn read(server: *Server, transfer: *Transfer) ?usize {
     std.debug.assert(transfer.input_len == 0);
     // Darwin AF_UNIX peers can publish just 8 KiB per wake. Coalesce
     // active bursts, but never spin waiting for an idle or terminal peer.
+    // Bound both consecutive empty reads and total calls so an active
+    // sender cannot monopolize the lifecycle worker.
+    const misses_max = 48;
+    const calls_max = 256;
     var misses: usize = 0;
-    for (0..128) |_| {
+    for (0..calls_max) |_| {
         const rest = transfer.packet[8 + transfer.input_len ..];
         const n = c.recv(server.attached, rest.ptr, rest.len, c.MSG_DONTWAIT);
         if (n == 0) break;
@@ -62,7 +66,7 @@ fn read(server: *Server, transfer: *Transfer) ?usize {
             const err = std.c._errno().*;
             if (err != c.EAGAIN and err != c.EINTR) break;
             if (transfer.input_len == 0) return null;
-            if (transfer.input_len < 8192 or server.detached.tty or misses == 24) break;
+            if (transfer.input_len < 8192 or server.detached.tty or misses == misses_max) break;
             misses += 1;
             continue;
         }

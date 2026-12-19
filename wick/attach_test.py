@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import fcntl
+import hashlib
 import json
 import os
 import pty
@@ -80,7 +81,8 @@ def stalled(bench, stack):
 
 def run(bench):
     bench.cli("pull", "-q", "alpine", timeout=300)
-    for n in (0, 1, 4097, 65535, 65536, 65537, 131071, 131072, 131073, 2**20 + 13):
+    for n in (0, 1, 15, 16, 17, 4097, 8191, 8192, 8193, 65535, 65536, 65537,
+              131071, 131072, 131073, 2**20 + 13):
         data = os.urandom(n)
         got = bench.cli("run", "--rm", "-i", "alpine", "cat", data=data, timeout=10)
         if got != data:
@@ -98,6 +100,17 @@ def run(bench):
                             env=bench.env, capture_output=True, timeout=10)
     if (result.returncode, result.stdout, result.stderr) != (6, b"done\n", bytes(131073)):
         raise RuntimeError(("stderr or status", result.returncode, len(result.stderr)))
+    # Exercise output-only coalescing across packet boundaries. The
+    # producer stops after a partial burst and reports its own digest.
+    size = 4 * 1024 * 1024 + 8193
+    cmd = (f"head -c {size} /dev/urandom >/tmp/payload; "
+           f"head -c {size} /tmp/payload; sha256sum /tmp/payload >&2")
+    result = subprocess.run(["docker", "run", "--rm", "alpine", "sh", "-ec", cmd],
+                            env=bench.env, capture_output=True, timeout=10, check=True)
+    digest = hashlib.sha256(result.stdout).hexdigest().encode()
+    if len(result.stdout) != size or result.stderr.split() != [digest, b"/tmp/payload"]:
+        raise RuntimeError("corrupt batched output")
+    print("Verified batched binary stdout and partial final packet", flush=True)
     with ExitStack() as stack:
         wait = stalled(bench, stack)
         bench.cli("rm", "-f", "slow", timeout=5)

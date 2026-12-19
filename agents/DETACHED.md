@@ -257,6 +257,18 @@ The worker uses nonblocking sockets and holds at most one unsent packet
 per slot. The owner copies input before replying `1 b <slot> <result>`.
 A dash means retry, 1 acknowledges output, and input returns a byte
 count with zero for EOF. Only one transfer is outstanding across the pool.
+
+The guest copies the window in aligned, volatile 16-byte ARM64 vectors.
+The final vector fits in the window, with output padding zeroed before
+publication. The declared length limits delivery in both directions.
+For small writes from a lone output-only producer, PID 1 allows one extra
+150 µs fill interval per packet after at least 8 KiB. Control, DNS and
+parked-service events interrupt that wait. Other active services, duplex
+input, stderr and terminals bypass the extra interval. On macOS the worker
+drains a nonblocking input burst for at most 256 receive attempts. It stops
+immediately on an empty socket for a terminal or a burst below 8 KiB, and
+allows up to 48 consecutive retries for larger nonterminal bursts.
+
 Resize is `1 W <slot> <hex>` with rows in the high 16 bits and columns in
 the low 16 bits. Omitting the packed dimensions forwards WINCH.
 

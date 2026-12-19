@@ -124,9 +124,17 @@ pub fn preparePoll(self: *Channel, input: *linux.pollfd) i32 {
     return timeout;
 }
 
-// UIO maps ARM device memory. Copy aligned words only, including a padded
-// final word. The mapping is DONTFORK and the console serializes ownership.
-fn words(pages: *ring.Region) *volatile [wire.capacity / 8]u64 {
+// ARM64 UIO is device memory. Use aligned, volatile 16-byte transfers
+// inside the granted window. The console serializes ownership. Only the
+// declared bytes of the final vector reach the pipe or attach socket.
+const Block = @Vector(16, u8);
+const width = @sizeOf(Block);
+comptime {
+    std.debug.assert(wire.capacity % width == 0);
+    std.debug.assert(ring.address % @alignOf(Block) == 0);
+}
+
+fn blocks(pages: *ring.Region) *volatile [wire.capacity / width]Block {
     return @ptrCast(@alignCast(pages));
 }
 
@@ -146,8 +154,10 @@ pub fn inputStep(self: *Channel, pool: anytype, id: u16, writable: bool) !void {
             buffer[0] = 4;
         } else {
             asm volatile ("dmb sy" ::: .{ .memory = true });
-            const src = words(pool.pages.?);
-            for (0..(n + 7) / 8) |i| std.mem.writeInt(u64, buffer[i * 8 ..][0..8], src[i], .little);
+            const src = blocks(pool.pages.?);
+            for (0..std.mem.alignForward(usize, n, width) / width) |i| {
+                buffer[i * width ..][0..width].* = src[i];
+            }
         }
         self.pos = 0;
         self.end = @max(n, 1);
@@ -177,8 +187,9 @@ var output: wire.Buffer = undefined;
 
 // BusyBox head writes small records. Give an active producer a bounded
 // opportunity to fill a packet. Never wait on a terminal or interactive pipe.
-fn collect(fd: i32, batch: bool) !usize {
+fn collect(pool: anytype, fd: i32, batch: bool) !usize {
     var used: usize = 0;
+    var paused = false;
     for (0..128) |_| {
         const rest = output[used..];
         const n = linux.read(fd, rest.ptr, rest.len);
@@ -192,6 +203,22 @@ fn collect(fd: i32, batch: bool) !usize {
         }
         used += n;
         if (n == 0 or !batch or used == output.len or used < 512) break;
+        // Repeated small reads contend with the writer on the pipe lock.
+        // Once per packet let a lone bulk producer fill the pipe. Wake
+        // early for control, DNS or a parked service. Recheck the pipe
+        // below before reading since a producer can stop mid-burst.
+        if (!paused and used >= 8192 and n < 16384 and output.len - used >= 32768) {
+            paused = true;
+            if (pool.active.count() == 1) {
+                var wake = [_]linux.pollfd{
+                    .{ .fd = pool.fd, .events = linux.POLL.IN, .revents = 0 },
+                    .{ .fd = pool.bridge.fd, .events = linux.POLL.IN, .revents = 0 },
+                    .{ .fd = pool.epoll, .events = linux.POLL.IN, .revents = 0 },
+                };
+                var fill = linux.timespec{ .sec = 0, .nsec = 150_000 };
+                if (linux.ppoll(&wake, wake.len, &fill, null) != 0) break;
+            }
+        }
         var poll = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
         var timeout = linux.timespec{ .sec = 0, .nsec = 25_000 };
         if (linux.ppoll(&poll, 1, &timeout, null) != 1) break;
@@ -200,7 +227,7 @@ fn collect(fd: i32, batch: bool) !usize {
 }
 
 pub fn drain(self: *Channel, pool: anytype, id: u16, pipe: *linux.pollfd, kind: u8) !void {
-    const n = collect(pipe.fd, self.mode == .output and kind == 'O') catch |err| switch (err) {
+    const n = collect(pool, pipe.fd, self.mode == .output and kind == 'O') catch |err| switch (err) {
         error.WouldBlock => return,
         error.Hangup => if (self.mode.terminal()) @as(usize, 0) else return err,
         else => return err,
@@ -209,9 +236,10 @@ pub fn drain(self: *Channel, pool: anytype, id: u16, pipe: *linux.pollfd, kind: 
         pipe.fd = -1;
         return;
     }
-    @memset(output[n..std.mem.alignForward(usize, n, 8)], 0);
-    const dest = words(pool.pages.?);
-    for (0..(n + 7) / 8) |i| dest[i] = std.mem.readInt(u64, output[i * 8 ..][0..8], .little);
+    const end = std.mem.alignForward(usize, n, width);
+    @memset(output[n..end], 0);
+    const dest = blocks(pool.pages.?);
+    for (0..end / width) |i| dest[i] = output[i * width ..][0..width].*;
     asm volatile ("dmb sy" ::: .{ .memory = true });
     self.write_misses = 0;
     self.blocked = (try pool.transfer(id, kind, n)) == null;

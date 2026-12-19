@@ -106,6 +106,9 @@ records. Creation, name and prefix lookup still scan the pool. Measure these
 paths under churn, mixed images, concurrent starts, exits and log traffic
 before increasing the default. Evaluate active resource usage separately
 from idle capacity.
+The [attach benchmark](BENCHMARKS.md#arm64-attach-throughput) shows
+higher bulk throughput in both directions. Investigate the repeatable
+concurrent dd plus wc slowdown on two vCPUs before widening the window.
 The [Lua probe](BENCHMARKS.md#developer-workloads-after-snapshot-discovery)
 measured 23 ms per verified save and rebuild with a running tmpfs
 replica, but 659 ms to install and build on first use. Profile initial
