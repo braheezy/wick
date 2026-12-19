@@ -20,7 +20,7 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
     for (project.get("services").?.object.values()) |*service| {
         const v = service.object.getPtr("volumes") orelse continue;
         if (v.* != .array or v.array.items.len == 0) return error.ExpectedMountList;
-        if (v.array.items.len > @import("../mount.zig").limit) return error.TooManyMounts;
+        if (v.array.items.len > @import("../container/mount.zig").limit) return error.TooManyMounts;
         for (v.array.items, 0..) |*item, index| {
             const spec = try Mount.parse(arena, item.*);
             const source = spec.source;

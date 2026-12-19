@@ -33,7 +33,7 @@ def run(boot, probe, wick, staging, argv):
         disk = root / "data.ext4"
         shutil.copyfile(args.seed, disk)
         cache = root / "cache.ext4"
-        provision = Path(__file__).resolve().parents[1] / "builder_disk.py"
+        provision = Path(__file__).resolve().parents[1] / "harness" / "builder_disk.py"
         cmd = [sys.executable, "-B", provision, cache, "--gib", "2"]
         if args.archive:
             cmd.extend(["--archive", args.archive])

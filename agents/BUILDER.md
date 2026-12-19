@@ -20,10 +20,10 @@ The running builder needs no external Docker daemon.
 zig build kernel-builder -Dkernel-context="$BUILDER_CONTEXT"
 zig build wick-builder -Doptimize=ReleaseSafe
 state="$HOME/.wick/builder"
-python3 -B wick/builder_disk.py "$state/cache.ext4"
+python3 -B wick/harness/builder_disk.py "$state/cache.ext4"
 ```
 
-The [provisioner](../wick/builder_disk.py) creates a private directory,
+The [provisioner](../wick/harness/builder_disk.py) creates a private directory,
 checks the ARM64 release SHA-256 and copies only buildkitd and buildkit-runc
 from the release. It seeds the CA bundle from /etc/ssl/cert.pem. Use
 `--archive /absolute/path/to/buildkit-v0.26.2.linux-arm64.tar.gz` for
@@ -102,14 +102,14 @@ copy it into a layer. Avoid shell tracing, ARG and ENV for secret values.
 Use trusted builders and Dockerfiles. Changing a secret alone does not
 invalidate a cached step. Use `--no-cache` to force fresh authentication.
 
-Run the [secret probe](../wick/build_secrets_test.py) with a disposable
+Run the [secret probe](../wick/harness/build_secrets_test.py) with a disposable
 two-slot pool, registry access and a named builder. It creates synthetic
 credentials and leaves tagged test images and BuildKit cache. It tests
 stock Docker, Wick, Compose, missing grants, service isolation, command
 output and the contents of exported layers.
 
 ```sh
-python3 -B wick/build_secrets_test.py "${DOCKER_HOST#unix://}" wick-native
+python3 -B wick/harness/build_secrets_test.py "${DOCKER_HOST#unix://}" wick-native
 ```
 
 ## Boundaries
@@ -137,7 +137,7 @@ optionally prunes all unused BuildKit cache on that disk. Omit both flags
 for scratch-only offline builds with no prune.
 
 ```sh
-python3 -B wick/builder_test.py "${DOCKER_HOST#unix://}" "$state/test.ext4" --registry --prune
+python3 -B wick/harness/builder_test.py "${DOCKER_HOST#unix://}" "$state/test.ext4" --registry --prune
 ```
 
 On Apple Silicon with Docker CLI 29.10.2 and Buildx 0.39.1, stock build,

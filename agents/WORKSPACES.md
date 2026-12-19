@@ -30,7 +30,7 @@ every entry even on unchanged trees. See [measurements](BENCHMARKS.md#snapshot-c
 
 The [snapshot experiment](NOTES.md#read-only-project-snapshots)
 retains host APFS clones across serial VM sessions. A cooperating
-supervisor supplies a complete batch to [Wick](../wick/Workspace.zig)
+supervisor supplies a complete batch to [Wick](../wick/workspace/Workspace.zig)
 before the VM boots. This path shares neither the guest replica manifest
 nor the watcher queue. The ext4 and tmpfs workflows below are unchanged.
 
@@ -95,7 +95,7 @@ a time. There is no Python runtime dependency for the native path.
 
 ### What runs at each command
 
-The [host coordinator](../wick/Workspace.zig) watches the pinned root and
+The [host coordinator](../wick/workspace/Workspace.zig) watches the pinned root and
 up to 384 entries by default using macOS kqueue. It reopens changed files from the root
 with confined path resolution and hashes their contents. It verifies
 directory membership after atomic saves. Structural changes and uncertain
@@ -103,10 +103,10 @@ event batches trigger a full scan. Dirty pair-session work shares the
 bounded image preparation worker, leaving libxev available to a sibling.
 The single-service path scans on its session thread.
 
-The [manifest](../wick/replica.zig) identifies a complete desired tree by
+The [manifest](../wick/workspace/replica.zig) identifies a complete desired tree by
 SHA-256. The guest compares its last committed digest before start and
 exec. On a match it skips the body and source reads. Otherwise the
-[guest launcher](../wick/replica_guest.zig) pulls changed files over the
+[guest launcher](../wick/workspace/replica_guest.zig) pulls changed files over the
 private VirtioFS export, verifies their hashes and renames them into a
 private tmpfs tree. The application sees only a read-only clone. A failed
 apply prevents command execution. An invalidated marker forces a rebuild
@@ -216,7 +216,7 @@ Pass `workspace-bulk` immediately before `workspace-ro=...` on the
 `linux-smoke` command to opt in. Small workspaces retain vnode watches.
 Above 384 entries, Wick still establishes the baseline with two matching
 content scans. At subsequent command boundaries the
-[metadata reader](../wick/WorkspaceBulk.zig) opens directories from the
+[metadata reader](../wick/workspace/WorkspaceBulk.zig) opens directories from the
 pinned root, reads through EOF with macOS `getattrlistbulk` and checks
 the entire namespace against the sorted manifest. It retains no entry
 descriptors between commands. See [parallel scans](#parallel-scans-and-session-readiness)
@@ -259,7 +259,7 @@ justify skipping reconciliation. Wick does not require a live stream.
 ### Host benchmark at 100,000 files
 
 Run `zig build workspace-bench -Doptimize=ReleaseSafe` on Apple Silicon.
-The [driver](../wick/workspace_bench.py) creates disposable trees under
+The [driver](../wick/harness/workspace_bench.py) creates disposable trees under
 `/private/tmp` with 96 × 48 and 1,000 × 100 distinct 1 KiB files. Each
 [Zig worker](../wick/workspace_bench.zig) uses the same metadata reader
 and WR01 codec as Wick, compiled for 101,000 entries. The tmpfs runtime retains
@@ -325,7 +325,7 @@ Keep the full walk as the correctness reference.
 
 ### Recovery and idle behavior
 
-The [pair probe](../wick/replica_test.py) replaced only the disposable
+The [pair probe](../wick/harness/replica_test.py) replaced only the disposable
 staging manifest. A bad digest and an inconsistent source each stopped
 exec with status 126. A running reader observed the deletion of a
 128-file directory before the source mismatch. Restoring the original
@@ -358,7 +358,7 @@ The disk retains source data. Protect it like the host checkout.
 
 ### Run the disk probes
 
-The [test driver](../wick/disk_test.py) needs the ARM64 kernel, Docker CLI,
+The [test driver](../wick/harness/disk_test.py) needs the ARM64 kernel, Docker CLI,
 registry access, Git, npm, Python and e2fsprogs. These commands create a
 fresh seed, then run each probe on its own disposable copy.
 
@@ -389,7 +389,7 @@ zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
 
 ### Publication and recovery
 
-The [host index](../wick/DiskWorkspace.zig) uses the same confined opens
+The [host index](../wick/workspace/DiskWorkspace.zig) uses the same confined opens
 and [batched metadata checks](#batched-directory-metadata) as the host
 probe. It scans the namespace at every command boundary, retains no
 entry watches and rehashes changed files. It needs a full rebuild on
@@ -400,7 +400,7 @@ body. Whichever limit comes first applies. Links and special files are
 rejected. The bulk metadata assumptions and quiescent writer requirement
 apply here as well.
 
-The [WD01 header](../wick/disk_wire.zig) carries the base and target
+The [WD01 header](../wick/workspace/disk_wire.zig) carries the base and target
 hashes and up to 64 ordered file replacements with WR01 digest offsets.
 The coordinator atomically publishes the header followed by the complete
 WR01 fallback body. A warm guest with the matching base can read only
@@ -418,7 +418,7 @@ If any member overflows the budget the whole delta uses WD01. Membership
 changes and larger change sets retain the full reconciliation path.
 See [transport measurements](#workspace-transport) for the threshold.
 
-The [guest](../wick/disk_guest.zig) exposes only a read-only clone of the
+The [guest](../wick/workspace/disk_guest.zig) exposes only a read-only clone of the
 tree. It removes the session's ready marker before mutation. It
 checks changed file hashes before rename and verifies the path and record
 kind before patching each index offset. It commits the filesystem before
@@ -497,7 +497,7 @@ for mode in --workspace-transport --workspace-transport-large; do
 done
 ```
 
-The [driver](../wick/transport_test.py) boots one fresh VM per transport
+The [driver](../wick/harness/transport_test.py) boots one fresh VM per transport
 with the same reserved memory, image fixture and disk seed. Each run cycles
 through 1, 16 and 64 edits to 1 KiB files. Docker exec checks every changed
 byte in Linux. Discard one warmup per width, then report 20 samples per
@@ -641,11 +641,11 @@ existing contracts.
 
 - [FSEvents](../src/hvf/feed.c) subscribes before the initial scan. The
   callback copies up to 64 validated names and signals one socket byte.
-  [libxev](../wick/HostLoop.zig) schedules one background worker. It can
+  [libxev](../wick/engine/HostLoop.zig) schedules one background worker. It can
   prepare the next atomic publication during guest apply. Dispatch still
   waits for the preceding acknowledgement. Events during a scan accumulate
   for another pass. No periodic scan runs while idle.
-- [Recent file watches](../wick/RecentWatches.zig) duplicate descriptors
+- [Recent file watches](../wick/workspace/RecentWatches.zig) duplicate descriptors
   after confined reads of small change sets. Up to 32 slots rotate on
   insertion. Reopening an existing path updates its watch in place.
   A blocking kqueue thread forwards only the remembered relative name.
@@ -659,7 +659,7 @@ existing contracts.
   positions before emitting a delta. Larger patches update the full body
   without sorting. The host still hashes and publishes all WR01 bytes
   when the digest changes.
-- The [index](../wick/DiskWorkspace.zig) uses event names only as lookup
+- The [index](../wick/workspace/DiskWorkspace.zig) uses event names only as lookup
   keys. Opens use indexed paths below the pinned directory. A known file
   gets rehashed. For an unrecognized temporary sibling Wick checks the
   parent directory including missing children. Ambiguous membership
@@ -668,7 +668,7 @@ existing contracts.
   serializes publications with start and exec scans. Those scans still
   inspect the whole namespace independently of notifications.
 - Wick's private pair protocol sends one `1 R <slot>` after publication.
-  The [guest service](../wick/service.zig) waits for startup, forks a
+  The [guest service](../wick/guest/service.zig) waits for startup, forks a
   tracked mount-namespace helper and replies `1 r <slot> +` or
   `1 r <slot> !` with normal line termination and slot acknowledgement.
   The helper runs no application code. An exclusive lock on the private
@@ -687,7 +687,7 @@ existing contracts.
 ### Save-to-observation measurements
 
 Use the [disk probe setup](#run-the-disk-probes) with these modes. The
-[driver](../wick/continuous_test.py) seeds a local ARM64 test image and
+[driver](../wick/harness/continuous_test.py) seeds a local ARM64 test image and
 runs a blocking Linux inotify reader under the stock Docker CLI.
 
 ```sh
@@ -841,15 +841,15 @@ The private pair handshake `1 SYNC` enables checkpoints on the existing
 volume channel. `1 V W init` or `1 V W scan` exports a guest snapshot.
 `1 V W apply` acknowledges the export and requests installation when the
 guest differs. `1 V +` reports success, `1 V C` a case collision and
-`1 V !` another guest failure. All lines end in LF. The [agent](../wick/writeback_guest.zig)
+`1 V !` another guest failure. All lines end in LF. The [agent](../wick/workspace/writeback_guest.zig)
 builds a fresh ext4 tree, syncs it, exchanges directories atomically and
 syncs again. Only the private transfer directory is writable through
 VirtioFS during export. Neither state nor the real host project is mounted
-in Linux. The [host](../wick/Writeback.zig) uses confined opens, exclusive
+in Linux. The [host](../wick/workspace/Writeback.zig) uses confined opens, exclusive
 creates and atomic exchanges, checks displaced contents and verifies the
 whole result before advancing the journal.
 
-[WB01](../wick/checkpoint.zig) carries complete checksummed snapshots.
+[WB01](../wick/workspace/checkpoint.zig) carries complete checksummed snapshots.
 Each tree allows 4,704 entries, 16 levels, 255 relative path bytes,
 4 MiB per file and 16 MiB total file contents. Names are printable ASCII
 without colons. Case aliases, links and special files are rejected.
@@ -868,7 +868,7 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
   --workspace-writeback "$work/seed.ext4"
 ```
 
-The [four-boot probe](../wick/writeback_test.py) uses Docker and Alpine
+The [four-boot probe](../wick/harness/writeback_test.py) uses Docker and Alpine
 on ARM64 Linux. It verified independent edits, nested creation/removal,
 edit/edit, delete/edit, rename/edit, case collisions and explicit conflict
 resolution. It killed the VM process after a stopped service's unexported
@@ -899,7 +899,7 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
 
 ## Method
 
-The [Python coordinator](../wick/workspace_test.py) watches each tracked
+The [Python coordinator](../wick/harness/workspace_test.py) watches each tracked
 file and directory using macOS kqueue. It rereads changed files, compares
 bytes with the last acknowledged state, and enumerates affected directories
 after structural changes. A full event buffer or lost watch state triggers
@@ -915,7 +915,7 @@ record has a path length (u8), prior presence (u8), payload length (u32
 little endian, all ones for deletion), prior SHA-256 (32 bytes), relative
 path and payload. Missing and empty files are distinct.
 
-The [Zig guest helper](../wick/workspace_probe.zig) verifies the digest,
+The [Zig guest helper](../wick/harness/workspace_probe.zig) verifies the digest,
 rejects traversal and duplicates, and checks all target contents against
 their base or intended result before writing. The coordinator excludes
 other writers and readers until completion. A single reserved scratch
@@ -991,7 +991,7 @@ path prefix or silently change the visibility contract on error.
 ### Mount selection
 
 Separate the Docker request, the host grant and the guest mount source.
-In [mount.zig](../wick/mount.zig), replace the internal project boolean
+In [mount.zig](../wick/container/mount.zig), replace the internal project boolean
 with a Zig tagged union, after validating the original Docker fields.
 
 | Selected source | Owner of authoritative bytes | Guest attachment |
@@ -1025,12 +1025,12 @@ targets so a read-only source tree can coexist with writable build caches.
    the private existing transfer path. Use Wick's control channel for
    commit and acknowledgement. Move the helper out of the workload into
    the guest agent. Only the agent mutates the replica. Reuse the detached
-   mount and read-only enforcement in [volume_guest.zig](../wick/volume_guest.zig).
+   mount and read-only enforcement in [volume_guest.zig](../wick/volumes/volume_guest.zig).
    The application never sees the staging directory or control records.
 3. **Admission.** Before start and exec start, capture the requested
    workspace generation. Wait for the guest to acknowledge it before
    dispatching the process. Queue scans and hashing on a bounded worker
-   following [HostLoop](../wick/HostLoop.zig)'s completion model. Keep
+   following [HostLoop](../wick/engine/HostLoop.zig)'s completion model. Keep
    the control channel on its existing owner. Apply the same rules in
    single-service and pair sessions. Unrelated container requests must
    continue to make progress. On timeout fail the waiting command.

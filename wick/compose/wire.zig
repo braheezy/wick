@@ -6,7 +6,7 @@ const Str = []const u8;
 pub const route = "/wick/compose/v1";
 pub const parallel_max = 8;
 pub const parallel_default = 4;
-pub const slots = @import("../slots.zig").max;
+pub const slots = @import("../transport/slots.zig").max;
 // Per image, two 96-byte components, a colon and a separator.
 // Snapshot includes one owned container and one image per slot plus export path.
 pub const query_max = images_query.len + slots * 194;
@@ -69,7 +69,7 @@ pub const Owner = struct {
                 return error.InvalidProject;
             }
         }
-        if (!@import("../discovery.zig").valid(self.service)) return error.InvalidService;
+        if (!@import("../network/discovery.zig").valid(self.service)) return error.InvalidService;
         if (self.hash.len != 64) return error.InvalidHash;
         for (self.hash) |ch| if (!std.ascii.isHex(ch)) return error.InvalidHash;
         if (self.number == 0 or self.number > slots) return error.InvalidReplicaNumber;
@@ -113,7 +113,7 @@ pub const Container = struct {
     digest: ?Str,
     private: bool,
     published: bool,
-    bindings: []const @import("../publish.zig").Binding = &.{},
+    bindings: []const @import("../network/publish.zig").Binding = &.{},
     vip: bool = false,
     bound: bool,
 };
@@ -134,7 +134,7 @@ pub const Snapshot = struct {
     monitor: ?[]const u8 = null,
     runtime_secrets: bool = false,
     parallelism: u8 = 1,
-    capacity: u16 = @import("../slots.zig").legacy,
+    capacity: u16 = @import("../transport/slots.zig").legacy,
     containers: []const Container,
     images: []const Image,
     volumes: bool,

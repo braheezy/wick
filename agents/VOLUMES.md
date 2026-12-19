@@ -17,14 +17,14 @@ for comparison. After `down`, the second VM verifies label filtering,
 recreates the services and reads all three files. After `down -v`, only
 the external file survives. A stopped container still pins its volumes.
 
-The [guest](../wick/volume_guest.zig) stores at most 128 labels in 2048
+The [guest](../wick/volumes/volume_guest.zig) stores at most 128 labels in 2048
 bytes of encoded JSON in `trusted.wick.labels` on the volume root inode.
 Linux requires CAP_SYS_ADMIN for this namespace. No file inside the mount
 is reserved for metadata. The guest syncs a new labeled directory under
 `.creating` before renaming it into the inventory without replacement.
 Boot removes an empty staging directory left by an interrupted create.
 
-The [control protocol](../wick/volume_wire.zig) sends 18-byte chunks as
+The [control protocol](../wick/volumes/volume_wire.zig) sends 18-byte chunks as
 base64 in `1 V T` frames. Each chunk requires a guest acknowledgement
 before the next chunk or the final `1 V M <name>` request. The boot scan
 sends the same chunks before the associated volume name under individual

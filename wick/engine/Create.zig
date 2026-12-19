@@ -1,0 +1,470 @@
+// Docker Engine API v1.52 ContainerCreate. This request owns the candidate
+// until commit. A deferred image preparation retains only its reservation.
+// The session replays validation against current pool state on completion.
+const std = @import("std");
+const Create = @This();
+const Server = @import("../server.zig");
+const Detached = @import("Detached.zig");
+const compose = @import("../compose/wire.zig");
+const mounts = @import("../container/mount.zig");
+const publish = @import("../network/publish.zig");
+const Fixture = Server.Fixture;
+const slots = Server.slots;
+const Progress = enum { proceed, replied, deferred };
+
+slot: *Server,
+fd: i32,
+value: *const Config,
+image_run: bool,
+fixture: ?Fixture,
+connected: bool,
+peer: ?Detached.PidPeer = null,
+host_pid: bool = false,
+external: bool = false,
+private: bool = false,
+online: bool = false,
+bindings: publish.Set = .{},
+selected: mounts.List = .{},
+monitored: bool = false,
+observer: bool = false,
+secret_conflict: ?[]const u8 = null,
+plan: mounts.Plan = .empty,
+service_name: []const u8 = "",
+detached: Detached = .{},
+
+const Config = struct {
+    Image: []const u8,
+    Tty: bool = false,
+    AttachStdout: bool = false,
+    AttachStderr: bool = false,
+    OpenStdin: bool = false,
+    AttachStdin: bool = false,
+    User: []const u8 = "",
+    WorkingDir: []const u8 = "",
+    Cmd: ?[]const []const u8 = null,
+    Env: ?[]const []const u8 = null,
+    Entrypoint: ?[]const []const u8 = null,
+    Healthcheck: ?@import("../container/health.zig").Config = null,
+    WickSecrets: ?[]const u8 = null,
+    NetworkingConfig: ?std.json.Value = null,
+    WickVIP: u16 = 0,
+    WickCompose: ?compose.Owner = null,
+    Labels: ?std.json.Value = null,
+    HostConfig: @import("../container/mount.zig").HostConfig,
+    Volumes: ?std.json.Value = null,
+};
+
+pub fn handle(self: *Server, fd: i32, request: Server.Request) !void {
+    if (self.staged) return error.StagingBusy;
+    if (self.image_stage != null and self.atLimit()) return error.RunLimit;
+    const config = try std.json.parseFromSlice(
+        Config,
+        std.heap.page_allocator,
+        request.body,
+        .{ .ignore_unknown_fields = true },
+    );
+    defer config.deinit();
+    const value = &config.value;
+    const streaming = self.primary().streams;
+    if (!streaming and self.pool != null and (value.AttachStdin or value.OpenStdin))
+        return error.UnsupportedStdin;
+    const connected = std.mem.eql(u8, value.HostConfig.NetworkMode, "wick-local");
+    const args = value.Cmd orelse &.{};
+    const fixture = if (args.len == 1 and self.allow_commands)
+        std.meta.stringToEnum(Fixture, args[0])
+    else
+        null;
+    // Engine API v1.52 ContainerCreate returns 404 for a missing local image.
+    const image_run = !std.mem.eql(u8, value.Image, "wick-fixture:latest");
+    if (self.serving() and !image_run) return error.UnsupportedFixture;
+
+    var create = Create{
+        .slot = self,
+        .fd = fd,
+        .value = value,
+        .image_run = image_run,
+        .fixture = fixture,
+        .connected = connected,
+    };
+    defer create.detached.clearMetadata();
+    if (try create.authorize() != .proceed) return;
+    if (try create.network() != .proceed) return;
+    try create.mountsPlan();
+    if (try create.metadata(request.path) != .proceed) return;
+    if (try create.endpoints() != .proceed) return;
+    const next = if (self.pool != null)
+        slots.id(self.index)
+    else if (self.number == '9') '1' else self.number + 1;
+    try self.assignId(next);
+    if (image_run) {
+        if (try create.prepareImage() != .proceed) return;
+        if (try create.stage(config.arena.allocator()) != .proceed) return;
+    }
+    try create.commit(next);
+}
+
+fn reject(fd: i32, status: []const u8, body: []const u8) !Progress {
+    try Server.respond(fd, status, body);
+    return .replied;
+}
+
+fn authorize(ctx: *Create) !Progress {
+    const self = ctx.slot;
+    const value = ctx.value;
+    const image_run = ctx.image_run;
+    var security = value.HostConfig;
+    var peer: ?Detached.PidPeer = null;
+    const host_pid = std.mem.eql(u8, security.PidMode, "host");
+    if (host_pid) {
+        const project = if (value.WickCompose) |owner| owner.project else null;
+        if (!image_run or self.pool == null or !compose.hostPidAllowed(self.primary().host_pid, project))
+            return reject(ctx.fd, "403 Forbidden", "{\"message\":\"guest host PID namespace not granted\"}");
+        security.PidMode = "";
+    } else if (std.mem.cutPrefix(u8, security.PidMode, "container:")) |target| {
+        peer = try self.pidPeer(value.WickCompose, target);
+        security.PidMode = "";
+    }
+    if (!@import("../container/policy.zig").accepts(security, value.User, image_run)) {
+        const message = "{\"message\":\"unsupported container security options\"}";
+        return reject(ctx.fd, "400 Bad Request", message);
+    }
+    if (image_run and self.image_stage == null) {
+        return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
+    }
+    ctx.peer = peer;
+    ctx.host_pid = host_pid;
+    return .proceed;
+}
+
+fn network(ctx: *Create) !Progress {
+    const self = ctx.slot;
+    const value = ctx.value;
+    const image_run = ctx.image_run;
+    const args = value.Cmd orelse &.{};
+    const has_volumes = if (value.Volumes) |volumes|
+        volumes != .object or volumes.object.count() != 0
+    else
+        false;
+    const net = value.HostConfig.NetworkMode;
+    const standard = std.mem.eql(u8, net, "none") or
+        (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
+    const managed = self.pool != null and self.pool.?.bridge.length != 0;
+    const external = managed and std.mem.eql(u8, net, self.pool.?.bridge.name());
+    if (external and (value.WickCompose != null or !image_run)) return error.InvalidNetworkName;
+    if (managed and std.mem.eql(u8, net, "wick"))
+        return reject(ctx.fd, "409 Conflict", "{\"message\":\"bridge reserved by Docker Compose\"}");
+    const private = external or (self.pool != null and image_run and std.mem.eql(u8, net, "wick"));
+    if ((!standard and !ctx.connected and !private) or has_volumes or (value.Tty and !self.primary().streams) or
+        (!image_run and args.len != 0 and ctx.fixture == null))
+    {
+        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
+    }
+    const publishable = if (self.pool != null) private else !std.mem.eql(u8, net, "none");
+    const can_publish = self.nat != null and image_run and publishable;
+    const limits = @import("../container/Limits.zig").parse(value.HostConfig) catch {
+        const message = "{\"message\":\"invalid or unsupported limits\"}";
+        return reject(ctx.fd, "400 Bad Request", message);
+    };
+    if (!image_run and limits.enabled()) return error.UnsupportedLimits;
+    const bindings = publish.parse(value.HostConfig, can_publish) catch
+        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
+    const online = can_publish and (self.pool == null or bindings.len != 0);
+    if (value.WickVIP != 0) {
+        if (!private or value.WickCompose == null) return error.InvalidServiceVIP;
+        if (bindings.len > 1 or (bindings.len == 1 and bindings.entries[0].guest != value.WickVIP)) return error.InvalidServiceVIP;
+    }
+    ctx.external = external;
+    ctx.private = private;
+    ctx.online = online;
+    ctx.bindings = bindings;
+    ctx.detached.limits = limits;
+    return .proceed;
+}
+
+fn mountsPlan(ctx: *Create) !void {
+    const self = ctx.slot;
+    const value = ctx.value;
+    const image_run = ctx.image_run;
+    const connected = ctx.connected;
+    var host = value.HostConfig;
+    const private_tmp = image_run and try mounts.takeTmp(&host);
+    const selected = if (image_run)
+        try mounts.imageMounts(host, self.project, self.volumes)
+    else
+        mounts.List{};
+    const extra_hosts = value.HostConfig.ExtraHosts orelse &.{};
+    const monitored = if (self.primary().monitor) |project|
+        self.pool != null and value.WickCompose != null and std.mem.eql(u8, value.WickCompose.?.project, project)
+    else
+        false;
+    var observer = false;
+    var secret_conflict: ?[]const u8 = null;
+    for (selected.slice()) |v| {
+        if (v.source == .guest) {
+            if (!monitored) return error.MonitorUnavailable;
+            if (v.file) observer = true;
+        }
+        if (extra_hosts.len != 0 and @import("../network/extra_hosts.zig").conflicts(v.target))
+            return error.ExtraHostsMountConflict;
+        if (private_tmp and (std.mem.eql(u8, v.target, "/tmp") or std.mem.startsWith(u8, v.target, "/tmp/")))
+            return error.ConflictingMounts;
+        if (@import("../container/runtime_secrets.zig").conflicts(v.target)) secret_conflict = v.target;
+    }
+    if (value.WickSecrets != null and (!image_run or self.pool == null or !self.primary().runtime_secrets))
+        return error.RuntimeSecretsUnavailable;
+    const plan: mounts.Plan = if (selected.len != 0)
+        .empty
+    else
+        try mounts.select(host, self.source, self.cache);
+    const cwd = value.WorkingDir;
+    if (cwd.len != 0 and (cwd.len > 256 or cwd[0] != '/' or
+        std.mem.indexOfScalar(u8, cwd, 0) != null)) return error.InvalidWorkingDirectory;
+    if (ctx.fixture) |kind| {
+        const required: mounts.Plan = if (kind == .build or kind == .edits) .build else .source;
+        if (plan != required or connected) return error.BadMount;
+    }
+    if (self.scheduled and plan == .empty) return error.BadMount;
+    if (connected and (!self.network or plan != .build)) return error.UnsupportedNetwork;
+    ctx.selected = selected;
+    ctx.plan = plan;
+    ctx.monitored = monitored;
+    ctx.observer = observer;
+    ctx.secret_conflict = secret_conflict;
+    ctx.detached.private_tmp = private_tmp;
+}
+
+fn metadata(ctx: *Create, path: []const u8) !Progress {
+    const self = ctx.slot;
+    const value = ctx.value;
+    const host = value.HostConfig;
+    const image_run = ctx.image_run;
+    const private = ctx.private;
+    const extra_hosts = host.ExtraHosts orelse &.{};
+    const detached = &ctx.detached;
+    if (image_run) try detached.setNameAndImage(path, value.Image);
+    const Policy = @import("../container/restart.zig");
+    detached.policy = Policy.fromWire(host.RestartPolicy orelse .{}) catch
+        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"invalid restart policy\"}");
+    if (detached.policy.mode != .no) {
+        if (self.pool == null or !image_run or host.AutoRemove or value.Tty or
+            value.OpenStdin or value.AttachStdin)
+            return reject(ctx.fd, "400 Bad Request", "{\"message\":\"restart requires a detached pool container without auto-remove\"}");
+        for (ctx.selected.slice()) |v| {
+            if (v.source != .guest and v.source != .volume and v.source != .live) return error.RestartNeedsLiveProject;
+        }
+    }
+    detached.tty = value.Tty;
+    detached.read_only_root = host.ReadonlyRootfs;
+    detached.setMounts(ctx.selected.slice());
+    detached.pid_peer = ctx.peer;
+    detached.host_pid = ctx.host_pid;
+    detached.explicit_private_pid = std.mem.eql(u8, host.PidMode, "private");
+    detached.open_stdin = value.OpenStdin or value.AttachStdin;
+    const container_name = detached.name[0..detached.name_len];
+    if (value.WickCompose) |owner| {
+        if (self.pool == null or !image_run) return error.RequiresPair;
+        detached.identity = try compose.Identity.init(owner, container_name);
+    }
+    if (value.WickCompose) |owner| {
+        if (!private and owner.network.len != 0) return error.InvalidNetworkName;
+    }
+    // A pool has one Linux bridge. Check membership on create even if
+    // another client changed the pool since the planner's snapshot.
+    if (private) for (self.pool.?.all()) |sibling| {
+        if (sibling == self or sibling.state == .empty or !sibling.detached.private) continue;
+        if (!compose.compatible(value.WickCompose, sibling.detached.identity.get())) {
+            return reject(ctx.fd, "409 Conflict", "{\"message\":\"network in use or alias taken\"}");
+        }
+    };
+    if (!image_run and extra_hosts.len != 0) return error.UnsupportedFixture;
+    detached.extra_hosts = try @import("../network/extra_hosts.zig").Stored.init(extra_hosts, private);
+    detached.labels = try @import("../container/labels.zig").Stored.create(detached.identity, value.Labels, container_name);
+    return .proceed;
+}
+
+fn endpoints(ctx: *Create) !Progress {
+    const self = ctx.slot;
+    const value = ctx.value;
+    const detached = &ctx.detached;
+    const container_name = detached.name[0..detached.name_len];
+    const bindings = ctx.bindings;
+    const private = ctx.private;
+    const predecessor = try self.replacedService(detached);
+    if (self.pool) |pool| {
+        var ports = bindings.len;
+        var counted_vip = false;
+        for (pool.all()) |sibling| {
+            if (sibling == predecessor) continue;
+            if (sibling == self or sibling.state == .empty or sibling.state == .exited) continue;
+            if (sibling.sharesEndpoint(value.WickCompose, value.WickVIP, bindings)) continue;
+            if (bindings.conflicts(&sibling.bindings) or (value.WickVIP != 0 and sibling.vip_port != 0))
+                return reject(ctx.fd, "409 Conflict", "{\"message\":\"service endpoint in use\"}");
+            if (sibling.vip_port != 0) {
+                if (counted_vip) continue;
+                counted_vip = true;
+            }
+            ports += sibling.bindings.len;
+        }
+        if (ports > publish.per_pool)
+            return reject(ctx.fd, "409 Conflict", "{\"message\":\"too many published ports\"}");
+    }
+    // Compose supplies the final alias even during temporary creation.
+    const canonical = if (predecessor) |old|
+        old.detached.name[0..old.detached.name_len]
+    else
+        container_name;
+    const alias = if (ctx.external)
+        try self.pool.?.bridge.service(value.Labels, value.NetworkingConfig, canonical)
+    else if (value.WickCompose) |o| o.service else container_name;
+    const service_name = if (private) alias else "";
+    if (private and !@import("../network/discovery.zig").valid(service_name))
+        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"wick requires a DNS label as container name\"}");
+    detached.private = private;
+    // Full IDs and the prefix printed by docker ps must never be
+    // reinterpreted as a name belonging to a later container.
+    if (self.serving() and Server.reservedName(detached.name[0..detached.name_len])) {
+        return error.ReservedName;
+    }
+    ctx.service_name = service_name;
+    return .proceed;
+}
+
+fn prepareImage(ctx: *Create) !Progress {
+    const self = ctx.slot;
+    const value = ctx.value;
+    const detached = &ctx.detached;
+    if (ctx.plan != .empty or ctx.connected) return error.BadMount;
+    const store = self.image_store orelse return error.MissingStore;
+    const dir = self.image_stage.?;
+    if (self.serving()) {
+        const digest = store.resolve(value.Image) catch |err| {
+            if (err == error.FileNotFound)
+                return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
+            return err;
+        };
+        if (self.pool) |pool| {
+            if (self.preparation != null) {
+                if (!self.imageBase().matches(digest)) return error.ImageChanged;
+            } else {
+                const catalog = &self.primary().volume_store;
+                const exclusive = catalog.requiresReservation(ctx.selected.slice());
+                if (!pool.admits(exclusive)) {
+                    return reject(ctx.fd, "409 Conflict", "{\"message\":\"preparation busy\"}");
+                }
+                self.base_index = pool.selectBase(digest) catch
+                    return reject(ctx.fd, "409 Conflict", "{\"message\":\"all image bases pinned\"}");
+                if (!self.imageBase().matches(digest)) {
+                    self.preparation = .{
+                        .fd = ctx.fd,
+                        .digest = digest,
+                        .exclusive = exclusive,
+                        .name = detached.name,
+                        .name_len = detached.name_len,
+                    };
+                    return .deferred;
+                }
+            }
+        } else try store.prepare(dir, digest, &self.prepared);
+    }
+    return .proceed;
+}
+
+fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
+    const self = ctx.slot;
+    const value = ctx.value;
+    const host = value.HostConfig;
+    const detached = &ctx.detached;
+    const limits = detached.limits;
+    const store = self.image_store.?;
+    const dir = self.image_stage.?;
+    // Preparation may defer this request. Decode only on the final pass.
+    var pending: ?*@import("../container/runtime_secrets.zig").Packet = null;
+    defer if (pending) |packet| packet.destroy();
+    if (value.WickSecrets) |encoded| {
+        pending = try std.heap.page_allocator.create(@import("../container/runtime_secrets.zig").Packet);
+        try pending.?.decode(encoded, ctx.secret_conflict);
+    }
+    const primary_server = self.primary();
+    const memory = primary_server.guest_bytes;
+    const info: ?@import("../monitor/api.zig").Row = if (ctx.monitored and !ctx.observer) .{
+        .id = &self.identity,
+        .name = try std.fmt.allocPrint(a, "/{s}", .{detached.name[0..detached.name_len]}),
+        .digest = try std.fmt.allocPrint(a, "sha256:{s}", .{self.imageBase().digest.?}),
+        .image = value.Image,
+        .labels = try @import("../monitor/metadata.zig").labels(a, value.WickCompose.?, value.Labels orelse .{ .object = .empty }),
+        .memory = if (limits.memory_bytes == 0) memory else @min(memory, limits.memory_bytes),
+        .pids = limits.pids orelse 0,
+        .cpus = primary_server.guest_cpus,
+    } else null;
+    store.stageMounted(
+        dir,
+        value.Image,
+        .{
+            .monitor = info,
+            .cmd = value.Cmd orelse &.{},
+            .policy = detached.policy,
+            // Retain only reusable pool roots. A PID joiner cannot
+            // safely follow its owner into a new namespace.
+            .retain_root = self.pool != null and !host.AutoRemove and ctx.peer == null and
+                (!detached.project or self.project.?.shared()),
+            .user = value.User,
+            .stored_user = &detached.user,
+            .stored_command = &detached.command,
+            .extra_hosts = host.ExtraHosts orelse &.{},
+            .vip_port = value.WickVIP,
+            .bindings = ctx.bindings.slice(),
+            .probe = value.Healthcheck,
+            .resolved = if (self.pool != null) &detached.probe else null,
+            .env = value.Env orelse &.{},
+            .entrypoint = value.Entrypoint,
+            .read_only_root = detached.read_only_root,
+            .private_tmp = detached.private_tmp,
+            .clear_cmd = value.WickCompose != null and value.Cmd != null,
+        },
+        ctx.selected.slice(),
+        limits,
+        value.WorkingDir,
+        ctx.service_name,
+        self.index,
+        if (self.serving()) self.imageBase() else null,
+    ) catch |err| {
+        if (err == error.FileNotFound)
+            return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
+        return err;
+    };
+    self.secrets = pending;
+    pending = null;
+    self.staged = true;
+    return .proceed;
+}
+
+fn commit(ctx: *Create, next: u8) !void {
+    const self = ctx.slot;
+    const fd = ctx.fd;
+    const value = ctx.value;
+    const detached = &ctx.detached;
+    errdefer self.clearStage();
+    const pending = try self.primary().volume_store.mountAll(fd, ctx.selected.slice());
+    if (pending) {
+        self.primary().volume_store.slot_index = self.index;
+    } else try self.created(fd);
+    self.execution = .{};
+    self.detached.logs.clear();
+    std.debug.assert(self.detached.labels.json.len == 0);
+    self.detached = detached.*;
+    detached.extra_hosts = .{};
+    detached.labels = .{};
+    detached.command = "";
+    self.online = ctx.online;
+    self.bindings = ctx.bindings;
+    self.vip_port = value.WickVIP;
+    if (ctx.image_run)
+        self.detached.created_s = std.Io.Clock.real.now(self.image_store.?.io).toSeconds();
+    self.exit_code = 0;
+    self.fixture = ctx.fixture;
+    self.plan = ctx.plan;
+    self.connected = ctx.connected;
+    self.automatic = value.HostConfig.AutoRemove;
+    self.number = next;
+    self.state = .created;
+}

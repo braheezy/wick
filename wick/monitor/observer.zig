@@ -27,7 +27,7 @@ pub const Member = struct {
         const parsed = try std.json.parseFromSliceLeaky(struct { monitor: api.Row }, arena.allocator(), data, .{ .ignore_unknown_fields = true });
         member.row = parsed.monitor;
         const time = std.Io.Clock.real.now(std.Io.Threaded.global_single_threaded.io());
-        member.row.started = @import("../timestamp.zig").stamp(@intCast(time.nanoseconds), &member.timestamp)[0..30];
+        member.row.started = @import("../engine/timestamp.zig").stamp(@intCast(time.nanoseconds), &member.timestamp)[0..30];
         return member;
     }
 
@@ -148,7 +148,7 @@ const Stats = struct {
 };
 
 fn sample(row: api.Row) !Stats {
-    const current = try @import("../cgroup.zig").sample(row.index, .current);
+    const current = try @import("../guest/cgroup.zig").sample(row.index, .current);
     const now = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
     return .{
         .id = row.id,

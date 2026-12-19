@@ -21,7 +21,7 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 
 ## Docker Hub image compatibility
 
-The [image check](../wick/image_compat.py) uses Docker CLI 29.10.2, two
+The [image check](../wick/harness/image_compat.py) uses Docker CLI 29.10.2, two
 streaming slots, two vCPUs, 8 GiB and a new store. The offline first
 command checks nonblocking getrandom, PID 1, readable /proc/self/smaps
 and absence of /proc/sys. Then pull each public tag and run its supplied
@@ -76,7 +76,7 @@ The host resolves the tag on each create. It checks the manifest and
 config digests and sends new arguments, limits, mounts and service name
 in each launch file. A miss verifies compressed layers and uncompressed
 diff IDs before committing a read-only archive in the private stage.
-The shared [budget](../wick/launch.zig) permits 320 MiB per unpacked
+The shared [budget](../wick/container/launch.zig) permits 320 MiB per unpacked
 layer and 352 MiB per archive on 8 GiB guests with up to eight slots.
 Other guests with at least 256 MiB and up to two slots allow
 112 MiB per layer and 128 MiB per archive with guest page reclamation.
@@ -340,7 +340,7 @@ interactive exec remain outside this path.
 Wick control v1 advertises UIO with `1 HELLO IO`. New guests add ` S` for
 [runtime secrets](COMPOSE.md#runtime-secrets). Only PIPE pools advertise
 `runtime_secrets` in the Wick Compose snapshot. The engine accepts the
-[base64 packet](../wick/runtime_secrets.zig) in ContainerCreate.WickSecrets.
+[base64 packet](../wick/container/runtime_secrets.zig) in ContainerCreate.WickSecrets.
 A secret start appends S after the mode digit (0 for detached without streams).
 The VM owner publishes a slot byte, little-endian u16 length and packet in
 the last 16 KiB of UIO. The supervisor copies the packet to the service launch mapping,
@@ -411,7 +411,7 @@ For running pooled services, `docker stats --no-stream NAME...` uses
 Engine API v1.52 ContainerStats with `stream=false`. One request per slot
 can wait for samples. A second concurrent request or an exit during
 sampling returns 409. PID 1 takes two fresh CPU readings one guest
-CPU quota period apart (currently 100 ms, see [Limits.zig](../wick/Limits.zig)).
+CPU quota period apart (currently 100 ms, see [Limits.zig](../wick/container/Limits.zig)).
 The existing poll loop schedules only pending pairs and services the slots
 concurrently. The shorter interval gives less smoothing on bursty work.
 The API also accepts `one-shot=true` with `stream=false` for a single
@@ -425,7 +425,7 @@ and zeroes the unused memory and PID fields. The final or single reply
 reads all three counters. Each reply uses the normal slot ACK. Exit
 retires any outstanding request before reuse.
 
-[Stats.zig](../wick/Stats.zig) reports CPU time, memory usage and task
+[Stats.zig](../wick/engine/Stats.zig) reports CPU time, memory usage and task
 counts from `cpu.stat`, `memory.current` and `pids.current`. Aggregate CPU
 capacity uses host elapsed time times configured guest vCPUs. Unlimited
 memory uses configured guest RAM. Streaming, network and block I/O
@@ -533,7 +533,7 @@ Each image gets a read-only, nosuid, nodev, noexec proc mount with
 to read /proc/self/smaps. Isolated network namespaces bring up loopback
 without an external interface.
 
-The [guest launcher](../wick/isolation.zig) applies the same restrictions
+The [guest launcher](../wick/guest/isolation.zig) applies the same restrictions
 before each image command and each exec. It clears the capability bounding
 and ambient sets, drops supplementary groups, switches to the [resolved non-root IDs](COMPOSE.md#service-users), clears effective, permitted and inheritable capabilities, and sets
 `no_new_privs`. It installs the filter before executing the image program.
@@ -551,7 +551,7 @@ before installing the filter. See the [Linux 6.12 seccomp documentation](https:/
 and [Linux capability sets](https://man7.org/linux/man-pages/man7/capabilities.7.html).
 
 Docker inspection reports the configured user, capability drop and no-new-privileges
-setting. The [create policy](../wick/policy.zig) accepts explicit
+setting. The [create policy](../wick/container/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
 It rejects privileged mode, added capabilities, host IPC/UTS sharing,
 custom seccomp profiles, devices and additional groups. Exec rejects
@@ -633,12 +633,12 @@ removal. Preparation reserves its slot until the worker joins. The HTTP worker
 allows one partial request per configured slot with a minimum of eight
 readers. The preparation queue still admits eight outstanding requests.
 
-[Pool.zig](../wick/Pool.zig) allocates extra records once at startup and
+[Pool.zig](../wick/engine/Pool.zig) allocates extra records once at startup and
 keeps their addresses stable. The first record owns the shared listener and
 volume inventory. The session joins workers before releasing extra records
 and finally closing the listener. The vCPU owner only reads the fixed
 capacity and atomic control mailboxes while the lifecycle worker is active.
-[slots.zig](../wick/slots.zig) defines the bounds, console ID mapping
+[slots.zig](../wick/transport/slots.zig) defines the bounds, console ID mapping
 and compile-time paths. The kqueue worker tracks ready readers and touched
 slots in bitsets. Only touched slots publish commands after a request.
 Shutdown visits the whole pool. Creation, name and short-ID lookup, DNS,

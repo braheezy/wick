@@ -1,0 +1,197 @@
+// Linux 6.12.121 include/uapi/linux/{audit,bpf_common,filter,seccomp,sched}.h
+// and Documentation/userspace-api/seccomp_filter.rst. Generate classic BPF
+// from the pinned Zig arm64 syscall enum. Only image processes enter here.
+const std = @import("std");
+const linux = std.os.linux;
+const bpf = linux.BPF;
+const seccomp = linux.SECCOMP;
+const Sys = linux.SYS;
+// AUDIT_ARCH_AARCH64 combines EM_AARCH64 with 64-bit and little-endian flags.
+const arch = 0xc0000000 | @as(u32, @backingInt(std.elf.EM.AARCH64));
+const deny = @as(u32, seccomp.RET.ERRNO) | @backingInt(linux.E.PERM);
+const unavailable = @as(u32, seccomp.RET.ERRNO) | @backingInt(linux.E.NOSYS);
+const clone = linux.CLONE;
+const forbidden = clone.NEWNS | clone.NEWUTS | clone.NEWIPC | clone.NEWUSER | clone.NEWPID |
+    clone.NEWNET | clone.NEWCGROUP | clone.NEWTIME | clone.PTRACE | clone.UNTRACED |
+    // Keep application forks out of the supervisor's direct child set.
+    clone.PARENT;
+
+// Keep the ordinary path independent of arguments so Linux can cache
+// unconditional allows. The only argument-dependent operation is clone.
+// zig fmt: off
+const allowed = [_]Sys{
+    .read, .write, .close, .openat, .newfstatat, .fstat, .lseek, .readv, .writev,
+    .pread64, .pwrite64, .preadv, .pwritev, .preadv2, .pwritev2, .fcntl, .flock,
+    .ioctl, .dup, .dup3, .pipe2, .sendfile, .splice, .tee, .copy_file_range,
+    .getdents64, .readlinkat, .faccessat, .faccessat2, .statx, .statfs, .fstatfs,
+    .getcwd, .chdir, .fchdir, .mkdirat, .unlinkat, .linkat, .symlinkat, .renameat,
+    .renameat2, .fchmod, .fchmodat, .fchmodat2, .fchown, .fchownat, .utimensat,
+    .umask, .truncate, .ftruncate, .fallocate, .fsync, .fdatasync, .fadvise64,
+    .readahead, .close_range, .openat2, .getxattr, .lgetxattr, .fgetxattr,
+    .listxattr, .llistxattr, .flistxattr, .inotify_init1, .inotify_add_watch,
+    .inotify_rm_watch, .eventfd2, .epoll_create1, .epoll_ctl, .epoll_pwait,
+    .epoll_pwait2, .pselect6, .ppoll, .signalfd4, .timerfd_create,
+    .timerfd_settime, .timerfd_gettime,
+    .brk, .mmap, .munmap, .mremap, .mprotect, .msync, .madvise, .mincore,
+    .memfd_create, .membarrier, .futex, .futex_waitv, .set_tid_address,
+    .set_robust_list, .get_robust_list, .rseq, .sched_getaffinity, .sched_yield,
+    .sched_getscheduler, .sched_getparam, .getcpu, .getpriority,
+    .execve, .execveat, .exit, .exit_group, .wait4, .waitid, .restart_syscall,
+    .getpid, .getppid, .gettid, .getpgid, .setpgid, .getsid, .setsid,
+    .getuid, .geteuid, .getgid, .getegid, .getgroups, .getresuid, .getresgid,
+    .getrlimit, .setrlimit, .prlimit64, .getrusage, .uname, .sysinfo, .getrandom,
+    .prctl, .capget, .kill, .tkill, .tgkill, .sigaltstack, .rt_sigsuspend,
+    .rt_sigaction, .rt_sigprocmask, .rt_sigpending, .rt_sigtimedwait,
+    .rt_sigqueueinfo, .rt_tgsigqueueinfo, .rt_sigreturn,
+    .times, .gettimeofday, .clock_gettime, .clock_getres, .clock_nanosleep,
+    .nanosleep, .getitimer, .setitimer, .timer_create, .timer_gettime,
+    .timer_getoverrun, .timer_settime, .timer_delete,
+    .socket, .socketpair, .connect, .accept, .accept4, .bind, .listen, .shutdown,
+    .getsockname, .getpeername, .getsockopt, .setsockopt, .sendmsg, .recvmsg,
+    .sendmmsg, .recvmmsg, .sendto, .recvfrom,
+};
+// zig fmt: on
+
+const Instruction = extern struct {
+    code: u16,
+    jt: u8 = 0,
+    jf: u8 = 0,
+    k: u32,
+};
+const Program = extern struct {
+    len: u16,
+    filter: [*]const Instruction,
+};
+const load = bpf.LD | bpf.W | bpf.ABS;
+const equal = bpf.JMP | bpf.JEQ;
+const bits = bpf.JMP | bpf.JSET;
+
+const filter = blk: {
+    const prefix = [_]Instruction{
+        .{ .code = load, .k = @offsetOf(seccomp.data, "arch") },
+        .{ .code = equal, .k = arch, .jt = 1 },
+        .{ .code = bpf.RET, .k = seccomp.RET.KILL_PROCESS },
+        .{ .code = load, .k = @offsetOf(seccomp.data, "nr") },
+        // Let libc fall back to clone. BPF cannot inspect clone3's pointer.
+        .{ .code = equal, .k = @backingInt(Sys.clone3), .jf = 1 },
+        .{ .code = bpf.RET, .k = unavailable },
+        .{ .code = equal, .k = @backingInt(Sys.clone), .jf = 4 },
+        .{ .code = load, .k = @offsetOf(seccomp.data, "arg0") },
+        .{ .code = bits, .k = forbidden, .jf = 1 },
+        .{ .code = bpf.RET, .k = deny },
+        .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
+    };
+    var checks: [allowed.len]Instruction = undefined;
+    for (allowed, 0..) |call, index| {
+        checks[index] = .{ .code = equal, .k = @backingInt(call), .jt = allowed.len - index };
+    }
+    break :blk prefix ++ checks ++ [_]Instruction{
+        .{ .code = bpf.RET, .k = deny },
+        .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
+    };
+};
+
+// Linux 6.12.121 include/uapi/linux/{capability,prctl}.h, version 3.
+// The ABI's pid is a signed 32-bit value, even on a 64-bit guest.
+pub const Header = extern struct { version: u32 = 0x20080522, pid: i32 = 0 };
+pub const Caps = [2]linux.cap_user_data_t;
+
+comptime {
+    std.debug.assert(@sizeOf(Header) == 8 and @sizeOf(Caps) == 24);
+    std.debug.assert(@sizeOf(Instruction) == 8 and @offsetOf(Instruction, "k") == 4);
+    std.debug.assert(@sizeOf(Program) == 16 and @offsetOf(Program, "filter") == 8);
+    std.debug.assert(@sizeOf(seccomp.data) == 64 and @offsetOf(seccomp.data, "arg0") == 16);
+    std.debug.assert(arch == 0xc00000b7 and @backingInt(Sys.clone) == 220);
+    std.debug.assert(allowed.len <= std.math.maxInt(u8));
+}
+
+pub fn restrict(ids: @import("../container/identity.zig").Ids) !void {
+    if (ids.uid == 0 or ids.gid == 0) return error.RootIdentity;
+    const pr = linux.PR;
+    // Drop the bounding set while CAP_SETPCAP is still effective. Refuse a
+    // kernel with additional capabilities until its ABI has been reviewed.
+    const last = linux.CAP.LAST_CAP;
+    const probe = linux.prctl(@backingInt(pr.CAPBSET_READ), last + 1, 0, 0, 0);
+    if (linux.errno(probe) != .INVAL) return error.CapabilityRange;
+    for (0..last + 1) |cap| {
+        if (linux.prctl(@backingInt(pr.CAPBSET_DROP), cap, 0, 0, 0) != 0) {
+            return error.BoundingSet;
+        }
+    }
+    if (linux.prctl(@backingInt(pr.CAP_AMBIENT), pr.CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) {
+        return error.AmbientSet;
+    }
+    if (linux.setgroups(0, &.{}) != 0 or linux.setgid(ids.gid) != 0 or linux.setuid(ids.uid) != 0) {
+        return error.DropPrivileges;
+    }
+    const header = Header{};
+    const empty = std.mem.zeroes(Caps);
+    if (linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&empty)) != 0) {
+        return error.ClearCapabilities;
+    }
+    if (linux.prctl(@backingInt(pr.SET_NO_NEW_PRIVS), 1, 0, 0, 0) != 0) {
+        return error.NoNewPrivileges;
+    }
+    const program = Program{ .len = filter.len, .filter = &filter };
+    if (linux.seccomp(seccomp.SET_MODE_FILTER, 0, &program) != 0) return error.Seccomp;
+}
+
+// Evaluate the emitted bytecode without a guest. Use fixed UAPI offsets to
+// catch bad field selection and conditional offsets in the generated filter.
+fn evaluate(machine: u32, number: u32, flags: u32) !u32 {
+    var accumulator: u32 = 0;
+    var pc: usize = 0;
+    while (pc < filter.len) {
+        const inst = filter[pc];
+        pc += 1;
+        switch (inst.code) {
+            load => accumulator = switch (inst.k) {
+                0 => number,
+                4 => machine,
+                16 => flags,
+                else => return error.InvalidLoad,
+            },
+            equal => pc += if (accumulator == inst.k) inst.jt else inst.jf,
+            bits => pc += if (accumulator & inst.k != 0) inst.jt else inst.jf,
+            bpf.RET => return inst.k,
+            else => return error.InvalidOpcode,
+        }
+    }
+    return error.InvalidJump;
+}
+
+test "arm64 filter checks the ABI first and denies unknown calls" {
+    const t = std.testing;
+    try t.expectEqual(seccomp.RET.KILL_PROCESS, try evaluate(0x40000028, 63, 0));
+    try t.expectEqual(deny, try evaluate(arch, 0xffffffff, 0));
+    for (allowed) |call| {
+        try t.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, @intCast(@backingInt(call)), 0));
+    }
+    const blocked = [_]Sys{
+        .mount,
+        .ptrace,
+        .setns,
+        .unshare,
+        .bpf,
+        .capset,
+        .seccomp,
+        .io_uring_setup,
+    };
+    for (blocked) |call| {
+        try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
+    }
+}
+
+test "clone permits ordinary forks and threads but rejects namespace creation" {
+    const t = std.testing;
+    try t.expectEqual(unavailable, try evaluate(arch, 435, 0));
+    try t.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, 220, 17));
+    const thread = clone.VM | clone.SIGHAND | clone.THREAD | clone.SETTLS;
+    try t.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, 220, thread));
+    try t.expectEqual(deny, try evaluate(arch, 220, clone.PARENT | 17));
+    const namespaces = [_]u32{
+        clone.NEWNS,  clone.NEWUTS, clone.NEWIPC,    clone.NEWUSER,
+        clone.NEWPID, clone.NEWNET, clone.NEWCGROUP, clone.NEWTIME,
+    };
+    for (namespaces) |flag| try t.expectEqual(deny, try evaluate(arch, 220, flag | 17));
+}

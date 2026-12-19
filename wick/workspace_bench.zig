@@ -3,11 +3,11 @@
 const std = @import("std");
 const c = std.c;
 const Io = std.Io;
-const wire = @import("replica.zig");
-const confined = @import("Workspace.zig").confined;
+const wire = @import("workspace/replica.zig");
+const confined = @import("workspace/Workspace.zig").confined;
 const capacity = 100_000 + 1_000;
 const Index = wire.IndexFor(capacity);
-const Bulk = @import("WorkspaceBulk.zig").For(capacity);
+const Bulk = @import("workspace/WorkspaceBulk.zig").For(capacity);
 const body_max = wire.manifestMax(capacity);
 const Clock = Io.Clock.awake;
 

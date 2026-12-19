@@ -52,7 +52,7 @@ fn listening() !bool {
     if (raw > std.math.maxInt(i32)) return error.Socket;
     const fd: i32 = @intCast(raw);
     defer _ = linux.close(fd);
-    const addr = @import("network.zig").address(@import("link.zig").guest, 1234);
+    const addr = @import("network/network.zig").address(@import("network/link.zig").guest, 1234);
     return linux.connect(fd, &addr, @sizeOf(@TypeOf(addr))) == 0;
 }
 
@@ -77,7 +77,7 @@ fn serve() !void {
 fn run(fd: i32) !void {
     const now = try exchange(fd, "TIME\n");
     if (linux.clock_settime(.REALTIME, &.{ .sec = now, .nsec = 0 }) != 0) return error.Clock;
-    try @import("network.zig").configureNat();
+    try @import("network/network.zig").configureNat();
     try mount("/dev/vda", "/mnt", "ext4");
     const flags = linux.CLONE.NEWNS | @as(u32, @backingInt(linux.SIG.CHLD));
     const pid = linux.syscall5(.clone, flags, 0, 0, 0, 0);

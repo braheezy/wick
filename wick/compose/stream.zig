@@ -98,7 +98,7 @@ pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []
 }
 
 pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
-    const config = @import("../protocol.zig").ExecConfig{
+    const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
         .WorkingDir = opts.directory,
         .Env = opts.env.items,

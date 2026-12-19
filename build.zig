@@ -113,8 +113,13 @@ pub fn build(b: *std.Build) void {
         .check = true,
     });
     const check = b.step("check", "Check formatting and run pure tests");
+    const layout = b.step("wick-layout", "Keep Wick implementation files in subsystem directories");
+    checkWickLayout(b, layout) catch |err| {
+        layout.dependOn(&b.addFail(b.fmt("Cannot inspect wick/: {t}", .{err})).step);
+    };
+    check.dependOn(layout);
     const cache_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("wick/cache.zig"),
+        .root_source_file = wickRoot(b, .cache),
         .target = target,
         .optimize = optimize,
     }) });
@@ -125,7 +130,16 @@ pub fn build(b: *std.Build) void {
     check.dependOn(&run_tests.step);
     const lint = b.addSystemCommand(&[_][]const u8{"zlint"} ++ sources);
     b.step("lint", "Lint handwritten Zig with ZLint").dependOn(&lint.step);
-    const complexity = b.addSystemCommand(&[_][]const u8{ "lizard", "-l", "zig" } ++ sources);
+    const complexity = b.addSystemCommand(&.{ "python3", "-B" });
+    const metric = b.path("wick/harness/complexity.py");
+    complexity.addFileArg(metric);
+    complexity.addArgs(sources);
+    const budgets = b.addSystemCommand(&.{ "python3", "-B" });
+    budgets.addFileArg(metric);
+    budgets.addArg("--check");
+    const quality = b.step("wick-quality", "Run check and enforce Wick function complexity limits");
+    quality.dependOn(check);
+    quality.dependOn(&budgets.step);
     b.step("complexity", "Report Zig function complexity with Lizard").dependOn(&complexity.step);
     const report = b.addSystemCommand(&.{ "zig-cov", "test" });
     b.step("coverage", "Report pure test coverage with zig-cov").dependOn(&report.step);
@@ -159,7 +173,7 @@ pub fn build(b: *std.Build) void {
     const client = b.addExecutable(.{
         .name = "wick",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("wick/client.zig"),
+            .root_source_file = wickRoot(b, .client),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -177,7 +191,7 @@ pub fn build(b: *std.Build) void {
     const pull = b.addExecutable(.{
         .name = "wick-pull",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("wick/pull.zig"),
+            .root_source_file = wickRoot(b, .pull),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -194,7 +208,7 @@ pub fn build(b: *std.Build) void {
     const workspace_bench = b.addExecutable(.{
         .name = "wick-workspace-bench",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("wick/workspace_bench.zig"),
+            .root_source_file = wickRoot(b, .workspace_bench),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -203,7 +217,7 @@ pub fn build(b: *std.Build) void {
     });
     check.dependOn(&workspace_bench.step);
     const measure_workspace = b.addSystemCommand(&.{ "python3", "-B" });
-    measure_workspace.addFileArg(b.path("wick/workspace_bench.py"));
+    measure_workspace.addFileArg(b.path("wick/harness/workspace_bench.py"));
     measure_workspace.addArtifactArg(workspace_bench);
     measure_workspace.stdio = .inherit;
     b.step("workspace-bench", "Measure native discovery and WR01 processing at 100,000 files")
@@ -211,7 +225,7 @@ pub fn build(b: *std.Build) void {
 
     // The server imports the mount policy and its pure tests.
     const server_tests = b.addTest(.{ .root_module = b.createModule(.{
-        .root_source_file = b.path("wick/server.zig"),
+        .root_source_file = wickRoot(b, .server),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
@@ -393,11 +407,11 @@ pub fn build(b: *std.Build) void {
     init.root_module.addOptions("options", options);
     init.root_module.addOptions("tree_options", tree_options);
     const guest_headers = b.addTranslateC(.{
-        .root_source_file = b.path("wick/guest_abi.h"),
+        .root_source_file = b.path("wick/abi/guest_abi.h"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl }),
         .optimize = optimize,
     });
-    const agent = b.createModule(.{ .root_source_file = b.path("wick/agent.zig") });
+    const agent = b.createModule(.{ .root_source_file = wickRoot(b, .agent) });
     const lifecycle = b.option(bool, "wick-lifecycle", "Trace guest image completion at shutdown") orelse false;
     const diagnostics = b.addOptions();
     const parity = b.option(bool, "wick-parity", "Use two CPUs and 8 GiB for Wick benchmarks") orelse false;
@@ -437,7 +451,7 @@ pub fn build(b: *std.Build) void {
         const fixture = b.addExecutable(.{
             .name = "fixture",
             .root_module = b.createModule(.{
-                .root_source_file = b.path("wick/fixture.zig"),
+                .root_source_file = wickRoot(b, .fixture),
                 .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
                 .optimize = .small,
             }),
@@ -501,7 +515,7 @@ pub fn build(b: *std.Build) void {
     tree_module.addOptions("tree_options", tree_options);
     linux_probe.root_module.addImport("tree", tree_module);
     linux_probe.root_module.addImport("wick", b.createModule(.{
-        .root_source_file = b.path("wick/server.zig"),
+        .root_source_file = wickRoot(b, .server),
         .imports = &.{
             .{ .name = "c", .module = wick_bindings },
             .{ .name = "zlib", .module = zlib },
@@ -554,11 +568,11 @@ pub fn build(b: *std.Build) void {
     const cli = b.step("wick-cli", "Exercise foreground and detached runs with the installed Docker CLI");
     if (wick and !replay and (!fs or (tree and root != null)) and (!block or volumes) and seed == null) {
         const test_cli = b.addSystemCommand(&.{ "python3", "-B" });
-        test_cli.addFileArg(b.path("wick/cli_test.py"));
+        test_cli.addFileArg(b.path("wick/harness/cli_test.py"));
         test_cli.addFileArg(signed_linux);
         if (root) |path| {
             const demo = b.addExecutable(.{ .name = "wick-command", .root_module = b.createModule(.{
-                .root_source_file = b.path("wick/command_test.zig"),
+                .root_source_file = wickRoot(b, .command_test),
                 .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
                 .optimize = .small,
             }) });
@@ -567,7 +581,7 @@ pub fn build(b: *std.Build) void {
             test_cli.addArtifactArg(demo);
             if (parity and tree and !volumes and !nat) {
                 const measure_compose = b.addSystemCommand(&.{ "python3", "-B" });
-                measure_compose.addFileArg(b.path("wick/compose_bench.py"));
+                measure_compose.addFileArg(b.path("wick/harness/compose_bench.py"));
                 measure_compose.addFileArg(signed_linux);
                 measure_compose.addArtifactArg(client);
                 measure_compose.addArtifactArg(demo);
@@ -594,7 +608,7 @@ pub fn build(b: *std.Build) void {
         !profile and !handoff and !parallel and !intermittent and !fail_start)
     {
         const run_cache = b.addSystemCommand(&.{"python3"});
-        run_cache.addFileArg(b.path("wick/cache_bench.py"));
+        run_cache.addFileArg(b.path("wick/harness/cache_bench.py"));
         run_cache.addFileArg(signed_linux);
         run_cache.addArg(seed.?);
         run_cache.addPassthruArgs();
@@ -609,7 +623,7 @@ pub fn build(b: *std.Build) void {
         !profile and !handoff and !parallel and !intermittent and !fail_start)
     {
         const run_net = b.addSystemCommand(&.{ "python3", "-B" });
-        run_net.addFileArg(b.path("wick/net_bench.py"));
+        run_net.addFileArg(b.path("wick/harness/net_bench.py"));
         run_net.addFileArg(signed_linux);
         run_net.addArg(seed.?);
         run_net.addPassthruArgs();
@@ -632,7 +646,7 @@ pub fn build(b: *std.Build) void {
         (!recovery or suite == .clients or suite == .connected))
     {
         const compare = b.addSystemCommand(&.{ "python3", "-B" });
-        compare.addFileArg(b.path("wick/bulk_bench.py"));
+        compare.addFileArg(b.path("wick/harness/bulk_bench.py"));
         compare.addFileArg(signed_linux);
         compare.addArg(seed.?);
         compare.addArg(if (network) "mixed" else "bulk");
@@ -656,7 +670,7 @@ pub fn build(b: *std.Build) void {
         !watch and !parallel and !intermittent and !fail_start)
     {
         const schedule_run = b.addSystemCommand(&.{ "python3", "-B" });
-        schedule_run.addFileArg(b.path("wick/schedule_test.py"));
+        schedule_run.addFileArg(b.path("wick/harness/schedule_test.py"));
         schedule_run.addFileArg(signed_linux);
         schedule_run.addArg(seed.?);
         schedule_run.addArg(if (pairs) "connected" else "named");
@@ -666,7 +680,7 @@ pub fn build(b: *std.Build) void {
         schedule_run.stdio = .inherit;
         schedule.dependOn(&schedule_run.step);
         const schedule_compare = b.addSystemCommand(&.{ "python3", "-B" });
-        schedule_compare.addFileArg(b.path("wick/schedule_bench.py"));
+        schedule_compare.addFileArg(b.path("wick/harness/schedule_bench.py"));
         schedule_compare.addFileArg(signed_linux);
         schedule_compare.addArg(seed.?);
         schedule_compare.addArg(if (pairs) "connected" else "named");
@@ -680,7 +694,7 @@ pub fn build(b: *std.Build) void {
             streams.dependOn(&reset.step);
             edits.dependOn(&reset.step);
         } else {
-            for ([_]*std.Build.Step{ streams, edits }, [_][]const u8{ "wick/stream_test.py", "wick/edit_test.py" }) |step, script| {
+            for ([_]*std.Build.Step{ streams, edits }, [_][]const u8{ "wick/harness/stream_test.py", "wick/harness/edit_test.py" }) |step, script| {
                 const stream_run = b.addSystemCommand(&.{ "python3", "-B" });
                 stream_run.addFileArg(b.path(script));
                 stream_run.addFileArg(signed_linux);
@@ -1015,8 +1029,8 @@ fn hostBindings(b: *std.Build, kind: enum { hvf, wick_nat, wick_zlib }) std.Buil
     });
     translate.addFileArg(b.path(switch (kind) {
         .hvf => "src/hvf/bindings.h",
-        .wick_nat => "wick/nat.h",
-        .wick_zlib => "wick/zlib.h",
+        .wick_nat => "wick/abi/nat.h",
+        .wick_zlib => "wick/abi/zlib.h",
     }));
     const output = translate.addOutputFileArg(b.fmt("{s}.zig", .{@tagName(kind)}));
     if (kind == .wick_nat) translate.addArg("/opt/homebrew/include");
@@ -1138,7 +1152,7 @@ fn addBuilder(
     const guest = b.addExecutable(.{
         .name = "builder-init",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("wick/builder_init.zig"),
+            .root_source_file = wickRoot(b, .builder_init),
             .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
             .optimize = .small,
         }),
@@ -1148,7 +1162,7 @@ fn addBuilder(
     const host = b.addExecutable(.{
         .name = "wick-builder",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("wick/builder.zig"),
+            .root_source_file = wickRoot(b, .builder),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
@@ -1179,4 +1193,41 @@ fn addBuilder(
         .root_source_file = pack.captureStdOut(.{ .basename = "builder.cpio" }),
     });
     step.dependOn(&b.addInstallFile(signProbe(b, host), "bin/wick-builder").step);
+}
+
+// Zig module roots stay above the subsystems they import. Use the same
+// declarations for build paths and the layout check.
+const WickRoot = enum {
+    agent,
+    builder,
+    builder_init,
+    cache,
+    client,
+    command_test,
+    fixture,
+    pull,
+    server,
+    workspace_bench,
+};
+
+fn wickRoot(b: *std.Build, comptime root: WickRoot) std.Build.LazyPath {
+    return b.path("wick/" ++ @tagName(root) ++ ".zig");
+}
+
+fn checkWickLayout(b: *std.Build, step: *std.Build.Step) !void {
+    b.dependOnDirectoryContents(b.path("wick"));
+    const io = b.graph.io;
+    const path = try b.root.join(b.allocator, "wick");
+    const dir = try path.root_dir.handle.openDir(io, path.sub_path, .{ .iterate = true });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind == .directory) continue;
+        if (std.mem.cutSuffix(u8, entry.name, ".zig")) |stem| {
+            if (std.meta.stringToEnum(WickRoot, stem) != null) continue;
+        } else if (!std.mem.endsWith(u8, entry.name, ".py") and
+            !std.mem.endsWith(u8, entry.name, ".h")) continue;
+        const msg = "Move wick/{s} to its subsystem. Only Wick module roots belong here.";
+        step.dependOn(&b.addFail(b.fmt(msg, .{entry.name})).step);
+    }
 }

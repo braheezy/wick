@@ -5,7 +5,7 @@ const std = @import("std");
 const config = @import("build_config.zig");
 const model = @import("model.zig");
 const wire = @import("wire.zig");
-const Ref = @import("../reference.zig").Ref;
+const Ref = @import("../images/reference.zig").Ref;
 const Str = []const u8;
 const Map = std.json.ObjectMap;
 const Value = std.json.Value;
@@ -307,7 +307,7 @@ pub const Solve = struct {
     }
 
     fn invoke(self: Solve, bytes: Str, jobs_flag: bool, targets: []const Str) !void {
-        const builder = @import("../buildx.zig"){
+        const builder = @import("../builder/buildx.zig"){
             .environ = self.environ,
             .host = self.host,
             .builder = self.opts.builder,

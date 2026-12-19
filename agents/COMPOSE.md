@@ -214,7 +214,7 @@ When both are empty, Wick uses 65534 for both IDs. A bare UID uses its
 image account's primary GID. For an unlisted UID, Wick uses the same number
 as the GID to avoid inheriting group zero. Specify both IDs for portability.
 
-The [guest launcher](../wick/identity.zig) reads regular `/etc/passwd` and
+The [guest launcher](../wick/container/identity.zig) reads regular `/etc/passwd` and
 `/etc/group` files from the image before mounting project files. Each file
 is limited to 64 KiB. The user specification is limited to 127 bytes. Root,
 GID zero, unknown names and supplementary groups are unsupported. Unknown
@@ -236,7 +236,7 @@ its own services. These labels never grant native Wick project access.
 
 Verified detached startup, unchanged reconciliation, ps, ls, logs,
 `exec -T --interactive=false`, restart, stop and down. A separate pair
-of Alpine services exercised the [network API](../wick/ComposeNetwork.zig)
+of Alpine services exercised the [network API](../wick/network/ComposeNetwork.zig)
 using both the generated project name and `networks.default.name`.
 The client reached the server by service name and the Mac reached the
 published TCP port on loopback. Inspect reports the same network ID and
@@ -1219,11 +1219,11 @@ contents at the same source use `wick compose up -d --force-recreate`.
 This replaces all project services in the current file. Missing inputs
 do not block config, planning, reuse, ps or down.
 
-Run the [runtime probe](../wick/runtime_secrets_test.py) on a disposable
+Run the [runtime probe](../wick/harness/runtime_secrets_test.py) on a disposable
 PIPE pool with at least two free slots and Alpine available.
 
 ```sh
-python3 -B wick/runtime_secrets_test.py "${DOCKER_HOST#unix://}" --stage "$stage"
+python3 -B wick/harness/runtime_secrets_test.py "${DOCKER_HOST#unix://}" --stage "$stage"
 ```
 
 ## Planning and execution

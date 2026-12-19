@@ -1,8 +1,8 @@
 // compose-spec 2109aa20513b6aa60c40c994b7b1496911734187 build.md
 // (secrets), 09-secrets.md. Only source descriptors enter the model.
 // Buildx resolves build grants. Only the create client resolves runtime grants.
-const runtime = @import("../runtime_secrets.zig");
-const sources = @import("../secret_source.zig");
+const runtime = @import("../container/runtime_secrets.zig");
+const sources = @import("../container/secret_source.zig");
 const std = @import("std");
 const fields = @import("compose_fields");
 const Value = std.json.Value;

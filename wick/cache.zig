@@ -130,7 +130,7 @@ fn checkFull(io: std.Io, bytes: *Artifact) !void {
     if (!try load(bytes) or !std.mem.eql(u8, &old, bytes[0..64])) return error.LostArtifact;
 }
 
-pub fn run(io: std.Io, mode: @import("protocol.zig").Mode) ![]const u8 {
+pub fn run(io: std.Io, mode: @import("transport/protocol.zig").Mode) ![]const u8 {
     const out = std.Io.File.stdout();
     if (mode == .EDT) {
         const before = try source();

@@ -2,7 +2,7 @@
 // 05-services.md healthcheck. Docker Compose 5.8.1 config duration spelling.
 const std = @import("std");
 const Field = @import("compose_fields").Healthcheck;
-const health = @import("../health.zig");
+const health = @import("../container/health.zig");
 const Value = std.json.Value;
 const Str = []const u8;
 const Allocator = std.mem.Allocator;

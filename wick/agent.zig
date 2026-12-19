@@ -1,10 +1,10 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-const protocol = @import("protocol.zig");
+const protocol = @import("transport/protocol.zig");
 const Mode = protocol.Mode;
-const cgroup = @import("cgroup.zig");
-pub const binary = @import("binary.zig");
+const cgroup = @import("guest/cgroup.zig");
+pub const binary = @import("transport/binary.zig");
 
 // Fault in a repeatable working set without keeping a live reference
 // across the idle interval. Verify newly allocated anonymous pages are zero.
@@ -33,7 +33,7 @@ fn serveWithReaper(fd: i32, volumes: bool, network: bool, greeting: protocol.Poo
     const supervisor = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
     if (supervisor > std.math.maxInt(i32)) return error.CloneFailed;
     if (supervisor == 0) {
-        @import("service.zig").servePool(fd, volumes, network, greeting) catch |err| {
+        @import("guest/service.zig").servePool(fd, volumes, network, greeting) catch |err| {
             std.debug.print("Wick pool failed: {s}\n", .{@errorName(err)});
             std.process.exit(20);
         };
@@ -153,27 +153,27 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         if (volumes) {
             // Volume requests never consume a container start slot.
             while (size <= frame.len and std.mem.startsWith(u8, frame[0..size], "1 V ")) {
-                try @import("volume_guest.zig").control(fd, frame[0..size]);
+                try @import("volumes/volume_guest.zig").control(fd, frame[0..size]);
                 size = linux.read(fd, &frame, frame.len);
             }
         }
         if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "3 ")) {
             if (!cache or balloon) return error.UnsupportedSession;
-            return @import("pump.zig").serve(fd, frame[0..size], network);
+            return @import("guest/pump.zig").serve(fd, frame[0..size], network);
         }
         if (index == 0 and size <= frame.len and std.mem.startsWith(u8, frame[0..size], "2 ")) {
             if (!cache or balloon or network) return error.UnsupportedSession;
-            return @import("supervisor.zig").serve(fd, frame[0..size]);
+            return @import("guest/supervisor.zig").serve(fd, frame[0..size]);
         }
         if (index == 0 and size <= frame.len) {
             if (try protocol.PoolMode.decode(frame[0..size])) |greeting| {
                 if (cache or balloon) return error.UnsupportedSession;
                 if (greeting.mode != .PAIR and greeting.mode != .PIPE and !volumes) return error.UnsupportedSession;
-                try @import("rootfs.zig").initBases(greeting.count);
+                try @import("guest/rootfs.zig").initBases(greeting.count);
                 if (greeting.mode == .PAIR or greeting.mode == .PIPE) try mountSource();
-                if (greeting.mode == .PAGE) try @import("disk_guest.zig").map();
-                defer if (greeting.mode == .PAGE) @import("disk_guest.zig").unmap();
-                const service = @import("service.zig");
+                if (greeting.mode == .PAGE) try @import("workspace/disk_guest.zig").map();
+                defer if (greeting.mode == .PAGE) @import("workspace/disk_guest.zig").unmap();
+                const service = @import("guest/service.zig");
                 if (greeting.host_pid) return serveWithReaper(fd, volumes, network, greeting);
                 return service.servePool(fd, volumes, network, greeting);
             }
@@ -197,14 +197,14 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         }
         if (!image and index >= protocol.runs_max) return error.RunLimit;
         if (!cgroup_mounted and image) {
-            try @import("rootfs.zig").initBases(1);
+            try @import("guest/rootfs.zig").initBases(1);
             try cgroup.init();
             try mountSource();
             cgroup_mounted = true;
         }
         if (detached) {
             const online = request.mode == .PUB;
-            const code = @import("service.zig").serve(fd, request.id, online) catch 125;
+            const code = @import("guest/service.zig").serve(fd, request.id, online) catch 125;
             try cgroup.cleanup(0);
             try reportExit(fd, request.id, code);
             previous_service = request.id;
@@ -232,7 +232,7 @@ fn close(fd: i32) void {
 
 // Only the agent owns the parent of the cache directory. Never follow a
 // supplied seed's symlink or expose the ext4 root to a fixture.
-pub const initVolumes = @import("volume_guest.zig").init;
+pub const initVolumes = @import("volumes/volume_guest.zig").init;
 
 fn prepareCache() !void {
     const path = "/mnt/wick-build";
@@ -306,7 +306,7 @@ fn reportLifecycle() !void {
 }
 
 fn collect(io: std.Io, child: Child, streams: *[2]ImageOutput) !u8 {
-    var job = @import("supervisor.zig").Job{ .id = 1, .child = child };
+    var job = @import("guest/supervisor.zig").Job{ .id = 1, .child = child };
     errdefer {
         const result = linux.kill(child.pid, .KILL);
         if (result != 0 and linux.errno(result) != .SRCH) std.process.exit(51);
@@ -456,7 +456,7 @@ pub fn spawnSlot(
     input: ?i32,
     slot_index: u16,
     setup: ?[2]i32,
-    saved: ?*@import("rootfs.zig").LaunchRecord,
+    saved: ?*@import("guest/rootfs.zig").LaunchRecord,
     terminal: bool,
 ) !Child {
     const mounted = mode != .RUN;
@@ -517,8 +517,8 @@ pub fn spawnSlot(
                 std.process.exit(38);
         }
         if (mode == .IMG or mode == .NAT) {
-            if (mode == .NAT) @import("network.zig").configureNat() catch std.process.exit(40);
-            @import("rootfs.zig").run(
+            if (mode == .NAT) @import("network/network.zig").configureNat() catch std.process.exit(40);
+            @import("guest/rootfs.zig").run(
                 io,
                 mode == .NAT,
                 slot_index,
@@ -541,7 +541,7 @@ pub fn spawnSlot(
         if (volume and linux.mount("/mnt/wick-build", "/image/cache", null, linux.MS.BIND, 0) != 0)
             std.process.exit(39);
         if (mode.connected()) {
-            @import("network.zig").configure(mode) catch std.process.exit(40);
+            @import("network/network.zig").configure(mode) catch std.process.exit(40);
         }
         if (linux.chroot("/image") != 0 or linux.chdir("/") != 0) std.process.exit(34);
         if (linux.setgid(65534) != 0 or linux.setuid(65534) != 0) std.process.exit(35);

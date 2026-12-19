@@ -56,7 +56,7 @@ pub fn normalize(
         _ = service.orderedRemove("labels");
         return;
     }
-    try @import("../labels.zig").validate(labels);
+    try @import("../container/labels.zig").validate(labels);
     // Reconciliation hashes only this canonical map, never paths or file order.
     const keys = try arena.dupe(Str, labels.keys());
     std.mem.sort(Str, keys, {}, less);

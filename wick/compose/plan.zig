@@ -6,8 +6,8 @@ const wire = @import("wire.zig");
 const network = @import("network.zig");
 const replicas = @import("replicas.zig");
 const model = @import("model.zig");
-const publish = @import("../publish.zig");
-const mounts = @import("../mount.zig");
+const publish = @import("../network/publish.zig");
+const mounts = @import("../container/mount.zig");
 const Str = []const u8;
 const Map = std.json.ObjectMap;
 const Value = std.json.Value;
@@ -34,7 +34,7 @@ pub const Request = struct {
     mounted: bool,
     mounts_list: []const mounts.Mount = &.{},
     bindings: []const publish.Binding = &.{},
-    secrets: []const @import("../secret_source.zig").Source = &.{},
+    secrets: []const @import("../container/secret_source.zig").Source = &.{},
     sensitive_body: ?[]u8 = null,
 };
 
@@ -340,7 +340,7 @@ const HostConfig = struct {
     PortBindings: ?publish.Ports,
     Mounts: []const mounts.Mount,
     ExtraHosts: []const Str,
-    policy: @import("../restart.zig"),
+    policy: @import("../container/restart.zig"),
     AutoRemove: bool = false,
 
     pub fn jsonStringify(self: HostConfig, writer: *std.json.Stringify) !void {
@@ -513,7 +513,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const extra_hosts = try network.engineHosts(arena, service);
     if (extra_hosts.len != 0 and !in.snapshot.extra_hosts) return error.ExtraHostsUnavailable;
     if (extra_hosts.len != 0) {
-        for (volumes) |v| if (@import("../extra_hosts.zig").conflicts(v.Target))
+        for (volumes) |v| if (@import("../network/extra_hosts.zig").conflicts(v.Target))
             return error.ExtraHostsMountConflict;
     }
     const network_name = if (private) network.projectName(in.project) else "";
@@ -522,7 +522,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     if (custom and !in.snapshot.named_networks) return error.NamedNetworkUnavailable;
     const user = if (service.get("user")) |v| v.string else "";
     if (user.len != 0 and !in.snapshot.image_users) return error.ImageUsersUnavailable;
-    const Policy = @import("../restart.zig");
+    const Policy = @import("../container/restart.zig");
     const policy = if (service.get("restart")) |v| try Policy.parse(v.string) else Policy{};
     if (policy.mode != .no) {
         if (!in.snapshot.restart_policies) return error.RestartPolicyUnavailable;
@@ -560,8 +560,8 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const bytes = try config.encode(arena, probe, vip, labels, user);
     if (bytes.len > 8192) return error.ServiceTooLarge;
     var digest: [32]u8 = undefined;
-    const runtime = @import("../runtime_secrets.zig");
-    var grants: [runtime.limit]@import("../secret_source.zig").Source = undefined;
+    const runtime = @import("../container/runtime_secrets.zig");
+    var grants: [runtime.limit]@import("../container/secret_source.zig").Source = undefined;
     const definitions = in.project.get("secrets") orelse Value{ .object = .empty };
     const inputs = try @import("secrets.zig").runtimeSources(service, definitions.object, &grants);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -594,7 +594,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
             .mounted = volumes.len != 0,
             .mounts_list = volumes,
             .bindings = if (bindings) |p| p.bindings else &.{},
-            .secrets = try arena.dupe(@import("../secret_source.zig").Source, inputs),
+            .secrets = try arena.dupe(@import("../container/secret_source.zig").Source, inputs),
             .image = image,
             .route = "",
             .body = "",

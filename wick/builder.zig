@@ -4,7 +4,7 @@ const std = @import("std");
 const wisp = @import("wisp");
 const Vm = wisp.Vm;
 const config = @import("config");
-const Nat = @import("Nat.zig");
+const Nat = @import("network/Nat.zig");
 const Shutdown = @import("shutdown");
 const dtb = @embedFile("dtb");
 
@@ -161,9 +161,9 @@ fn run(control: *Control, vm: *Vm, file: std.Io.File, disk: *?wisp.FileDisk) !vo
     const io = control.io;
     const nat = control.nat;
     nat.context = vm;
-    try @import("seed.zig").seedGuest(io, vm, dtb);
+    try @import("builder/seed.zig").seedGuest(io, vm, dtb);
     disk.* = try wisp.FileDisk.init(io, vm, file);
-    var net = wisp.net.Device.init(vm.ram, Vm.ram_base, @import("link.zig").guest_mac, .{
+    var net = wisp.net.Device.init(vm.ram, Vm.ram_base, @import("network/link.zig").guest_mac, .{
         .context = nat,
         .exchange = Nat.transmit,
         .queued = true,

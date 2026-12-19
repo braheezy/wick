@@ -23,7 +23,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
                 return 0;
             }
             if (@import("options").cache and std.mem.eql(u8, arg, "EDITS")) {
-                @import("edits.zig").run(io) catch |err| {
+                @import("replay/edits.zig").run(io) catch |err| {
                     var buf: [96]u8 = undefined;
                     const line = std.fmt.bufPrint(&buf, "edit error {s}\n", .{@errorName(err)}) catch return 123;
                     _ = linux.write(1, line.ptr, line.len);
@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             if (std.mem.eql(u8, arg, "BINARY")) return produce(false, null, false);
             const writer = std.mem.eql(u8, arg, "CACHE");
             if (writer or std.mem.eql(u8, arg, "TAIL")) {
-                if (@import("options").network) @import("network.zig").isolated() catch return 118;
+                if (@import("options").network) @import("network/network.zig").isolated() catch return 118;
                 if (!writer) return produce(true, null, false);
                 var progress = CacheProgress{ .io = io, .stage_partial = true };
                 return produce(true, &progress, false);
@@ -64,11 +64,11 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (argument) |arg| hold = std.mem.eql(u8, arg, "HOLD");
         if (argument != null and !hold) {
             const arg = argument.?;
-            const mode = std.meta.stringToEnum(@import("protocol.zig").Mode, arg) orelse return 120;
+            const mode = std.meta.stringToEnum(@import("transport/protocol.zig").Mode, arg) orelse return 120;
             trySource(io) catch return 124;
             if (@import("options").cache) {
                 const result = if (mode.connected())
-                    @import("network.zig").concurrent(io, mode)
+                    @import("network/network.zig").concurrent(io, mode)
                 else
                     @import("cache.zig").run(io, mode);
                 output = result catch |err| {
@@ -80,7 +80,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             } else checkSource(io) catch return 124;
         } else {
             if (hold) trySource(io) catch return 124;
-            if (@import("options").network) @import("network.zig").isolated() catch return 118;
+            if (@import("options").network) @import("network/network.zig").isolated() catch return 118;
             for ([_][]const u8{ "/src", "/cache" }) |path| {
                 if (hold and std.mem.eql(u8, path, "/src")) continue;
                 const dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return 123;
@@ -127,7 +127,7 @@ const CacheProgress = struct {
 };
 
 fn produce(tail: bool, progress: ?*CacheProgress, delayed: bool) u8 {
-    const binary = @import("binary.zig");
+    const binary = @import("transport/binary.zig");
     var bytes: [binary.record]u8 = undefined;
     for (0..binary.batches * 4) |index| {
         if (progress) |cache| {
@@ -160,12 +160,12 @@ fn produce(tail: bool, progress: ?*CacheProgress, delayed: bool) u8 {
 }
 
 fn mixed(io: std.Io, tail: bool) !u8 {
-    var trial = @import("network.zig").Trial{
+    var trial = @import("network/network.zig").Trial{
         .local = false,
         .windowed = false,
         .http_trial = false,
     };
-    const thread = try std.Thread.spawn(.{}, @import("network.zig").Trial.worker, .{&trial});
+    const thread = try std.Thread.spawn(.{}, @import("network/network.zig").Trial.worker, .{&trial});
     var progress = CacheProgress{ .io = io };
     const before = trial.completed.load(.monotonic);
     const code = produce(tail, &progress, false);
@@ -184,7 +184,7 @@ fn mixed(io: std.Io, tail: bool) !u8 {
 // The probe must reap this job before the producer timeout, without
 // publishing the incomplete record or waiting for another pipe write.
 fn pauseRecord(stderr: bool) u8 {
-    const binary = @import("binary.zig");
+    const binary = @import("transport/binary.zig");
     var bytes: [binary.record]u8 = undefined;
     binary.fill(&bytes, 0);
     if (stderr and linux.write(1, &bytes, bytes.len) != bytes.len) return 126;
@@ -196,7 +196,7 @@ fn pauseRecord(stderr: bool) u8 {
 // A disposable second job starts an index and emits ordered diagnostics.
 // The agent revokes it after 64 records, while both pipes still hold data.
 fn streamBuild(io: std.Io, stall: ?usize) !void {
-    const wire = @import("binary.zig");
+    const wire = @import("transport/binary.zig");
     var token: [1]u8 = undefined;
     if (linux.read(0, &token, 1) != 1 or token[0] < 'A' or token[0] > 'T') return error.BadJob;
     const file = try std.Io.Dir.cwd().openFile(io, "/src/.batch", .{ .follow_symlinks = false });

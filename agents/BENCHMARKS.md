@@ -2,7 +2,7 @@
 
 ## Docker performance parity
 
-[Harness](../wick/parity_bench.py) based on [kiri-bench 1.1.0, lines 265–549](https://github.com/libracoder/kiri-bench/blob/a4e471cfe584f8aaaf5ba0166d7a00c21835a12a/kiri_bench.py#L265-L549).
+[Harness](../wick/harness/parity_bench.py) based on [kiri-bench 1.1.0, lines 265–549](https://github.com/libracoder/kiri-bench/blob/a4e471cfe584f8aaaf5ba0166d7a00c21835a12a/kiri_bench.py#L265-L549).
 Original baseline on M3 Pro, Docker CLI 29.10.2, Linux ARM64 Alpine manifest
 `sha256:ca854714302d4ae20c984954864dd1e314230ddbf2164d78300429d975f9c306`.
 One engine at a time. Kiri 0.3.2 Linux 6.18.58 and Wick ReleaseSafe
@@ -63,7 +63,7 @@ every repeat. Both checks require stable CLI output.
 ```sh
 parity_wick -Dwick-volumes=true -- zig-out/kernel-generation/Image --pull-warm "$work/wick-pull.jsonl" "$work/seed.ext4"
 kiri engine start
-python3 -B wick/parity_bench.py kiri-pull "$HOME/.kiri/run/docker.sock" "$work/kiri-pull.jsonl"
+python3 -B wick/harness/parity_bench.py kiri-pull "$HOME/.kiri/run/docker.sock" "$work/kiri-pull.jsonl"
 kiri engine stop
 ```
 
@@ -527,7 +527,7 @@ difference to an implementation change.
 
 ### Developer workloads after snapshot discovery
 
-[Developer probe](../wick/developer_bench.py) on the same machine and
+[Developer probe](../wick/harness/developer_bench.py) on the same machine and
 VM sizing. Six pinned Alpine v3.24 ARM64 packages, 1,000 Lua source
 files and a final output file. Each container runs as 65534:65534
 without networking. Install uses a temporary user-mode apk database,
@@ -627,8 +627,8 @@ PYTHONPATH=wick python3 -B -c 'import developer_bench as b; print(*b.PACKAGES, s
 while read -r pkg; do
   curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/$pkg" -o "$work/$pkg" || exit 1
 done
-python3 -B wick/developer_bench.py "$HOME/.kiri/run/docker.sock" "$kiri_pids" "$work" "$work/dev-kiri.jsonl"
-python3 -B wick/parity_bench.py kiri-primed "$HOME/.kiri/run/docker.sock" "$work/kiri-read.jsonl"
+python3 -B wick/harness/developer_bench.py "$HOME/.kiri/run/docker.sock" "$kiri_pids" "$work" "$work/dev-kiri.jsonl"
+python3 -B wick/harness/parity_bench.py kiri-primed "$HOME/.kiri/run/docker.sock" "$work/kiri-read.jsonl"
 kiri engine stop
 for mode in pair live sync snapshot; do
   parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --developer "$mode" \
@@ -724,7 +724,7 @@ CLI results changed direction between repetitions. A separate 30-run
 Hyperfine check of Docker on Kiri measured 16.843 ms median and 18.614 ms
 p95. Keep the native client out of the stock Docker comparison.
 
-[Image staging](../wick/image.zig) now starts with 64 KiB of local
+[Image staging](../wick/images/image.zig) now starts with 64 KiB of local
 scratch. A manifest over 16 KiB or exhausted JSON parsing space retries
 once with the existing 8 MiB arena before writing launch data. Both
 paths read the same open manifest and verify manifest and config digests.
@@ -816,7 +816,7 @@ work=$(mktemp -d /private/tmp/wick-parity.XXXXXXXX)
 mkdir "$work/stage"
 mke2fs -t ext4 -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$work/seed.ext4" 524288
 kiri engine start
-python3 -B wick/parity_bench.py kiri "$HOME/.kiri/run/docker.sock" "$work/kiri.jsonl"
+python3 -B wick/harness/parity_bench.py kiri "$HOME/.kiri/run/docker.sock" "$work/kiri.jsonl"
 kiri engine stop
 parity_wick() {
   zig build wick-cli -Dwick=true -Dwick-parity=true -Dtree=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe "$@"
@@ -824,7 +824,7 @@ parity_wick() {
 parity_wick -- zig-out/kernel-stream/Image --parity pair "$work/pair.jsonl"
 parity_wick -Dwick-volumes=true -- zig-out/kernel-generation/Image --parity serve "$work/serve.jsonl" "$work/seed.ext4"
 parity_wick -Dwick-nat=true -- zig-out/kernel/Image --parity nat "$work/nat.jsonl"
-python3 -B wick/parity_bench.py compare "$work/kiri.jsonl" "$work/serve.jsonl" "$work/pair.jsonl" "$work/nat.jsonl"
+python3 -B wick/harness/parity_bench.py compare "$work/kiri.jsonl" "$work/serve.jsonl" "$work/pair.jsonl" "$work/nat.jsonl"
 ```
 
 For the Markdown table, replace `compare` with `compare-md` and keep the
@@ -889,7 +889,7 @@ Repeat Wick with fresh paths and `-Dtree-handoff=true` for tracing and
 ```sh
 parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-read "$work/reads.jsonl" "$work/seed.ext4"
 kiri engine start
-python3 -B wick/parity_bench.py kiri-read "$HOME/.kiri/run/docker.sock" "$work/kiri-read.jsonl"
+python3 -B wick/harness/parity_bench.py kiri-read "$HOME/.kiri/run/docker.sock" "$work/kiri-read.jsonl"
 kiri engine stop
 ```
 
@@ -903,7 +903,7 @@ Choose `pages` for direct placement, `merge` to combine adjacent pages or
 
 ```sh
 parity_wick -Dwick-volumes=true -Dfs-wide=true -Dfs-deep=true -- zig-out/kernel/Image --bind-flow pages "$work/flow.jsonl" "$work/seed.ext4"
-python3 -B wick/parity_bench.py host-flow "$work/host.jsonl"
+python3 -B wick/harness/parity_bench.py host-flow "$work/host.jsonl"
 ```
 
 Each invocation reads one host-warm GiB through a writable live mount
@@ -968,8 +968,8 @@ The staged control requires zero. No guest file cache is enabled.
 
 ### Mapped host copies
 
-Run `zig run wick/mapped_bench.zig -lc -O ReleaseSafe` on macOS.
-The [host probe](../wick/mapped_bench.zig) creates and unlinks a private
+Run `zig run wick/harness/mapped_bench.zig -lc -O ReleaseSafe` on macOS.
+The [host probe](../wick/harness/mapped_bench.zig) creates and unlinks a private
 file, then tests visibility and truncation before populating a fixed
 1 GiB fixture. No guest RAM or live project files are involved.
 
@@ -1318,7 +1318,7 @@ Use the same setup and fresh paths as the direct probe. Add
 ```sh
 parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-cache "$work/cache.jsonl" "$work/seed.ext4"
 kiri engine start
-python3 -B wick/parity_bench.py kiri-cache "$HOME/.kiri/run/docker.sock" "$work/kiri-cache.jsonl"
+python3 -B wick/harness/parity_bench.py kiri-cache "$HOME/.kiri/run/docker.sock" "$work/kiri-cache.jsonl"
 kiri engine stop
 ```
 
@@ -1428,7 +1428,7 @@ records these separately as `storage.bind.launch.initial` and
 parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-cache "$work/plain.jsonl" "$work/seed.ext4"
 parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-primed "$work/primed.jsonl" "$work/seed.ext4"
 # With Kiri running and idle
-python3 -B wick/parity_bench.py kiri-primed "$HOME/.kiri/run/docker.sock" "$work/kiri-primed.jsonl"
+python3 -B wick/harness/parity_bench.py kiri-primed "$HOME/.kiri/run/docker.sock" "$work/kiri-primed.jsonl"
 ```
 
 M3 Pro, two vCPUs, matching Alpine ARM64 manifest as above. Two runs
@@ -1826,12 +1826,12 @@ for mode in generation auto delayed loss; do
 done
 parity_wick -Dwick-volumes=true -- "$image" --bind-unbounded \
   "$work/unbounded.jsonl" "$work/seed.ext4"
-python3 -B wick/parity_bench.py kiri-held "$HOME/.kiri/run/docker.sock" "$work/kiri-held.jsonl"
+python3 -B wick/harness/parity_bench.py kiri-held "$HOME/.kiri/run/docker.sock" "$work/kiri-held.jsonl"
 ```
 
 ## Ordered host edits
 
-The [offline race probe](../wick/bind_race.zig) holds three 4 KiB files
+The [offline race probe](../wick/harness/bind_race.zig) holds three 4 KiB files
 open. The host writes a monotonically increasing byte to each file and
 only then extends a separate marker to that version. It requests a
 700 µs sleep between versions. The guest repeatedly stats the marker
@@ -2003,7 +2003,7 @@ for mode in balanced balanced-mapped strict-mapped managed-mapped; do
 done
 parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --bind-race stock-mapped "$work/stock.jsonl" "$work/seed.ext4"
 kiri engine start
-python3 -B wick/parity_bench.py kiri-balanced "$HOME/.kiri/run/docker.sock" "$work/kiri-balanced.jsonl"
+python3 -B wick/harness/parity_bench.py kiri-balanced "$HOME/.kiri/run/docker.sock" "$work/kiri-balanced.jsonl"
 kiri engine stop
 ```
 
@@ -2361,7 +2361,7 @@ one short line per stream and five seconds for the guest process.
 No Docker executable is used by this client. Docker remains a benchmark
 control. Both clients use the same server, image and guest isolation.
 
-[The probe](../wick/lifecycle_bench.py) measures warm `alpine true`
+[The probe](../wick/harness/lifecycle_bench.py) measures warm `alpine true`
 with two vCPUs and 8 GiB. Unlike `api.lifecycle` in the matrix, it
 creates an attached container, upgrades the stream and registers a
 removal waiter before starting. It measures through EOF and exit status.
@@ -2570,11 +2570,11 @@ the developer workflow, not individual filesystem syscall latency.
 
 ### Initial decisions and experiments
 
-1. **Warm launch.** [Server.handleSlot](../wick/server.zig) calls
-   [Store.stageMounted](../wick/image.zig) synchronously from request
+1. **Warm launch.** [Create.stage](../wick/engine/Create.zig) calls
+   [Store.stageMounted](../wick/images/image.zig) synchronously from request
    dispatch. Every warm create revalidates cached bytes, inflates layers,
-   checks their uncompressed hashes and [writes the launch file](../wick/launch.zig).
-   The [guest](../wick/rootfs.zig) also rebuilds a private root. The timings
+   checks their uncompressed hashes and [writes the launch file](../wick/container/launch.zig).
+   The [guest](../wick/guest/rootfs.zig) also rebuilds a private root. The timings
    isolate the create endpoint. They do not apportion it among those steps.
    Instrument bytes and time per step first. Compare a verified immutable
    guest-local lower layer with a private writable upper against the present
@@ -2601,7 +2601,7 @@ with unequal guest resources. They cannot establish relative hypervisor
 efficiency. Cold boot, registry pulls, idle cost, sustained networking,
 volume throughput, larger images and long-running concurrency remain open.
 
-The [Python harness](../wick/architecture_bench.py) adapts the pinned
+The [Python harness](../wick/harness/architecture_bench.py) adapts the pinned
 [kiri-bench lifecycle and API workloads](https://github.com/libracoder/kiri-bench/blob/a4e471cfe584f8aaaf5ba0166d7a00c21835a12a/kiri_bench.py#L265-L397).
 It uses ARM64 Alpine, three warmups per operation, then 30 samples. The
 observed index was `sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc`,
@@ -2644,6 +2644,6 @@ run. A failed run may leave partial data. Keep raw samples local. The original c
 `agents/architecture-samples.csv` is ignored. Do not pool different modes.
 
 ```sh
-python3 -B wick/architecture_bench.py kiri "$HOME/.kiri/run/docker.sock" "$work/share" "$work/kiri.csv"
-python3 -B wick/architecture_bench.py colima "$HOME/.colima/$profile/docker.sock" "$work/share" "$work/colima.csv"
+python3 -B wick/harness/architecture_bench.py kiri "$HOME/.kiri/run/docker.sock" "$work/share" "$work/kiri.csv"
+python3 -B wick/harness/architecture_bench.py colima "$HOME/.colima/$profile/docker.sock" "$work/share" "$work/colima.csv"
 ```

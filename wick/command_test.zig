@@ -25,20 +25,20 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     if (std.mem.eql(u8, arg, "bind-prime")) return;
     if (std.mem.eql(u8, arg, "bind-pipeline")) {
-        return @import("bind_pipeline.zig").run(io, args.next() orelse return error.NoSize);
+        return @import("harness/bind_pipeline.zig").run(io, args.next() orelse return error.NoSize);
     }
     if (std.mem.eql(u8, arg, "bind-sizes")) {
         const size = args.next() orelse return error.NoSize;
         const lanes = args.next() orelse return error.NoLanes;
         const digest = args.next() orelse return error.NoDigest;
-        return @import("bind_sizes.zig").run(io, .{
+        return @import("harness/bind_sizes.zig").run(io, .{
             .size = size,
             .lanes = lanes,
             .digest = digest,
         });
     }
-    if (std.mem.eql(u8, arg, "bind-race")) return @import("bind_race.zig").run(io, true);
-    if (std.mem.eql(u8, arg, "bind-race-mapped")) return @import("bind_race.zig").run(io, false);
+    if (std.mem.eql(u8, arg, "bind-race")) return @import("harness/bind_race.zig").run(io, true);
+    if (std.mem.eql(u8, arg, "bind-race-mapped")) return @import("harness/bind_race.zig").run(io, false);
     if (std.mem.eql(u8, arg, "bind-refill")) return transfer(io, .refill);
     if (std.mem.eql(u8, arg, "bind-read")) return transfer(io, .read);
     if (std.mem.eql(u8, arg, "bind-sendfile")) return transfer(io, .sendfile);
@@ -70,7 +70,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
     if (std.mem.eql(u8, arg, "mirror")) {
-        return @import("workspace_probe.zig").run(io, args.next() orelse return error.NoDigest);
+        return @import("harness/workspace_probe.zig").run(io, args.next() orelse return error.NoDigest);
     }
     var buf: [32]u8 = undefined;
     if (!std.mem.eql(u8, try cwd.readFile(io, "data", &buf), "upper")) return error.BadData;
@@ -317,7 +317,7 @@ fn cpuNs() !i64 {
 fn verifyPolicy() !void {
     const linux = std.os.linux;
     const pr = linux.PR;
-    const isolation = @import("isolation.zig");
+    const isolation = @import("guest/isolation.zig");
     if (linux.getuid() != 65534 or linux.getgid() != 65534) return error.Identity;
     if (linux.prctl(@backingInt(pr.GET_NO_NEW_PRIVS), 0, 0, 0, 0) != 1) return error.Privileges;
     if (linux.prctl(@backingInt(pr.GET_SECCOMP), 0, 0, 0, 0) != linux.SECCOMP.MODE.FILTER) {

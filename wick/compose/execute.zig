@@ -59,7 +59,7 @@ pub fn run(
         try query.writeAll(wire.images_query);
         for (services.keys(), 0..) |key, i| {
             const image = try model.imageName(arena, project, key);
-            _ = try @import("../reference.zig").Ref.parseName(image);
+            _ = try @import("../images/reference.zig").Ref.parseName(image);
             if (i != 0) try query.writeByte(',');
             try query.writeAll(image);
         }
@@ -109,7 +109,7 @@ pub fn run(
         // containers. A missing input must leave the running project intact.
         defer for (steps) |step| {
             if (step.request) |req| {
-                if (req.sensitive_body) |bytes| @import("../runtime_secrets.zig").wipe(bytes);
+                if (req.sensitive_body) |bytes| @import("../container/runtime_secrets.zig").wipe(bytes);
             }
         };
         for (steps) |*step| {
@@ -140,7 +140,7 @@ pub fn run(
 fn checkSources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []const plan.Step) !void {
     const root = snapshot.export_path orelse return;
     const sdk = @import("c");
-    const mounts = @import("../mount.zig");
+    const mounts = @import("../container/mount.zig");
     var fd: i32 = -1;
     defer if (fd >= 0 and sdk.close(fd) != 0) std.process.exit(125);
     for (steps) |step| {
@@ -182,7 +182,7 @@ fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step) !void {
             var addr = std.mem.zeroes(c.struct_sockaddr_in);
             addr.sin_family = c.AF_INET;
             addr.sin_len = @sizeOf(@TypeOf(addr));
-            addr.sin_addr.s_addr = @bitCast(@import("../link.zig").local);
+            addr.sin_addr.s_addr = @bitCast(@import("../network/link.zig").local);
             addr.sin_port = std.mem.nativeToBig(u16, b.host);
             const one: c_int = 1;
             if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int)) != 0)
@@ -464,7 +464,7 @@ test "startup batches respect dependencies, mount barriers, images and host capa
 }
 
 fn resolveSecrets(arena: std.mem.Allocator, req: *plan.Request, environ: std.process.Environ) !void {
-    const runtime = @import("../runtime_secrets.zig");
+    const runtime = @import("../container/runtime_secrets.zig");
     var packet = runtime.Packet{};
     defer runtime.wipe(&packet.bytes);
     for (req.secrets) |source| try source.append(&packet, environ);

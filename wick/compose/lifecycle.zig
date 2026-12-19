@@ -2,7 +2,7 @@
 // 05-services.md stop_grace_period. Engine v1.52 ContainerStop and
 // ContainerRestart accept integral seconds. Never shorten a requested grace.
 const std = @import("std");
-const max_s = @import("../protocol.zig").grace_max_s;
+const max_s = @import("../transport/protocol.zig").grace_max_s;
 pub const default_s = 10;
 
 pub fn seconds(raw: []const u8) !u8 {

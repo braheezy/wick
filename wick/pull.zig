@@ -2,7 +2,7 @@
 // Docker Registry token authentication, docs.docker.com/reference/api/registry/auth/.
 // Anonymous pull scope only. No user-supplied registry, credentials or token endpoint.
 const std = @import("std");
-const image = @import("image.zig");
+const image = @import("images/image.zig");
 const Str = []const u8;
 const token_max = 8 * 1024;
 const accept = "application/vnd.oci.image.index.v1+json, " ++

@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
 fn buildCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ) !void {
     try @import("compose/execute.zig").verifyEngine(host);
-    const builder = @import("buildx.zig"){ .host = host, .environ = environ };
+    const builder = @import("builder/buildx.zig"){ .host = host, .environ = environ };
     try builder.build(args);
 }
 
@@ -55,7 +55,7 @@ fn composeCommand(args: []const [:0]const u8, host: Str, environ: std.process.En
 }
 
 fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, response: *Response) ![64]u8 {
-    const runtime = @import("runtime_secrets.zig");
+    const runtime = @import("container/runtime_secrets.zig");
     const path = host["unix://".len..];
     var packet = runtime.Packet{};
     defer runtime.wipe(packet.bytes[0..packet.len]);
@@ -87,7 +87,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         } else if (std.mem.startsWith(u8, arg, "--secret=")) arg[9..] else break;
         if (count == runtime.limit) return error.TooManySecrets;
         count += 1;
-        const source = try @import("secret_source.zig").parse(spec);
+        const source = try @import("container/secret_source.zig").parse(spec);
         try source.append(&packet, environ);
         i += 1;
     }
@@ -152,7 +152,7 @@ fn parseId(id: Str) ![64]u8 {
 }
 
 pub fn pull(path: Str, image: Str, response: *Response) !void {
-    const ref = try @import("image.zig").Ref.parseName(image);
+    const ref = try @import("images/image.zig").Ref.parseName(image);
     var buf: [256]u8 = undefined;
     const route = try std.fmt.bufPrint(&buf, "/images/create?fromImage={s}&tag={s}", .{ ref.name, ref.tag });
     const fd = try response.post(path, "", route, "", 200);
@@ -285,8 +285,8 @@ pub const Response = struct {
 test {
     _ = @import("monitor/api.zig");
     _ = @import("monitor/metadata.zig");
-    _ = @import("secret_source.zig");
-    _ = @import("runtime_secrets.zig");
+    _ = @import("container/secret_source.zig");
+    _ = @import("container/runtime_secrets.zig");
     _ = @import("compose/model.zig");
     _ = @import("compose/plan.zig");
     _ = @import("compose/execute.zig");

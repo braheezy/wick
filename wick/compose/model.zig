@@ -210,10 +210,10 @@ fn normalizeService(
                 if (!std.mem.eql(u8, try string(v.*), "none")) return error.UnsupportedNetworkMode;
             },
             .pid => _ = try string(v.*),
-            .restart => _ = try @import("../restart.zig").parse(try string(v.*)),
+            .restart => _ = try @import("../container/restart.zig").parse(try string(v.*)),
             .user => {
                 const user = try string(v.*);
-                if (user.len != 0) _ = try @import("../identity.zig").Spec.parse(user);
+                if (user.len != 0) _ = try @import("../container/identity.zig").Spec.parse(user);
             },
             .working_dir => {
                 if (!std.fs.path.isAbsolute(try string(v.*))) return error.InvalidWorkingDirectory;

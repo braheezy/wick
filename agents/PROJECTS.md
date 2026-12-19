@@ -77,7 +77,7 @@ docker run --rm --mount "type=bind,source=$PWD,target=/workspace,readonly" \
 session, including ordinary paired sessions. It makes propagation private
 before mounting, starts launchers in private namespaces and unmounts after
 the session owners have reaped their children. The fixture, PAGE and SYNC
-protocols keep their own mount lifetimes. [Guest volume setup](../wick/volume_guest.zig)
+protocols keep their own mount lifetimes. [Guest volume setup](../wick/volumes/volume_guest.zig)
 clones only the granted subtree before chroot. A subsequent unbound
 container has no project path. Wick still accepts one pinned project per
 session. Pool services can share that export. The first active service opens
@@ -126,7 +126,7 @@ are read after the worker joins.
 
 Docker CLI 29.10.2, ReleaseSafe, Linux 6.12.121-wisp, Alpine image
 `sha256:ca854714302d4ae20c984954864dd1e314230ddbf2164d78300429d975f9c306`.
-The script in `wick/project_test.py` transforms 64 small text inputs,
+The script in `wick/harness/project_test.py` transforms 64 small text inputs,
 then changes one input per round. Each pass checks all content, regenerates
 one output and compares the result with a clean host reference. Both paths
 keep outputs in guest /tmp. Twenty warm rounds alternate order within one

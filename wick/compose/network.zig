@@ -1,7 +1,7 @@
 // compose-spec 2109aa20513b6aa60c40c994b7b1496911734187,
 // 05-services.md extra_hosts and networks, 06-networks.md default and name.
 const std = @import("std");
-const hosts = @import("../extra_hosts.zig");
+const hosts = @import("../network/extra_hosts.zig");
 const wire = @import("wire.zig");
 const Str = []const u8;
 const Value = std.json.Value;
