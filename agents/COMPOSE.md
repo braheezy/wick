@@ -122,9 +122,10 @@ and serves a live project file through a loopback port. Both services
 inherit a private PID namespace, user, restart policy and stop timeout
 through a YAML merge. The test checks stable IDs on a second up, failed
 preflight with a missing secret, selective replacement after editing a
-label file, HTTP availability and clean shutdown. It checks the Bake
-target and reuses preloaded Alpine. The separate build test exercises
-the remote builder.
+label file, HTTP availability and clean shutdown. The regular mount suite
+checks the Bake target and reuses preloaded
+Alpine. The [cold application test](#cold-application-build-and-recovery)
+also starts a fresh builder and checks persistence across guest boots.
 
 ## Service users
 
@@ -876,6 +877,40 @@ Alpine layers. An idle CPU sample after the run was 0.1%. A prior sample
 showed a core busy handling EOF on disconnected Buildx sockets. The
 forwarder now reports write failure readiness on a write-only hangup so
 libslirp can finish teardown.
+
+## Cold application build and recovery
+
+Use the [pinned builder kernel](BUILDER.md#one-time-setup), the streaming
+guest kernel and an [empty ext4 seed](VOLUMES.md). Install Docker CLI and
+Buildx with `docker-buildx` on PATH or in a system plugin directory.
+The harness isolates HOME and DOCKER_CONFIG, including builder registration.
+It downloads the pinned ARM64 BuildKit release and Alpine into disposable
+storage. To reuse a downloaded release or select another e2fsprogs install,
+append `--archive /absolute/path/to/release.tar.gz` or
+`--mkfs /absolute/path/to/mke2fs`.
+
+```sh
+zig build wick-builder -Doptimize=ReleaseSafe
+zig build wick-compose-stack -Dwick=true -Dtree=true -Dwick-volumes=true \
+  -Dwick-nat=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  --application zig-out/kernel-stream/Image "$work/empty.ext4" \
+  zig-out/bin/wick-builder zig-out/kernel-builder/Image
+```
+
+The [harness](../wick/compose/application_test.py) creates a 2 GiB sparse
+builder disk, a separate copy of the seed and an empty image store.
+The application profile builds the web image with a required secret.
+The next Dockerfile step checks that the grant is gone. The application
+receives a separate runtime secret. Editing a context file changes its
+bind-mounted contents immediately. Only a rebuild changes the copy in
+the image. Missing inputs and a malformed Dockerfile leave the running
+services and HTTP endpoint intact.
+
+After Compose teardown both VMs stop. A fresh application VM uses the
+same store and volume disk with the builder offline and build secret
+removed. The test checks the rebuilt file, HTTP response and the value
+written by the non-root backend, then removes the named volume.
+This covers clean shutdown and restart. Crash recovery remains untested.
 
 ## Build secrets
 

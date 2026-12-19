@@ -73,11 +73,13 @@ Measure idle CPU and collection overhead as service count rises. Test
 partial requests and peer disconnects during shutdown.
 
 **Application profile regression.** Verified the [combined application
-fixture](COMPOSE.md#large-project-compatibility) in a three-slot VM with
-preloaded Alpine. Config handles shared PID declarations in optional
-profiles. Explicit private PID mode runs. Shared namespace execution for
-`pid: host` and `pid: service:NAME` remains open. Exercise a cold BuildKit
-solve and persistent named data in the combined fixture next.
+fixture](COMPOSE.md#cold-application-build-and-recovery) with an empty
+image store, a fresh BuildKit VM, separate build and runtime secrets,
+selective rebuilds, failure handling and HTTP service. Verified named
+volume data and rebuilt image reuse after both VMs stopped. Config handles
+shared PID declarations in optional profiles. Explicit private PID mode
+runs. Shared namespace execution for `pid: host` and `pid: service:NAME`
+remains open.
 
 ## Native Dev Containers in Wick
 

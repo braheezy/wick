@@ -222,10 +222,36 @@ def policies(config, compose, invoke, inspect):
     print("Verified retry budgets, backoff, retained roots, health and stop during restart")
 
 
-def application(root, config, compose, invoke, inspect):
-    # Exercise the application profile independently of optional namespace
-    # sharing. Alpine is preloaded so no external BuildKit daemon is needed.
-    (root / "src/Dockerfile").write_text("FROM alpine\n")
+def fetch_application(invoke, port):
+    for _ in range(50):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+        try:
+            conn.request("GET", "/banner")
+            response = conn.getresponse()
+            if response.status == 200 and response.read(32) == b"ready":
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.05)
+    raise AssertionError(invoke("docker", "logs", "trial-web-1"))
+
+
+def application(root, config, compose, invoke, inspect, cold=False):
+    # The regular mount suite uses preloaded Alpine. The application
+    # suite builds a distinct tag once and boots a second pool without BuildKit.
+    dockerfile = root / "src/Dockerfile"
+    dockerfile.write_text(
+        "FROM alpine@sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a\n"
+        "COPY revision /revision\n"
+        "RUN --mount=type=secret,id=build_key,required=true "
+        "test -s /run/secrets/build_key && test -s /revision\n"
+        "RUN test ! -e /run/secrets/build_key\n")
+    build_key = root / "build.key"
+    build_key.write_text("temporary-build-input")
+    revision = root / "src/revision"
+    revision.write_text("one")
     (root / "src/banner").write_text("ready")
     (root / "app.env").write_text("COLOR=blue\nREGION=west\n")
     (root / "app.labels").write_text("team=tools\n")
@@ -244,6 +270,8 @@ x-app: &app
 services:
   db:
     <<: *app
+    user: "65534:65534"
+    volumes: ["state:/data"]
     command: sleep 300
     healthcheck:
       test: ["CMD", "test", "-r", "/proc/1/status"]
@@ -253,7 +281,8 @@ services:
   web:
     <<: *app
     profiles: [app]
-    build: ./src
+    image: WEB_IMAGE
+    build: {context: ./src, secrets: [build_key]}
     env_file: app.env
     environment: {COLOR: green}
     label_file: app.labels
@@ -280,33 +309,31 @@ networks:
   default: {name: trial-local}
 secrets:
   key: {file: app.key}
-""".replace("PORT", str(port)))
+  build_key: {file: build.key}
+volumes:
+  state: {}
+""".replace("PORT", str(port)).replace("WEB_IMAGE", "trial-web:dev" if cold else "alpine"))
 
     def app(*args, **kwargs):
         return compose("--profile", "app", *args, **kwargs)
-
-    def fetch():
-        for _ in range(50):
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
-            try:
-                conn.request("GET", "/banner")
-                response = conn.getresponse()
-                if response.status == 200 and response.read(32) == b"ready":
-                    return
-            except (OSError, http.client.HTTPException):
-                pass
-            finally:
-                conn.close()
-            time.sleep(0.05)
-        raise AssertionError(invoke("docker", "logs", "trial-web-1"))
 
     def ids():
         return [inspect(name)["Id"] for name in ("db", "web")]
 
     assert {k.split("-", 2)[2] for k in json.loads(app("build", "--print"))["target"]} == {"web"}
-    assert "optional" not in app("plan")
-    app("up", "-d")
-    fetch()
+    plan = app("plan")
+    assert "optional" not in plan
+    if cold:
+        assert "build web" in plan
+        app("up", "-d", "--no-build", fail=True)
+        assert not invoke("docker", "ps", "-aq")
+    started = app("up", "-d")
+    if cold:
+        assert "build web" in started
+        assert "temporary-build-input" not in json.dumps(inspect("web"))
+        assert app("exec", "web", "cat", "/revision") == "one"
+    fetch_application(invoke, port)
+    app("exec", "db", "sh", "-ec", "echo kept >/data/value")
     assert inspect("db")["State"]["Health"]["Status"] == "healthy"
     web = inspect("web")
     assert web["HostConfig"]["PidMode"] == "private"
@@ -316,21 +343,66 @@ secrets:
     before = ids()
     assert app("up", "-d") == "keep db\nhealthy db\nkeep web\n"
     assert ids() == before
+    if cold:
+        revision.write_text("two")
+        assert app("exec", "web", "cat", "/src/revision") == "two"
+        assert app("exec", "web", "cat", "/revision") == "one"
+        build_key.unlink()
+        app("up", "-d", "--build", fail=True)
+        assert ids() == before
+        fetch_application(invoke, port)
+        build_key.write_text("temporary-build-input")
+        assert "build web" in app("up", "-d", "--build")
+        rebuilt = ids()
+        assert rebuilt[0] == before[0] and rebuilt[1] != before[1]
+        before = rebuilt
+        assert app("exec", "web", "cat", "/revision") == "two"
+        original = dockerfile.read_text()
+        dockerfile.write_text("INVALID instruction\n")
+        app("up", "-d", "--build", fail=True)
+        dockerfile.write_text(original)
+        assert ids() == before
+        fetch_application(invoke, port)
+        build_key.unlink()
+        print("Verified cold BuildKit solve, build secret, failed build and selective rebuild")
     compose("--profile", "*", "up", "-d", fail=True)
     (root / "app.labels").write_text("team=infra\n")
     token.unlink()
     app("up", "-d", fail=True)
     assert ids() == before
-    fetch()
+    fetch_application(invoke, port)
     token.write_text("fixture-only")
     app("up", "-d")
     after = ids()
     assert before[0] == after[0] and before[1] != after[1]
     assert inspect("web")["Config"]["Labels"]["team"] == "infra"
-    fetch()
+    fetch_application(invoke, port)
+    assert app("exec", "db", "cat", "/data/value") == "kept\n"
     app("down")
     assert not invoke("docker", "ps", "-aq")
+    if not cold:
+        invoke("docker", "volume", "rm", "trial_state")
     print("Verified application profile, health, HTTP, secrets, failed preflight and selective recreation")
+    return port
+
+
+def reuse_application(compose, invoke):
+    def app(*args):
+        return compose("--profile", "app", *args)
+
+    assert "trial_state" in invoke("docker", "volume", "ls", "-q").splitlines()
+    model = json.loads(app("config", "--format", "json"))
+    port = int(model["services"]["web"]["ports"][0]["published"])
+    result = app("up", "-d")
+    fetch_application(invoke, port)
+    assert "build " not in result and "pull " not in result, result
+    assert app("exec", "web", "cat", "/revision") == "two"
+    assert app("exec", "db", "cat", "/data/value") == "kept\n"
+    app("down")
+    invoke("docker", "volume", "rm", "trial_state")
+    assert not invoke("docker", "volume", "ls", "-q")
+    print("Verified rebuilt image and named data after VM restart without BuildKit")
+    return port
 
 
 def identities(root, config, compose, invoke, inspect):
@@ -672,12 +744,19 @@ def multi_mount(root, config, compose, invoke, inspect):
     print("Verified nested mounts, file edits, permissions, restart, partial setup and cleanup")
 
 
-def exercise(wick, root, host, mode, stage):
+def exercise(wick, root, host, mode, stage, phase=None):
     env = dict(PATH=os.environ["PATH"], HOME=str(root), DOCKER_HOST=host,
                DOCKER_CONFIG=str(root / "config"))
 
+    if phase == "cold":
+        invoke_builder = ["docker", "buildx", "create", "--driver", "remote", "--name", "trial",
+                          f"unix://{root / 'buildkit.sock'}"]
+        subprocess.run(invoke_builder, cwd=root, env=env, check=True, timeout=20)
+        env["BUILDX_BUILDER"] = "trial"
+
     def invoke(*args, fail=False):
-        p = subprocess.run(args, cwd=root, env=env, text=True, capture_output=True, timeout=60)
+        p = subprocess.run(args, cwd=root, env=env, text=True, capture_output=True,
+                           timeout=180 if phase else 60)
         if (p.returncode != 0) != fail or p.returncode < 0:
             raise RuntimeError(args, p.returncode, p.stdout, p.stderr)
         return p.stdout
@@ -707,6 +786,10 @@ def exercise(wick, root, host, mode, stage):
         raise RuntimeError("private backend did not respond")
 
     config = root / "compose.yaml"
+    if phase:
+        if phase == "reuse":
+            return reuse_application(compose, invoke)
+        return application(root, config, compose, invoke, inspect, cold=True)
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
@@ -925,6 +1008,9 @@ def exercise(wick, root, host, mode, stage):
 
 
 def main(probe, wick, staging, *args):
+    if args[0] == "--application":
+        from application_test import run
+        return run(boot, probe, wick, staging, args[1:])
     scale = args[0] == "--scale"
     mounts_only = args[0] == "--mounts"
     kernel, seed = args[1:] if scale or mounts_only else args
@@ -945,7 +1031,7 @@ def main(probe, wick, staging, *args):
         print("Alpine", (root / "store" / "ref-alpine@latest").read_text().strip())
 
 
-def boot(command, root, disk, wick, mode):
+def boot(command, root, disk, wick, mode, phase=None):
     grant = "project-rw" if mode == "slots=3" else "project-ro"
     args = [*command, mode, f"volumes={disk}",
             f"{grant}={root / 'src'}", f"store={root / 'store'}"]
@@ -964,7 +1050,7 @@ def boot(command, root, disk, wick, mode):
                 time.sleep(0.05)
             else:
                 raise RuntimeError("VM startup timeout")
-            port = exercise(str(Path(wick).resolve()), root, host, mode, Path(command[1]))
+            port = exercise(str(Path(wick).resolve()), root, host, mode, Path(command[1]), phase)
             vm.terminate()
             if vm.wait(timeout=15) or "VM resources released" not in log.read_text():
                 raise RuntimeError("shutdown failed")
