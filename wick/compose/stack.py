@@ -448,6 +448,58 @@ def docker_compose_services(config, invoke, inspect):
     stock("-p", "other", "down", "-t", "0")
     assert not invoke("docker", "ps", "-aq")
     print("Verified Docker Compose discovery, reuse, exec, logs, restart and scoped removal")
+    docker_compose_bridge(config, stock, invoke, inspect)
+
+
+def docker_compose_bridge(config, stock, invoke, inspect):
+    web = dict(image="alpine", command=["sh", "-ec",
+        r"while :; do printf 'HTTP/1.0 200 OK\r\nContent-Length: 10\r\n\r\nnetwork-ok' "
+        "| nc -l -p 8080 >/dev/null; done"])
+    client = dict(image="alpine", command=["sleep", "120"])
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    web["ports"] = [f"127.0.0.1:{port}:8080"]
+    project = dict(name="trial", services=dict(web=web, client=client))
+    previous = None
+    for name in ("trial_default", "local-dev"):
+        if previous:
+            project["networks"] = {"default": {"name": name}}
+        config.write_text(json.dumps(project))
+        stock("up", "-d")
+        ids = set(stock("ps", "-q").splitlines())
+        assert len(ids) == 2
+        network = json.loads(invoke("docker", "network", "inspect", name))[0]
+        assert network["Name"] == name and network["Driver"] == "bridge"
+        assert network["Id"] != previous and len(network["Id"]) == 64
+        assert network["Labels"]["com.docker.compose.project"] == "trial"
+        assert set(network["Containers"]) == ids
+        endpoint = inspect("web")["NetworkSettings"]["Networks"][name]
+        assert endpoint["NetworkID"] == network["Id"]
+        assert endpoint["IPAddress"] + "/22" == network["Containers"][inspect("web")["Id"]]["IPv4Address"]
+        stock("up", "-d")
+        assert set(stock("ps", "-q").splitlines()) == ids
+        invoke("docker", "network", "rm", name, fail=True)
+        invoke("docker", "compose", "-p", "other", "up", "-d", "client", fail=True)
+        invoke("docker", "run", "--rm", "--network", "wick", "alpine", "true", fail=True)
+        assert stock("exec", "-T", "--interactive=false", "client", "wget", "-T", "3",
+                     "-qO-", "http://web:8080/") == "network-ok"
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request("GET", "/")
+            response = conn.getresponse()
+            assert response.status == 200 and response.read() == b"network-ok"
+        finally:
+            conn.close()
+        stock("down", "-t", "0")
+        with socket.socket() as client_socket:
+            client_socket.settimeout(1)
+            assert client_socket.connect_ex(("127.0.0.1", port)) != 0
+        assert not invoke("docker", "ps", "-aq")
+        invoke("docker", "network", "inspect", name, fail=True)
+        assert not invoke("docker", "network", "ls", "-q")
+        previous = network["Id"]
+    print("Verified Docker Compose default and named bridge DNS, HTTP, inspect and teardown")
 
 
 def host_pid_services(config, compose, invoke, inspect, phase):

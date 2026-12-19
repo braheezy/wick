@@ -226,6 +226,30 @@ Selecting a user does not change their ownership or map a Mac account.
 Use a writable export for the writer above. Read-only mounts remain protected
 even when another service with the same UID has a writable view.
 
+## Official Docker Compose on Wick
+
+The [live stack test](../wick/compose/stack.py) also runs Docker Compose
+5.8.1 directly against a disposable Wick pool. Pass `--docker-compose`
+before the kernel and seed disk to `wick-compose-stack`. This path uses
+Docker Engine API v1.52. The plugin supplies its own labels and reconciles
+its own services. These labels never grant native Wick project access.
+
+Verified detached startup, unchanged reconciliation, ps, ls, logs,
+`exec -T --interactive=false`, restart, stop and down. A separate pair
+of Alpine services exercised the [network API](../wick/ComposeNetwork.zig)
+using both the generated project name and `networks.default.name`.
+The client reached the server by service name and the Mac reached the
+published TCP port on loopback. Inspect reports the same network ID and
+guest IPv4 address on the container and network.
+
+One Docker Compose default bridge can reserve the pool. Remove all its
+containers, including stopped containers, before removing the network.
+Use `docker compose down` to release both. A conflicting bridge or raw
+`wick` attachment fails while the reservation exists. Services using
+`network_mode: none` can still run. The bridge supports service-name DNS
+only. Additional aliases, custom IPAM, IPv6 and multiple networks remain
+unsupported. Native Compose coverage below is independent.
+
 ## Named default networks and extra hosts
 
 ```yaml

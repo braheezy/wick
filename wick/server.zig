@@ -563,17 +563,17 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         if (std.mem.eql(u8, path, compose.route) and std.mem.eql(u8, request.method, "GET")) {
             return self.snapshot(fd, request.path);
         }
-        // The built-in bridge and local volumes cannot carry user labels.
-        // Only a positive label predicate guarantees an empty result.
-        const networks = std.mem.eql(u8, path, "/networks");
+        if (std.mem.eql(u8, path, "/networks") or std.mem.startsWith(u8, path, "/networks/"))
+            return pool.bridge.handle(self, request, fd, path);
+        // Local volumes cannot carry user labels.
         if (std.mem.eql(u8, request.method, "GET") and
-            (networks or std.mem.eql(u8, path, "/volumes")) and request.path.len > path.len)
+            std.mem.eql(u8, path, "/volumes") and request.path.len > path.len)
         {
             var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer arena.deinit();
             const filter = try @import("labels.zig").Query.parse(arena.allocator(), request.path);
             if (filter.count == 0 or filter.all) return error.UnsupportedListFilter;
-            return respond(fd, "200 OK", if (networks) "[]" else "{\"Volumes\":[],\"Warnings\":[]}");
+            return respond(fd, "200 OK", "{\"Volumes\":[],\"Warnings\":[]}");
         }
         if (self.volume_store.op != .idle and !std.mem.eql(u8, path, "/_ping"))
             return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
@@ -707,6 +707,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             Entrypoint: ?[]const []const u8 = null,
             Healthcheck: ?@import("health.zig").Config = null,
             WickSecrets: ?[]const u8 = null,
+            NetworkingConfig: ?std.json.Value = null,
             WickVIP: u16 = 0,
             WickCompose: ?compose.Owner = null,
             Labels: ?std.json.Value = null,
@@ -759,7 +760,12 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         const net = value.HostConfig.NetworkMode;
         const standard = std.mem.eql(u8, net, "none") or
             (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
-        const private = self.pool != null and image_run and std.mem.eql(u8, net, "wick");
+        const managed = self.pool != null and self.pool.?.bridge.length != 0;
+        const external = managed and std.mem.eql(u8, net, self.pool.?.bridge.name());
+        if (external and (value.WickCompose != null or !image_run)) return error.InvalidNetworkName;
+        if (managed and std.mem.eql(u8, net, "wick"))
+            return respond(fd, "409 Conflict", "{\"message\":\"bridge reserved by Docker Compose\"}");
+        const private = external or (self.pool != null and image_run and std.mem.eql(u8, net, "wick"));
         if ((!standard and !connected and !private) or has_volumes or (value.Tty and !streaming) or
             (!image_run and args.len != 0 and fixture == null))
         {
@@ -877,7 +883,9 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         detached.extra_hosts = try @import("extra_hosts.zig").Stored.init(extra_hosts, private);
         defer detached.clearMetadata();
         detached.labels = try @import("labels.zig").Stored.create(detached.identity, value.Labels, container_name);
-        const alias = if (value.WickCompose) |o| o.service else container_name;
+        const alias = if (external)
+            try self.pool.?.bridge.service(value.Labels, value.NetworkingConfig, container_name)
+        else if (value.WickCompose) |o| o.service else container_name;
         const service_name = if (private) alias else "";
         if (private and !@import("discovery.zig").valid(service_name))
             return respond(fd, "400 Bad Request", "{\"message\":\"wick requires a DNS label as container name\"}");

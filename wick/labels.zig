@@ -220,7 +220,9 @@ test "Docker Compose service metadata cannot confer native identity or override 
     , .{});
     const name = "trial-api-1";
     const native = try wire.Identity.init(.{
-        .project = "trial", .service = "api", .hash = &@as([64]u8, @splat('b')),
+        .project = "trial",
+        .service = "api",
+        .hash = &@as([64]u8, @splat('b')),
     }, name);
     try t.expectError(error.ReservedLabel, Stored.create(native, input, name));
     try t.expectError(error.ReservedLabel, Stored.create(.{}, input, "other-api-1"));
@@ -240,8 +242,7 @@ test "container label filters require every predicate and preserve exact values"
     defer arena.deinit();
     const a = arena.allocator();
     const data: Stored = .{ .json = "{\"tier\":\"a=b c\",\"empty\":\"\"}" };
-    const query = try Query.parse(a,
-        "?all=1&filters=%7B%22label%22%3A%7B%22tier%3Da%3Db+c%22%3Atrue%2C%22empty%22%3Atrue%7D%7D");
+    const query = try Query.parse(a, "?all=1&filters=%7B%22label%22%3A%7B%22tier%3Da%3Db+c%22%3Atrue%2C%22empty%22%3Atrue%7D%7D");
     try t.expect(query.all);
     try t.expect(try query.matches(data, .{}));
     try t.expect(!try query.matches(.{}, .{}));
@@ -251,9 +252,8 @@ test "container label filters require every predicate and preserve exact values"
         try t.expect(!try filter.matches(data, .{}));
     }
     for ([_]Str{
-        "?all=1&all=1", "?filters={\"label\":[]}", "?filters={\"label\":[\"=x\"]}",
-        "?filters={\"label\":{\"tier\":false}}", "?filters={\"label\":[0]}",
-        "?filters={\"label\":[\"tier\"]}&filters={\"label\":[\"empty\"]}",
+        "?all=1&all=1",                          "?filters={\"label\":[]}",  "?filters={\"label\":[\"=x\"]}",
+        "?filters={\"label\":{\"tier\":false}}", "?filters={\"label\":[0]}", "?filters={\"label\":[\"tier\"]}&filters={\"label\":[\"empty\"]}",
     }) |path| try t.expectError(error.UnsupportedListFilter, Query.parse(a, path));
     try t.expectError(error.UnknownField, Query.parse(a, "?filters={\"status\":[\"running\"]}"));
     var full = Query{};

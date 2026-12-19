@@ -15,6 +15,7 @@ next_victim: usize = 0,
 // touch several records before the next publication.
 dirty: std.StaticBitSet(slots.max) = .empty,
 target: ?*Server = null,
+bridge: @import("ComposeNetwork.zig") = .{},
 events: @import("HealthEvents.zig") = .{},
 log_slots: std.StaticBitSet(slots.max) = .empty,
 
