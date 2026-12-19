@@ -25,68 +25,120 @@ fn ensure(io: Io, dir: Io.Dir, name: []const u8) !Io.Dir {
     return selected;
 }
 
+pub const Trees = struct {
+    list: mounts.List = .{},
+    fds: [mounts.limit]i32 = undefined,
+    count: usize = 0,
+
+    pub fn prepareAll(self: *Trees, io: Io, entries: []const mounts.Named) !void {
+        std.debug.assert(self.count == 0);
+        for (entries) |entry| try self.list.insert(entry);
+        for (self.list.slice()) |entry| {
+            const fd = try prepare(io, entry);
+            self.fds[self.count] = fd;
+            self.count += 1;
+            if (entry.read_only) try protect(fd);
+        }
+    }
+
+    pub fn close(self: *Trees) void {
+        for (self.fds[0..self.count]) |fd| {
+            if (linux.close(fd) != 0) std.process.exit(64);
+        }
+        self.count = 0;
+    }
+};
+
+// Linux v6.12.121 include/uapi/linux/mount.h mount_attr version 0.
+// Apply flags on the detached descriptor before publishing it. Resolving
+// an absolute target again could follow a concurrent rename in a parent.
+fn protect(fd: i32) !void {
+    const attrs = [4]u64{ 1 | 2 | 4 | 8, 0, 0, 0 }; // RDONLY, NOSUID, NODEV, NOEXEC
+    if (linux.syscall5(.mount_setattr, @intCast(fd), @intFromPtr(""), linux.AT.EMPTY_PATH, @intFromPtr(&attrs), @sizeOf(@TypeOf(attrs))) != 0) return error.ReadOnlyVolume;
+}
+
+fn liveTree(io: Io, volume: mounts.Named) !i32 {
+    var dir = try Io.Dir.openDirAbsolute(io, "/image/src/project", .{ .follow_symlinks = false });
+    defer dir.close(io);
+    if (volume.relative.len != 0) {
+        var parts = std.mem.splitScalar(u8, volume.relative, '/');
+        while (parts.next()) |part| {
+            if (volume.file and parts.peek() == null) {
+                const file = try dir.openFile(io, part, .{ .follow_symlinks = false });
+                defer file.close(io);
+                if ((try file.stat(io)).kind != .file) return error.InvalidProject;
+                return cloneTree(file.handle);
+            }
+            const next = try dir.openDir(io, part, .{ .follow_symlinks = false });
+            dir.close(io);
+            dir = next;
+        }
+    }
+    return cloneTree(dir.handle);
+}
+
 pub fn prepare(io: Io, volume: mounts.Named) !i32 {
     try volume.validate();
     if (volume.source == .writeback) {
         const tree = try @import("writeback_guest.zig").prepare(io);
         defer tree.close(io);
-        return cloneTree(tree);
+        return cloneTree(tree.handle);
     }
     if (volume.source == .disk) {
         const tree = try @import("disk_guest.zig").prepare(io);
         defer tree.close(io);
-        return cloneTree(tree);
+        return cloneTree(tree.handle);
     }
     if (volume.source == .replica) {
         try @import("replica_guest.zig").init(io);
         const replica = try Io.Dir.openDirAbsolute(io, "/image/cache/tree", .{});
         defer replica.close(io);
-        return cloneTree(replica);
+        return cloneTree(replica.handle);
     }
-    if (volume.source == .live) {
-        const project = try Io.Dir.openDirAbsolute(io, "/image/src/project", .{
-            .follow_symlinks = false,
-            .iterate = true,
-        });
-        defer project.close(io);
-        return cloneTree(project);
-    }
+    if (volume.source == .live) return liveTree(io, volume);
     const dir = try root(io);
     defer dir.close(io);
     const selected = try dir.openDir(io, volume.name, .{ .follow_symlinks = false, .iterate = true });
     defer selected.close(io);
-    return cloneTree(selected);
+    return cloneTree(selected.handle);
 }
 
-fn cloneTree(selected: Io.Dir) !i32 {
+fn cloneTree(fd: i32) !i32 {
     const open_tree_clone = 1;
     const flags = open_tree_clone | linux.AT.EMPTY_PATH | @as(u32, @bitCast(linux.O{ .CLOEXEC = true }));
-    const raw = linux.syscall3(.open_tree, @intCast(selected.handle), @intFromPtr(""), flags);
+    const raw = linux.syscall3(.open_tree, @intCast(fd), @intFromPtr(""), flags);
     if (raw > std.math.maxInt(i32)) return error.CloneVolume;
     return @intCast(raw);
 }
 
-pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named) !void {
-    defer if (linux.close(fd) != 0) std.process.exit(64);
+pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named, create: bool) !void {
     const leaf = std.fs.path.basename(volume.target);
-    parent.createDir(io, leaf, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+    if (volume.file) {
+        const dest = parent.openFile(io, leaf, .{ .follow_symlinks = false }) catch |err| blk: {
+            if (!create or err != error.FileNotFound) return err;
+            break :blk try parent.createFile(io, leaf, .{ .exclusive = true });
+        };
+        defer dest.close(io);
+        if ((try dest.stat(io)).kind != .file) return error.InvalidVolumeTarget;
+        return move(fd, dest.handle);
+    }
+    if (create) parent.createDir(io, leaf, .default_dir) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+    };
     const dest = try parent.openDir(io, leaf, .{ .follow_symlinks = false, .iterate = true });
     defer dest.close(io);
     if (!volume.no_copy) {
         var iter = dest.iterate();
         if (try iter.next(io) != null) return error.CopyUpUnsupported;
     }
+    try move(fd, dest.handle);
+}
+
+fn move(fd: i32, target: i32) !void {
     var flags = std.mem.zeroes(linux.MOVE_MOUNT);
     flags.F_EMPTY_PATH = true;
     flags.T_EMPTY_PATH = true;
-    if (linux.move_mount(fd, "", dest.handle, "", flags) != 0) return error.AttachVolume;
-    if (volume.read_only) {
-        var buf: [257]u8 = undefined;
-        const target = try std.fmt.bufPrintSentinel(&buf, "{s}", .{volume.target}, 0);
-        const ro = linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY |
-            linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
-        if (linux.mount(null, target, null, ro, 0) != 0) return error.ReadOnlyVolume;
-    }
+    if (linux.move_mount(fd, "", target, "", flags) != 0) return error.AttachVolume;
 }
 
 // Wick v1 volume exchange. L grants one inventory entry. '-' ends the

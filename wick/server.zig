@@ -466,6 +466,8 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .volumes = self.volumes,
         .publish = self.nat != null,
         .multiple_ports = true,
+        .multiple_mounts = true,
+        .live_paths = if (self.project) |project| !project.replica and !project.writeback else false,
         .service_vip = true,
         .export_path = if (self.project) |project| project.path else null,
         .writable = if (self.project) |project| project.writable else false,
@@ -735,20 +737,19 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         }
         var host = value.HostConfig;
         const private_tmp = image_run and try mounts.takeTmp(&host);
-        const named = if (image_run)
-            try mounts.imageMount(host, self.project, self.volumes)
+        const selected = if (image_run)
+            try mounts.imageMounts(host, self.project, self.volumes)
         else
-            null;
-        if (private_tmp) {
-            if (named) |v| {
-                if (std.mem.eql(u8, v.target, "/tmp") or std.mem.startsWith(u8, v.target, "/tmp/"))
-                    return error.ConflictingMounts;
-            }
+            mounts.List{};
+        var secret_conflict: ?[]const u8 = null;
+        for (selected.slice()) |v| {
+            if (private_tmp and (std.mem.eql(u8, v.target, "/tmp") or std.mem.startsWith(u8, v.target, "/tmp/")))
+                return error.ConflictingMounts;
+            if (@import("runtime_secrets.zig").conflicts(v.target)) secret_conflict = v.target;
         }
         if (value.WickSecrets != null and (!image_run or self.pool == null or !self.primary().runtime_secrets))
             return error.RuntimeSecretsUnavailable;
-        const bind = if (named) |v| v.source != .volume else false;
-        const plan: mounts.Plan = if (named != null)
+        const plan: mounts.Plan = if (selected.len != 0)
             .empty
         else
             try mounts.select(host, self.source, self.cache);
@@ -809,7 +810,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     if (self.preparation != null) {
                         if (!self.imageBase().matches(digest)) return error.ImageChanged;
                     } else {
-                        if (!pool.admits(named != null)) {
+                        if (!pool.admits(selected.len != 0)) {
                             return respond(fd, "409 Conflict", "{\"message\":\"preparation busy\"}");
                         }
                         self.base_index = pool.selectBase(digest) catch
@@ -818,7 +819,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                             self.preparation = .{
                                 .fd = fd,
                                 .digest = digest,
-                                .exclusive = named != null,
+                                .exclusive = selected.len != 0,
                                 .name = detached.name,
                                 .name_len = detached.name_len,
                             };
@@ -832,7 +833,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             defer if (pending) |packet| packet.destroy();
             if (value.WickSecrets) |encoded| {
                 pending = try std.heap.page_allocator.create(@import("runtime_secrets.zig").Packet);
-                try pending.?.decode(encoded, if (named) |v| v.target else null);
+                try pending.?.decode(encoded, secret_conflict);
             }
             store.stageMounted(
                 dir,
@@ -849,7 +850,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     .private_tmp = private_tmp,
                     .clear_cmd = value.WickCompose != null and value.Cmd != null,
                 },
-                named,
+                selected.slice(),
                 limits,
                 cwd,
                 service_name,
@@ -869,10 +870,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             slots.id(self.index)
         else if (self.number == '9') '1' else self.number + 1;
         try self.assignId(next);
-        const pending = if (named != null and !bind)
-            try self.primary().volume_store.mount(fd, named.?.name)
-        else
-            false;
+        const pending = try self.primary().volume_store.mountAll(fd, selected.slice());
         if (pending) {
             self.primary().volume_store.slot_index = self.index;
         } else try self.created(fd);
@@ -880,7 +878,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         self.detached.logs.clear();
         self.detached = detached;
         self.detached.limits = limits;
-        if (named) |v| self.detached.setVolume(v);
+        self.detached.setMounts(selected.slice());
         self.online = online;
         self.bindings = bindings;
         self.vip_port = value.WickVIP;

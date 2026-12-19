@@ -65,6 +65,8 @@ pub const Container = struct {
 
 pub const Snapshot = struct {
     multiple_ports: bool = false,
+    multiple_mounts: bool = false,
+    live_paths: bool = false,
     service_vip: bool = false,
     runtime_secrets: bool = false,
     parallelism: u8 = 1,

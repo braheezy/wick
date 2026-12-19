@@ -292,6 +292,15 @@ fn process(self: *Session) !usize {
                     try catalog.reply(target, line[4..]);
                     if (catalog.op == .apply) return catalog.command(&self.response);
                     if (self.volume_pending) {
+                        // A create can require several new volumes. Queue the
+                        // next mutation behind this ACK before sleeping for
+                        // client work. The create client is awaiting our reply.
+                        if (catalog.op == .mount) {
+                            const len = try catalog.command(&self.volume_command);
+                            self.volume_len.store(len, .release);
+                            @memcpy(self.response[0..6], "1 A V\n");
+                            return 6;
+                        }
                         self.volume_pending = false;
                         const stopping = server.stopping and !pool.running();
                         const reply: []const u8 = if (stopping) "1 STOP\n" else "1 A V\n";
@@ -1257,7 +1266,11 @@ test "pair volume scan precedes service starts and failed create only cancels it
     primary.state = .running;
     peer.state = .created;
     const catalog = &primary.volume_store;
-    try t.expect(try catalog.mount(-1, "fresh"));
+    try t.expect(try catalog.mountAll(-1, &.{
+        .{ .name = "fresh", .target = "/data" },
+        .{ .name = "another", .target = "/cache" },
+        .{ .name = "fresh", .target = "/alias" },
+    }));
     catalog.slot_index = 1;
     session.phase = .running;
     session.detached = true;
@@ -1265,11 +1278,14 @@ test "pair volume scan precedes service starts and failed create only cancels it
     session.volume_len.store(try catalog.command(&session.volume_command), .release);
     try t.expectError(error.UnexpectedVolumeReply, Harness.frame(&session, "1 V +"));
     try t.expect(try session.pollControl(false) == null);
+    try t.expectEqualStrings("1 V C another\n", (try session.pollControl(true)).?);
+    try t.expectEqualStrings("1 A V\n", try Harness.frame(&session, "1 V +"));
+    try t.expect(peer.state == .created and session.volume_pending);
     try t.expectEqualStrings("1 V C fresh\n", (try session.pollControl(true)).?);
     try t.expect(try session.pollControl(true) == null);
     try t.expectEqualStrings("1 A V\n", try Harness.frame(&session, "1 V !"));
     try t.expect(primary.state == .running and peer.state == .empty);
-    try t.expect(catalog.slot_index == 0 and catalog.count == 1 and !session.volume_pending);
+    try t.expect(catalog.slot_index == 0 and catalog.count == 2 and !session.volume_pending);
     try t.expectError(error.UnexpectedVolumeReply, Harness.frame(&session, "1 V +"));
 }
 

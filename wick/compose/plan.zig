@@ -31,6 +31,7 @@ pub const Request = struct {
     owner: wire.Owner,
     dependencies: []const Str,
     mounted: bool,
+    mounts_list: []const mounts.Mount = &.{},
     bindings: []const publish.Binding = &.{},
     secrets: []const @import("../secret_source.zig").Source = &.{},
     sensitive_body: ?[]u8 = null,
@@ -425,7 +426,9 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     hash.update(bytes);
     if (inputs.len != 0) {
         if (!in.snapshot.runtime_secrets) return error.RuntimeSecretsUnavailable;
-        if (service.contains("secrets") and volumes.len != 0 and runtime.conflicts(volumes[0].Target)) return error.SecretMountConflict;
+        if (service.contains("secrets")) {
+            for (volumes) |v| if (runtime.conflicts(v.Target)) return error.SecretMountConflict;
+        }
         // Source descriptors only. Rotation is explicit via --force-recreate.
         hash.update(try std.json.Stringify.valueAlloc(arena, inputs, .{}));
     }
@@ -443,6 +446,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
             .owner = owner,
             .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
             .mounted = volumes.len != 0,
+            .mounts_list = volumes,
             .bindings = if (bindings) |p| p.bindings else &.{},
             .secrets = try arena.dupe(@import("../secret_source.zig").Source, inputs),
             .image = image,
@@ -519,32 +523,46 @@ fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?publish.Ports
 
 fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
     const values = in.service.get("volumes") orelse return &.{};
-    if (values.array.items.len != 1) return error.OneMountPerService;
-    const m = values.array.items[0].object;
-    const source = m.get("source").?.string;
-    const ro = m.contains("read_only");
-    const bind = m.contains("bind");
-    if (bind) {
-        const path = in.snapshot.export_path orelse return error.NoExport;
-        if (!eq(u8, path, source)) return error.NoExport;
-        if (!ro and !in.snapshot.writable) return error.ReadOnlyProject;
-        if (budget.bound or replicas.count(in.service) > 1) return error.ProjectInUse;
-        budget.bound = true;
-    } else if (!in.snapshot.volumes) return error.NoVolumeDisk;
-    const resolved = if (bind)
-        source
-    else
-        in.project.get("volumes").?.object.get(source).?.object.get("name").?.string;
-    const target = m.get("target").?.string;
-    const named = mounts.Named{ .name = if (bind) "project" else resolved, .target = target };
-    try named.validate();
-    const result = try arena.alloc(mounts.Mount, 1);
-    result[0] = .{
-        .Source = resolved,
-        .Target = target,
-        .ReadOnly = ro,
-        .Type = m.get("type").?.string,
-    };
+    const items = values.array.items;
+    if (items.len > mounts.limit) return error.TooManyMounts;
+    if (items.len > 1 and !in.snapshot.multiple_mounts) return error.OneMountPerService;
+    const result = try arena.alloc(mounts.Mount, items.len);
+    var owns_export = false;
+    for (items, result) |item, *out| {
+        const m = item.object;
+        const source = m.get("source").?.string;
+        const ro = m.contains("read_only");
+        const bind = eq(u8, m.get("type").?.string, "bind");
+        if (bind) {
+            const path = in.snapshot.export_path orelse return error.NoExport;
+            const relative = try mounts.relativeSource(path, source);
+            if (!in.snapshot.live_paths and (relative.len != 0 or owns_export)) return error.NoExport;
+            if (!ro and !in.snapshot.writable) return error.ReadOnlyProject;
+            if (budget.bound or replicas.count(in.service) > 1) return error.ProjectInUse;
+            owns_export = true;
+        } else if (!in.snapshot.volumes) return error.NoVolumeDisk;
+        const resolved = if (bind)
+            source
+        else
+            in.project.get("volumes").?.object.get(source).?.object.get("name").?.string;
+        const target = m.get("target").?.string;
+        const named = mounts.Named{ .name = if (bind) "project" else resolved, .target = target };
+        try named.validate();
+        out.* = .{
+            .Source = resolved,
+            .Target = target,
+            .ReadOnly = ro,
+            .Type = m.get("type").?.string,
+        };
+        if (m.get("volume")) |options| {
+            if (options.object.contains("nocopy")) {
+                var opts: Map = .empty;
+                try opts.put(arena, "NoCopy", .{ .bool = true });
+                out.VolumeOptions = .{ .object = opts };
+            }
+        }
+    }
+    if (owns_export) budget.bound = true;
     return result;
 }
 

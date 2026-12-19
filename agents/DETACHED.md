@@ -264,8 +264,9 @@ The client can disconnect without cancelling an accepted command.
   A failed root capture leaves the original service running.
 
 Manual restart covers running detached services with no active exec, stats
-request, attached stream or project bind. Serial NAT sessions, paused and
-exited containers reject restart. Automatic restart policies and recovery
+request or attached stream. Pool services with live project binds retain the
+grant and reopen the selected sources. Serial project binds, synchronized
+workspaces, serial NAT sessions, paused and exited containers reject restart. Automatic restart policies and recovery
 across VM loss are outside this workflow. The `--pair` probe exercises
 signals, paused state, peer progress, graceful and immediate restarts,
 writable file retention, read-only remount and fresh private tmpfs.

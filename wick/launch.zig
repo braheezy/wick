@@ -52,7 +52,7 @@ pub const Settings = struct {
     env: []const Str,
     cwd: Str,
     layers: usize,
-    volume: ?@import("mount.zig").Named = null,
+    mounts: []const @import("mount.zig").Named = &.{},
 };
 pub const Defaults = struct {
     Healthcheck: ?health.Config = null,
@@ -87,7 +87,7 @@ pub const Builder = struct {
     limits: Limits = .{},
     io: Io,
     file: Io.File,
-    volume: ?@import("mount.zig").Named = null,
+    mounts: []const @import("mount.zig").Named = &.{},
     remaining: usize = Budget.forGuest(false).archive,
     layer_max: usize = Budget.forGuest(false).layer,
 
@@ -132,7 +132,7 @@ pub const Builder = struct {
             .argv = argv[0..count],
             .env = env,
             .layers = layers,
-            .volume = self.volume,
+            .mounts = self.mounts,
             .limits = self.limits,
             .cwd = if (cwd.len == 0) "/" else cwd,
         };

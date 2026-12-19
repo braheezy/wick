@@ -596,6 +596,7 @@ fn imageSession(
     if (trial.project) |path| {
         server.project = .{
             .path = path,
+            .root_fd = if (root.project) |project| project.nodes[0].fd else null,
             .writable = trial.project_writable,
             .replica = trial.replica,
             .persistent = trial.workspace_disk,

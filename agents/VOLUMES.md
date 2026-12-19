@@ -90,14 +90,17 @@ services before SIGTERM and the remaining disk checks.
 
 ## Scope
 
-- One active container in serve mode or two in pair mode. One named local volume per
-  container. Use trusted images while isolation work is pending.
+- A container accepts up to eight [mounts](COMPOSE.md#service-mounts).
+  The session deduplicates missing names and checks inventory capacity before
+  requesting directory creation. The guest confirms each name separately.
+  A failure cancels the container create and preserves confirmed volumes.
+  Use trusted images while isolation work is pending.
 - Names are 2–24 ASCII characters starting with an alphanumeric character.
   Subsequent characters can also include dot, underscore and hyphen.
 - Targets are absolute directory paths up to 256 bytes and 16 components.
   Symlinks are rejected. Nonempty targets require explicit `volume-nocopy`.
-  Docker image copy-up and anonymous volumes are unsupported. An explicitly
-  authorized [project bind](PROJECTS.md) can replace the volume on a run.
+  Docker image copy-up and anonymous volumes are unsupported. A [project bind](PROJECTS.md)
+  can be mounted alongside named volumes.
 - New volume roots belong to guest UID and GID 65534. Mounts disable device
   nodes, setuid and execution. Read-only mounts also reject writes.
 - Use `docker volume create`, unfiltered `ls`, `inspect` and `rm`. First use

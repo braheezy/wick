@@ -358,7 +358,7 @@ pub const Store = struct {
     }
 
     pub fn stage(self: Store, dir: Io.Dir, name: Str, cmd: []const Str) !void {
-        return self.stageMounted(dir, name, .{ .cmd = cmd }, null, .{}, "", "", 0, null);
+        return self.stageMounted(dir, name, .{ .cmd = cmd }, &.{}, .{}, "", "", 0, null);
     }
 
     pub fn stageMounted(
@@ -366,7 +366,7 @@ pub const Store = struct {
         dir: Io.Dir,
         name: Str,
         process: launch.Overrides,
-        volume: ?@import("mount.zig").Named,
+        mounts: []const @import("mount.zig").Named,
         limits: launch.Limits,
         cwd: Str,
         service_name: Str,
@@ -394,7 +394,7 @@ pub const Store = struct {
                 .diff_ids = &.{},
                 .overlay = base.overlay,
             } else null,
-            .volume = volume,
+            .mounts = mounts,
             .limits = limits,
             .cwd = cwd,
             .service_name = service_name,
@@ -769,7 +769,7 @@ test "failed base replacements preserve a verified archive" {
         tmp.dir,
         "example",
         .{ .cmd = &.{"true"} },
-        null,
+        &.{},
         .{},
         "",
         "",

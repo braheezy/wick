@@ -7,6 +7,22 @@ const protocol = @import("protocol.zig");
 
 const Lifecycle = protocol.Lifecycle;
 
+const mounts_api = @import("mount.zig");
+// Container metadata outlives request storage. Keep only the relative
+// source for binds and reconstruct the inspect path from the pinned grant.
+const StoredMount = struct {
+    source: [256]u8 = undefined,
+    source_len: u16,
+    target: [256]u8 = undefined,
+    target_len: u16,
+    read_only: bool,
+    bind: bool,
+
+    fn name(self: *const StoredMount) []const u8 {
+        return self.source[0..self.source_len];
+    }
+};
+
 const health = @import("health.zig");
 probe: health.Stored = .{},
 health_state: health.State = .{},
@@ -24,11 +40,9 @@ attach_stdout: bool = false,
 attach_stderr: bool = false,
 identity: @import("compose/wire.zig").Identity = .{},
 limits: @import("Limits.zig") = .{},
-volume: [@import("mount.zig").name_max]u8 = undefined,
-volume_len: usize = 0,
-target: [256]u8 = undefined,
-target_len: usize = 0,
-read_only: bool = false,
+mounts: [mounts_api.limit]StoredMount = undefined,
+mount_count: usize = 0,
+read_only: bool = true,
 read_only_root: bool = false,
 private_tmp: bool = false,
 project: bool = false,
@@ -47,17 +61,30 @@ logs: @import("Logs.zig") = .{},
 // Console-only transports enforce a cumulative wire budget.
 used: usize = 0,
 
-pub fn setVolume(self: *Detached, volume: @import("mount.zig").Named) void {
-    self.project = volume.source != .volume;
-    self.volume_len = if (self.project) 0 else volume.name.len;
-    self.target_len = volume.target.len;
-    if (!self.project) @memcpy(self.volume[0..self.volume_len], volume.name);
-    @memcpy(self.target[0..self.target_len], volume.target);
-    self.read_only = volume.read_only;
+pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
+    self.read_only = true;
+    self.project = false;
+    self.mount_count = entries.len;
+    for (self.mounts[0..entries.len], entries) |*entry, item| {
+        entry.bind = item.source != .volume;
+        if (entry.bind) {
+            self.project = true;
+            self.read_only = self.read_only and item.read_only;
+        }
+        const src = if (entry.bind) item.relative else item.name;
+        entry.source_len = @intCast(src.len);
+        entry.target_len = @intCast(item.target.len);
+        @memcpy(entry.source[0..src.len], src);
+        @memcpy(entry.target[0..item.target.len], item.target);
+        entry.read_only = item.read_only;
+    }
 }
 
-pub fn volumeName(self: *const Detached) []const u8 {
-    return self.volume[0..self.volume_len];
+pub fn usesVolume(self: *const Detached, name: []const u8) bool {
+    for (self.mounts[0..self.mount_count]) |*entry| {
+        if (!entry.bind and std.mem.eql(u8, entry.name(), name)) return true;
+    }
+    return false;
 }
 
 pub fn init(path: []const u8, image: []const u8) !Detached {
@@ -168,7 +195,7 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     // An extra ContainerList port object fits in 80 bytes. VIP replicas
     // still carry at most one entry each in the original 1 KiB budget.
     const extra = @import("publish.zig").per_pool * 80;
-    const bytes = try std.heap.page_allocator.alloc(u8, count * 1024 + extra);
+    const bytes = try std.heap.page_allocator.alloc(u8, count * (1024 + 64 * mounts_api.limit) + extra);
     defer std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');
@@ -189,14 +216,20 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
     var full: [65]u8 = undefined;
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var status: [32]u8 = undefined;
-    const volumes = [_]struct { Type: []const u8 = "volume", Name: []const u8 }{.{ .Name = self.volumeName() }};
+    var volumes: [mounts_api.limit]struct { Type: []const u8, Name: []const u8 } = undefined;
+    for (self.mounts[0..self.mount_count], 0..) |*item, i| {
+        volumes[i] = .{
+            .Type = if (item.bind) "bind" else "volume",
+            .Name = if (item.bind) "" else item.name(),
+        };
+    }
     const publish = @import("publish.zig");
     var ports: [publish.per_service]publish.ListPort = undefined;
     for (server.bindings.slice(), 0..) |binding, i| {
         ports[i] = .{ .PublicPort = binding.host, .PrivatePort = binding.guest };
     }
     try std.json.Stringify.value(.{
-        .Mounts = volumes[0..@as(usize, @intFromBool(self.volume_len != 0))],
+        .Mounts = volumes[0..self.mount_count],
         .Id = id,
         .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
         .Image = self.image[0..self.image_len],
@@ -237,16 +270,24 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         Destination: []const u8,
         RW: bool,
     };
-    const mounts = [_]Mount{.{
-        .Type = if (self.project) "bind" else "volume",
-        .Driver = if (self.project) "" else "local",
-        .Source = if (self.project) server.project.?.path else self.volumeName(),
-        .Name = self.volumeName(),
-        .Destination = self.target[0..self.target_len],
-        .RW = !self.read_only,
-    }};
+    var paths: [mounts_api.limit][1281]u8 = undefined;
+    var mounts: [mounts_api.limit]Mount = undefined;
+    for (self.mounts[0..self.mount_count], 0..) |*item, i| {
+        const src = if (!item.bind) item.name() else if (item.source_len == 0)
+            server.project.?.path
+        else
+            try std.fmt.bufPrint(&paths[i], "{s}/{s}", .{ server.project.?.path, item.name() });
+        mounts[i] = .{
+            .Type = if (item.bind) "bind" else "volume",
+            .Driver = if (item.bind) "" else "local",
+            .Source = src,
+            .Name = if (item.bind) "" else item.name(),
+            .Destination = item.target[0..item.target_len],
+            .RW = !item.read_only,
+        };
+    }
     try std.json.Stringify.value(.{
-        .Mounts = mounts[0..@as(usize, @intFromBool(self.target_len != 0))],
+        .Mounts = mounts[0..self.mount_count],
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{
@@ -352,8 +393,13 @@ pub fn handle(
         }
         const restart = std.mem.eql(u8, action, "/restart");
         const thaw = std.mem.eql(u8, action, "/unpause");
-        if (self.paused != thaw or (restart and ((server.pool == null and server.online) or self.attach.mode.attached() or
-            server.execution.state == .running or self.stats.fd >= 0 or server.refresh != .idle or self.project)))
+        // A live export retains its grant across in-place pool restart.
+        // Replica and writeback sessions require a fresh sync boundary.
+        const needs_sync = self.project and (server.pool == null or
+            server.project.?.replica or server.project.?.writeback);
+        if (self.paused != thaw or (restart and ((server.pool == null and server.online) or
+            self.attach.mode.attached() or server.execution.state == .running or
+            self.stats.fd >= 0 or server.refresh != .idle or needs_sync)))
         {
             try Server.respond(fd, "409 Conflict", conflict);
             return true;

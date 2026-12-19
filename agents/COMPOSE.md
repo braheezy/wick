@@ -32,7 +32,7 @@ Services require `image`, [`build`](#building-services), or both. Supported form
 [environment files and interpolation](#environment-files-and-interpolation),
 short or long dependencies, the implicit
 default network and `network_mode: none`. Wick also accepts absolute working
-directories, short TCP port mappings, local named volumes and short bind syntax.
+directories, short TCP port mappings and [short and long mounts](#service-mounts).
 Relative sources resolve against the file directory. Only a preauthorized export
 can be mounted. The configuration command never grants access. The parser treats non-null scalars as
 text. Use quoted strings for values subject to YAML type conversion. The parser
@@ -64,6 +64,58 @@ services:
 
 Both argv forms preserve `$$` for config and send a single dollar to the
 container. The shell in the example expands the variable inside the guest.
+
+## Service mounts
+
+Combine live source, a nested dependency volume and a separate config file
+with the [Compose service volumes syntax](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/05-services.md#volumes).
+For this example, authorize `src` as the project export and attach a
+[volume disk](VOLUMES.md). Create `src/node_modules` and `src/app.ini`
+on the Mac before startup.
+
+```yaml
+name: demo
+services:
+  app:
+    image: alpine
+    command: sleep 300
+    volumes:
+      - ./src:/app:ro
+      - type: volume
+        source: deps
+        target: /app/node_modules
+        volume: {nocopy: true}
+      - type: bind
+        source: ./src/app.ini
+        target: /etc/app.ini
+        read_only: true
+        bind: {create_host_path: false}
+volumes:
+  deps: {}
+```
+
+Wick accepts up to eight mounts per container, including multiple views of
+the same volume. Mount targets must be distinct absolute paths. Parents
+attach before children. Nested targets must already exist inside their
+parent. The example hides the host dependency directory and writes only
+to guest ext4 there. Without `nocopy: true`, named volume targets must be
+empty. Wick does not copy image data or create host paths.
+
+One live service can use the authorized [project](PROJECTS.md) directory
+and its existing descendants. A read-only export requires every bind to
+be read-only. Each bind keeps its own permission on a writable export.
+For a file bind, in-place edits remain visible. An editor that replaces the
+file by rename leaves the mount on the original inode. Mount the enclosing
+directory for replacement visibility, or restart the service to rebind it.
+Synchronized workspaces still require the exact export root.
+
+Run the [hardware acceptance](#hardware-acceptance) command with
+`--mounts` immediately before the kernel path for the focused test.
+The full suite includes the same test. It checks live config edits,
+nested writes, read-only aliases, unauthorized paths, restart, volume
+persistence and cleanup after a missing nested destination. A guest setup
+failure after detached start appears as exit 126. Inspect and remove the
+exited container or use `compose down`. Named volumes survive removal.
 
 ## Local TCP ports
 
@@ -406,7 +458,7 @@ python3 -B wick/compose/env_test.py "${DOCKER_HOST#unix://}"
 1. Run `zig build check` on each change. With dependencies cached this runs
    offline. The host Zig generator checks the SHA-256 of the local
    [Compose schema](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/schema/compose-spec.json)
-   and emits project, service, dependency, environment file, build and secret enums into Zig's build cache. It follows
+   and emits project, service, mount, dependency, environment file, build and secret enums into Zig's build cache. It follows
    service allOf references. New fields default to unsupported. The generator
    covers field names only. Value validation, normalization and dependency
    checks stay explicit in model.zig. The client links the parser sources from
@@ -415,7 +467,7 @@ python3 -B wick/compose/env_test.py "${DOCKER_HOST#unix://}"
    upgrade. It prints the installed version, compares complete parsed JSON,
    compares service and image lines as multisets, checks quiet output and
    requires both CLIs to reject negative cases. Add fixtures for each supported
-   syntax. Docker Compose 5.8.1 matched eleven projects
+   syntax. Docker Compose 5.8.1 matched seventeen projects
    and eighteen invalid inputs. Keep checking the same release when changing Wick
    to distinguish regressions from reference changes.
 3. Periodically run `zig build wick-compose-drift` with network access. It
@@ -701,7 +753,7 @@ Short dependencies imply startup order only.
 
 The [pool](DETACHED.md#configurable-service-pool) supports 1 to 1000 slots,
 up to 128 distinct image bases,
-one private network, [local TCP ports](#local-tcp-ports), one export and one mount per service. A different project cannot
+one private network, [local TCP ports](#local-tcp-ports), one export and up to eight mounts per service. A different project cannot
 join an occupied private network. Service names must be DNS labels, container
 names at most 64 bytes and resolved volume names at most 24 bytes. Only the selected local tag is compared. Remote tag
 updates require a separate pull. Pool transfers run on a separate worker. Concurrent image
@@ -736,8 +788,8 @@ A second VM found no live containers, used the cached image, served the
 original data over HTTP and shut down cleanly. The fixture pulls the current
 Alpine tag on the first boot and reports its digest for subsequent comparisons.
 
-The pool regression runs three successive boots using `pair`, `slots=2` and
-`slots=1`. The single-slot boot rejects the two-service project before creating
+The pool regression boots `pair`, `slots=2`, `slots=1` and a dedicated
+`slots=3` writable project for the mount checks. The single-slot boot rejects the two-service project before creating
 anything. A single service can read the persisted data, fill the available
 capacity and start again with a fresh ID after removal. Docker cannot inspect
 the retired ID.

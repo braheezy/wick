@@ -21,13 +21,17 @@ fn safe(name: Str) !void {
 
 // Never traverse a link from a previous entry, even within the private root.
 fn parent(io: Io, root: Io.Dir, path: Str) !Io.Dir {
+    return walkParent(io, root, path, true);
+}
+
+fn walkParent(io: Io, root: Io.Dir, path: Str, create: bool) !Io.Dir {
     var dir = try root.openDir(io, ".", .{});
     errdefer dir.close(io);
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (parts.peek() == null) break;
         const next = dir.openDir(io, part, .{ .follow_symlinks = false }) catch |err| blk: {
-            if (err != error.FileNotFound) return err;
+            if (!create or err != error.FileNotFound) return err;
             try dir.createDir(io, part, .default_dir);
             break :blk try dir.openDir(io, part, .{ .follow_symlinks = false });
         };
@@ -548,10 +552,12 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     }
     if (settings.layers > 32) return error.TooManyLayers;
     const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup != null, saved != null);
-    const tree = if (settings.volume) |volume|
-        try @import("volume_guest.zig").prepare(io, volume)
-    else
-        null;
+    // Pin every source before entering the image. Keep descriptors owned
+    // here through partial setup, then release them before execve.
+    const volumes = @import("volume_guest.zig");
+    var mount_trees = volumes.Trees{};
+    defer mount_trees.close();
+    try mount_trees.prepareAll(io, settings.mounts);
     if (saved != null and saved.?.root_fd >= 0) {
         try restoreRoot(saved.?.root_fd, settings.read_only_root);
     } else try mountRoot(io, settings, file, &offset);
@@ -586,13 +592,17 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
             settings.env = try secretEnvironment(a, &secret_env, settings.env, grants);
         }
     }
-    if (tree) |fd| {
-        const volume = settings.volume.?;
-        const path = volume.target[1..];
-        const dir = try parent(io, root, path);
+    for (mount_trees.list.slice(), 0..) |volume, i| {
+        // Never create mountpoints in a host export or persistent volume.
+        const nested = for (mount_trees.list.slice()[0..i]) |outer| {
+            const suffix = std.mem.cutPrefix(u8, volume.target, outer.target) orelse continue;
+            if (std.mem.startsWith(u8, suffix, "/")) break true;
+        } else false;
+        const dir = try walkParent(io, root, volume.target[1..], !nested);
         defer dir.close(io);
-        try @import("volume_guest.zig").attach(io, fd, dir, volume);
+        try volumes.attach(io, mount_trees.fds[i], dir, volume, !nested);
     }
+    mount_trees.close();
     if (settings.private_tmp) {
         // Linux 6.12.121 Documentation/filesystems/tmpfs.rst. Reject an
         // image symlink before mounting in the still-private namespace.
@@ -673,7 +683,7 @@ pub fn execExisting(
         .{ .ignore_unknown_fields = true },
     );
     try config.validate();
-    if (settings.volume) |volume| {
+    for (settings.mounts) |volume| {
         if (volume.source == .disk) try @import("disk_guest.zig").refresh(io);
         if (volume.source == .replica) try @import("replica_guest.zig").refresh(io);
     }
@@ -767,7 +777,7 @@ fn installSecrets(io: Io, root: Io.Dir, grants: []const runtime.Entry, settings:
     for (grants) |entry| {
         if (!entry.env) break;
     } else return;
-    if (settings.volume) |v| if (runtime.conflicts(v.target)) return error.SecretMountConflict;
+    for (settings.mounts) |v| if (runtime.conflicts(v.target)) return error.SecretMountConflict;
     const mountpoint = try parent(io, root, "run/secrets/.");
     mountpoint.close(io);
     const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;

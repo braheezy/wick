@@ -41,9 +41,16 @@ docker run --rm --mount "type=bind,source=$PWD,target=/workspace,readonly" \
 
 ## Boundaries
 
-- Wick accepts one exact absolute source per session. Choose a bind or a
-  [named volume](VOLUMES.md) per container. The launch record carries a
-  project selector and guest target. The host path appears in Docker inspect.
+- Wick pins one export per session. A service can [combine mounts](COMPOSE.md#service-mounts)
+  of that directory, existing subdirectories, regular files and named volumes.
+  The host checks descendants relative to the pinned descriptor with
+  `O_NOFOLLOW_ANY` and `O_RESOLVE_BENEATH`. The guest opens each component
+  without following links. Launch records carry only relative selectors and
+  guest targets. Docker inspect reconstructs the host paths.
+- A writable host grant is active only when the service requests a writable
+  bind. The guest applies read-only flags to each detached mount before
+  attaching it. A read-only alias protects that path. Another writable
+  view of the same files can still change their contents.
 - The host pins separate roots for staging and project files. Each has
   4,096 node slots, 128 cached descriptors and eight directory streams.
   The worker checks the active grant on each mutation. The guest clones

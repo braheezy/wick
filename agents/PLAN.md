@@ -43,7 +43,7 @@ projects from running unchanged.
 | Order | Local workflow | Acceptance criteria |
 | --- | --- | --- |
 | 1 | Publish multiple ports | [Implemented](COMPOSE.md#local-tcp-ports). Verified five TCP mappings on three BusyBox services, host conflicts, listener rollback, independent restart, replacement and teardown. |
-| 2 | Mount source and dependencies together | Combine a project bind, a nested dependency volume and a config file. Support long mount syntax and per-mount read-only settings. Verify live edits, path authorization, volume persistence and cleanup after partial failure. |
+| 2 | Mount source and dependencies together | [Implemented](COMPOSE.md#service-mounts). Verified a project bind, a nested dependency volume, a config file, a writable subdirectory and two cache views. Tested live edits, restart, denied paths and partial setup cleanup. |
 | 3 | Select local services | Support profiles, explicit service targets and dependency selection including `--no-deps`. Skip inactive builds, pulls and secret reads. Preserve unrelated containers. |
 | 4 | Inspect and run commands | Cover `compose ps`, `logs -f`, `exec` and one-off `run --rm` for development and test commands. Verify output, exit status, interruption and cleanup. |
 | 5 | Load project overrides | Support multiple `-f` files and conventional local overrides. Check merge precedence, interpolation per file, relative paths and stable plans after equivalent edits. |

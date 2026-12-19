@@ -175,11 +175,17 @@ pub const Named = struct {
     read_only: bool = false,
     no_copy: bool = false,
     source: Source = .volume,
+    relative: []const u8 = "",
+    file: bool = false,
 
     pub fn validate(self: Named) !void {
         if (self.source != .volume and !std.mem.eql(u8, self.name, "project"))
             return error.InvalidProject;
         if ((self.source == .replica or self.source == .disk) and !self.read_only) return error.ReadOnlyProject;
+        if (self.relative.len != 0) {
+            if (self.source != .live) return error.NoExport;
+            try validateRelative(self.relative);
+        } else if (self.file) return error.InvalidProject;
         if (!validName(self.name)) return error.InvalidVolumeName;
         if (self.target.len < 2 or self.target.len > 256 or self.target[0] != '/')
             return error.InvalidVolumeTarget;
@@ -198,12 +204,102 @@ pub const Named = struct {
 pub const Project = struct {
     path: []const u8,
     writable: bool,
+    root_fd: ?i32 = null,
     writeback: bool = false,
     replica: bool = false,
     persistent: bool = false,
     access: *std.atomic.Value(u8),
     lease: ?*std.atomic.Value(u64) = null,
 };
+
+pub const limit = 8;
+
+fn validateRelative(path: []const u8) !void {
+    if (path.len == 0 or path.len > 256) return error.NoExport;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    var depth: usize = 0;
+    while (parts.next()) |part| {
+        if (depth == 16 or part.len == 0 or std.mem.eql(u8, part, ".") or
+            std.mem.eql(u8, part, "..")) return error.NoExport;
+        for (part) |ch| if (ch < 32 or ch == ':') return error.NoExport;
+        depth += 1;
+    }
+}
+
+pub fn relativeSource(root: []const u8, source: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, source, root)) return "";
+    const tail = std.mem.cutPrefix(u8, source, root) orelse return error.NoExport;
+    const relative = std.mem.cutPrefix(u8, tail, "/") orelse return error.NoExport;
+    try validateRelative(relative);
+    return relative;
+}
+
+// macOS SDK sys/fcntl.h. Inspect through the pinned export, never an
+// absolute path supplied by a client. The guest repeats no-follow traversal.
+pub fn isFile(root: i32, relative: []const u8) !bool {
+    try validateRelative(relative);
+    const c = std.c;
+    var buf: [257]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{relative}, 0);
+    const fd = c.openat(root, path.ptr, @bitCast(@import("Workspace.zig").confined));
+    if (fd < 0) return error.NoExport;
+    defer if (c.close(fd) != 0) std.process.exit(125);
+    var stat: c.Stat = undefined;
+    if (c.fstat(fd, &stat) != 0) return error.NoExport;
+    if (c.S.ISDIR(stat.mode)) return false;
+    if (!c.S.ISREG(stat.mode) or stat.nlink != 1) return error.NoExport;
+    return true;
+}
+
+pub const List = struct {
+    entries: [limit]Named = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const List) []const Named {
+        return self.entries[0..self.len];
+    }
+
+    // A parent always has a shorter absolute path. Preserve input order
+    // for equal lengths and reject two mounts at the same destination.
+    pub fn insert(self: *List, entry: Named) !void {
+        if (self.len == limit) return error.TooManyMounts;
+        try entry.validate();
+        var at = self.len;
+        for (self.slice(), 0..) |other, i| {
+            if (std.mem.eql(u8, other.target, entry.target)) return error.ConflictingMounts;
+            if (other.target.len > entry.target.len) at = @min(at, i);
+        }
+        std.mem.copyBackwards(Named, self.entries[at + 1 .. self.len + 1], self.entries[at..self.len]);
+        self.entries[at] = entry;
+        self.len += 1;
+    }
+};
+
+pub fn imageMounts(host: HostConfig, project: ?Project, volumes: bool) !List {
+    var result = List{};
+    const binds: []const []const u8 = host.Binds orelse &.{};
+    const items: []const Mount = host.Mounts orelse &.{};
+    if (binds.len + items.len > limit) return error.TooManyMounts;
+    if (host.Tmpfs != null or (host.VolumesFrom != null and host.VolumesFrom.?.len != 0)) return error.UnsupportedMount;
+    var single = host;
+    single.Mounts = null;
+    for (binds, 0..) |_, i| {
+        single.Binds = binds[i..][0..1];
+        try result.insert((try imageMount(single, project, volumes)).?);
+    }
+    single.Binds = null;
+    for (items, 0..) |_, i| {
+        single.Mounts = items[i..][0..1];
+        try result.insert((try imageMount(single, project, volumes)).?);
+    }
+    var workspace = false;
+    for (result.slice()) |m| {
+        if (m.source == .volume or m.source == .live) continue;
+        if (workspace) return error.ConflictingMounts;
+        workspace = true;
+    }
+    return result;
+}
 
 pub fn named(host: HostConfig) !?Named {
     return imageMount(host, null, true);
@@ -258,7 +354,11 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
     if (result.source == .live) {
         if (!std.fs.path.isAbsolute(result.name)) return error.UnsupportedMount;
         const allowed = project orelse return error.UnsupportedMount;
-        if (!std.mem.eql(u8, allowed.path, result.name)) return error.NoExport;
+        result.relative = try relativeSource(allowed.path, result.name);
+        if (result.relative.len != 0) {
+            if (allowed.replica or allowed.writeback) return error.NoExport;
+            result.file = try isFile(allowed.root_fd orelse return error.NoExport, result.relative);
+        }
         if (!result.read_only and !allowed.writable) return error.ReadOnlyProject;
         // Host paths stay out of the guest launch record.
         if (allowed.persistent and (!volumes or !allowed.replica)) return error.UnsupportedMount;
@@ -371,5 +471,34 @@ test "project and volume targets cannot shadow the process mount" {
     for ([_][]const u8{ "/proc", "/proc/self", "/proc/self/fd" }) |target| {
         const mount = Named{ .name = "data", .target = target };
         try std.testing.expectError(error.InvalidVolumeTarget, mount.validate());
+    }
+}
+
+test "image mount set orders parents, supports aliases and rejects duplicate targets" {
+    const t = std.testing;
+    var access = std.atomic.Value(u8).init(0);
+    const project = Project{ .path = "/work", .writable = false, .access = &access };
+    var host = HostConfig{
+        .NetworkMode = "none",
+        .Binds = &.{ "cache:/app/node_modules", "/work:/app:ro" },
+        .Mounts = &.{.{ .Type = "volume", .Source = "cache", .Target = "/mirror", .ReadOnly = true }},
+    };
+    const selected = try imageMounts(host, project, true);
+    try t.expectEqual(3, selected.len);
+    try t.expectEqualStrings("/app", selected.entries[0].target);
+    try t.expect(selected.entries[0].read_only);
+    try t.expect(selected.entries[1].read_only and !selected.entries[2].read_only);
+    host.Binds = &.{"/work:/mirror:ro"};
+    try t.expectError(error.ConflictingMounts, imageMounts(host, project, true));
+    const many: [limit + 1][]const u8 = @splat("cache:/tmp");
+    host.Binds = &many;
+    try t.expectError(error.TooManyMounts, imageMounts(host, project, true));
+}
+
+test "bind descendants require a complete prefix and normal relative components" {
+    const t = std.testing;
+    try t.expectEqualStrings("dir/config", try relativeSource("/work", "/work/dir/config"));
+    for ([_][]const u8{ "/work2/x", "/work/", "/work/.", "/work/../etc", "/work/a//b", "/work/a/..", "/work/\x00" }) |bad| {
+        try t.expectError(error.NoExport, relativeSource("/work", bad));
     }
 }

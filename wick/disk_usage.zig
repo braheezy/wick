@@ -207,7 +207,7 @@ pub fn handle(server: *Server, store: image.Store, fd: i32, path: Str) !void {
     for (volumes.names[0..volumes.count], 0..) |*volume, i| {
         var links: usize = 0;
         for (records) |record| {
-            if (record.state != .empty and std.mem.eql(u8, record.detached.volumeName(), volume.slice())) links += 1;
+            if (record.state != .empty and record.detached.usesVolume(volume.slice())) links += 1;
         }
         if (links > 0) active += 1;
         if (!verbose) continue;

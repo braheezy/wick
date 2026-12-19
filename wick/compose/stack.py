@@ -52,6 +52,94 @@ def attached_runs(env, invoke, streaming):
     print("Verified four overlapping attached runs, stream isolation, exit codes and output bounds")
 
 
+def multi_mount(root, config, compose, invoke, inspect):
+    src = root / "src"
+    deps = src / "node_modules"
+    deps.mkdir()
+    (deps / "hidden").write_text("host")
+    (src / "output").mkdir()
+    (src / "app.ini").write_text("initial")
+    (src / "link").symlink_to(root / "compose.yaml")
+    mounts = [
+        dict(type="volume", source="deps", target="/app/node_modules", volume=dict(nocopy=True)),
+        dict(type="bind", source="./src/app.ini", target="/etc/app.ini", read_only=True),
+        dict(type="bind", source="./src", target="/app", read_only=True,
+             bind=dict(create_host_path=False)),
+        "./src/output:/out",
+        "cache:/cache",
+        "cache:/mirror:ro",
+    ]
+    app = dict(image="alpine", command="sleep 300", volumes=mounts)
+    project = dict(name="trial", services=dict(app=app), volumes=dict(deps={}, cache={}))
+    container = "trial-app-1"
+
+    def save():
+        config.write_text(json.dumps(project))
+
+    def run(cmd, fail=False):
+        return invoke("docker", "exec", container, "sh", "-ec", cmd, fail=fail)
+
+    def start():
+        save()
+        compose("up", "-d")
+        assert run("echo ready") == "ready\n"
+
+    start()
+    row = inspect("app")
+    actual = {m["Destination"]: m for m in row["Mounts"]}
+    assert set(actual) == {"/app", "/app/node_modules", "/out", "/etc/app.ini", "/cache", "/mirror"}
+    assert actual["/etc/app.ini"]["Source"] == str(src / "app.ini")
+    assert not actual["/app"]["RW"] and actual["/app/node_modules"]["RW"]
+    assert actual["/mirror"]["Name"] == "trial_cache" and not actual["/mirror"]["RW"]
+    assert compose("up", "-d") == "keep app\n"
+    assert run("cat /etc/app.ini") == "initial"
+    (src / "app.ini").write_text("edited")
+    assert run("cat /etc/app.ini") == "edited"
+    run("test ! -e /app/node_modules/hidden; echo saved >/app/node_modules/package")
+    run("echo cache >/cache/test; echo output >/out/result")
+    assert run("cat /mirror/test") == "cache\n"
+    assert (src / "output/result").read_text() == "output\n"
+    assert not (deps / "package").exists()
+    for path in ("/mirror/test", "/etc/app.ini", "/app/output/result"):
+        run("echo denied >" + path, fail=True)
+    for source in ("./src/link", "./src/missing", "./src2/app.ini"):
+        mounts[1]["source"] = source
+        save()
+        compose("up", "-d", fail=True)
+        assert inspect("app")["Id"] == row["Id"]
+    mounts[1]["source"] = "./src/app.ini"
+    save()
+    invoke("docker", "restart", "-t", "0", container)
+    assert run("cat /app/node_modules/package /mirror/test") == "saved\ncache\n"
+    invoke("docker", "stop", "-t", "0", container)
+    for volume in ("trial_cache", "trial_deps"):
+        invoke("docker", "volume", "rm", volume, fail=True)
+    compose("down", "-t", "0")
+    # Fail guest setup after some of the mounts are already attached.
+    # A missing nested destination must never create a host directory.
+    mounts[0]["target"] = "/app/missing"
+    save()
+    compose("up", "-d")
+    assert invoke("docker", "wait", container).strip() == "126"
+    assert not (src / "missing").exists()
+    compose("down", "-t", "0")
+    mounts[0]["target"] = "/app/node_modules"
+    start()
+    assert run("cat /app/node_modules/package /mirror/test") == "saved\ncache\n"
+    compose("down", "-t", "0")
+    for volume in ("trial_cache", "trial_deps"):
+        invoke("docker", "volume", "rm", volume)
+    # Stock Engine clients must pass the pinned-export checks independently.
+    for source in (src / "link", src / "missing", root / "compose.yaml"):
+        invoke("docker", "create", "-v", f"{source}:/etc/config:ro", "alpine", "true", fail=True)
+    invoke("docker", "run", "--rm", "-v", f"{src}:/app:ro", "--mount", "type=volume,source=cli_cache,target=/app/node_modules,volume-nocopy",
+           "--mount", f"type=bind,source={src / 'app.ini'},target=/etc/app.ini,readonly",
+           "alpine", "sh", "-ec", "test -f /etc/app.ini; touch /app/node_modules/cli")
+    assert not (deps / "cli").exists()
+    invoke("docker", "volume", "rm", "cli_cache")
+    print("Verified nested mounts, file edits, permissions, restart, partial setup and cleanup")
+
+
 def exercise(wick, root, host, mode, stage):
     env = dict(PATH=os.environ["PATH"], HOME=str(root), DOCKER_HOST=host,
                DOCKER_CONFIG=str(root / "config"))
@@ -81,9 +169,16 @@ def exercise(wick, root, host, mode, stage):
             finally:
                 conn.close()
             time.sleep(0.05)
+        print(invoke("docker", "ps", "-a"), flush=True)
+        for svc in ("db", "web"):
+            subprocess.run(["docker", "logs", f"trial-{svc}-1"], env=env)
         raise RuntimeError("private backend did not respond")
 
     config = root / "compose.yaml"
+    if mode == "slots=3":
+        if not (root / "store/ref-alpine@latest").exists():
+            invoke("docker", "pull", "alpine")
+        return multi_mount(root, config, compose, invoke, inspect)
     if mode == "slots=12":
         # Reuse verified layer bytes. JSON whitespace gives each local image
         # a distinct manifest digest without fetching unrelated registries.
@@ -226,7 +321,7 @@ def exercise(wick, root, host, mode, stage):
                  "cat /data/value; } | nc -l -p 8080 >/dev/null; done")
         web = dict(image="alpine", working_dir="/src", volumes=["./src:/src:ro"],
                    ports=[f"127.0.0.1:{port}:8080"], depends_on=["db"],
-                   command=["sh", "-ec", "while :; do nc -l -p 8080 -e nc db 8080; done"])
+                   command=["sh", "-ec", "while :; do nc -l -p 8080 -e nc db 8080 || continue; done"])
         db = dict(image="alpine", volumes=["data:/data"], entrypoint=["sh", "-ec"],
                   environment={"VALUE": "kept"}, command=["printenv VALUE >/data/value; " + serve])
         project = dict(name="trial", services=dict(web=web, db=db), volumes=dict(data={}))
@@ -237,7 +332,7 @@ def exercise(wick, root, host, mode, stage):
         assert not invoke("docker", "ps", "-aq")
         compose("up", "-d", fail=True)
         assert not invoke("docker", "ps", "-aq"), "partial startup leaked containers"
-    assert compose("up", "-d") == expected
+    assert compose("up", "-d") == "pull db\n" + expected
     fetch()
     before = {s: inspect(s) for s in ("web", "db")}
     assert before["web"]["Config"]["Labels"]["com.docker.compose.service"] == "web"
@@ -281,7 +376,8 @@ def exercise(wick, root, host, mode, stage):
 
 def main(probe, wick, staging, *args):
     scale = args[0] == "--scale"
-    kernel, seed = args[1:] if scale else args
+    mounts_only = args[0] == "--mounts"
+    kernel, seed = args[1:] if scale or mounts_only else args
     if not __debug__:
         raise RuntimeError("stack checks require Python assertions")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
@@ -290,7 +386,7 @@ def main(probe, wick, staging, *args):
         (root / "store").mkdir()
         disk = root / "disposable.ext4"
         shutil.copyfile(seed, disk)
-        modes = ["pair", "slots=2", "slots=1"]
+        modes = ["slots=3"] if mounts_only else ["pair", "slots=2", "slots=1", "slots=3"]
         if scale:
             modes.extend(f"slots={n}" for n in (12, 4, 8, 16, 32))
         for mode in modes:
@@ -300,8 +396,9 @@ def main(probe, wick, staging, *args):
 
 
 def boot(command, root, disk, wick, mode):
+    grant = "project-rw" if mode == "slots=3" else "project-ro"
     args = [*command, mode, f"volumes={disk}",
-            f"project-ro={root / 'src'}", f"store={root / 'store'}"]
+            f"{grant}={root / 'src'}", f"store={root / 'store'}"]
     log = root / "vm.log"
     with log.open("w") as output, subprocess.Popen(
         args, stdout=output, stderr=subprocess.STDOUT

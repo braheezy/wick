@@ -35,6 +35,10 @@ pub fn main(init: std.process.Init) !void {
     try properties(out, defs.get("healthcheck").?.object);
     try out.writeAll("};\npub const Deployment = enum {\n");
     try properties(out, defs.get("deployment").?.object);
+    const container = defs.get("container_spec").?.object.get("properties").?.object;
+    const volumes = container.get("volumes").?.object.get("items").?.object;
+    try out.writeAll("};\npub const ServiceMount = enum {\n");
+    try properties(out, volumes.get("oneOf").?.array.items[1].object);
     const workload = defs.get("workload_spec").?.object;
     try out.writeAll("};\npub const Dependency = enum {\n");
     const depends = workload.get("properties").?.object.get("depends_on").?.object;

@@ -1,5 +1,5 @@
 // compose-spec 2109aa20513b6aa60c40c994b7b1496911734187, 05-services.md
-// ports and volumes short syntax, 07-volumes.md implicit local names.
+// ports and volumes short and long syntax, 07-volumes.md implicit local names.
 const std = @import("std");
 const Value = std.json.Value;
 const Map = std.json.ObjectMap;
@@ -20,19 +20,17 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
     for (project.get("services").?.object.values()) |*service| {
         const v = service.object.getPtr("volumes") orelse continue;
         if (v.* != .array or v.array.items.len == 0) return error.ExpectedMountList;
-        for (v.array.items) |*item| {
-            if (item.* != .string) return error.ExpectedShortMount;
-            var parts = std.mem.splitScalar(u8, item.string, ':');
-            const source = parts.first();
-            const target = parts.next() orelse return error.AnonymousVolume;
-            const mode = parts.next() orelse "rw";
-            const ro = eq(u8, mode, "ro");
-            if ((!ro and !eq(u8, mode, "rw")) or parts.next() != null) {
-                return error.UnsupportedMountMode;
+        if (v.array.items.len > @import("../mount.zig").limit) return error.TooManyMounts;
+        for (v.array.items, 0..) |*item, index| {
+            const spec = try Mount.parse(arena, item.*);
+            const source = spec.source;
+            const target = spec.target;
+            for (v.array.items[0..index]) |prior| {
+                if (eq(u8, prior.object.get("target").?.string, target)) return error.ConflictingMounts;
             }
             if (!std.fs.path.isAbsolute(target)) return error.InvalidVolumeTarget;
             if (source.len == 0) return error.InvalidVolumeSource;
-            const bind = source[0] == '/' or source[0] == '.';
+            const bind = spec.bind;
             const kind: Str = if (bind) "bind" else "volume";
             const path = if (bind)
                 try std.fs.path.resolveAlloc(arena, &.{ directory, source })
@@ -49,8 +47,8 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
             try map.put(arena, "type", .{ .string = kind });
             try map.put(arena, "source", .{ .string = path });
             try map.put(arena, "target", .{ .string = target });
-            if (ro) try map.put(arena, "read_only", .{ .bool = true });
-            try map.put(arena, kind, .{ .object = .empty });
+            if (spec.ro) try map.put(arena, "read_only", .{ .bool = true });
+            if (spec.options) |options| try map.put(arena, kind, .{ .object = options });
             item.* = .{ .object = map };
         }
     }
@@ -60,6 +58,80 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
         _ = project.orderedRemove("volumes");
     }
 }
+
+const Mount = struct {
+    source: Str,
+    target: Str,
+    ro: bool,
+    bind: bool,
+    options: ?Map,
+
+    fn flag(v: Value) !bool {
+        if (v != .string) return error.InvalidMountFlag;
+        if (std.ascii.eqlIgnoreCase(v.string, "true")) return true;
+        if (std.ascii.eqlIgnoreCase(v.string, "false")) return false;
+        return error.InvalidMountFlag;
+    }
+
+    fn parse(arena: Allocator, value: Value) !Mount {
+        if (value == .string) return short(value.string);
+        if (value != .object) return error.ExpectedMount;
+        const input = value.object;
+        const Field = @import("compose_fields").ServiceMount;
+        for (input.keys()) |key| {
+            switch (std.meta.stringToEnum(Field, key) orelse return error.UnknownMountField) {
+                .type, .source, .target, .read_only, .bind, .volume => {},
+                else => return error.UnsupportedMount,
+            }
+        }
+        const kind = try text(input, "type");
+        const bind = eq(u8, kind, "bind");
+        if (!bind and !eq(u8, kind, "volume")) return error.UnsupportedMount;
+        if (input.contains(if (bind) "volume" else "bind")) return error.UnsupportedMount;
+        var options: ?Map = null;
+        if (input.get(kind)) |nested| {
+            if (nested != .object) return error.UnsupportedMount;
+            var fields: Map = .empty;
+            const expected = if (bind) "create_host_path" else "nocopy";
+            for (nested.object.keys(), nested.object.values()) |key, v| {
+                if (!eq(u8, key, expected)) return error.UnsupportedMount;
+                const yes = try flag(v);
+                if (bind and yes) return error.HostCreationUnsupported;
+                if (bind or yes) try fields.put(arena, key, .{ .bool = yes });
+            }
+            options = fields;
+        }
+        return .{
+            .source = try text(input, "source"),
+            .target = try text(input, "target"),
+            .ro = if (input.get("read_only")) |v| try flag(v) else false,
+            .bind = bind,
+            .options = options,
+        };
+    }
+
+    fn text(input: Map, key: Str) !Str {
+        const v = input.get(key) orelse return error.MissingMountField;
+        if (v != .string) return error.ExpectedString;
+        return v.string;
+    }
+
+    fn short(raw: Str) !Mount {
+        var parts = std.mem.splitScalar(u8, raw, ':');
+        const source = parts.first();
+        const target = parts.next() orelse return error.AnonymousVolume;
+        const mode = parts.next() orelse "rw";
+        const ro = eq(u8, mode, "ro");
+        if ((!ro and !eq(u8, mode, "rw")) or parts.next() != null) return error.UnsupportedMountMode;
+        return .{
+            .source = source,
+            .target = target,
+            .ro = ro,
+            .bind = std.mem.startsWith(u8, source, "/") or std.mem.startsWith(u8, source, "."),
+            .options = .empty,
+        };
+    }
+};
 
 fn validName(key: Str) bool {
     for (key) |byte| {

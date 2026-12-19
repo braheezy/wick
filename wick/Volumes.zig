@@ -43,6 +43,8 @@ slot_index: u16 = 0,
 op: enum { idle, scan, create, mount, remove, initialize, snapshot, apply } = .idle,
 fd: i32 = -1,
 pending: Name = .{},
+remaining: [mounts.limit]Name = undefined,
+left: usize = 0,
 
 fn index(self: *const Volumes, name: []const u8) ?usize {
     for (self.names[0..self.count], 0..) |*item, i| {
@@ -65,6 +67,27 @@ pub fn begin(self: *Volumes) void {
 
 // The server has already verified and staged the image. A missing volume
 // holds the create response until PID 1 confirms the directory exists.
+// Preflight the entire set before scheduling any directory creation.
+// Each positive guest reply advances one name. Confirmed volume data
+// survives a later failure, as it does after container removal.
+pub fn mountAll(self: *Volumes, fd: i32, entries: []const mounts.Named) !bool {
+    if (entries.len > mounts.limit) return error.TooManyMounts;
+    var count: usize = 0;
+    for (entries) |item| {
+        if (item.source != .volume or self.index(item.name) != null) continue;
+        for (self.remaining[0..count]) |*other| {
+            if (std.mem.eql(u8, other.slice(), item.name)) break;
+        } else {
+            self.remaining[count] = try Name.init(item.name);
+            count += 1;
+        }
+    }
+    if (self.count + count > self.names.len) return error.VolumeLimit;
+    if (count == 0) return false;
+    self.left = count - 1;
+    return self.mount(fd, self.remaining[self.left].slice());
+}
+
 pub fn mount(self: *Volumes, fd: i32, name: []const u8) !bool {
     if (self.index(name) != null) return false;
     if (self.count == self.names.len) return error.VolumeLimit;
@@ -130,10 +153,10 @@ pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, pat
         if (get) return show(fd, name, "200 OK");
         if (!std.mem.eql(u8, req.method, "DELETE")) return error.BadMethod;
         if (server.state == .running or (server.state != .empty and
-            std.mem.eql(u8, server.detached.volumeName(), name))) return busy(fd);
+            server.detached.usesVolume(name))) return busy(fd);
         if (server.pool) |pool| for (pool.extra) |*peer| {
             if (peer.state == .running or (peer.state != .empty and
-                std.mem.eql(u8, peer.detached.volumeName(), name))) return busy(fd);
+                peer.detached.usesVolume(name))) return busy(fd);
         };
         self.pending = try Name.init(name);
         self.op = .remove;
@@ -217,7 +240,14 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         self.op = .idle;
         return;
     }
+    if (self.op == .mount and self.left > 0 and std.mem.eql(u8, data, "+")) {
+        try self.add(self.pending);
+        self.left -= 1;
+        self.pending = self.remaining[self.left];
+        return;
+    }
     defer {
+        self.left = 0;
         Server.close(self.fd);
         self.fd = -1;
         self.slot_index = 0;

@@ -134,8 +134,35 @@ pub fn run(
             errdefer std.debug.print("services.{s}.secrets: ", .{step.service});
             try resolveSecrets(arena, &step.request.?, options.environ);
         }
-        if (options.command == .up) try checkPorts(snapshot, steps);
+        if (options.command == .up) {
+            try checkSources(arena, snapshot, steps);
+            try checkPorts(snapshot, steps);
+        }
         try apply(steps, &engine, limit);
+    }
+}
+
+// Detect missing descendants before replacement. The engine repeats
+// the check against its pinned directory, independently of client input.
+fn checkSources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []const plan.Step) !void {
+    const root = snapshot.export_path orelse return;
+    const sdk = @import("c");
+    const mounts = @import("../mount.zig");
+    var fd: i32 = -1;
+    defer if (fd >= 0 and sdk.close(fd) != 0) std.process.exit(125);
+    for (steps) |step| {
+        if (step.action != .create) continue;
+        for (step.request.?.mounts_list) |item| {
+            if (!std.mem.eql(u8, item.Type, "bind")) continue;
+            const relative = try mounts.relativeSource(root, item.Source);
+            if (relative.len == 0) continue;
+            if (fd < 0) {
+                const path = try arena.dupeSentinel(u8, root, 0);
+                fd = sdk.open(path.ptr, sdk.O_DIRECTORY | sdk.O_CLOEXEC | sdk.O_NOFOLLOW);
+                if (fd < 0) return error.NoExport;
+            }
+            _ = try mounts.isFile(fd, relative);
+        }
     }
 }
 

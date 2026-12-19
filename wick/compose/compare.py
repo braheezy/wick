@@ -9,6 +9,25 @@ import sys
 import tempfile
 
 CASES = {
+    "nested-mounts": """name: demo
+services:
+  web:
+    image: alpine
+    volumes:
+      - type: volume
+        source: deps
+        target: /app/node_modules
+        volume: {nocopy: true}
+      - type: bind
+        source: ./src
+        target: /app
+        read_only: true
+        bind: {create_host_path: false}
+      - {type: bind, source: ./src/app.ini, target: /etc/app.ini, read_only: true}
+      - {type: volume, source: cache, target: /cache}
+      - cache:/mirror:ro
+volumes: {deps: {}, cache: {}}
+""",
     "multiple-ports": """name: demo
 services:
   web:
