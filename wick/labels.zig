@@ -11,11 +11,15 @@ const count_max = 128;
 const storage = std.heap.smp_allocator;
 
 pub fn validate(map: Map) !void {
+    return validateMap(map, false);
+}
+
+fn validateMap(map: Map, external: bool) !void {
     if (map.count() > count_max) return error.TooManyLabels;
     for (map.keys(), map.values()) |key, value| {
         if (key.len == 0 or std.mem.findAny(u8, key, "=\x00\r\n") != null)
             return error.InvalidLabelKey;
-        if (std.mem.startsWith(u8, key, "com.docker.compose.")) return error.ReservedLabel;
+        if (!external and std.mem.startsWith(u8, key, "com.docker.compose.")) return error.ReservedLabel;
         if (value != .string or std.mem.findScalar(u8, value.string, 0) != null)
             return error.InvalidLabelValue;
     }
@@ -25,16 +29,109 @@ pub fn validate(map: Map) !void {
     std.json.Stringify.value(labels, .{}, &out) catch return error.LabelsTooLarge;
 }
 
+// Docker Compose 5.8.1 service labels. Check the complete service identity
+// against the requested name, but never populate WickCompose from labels.
+fn validateExternal(map: Map, name: Str) !void {
+    const prefix = "com.docker.compose.";
+    const project = map.get(prefix ++ "project") orelse return error.ReservedLabel;
+    const service = map.get(prefix ++ "service") orelse return error.ReservedLabel;
+    const number = map.get(prefix ++ "container-number") orelse return error.ReservedLabel;
+    const oneoff = map.get(prefix ++ "oneoff") orelse return error.ReservedLabel;
+    if (!std.mem.eql(u8, oneoff.string, "False")) return error.ReservedLabel;
+    if (number.string.len == 0 or number.string[0] == '0') return error.InvalidReplicaNumber;
+    for (number.string) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidReplicaNumber;
+    const owner = wire.Owner{
+        .project = project.string,
+        .service = service.string,
+        .number = try std.fmt.parseInt(u16, number.string, 10),
+        .hash = map.get(prefix ++ "config-hash").?.string,
+    };
+    var buffer: [64]u8 = undefined;
+    if (!std.mem.eql(u8, try owner.name(&buffer), name)) return error.ReservedLabel;
+}
+
+// Engine v1.52 ContainerList, NetworkList and VolumeList. Docker Compose
+// 5.8.1 sends label predicates as a set. Docker CLI also uses arrays.
+pub const Query = struct {
+    all: bool = false,
+    predicates: [32]Str = undefined,
+    count: usize = 0,
+
+    pub fn parse(arena: std.mem.Allocator, path: Str) !Query {
+        var result = Query{};
+        const at = std.mem.indexOfScalar(u8, path, '?') orelse return result;
+        var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');
+        while (fields.next()) |field| {
+            if (!result.all and std.mem.eql(u8, field, "all=1")) {
+                result.all = true;
+                continue;
+            }
+            const raw = std.mem.cutPrefix(u8, field, "filters=") orelse return error.UnsupportedListFilter;
+            if (result.count != 0 or raw.len > bytes_max) return error.UnsupportedListFilter;
+            const buffer = try arena.dupe(u8, raw);
+            std.mem.replaceScalar(u8, buffer, '+', ' ');
+            const data = std.Uri.percentDecodeInPlace(buffer);
+            const Filters = struct { label: std.json.Value };
+            const filters = try std.json.parseFromSliceLeaky(Filters, arena, data, .{});
+            switch (filters.label) {
+                .object => |set| for (set.keys(), set.values()) |key, value| {
+                    if (value != .bool or !value.bool) return error.UnsupportedListFilter;
+                    try result.add(key);
+                },
+                .array => |items| for (items.items) |item| {
+                    if (item != .string) return error.UnsupportedListFilter;
+                    try result.add(item.string);
+                },
+                else => return error.UnsupportedListFilter,
+            }
+            if (result.count == 0) return error.UnsupportedListFilter;
+        }
+        return result;
+    }
+
+    fn add(self: *Query, predicate: Str) !void {
+        if (self.count == self.predicates.len or predicate.len == 0 or predicate[0] == '=')
+            return error.UnsupportedListFilter;
+        self.predicates[self.count] = predicate;
+        self.count += 1;
+    }
+
+    pub fn matches(self: *const Query, stored: Stored, identity: wire.Identity) !bool {
+        if (self.count == 0) return true;
+        if (stored.json.len == 0 and identity.get() == null) return false;
+        // Bound scratch lifetime to a single slot even in a full pool.
+        var arena = std.heap.ArenaAllocator.init(storage);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+        const json = if (stored.json.len != 0) stored.json else try std.json.Stringify.valueAlloc(allocator, identity, .{});
+        const map = try std.json.parseFromSliceLeaky(std.json.Value, allocator, json, .{});
+        for (self.predicates[0..self.count]) |predicate| {
+            const key = std.mem.sliceTo(predicate, '=');
+            const value = map.object.get(key) orelse return false;
+            if (key.len < predicate.len and !std.mem.eql(u8, value.string, predicate[key.len + 1 ..]))
+                return false;
+        }
+        return true;
+    }
+};
+
 // Encode once at create. Never retain a borrowed request slice or allocate
 // for an unlabeled slot. The complete object includes the verified owner.
 pub const Stored = struct {
     json: Str = "",
 
     pub fn init(identity: wire.Identity, input: ?std.json.Value) !Stored {
+        return create(identity, input, "");
+    }
+
+    pub fn create(identity: wire.Identity, input: ?std.json.Value, name: Str) !Stored {
         const value = input orelse return .{};
         if (value != .object) return error.InvalidLabels;
         if (value.object.count() == 0) return .{};
-        try validate(value.object);
+        const external = identity.get() == null and name.len != 0 and
+            value.object.contains("com.docker.compose.config-hash");
+        try validateMap(value.object, external);
+        if (external) try validateExternal(value.object, name);
         var bytes: [bytes_max + 512]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
         var writer = std.json.Stringify{ .writer = &out };
@@ -109,4 +206,57 @@ test "serialized labels outlive create input and clear on repeated teardown" {
     try t.expectEqualStrings("{\"tier\":\"api\"}", encoded);
     labels.clear();
     try t.expectEqual(0, labels.json.len);
+}
+
+test "Docker Compose service metadata cannot confer native identity or override it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"com.docker.compose.project":"trial","com.docker.compose.service":"api",
+        \\ "com.docker.compose.container-number":"1","com.docker.compose.oneoff":"False",
+        \\ "com.docker.compose.config-hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    , .{});
+    const name = "trial-api-1";
+    const native = try wire.Identity.init(.{
+        .project = "trial", .service = "api", .hash = &@as([64]u8, @splat('b')),
+    }, name);
+    try t.expectError(error.ReservedLabel, Stored.create(native, input, name));
+    try t.expectError(error.ReservedLabel, Stored.create(.{}, input, "other-api-1"));
+    var external = try Stored.create(.{}, input, name);
+    defer external.clear();
+    const query = try Query.parse(a, "?filters={\"label\":{\"com.docker.compose.oneoff=False\":true}}");
+    try t.expect(try query.matches(external, .{}));
+    try t.expect(!try query.matches(.{}, native));
+    const both = try Query.parse(a, "?filters={\"label\":[\"com.docker.compose.project=trial\"]}");
+    try t.expect(try both.matches(.{}, native));
+    try t.expect(try both.matches(external, .{}));
+}
+
+test "container label filters require every predicate and preserve exact values" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const data: Stored = .{ .json = "{\"tier\":\"a=b c\",\"empty\":\"\"}" };
+    const query = try Query.parse(a,
+        "?all=1&filters=%7B%22label%22%3A%7B%22tier%3Da%3Db+c%22%3Atrue%2C%22empty%22%3Atrue%7D%7D");
+    try t.expect(query.all);
+    try t.expect(try query.matches(data, .{}));
+    try t.expect(!try query.matches(.{}, .{}));
+    for ([_]Str{ "missing", "tier=a", "empty=1" }) |bad| {
+        const path = try std.mem.concat(a, u8, &.{ "?filters={\"label\":[\"tier\",\"", bad, "\"]}" });
+        const filter = try Query.parse(a, path);
+        try t.expect(!try filter.matches(data, .{}));
+    }
+    for ([_]Str{
+        "?all=1&all=1", "?filters={\"label\":[]}", "?filters={\"label\":[\"=x\"]}",
+        "?filters={\"label\":{\"tier\":false}}", "?filters={\"label\":[0]}",
+        "?filters={\"label\":[\"tier\"]}&filters={\"label\":[\"empty\"]}",
+    }) |path| try t.expectError(error.UnsupportedListFilter, Query.parse(a, path));
+    try t.expectError(error.UnknownField, Query.parse(a, "?filters={\"status\":[\"running\"]}"));
+    var full = Query{};
+    for (0..full.predicates.len) |_| try full.add("x");
+    try t.expectError(error.UnsupportedListFilter, full.add("x"));
 }

@@ -154,8 +154,7 @@ pub fn deinit(self: *Server) void {
         if (self.image_store) |store| self.prepared.clear(store.io, dir);
     }
     self.detached.attach.clear();
-    self.detached.extra_hosts.clear();
-    self.detached.labels.clear();
+    self.detached.clearMetadata();
     self.detached.logs.clear();
     close(self.attached);
     close(self.waiting);
@@ -343,8 +342,7 @@ pub fn created(self: *const Server, fd: i32) !void {
 }
 
 fn releaseSlot(self: *Server) void {
-    self.detached.extra_hosts.clear();
-    self.detached.labels.clear();
+    self.detached.clearMetadata();
     self.state = .empty;
 }
 
@@ -564,6 +562,18 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     if (self.pool) |pool| {
         if (std.mem.eql(u8, path, compose.route) and std.mem.eql(u8, request.method, "GET")) {
             return self.snapshot(fd, request.path);
+        }
+        // The built-in bridge and local volumes cannot carry user labels.
+        // Only a positive label predicate guarantees an empty result.
+        const networks = std.mem.eql(u8, path, "/networks");
+        if (std.mem.eql(u8, request.method, "GET") and
+            (networks or std.mem.eql(u8, path, "/volumes")) and request.path.len > path.len)
+        {
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            const filter = try @import("labels.zig").Query.parse(arena.allocator(), request.path);
+            if (filter.count == 0 or filter.all) return error.UnsupportedListFilter;
+            return respond(fd, "200 OK", if (networks) "[]" else "{\"Volumes\":[],\"Warnings\":[]}");
         }
         if (self.volume_store.op != .idle and !std.mem.eql(u8, path, "/_ping"))
             return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
@@ -865,9 +875,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         };
         if (!image_run and extra_hosts.len != 0) return error.UnsupportedFixture;
         detached.extra_hosts = try @import("extra_hosts.zig").Stored.init(extra_hosts, private);
-        defer detached.extra_hosts.clear();
-        detached.labels = try @import("labels.zig").Stored.init(detached.identity, value.Labels);
-        defer detached.labels.clear();
+        defer detached.clearMetadata();
+        detached.labels = try @import("labels.zig").Stored.create(detached.identity, value.Labels, container_name);
         const alias = if (value.WickCompose) |o| o.service else container_name;
         const service_name = if (private) alias else "";
         if (private and !@import("discovery.zig").valid(service_name))
@@ -943,6 +952,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     .policy = detached.policy,
                     .user = value.User,
                     .stored_user = &detached.user,
+                    .stored_command = &detached.command,
                     .extra_hosts = extra_hosts,
                     .vip_port = value.WickVIP,
                     .bindings = bindings.slice(),
@@ -980,6 +990,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         self.detached = detached;
         detached.extra_hosts = .{};
         detached.labels = .{};
+        detached.command = "";
         self.detached.limits = limits;
         self.detached.setMounts(selected.slice());
         self.online = online;

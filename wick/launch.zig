@@ -75,6 +75,7 @@ pub const Overrides = struct {
     bindings: []const @import("publish.zig").Binding = &.{},
     vip_port: u16 = 0,
     probe: ?health.Config = null,
+    stored_command: ?*Str = null,
     stored_user: ?*@import("identity.zig").Stored = null,
     resolved: ?*health.Stored = null,
     read_only_root: bool = false,
@@ -156,6 +157,12 @@ pub const Builder = struct {
         try std.json.Stringify.value(settings, .{}, &writer);
         try self.file.writeStreamingAll(self.io, magic);
         try self.record(writer.buffered());
+        // Capture the effective image defaults and overrides only after
+        // the serialized launch record has passed the settings size bound.
+        if (override.stored_command) |command| {
+            std.debug.assert(command.*.len == 0);
+            command.* = try std.mem.join(std.heap.smp_allocator, " ", settings.argv);
+        }
     }
 
     pub fn append(self: *Builder, compressed: Str, expected: Str) !void {

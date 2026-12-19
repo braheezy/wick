@@ -185,7 +185,7 @@ pub fn handle(server: *Server, store: image.Store, fd: i32, path: Str) !void {
     const records = if (server.pool) |pool| pool.all() else &[_]*Server{server};
     var size: usize = 1024 * 1024;
     if (verbose) {
-        for (records) |record| size += record.detached.labels.json.len;
+        for (records) |record| size += record.detached.entryExtra();
     }
     const bytes = try pages.allocPages(size);
     defer pages.freePages(bytes);

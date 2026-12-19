@@ -42,6 +42,7 @@ attach_stdin: bool = false,
 attach_stdout: bool = false,
 attach_stderr: bool = false,
 identity: @import("compose/wire.zig").Identity = .{},
+command: []const u8 = "",
 labels: @import("labels.zig").Stored = .{},
 user: @import("identity.zig").Stored = .{},
 extra_hosts: @import("extra_hosts.zig").Stored = .{},
@@ -210,29 +211,41 @@ pub fn matches(self: *const Detached, path: []const u8) ?[]const u8 {
     return rest[self.name_len..];
 }
 
+pub fn clearMetadata(self: *Detached) void {
+    self.labels.clear();
+    self.extra_hosts.clear();
+    if (self.command.len != 0) std.heap.smp_allocator.free(self.command);
+    self.command = "";
+}
+
+pub fn entryExtra(self: *const Detached) usize {
+    // A control byte in Command may expand to a six-byte JSON escape.
+    return self.labels.json.len + 6 * self.command.len;
+}
+
 // Engine v1.52 ContainerList. Emit a single snapshot of all occupied slots.
 pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const u8) !void {
-    var all = false;
-    if (std.mem.indexOfScalar(u8, path, '?')) |at| {
-        const query = path[at + 1 ..];
-        if (!std.mem.eql(u8, query, "all=1")) return error.UnsupportedListFilter;
-        all = true;
-    }
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const query = try @import("labels.zig").Query.parse(arena.allocator(), path);
     const count = if (server.pool) |pool| pool.all().len else 1;
     // An extra ContainerList port object fits in 80 bytes. VIP replicas
     // still carry at most one entry each in the original 1 KiB budget.
-    var extra: usize = @import("publish.zig").per_pool * 80 + self.labels.json.len;
+    var extra: usize = @import("publish.zig").per_pool * 80 + self.entryExtra();
     if (server.pool) |pool| {
-        for (pool.extra) |*peer| extra += peer.detached.labels.json.len;
+        for (pool.extra) |*peer| extra += peer.detached.entryExtra();
     }
     const bytes = try std.heap.page_allocator.alloc(u8, count * (1024 + 64 * mounts_api.limit) + extra);
     defer std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');
-    if (server.state != .empty and (all or server.state == .running))
+    if (server.state != .empty and (query.all or server.state == .running) and
+        try query.matches(self.labels, self.identity))
         try self.writeEntry(server, &result);
     if (server.pool) |pool| for (pool.extra) |*peer| {
-        if (peer.state != .empty and (all or peer.state == .running)) {
+        if (peer.state != .empty and (query.all or peer.state == .running) and
+            try query.matches(peer.detached.labels, peer.detached.identity))
+        {
             if (result.buffered().len > 1) try result.writeByte(',');
             try peer.detached.writeEntry(peer, &result);
         }
@@ -263,6 +276,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Id = id,
         .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
         .Image = self.image[0..self.image_len],
+        .Command = self.command,
         .Created = self.created_s,
         .Labels = self.labels.view(self.identity),
         .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
@@ -474,6 +488,15 @@ pub fn handle(
     } else if (post and (kill or std.mem.eql(u8, action, "/pause") or std.mem.eql(u8, action, "/unpause") or
         std.mem.eql(u8, action, "/restart") or std.mem.eql(u8, action, "/stop")))
     {
+        // Engine v1.52 ContainerStop returns 304 for an already stopped
+        // container. Compose down stops all members including exited jobs.
+        if (std.mem.eql(u8, action, "/stop") and
+            (server.state == .exited or server.state == .created))
+        {
+            _ = try graceSeconds(request.path);
+            try Server.respond(fd, "304 Not Modified", "");
+            return true;
+        }
         const conflict = "{\"message\":\"container lifecycle conflict\"}";
         if (server.state != .running or self.stop_fd >= 0 or self.control_fd >= 0) {
             try Server.respond(fd, "409 Conflict", conflict);

@@ -405,6 +405,51 @@ def reuse_application(compose, invoke):
     return port
 
 
+def docker_compose_services(config, invoke, inspect):
+    # Keep the real Docker Compose plugin on the disposable pool socket.
+    plugin = shutil.which("docker-compose")
+    if plugin:
+        plugins = config.parent / "config/cli-plugins"
+        plugins.mkdir(parents=True, exist_ok=True)
+        (plugins / "docker-compose").symlink_to(Path(plugin).resolve())
+
+    def stock(*args):
+        return invoke("docker", "compose", *args).strip()
+
+    print(stock("version"))
+    invoke("docker", "pull", "alpine")
+    service = dict(image="alpine", network_mode="none", command=["sleep", "120"])
+    api = dict(service, command=["sh", "-c", "echo ready; exec sleep 120"],
+               labels={"tier": "app=one"}, environment={"ANSWER": "42"})
+    config.write_text(json.dumps(dict(name="trial", services=dict(api=api, db=service, job=service))))
+    stock("up", "-d")
+    ids = set(stock("ps", "-q").splitlines())
+    assert len(ids) == 3
+    assert "sleep 120" in stock("ps")
+    assert "trial" in stock("ls")
+    assert not stock("-p", "unrelated", "ps", "-q")
+    assert inspect("api")["Config"]["Labels"]["tier"] == "app=one"
+    assert invoke("docker", "ps", "-q", "--no-trunc", "--filter", "label=tier=app=one").strip() == inspect("api")["Id"]
+    stock("up", "-d")
+    assert set(stock("ps", "-q").splitlines()) == ids
+    assert stock("exec", "-T", "--interactive=false", "api", "printenv", "ANSWER") == "42"
+    assert "ready" in stock("logs", "api")
+    stock("restart", "-t", "0", "api")
+    stock("stop", "-t", "0", "job")
+    assert len(stock("ps", "-q").splitlines()) == 2
+    assert set(stock("ps", "-aq").splitlines()) == ids
+    stock("down", "-t", "0")
+    assert not invoke("docker", "ps", "-aq")
+    # Reuse slots across projects and verify filtered removal.
+    stock("up", "-d", "api")
+    stock("-p", "other", "up", "-d", "db")
+    stock("down", "-t", "0")
+    assert stock("-p", "other", "exec", "-T", "--interactive=false", "db", "echo", "alive") == "alive"
+    stock("-p", "other", "down", "-t", "0")
+    assert not invoke("docker", "ps", "-aq")
+    print("Verified Docker Compose discovery, reuse, exec, logs, restart and scoped removal")
+
+
 def host_pid_services(config, compose, invoke, inspect, phase):
     (config.parent / "host.key").write_text("fixture")
     private = dict(image="alpine", command="sleep 313", pid="private", network_mode="none")
@@ -952,6 +997,8 @@ def exercise(wick, root, host, mode, stage, phase=None):
         raise RuntimeError("private backend did not respond")
 
     config = root / "compose.yaml"
+    if phase == "stock":
+        return docker_compose_services(config, invoke, inspect)
     if phase in ("denied", "project", "direct"):
         return host_pid_services(config, compose, invoke, inspect, phase)
     if phase:
@@ -1183,7 +1230,8 @@ def main(probe, wick, staging, *args):
     scale = args[0] == "--scale"
     mounts_only = args[0] == "--mounts"
     host_pid = args[0] == "--pid-host"
-    kernel, seed = args[1:] if scale or mounts_only or host_pid else args
+    stock = args[0] == "--docker-compose"
+    kernel, seed = args[1:] if scale or mounts_only or host_pid or stock else args
     if not __debug__:
         raise RuntimeError("stack checks require Python assertions")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
@@ -1192,8 +1240,9 @@ def main(probe, wick, staging, *args):
         (root / "store").mkdir()
         disk = root / "disposable.ext4"
         shutil.copyfile(seed, disk)
-        if host_pid:
-            for phase in ("denied", "project", "direct"):
+        if host_pid or stock:
+            phases = ("stock",) if stock else ("denied", "project", "direct")
+            for phase in phases:
                 with tempfile.TemporaryDirectory(dir=staging) as stage:
                     boot([probe, stage, kernel], root, disk, wick, "slots=3", phase)
             return
