@@ -326,9 +326,25 @@ Wick control v1 advertises UIO with `1 HELLO IO`. New guests add ` S` for
 [base64 packet](../wick/runtime_secrets.zig) in ContainerCreate.WickSecrets.
 A secret start appends S after the mode digit (0 for detached without streams).
 The VM owner publishes a slot byte, little-endian u16 length and packet in
-the last 16 KiB of UIO. PID 1 copies the packet to the service launch mapping,
+the last 16 KiB of UIO. The supervisor copies the packet to the service launch mapping,
 clears the payload and releases the slot before another secret start. The
 mapping lives through exec sessions and is unmapped at service teardown.
+
+For [guest host PID access](COMPOSE.md#guest-host-pid-namespace) the
+pool greeting includes the explicit slot count followed by ` H` before LF.
+Guest PID 1 reaps orphans with wait4 while its child supervises the pool
+and retains exclusive ownership of workload exit statuses. A DET or PUB
+start suffix `H` follows the mode digit and optional secret marker
+(e.g. `0SH`). Only these starts omit CLONE_NEWPID. Each workload retains
+its own mount namespace and cgroup. As for joining services below, drain
+the cgroup on exit because Linux leaves surviving descendants running.
+See Linux v6.12.121 kernel/pid_namespace.c and kernel/exit.c (forget_original_parent).
+
+In these pools the guest reports each prepared workload's initial-namespace
+PID using `1 i <slot> <decimal pid>` with the usual bank byte and ACK.
+This precedes manual restart acknowledgement or automatic restart success.
+Use the value only for Docker inspect. Lifecycle operations retain pidfds.
+Private-only pools keep the original greeting and supervisor path.
 
 For [service PID sharing](COMPOSE.md#service-pid-sharing) the host
 appends `P`, one bank byte and one slot byte before the newline, after
@@ -520,7 +536,7 @@ and [Linux capability sets](https://man7.org/linux/man-pages/man7/capabilities.7
 Docker inspection reports the configured user, capability drop and no-new-privileges
 setting. The [create policy](../wick/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
-It rejects privileged mode, added capabilities, host PID/IPC/UTS sharing,
+It rejects privileged mode, added capabilities, host IPC/UTS sharing,
 custom seccomp profiles, devices and additional groups. Exec rejects
 privileged mode and user overrides.
 

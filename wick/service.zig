@@ -49,7 +49,7 @@ waiting: ?u8 = null,
 automatic: bool = false,
 
 pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
-    var slot: ?Live = try Live.start(fd, id, connected, null, .none, 0, -1, .fresh, null);
+    var slot: ?Live = try Live.start(fd, id, connected, null, .none, 0, -1, .fresh, .{});
     defer if (slot) |*live| live.deinit();
     while (slot) |*live| {
         const timeout_ms = try live.prepare();
@@ -86,6 +86,12 @@ const Live = struct {
         if (count == 0 or linux.errno(count) == .CONNRESET) {
             live.polls[4].fd = -1;
             const saved = live.service.saved;
+            if (pool.host_pid and saved.prepared) {
+                var frame: [32]u8 = undefined;
+                try live.service.send(try std.fmt.bufPrint(&frame, "1 i {c} {d}\n", .{
+                    live.service.id, live.service.pid,
+                }));
+            }
             if (saved.prepared and saved.monitored) {
                 live.member = Observer.Member.create(saved.bytes[0..saved.len]) catch |err| {
                     std.debug.print("monitor member {s}\n", .{@errorName(err)});
@@ -129,7 +135,7 @@ const Live = struct {
         restart: *@import("rootfs.zig").LaunchRecord,
     };
 
-    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16, root_fd: i32, source: Source, peer: ?u16) !Live {
+    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16, root_fd: i32, source: Source, options: protocol.StartOptions) !Live {
         // The final writer closes on execve or startup failure. Do not join
         // the child's mount namespace while it is still assembling the root.
         // A restart takes ownership of the original private mapping, including
@@ -139,11 +145,13 @@ const Live = struct {
             else => try @import("rootfs.zig").LaunchRecord.create(),
         };
         errdefer saved.destroy();
-        if (peer) |index| {
+        if (options.pid == .host) saved.host_pid = true;
+        if (options.pid == .service) {
+            const index = options.pid.service;
             saved.pid_owner = -1;
             if (pool.?.slots[index]) |*owner| {
                 const s = &owner.service;
-                if (s.saved.pid_owner == null and s.waiting == null and s.grace_ms < 0) {
+                if (!s.saved.sharesPid() and s.waiting == null and s.grace_ms < 0) {
                     const raw = linux.fcntl(s.target, linux.F.DUPFD_CLOEXEC, 0);
                     if (raw <= std.math.maxInt(i32)) saved.pid_owner = @intCast(raw);
                 }
@@ -311,7 +319,7 @@ const Live = struct {
             errdefer saved.destroy();
             try cgroup.cleanup(index);
         }
-        slot.* = Live.start(fd, id, published, pool, mode, index, root_fd, .{ .restart = saved }, null) catch |err| {
+        slot.* = Live.start(fd, id, published, pool, mode, index, root_fd, .{ .restart = saved }, .{}) catch |err| {
             std.debug.print("restart {s}\n", .{@errorName(err)});
             return;
         };
@@ -389,7 +397,7 @@ const Live = struct {
         const polls = &live.polls;
         const self = &live.service;
         if (live.joiner_exited) return 1;
-        if (self.saved.pid_owner != null or (polls[1].fd < 0 and polls[2].fd < 0)) polls[3].fd = self.target;
+        if (self.saved.sharesPid() or (polls[1].fd < 0 and polls[2].fd < 0)) polls[3].fd = self.target;
         if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
         if (polls[4].fd < 0 and self.refresh_pending) try live.refresh();
         var stop_ms = Channel.minimum(try self.timeout(), self.channel.preparePoll(&polls[9]));
@@ -444,7 +452,7 @@ const Live = struct {
             return live.remaining() == 0;
         }
         if (polls[3].revents != 0 and polls[4].fd < 0) {
-            if (self.saved.pid_owner == null or !self.saved.prepared) return true;
+            if (!self.saved.sharesPid() or !self.saved.prepared) return true;
             // A descendant may still hold either output pipe open.
             live.joiner_exited = true;
             polls[3].fd = -1;
@@ -748,6 +756,7 @@ fn drain(self: *Service, pipe: *linux.pollfd, kind: u8, execution: ?*ExecChild) 
 // One console reader and one outstanding guest reply. Slot reuse is fenced
 // by the host's exit acknowledgement, including commands crossing that exit.
 const Pool = struct {
+    host_pid: bool,
     monitor: Observer = .{},
     volumes: bool,
     network: bool,
@@ -902,20 +911,15 @@ const Pool = struct {
             // An import grants the previous snapshot acknowledgement.
             return awaiting == 'V' and std.mem.eql(u8, line, "1 V W apply\n");
         }
-        // Wick pool v1 optional P + bank + slot suffix follows stream
-        // mode and the optional secret marker. Decode before stripping it.
-        const peer = if ((n == 30 or n == 31) and buf[n - 4] == 'P')
-            try limits.resolve(buf[n - 3], buf[n - 2], self.slots.len)
-        else
-            null;
-        const secret = (n == 28 or (peer != null and n == 31)) and buf[26] == 'S';
-        if (n == 31 and !secret) return error.BadServiceCommand;
-        if (n == 25 or n == 27 or secret or peer != null) {
+        if (std.mem.startsWith(u8, line, "1 DET ") or std.mem.startsWith(u8, line, "1 PUB ")) {
             var mode: stream.Mode = .none;
-            if (n == 27 or secret or peer != null) {
-                if ((self.pages == null and (secret or buf[25] != '0')) or buf[24] != ' ') return error.BadServiceCommand;
+            var options = protocol.StartOptions{};
+            if (n != 25) {
+                if (n < 27 or n > 31 or buf[24] != ' ') return error.BadServiceCommand;
+                options = try protocol.StartOptions.decode(buf[26 .. n - 1], self.slots.len, self.host_pid);
+                if (self.pages == null and (options.secret or buf[25] != '0')) return error.BadServiceCommand;
                 mode = switch (buf[25]) {
-                    '0' => if (secret or peer != null) .none else return error.BadServiceCommand,
+                    '0' => if (options.secret or options.pid != .private) .none else return error.BadServiceCommand,
                     '1'...'4' => @fromBackingInt(@intCast(buf[25])),
                     @backingInt(stream.Mode.logs) => .logs,
                     else => return error.BadServiceCommand,
@@ -931,7 +935,7 @@ const Pool = struct {
                 try agent.seedClock(request.unix_ns.?);
                 self.seeded = true;
             }
-            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1, if (secret) .secret else .fresh, peer);
+            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1, if (options.secret) .secret else .fresh, options);
             self.active.set(slot.*.?.service.slot_index);
             return false;
         }
@@ -1122,6 +1126,7 @@ pub fn servePool(
     defer close(epoll);
     try @import("cgroup.zig").initPool();
     var pool = Pool{
+        .host_pid = greeting.host_pid,
         .fd = fd,
         .volumes = volumes,
         .network = network,

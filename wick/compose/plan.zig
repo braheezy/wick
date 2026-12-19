@@ -189,9 +189,13 @@ pub fn build(
 
 // A live init is essential, even with --no-deps. Resolve before
 // BuildKit, pulls or teardown so an invalid edit leaves the stack intact.
-fn validatePid(services: Map, service: Map, supported: bool) !void {
+fn validatePid(services: Map, service: Map, supported: bool, host_allowed: bool) !void {
     const mode = service.get("pid") orelse return;
     if (eq(u8, mode.string, "private")) return;
+    if (eq(u8, mode.string, "host")) {
+        if (!host_allowed) return error.HostPidNotGranted;
+        return;
+    }
     if (!supported) return error.SharedPidNamespaceUnavailable;
     const peer = std.mem.cutPrefix(u8, mode.string, "service:") orelse
         return error.SharedPidNamespaceUnavailable;
@@ -217,9 +221,10 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     var replacing: [model.services_max]bool = @splat(false);
     const starting = command == .up or command == .plan or command == .run;
     if (starting) {
+        const host_allowed = wire.hostPidAllowed(snapshot.host_pid, name);
         var needed = budget.count;
         for (services.values()) |service| {
-            try validatePid(services, service.object, snapshot.service_pid);
+            try validatePid(services, service.object, snapshot.service_pid, host_allowed);
             needed += replicas.count(service.object);
             if (needed > snapshot.capacity) return error.InsufficientServiceSlots;
         }
@@ -516,7 +521,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
             return error.RestartNeedsLiveProject;
     }
     const pid_mode: Str = if (service.get("pid")) |pid| blk: {
-        if (eq(u8, pid.string, "private")) break :blk "private";
+        if (eq(u8, pid.string, "private") or eq(u8, pid.string, "host")) break :blk pid.string;
         const peer = std.mem.cutPrefix(u8, pid.string, "service:") orelse return error.SharedPidNamespaceUnavailable;
         break :blk try std.fmt.allocPrint(arena, "container:{s}-{s}-1", .{ name, peer });
     } else "";
@@ -1088,7 +1093,8 @@ test "shared PID requests cannot silently start private workloads" {
         const project = try model.normalize(arena, "services: {db: {image: alpine}, app: {image: alpine, pid: '" ++ mode ++ "'}}", .{ .fallback = "demo" });
         for ([_]Command{ .plan, .up, .run }) |command| {
             const temporary: ?Str = if (command == .run) "app" else null;
-            try std.testing.expectError(error.SharedPidNamespaceUnavailable, reconcile(arena, project.object, snapshot, command, null, temporary));
+            const failure = if (eq(u8, mode, "host")) error.HostPidNotGranted else error.SharedPidNamespaceUnavailable;
+            try std.testing.expectError(failure, reconcile(arena, project.object, snapshot, command, null, temporary));
         }
     }
 }
@@ -1098,7 +1104,7 @@ test "PID sharing requires one live private namespace owner before mutation" {
     defer storage.deinit();
     const arena = storage.allocator();
     const cases = [_]struct { Str, anyerror }{
-        .{ "app: {image: x, pid: host}", error.SharedPidNamespaceUnavailable },
+        .{ "app: {image: x, pid: host}", error.HostPidNotGranted },
         .{ "db: {image: x, scale: 2}, app: {image: x, pid: 'service:db'}", error.AmbiguousPidOwner },
         .{ "db: {image: x, pid: 'service:base'}, base: {image: x}, app: {image: x, pid: 'service:db'}", error.NestedPidNamespace },
         .{ "db: {image: x}, app: {image: x, pid: 'service:db', depends_on: {db: {condition: service_completed_successfully}}}", error.PidOwnerMustRun },
@@ -1107,6 +1113,6 @@ test "PID sharing requires one live private namespace owner before mutation" {
         const yaml = try std.fmt.allocPrint(arena, "services: {{{s}}}", .{case[0]});
         const project = try model.normalize(arena, yaml, .{ .fallback = "trial" });
         const services = project.object.get("services").?.object;
-        try std.testing.expectError(case[1], validatePid(services, services.get("app").?.object, true));
+        try std.testing.expectError(case[1], validatePid(services, services.get("app").?.object, true, false));
     }
 }

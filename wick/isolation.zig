@@ -12,7 +12,9 @@ const deny = @as(u32, seccomp.RET.ERRNO) | @backingInt(linux.E.PERM);
 const unavailable = @as(u32, seccomp.RET.ERRNO) | @backingInt(linux.E.NOSYS);
 const clone = linux.CLONE;
 const forbidden = clone.NEWNS | clone.NEWUTS | clone.NEWIPC | clone.NEWUSER | clone.NEWPID |
-    clone.NEWNET | clone.NEWCGROUP | clone.NEWTIME | clone.PTRACE | clone.UNTRACED;
+    clone.NEWNET | clone.NEWCGROUP | clone.NEWTIME | clone.PTRACE | clone.UNTRACED |
+    // Keep application forks out of the supervisor's direct child set.
+    clone.PARENT;
 
 // Keep the ordinary path independent of arguments so Linux can cache
 // unconditional allows. The only argument-dependent operation is clone.
@@ -186,6 +188,7 @@ test "clone permits ordinary forks and threads but rejects namespace creation" {
     try t.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, 220, 17));
     const thread = clone.VM | clone.SIGHAND | clone.THREAD | clone.SETTLS;
     try t.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, 220, thread));
+    try t.expectEqual(deny, try evaluate(arch, 220, clone.PARENT | 17));
     const namespaces = [_]u32{
         clone.NEWNS,  clone.NEWUTS, clone.NEWIPC,    clone.NEWUSER,
         clone.NEWPID, clone.NEWNET, clone.NEWCGROUP, clone.NEWTIME,

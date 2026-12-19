@@ -18,12 +18,22 @@ pub fn main(init: std.process.Init) !void {
             args = args[0 .. args.len - 1];
         }
     }
-    if (trial.store != null and args.len > expected) {
-        if (std.mem.cutPrefix(u8, args[args.len - 1], "monitor=")) |project| {
-            if (project.len == 0 or project.len > 63) return error.InvalidMonitorProject;
+    while (trial.store != null and args.len > expected) {
+        const grant = args[args.len - 1];
+        if (std.mem.cutPrefix(u8, grant, "monitor=")) |project| {
+            if (trial.monitor != null or project.len == 0 or project.len > 63) return error.InvalidMonitorProject;
             trial.monitor = project;
-            args = args[0 .. args.len - 1];
-        }
+        } else if (std.mem.cutPrefix(u8, grant, "pid-host=")) |project| {
+            if (trial.host_pid != null or project.len == 0 or project.len > 63) return error.InvalidHostPidProject;
+            if (!std.mem.eql(u8, project, "*")) {
+                for (project, 0..) |ch, i| {
+                    if (std.ascii.isLower(ch) or std.ascii.isDigit(ch)) continue;
+                    if (i == 0 or (ch != '-' and ch != '_')) return error.InvalidHostPidProject;
+                }
+            }
+            trial.host_pid = project;
+        } else break;
+        args = args[0 .. args.len - 1];
     }
     defer if (trial.store) |dir| dir.close(init.io);
     const store_lock: ?std.Io.File = if (wick_enabled and trial.store != null)
@@ -614,6 +624,8 @@ fn imageSession(
     }
     server.image_stage = stage;
     server.monitor = trial.monitor;
+    if (trial.host_pid != null and trial.slot_count == null) return error.HostPidNeedsPool;
+    server.host_pid = trial.host_pid;
     server.prepared.overlay = trial.overlay;
     server.volumes = volumes_enabled;
     var pool: @import("wick").Pool = undefined;
@@ -641,6 +653,7 @@ fn imageSession(
 }
 
 const Trial = struct {
+    host_pid: ?[]const u8 = null,
     monitor: ?[]const u8 = null,
     serve: bool = false,
     overlay: bool = true,

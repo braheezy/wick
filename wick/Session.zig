@@ -351,7 +351,7 @@ fn process(self: *Session) !usize {
                 else
                     .PAIR;
                 if (mode == .PIPE) std.log.info("Wick streaming capacity={d}", .{stream_wire.capacity});
-                return mode.encode(&self.response, pool.all().len);
+                return mode.encodePool(&self.response, pool.all().len, server.host_pid != null);
             }
             const slot = try Server.slots.resolve(line[1], line[4], pool.all().len);
             server = pool.all()[slot];
@@ -537,7 +537,7 @@ pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
                     @memcpy(self.transfer.packet[8..][0..frame.size], pages[0..frame.size]);
                 },
                 'X', 'O', 'E' => {},
-                'x', 'o', 'e', 'r', 's', 'l', 'h', 'P' => if (!self.detached) return error.BadGuestFrame,
+                'x', 'o', 'e', 'r', 's', 'l', 'h', 'i', 'P' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
             }
         },
@@ -1054,6 +1054,7 @@ test "detached stop survives backpressure and is delivered once to the current r
 // acquiring them also observes the preceding start for the same slot.
 const Commands = struct {
     stream_mode: stream_wire.Mode = .none,
+    host_pid: bool = false,
     peer: ?@import("Detached.zig").PidPeer = null,
     next_id: [64]u8 = @splat(0),
     // Only the VM owner reads/writes this copy after taking a start.
@@ -1081,6 +1082,7 @@ const Commands = struct {
             const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
             self.stream_mode = record.detached.attach.mode;
             self.peer = record.detached.pid_peer;
+            self.host_pid = record.detached.host_pid;
             self.next_id = record.identity;
             // Release transfers sole packet ownership to the VM owner.
             self.secrets = record.secrets;
@@ -1156,14 +1158,21 @@ const Commands = struct {
             const ns = self.start.swap(0, .acquire);
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
             const n = try request.encode(output);
-            if (secret) {
-                output[24..28].* = .{ ' ', @backingInt(self.stream_mode), 'S', '\n' };
-                return output[0..28];
-            }
-            if (self.stream_mode == .none) return output[0..n];
+            if (self.stream_mode == .none and !secret and !self.host_pid) return output[0..n];
             std.debug.assert(n == 25);
-            output[24..27].* = .{ ' ', @backingInt(self.stream_mode), '\n' };
-            return output[0..27];
+            output[24..26].* = .{ ' ', @backingInt(self.stream_mode) };
+            var end: usize = 26;
+            if (secret) {
+                output[end] = 'S';
+                end += 1;
+            }
+            if (self.host_pid) {
+                std.debug.assert(self.peer == null);
+                output[end] = 'H';
+                end += 1;
+            }
+            output[end] = '\n';
+            return output[0 .. end + 1];
         }
         if (resizing) {
             const size = self.resize.swap(0, .acquire);

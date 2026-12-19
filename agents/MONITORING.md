@@ -24,11 +24,12 @@ snapshot files or extra executable in the image are required.
 ## Visibility
 
 - These filesystems belong to the ARM64 Linux guest. The monitoring procfs
-  includes aggregate guest counters such as meminfo. Process entries remain
-  private to the container's PID namespace. Sysfs exposes guest devices and
+  includes aggregate guest counters such as meminfo. Process entries follow
+  the container's PID namespace. [Guest-wide PID visibility](COMPOSE.md#guest-host-pid-namespace)
+  requires a separate grant and explicit `pid: host`. Sysfs exposes guest devices and
   topology. Both can reveal VM-wide activity outside the project.
 - The cgroup mount shows the observer's own cgroup v2 directory. Get
-  per-service usage through the socket. Host PID and cgroup namespace
+  per-service usage through the socket. Host cgroup namespace
   sharing and privileged containers remain unsupported.
 - Read-only mounts alone cannot restrict Unix socket requests. The
   [guest listener](../wick/monitor/observer.zig) serves a separate

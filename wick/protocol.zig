@@ -340,6 +340,38 @@ pub const ExecConfig = struct {
 // The seven-byte legacy greetings always mean two slots. A space and
 // decimal capacity before LF select a different bounded service pool.
 const slots = @import("slots.zig");
+// Wick pool v1 DET/PUB suffix after the stream digit. H selects
+// the guest's initial namespace. P names a private owner by bank and ID.
+pub const StartOptions = struct {
+    secret: bool = false,
+    pid: union(enum) { private, host, service: u16 } = .private,
+
+    pub fn decode(bytes: []const u8, count: usize, allow_host: bool) !StartOptions {
+        const secret = std.mem.startsWith(u8, bytes, "S");
+        const tail = bytes[@intFromBool(secret)..];
+        var result = StartOptions{ .secret = secret };
+        if (tail.len == 0) return result;
+        if (std.mem.eql(u8, tail, "H") and allow_host) {
+            result.pid = .host;
+        } else if (tail.len == 3 and tail[0] == 'P') {
+            result.pid = .{ .service = try slots.resolve(tail[1], tail[2], count) };
+        } else return error.BadServiceCommand;
+        return result;
+    }
+};
+
+test "guest host PID requires negotiated support and a distinct suffix" {
+    const t = std.testing;
+    const start = try StartOptions.decode("SH", 3, true);
+    try t.expect(start.secret and start.pid == .host);
+    try t.expect((try StartOptions.decode("", 3, true)).pid == .private);
+    try t.expectEqual(1, (try StartOptions.decode("SP 2", 3, true)).pid.service);
+    try t.expectError(error.BadServiceCommand, StartOptions.decode("H", 3, false));
+    for ([_][]const u8{ "SHH", "PH", "HS", "P 1H", "HH", "SS" }) |suffix| {
+        try t.expectError(error.BadServiceCommand, StartOptions.decode(suffix, 3, true));
+    }
+}
+
 pub const PoolMode = enum {
     PAIR,
     PIPE,
@@ -358,15 +390,26 @@ pub const PoolMode = enum {
         return 6 + tail.len;
     }
 
-    pub const Greeting = struct { mode: PoolMode, count: u16 };
+    // Wick pool v1. Only a VM with a dedicated orphan reaper can
+    // accept host-PID starts. Preserve the original greeting otherwise.
+    pub fn encodePool(self: PoolMode, output: *[32]u8, count: usize, host_pid: bool) usize {
+        if (!host_pid) return self.encode(output, count);
+        std.debug.assert(count > 0 and count <= slots.max);
+        const bytes = std.fmt.bufPrint(output, "1 {s} {d} H\n", .{ @tagName(self), count }) catch unreachable;
+        return bytes.len;
+    }
+
+    pub const Greeting = struct { mode: PoolMode, count: u16, host_pid: bool = false };
 
     pub fn decode(frame: []const u8) !?Greeting {
         if (frame.len < 6 or !std.mem.startsWith(u8, frame, "1 ")) return null;
         const mode = std.meta.stringToEnum(PoolMode, frame[2..6]) orelse return null;
         if (frame.len == 7 and frame[6] == '\n') return .{ .mode = mode, .count = slots.legacy };
-        if (frame.len < 9 or frame.len > 12) return error.BadGreeting;
+        const host_pid = std.mem.endsWith(u8, frame, " H\n");
+        const len = if (host_pid) frame.len - 2 else frame.len;
+        if (len < 9 or len > 12) return error.BadGreeting;
         if (frame[6] != ' ' or frame[frame.len - 1] != '\n') return error.BadGreeting;
-        return .{ .mode = mode, .count = try slots.capacity(frame[7 .. frame.len - 1]) };
+        return .{ .mode = mode, .count = try slots.capacity(frame[7 .. len - 1]), .host_pid = host_pid };
     }
 };
 
@@ -379,6 +422,12 @@ test "pool greetings preserve legacy wire bytes and reject unsupported capacitie
             const decoded = (try PoolMode.decode(output[0..len])).?;
             try t.expectEqual(count, decoded.count);
             try t.expectEqual(mode, decoded.mode);
+            try t.expect(!decoded.host_pid);
+            const extended = mode.encodePool(&output, count, true);
+            const granted = (try PoolMode.decode(output[0..extended])).?;
+            try t.expectEqual(count, granted.count);
+            try t.expectEqual(mode, granted.mode);
+            try t.expect(granted.host_pid);
         }
     }
     try t.expectError(error.InvalidSlotCount, PoolMode.decode("1 PAIR 0\n"));

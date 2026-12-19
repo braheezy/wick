@@ -26,6 +26,25 @@ pub fn validateNetwork(name: Str) !void {
     }
 }
 
+// The grant selects who can request VM-wide visibility. A project
+// name cannot narrow the Linux process view once granted.
+pub fn hostPidAllowed(grant: ?Str, project: ?Str) bool {
+    const selected = grant orelse return false;
+    if (std.mem.eql(u8, selected, "*")) return true;
+    return selected.len != 0 and std.mem.eql(u8, selected, project orelse return false);
+}
+
+test "guest PID grants apply only to the selected project unless explicitly global" {
+    const expect = std.testing.expect;
+    try expect(!hostPidAllowed(null, "trial"));
+    try expect(!hostPidAllowed("", ""));
+    try expect(!hostPidAllowed("trial", null));
+    try expect(!hostPidAllowed("trial", "trial2"));
+    try expect(hostPidAllowed("trial", "trial"));
+    try expect(hostPidAllowed("*", null));
+    try expect(hostPidAllowed("*", "other"));
+}
+
 pub const Owner = struct {
     network: Str = "",
     project: Str,
@@ -101,6 +120,7 @@ pub const Container = struct {
 pub const Snapshot = struct {
     restart_policies: bool = false,
     service_pid: bool = false,
+    host_pid: ?Str = null,
     image_users: bool = false,
     shared_project: bool = false,
     named_networks: bool = false,

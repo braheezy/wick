@@ -67,7 +67,7 @@ and survives inspect, recreation and cleanup.
 | 3 | [Named default networks and extra hosts](COMPOSE.md#named-default-networks-and-extra-hosts) | Implemented single-bridge sharing, conflict rejection and list or mapping host records. Verified cross-project DNS, inspect, teardown and restart. `host-gateway` reaches the Linux bridge address only. A real Mac loopback listener remained unreachable. |
 | 4 | [Process identity and project files](COMPOSE.md#service-users) | Implemented non-root image and service users plus concurrent live project binds. Verified launch, exec, health, restart, ownership, selective replacement and mixed read-only and writable grants in a three-service VM. |
 | 5 | [Restart policies](COMPOSE.md#restart-policies) | Implemented session-local policies for detached pool services. Verified retry limits, exponential backoff, writable root retention, DNS, health transitions, manual restart, stop during backoff and VM shutdown with a pending retry. |
-| 6 | [Monitoring containers](MONITORING.md) | A project grant enables guest procfs, sysfs, a private cgroup and a read-only Docker API. Pinned ARM64 Datadog checks cover scoped discovery, tags, cgroup samples and removal. Stock image startup, continuous discovery, host process views, logs and telemetry remain open. |
+| 6 | [Monitoring containers](MONITORING.md) | A project grant enables guest procfs, sysfs, a private cgroup and a read-only Docker API. Pinned ARM64 Datadog checks cover scoped discovery, tags, cgroup samples and removal. Stock image startup, continuous discovery, Datadog process collection, logs and telemetry remain open. |
 
 Measure idle CPU and collection overhead as service count rises. Test
 partial requests and peer disconnects during shutdown.
@@ -78,7 +78,9 @@ image store, a fresh BuildKit VM, separate build and runtime secrets,
 selective rebuilds, failure handling and HTTP service. Verified named
 volume data and rebuilt image reuse after both VMs stopped. Verified [service PID sharing](COMPOSE.md#service-pid-sharing)
 with private roots, restart policies, runtime secrets, selective replacement
-and owner teardown. Guest-wide `pid: host` remains unsupported.
+and owner teardown. Verified [guest-wide PID access](COMPOSE.md#guest-host-pid-namespace)
+with explicit grants, mixed private and host services, automatic and manual
+restart, orphan reaping and direct Docker CLI access.
 
 ## Native Dev Containers in Wick
 

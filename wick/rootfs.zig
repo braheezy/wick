@@ -513,7 +513,8 @@ fn restoreRoot(fd: i32, read_only: bool) !void {
 // copies its bounded record before execve closes the readiness channel.
 // Only the supervisor and trusted fork children retain the mapping.
 pub const LaunchRecord = struct {
-    // PID 1 owns this duplicate across retained-root restarts.
+    host_pid: bool,
+    // The supervisor owns this duplicate across retained-root restarts.
     pid_owner: ?i32,
     monitored: bool,
     policy: @import("restart.zig"),
@@ -537,7 +538,12 @@ pub const LaunchRecord = struct {
         if (linux.errno(raw) != .SUCCESS or raw == 0) return error.LaunchMapping;
         const mapping: *LaunchRecord = @ptrFromInt(raw);
         mapping.pid_owner = null;
+        mapping.host_pid = false;
         return mapping;
+    }
+
+    pub fn sharesPid(self: *const LaunchRecord) bool {
+        return self.host_pid or self.pid_owner != null;
     }
 
     pub fn destroy(self: *LaunchRecord) void {

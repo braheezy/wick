@@ -405,6 +405,85 @@ def reuse_application(compose, invoke):
     return port
 
 
+def host_pid_services(config, compose, invoke, inspect, phase):
+    (config.parent / "host.key").write_text("fixture")
+    private = dict(image="alpine", command="sleep 313", pid="private", network_mode="none")
+    worker = dict(image="alpine", network_mode="none", pid="host", secrets=["key"],
+                  restart="on-failure:2",
+                  command=["sh", "-ec", "test -s /run/secrets/key; "
+                           "if ! test -f /tmp/started; then touch /tmp/started; exit 3; fi; "
+                           "sleep 315 & echo $$! >/tmp/child; wait"],
+                  healthcheck=dict(test=["CMD-SHELL", "test -s /tmp/child && test -r /proc/1/status"],
+                                   interval="1s", timeout="1s", retries=3))
+    project = dict(name="trial", services=dict(private=private, worker=worker),
+                   secrets=dict(key=dict(file="host.key")))
+    config.write_text(json.dumps(project))
+    run = ["docker", "run", "--rm", "--network", "none", "--pid=host"]
+    if phase == "denied":
+        invoke("docker", "pull", "alpine")
+        compose("up", "-d", fail=True)
+        invoke(*run, "alpine", "true", fail=True)
+        assert not invoke("docker", "ps", "-aq")
+        return
+    if phase == "direct":
+        assert invoke(*run, "alpine", "cat", "/proc/1/comm").strip() == "init"
+        invoke(*run, "--privileged", "alpine", "true", fail=True)
+        assert not invoke("docker", "ps", "-aq")
+        print("Verified explicit Docker host PID access without privileged mode")
+        return
+    compose("-p", "other", "up", "-d", fail=True)
+    invoke(*run, "alpine", "true", fail=True)
+    assert not invoke("docker", "ps", "-aq")
+    compose("up", "-d")
+
+    def worker_exec(*args):
+        return compose("exec", "worker", *args).strip()
+
+    def wait_ready():
+        for _ in range(120):
+            row = inspect("worker")
+            if row["State"]["Health"]["Status"] == "healthy":
+                assert row["RestartCount"] == 1
+                assert row["HostConfig"]["PidMode"] == "host"
+                return int(worker_exec("cat", "/tmp/child"))
+            time.sleep(0.05)
+        raise AssertionError(row)
+
+    child = wait_ready()
+    worker_pid = inspect("worker")["State"]["Pid"]
+    private_pid = inspect("private")["State"]["Pid"]
+    assert worker_pid > 1 and private_pid > 1
+    assert worker_exec("cat", f"/proc/{private_pid}/comm") == "sleep"
+    assert worker_exec("cat", f"/proc/{worker_pid}/comm") == "sh"
+    assert worker_exec("cat", "/proc/1/comm") == "init"
+    assert compose("exec", "private", "cat", "/proc/1/comm").strip() == "sleep"
+    assert worker_exec("readlink", "/proc/self/ns/pid") != compose(
+        "exec", "private", "readlink", "/proc/self/ns/pid").strip()
+    assert "sleep 313" in worker_exec("ps", "-o", "args")
+    assert compose("up", "-d").count("keep ") == 2
+    # Exec descendants are also adopted by guest init. They must disappear
+    # while the main workload is alive, not just when its cgroup is killed.
+    orphan = int(worker_exec("sh", "-ec", "sleep 0.1 </dev/null >/dev/null 2>&1 & echo $!"))
+    for _ in range(40):
+        if worker_exec("sh", "-c", f"test -e /proc/{orphan} && echo found || echo gone") == "gone":
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("unreaped exec orphan")
+    compose("restart", "-t", "0", "worker")
+    assert wait_ready() != child
+    new_pid = inspect("worker")["State"]["Pid"]
+    assert new_pid > 1 and new_pid != worker_pid
+    worker_exec("test", "!", "-e", f"/proc/{worker_pid}")
+    worker_exec("test", "!", "-e", f"/proc/{child}")
+    compose("stop", "-t", "0", "worker")
+    assert inspect("worker")["State"]["Pid"] == 0
+    assert inspect("private")["State"]["Running"]
+    compose("down", "-t", "0")
+    assert not invoke("docker", "ps", "-aq")
+    print("Verified guest-wide process visibility, private siblings, retries and orphan reaping")
+
+
 def pid_services(config, compose, invoke, inspect):
     owner = dict(image="alpine", command="sleep 300")
     (config.parent / "side.key").write_text("trial")
@@ -873,6 +952,8 @@ def exercise(wick, root, host, mode, stage, phase=None):
         raise RuntimeError("private backend did not respond")
 
     config = root / "compose.yaml"
+    if phase in ("denied", "project", "direct"):
+        return host_pid_services(config, compose, invoke, inspect, phase)
     if phase:
         if phase == "reuse":
             return reuse_application(compose, invoke)
@@ -1101,7 +1182,8 @@ def main(probe, wick, staging, *args):
         return run(boot, probe, wick, staging, args[1:])
     scale = args[0] == "--scale"
     mounts_only = args[0] == "--mounts"
-    kernel, seed = args[1:] if scale or mounts_only else args
+    host_pid = args[0] == "--pid-host"
+    kernel, seed = args[1:] if scale or mounts_only or host_pid else args
     if not __debug__:
         raise RuntimeError("stack checks require Python assertions")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
@@ -1110,6 +1192,11 @@ def main(probe, wick, staging, *args):
         (root / "store").mkdir()
         disk = root / "disposable.ext4"
         shutil.copyfile(seed, disk)
+        if host_pid:
+            for phase in ("denied", "project", "direct"):
+                with tempfile.TemporaryDirectory(dir=staging) as stage:
+                    boot([probe, stage, kernel], root, disk, wick, "slots=3", phase)
+            return
         modes = ["slots=3"] if mounts_only else ["pair", "slots=2", "slots=1", "slots=3"]
         if scale:
             modes.extend(f"slots={n}" for n in (12, 4, 8, 16, 32))
@@ -1123,6 +1210,8 @@ def boot(command, root, disk, wick, mode, phase=None):
     grant = "project-rw" if mode == "slots=3" else "project-ro"
     args = [*command, mode, f"volumes={disk}",
             f"{grant}={root / 'src'}", f"store={root / 'store'}"]
+    if phase in ("project", "direct"):
+        args.insert(-1, "pid-host=trial" if phase == "project" else "pid-host=*")
     log = root / "vm.log"
     with log.open("w") as output, subprocess.Popen(
         args, stdout=output, stderr=subprocess.STDOUT

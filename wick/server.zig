@@ -57,6 +57,7 @@ preparation: ?struct {
 prepared: @import("image.zig").Prepared = .{},
 base_index: u8 = 0,
 staged: bool = false,
+host_pid: ?[]const u8 = null,
 monitor: ?[]const u8 = null,
 runtime_secrets: bool = false,
 secrets: ?*@import("runtime_secrets.zig").Packet = null,
@@ -432,7 +433,7 @@ fn pidPeer(self: *Server, owner: ?compose.Owner, name: []const u8) !Detached.Pid
         if (!std.mem.eql(u8, d.name[0..d.name_len], name)) continue;
         const target = d.identity.get() orelse break;
         if (!std.mem.eql(u8, caller.project, target.project) or target.number != 1 or
-            std.mem.eql(u8, caller.service, target.service) or d.pid_peer != null) break;
+            std.mem.eql(u8, caller.service, target.service) or d.pid_peer != null or d.host_pid) break;
         return .{ .index = slot.index, .id = slot.identity };
     }
     return error.PidOwnerRequired;
@@ -495,6 +496,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .publish = self.nat != null,
         .restart_policies = true,
         .service_pid = true,
+        .host_pid = self.pool.?.records[0].host_pid,
         .image_users = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
@@ -723,7 +725,13 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         if (self.serving() and !image_run) return error.UnsupportedFixture;
         var security = value.HostConfig;
         var peer: ?Detached.PidPeer = null;
-        if (std.mem.cutPrefix(u8, security.PidMode, "container:")) |target| {
+        const host_pid = std.mem.eql(u8, security.PidMode, "host");
+        if (host_pid) {
+            const project = if (value.WickCompose) |owner| owner.project else null;
+            if (!image_run or self.pool == null or !compose.hostPidAllowed(self.primary().host_pid, project))
+                return respond(fd, "403 Forbidden", "{\"message\":\"guest host PID namespace not granted\"}");
+            security.PidMode = "";
+        } else if (std.mem.cutPrefix(u8, security.PidMode, "container:")) |target| {
             peer = try self.pidPeer(value.WickCompose, target);
             security.PidMode = "";
         }
@@ -836,6 +844,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         detached.read_only_root = host.ReadonlyRootfs;
         detached.private_tmp = private_tmp;
         detached.pid_peer = peer;
+        detached.host_pid = host_pid;
         detached.explicit_private_pid = std.mem.eql(u8, host.PidMode, "private");
         detached.open_stdin = value.OpenStdin or value.AttachStdin;
         const container_name = detached.name[0..detached.name_len];
@@ -1305,6 +1314,12 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
+            'i' => {
+                if (self.pool == null or self.primary().host_pid == null) return error.BadGuestFrame;
+                try self.detached.pidFrame(data);
+                output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                return 6;
+            },
             'h' => {
                 const old = self.detached.health_state.Status;
                 try self.detached.healthFrame(data);
@@ -1693,6 +1708,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.detached.attach.clear();
     self.detached.completeControl(false);
     self.detached.paused = false;
+    self.detached.guest_pid = 0;
     self.detached.restarting = false;
     self.detached.logs.finish();
     self.detached.stats.cancel();

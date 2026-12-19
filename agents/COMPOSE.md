@@ -103,7 +103,7 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 
 | Input | Current Wick behavior |
 | --- | --- |
-| `pid` | Private by default. [Service PID sharing](#service-pid-sharing) runs in a pool. Config accepts `host` but startup rejects it. |
+| `pid` | Private by default. [Service PID sharing](#service-pid-sharing) runs in a pool. [Guest-wide access](#guest-host-pid-namespace) requires a pool grant. |
 | Service `restart` | [Automatic restart policies](#restart-policies) apply within the current VM session. |
 | `networks.default.name`, `extra_hosts` | [One shared bridge and guest hosts files](#named-default-networks-and-extra-hosts). Mac loopback stays private. |
 | `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Opt in per pool with `monitor=PROJECT`. Fixed read-only binds expose [guest monitoring views](MONITORING.md) and a scoped socket. Process visibility follows the service PID namespace. |
@@ -139,8 +139,7 @@ Wick starts the owner first. An explicit `depends_on` health condition
 takes precedence over the implicit startup dependency. The owner must
 have one replica, a private PID namespace and the same project identity.
 Chains, completed owners and removing the dependency with `--no-deps`
-are unsupported. A service behind a disabled profile may use `pid: host`.
-Selecting guest-wide PID sharing for startup fails before mutation.
+are unsupported.
 
 The services share Linux process visibility. The owner remains PID 1.
 Mounts, root filesystems, network namespaces and resource accounting
@@ -159,6 +158,41 @@ The [three-slot VM test](../wick/compose/stack.py) compares namespace
 identifiers, process entries, private roots and inspect IDs. It exercises
 runtime secrets, retries, manual restart, descendant cleanup, owner
 replacement and owner exit during retry backoff.
+
+## Guest host PID namespace
+
+Pass `pid-host=trial` immediately before `store=...` when launching a
+detached pool for this example. Without a matching grant Wick rejects
+selected host PID services before changing the stack. Inactive profiles
+can still appear in configuration.
+
+```yaml
+name: trial
+services:
+  observer:
+    image: alpine
+    pid: host
+    command: sleep 300
+```
+
+Run `wick compose exec observer ps` to see the Linux VM's processes,
+including guest init, the Wick supervisor and workloads in other projects.
+macOS processes are outside the VM. The grant controls admission only.
+A trusted socket client can choose a project name. Processes running
+under the same UID can potentially signal each other and access sensitive
+procfs data. Use a separate VM for untrusted workloads.
+
+The broader launcher option `'pid-host=*'` also admits unscoped requests
+such as `docker run --rm --network none --pid=host alpine ps`. Both
+grants preserve the private default for services that omit `pid`.
+Neither grants privileged mode, root, or [monitoring mounts](MONITORING.md).
+The independent `monitor=trial` option can appear alongside `pid-host=trial`.
+
+In enabled pools, Docker inspect reports the guest process number in
+`State.Pid` for both private and shared containers after launch. It is
+zero after exit and during retry backoff. The [stack test](../wick/compose/stack.py)
+accepts `--pid-host` before the kernel and disk arguments to check denied,
+project and wildcard configurations in separate VMs.
 
 ## Service users
 

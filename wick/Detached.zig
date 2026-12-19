@@ -51,6 +51,8 @@ mount_count: usize = 0,
 read_only: bool = true,
 read_only_root: bool = false,
 private_tmp: bool = false,
+host_pid: bool = false,
+guest_pid: u32 = 0,
 explicit_private_pid: bool = false,
 pid_peer: ?PidPeer = null,
 project: bool = false,
@@ -69,6 +71,20 @@ grace: ?u8 = null,
 logs: @import("Logs.zig") = .{},
 // Console-only transports enforce a cumulative wire budget.
 used: usize = 0,
+
+// Linux v6.12.121 include/linux/threads.h, PID_MAX_LIMIT on arm64.
+// This is display metadata only. Never use it to signal a host process.
+pub fn pidFrame(self: *Detached, data: []const u8) !void {
+    // A manual restart replaces the process in place before its control ACK.
+    const replacing = self.control >= Lifecycle.restart and self.control_fd >= 0 and !self.pending_control;
+    if (self.guest_pid != 0 and !replacing) return error.BadGuestFrame;
+    if (data.len == 0 or data.len > 7 or data[0] == '0')
+        return error.BadGuestFrame;
+    for (data) |ch| if (!std.ascii.isDigit(ch)) return error.BadGuestFrame;
+    const pid = std.fmt.parseInt(u32, data, 10) catch return error.BadGuestFrame;
+    if (pid <= 1 or pid >= 4 * 1024 * 1024) return error.BadGuestFrame;
+    self.guest_pid = pid;
+}
 
 pub const PidPeer = struct { index: u16, id: [64]u8 };
 
@@ -286,7 +302,10 @@ const Networks = struct {
 };
 
 fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
-    var pid_mode: [74]u8 = undefined;
+    var pid_buffer: ["container:".len + 64]u8 = undefined;
+    const pid_mode: []const u8 = if (self.pid_peer) |peer|
+        try std.fmt.bufPrint(&pid_buffer, "container:{s}", .{peer.id})
+    else if (self.host_pid) "host" else if (self.explicit_private_pid) "private" else "";
     var timestamp: [31]u8 = undefined;
     var health_args: [33][]const u8 = undefined;
     const wire = @import("compose/wire.zig");
@@ -348,7 +367,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .PortBindings = @import("publish.zig").Ports{ .bindings = server.bindings.slice() },
             .ExtraHosts = self.extra_hosts,
             .NetworkMode = if (self.private) network_name else if (server.online) "default" else "none",
-            .PidMode = if (self.pid_peer) |peer| try std.fmt.bufPrint(&pid_mode, "container:{s}", .{peer.id}) else if (self.explicit_private_pid) "private" else "",
+            .PidMode = pid_mode,
             .Privileged = false,
             .ReadonlyRootfs = self.read_only_root,
             .Tmpfs = if (self.private_tmp) .{ .@"/tmp" = "" } else null,
@@ -362,6 +381,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .bindings = if (server.state == .running) server.bindings.slice() else &.{},
         } },
         .State = .{
+            .Pid = self.guest_pid,
             .Status = if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state),
             .Health = if (self.probe.len != 0) self.health_state else null,
             .StartedAt = if (self.started_ns == 0) "0001-01-01T00:00:00Z" else @import("Logs.zig").stamp(self.started_ns, &timestamp)[0..30],
@@ -388,6 +408,7 @@ pub fn policyFrame(self: *Detached, server: *Server, data: []const u8) !void {
         for (data) |ch| if (!std.ascii.isDigit(ch)) return error.BadGuestFrame;
         const code = std.fmt.parseInt(u8, data, 10) catch return error.BadGuestFrame;
         if (self.policy.mode == .@"on-failure" and code == 0) return error.BadGuestFrame;
+        self.guest_pid = 0;
         self.restarting = true;
         self.restart_count +|= 1;
         server.exit_code = code;
@@ -657,7 +678,12 @@ test "restart notifications require ordered transitions and an enabled policy" {
     for ([_][]const u8{ "+", "0", "-3", "256", "1!", "" }) |bad|
         try t.expectError(error.BadGuestFrame, d.policyFrame(&server, bad));
     d.health_state.Status = .healthy;
+    for ([_][]const u8{ "", "0", "1", "01", "+2", "2_", "4194304", "12345678" }) |bad|
+        try t.expectError(error.BadGuestFrame, d.pidFrame(bad));
+    try d.pidFrame("23");
+    try t.expectError(error.BadGuestFrame, d.pidFrame("24"));
     try d.policyFrame(&server, "17");
+    try t.expectEqual(0, d.guest_pid);
     try t.expect(d.blocksExec());
     try t.expectEqual(17, server.exit_code);
     try t.expectEqual(1, d.restart_count);

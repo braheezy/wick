@@ -26,6 +26,30 @@ pub fn pressure(comptime size_mib: u16) !void {
     }
 }
 
+// Linux 6.12.121 kernel/exit.c forget_original_parent, wait4(2).
+// Only PID 1 adopts orphans. The pool supervisor remains the sole waiter
+// for service leaders and helpers, so a catch-all wait cannot steal status.
+fn serveWithReaper(fd: i32, volumes: bool, network: bool, greeting: protocol.PoolMode.Greeting) !void {
+    const supervisor = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
+    if (supervisor > std.math.maxInt(i32)) return error.CloneFailed;
+    if (supervisor == 0) {
+        @import("service.zig").servePool(fd, volumes, network, greeting) catch |err| {
+            std.debug.print("Wick pool failed: {s}\n", .{@errorName(err)});
+            std.process.exit(20);
+        };
+        std.process.exit(0);
+    }
+    while (true) {
+        var status: i32 = 0;
+        const pid = linux.wait4(-1, &status, 0, null);
+        if (linux.errno(pid) == .INTR) continue;
+        if (pid > std.math.maxInt(i32)) return error.WaitFailed;
+        if (pid != supervisor) continue;
+        if (status != 0) return error.SupervisorFailed;
+        return;
+    }
+}
+
 fn idleCycle(fd: i32) !void {
     try pressure(96);
     const idle = "1 IDLE\n";
@@ -149,7 +173,9 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
                 if (greeting.mode == .PAIR or greeting.mode == .PIPE) try mountSource();
                 if (greeting.mode == .PAGE) try @import("disk_guest.zig").map();
                 defer if (greeting.mode == .PAGE) @import("disk_guest.zig").unmap();
-                return @import("service.zig").servePool(fd, volumes, network, greeting);
+                const service = @import("service.zig");
+                if (greeting.host_pid) return serveWithReaper(fd, volumes, network, greeting);
+                return service.servePool(fd, volumes, network, greeting);
             }
         }
         if (size == 7 and std.mem.eql(u8, frame[0..7], "1 STOP\n")) {
@@ -453,7 +479,10 @@ pub fn spawnSlot(
     const network_flags: u32 = if (mode.host()) 0 else linux.CLONE.NEWNET;
     const flags = linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
         linux.CLONE.NEWIPC | network_flags | @as(u32, @backingInt(linux.SIG.CHLD));
-    const pid = cloneService(flags, if (saved) |record| record.pid_owner else null);
+    const pid = if (saved != null and saved.?.host_pid)
+        linux.syscall5(.clone, flags, 0, 0, 0, 0)
+    else
+        cloneService(flags, if (saved) |record| record.pid_owner else null);
     if (pid > std.math.maxInt(i32)) {
         close(output[1]);
         close(diagnostic[1]);
