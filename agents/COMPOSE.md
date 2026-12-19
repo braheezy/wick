@@ -103,16 +103,11 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 
 | Input | Current Wick behavior |
 | --- | --- |
-| `pid` | Explicit `private` runs and appears in inspect. Config accepts `host` and `service:NAME`. Selecting either shared mode for startup fails preflight with `SharedPidNamespaceUnavailable`. |
+| `pid` | Private by default. [Service PID sharing](#service-pid-sharing) runs in a pool. Config accepts `host` but startup rejects it. |
 | Service `restart` | [Automatic restart policies](#restart-policies) apply within the current VM session. |
 | `networks.default.name`, `extra_hosts` | [One shared bridge and guest hosts files](#named-default-networks-and-extra-hosts). Mac loopback stays private. |
-| `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Opt in per pool with `monitor=PROJECT`. Fixed read-only binds expose [guest monitoring views](MONITORING.md) and a scoped socket. Process IDs stay private. |
+| `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Opt in per pool with `monitor=PROJECT`. Fixed read-only binds expose [guest monitoring views](MONITORING.md) and a scoped socket. Process visibility follows the service PID namespace. |
 | Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) supports [non-root service users](#service-users), private PID namespaces and a restricted proc mount. |
-
-A service behind an inactive profile can declare a shared PID namespace
-without blocking the application. The `service:NAME` form adds the same
-implicit dependency as Docker Compose 5.8.1 and keeps an explicit condition
-when present. Neither shared mode falls back to private execution.
 
 The [application profile test](../wick/compose/stack.py) runs as part of
 `wick-compose-stack --mounts` (pass `--mounts` before the kernel path).
@@ -126,6 +121,44 @@ label file, HTTP availability and clean shutdown. The regular mount suite
 checks the Bake target and reuses preloaded
 Alpine. The [cold application test](#cold-application-build-and-recovery)
 also starts a fresh builder and checks persistence across guest boots.
+
+## Service PID sharing
+
+```yaml
+services:
+  api:
+    image: alpine
+    command: sleep 300
+  side:
+    image: alpine
+    pid: service:api
+    command: sleep 300
+```
+
+Wick starts the owner first. An explicit `depends_on` health condition
+takes precedence over the implicit startup dependency. The owner must
+have one replica, a private PID namespace and the same project identity.
+Chains, completed owners and removing the dependency with `--no-deps`
+are unsupported. A service behind a disabled profile may use `pid: host`.
+Selecting guest-wide PID sharing for startup fails before mutation.
+
+The services share Linux process visibility. The owner remains PID 1.
+Mounts, root filesystems, network namespaces and resource accounting
+stay separate. Use sharing only among mutually trusted services. Linux
+permissions can allow signals and access to another process through
+procfs. Choose an owner that reaps orphaned descendants.
+
+Inspect reports `container:<full owner ID>`. A sidecar restart reuses
+the original namespace. If the owner exits, Linux terminates the processes
+in that namespace and Wick cancels pending sidecar retries. An owner-only
+restart cannot move a running sidecar to a new namespace. Run `up -d`
+again to reconcile exited services. When `up` replaces the owner, Wick
+also replaces selected sidecars even if their configuration is unchanged.
+
+The [three-slot VM test](../wick/compose/stack.py) compares namespace
+identifiers, process entries, private roots and inspect IDs. It exercises
+runtime secrets, retries, manual restart, descendant cleanup, owner
+replacement and owner exit during retry backoff.
 
 ## Service users
 

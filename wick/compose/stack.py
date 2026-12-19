@@ -405,6 +405,93 @@ def reuse_application(compose, invoke):
     return port
 
 
+def pid_services(config, compose, invoke, inspect):
+    owner = dict(image="alpine", command="sleep 300")
+    (config.parent / "side.key").write_text("trial")
+    side = dict(image="alpine", pid="service:owner", secrets=["key"],
+                restart="on-failure:2",
+                command=["sh", "-ec", "test -s /run/secrets/key; "
+                         "if ! test -f /tmp/first; then touch /tmp/first; exit 5; fi; "
+                         "sleep 301 & echo $$! >/tmp/child; wait"])
+    other = dict(image="alpine", command="sleep 302")
+    project = dict(name="trial", services=dict(side=side, owner=owner, other=other),
+                   secrets=dict(key=dict(file="side.key")))
+
+    def save():
+        config.write_text(json.dumps(project))
+
+    def namespace(name):
+        return compose("exec", name, "readlink", "/proc/self/ns/pid").strip()
+
+    def check():
+        for _ in range(80):
+            row = inspect("side")
+            if row["RestartCount"] and not row["State"]["Restarting"]:
+                break
+            time.sleep(0.05)
+        assert row["RestartCount"] == 1 and row["State"]["Running"], row
+        assert inspect("side")["HostConfig"]["PidMode"] == "container:" + inspect("owner")["Id"]
+        shared = namespace("side")
+        assert shared.startswith("pid:[") and shared == namespace("owner")
+        assert shared != namespace("other")
+        assert compose("exec", "side", "cat", "/proc/1/comm") == "sleep\n"
+        compose("exec", "owner", "test", "!", "-e", "/tmp/child")
+        child = int(compose("exec", "side", "cat", "/tmp/child"))
+        assert child > 1
+        assert compose("exec", "owner", "cat", f"/proc/{child}/comm") == "sleep\n"
+        return child
+
+    save()
+    plan = compose("plan")
+    assert plan.index("start owner") < plan.index("create side"), plan
+    compose("up", "-d")
+    child = check()
+    assert compose("up", "-d").count("keep ") == 3
+    before = [inspect(s)["Id"] for s in ("owner", "side", "other")]
+    compose("restart", "-t", "0", "side")
+    assert check() != child
+    compose("exec", "owner", "sh", "-ec",
+            f"test ! -e /proc/{child}/status || grep -q zombie /proc/{child}/status")
+    owner["command"] = "sleep 303"
+    save()
+    compose("up", "-d", "-t", "0")
+    check()
+    after = [inspect(s)["Id"] for s in ("owner", "side", "other")]
+    assert before[0] != after[0] and before[1] != after[1] and before[2] == after[2]
+    compose("stop", "-t", "0", "owner")
+    for _ in range(80):
+        if not inspect("side")["State"]["Running"]:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError("joiner survived namespace init")
+    assert inspect("other")["State"]["Running"]
+    compose("down", "-t", "0")
+    assert not invoke("docker", "ps", "-aq")
+    # An owner exit must cancel a delayed retry, even when no sidecar
+    # process is alive for the kernel to kill.
+    side.update(restart="always", command="false")
+    save()
+    compose("up", "-d")
+    for _ in range(120):
+        row = inspect("side")
+        if row["State"]["Restarting"] and row["RestartCount"] >= 4:
+            break
+        time.sleep(0.04)
+    else:
+        raise AssertionError(row)
+    compose("stop", "-t", "0", "owner")
+    for _ in range(50):
+        row = inspect("side")
+        if row["State"]["Status"] == "exited":
+            break
+        time.sleep(0.04)
+    else:
+        raise AssertionError(row)
+    compose("down", "-t", "0")
+    print("Verified shared PID visibility, private roots, descendant cleanup and owner replacement")
+
+
 def identities(root, config, compose, invoke, inspect):
     reader = dict(image="alpine", user="12345:23456", volumes=["./src:/app:ro"],
                   command=["sh", "-ec", "touch /tmp/owned; exec sleep 300"],
@@ -794,6 +881,7 @@ def exercise(wick, root, host, mode, stage, phase=None):
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
         application(root, config, compose, invoke, inspect)
+        pid_services(config, compose, invoke, inspect)
         policies(config, compose, invoke, inspect)
         identities(root, config, compose, invoke, inspect)
         networks(root, config, compose, invoke, inspect)

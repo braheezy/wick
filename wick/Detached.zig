@@ -52,6 +52,7 @@ read_only: bool = true,
 read_only_root: bool = false,
 private_tmp: bool = false,
 explicit_private_pid: bool = false,
+pid_peer: ?PidPeer = null,
 project: bool = false,
 created_s: i64 = 0,
 started_ns: u64 = 0,
@@ -68,6 +69,8 @@ grace: ?u8 = null,
 logs: @import("Logs.zig") = .{},
 // Console-only transports enforce a cumulative wire budget.
 used: usize = 0,
+
+pub const PidPeer = struct { index: u16, id: [64]u8 };
 
 pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
     self.read_only = true;
@@ -283,6 +286,7 @@ const Networks = struct {
 };
 
 fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
+    var pid_mode: [74]u8 = undefined;
     var timestamp: [31]u8 = undefined;
     var health_args: [33][]const u8 = undefined;
     const wire = @import("compose/wire.zig");
@@ -344,7 +348,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .PortBindings = @import("publish.zig").Ports{ .bindings = server.bindings.slice() },
             .ExtraHosts = self.extra_hosts,
             .NetworkMode = if (self.private) network_name else if (server.online) "default" else "none",
-            .PidMode = if (self.explicit_private_pid) "private" else "",
+            .PidMode = if (self.pid_peer) |peer| try std.fmt.bufPrint(&pid_mode, "container:{s}", .{peer.id}) else if (self.explicit_private_pid) "private" else "",
             .Privileged = false,
             .ReadonlyRootfs = self.read_only_root,
             .Tmpfs = if (self.private_tmp) .{ .@"/tmp" = "" } else null,

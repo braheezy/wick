@@ -187,6 +187,25 @@ pub fn build(
     return reconcile(arena, project, snapshot, command, null, null);
 }
 
+// A live init is essential, even with --no-deps. Resolve before
+// BuildKit, pulls or teardown so an invalid edit leaves the stack intact.
+fn validatePid(services: Map, service: Map, supported: bool) !void {
+    const mode = service.get("pid") orelse return;
+    if (eq(u8, mode.string, "private")) return;
+    if (!supported) return error.SharedPidNamespaceUnavailable;
+    const peer = std.mem.cutPrefix(u8, mode.string, "service:") orelse
+        return error.SharedPidNamespaceUnavailable;
+    const owner = services.get(peer) orelse return error.PidOwnerRequired;
+    if (replicas.count(owner.object) != 1) return error.AmbiguousPidOwner;
+    if (owner.object.get("pid")) |parent| {
+        if (!eq(u8, parent.string, "private")) return error.NestedPidNamespace;
+    }
+    const deps = service.get("depends_on") orelse return error.PidOwnerRequired;
+    const edge = deps.object.get(peer) orelse return error.PidOwnerRequired;
+    if (eq(u8, edge.object.get("condition").?.string, "service_completed_successfully"))
+        return error.PidOwnerMustRun;
+}
+
 pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, force: ?Map, temporary: ?Str) ![]Step {
     try validate(arena, snapshot);
     const name = project.get("name").?.string;
@@ -195,13 +214,12 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     const order = indices[0..services.count()];
     var inventory = Inventory{};
     var budget = try inventory.index(arena, snapshot, name, network.projectName(project), services, temporary);
+    var replacing: [model.services_max]bool = @splat(false);
     const starting = command == .up or command == .plan or command == .run;
     if (starting) {
         var needed = budget.count;
         for (services.values()) |service| {
-            if (service.object.get("pid")) |pid| {
-                if (!eq(u8, pid.string, "private")) return error.SharedPidNamespaceUnavailable;
-            }
+            try validatePid(services, service.object, snapshot.service_pid);
             needed += replicas.count(service.object);
             if (needed > snapshot.capacity) return error.InsufficientServiceSlots;
         }
@@ -248,14 +266,22 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                     });
                 }
             }
+            // A namespace dies with its init. Recreate all joiners when
+            // their owner is replaced, even if their own hashes match.
+            const pid_peer = if (service.get("pid")) |pid| std.mem.cutPrefix(u8, pid.string, "service:") else null;
+            const replace_peer = if (pid_peer) |peer| replacing[services.getIndex(peer).?] else false;
+            const first = startup.items.len;
             try template.expand(arena, &startup, &inventory, budget.reserved, .{
                 .temporary_alias = if (one_off) alias else null,
                 .desired = desired,
                 .digest = local,
                 // An empty target set means the entire active project.
-                .force = if (force) |targets| targets.count() == 0 or targets.contains(key) else false,
+                .force = replace_peer or (if (force) |targets| targets.count() == 0 or targets.contains(key) else false),
                 .grace_s = grace_s,
             });
+            for (startup.items[first..]) |step| {
+                if (step.action == .create) replacing[index] = true;
+            }
         }
         // Unclaimed records are replacements or surplus replicas. Explicit
         // lifecycle commands visit all existing numbers regardless of scale.
@@ -299,7 +325,7 @@ fn uniqueAlias(arena: Allocator) !Str {
 
 const HostConfig = struct {
     NetworkMode: Str,
-    explicit_private_pid: bool = false,
+    pid_mode: Str = "",
     PortBindings: ?publish.Ports,
     Mounts: []const mounts.Mount,
     ExtraHosts: []const Str,
@@ -310,9 +336,9 @@ const HostConfig = struct {
         try writer.beginObject();
         try writer.objectField("NetworkMode");
         try writer.write(self.NetworkMode);
-        if (self.explicit_private_pid) {
+        if (self.pid_mode.len != 0) {
             try writer.objectField("PidMode");
-            try writer.write("private");
+            try writer.write(self.pid_mode);
         }
         if (!self.AutoRemove) {
             if (self.policy.mode != .no) {
@@ -489,6 +515,11 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         for (volumes) |v| if (eq(u8, v.Type, "bind") and !in.snapshot.shared_project)
             return error.RestartNeedsLiveProject;
     }
+    const pid_mode: Str = if (service.get("pid")) |pid| blk: {
+        if (eq(u8, pid.string, "private")) break :blk "private";
+        const peer = std.mem.cutPrefix(u8, pid.string, "service:") orelse return error.SharedPidNamespaceUnavailable;
+        break :blk try std.fmt.allocPrint(arena, "container:{s}-{s}-1", .{ name, peer });
+    } else "";
     const config = Config{
         .Image = image,
         .Cmd = cmd,
@@ -496,7 +527,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Env = env,
         .WorkingDir = cwd,
         .HostConfig = .{
-            .explicit_private_pid = service.contains("pid"),
+            .pid_mode = pid_mode,
             .policy = policy,
             .ExtraHosts = extra_hosts,
             .NetworkMode = if (private) @as(Str, "wick") else "none",
@@ -1059,5 +1090,23 @@ test "shared PID requests cannot silently start private workloads" {
             const temporary: ?Str = if (command == .run) "app" else null;
             try std.testing.expectError(error.SharedPidNamespaceUnavailable, reconcile(arena, project.object, snapshot, command, null, temporary));
         }
+    }
+}
+
+test "PID sharing requires one live private namespace owner before mutation" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const cases = [_]struct { Str, anyerror }{
+        .{ "app: {image: x, pid: host}", error.SharedPidNamespaceUnavailable },
+        .{ "db: {image: x, scale: 2}, app: {image: x, pid: 'service:db'}", error.AmbiguousPidOwner },
+        .{ "db: {image: x, pid: 'service:base'}, base: {image: x}, app: {image: x, pid: 'service:db'}", error.NestedPidNamespace },
+        .{ "db: {image: x}, app: {image: x, pid: 'service:db', depends_on: {db: {condition: service_completed_successfully}}}", error.PidOwnerMustRun },
+    };
+    for (cases) |case| {
+        const yaml = try std.fmt.allocPrint(arena, "services: {{{s}}}", .{case[0]});
+        const project = try model.normalize(arena, yaml, .{ .fallback = "trial" });
+        const services = project.object.get("services").?.object;
+        try std.testing.expectError(case[1], validatePid(services, services.get("app").?.object, true));
     }
 }

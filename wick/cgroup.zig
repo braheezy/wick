@@ -151,6 +151,17 @@ pub fn freeze(index: u16, enabled: bool) !void {
     try set(paths[index].ptr, "{d}", .{@intFromBool(enabled)});
 }
 
+// Linux 6.12.121 Documentation/admin-guide/cgroup-v2.rst,
+// cgroup.kill and cgroup.events. A PID namespace joiner is not init.
+// Kill only its descendants and wait for migration/exit accounting.
+pub fn drain(index: u16) !bool {
+    const kill_paths = slots.paths(root ++ "/work", false, "/cgroup.kill");
+    const events = slots.paths(root ++ "/work", false, "/cgroup.events");
+    if (try counter(events[index].ptr, "populated ") == 0) return true;
+    try set(kill_paths[index].ptr, "1", .{});
+    return false;
+}
+
 pub fn frozen(index: u16) !bool {
     const paths = slots.paths(root ++ "/work", false, "/cgroup.events");
     return try counter(paths[index].ptr, "frozen ") == 1;

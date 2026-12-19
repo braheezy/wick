@@ -398,6 +398,30 @@ pub fn spawnWithInput(fd: i32, mode: Mode, cache: bool, arg: ?[*:0]const u8, inp
     return spawnSlot(fd, mode, cache, arg, input, 0, null, null, false);
 }
 
+// Linux 6.12.121 kernel/pid_namespace.c pidns_install and
+// kernel/nsproxy.c setns(pidfd). Only future children switch PID
+// namespaces. Restore the single-threaded supervisor before any other fork.
+fn cloneService(flags: u32, owner: ?i32) usize {
+    if (owner) |target| {
+        const original = linux.pidfd_open(linux.getpid(), 0);
+        if (original <= std.math.maxInt(i32)) {
+            const fd: i32 = @intCast(original);
+            defer close(fd);
+            if (target >= 0 and linux.setns(target, linux.CLONE.NEWPID) == 0) {
+                const child = linux.syscall5(.clone, flags, 0, 0, 0, 0);
+                if (child == 0) return child;
+                if (linux.setns(fd, linux.CLONE.NEWPID) != 0) std.process.exit(53);
+                if (child <= std.math.maxInt(i32)) return child;
+            }
+        }
+    }
+    const child = linux.syscall5(.clone, flags | linux.CLONE.NEWPID, 0, 0, 0, 0);
+    // Preserve normal exit reporting if the owner exited during launch.
+    // Never execute the requested image in a substitute namespace.
+    if (child == 0 and owner != null) std.process.exit(126);
+    return child;
+}
+
 pub fn spawnSlot(
     fd: i32,
     mode: Mode,
@@ -427,9 +451,9 @@ pub fn spawnSlot(
     // Linux 6.8 arm64 clone(2), with a private address space and SIGCHLD.
     // Only explicit connected workloads share the dedicated VM's eth0.
     const network_flags: u32 = if (mode.host()) 0 else linux.CLONE.NEWNET;
-    const flags = linux.CLONE.NEWPID | linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
+    const flags = linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
         linux.CLONE.NEWIPC | network_flags | @as(u32, @backingInt(linux.SIG.CHLD));
-    const pid = linux.syscall5(.clone, flags, 0, 0, 0, 0);
+    const pid = cloneService(flags, if (saved) |record| record.pid_owner else null);
     if (pid > std.math.maxInt(i32)) {
         close(output[1]);
         close(diagnostic[1]);

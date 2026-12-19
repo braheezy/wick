@@ -421,6 +421,23 @@ fn retains(self: *const Server, fd: i32) bool {
         self.execution.fd == fd or self.volume_store.fd == fd;
 }
 
+// Engine v1.52 HostConfig.PidMode container:<name>. Resolve by
+// canonical Compose identity, then pin the full ID through start.
+fn pidPeer(self: *Server, owner: ?compose.Owner, name: []const u8) !Detached.PidPeer {
+    const caller = owner orelse return error.PidOwnerRequired;
+    const pool = self.pool orelse return error.RequiresPair;
+    for (pool.all()) |slot| {
+        if (slot.state != .running or slot.detached.restarting) continue;
+        const d = &slot.detached;
+        if (!std.mem.eql(u8, d.name[0..d.name_len], name)) continue;
+        const target = d.identity.get() orelse break;
+        if (!std.mem.eql(u8, caller.project, target.project) or target.number != 1 or
+            std.mem.eql(u8, caller.service, target.service) or d.pid_peer != null) break;
+        return .{ .index = slot.index, .id = slot.identity };
+    }
+    return error.PidOwnerRequired;
+}
+
 fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     var images: [compose.slots]compose.Image = undefined;
     var digests: [compose.slots]@import("image.zig").Digest = undefined;
@@ -477,6 +494,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .volumes = self.volumes,
         .publish = self.nat != null,
         .restart_policies = true,
+        .service_pid = true,
         .image_users = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
@@ -703,7 +721,13 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         // Engine API v1.52 ContainerCreate returns 404 for a missing local image.
         const image_run = !std.mem.eql(u8, value.Image, "wick-fixture:latest");
         if (self.serving() and !image_run) return error.UnsupportedFixture;
-        if (!@import("policy.zig").accepts(value.HostConfig, value.User, image_run)) {
+        var security = value.HostConfig;
+        var peer: ?Detached.PidPeer = null;
+        if (std.mem.cutPrefix(u8, security.PidMode, "container:")) |target| {
+            peer = try self.pidPeer(value.WickCompose, target);
+            security.PidMode = "";
+        }
+        if (!@import("policy.zig").accepts(security, value.User, image_run)) {
             const message = "{\"message\":\"unsupported container security options\"}";
             return respond(fd, "400 Bad Request", message);
         }
@@ -811,6 +835,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         detached.tty = value.Tty;
         detached.read_only_root = host.ReadonlyRootfs;
         detached.private_tmp = private_tmp;
+        detached.pid_peer = peer;
         detached.explicit_private_pid = std.mem.eql(u8, host.PidMode, "private");
         detached.open_stdin = value.OpenStdin or value.AttachStdin;
         const container_name = detached.name[0..detached.name_len];
@@ -1038,6 +1063,11 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             return;
         }
         if (post and std.mem.eql(u8, action, "/start") and self.state == .created) {
+            if (self.detached.pid_peer) |peer| {
+                const target = self.pool.?.all()[peer.index];
+                if (target.state != .running or target.detached.restarting or !std.mem.eql(u8, &target.identity, &peer.id))
+                    return respond(fd, "409 Conflict", "{\"message\":\"PID namespace owner changed\"}");
+            }
             if (self.detached.project and self.writeback != null and self.writeback.?.initial)
                 return respond(fd, "409 Conflict", "{\"message\":\"sync workspace first\"}");
             // Pool services always use the acknowledged binary log path.
@@ -2026,4 +2056,38 @@ test "mixed live grants retain the lease until the last service exits" {
     users.update(project, true, false);
     try std.testing.expectEqual(0, access.load(.acquire));
     try std.testing.expectEqual(2, lease.load(.acquire));
+}
+
+test "PID joins pin one running owner in the same project" {
+    const t = std.testing;
+    var requester = Server{ .listener = -1 };
+    var pool: Pool = undefined;
+    try pool.init(t.allocator, &requester, 2);
+    defer pool.deinit(t.allocator);
+    const hash: [64]u8 = @splat('a');
+    const owner = compose.Owner{ .project = "trial", .service = "db", .hash = &hash };
+    var caller = compose.Owner{ .project = "trial", .service = "side", .hash = &hash };
+    const target = pool.records[1];
+    const name = "trial-db-1";
+    target.detached.identity = try compose.Identity.init(owner, name);
+    @memcpy(target.detached.name[0..name.len], name);
+    target.detached.name_len = name.len;
+    target.identity = @splat('f');
+    target.state = .running;
+    const peer = try requester.pidPeer(caller, name);
+    try t.expectEqual(1, peer.index);
+    try t.expectEqualSlices(u8, &target.identity, &peer.id);
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(null, name));
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(owner, name));
+    caller.project = "elsewhere";
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, name));
+    caller.project = "trial";
+    target.detached.restarting = true;
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, name));
+    target.detached.restarting = false;
+    target.detached.pid_peer = peer;
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, name));
+    target.detached.pid_peer = null;
+    target.state = .exited;
+    try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, name));
 }

@@ -100,6 +100,7 @@ pub const Container = struct {
 
 pub const Snapshot = struct {
     restart_policies: bool = false,
+    service_pid: bool = false,
     image_users: bool = false,
     shared_project: bool = false,
     named_networks: bool = false,

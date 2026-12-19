@@ -76,10 +76,9 @@ partial requests and peer disconnects during shutdown.
 fixture](COMPOSE.md#cold-application-build-and-recovery) with an empty
 image store, a fresh BuildKit VM, separate build and runtime secrets,
 selective rebuilds, failure handling and HTTP service. Verified named
-volume data and rebuilt image reuse after both VMs stopped. Config handles
-shared PID declarations in optional profiles. Explicit private PID mode
-runs. Shared namespace execution for `pid: host` and `pid: service:NAME`
-remains open.
+volume data and rebuilt image reuse after both VMs stopped. Verified [service PID sharing](COMPOSE.md#service-pid-sharing)
+with private roots, restart policies, runtime secrets, selective replacement
+and owner teardown. Guest-wide `pid: host` remains unsupported.
 
 ## Native Dev Containers in Wick
 

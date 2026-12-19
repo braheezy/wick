@@ -49,7 +49,7 @@ waiting: ?u8 = null,
 automatic: bool = false,
 
 pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
-    var slot: ?Live = try Live.start(fd, id, connected, null, .none, 0, -1, .fresh);
+    var slot: ?Live = try Live.start(fd, id, connected, null, .none, 0, -1, .fresh, null);
     defer if (slot) |*live| live.deinit();
     while (slot) |*live| {
         const timeout_ms = try live.prepare();
@@ -69,6 +69,7 @@ pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
 const Observer = @import("monitor/observer.zig");
 const Live = struct {
     member: ?*Observer.Member = null,
+    joiner_exited: bool = false,
     service: Service,
     job: Job,
     polls: [11]linux.pollfd,
@@ -128,7 +129,7 @@ const Live = struct {
         restart: *@import("rootfs.zig").LaunchRecord,
     };
 
-    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16, root_fd: i32, source: Source) !Live {
+    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16, root_fd: i32, source: Source, peer: ?u16) !Live {
         // The final writer closes on execve or startup failure. Do not join
         // the child's mount namespace while it is still assembling the root.
         // A restart takes ownership of the original private mapping, including
@@ -138,6 +139,16 @@ const Live = struct {
             else => try @import("rootfs.zig").LaunchRecord.create(),
         };
         errdefer saved.destroy();
+        if (peer) |index| {
+            saved.pid_owner = -1;
+            if (pool.?.slots[index]) |*owner| {
+                const s = &owner.service;
+                if (s.saved.pid_owner == null and s.waiting == null and s.grace_ms < 0) {
+                    const raw = linux.fcntl(s.target, linux.F.DUPFD_CLOEXEC, 0);
+                    if (raw <= std.math.maxInt(i32)) saved.pid_owner = @intCast(raw);
+                }
+            }
+        }
         saved.root_fd = root_fd;
         saved.prepared = false;
         saved.vip_port = 0;
@@ -300,7 +311,7 @@ const Live = struct {
             errdefer saved.destroy();
             try cgroup.cleanup(index);
         }
-        slot.* = Live.start(fd, id, published, pool, mode, index, root_fd, .{ .restart = saved }) catch |err| {
+        slot.* = Live.start(fd, id, published, pool, mode, index, root_fd, .{ .restart = saved }, null) catch |err| {
             std.debug.print("restart {s}\n", .{@errorName(err)});
             return;
         };
@@ -318,6 +329,12 @@ const Live = struct {
     fn schedule(live: *Live, code: u8) !bool {
         const s = &live.service;
         if (s.policy_fd < 0 or s.grace_ms >= 0 or !s.saved.prepared) return false;
+        if (s.saved.pid_owner) |owner| {
+            // The owner may itself be restarting. Its new namespace must
+            // never be selected by an old sidecar's automatic retry.
+            var event = linux.pollfd{ .fd = owner, .events = linux.POLL.IN, .revents = 0 };
+            if (linux.poll(@ptrCast(&event), 1, 0) != 0) return false;
+        }
         const current = now();
         const uptime = s.started.durationTo(current).toMilliseconds();
         _ = s.attempts.next(s.saved.policy, code, uptime) orelse return false;
@@ -371,7 +388,8 @@ const Live = struct {
         }
         const polls = &live.polls;
         const self = &live.service;
-        if (polls[1].fd < 0 and polls[2].fd < 0) polls[3].fd = self.target;
+        if (live.joiner_exited) return 1;
+        if (self.saved.pid_owner != null or (polls[1].fd < 0 and polls[2].fd < 0)) polls[3].fd = self.target;
         if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
         if (polls[4].fd < 0 and self.refresh_pending) try live.refresh();
         var stop_ms = Channel.minimum(try self.timeout(), self.channel.preparePoll(&polls[9]));
@@ -387,7 +405,7 @@ const Live = struct {
 
     fn probing(live: *const Live) bool {
         const s = &live.service;
-        return live.polls[4].fd < 0 and s.saved.prepared and s.saved.timing != null and
+        return !live.joiner_exited and live.polls[4].fd < 0 and s.saved.prepared and s.saved.timing != null and
             s.grace_ms < 0 and !s.frozen and s.action == 0 and !s.relaunch;
     }
 
@@ -419,9 +437,23 @@ const Live = struct {
         const self = &live.service;
         if (self.waiting != null) {
             try live.drainRequests();
+            if (self.saved.pid_owner != null and polls[3].revents != 0 and self.restart_fd >= 0) {
+                close(self.restart_fd);
+                self.restart_fd = -1;
+            }
             return live.remaining() == 0;
         }
-        if (polls[3].revents != 0 and polls[4].fd < 0) return true;
+        if (polls[3].revents != 0 and polls[4].fd < 0) {
+            if (self.saved.pid_owner == null or !self.saved.prepared) return true;
+            // A descendant may still hold either output pipe open.
+            live.joiner_exited = true;
+            polls[3].fd = -1;
+        }
+        if (live.joiner_exited) {
+            const empty = try cgroup.drain(self.slot_index);
+            if (empty and polls[1].fd < 0 and polls[2].fd < 0 and
+                self.execution == null and live.probe.pid < 0) return true;
+        }
         if (polls[8].revents != 0) try self.reportRefresh(try live.reapRefresh(false));
         if (polls[4].revents != 0) {
             if (self.pool) |pool| try live.setup(pool) else polls[4].fd = -1;
@@ -805,7 +837,7 @@ const Pool = struct {
     fn park(self: *Pool, index: usize) !void {
         const live = &self.slots[index].?;
         const service = &live.service;
-        if (service.waiting != null) return;
+        if (service.waiting != null or live.joiner_exited) return;
         if (live.polls[4].fd >= 0 or service.channel.mode.attached()) return;
         if (service.action != 0 or service.relaunch) return;
         if (service.grace_ms >= 0 or service.samples != 0) return;
@@ -870,13 +902,20 @@ const Pool = struct {
             // An import grants the previous snapshot acknowledgement.
             return awaiting == 'V' and std.mem.eql(u8, line, "1 V W apply\n");
         }
-        const secret = n == 28 and buf[26] == 'S';
-        if (n == 25 or n == 27 or secret) {
+        // Wick pool v1 optional P + bank + slot suffix follows stream
+        // mode and the optional secret marker. Decode before stripping it.
+        const peer = if ((n == 30 or n == 31) and buf[n - 4] == 'P')
+            try limits.resolve(buf[n - 3], buf[n - 2], self.slots.len)
+        else
+            null;
+        const secret = (n == 28 or (peer != null and n == 31)) and buf[26] == 'S';
+        if (n == 31 and !secret) return error.BadServiceCommand;
+        if (n == 25 or n == 27 or secret or peer != null) {
             var mode: stream.Mode = .none;
-            if (n == 27 or secret) {
-                if (self.pages == null or buf[24] != ' ') return error.BadServiceCommand;
+            if (n == 27 or secret or peer != null) {
+                if ((self.pages == null and (secret or buf[25] != '0')) or buf[24] != ' ') return error.BadServiceCommand;
                 mode = switch (buf[25]) {
-                    '0' => if (secret) .none else return error.BadServiceCommand,
+                    '0' => if (secret or peer != null) .none else return error.BadServiceCommand,
                     '1'...'4' => @fromBackingInt(@intCast(buf[25])),
                     @backingInt(stream.Mode.logs) => .logs,
                     else => return error.BadServiceCommand,
@@ -892,7 +931,7 @@ const Pool = struct {
                 try agent.seedClock(request.unix_ns.?);
                 self.seeded = true;
             }
-            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1, if (secret) .secret else .fresh);
+            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1, if (secret) .secret else .fresh, peer);
             self.active.set(slot.*.?.service.slot_index);
             return false;
         }
@@ -968,7 +1007,17 @@ const Pool = struct {
         while (prepare.next()) |i| {
             const live = &self.slots[i].?;
             delay = Channel.minimum(delay, try live.prepare());
-            if (live.service.waiting != null) continue;
+            if (live.service.waiting != null) {
+                if (live.service.saved.pid_owner) |owner| {
+                    // All previous child descriptors were released before
+                    // backoff. Watch only the pinned owner during the delay.
+                    live.polls[3] = .{ .fd = owner, .events = linux.POLL.IN, .revents = 0 };
+                    sources[used - 3] = &live.polls[3];
+                    storage[used] = live.polls[3];
+                    used += 1;
+                }
+                continue;
+            }
             for (&live.polls, 0..) |*item, j| {
                 item.revents = 0;
                 if (item.fd < 0) continue;

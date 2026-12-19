@@ -238,7 +238,13 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
             while (mask.* != 0) {
                 const i = group * 64 + @ctz(mask.*);
                 std.debug.assert(i < self.server.pool.?.all().len);
-                if (try self.commands[i].take(Server.slots.id(i), &self.signal_frame)) |bytes| {
+                const cmd = &self.commands[i];
+                if (cmd.start.load(.acquire) != 0) {
+                    if (cmd.peer) |peer| {
+                        return self.takeJoin(i, peer);
+                    }
+                }
+                if (try cmd.take(Server.slots.id(i), &self.signal_frame)) |bytes| {
                     self.signal_frame[1] = Server.slots.bank(i);
                     return bytes;
                 }
@@ -251,6 +257,33 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
         return null;
     }
     return self.commands[0].take(self.number, &self.signal_frame);
+}
+
+// Wick pool v1. The PID target follows the optional secret marker.
+// Keep generation checks on the VM owner thread, independent of slot reuse.
+fn takeJoin(self: *Session, i: usize, peer: @import("Detached.zig").PidPeer) !?[]const u8 {
+    const cmd = &self.commands[i];
+    const owner = &self.commands[peer.index];
+    // A lower numbered joiner may be drained first.
+    // Dispatch the owner before selecting its namespace.
+    if (owner.start.load(.acquire) != 0 and
+        std.mem.eql(u8, &owner.next_id, &peer.id))
+    {
+        const first = try owner.take(Server.slots.id(peer.index), &self.signal_frame) orelse return null;
+        self.signal_frame[1] = Server.slots.bank(peer.index);
+        return first;
+    }
+    const bytes = try cmd.take(Server.slots.id(i), &self.signal_frame) orelse return null;
+    // Never join a replacement in a recycled slot. A
+    // self reference selects the failed-launch path.
+    const index = if (std.mem.eql(u8, &owner.dispatched_id, &peer.id)) peer.index else i;
+    self.signal_frame[1] = Server.slots.bank(i);
+    const end = if (bytes.len == 25) blk: {
+        self.signal_frame[24..26].* = .{ ' ', '0' };
+        break :blk @as(usize, 26);
+    } else bytes.len - 1;
+    self.signal_frame[end..][0..4].* = .{ 'P', Server.slots.bank(index), Server.slots.id(index), '\n' };
+    return self.signal_frame[0 .. end + 4];
 }
 
 fn process(self: *Session) !usize {
@@ -1021,6 +1054,10 @@ test "detached stop survives backpressure and is delivered once to the current r
 // acquiring them also observes the preceding start for the same slot.
 const Commands = struct {
     stream_mode: stream_wire.Mode = .none,
+    peer: ?@import("Detached.zig").PidPeer = null,
+    next_id: [64]u8 = @splat(0),
+    // Only the VM owner reads/writes this copy after taking a start.
+    dispatched_id: [64]u8 = @splat(0),
     resize: std.atomic.Value(u32) = .init(0),
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
@@ -1043,6 +1080,8 @@ const Commands = struct {
             const timestamp = std.math.cast(u63, ns) orelse return error.InvalidHostTime;
             const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
             self.stream_mode = record.detached.attach.mode;
+            self.peer = record.detached.pid_peer;
+            self.next_id = record.identity;
             // Release transfers sole packet ownership to the VM owner.
             self.secrets = record.secrets;
             record.secrets = null;
@@ -1113,6 +1152,7 @@ const Commands = struct {
                 packet.destroy();
                 self.secrets = null;
             }
+            self.dispatched_id = self.next_id;
             const ns = self.start.swap(0, .acquire);
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
             const n = try request.encode(output);
@@ -1486,4 +1526,49 @@ test "a busy PIPE secret grant keeps a banked log-only start pending" {
     var entries: [@import("runtime_secrets.zig").limit]@import("runtime_secrets.zig").Entry = undefined;
     try t.expectEqualStrings("second", (try received.parse(&entries))[0].value);
     try t.expect(try session.pollControl(true) == null);
+}
+
+test "dispatch a banked PID owner first and reject stale slot reuse" {
+    const t = std.testing;
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    const index = Server.slots.bank_size;
+    var primary = Server{ .listener = -1 };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &primary, index + 1);
+    defer pool.deinit(t.allocator);
+    var session = Session{
+        .io = t.io,
+        .server = &primary,
+        .context = &primary,
+        .wake = Wake.notify,
+        .phase = .running,
+        .detached = true,
+        .notify = .{ 0, -1 },
+    };
+    const owner = pool.records[index];
+    owner.state = .running;
+    owner.identity = @splat('a');
+    owner.start_pending = true;
+    primary.state = .running;
+    primary.start_pending = true;
+    primary.detached.pid_peer = .{ .index = index, .id = owner.identity };
+    try t.expect(try session.publishSlot(&primary));
+    try t.expect(try session.publishSlot(owner));
+    const first = (try session.pollControl(true)).?;
+    try t.expectEqual(Server.slots.bank(index), first[1]);
+    const second = (try session.pollControl(true)).?;
+    try t.expectEqualStrings(" 0P11\n", second[24..]);
+    try t.expect(try session.pollControl(true) == null);
+
+    owner.identity = @splat('b');
+    owner.start_pending = true;
+    try t.expect(try session.publishSlot(owner));
+    _ = (try session.pollControl(true)).?;
+    primary.start_pending = true;
+    primary.detached.attach.mode = .logs;
+    try t.expect(try session.publishSlot(&primary));
+    const stale = (try session.pollControl(true)).?;
+    try t.expectEqualStrings(" 5P 1\n", stale[24..]);
 }

@@ -330,6 +330,21 @@ the last 16 KiB of UIO. PID 1 copies the packet to the service launch mapping,
 clears the payload and releases the slot before another secret start. The
 mapping lives through exec sessions and is unmapped at service teardown.
 
+For [service PID sharing](COMPOSE.md#service-pid-sharing) the host
+appends `P`, one bank byte and one slot byte before the newline, after
+the mode digit and optional secret marker. Use mode 0 without streams.
+The VM owner checks the full ID at dispatch and sends a self reference
+on stale identity so the launcher exits 126. The guest pins the owner's
+pidfd for the lifetime of the retained launch record. Linux setns with
+CLONE_NEWPID changes the namespace of future children. The single-threaded
+supervisor restores its own namespace for children immediately after
+clone. A failed join never runs the workload in a fallback namespace.
+
+A joining service has its own cgroup. Watch its pidfd even with open
+pipes. On exit, use cgroup.kill for surviving descendants and wait for
+cgroup.events to report an empty group before slot reuse. During retry
+backoff the owner's pidfd wakes the pool if the namespace disappears.
+
 The host selects
 `1 PIPE` only when the reserved region is available to the pool.
 A streaming start appends a space and one mode digit to DET or PUB
