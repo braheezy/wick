@@ -535,7 +535,21 @@ pub fn build(b: *std.Build) void {
     });
     linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_tree });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = guest_tree });
+    const managed = wick and volumes and nat and parity and tree and !replay;
+    options.addOption(bool, "managed", managed);
+    if (managed) for (1..boot.max_cpus + 1) |n| {
+        for ([_]u16{ 2048, 4096, 8192 }) |size| {
+            const tree_name = b.fmt("managed-{d}-{d}", .{ n, size });
+            const machine_layout = boot.calculate(size) catch unreachable;
+            linux_probe.root_module.addAnonymousImport(tree_name, .{ .root_source_file = boardTree(b, @intCast(n), machine_layout, .ring) });
+        }
+    };
     const signed_linux = signProbe(b, linux_probe);
+    const installed = b.step("wick-runtime", "Install Wick and its signed engine");
+    installed.dependOn(install_client);
+    if (managed and root != null) {
+        installed.dependOn(&b.addInstallFile(signed_linux, "libexec/wick-engine").step);
+    } else installed.dependOn(&b.addFail("Use -Dwick -Dwick-parity -Dwick-volumes -Dwick-nat -Dtree -Dfs-root=/").step);
     const monitor = b.step("wick-monitor-test", "Exercise the ARM64 Datadog checks on a disposable pool");
     if (wick and parity and tree and root != null and !volumes and !nat) {
         const test_agent = b.addSystemCommand(&.{ "python3", "-B" });

@@ -28,6 +28,9 @@ timer: xev.Completion = .{},
 timer_armed: bool = false,
 log_timer: xev.Completion = .{},
 log_armed: bool = false,
+idle_timer: xev.Completion = .{},
+idle_armed: bool = false,
+idle_since: ?i64 = null,
 
 const Watch = struct {
     completion: xev.Completion = .{},
@@ -539,6 +542,7 @@ fn accept(self: *HostLoop, server: *Server) !void {
             Server.close(fd);
             return;
         }
+        self.idle_since = null;
         self.occupied.set(i);
         const client = &self.clients[i];
         std.debug.assert(client.fd < 0);
@@ -546,6 +550,51 @@ fn accept(self: *HostLoop, server: *Server) !void {
         client.count = 0;
         client.read(&self.loop);
     }
+}
+
+fn idleExpired(ctx: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result) xev.CallbackAction {
+    const self: *HostLoop = @ptrCast(@alignCast(ctx.?));
+    self.idle_armed = false;
+    return .disarm;
+}
+
+// A stopped container still owns inspectable state. Only an empty pool
+// can disappear automatically. Timer callbacks never perform teardown.
+fn idle(self: *HostLoop, server: *Server) bool {
+    if (server.idle_seconds == 0) return false;
+    if (self.occupied.count() != 0 or self.transfer.worker != null or
+        server.volume_store.op != .idle or server.pool.?.preparing() != null)
+    {
+        self.idle_since = null;
+        return false;
+    }
+    for (server.pool.?.all()) |slot| if (slot.state != .empty) {
+        self.idle_since = null;
+        return false;
+    };
+    const now = self.loop.now();
+    if (self.idle_since == null) self.idle_since = now;
+    if (self.idle_armed) return false;
+    const remaining = self.idle_since.? + @as(i64, server.idle_seconds) * 1000 - now;
+    if (remaining <= 0) {
+        // A BuildKit solve can be working remotely before its Docker import.
+        const fd = c.open("build.lock", c.O_RDONLY | c.O_NOFOLLOW | c.O_CLOEXEC);
+        if (fd >= 0) {
+            defer Server.close(fd);
+            if (c.flock(fd, c.LOCK_EX | c.LOCK_NB) != 0) {
+                self.idle_since = null;
+                return self.armIdle(@as(u64, server.idle_seconds) * 1000);
+            }
+        } else if (std.c._errno().* != c.ENOENT) return false;
+        return true;
+    }
+    return self.armIdle(@intCast(remaining));
+}
+
+fn armIdle(self: *HostLoop, ms: u64) bool {
+    self.loop.timer(&self.idle_timer, ms, self, idleExpired);
+    self.idle_armed = true;
+    return false;
 }
 
 // Return after one complete client action or one guest notification.
@@ -604,6 +653,10 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                         Server.close(fd);
                     };
                 }
+                return .client;
+            }
+            if (self.idle(server)) {
+                server.stopping = true;
                 return .client;
             }
             self.logDeadlines(server.pool.?);

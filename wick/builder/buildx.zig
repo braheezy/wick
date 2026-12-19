@@ -28,12 +28,28 @@ pub fn run(
     const builder = self.builder orelse
         self.environ.getPosix("BUILDX_BUILDER") orelse "wick-native";
     if (builder.len == 0 or builder[0] == '-') return error.InvalidBuilder;
-    const prefix = [_]Str{
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const managed = self.environ.getPosix("DOCKER_HOST") == null and self.environ.getPosix("BUILDX_BUILDER") == null and self.builder == null;
+    const c = @import("c");
+    var lease: i32 = -1;
+    defer if (lease >= 0) {
+        _ = c.close(lease);
+    };
+    const prefix: []const Str = if (managed) blk: {
+        const home = self.environ.getPosix("HOME") orelse return error.MissingHome;
+        const lock = try std.fmt.allocPrintSentinel(a, "{s}/.wick/build.lock", .{home}, 0);
+        lease = c.open(lock.ptr, c.O_CREAT | c.O_RDWR | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c_uint, 0o600));
+        if (lease < 0 or c.flock(lease, c.LOCK_SH | c.LOCK_NB) != 0) return error.BuilderLease;
+        _ = try @import("../runtime/local.zig").manage(a, self.environ, .builder);
+        break :blk &.{ "/usr/bin/env", try std.fmt.allocPrint(a, "DOCKER_HOST={s}", .{self.host}), try std.fmt.allocPrint(a, "BUILDX_CONFIG={s}/.wick/buildx", .{home}), "docker-buildx", @tagName(command), "--builder", builder };
+    } else &.{
         "docker", "--host", self.host, "buildx", @tagName(command), "--builder", builder,
     };
-    var argv: [prefix.len + 258]Str = undefined;
+    var argv: [7 + 258]Str = undefined;
     if (args.len > argv.len - prefix.len) return error.TooManyArguments;
-    @memcpy(argv[0..prefix.len], &prefix);
+    @memcpy(argv[0..prefix.len], prefix);
     @memcpy(argv[prefix.len..][0..args.len], args);
 
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = self.environ });

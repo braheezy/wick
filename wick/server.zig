@@ -2,6 +2,7 @@
 // One client at a time. Attach and wait keep separate connections until the child exits.
 const std = @import("std");
 const c = @import("c");
+pub const Settings = @import("runtime/Settings.zig");
 pub const ring = @import("transport/ring.zig");
 pub const Scheduler = @import("replay/Scheduler.zig");
 pub const Bulk = @import("replay/Bulk.zig");
@@ -85,6 +86,7 @@ state: enum { empty, created, running, exited } = .empty,
 // as an external identity in a long-lived session.
 number: u8 = '0',
 shutdown_fd: i32 = -1,
+idle_seconds: u32 = 0,
 stopping: bool = false,
 identity: [64]u8 = @splat('0'),
 exit_code: u8 = 0,
@@ -106,6 +108,11 @@ step: usize = 0,
 peers: [4]i32 = @splat(-1),
 
 pub fn open(self: *Server, replay: bool) !void {
+    return self.openAt(replay, false);
+}
+
+// Managed launchers set cwd to the user's locked, private state directory.
+pub fn openAt(self: *Server, replay: bool, managed: bool) !void {
     if (replay) {
         self.* = .{ .listener = -1, .replay = true };
         return;
@@ -113,9 +120,12 @@ pub fn open(self: *Server, replay: bool) !void {
     self.* = .{ .listener = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0) };
     if (self.listener < 0) return error.SocketFailed;
     errdefer close(self.listener);
-    if (c.mkdtemp(&self.directory) == null) return error.DirectoryFailed;
-    errdefer removeDir(&self.directory);
-    const name = try std.fmt.bufPrint(&self.path, "{s}/docker.sock", .{self.directory});
+    if (managed) self.directory[0] = 0 else if (c.mkdtemp(&self.directory) == null) return error.DirectoryFailed;
+    errdefer if (!managed) removeDir(&self.directory);
+    const name = if (managed)
+        try std.fmt.bufPrint(&self.path, "docker.sock", .{})
+    else
+        try std.fmt.bufPrint(&self.path, "{s}/docker.sock", .{self.directory});
     var address = std.mem.zeroes(c.struct_sockaddr_un);
     address.sun_family = c.AF_UNIX;
     address.sun_len = @sizeOf(@TypeOf(address));
@@ -174,7 +184,7 @@ pub fn deinit(self: *Server) void {
     if (self.index != 0 or self.job_id != null or self.inputs != null) return; // Borrowed listener.
     close(self.listener);
     unlink(&self.path);
-    removeDir(&self.directory);
+    if (self.directory[0] != 0) removeDir(&self.directory);
 }
 
 // macOS 27.2 SDK poll.h and sys/socket.h (MSG_DONTWAIT). Bound idle clients so a disconnect

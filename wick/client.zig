@@ -9,29 +9,58 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var arg_memory: [4096]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&arg_memory);
     const args = init.args.toSlice(fixed.allocator()) catch std.process.exit(125);
-    const host = init.environ.getPosix("DOCKER_HOST") orelse "";
+    dispatch(init.environ, args) catch |err| {
+        std.debug.print("wick: {s}\n", .{@errorName(err)});
+        std.process.exit(1);
+    };
+}
+
+fn dispatch(env: std.process.Environ, args: []const [:0]const u8) !void {
+    const local = @import("runtime/local.zig");
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (args.len < 2 or std.mem.eql(u8, args[1], "--help")) return writeAll(1, local.help);
+    if (args.len == 3 and std.mem.eql(u8, args[2], "--help") and (std.mem.eql(u8, args[1], "build") or std.mem.eql(u8, args[1], "run"))) return writeAll(1, local.help);
+    if (std.mem.eql(u8, args[1], "engine")) {
+        if (args.len == 2 or std.mem.eql(u8, args[2], "--help")) return writeAll(1, local.help);
+        const cmd = std.meta.stringToEnum(local.Command, args[2]) orelse return error.InvalidEngineCommand;
+        if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
+        if (cmd != .start and cmd != .restart and cmd != .config and cmd != .login and args.len != 3) return error.InvalidArguments;
+        _ = try local.command(a, env, cmd, args[3..]);
+        return;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "docker") and std.mem.eql(u8, args[2], "setup")) {
+        _ = try local.manage(a, env, .setup);
+        return;
+    }
+    const docker = @import("runtime/docker.zig");
+    if (docker.supports(args[1]) and (!std.mem.eql(u8, args[1], "run") or !docker.nativeRun(args[2..]))) {
+        return docker.run(a, env, args[1..]);
+    }
+    const host = env.getPosix("DOCKER_HOST") orelse if (args.len >= 3 and (std.mem.eql(u8, args[1], "run") or std.mem.eql(u8, args[1], "build"))) try local.manage(a, env, .start) else "";
     if (args.len >= 2 and std.mem.eql(u8, args[1], "build")) {
-        buildCommand(args[2..], host, init.environ) catch |err| {
+        buildCommand(args[2..], host, env) catch |err| {
             std.debug.print("wick build: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
         return;
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "compose")) {
-        const code = composeCommand(args[2..], host, init.environ) catch |err| {
+        const code = composeCommand(args[2..], host, env) catch |err| {
             std.debug.print("wick compose: {s}\n", .{@errorName(err)});
             if (err == error.Usage) std.debug.print("{s}", .{@import("compose/cli.zig").usage});
             std.process.exit(1);
         };
         std.process.exit(code);
     }
-    if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 5 or args.len > 70 or
+    if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 4 or args.len > 70 or
         !std.mem.eql(u8, args[1], "run"))
     {
-        std.debug.print("usage: DOCKER_HOST=unix:///path/to/docker.sock wick run --rm --network none [--secret id=NAME,src=FILE|env=VAR[,type=env,target=NAME]] IMAGE [COMMAND...]\n", .{});
+        std.debug.print("usage: wick run --rm [--network none] [--secret id=NAME,src=FILE|env=VAR[,type=env,target=NAME]] IMAGE [COMMAND...]\n", .{});
         std.process.exit(125);
     }
-    const code = run(host, args[2..], init.environ) catch |err| {
+    const code = run(host, args[2..], env) catch |err| {
         std.debug.print("wick run: {s}\n", .{@errorName(err)});
         std.process.exit(125);
     };
@@ -91,7 +120,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         try source.append(&packet, environ);
         i += 1;
     }
-    if (!remove or !isolated or i == argv.len or argv.len - i > 33 or std.mem.startsWith(u8, argv[i], "-")) return error.InvalidArguments;
+    if (!remove or i == argv.len or argv.len - i > 33 or std.mem.startsWith(u8, argv[i], "-")) return error.InvalidArguments;
     const image = argv[i];
     const args = argv[i + 1 ..];
     var encoded: [runtime.encoded_max]u8 = undefined;
@@ -106,13 +135,22 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .Cmd = args,
         .AttachStdout = true,
         .AttachStderr = true,
-        .HostConfig = .{ .NetworkMode = "none", .AutoRemove = true },
+        .HostConfig = .{ .NetworkMode = if (isolated) @as(Str, "none") else "default", .AutoRemove = true },
     }, .{}, &body);
-    return createLocal(path, "/create", body.buffered(), response) catch |err| {
-        if (err != error.MissingImage) return err;
-        try pull(path, image, response);
-        return createLocal(path, "/create", body.buffered(), response);
-    };
+    // Another client may already be fetching the same missing image.
+    // Retry only a rejected transfer. Never repeat an ambiguous create.
+    for (0..200) |_| {
+        return createLocal(path, "/create", body.buffered(), response) catch |err| {
+            if (err != error.MissingImage) return err;
+            pull(path, image, response) catch |failure| {
+                if (failure != error.ImageTransferBusy) return failure;
+                _ = c.poll(null, 0, 100);
+                continue;
+            };
+            return createLocal(path, "/create", body.buffered(), response);
+        };
+    }
+    return error.ImageTransferBusy;
 }
 
 fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ) !u8 {
@@ -273,6 +311,10 @@ pub const Response = struct {
             const end = std.mem.indexOf(u8, self.data[0..self.len], "\r\n\r\n") orelse continue;
             const status = try parseStatus(self.data[0..end]);
             if (status == 404 and expected == 201) return error.MissingImage;
+            if (status == 409 and std.mem.startsWith(u8, route, "/images/create?")) {
+                try self.finish(fd);
+                if (std.mem.eql(u8, self.data[end + 4 .. self.len], "{\"message\":\"image transfer busy\"}")) return error.ImageTransferBusy;
+            }
             if (status != expected) return error.RequestRejected;
             self.len -= end + 4;
             std.mem.copyForwards(u8, self.data[0..self.len], self.data[end + 4 ..][0..self.len]);

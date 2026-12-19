@@ -251,7 +251,7 @@ pub fn run(
         return @import("execute.zig").run(arena, result.object, .{
             .commands = options.commands,
             .code = code,
-            .host = host,
+            .host = if (environ.getPosix("DOCKER_HOST") == null and !(op == .build and (options.dry or builds.print))) try @import("../runtime/local.zig").manage(arena, environ, .start) else host,
             .environ = environ,
             .builds = builds.*,
             .force = if (options.force) selection.targets else null,

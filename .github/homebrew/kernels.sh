@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Produce the two pinned kernels from the same inputs as build.zig.
+set -euo pipefail
+mkdir -p dist
+for kind in stream builder; do
+  work=$(mktemp -d)
+  cp guest/kernel/{Dockerfile,packages.sha256,wisp.config} "$work/"
+  if [[ $kind == stream ]]; then
+    printf '\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n' >> "$work/wisp.config"
+  else
+    cat guest/kernel/builder.config >> "$work/wisp.config"
+  fi
+  docker buildx build --platform linux/arm64 --output "type=local,dest=$work/out" "$work"
+  (cd "$work/out" && sha256sum -c "$OLDPWD/guest/kernel/$kind.sha256")
+  cp "$work/out/Image" "dist/wick-linux-$kind"
+  cp "$work/out/config" "dist/$kind.config"
+done
+# Ship the exact corresponding upstream source alongside the configs.
+curl -fsSL --retry 3 -o dist/linux-6.12.121.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.121.tar.xz
+echo "7b2d2012e6ec4014dd5c4762100e110bc48ee03852ca687afde8a21e85d62608  dist/linux-6.12.121.tar.xz" | sha256sum -c -
+tar -xOf dist/linux-6.12.121.tar.xz linux-6.12.121/LICENSES/preferred/GPL-2.0 > dist/LICENSE.linux

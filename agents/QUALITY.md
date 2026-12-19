@@ -50,26 +50,46 @@ limits. It prefers a `lizard` executable on PATH, then uses the gate's lookup.
 ## CI and Homebrew releases
 
 [CI](../.github/workflows/ci.yml) runs on Apple Silicon macOS without a VM.
-Keep the Zig version in `build.zig.zon`, the CI archive digest and the
-`zig` resource in `braheezy/homebrew-tap` aligned. The formula installs
-`wick` and `wisp-diagnostic`. Running containers requires a separate Wick
-engine and `DOCKER_HOST=unix:///absolute/path/to/docker.sock`.
+Keep the Zig pin in `build.zig.zon`, CI archive digest and
+[formula template](../.github/homebrew/runtime.rb) aligned. Protect
+`v*` tags and restrict reviewers of the `release` environment.
+Set the `HOMEBREW_APP_CLIENT_ID` variable and `HOMEBREW_APP_PRIVATE_KEY`
+secret for a GitHub App with contents write access to the tap.
 
-Before the first release, publish `Formula/wick.rb` on the
-tap's main branch and make `braheezy/wick` readable by Homebrew. Protect
-`v*` tags. Configure the `release` environment with the `HOMEBREW_APP_ID`
-variable and `HOMEBREW_APP_PRIVATE_KEY` secret for a GitHub App with
-contents write access to the tap. Restrict who can deploy to that environment.
+1. Push a protected version tag on tested main. Stable tags publish automatically.
+2. The [release workflow](../.github/workflows/release.yml) builds and checks
+   both ARM64 kernels, builds a macOS 26 Apple Silicon bottle, uninstalls the
+   source build, pours the bottle and runs offline formula tests. Kernel
+   source, configurations, license and binaries ship as release assets.
+3. Review the pending tap deployment. Only stable versions update
+   `Formula/wick.rb`. Keep all binary artifacts out of the tap.
+4. Verify with `brew install --force-bottle braheezy/tap/wick`, then
+   `brew test braheezy/tap/wick`. On a Mac with virtualization and network
+   access, run `python3 -B wick/harness/installed_test.py "$(command -v wick)"`.
+   This test uses a temporary HOME including its own Docker context.
 
-Keep only the formula in the tap. Pin the initial 0.0.0 source to a public
-commit until the first stable release. Store bottles in GitHub Releases and keep local
-test artifacts under `zig-out/`.
+### Local runtime
 
-1. Tag a tested main commit with a version such as `v0.1.0`.
-2. The [release workflow](../.github/workflows/release.yml) builds a bottle,
-   uninstalls the source build, pours the bottle, runs the offline formula
-   tests and attaches it to a draft.
-3. Review and publish the draft. Stable publication updates only
-   `Formula/wick.rb` using the published asset digest and tagged commit.
-   Prereleases leave the tap unchanged.
-4. Verify with `brew install braheezy/tap/wick` and `brew test braheezy/tap/wick`.
+`wick run --rm alpine echo hello` starts one engine under `~/.wick` and
+creates a private socket, a persistent image store and a sparse 1 GiB
+volume disk. No login agent or environment export is required. Native
+Compose uses the same engine. An explicit DOCKER_HOST selects a separate
+endpoint. `wick docker setup` creates a context without switching to it.
+Use `docker --context wick ps` with the engine running. External clients
+cannot cold-start Wick. Docker CLI handles commands outside the native
+client subset. Engine API support still determines which requests work.
+
+- `wick engine status` is passive. Use `doctor`, `logs` or `socket` for diagnosis.
+- `wick engine config --cpus 4 --memory 4G --idle-seconds 600` saves settings.
+  Apply with `wick engine restart` after stopping workloads. Defaults are
+  two CPUs, 8 GiB, 32 slots and ten minutes idle. Zero disables the timer.
+  Only empty pools can stop automatically. Stopping the engine discards
+  live container state. Images and named volumes survive.
+- `wick engine restart --project-ro "$PWD"` grants a single project root
+  for that session. Use `--project-rw` only for intentional writable access.
+- `wick engine login on` opts in to startup at the next login for Homebrew
+  installs. Use `wick engine login off` to remove Wick's LaunchAgent.
+- First build downloads the checksum-pinned BuildKit payload and creates
+  a private sparse 16 GiB cache disk. Buildx connects to the local builder
+  VM, which powers down independently after idle. Explicit builder choices
+  retain the existing external Buildx path.

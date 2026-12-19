@@ -17,7 +17,7 @@ def render(source, tag, revision, asset=None, digest=None):
     head = f'  license "Apache-2.0"\n  head "{url}.git", branch: "main"'
     if source.count(head) != 1:
         raise ValueError("Unexpected Wick formula")
-    before, after = source.split(head)
+    before, _ = source.split(head)
     stable = re.compile(
         rf'^  url "{re.escape(url)}\.git"(?:, tag: "v(\d+\.\d+\.\d+)")?, revision: "[0-9a-f]{{40}}"\n'
         r'  version "(\d+\.\d+\.\d+)"\n(?:\n  bottle do\n.*?^  end\n\n)?\Z', re.M | re.S
@@ -44,7 +44,14 @@ def render(source, tag, revision, asset=None, digest=None):
     sha256 {bottle[1]}: "{digest}"
   end
 '''
-    return before + replacement + "\n" + head + after
+    # The tagged source owns the matching runtime layout and kernel pins.
+    here = Path(__file__).resolve().parent
+    runtime = (here / "runtime.rb").read_text()
+    for name in ("stream", "builder"):
+        pin = here.parents[1] / "guest/kernel" / (name + ".sha256")
+        runtime = runtime.replace(f"@{name.upper()}@", pin.read_text().split()[0])
+    runtime = runtime.replace("@ASSETS@", f"{url}/releases/download/{tag}")
+    return before + replacement + "\n" + head + "\n" + runtime
 
 
 def publish(tag, revision):

@@ -155,6 +155,15 @@ pub fn main(init: std.process.Init) !void {
             args = args[0 .. args.len - 1];
         }
     }
+    if (trial.store != null and args.len > expected and std.mem.eql(u8, args[args.len - 1], "managed")) {
+        if (!@import("options").managed) return error.UnsupportedEngine;
+        const settings = try @import("wick").Settings.read(init.io, .cwd());
+        trial.managed = true;
+        trial.cpus = settings.cpus;
+        trial.ram_mib = @as(u16, settings.memory_gib) * 1024;
+        trial.idle_seconds = settings.idle_seconds;
+        args = args[0 .. args.len - 1];
+    }
     var volume_path: ?[]const u8 = null;
     if (volumes_enabled) {
         if (trial.store == null or args.len <= expected) return error.MissingVolumeDisk;
@@ -182,6 +191,7 @@ pub fn main(init: std.process.Init) !void {
         trial.serve = true;
         args = args[0..expected];
     }
+    if (trial.managed and trial.slot_count != 32) return error.InvalidManagedPool;
     const lose_exit = trial.store != null and fs_enabled and args.len > expected and
         std.mem.eql(u8, args[args.len - 1], "lose-exit");
     if (lose_exit) args = args[0 .. args.len - 1];
@@ -583,8 +593,9 @@ fn imageSession(
     var server: @import("wick") = undefined;
     if (trial.inputs) |inputs| {
         server = .{ .listener = -1, .inputs = inputs };
-    } else try server.open(false);
+    } else try server.openAt(false, trial.managed);
     defer server.deinit();
+    server.idle_seconds = trial.idle_seconds;
     if (trial.serve) server.shutdown_fd = signals.fd;
     var workspace: @import("wick").Workspace = undefined;
     if (trial.replica) {
@@ -629,7 +640,7 @@ fn imageSession(
     server.prepared.overlay = trial.overlay;
     server.volumes = volumes_enabled;
     var pool: @import("wick").Pool = undefined;
-    if (trial.slot_count) |count| try pool.admit(std.heap.page_allocator, &server, count, @import("options").ram_mib);
+    if (trial.slot_count) |count| try pool.admit(std.heap.page_allocator, &server, count, trial.ram_mib);
     defer if (trial.slot_count != null) pool.deinit(std.heap.page_allocator);
     server.lose_exit = lose_exit;
     trial.foreground = &server;
@@ -653,6 +664,10 @@ fn imageSession(
 }
 
 const Trial = struct {
+    managed: bool = false,
+    cpus: u8 = @import("options").cpus,
+    ram_mib: u16 = @import("options").ram_mib,
+    idle_seconds: u32 = 0,
     host_pid: ?[]const u8 = null,
     monitor: ?[]const u8 = null,
     serve: bool = false,
@@ -718,6 +733,31 @@ fn streamPool(trial: Trial) bool {
 
 const seedGuest = @import("wick").seedGuest;
 
+fn bootMachine(io: std.Io, image: []const u8, trial: Trial, ring_tree: bool) !*Vm {
+    if (@import("options").managed and trial.managed) {
+        inline for (1..5) |n| {
+            inline for (.{ 2048, 4096, 8192 }) |size| {
+                if (trial.cpus == n and trial.ram_mib == size) {
+                    const name = comptime std.fmt.comptimePrint("managed-{d}-{d}", .{ n, size });
+                    return bootTree(io, image, trial, @embedFile(name));
+                }
+            }
+        }
+        return error.UnknownMachineShape;
+    }
+    if (ring_tree) return bootTree(io, image, trial, @embedFile("ring_dtb"));
+    return bootTree(io, image, trial, dtb);
+}
+
+fn bootTree(io: std.Io, image: []const u8, trial: Trial, comptime tree: []const u8) !*Vm {
+    const vm = try Vm.init(std.heap.page_allocator, .{ .kernel = image, .cpu_count = trial.cpus, .ram_mib = trial.ram_mib, .dtb = tree, .initramfs = initramfs });
+    seedGuest(io, vm, tree) catch |err| {
+        try vm.deinit();
+        return err;
+    };
+    return vm;
+}
+
 fn bootOnce(
     io: std.Io,
     image: []const u8,
@@ -727,18 +767,7 @@ fn bootOnce(
     trial: Trial,
 ) !void {
     const ring_tree = streamPool(trial) or trial.profile_disk or trial.port == .ring;
-    const vm = try Vm.init(std.heap.page_allocator, .{
-        .kernel = image,
-        .cpu_count = @import("options").cpus,
-        .ram_mib = @import("options").ram_mib,
-        .dtb = if (ring_tree) @embedFile("ring_dtb") else dtb,
-        .initramfs = initramfs,
-    });
-    const seeded = if (ring_tree) seedGuest(io, vm, @embedFile("ring_dtb")) else seedGuest(io, vm, dtb);
-    seeded catch |err| {
-        try vm.deinit();
-        return err;
-    };
+    const vm = try bootMachine(io, image, trial, ring_tree);
     var changes: Generation = undefined;
     if (trial.generations) |mode| {
         changes.start(io, &generation_page, mode) catch |err| {
@@ -840,12 +869,12 @@ fn bootGuest(
         }
         if (trial.store) |dir| {
             server.guest_bytes = ram.len;
-            server.guest_cpus = @import("options").cpus;
+            server.guest_cpus = trial.cpus;
             server.setImageStore(.{
                 .io = io,
                 .allocator = std.heap.page_allocator,
                 .dir = dir,
-                .budget = .forSession(@import("options").ram_mib, trial.slot_count orelse 1),
+                .budget = .forSession(trial.ram_mib, trial.slot_count orelse 1),
             });
         }
         server.source = if (trial.store == null) trial.source else null;
@@ -952,7 +981,7 @@ fn bootGuest(
         }
     }
     const verified = try result;
-    if (online != @import("options").cpus) return error.MissingGuestCpu;
+    if (online != trial.cpus) return error.MissingGuestCpu;
     if (net_enabled) {
         const net = &devices.net;
         std.log.info("net udp={d} tx={d} rx={d} drops={d} kicks={d} copied={d} irq={d} ipv6={d}", .{

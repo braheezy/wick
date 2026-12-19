@@ -1,5 +1,25 @@
 # Wisp and Wick product roadmap
 
+## Installed Wick runtime
+
+The first public bottle (v0.1.0) contains the client and diagnostic.
+The next release includes the signed Wisp-backed engine, Linux images and
+on-demand builder. Require a fresh-home run of the [installed test](../wick/harness/installed_test.py)
+on Apple Silicon in addition to the offline Homebrew test.
+
+```sh
+brew install braheezy/tap/wick
+wick run --rm alpine echo "hello from wick"
+```
+
+The local launcher owns initial storage, process lifecycle, the Docker
+socket and readiness. The engine still shares its boot implementation
+with the signed Linux probe. Separate the remaining trial parsing from
+the production entry point as the boot interface evolves. Keep project
+grants explicit. Future work includes project-scoped automatic discovery
+and replacing the remaining Docker CLI dispatch with native commands.
+See [release and runtime checks](QUALITY.md#ci-and-homebrew-releases).
+
 **Storage A–E implemented.** [Transport measurements](WORKSPACES.md#workspace-transport) favor staging small batches with the manifest. Shared pages remain experimental. [Parallel scans and session readiness](WORKSPACES.md#parallel-scans-and-session-readiness) reduced command latency. Full host discovery still dominates large command barriers. The [recent-file probe](WORKSPACES.md#recent-file-latency) met the 1 ms median and 5 ms p95 targets at 4,608 files. First edits and the 100,000-file tree remain slow. Track [native Compose support](COMPOSE.md) in parallel.
 
 [Bidirectional workspaces](WORKSPACES.md#bidirectional-checkpoints) merge host and guest edits with both service slots stopped. Running watchers remain on [read-only follow](WORKSPACES.md#continuous-workspaces) or live binds.

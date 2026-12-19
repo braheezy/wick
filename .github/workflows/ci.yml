@@ -43,6 +43,9 @@ jobs:
 
       - name: Build release binaries
         run: |
-          zig build install wick-client -Doptimize=ReleaseSafe
+          brew install dtc libslirp
+          zig build install wick-runtime wick-builder -Doptimize=ReleaseSafe \
+            -Dwick=true -Dtree=true -Dfs-root=/ -Dwick-parity=true -Dwick-volumes=true -Dwick-nat=true
+          zig-out/bin/wick engine status
           zig-out/bin/wisp-diagnostic
           zig-out/bin/wick compose --help
