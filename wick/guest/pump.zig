@@ -67,87 +67,136 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
         return error.BadNegotiation;
     defer if (data != fd and linux.close(data) != 0) std.process.exit(49);
     if (data != fd) try rawOutput(data);
-    var jobs: [2]Job = .{ .{}, .{} };
-    defer {
-        for (&jobs) |*job| _ = job.abort();
+    var pump = Pump{
+        .fd = fd,
+        .data = data,
+        .buf = &buf,
+        .network = network,
+        .region = region,
+        .cooperative = cooperative,
+        .coalesced = initial.op == .coalesced,
+    };
+    defer pump.abortAll();
+    try pump.run(initial);
+    if (region != null) try reportMapping(map_ns);
+}
+
+// The two slots share a single console and reply buffer. The caller owns
+// the mapping and consoles until both children have been reaped.
+const Pump = struct {
+    fd: i32,
+    data: i32,
+    buf: *[wire.maximum]u8,
+    network: bool,
+    region: ?*ring.Region,
+    cooperative: bool,
+    coalesced: bool,
+    jobs: [2]Job = .{ .{}, .{} },
+    sequence: [2]u32 = .{ 0, 0 },
+    transfers: [2]Transfer = .{ .{}, .{} },
+    last: u32 = 0,
+
+    fn abortAll(self: *Pump) void {
+        for (&self.jobs) |*job| _ = job.abort();
     }
-    var sequence = [_]u32{ 0, 0 };
-    var transfers = [_]Transfer{ .{}, .{} };
-    var last: u32 = 0;
-    var cmd = initial;
-    // One immediate retry per grant, then one per ms per slot for 90 s.
-    const immediate = wire.scheduled_jobs_max * (wire.stream_max + 1);
-    const retries: usize = if (cooperative) 2 * immediate + 2 * 90_000 else 0;
-    for (0..wire.scheduled_jobs_max * (wire.batches + 4) + retries + 1) |iteration| {
-        if (iteration != 0) {
-            var bytes: [32]u8 = undefined;
-            const n = linux.read(fd, &bytes, bytes.len);
-            if (n > bytes.len) return error.Disconnected;
-            cmd = try wire.Command.decode(bytes[0..n]);
-        }
-        if (cmd.op == .done) {
-            if (jobs[0].id != 0 or jobs[1].id != 0) return error.ActiveChildren;
-            if (region != null) try reportMapping(map_ns);
-            return;
-        }
-        const index = cmd.id % 2;
-        const job = &jobs[index];
-        const seq = &sequence[index];
-        const writer = cmd.op == .cache or cmd.op == .mixed or cmd.op == .build or cmd.op == .edits;
-        if (iteration == 0 or cmd.op == .start or writer or cmd.op == .paused or
-            cmd.op == .silent or cooperativeFixture(cmd))
-        {
-            if (cmd.id <= last or job.id != 0) return error.BadGeneration;
-            last = cmd.id;
-            const mixed = cmd.op == .mixed;
-            if (mixed and !network) return error.BadNetworkJob;
-            if (cmd.op == .cache and region == null) return error.NoRegion;
-            if (writer) {
-                for (&jobs) |*active| {
-                    if (active.id != 0 and active.writer) return error.CacheBusy;
-                }
+
+    fn run(self: *Pump, initial: wire.Command) !void {
+        var cmd = initial;
+        // One immediate retry per grant, then one per ms per slot for 90 s.
+        const immediate = wire.scheduled_jobs_max * (wire.stream_max + 1);
+        const retries: usize = if (self.cooperative) 2 * immediate + 2 * 90_000 else 0;
+        for (0..wire.scheduled_jobs_max * (wire.batches + 4) + retries + 1) |iteration| {
+            if (iteration != 0) {
+                var bytes: [32]u8 = undefined;
+                const n = linux.read(self.fd, &bytes, bytes.len);
+                if (n > bytes.len) return error.Disconnected;
+                cmd = try wire.Command.decode(bytes[0..n]);
             }
-            const paused = cmd.op == .paused;
-            if (paused and (region == null or (cmd.id != 1 and cmd.id != 4))) return error.BadPause;
-            if (cooperativeFixture(cmd) and !cooperative) return error.BadNegotiation;
-            if (!cooperative and cmd.op == .silent and cmd.id != 1) return error.BadGeneration;
-            const name: [*:0]const u8 = switch (cmd.op) {
-                .inspect => "INSPECT",
-                .build => "BUILD",
-                .edits => "EDITS",
-                .relay => "TAIL",
-                .silent => "SILENT",
-                .pause_out => "PAUSE_OUT",
-                .pause_err => "PAUSE_ERR",
-                .delayed => "DELAYED",
-                .paused => if (cmd.id == 1) "PAUSE_OUT" else "PAUSE_ERR",
-                .mixed => if (region != null) "MIXTAIL" else "MIX",
-                .cache => "CACHE",
-                else => if (region != null) "TAIL" else "BINARY",
-            };
-            const mode: @import("../transport/protocol.zig").Mode = switch (cmd.op) {
-                .mixed => .NET,
-                .cache, .build, .edits => .BLD,
-                else => .SRC,
-            };
-            const child = try @import("../agent.zig").spawnFixture(fd, mode, true, name);
-            job.* = .{
-                .id = cmd.id,
-                .child = child,
-                .writer = writer,
-                .mixed_report = mixed,
-                .streams = .{ .{ .fd = child.out }, .{ .fd = child.err } },
-            };
-            transfers[index] = .{ .streaming = switch (cmd.op) {
-                .inspect, .build, .edits, .relay => true,
-                else => false,
-            } };
-            seq.* = 0;
-            try reply(fd, .{ .kind = .started, .id = cmd.id, .value = 0 }, &buf);
-            continue;
+            if (cmd.op == .done) {
+                if (self.jobs[0].id != 0 or self.jobs[1].id != 0) return error.ActiveChildren;
+                return;
+            }
+            if (iteration == 0 or isLaunch(cmd)) {
+                try self.launch(cmd);
+            } else {
+                try self.dispatch(cmd);
+            }
         }
+        return error.CommandLimit;
+    }
+
+    fn isLaunch(cmd: wire.Command) bool {
+        return switch (cmd.op) {
+            .start, .cache, .mixed, .paused, .silent => true,
+            else => cooperativeFixture(cmd),
+        };
+    }
+
+    fn launch(self: *Pump, cmd: wire.Command) !void {
+        const index = cmd.id % self.jobs.len;
+        const job = &self.jobs[index];
+        const region = self.region;
+        const writer = switch (cmd.op) {
+            .cache, .mixed, .build, .edits => true,
+            else => false,
+        };
+        if (cmd.id <= self.last or job.id != 0) return error.BadGeneration;
+        const mixed = cmd.op == .mixed;
+        if (mixed and !self.network) return error.BadNetworkJob;
+        if (cmd.op == .cache and region == null) return error.NoRegion;
+        if (writer) {
+            for (&self.jobs) |*active| {
+                if (active.id != 0 and active.writer) return error.CacheBusy;
+            }
+        }
+        const paused = cmd.op == .paused;
+        if (paused and (region == null or (cmd.id != 1 and cmd.id != 4))) return error.BadPause;
+        if (cooperativeFixture(cmd) and !self.cooperative) return error.BadNegotiation;
+        if (!self.cooperative and cmd.op == .silent and cmd.id != 1) return error.BadGeneration;
+        const name: [*:0]const u8 = switch (cmd.op) {
+            .inspect => "INSPECT",
+            .build => "BUILD",
+            .edits => "EDITS",
+            .relay => "TAIL",
+            .silent => "SILENT",
+            .pause_out => "PAUSE_OUT",
+            .pause_err => "PAUSE_ERR",
+            .delayed => "DELAYED",
+            .paused => if (cmd.id == 1) "PAUSE_OUT" else "PAUSE_ERR",
+            .mixed => if (region != null) "MIXTAIL" else "MIX",
+            .cache => "CACHE",
+            else => if (region != null) "TAIL" else "BINARY",
+        };
+        const mode: @import("../transport/protocol.zig").Mode = switch (cmd.op) {
+            .mixed => .NET,
+            .cache, .build, .edits => .BLD,
+            else => .SRC,
+        };
+        const child = try @import("../agent.zig").spawnFixture(self.fd, mode, true, name);
+        job.* = .{
+            .id = cmd.id,
+            .child = child,
+            .writer = writer,
+            .mixed_report = mixed,
+            .streams = .{ .{ .fd = child.out }, .{ .fd = child.err } },
+        };
+        self.transfers[index] = .{ .streaming = switch (cmd.op) {
+            .inspect, .build, .edits, .relay => true,
+            else => false,
+        } };
+        self.last = cmd.id;
+        self.sequence[index] = 0;
+        try reply(self.fd, .{ .kind = .started, .id = cmd.id, .value = 0 }, self.buf);
+    }
+
+    fn dispatch(self: *Pump, cmd: wire.Command) !void {
+        const index = cmd.id % self.jobs.len;
+        const job = &self.jobs[index];
+        const seq = &self.sequence[index];
+        const fd = self.fd;
+        const region = self.region;
         if (job.id != cmd.id) return error.BadGeneration;
-        const transfer_state = &transfers[index];
+        const transfer_state = &self.transfers[index];
         if (transfer_state.streaming and cmd.op != .stream and cmd.op != .streams and
             cmd.op != .kill)
             return error.BadCommand;
@@ -156,52 +205,56 @@ pub fn serve(fd: i32, first: []const u8, network: bool) !void {
                 if (!transfer_state.streaming) return error.BadCommand;
                 const width: usize = if (cmd.op == .streams) wire.depth else 1;
                 const event = try transfer_state.readStream(job, seq, region.?, width);
-                try reply(fd, event, &buf);
+                try reply(fd, event, self.buf);
             },
             .live => {
                 const pages = region orelse return error.NoRegion;
-                try liveGrant(fd, &jobs, cmd, seq, pages, &buf);
+                try liveGrant(fd, &self.jobs, cmd, seq, pages, self.buf);
             },
             .probe => {
                 const pages = region orelse return error.NoRegion;
-                try probeGrant(fd, &jobs, cmd, seq, pages, &buf);
+                try probeGrant(fd, &self.jobs, cmd, seq, pages, self.buf);
             },
             .grant, .burst, .tail => {
-                if (cooperative) {
-                    try transfers[index].run(fd, cmd, job, seq, region.?, &buf);
-                } else try transfer(cmd, job, seq, region, initial.op == .coalesced, data, &buf);
+                if (self.cooperative) {
+                    try transfer_state.run(fd, cmd, job, seq, region.?, self.buf);
+                } else try transfer(cmd, job, seq, region, self.coalesced, self.data, self.buf);
             },
             .stop => {
-                for (&jobs) |*active| {
+                for (&self.jobs) |*active| {
                     if (active.id == 0 or active.abort() != 137) return error.BadShutdown;
                 }
-                try reply(fd, .{ .kind = .drained, .id = cmd.id, .value = jobs.len }, &buf);
+                try reply(fd, .{ .kind = .drained, .id = cmd.id, .value = self.jobs.len }, self.buf);
             },
-            .finish, .kill => {
-                if (transfer_state.streaming) {
-                    std.debug.assert(cmd.op == .kill);
-                    try job.cancelStream();
-                    try reply(fd, .{
-                        .id = cmd.id,
-                        .kind = if (job.draining == null) .exited else .draining,
-                        .value = job.draining orelse 137,
-                    }, &buf);
-                    continue;
-                }
-                const code = if (cmd.op == .kill) job.abort() else code: {
-                    const goal = wire.batches + @as(u32, @intFromBool(region != null));
-                    if (seq.* != goal) return error.PendingData;
-                    if (job.mixed_report) try reportMixed(job.child.out);
-                    for (&job.streams) |*stream| stream.close();
-                    break :code try job.reap();
-                };
-                try reply(fd, .{ .kind = .exited, .id = cmd.id, .value = code }, &buf);
-            },
+            .finish, .kill => try self.finish(cmd),
             else => return error.BadCommand,
         }
     }
-    return error.CommandLimit;
-}
+
+    fn finish(self: *Pump, cmd: wire.Command) !void {
+        const index = cmd.id % self.jobs.len;
+        const job = &self.jobs[index];
+        std.debug.assert(job.id == cmd.id);
+        if (self.transfers[index].streaming) {
+            std.debug.assert(cmd.op == .kill);
+            try job.cancelStream();
+            try reply(self.fd, .{
+                .id = cmd.id,
+                .kind = if (job.draining == null) .exited else .draining,
+                .value = job.draining orelse 137,
+            }, self.buf);
+            return;
+        }
+        const code = if (cmd.op == .kill) job.abort() else code: {
+            const goal = wire.batches + @as(u32, @intFromBool(self.region != null));
+            if (self.sequence[index] != goal) return error.PendingData;
+            if (job.mixed_report) try reportMixed(job.child.out);
+            for (&job.streams) |*stream| stream.close();
+            break :code try job.reap();
+        };
+        try reply(self.fd, .{ .kind = .exited, .id = cmd.id, .value = code }, self.buf);
+    }
+};
 
 // Report once after the timed exchange, outside the offer round trip.
 fn reportMapping(ns: i96) !void {

@@ -21,8 +21,9 @@ headers.
 ## Complexity
 
 Run `zig build wick-quality` for Wick changes. It runs the normal checks
-and [the Wick function limits](../wick/harness/complexity.py). Python 3 and
-uvx are required. The first run can download Lizard 1.26.2 into the uv cache.
+and [the Wick function limits](../wick/harness/complexity.py). The gate uses
+Lizard 1.26.2 from Python 3 when installed (`python3 -m lizard --version`).
+Otherwise it runs the same version through uvx, which may download it once.
 
 Keep functions below the safety limits of 50 cyclomatic complexity points
 and 120 non-comment lines. These are upper bounds. Prefer small functions
@@ -34,11 +35,12 @@ Existing exceptions are keyed by file and function. When a function
 improves, lower its allowance or remove it when it meets both limits.
 Investigate new violations before changing thresholds. The repository-wide
 `zig build complexity` report lists warnings without enforcing the Wick
-limits. It uses a local Lizard if available and otherwise uses uvx.
+limits. It prefers a `lizard` executable on PATH, then uses the gate's lookup.
 
 ## Other tools
 
-- `zig build lint` requires zlint.
+- `zig build lint` requires ZLint. Review warnings in changed files because
+  the command exits successfully when there are only warnings.
 - `zig build coverage` requires zig-cov. The instrumented test root is
   `src/wisp.zig`. This does not measure the separate Wick test suites.
 - `zig build test --fuzz=10000` exercises Wisp fuzz tests after queue changes.

@@ -8,7 +8,8 @@ Suggest commit messages after large changes.
 
 Run `zig build check` for routine Zig changes. For split-queue changes also run `zig build test --fuzz=10000`.
 
-For Wick changes run `zig build wick-quality` when Python 3 and uvx are available. It includes `check` and the [Wick complexity checks](agents/QUALITY.md). Keep only build module roots directly under `wick/`.
+For Wick changes run `zig build wick-quality` with Python 3 and either Lizard 1.26.2 or uvx. It includes `check` and the [Wick complexity checks](agents/QUALITY.md). Keep only build module roots directly under `wick/`.
+When ZLint is installed, run `zig build lint` and review warnings in changed Zig files.
 
 Load the `zig-tiger-style` skill before writing, reviewing, or refactoring Zig, including build scripts and generators. Use it to guide design and review the diff before handoff. If the skill is unavailable, apply these baseline rules:
 

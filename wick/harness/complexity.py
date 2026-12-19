@@ -1,6 +1,7 @@
 """Report repository complexity or check Wick's largest Zig functions."""
 
 import csv
+import importlib.metadata
 import io
 import shutil
 import subprocess
@@ -15,7 +16,6 @@ EXCEPTIONS = {
     "agent.zig:spawnSlot": (51, 120),
     "command_test.zig:main": (123, 198),
     "compose/build_config.zig:normalize": (57, 120),
-    "compose/cli.zig:run": (127, 198),
     "compose/execute.zig:run": (77, 120),
     "compose/model.zig:normalizeFiles": (76, 120),
     "compose/model.zig:normalizeService": (79, 120),
@@ -26,7 +26,6 @@ EXCEPTIONS = {
     "engine/Session.zig:exchange": (60, 120),
     "engine/Session.zig:process": (61, 120),
     "fixture.zig:main": (66, 120),
-    "guest/pump.zig:serve": (130, 166),
     "guest/rootfs.zig:run": (88, 129),
     "guest/service.zig:command": (52, 120),
     "guest/service.zig:cycle": (54, 120),
@@ -64,15 +63,22 @@ def check(output):
     print(f"Checked {count} Wick functions with {len(EXCEPTIONS)} existing exceptions")
 
 
+def pinned_lizard():
+    # pip --user can install the module without putting its script on PATH.
+    version = "1.26.2"
+    try:
+        if importlib.metadata.version("lizard") == version:
+            return [sys.executable, "-B", "-m", "lizard"]
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    return ["uvx", f"lizard@{version}"]
+
+
 if __name__ == "__main__":
-    # Preserve the standalone Lizard installation for the existing report.
-    # Pin the parser used for the numerical gate so scores are reproducible.
-    tool = ["uvx", "lizard@1.26.2"]
     if sys.argv[1:] == ["--check"]:
-        result = subprocess.run([*tool, "-l", "zig", "--csv", "wick"],
+        result = subprocess.run([*pinned_lizard(), "-l", "zig", "--csv", "wick"],
                                 stdout=subprocess.PIPE, text=True, check=True)
         check(result.stdout)
     else:
-        if shutil.which("lizard"):
-            tool = ["lizard"]
+        tool = ["lizard"] if shutil.which("lizard") else pinned_lizard()
         sys.exit(subprocess.call([*tool, "-l", "zig", "-i", "-1", *sys.argv[1:]]))

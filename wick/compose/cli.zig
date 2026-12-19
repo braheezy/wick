@@ -41,31 +41,169 @@ test "parallel flag clamps to the preparation budget" {
     }
 }
 
-fn lifecycleFlags(arena: std.mem.Allocator, flags: []const [:0]const u8, dry: *bool, timeout_s: *?u8) ![]const [:0]const u8 {
-    const filtered = try arena.alloc([:0]const u8, flags.len);
-    var n: usize = 0;
-    var j: usize = 0;
-    while (j < flags.len) : (j += 1) {
-        const arg = flags[j];
-        if (eq(u8, arg, "--dry-run")) {
-            dry.* = true;
-            continue;
+const Args = []const [:0]const u8;
+const Allocator = std.mem.Allocator;
+const Output = enum { json, profiles, services, images, quiet };
+
+// Arguments and parsed strings borrow argv or the invocation arena.
+// Complete validation before project discovery, environment reads or I/O.
+const Invocation = struct {
+    files: Files = .{},
+    env_files: std.ArrayList(Str) = .empty,
+    project: ?Str = null,
+    selection: @import("profiles.zig").Selection = .{},
+    command: ?plan.Command = null,
+    commands: @import("commands.zig").Options = .{},
+    builds: @import("bake.zig").Options = .{},
+    scales: @import("replicas.zig").Overrides = .{},
+    parallel: ?u8 = null,
+    timeout_s: ?u8 = null,
+    dry: bool = false,
+    force: bool = false,
+    resolve_files: bool = true,
+    output: Output = .json,
+
+    fn parse(self: *Invocation, arena: Allocator, args: Args) !void {
+        var index: usize = 0;
+        while (index < args.len and std.mem.startsWith(u8, args[index], "-")) : (index += 1) {
+            try self.global(arena, args, &index);
         }
-        const prefix = "--timeout=";
-        const raw = if (eq(u8, arg, "-t") or eq(u8, arg, "--timeout")) blk: {
-            j += 1;
-            if (j == flags.len) return error.Usage;
-            break :blk flags[j];
-        } else if (std.mem.startsWith(u8, arg, prefix)) arg[prefix.len..] else {
-            filtered[n] = arg;
-            n += 1;
-            continue;
+        if (index == args.len) return error.Usage;
+        const name = args[index];
+        const flags = args[index + 1 ..];
+        if (eq(u8, name, "config")) return self.config(flags);
+        const op = std.meta.stringToEnum(plan.Command, name) orelse return error.Usage;
+        self.command = op;
+        self.resolve_files = switch (op) {
+            .up, .plan, .run => true,
+            else => false,
         };
-        if (timeout_s.* != null) return error.Usage;
-        timeout_s.* = try @import("lifecycle.zig").seconds(raw);
+        switch (op) {
+            .logs, .ps, .exec, .run => {
+                if (self.dry) return error.Usage;
+                try self.commands.parse(arena, op, flags, &self.selection);
+            },
+            .build => {
+                const values = try arena.alloc(Str, flags.len);
+                for (flags, values) |arg, *v| v.* = arg;
+                try self.builds.parse(arena, values);
+                self.selection.mode = .build;
+                self.selection.targets = self.builds.names;
+                self.selection.dependencies = self.builds.dependencies;
+                self.dry = self.dry or self.builds.dry;
+            },
+            .up, .plan, .start, .stop, .restart, .down => try self.lifecycle(arena, op, flags),
+        }
     }
-    return filtered[0..n];
-}
+
+    fn global(self: *Invocation, arena: Allocator, args: Args, index: *usize) !void {
+        const arg = args[index.*];
+        if (eq(u8, arg, "--dry-run")) {
+            self.dry = true;
+            return;
+        }
+        const key = std.mem.sliceTo(arg, '=');
+        const value = if (key.len == arg.len)
+            try next(args, index)
+        else if (std.mem.startsWith(u8, key, "--"))
+            arg[key.len + 1 ..]
+        else
+            return error.Usage;
+
+        if (eq(u8, key, "--profile")) {
+            try self.selection.enabled.put(arena, value, .null);
+        } else if (eq(u8, key, "--env-file")) {
+            try self.env_files.append(arena, value);
+        } else if (eq(u8, key, "--parallel")) {
+            if (self.parallel != null) return error.Usage;
+            self.parallel = try parallelLimit(value);
+        } else if (eq(u8, key, "-f") or eq(u8, key, "--file")) {
+            try self.files.add(value);
+        } else if (eq(u8, key, "-p") or eq(u8, key, "--project-name")) {
+            self.project = value;
+        } else return error.Usage;
+    }
+
+    fn config(self: *Invocation, flags: Args) !void {
+        var selected = false;
+        var format = false;
+        for (flags) |arg| {
+            if (eq(u8, arg, "--no-env-resolution")) {
+                self.resolve_files = false;
+                continue;
+            }
+            if (format) {
+                if (!eq(u8, arg, "json")) return error.Usage;
+                format = false;
+                continue;
+            }
+            if (selected) return error.Usage;
+            selected = true;
+            if (eq(u8, arg, "--format")) {
+                format = true;
+            } else if (eq(u8, arg, "--format=json")) {
+                self.output = .json;
+            } else if (eq(u8, arg, "--services")) {
+                self.output = .services;
+            } else if (eq(u8, arg, "--profiles")) {
+                self.output = .profiles;
+            } else if (eq(u8, arg, "--images")) {
+                self.output = .images;
+            } else if (eq(u8, arg, "-q") or eq(u8, arg, "--quiet")) {
+                self.output = .quiet;
+            } else return error.Usage;
+        }
+        if (format) return error.Usage;
+        if (self.output == .services or self.output == .profiles) self.resolve_files = false;
+    }
+
+    fn lifecycle(self: *Invocation, arena: Allocator, op: plan.Command, flags: Args) !void {
+        const startup = op == .up or op == .plan;
+        self.selection.mode = if (startup) .startup else .lifecycle;
+        var detached = op == .plan;
+        var i: usize = 0;
+        while (i < flags.len) : (i += 1) {
+            const arg = flags[i];
+            if (eq(u8, arg, "--dry-run")) {
+                self.dry = true;
+            } else if (eq(u8, arg, "-t") or eq(u8, arg, "--timeout") or
+                std.mem.startsWith(u8, arg, "--timeout="))
+            {
+                if (op == .start or self.timeout_s != null) return error.Usage;
+                const raw = std.mem.cutPrefix(u8, arg, "--timeout=") orelse try next(flags, &i);
+                self.timeout_s = try @import("lifecycle.zig").seconds(raw);
+            } else if (!std.mem.startsWith(u8, arg, "-")) {
+                try self.selection.targets.put(arena, arg, .null);
+            } else if (!startup) {
+                return error.Usage;
+            } else if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
+                if (detached) return error.Usage;
+                detached = true;
+            } else if (eq(u8, arg, "--scale")) {
+                try self.scales.add(arena, try next(flags, &i));
+            } else if (std.mem.cutPrefix(u8, arg, "--scale=")) |scale| {
+                try self.scales.add(arena, scale);
+            } else if (eq(u8, arg, "--force-recreate")) {
+                self.force = true;
+            } else if (eq(u8, arg, "--no-deps")) {
+                self.selection.dependencies = false;
+            } else if (self.builds.mode != .auto) {
+                return error.Usage;
+            } else if (eq(u8, arg, "--build")) {
+                self.builds.mode = .force;
+            } else if (eq(u8, arg, "--no-build")) {
+                self.builds.mode = .never;
+            } else return error.Usage;
+        }
+        if (startup and !detached) return error.Usage;
+    }
+
+    fn next(args: Args, index: *usize) ![:0]const u8 {
+        index.* += 1;
+        if (index.* == args.len) return error.Usage;
+        return args[index.*];
+    }
+};
 
 pub fn run(
     arena: std.mem.Allocator,
@@ -76,138 +214,12 @@ pub fn run(
     code: *u8,
 ) !void {
     if (args.len == 1 and eq(u8, args[0], "--help")) return out.writeAll(usage);
-    var selection: @import("profiles.zig").Selection = .{};
-    var env_files: std.ArrayList(Str) = .empty;
-    var files: Files = .{};
-    var project: ?Str = null;
-    var i: usize = 0;
-    var dry = false;
-    var parallel: ?u8 = null;
-    while (i < args.len and std.mem.startsWith(u8, args[i], "-")) {
-        if (std.mem.startsWith(u8, args[i], "--file=")) {
-            try files.add(args[i]["--file=".len..]);
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, args[i], "--profile=")) {
-            try selection.enabled.put(arena, args[i]["--profile=".len..], .null);
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, args[i], "--env-file=")) {
-            try env_files.append(arena, args[i]["--env-file=".len..]);
-            i += 1;
-            continue;
-        }
-        if (eq(u8, args[i], "--dry-run")) {
-            dry = true;
-            i += 1;
-            continue;
-        }
-        if (std.mem.startsWith(u8, args[i], "--parallel=")) {
-            if (parallel != null) return error.Usage;
-            parallel = try parallelLimit(args[i]["--parallel=".len..]);
-            i += 1;
-            continue;
-        }
-        if (i + 1 >= args.len) return error.Usage;
-        const flag = args[i];
-        if (eq(u8, flag, "--profile")) {
-            try selection.enabled.put(arena, args[i + 1], .null);
-        } else if (eq(u8, flag, "--env-file")) {
-            try env_files.append(arena, args[i + 1]);
-        } else if (eq(u8, flag, "--parallel")) {
-            if (parallel != null) return error.Usage;
-            parallel = try parallelLimit(args[i + 1]);
-        } else if (eq(u8, flag, "-f") or eq(u8, flag, "--file")) {
-            try files.add(args[i + 1]);
-        } else if (eq(u8, flag, "-p") or eq(u8, flag, "--project-name")) {
-            project = args[i + 1];
-        } else return error.Usage;
-        i += 2;
-    }
-    if (i == args.len) return error.Usage;
-    var flags = args[i + 1 ..];
-    var resolve_files = true;
-    if (eq(u8, args[i], "config")) {
-        const filtered = try arena.alloc([:0]const u8, flags.len);
-        var n: usize = 0;
-        for (flags) |arg| {
-            if (eq(u8, arg, "--no-env-resolution")) {
-                resolve_files = false;
-                continue;
-            }
-            filtered[n] = arg;
-            n += 1;
-        }
-        flags = filtered[0..n];
-    }
-    const command = std.meta.stringToEnum(plan.Command, args[i]);
-    var timeout_s: ?u8 = null;
-    var commands: @import("commands.zig").Options = .{};
-    if (command) |op| {
-        if (op == .logs or op == .ps or op == .exec or op == .run) {
-            try commands.parse(arena, op, flags, &selection);
-            if (dry) return error.Usage;
-            flags = &.{};
-        } else if (op != .build) {
-            flags = try lifecycleFlags(arena, flags, &dry, &timeout_s);
-        }
-    }
-    const flag = if (flags.len == 0) "" else flags[0];
-    const json = flags.len == 2 and eq(u8, flag, "--format") and eq(u8, flags[1], "json");
-    var scales: @import("replicas.zig").Overrides = .{};
-    var force = false;
-    var builds: @import("bake.zig").Options = .{};
-    if (command) |op| {
-        if (op == .build) {
-            const values = try arena.alloc(Str, flags.len);
-            for (flags, values) |arg, *v| v.* = arg;
-            try builds.parse(arena, values);
-            selection.mode = .build;
-            selection.targets = builds.names;
-            selection.dependencies = builds.dependencies;
-            dry = dry or builds.dry;
-        } else if (op == .up or op == .plan) {
-            selection.mode = .startup;
-            var detached = op == .plan;
-            var j: usize = 0;
-            while (j < flags.len) : (j += 1) {
-                const arg = flags[j];
-                if (eq(u8, arg, "--scale")) {
-                    j += 1;
-                    if (j == flags.len) return error.Usage;
-                    try scales.add(arena, flags[j]);
-                } else if (std.mem.startsWith(u8, arg, "--scale=")) {
-                    try scales.add(arena, arg["--scale=".len..]);
-                } else if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
-                    if (detached) return error.Usage;
-                    detached = true;
-                } else if (eq(u8, arg, "--force-recreate")) {
-                    force = true;
-                } else if (eq(u8, arg, "--no-deps")) {
-                    selection.dependencies = false;
-                } else if (!std.mem.startsWith(u8, arg, "-")) {
-                    try selection.targets.put(arena, arg, .null);
-                } else if (builds.mode != .auto) {
-                    return error.Usage;
-                } else if (eq(u8, arg, "--build")) {
-                    builds.mode = .force;
-                } else if (eq(u8, arg, "--no-build")) {
-                    builds.mode = .never;
-                } else return error.Usage;
-            }
-            if (!detached) return error.Usage;
-        } else if (op == .start or op == .stop or op == .restart or op == .down) {
-            if (op == .start and timeout_s != null) return error.Usage;
-            selection.mode = .lifecycle;
-            for (flags) |arg| {
-                if (std.mem.startsWith(u8, arg, "-")) return error.Usage;
-                try selection.targets.put(arena, arg, .null);
-            }
-        }
-    } else if (!eq(u8, args[i], "config") or (flags.len > 1 and !json)) return error.Usage;
-
+    var options: Invocation = .{};
+    try options.parse(arena, args);
+    const files = &options.files;
+    const selection = &options.selection;
+    const builds = &options.builds;
+    const command = options.command;
     if (files.count == 0) try files.discover();
     const inputs = try files.read(arena);
     const dir = std.fs.path.dirname(files.paths[0]) orelse ".";
@@ -217,17 +229,16 @@ pub fn run(
     const fallback = std.fs.path.basename(std.mem.span(absolute));
     var diagnostic: model.Diagnostic = .{};
     var vars = @import("Variables.zig"){ .arena = arena, .host = environ };
-    try @import("dotenv.zig").project(&vars, std.mem.span(absolute), env_files.items);
+    try @import("dotenv.zig").project(&vars, std.mem.span(absolute), options.env_files.items);
     try selection.environment(arena, vars.lookup("COMPOSE_PROFILES") orelse "");
     var result = model.normalizeFiles(arena, inputs, .{
-        .selection = &selection,
+        .selection = selection,
         .variables = &vars,
         .resolve_labels = command == null or selection.mode == .startup,
-        .resolve_files = resolve_files and command != .build and command != .down and
-            command != .start and command != .stop and command != .restart and command != .ps and command != .exec and command != .logs and !eq(u8, flag, "--services") and !eq(u8, flag, "--profiles"),
+        .resolve_files = options.resolve_files,
         .fallback = fallback,
         .directory = std.mem.span(absolute),
-        .override = project,
+        .override = options.project,
         .diagnostic = &diagnostic,
     }) catch |err| {
         if (diagnostic.service) |key| std.debug.print("services.{f}: ", .{std.zig.fmtString(key)});
@@ -238,33 +249,39 @@ pub fn run(
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
         builds.directory = std.mem.span(absolute);
         return @import("execute.zig").run(arena, result.object, .{
-            .commands = commands,
+            .commands = options.commands,
             .code = code,
             .host = host,
             .environ = environ,
-            .builds = builds,
-            .force = if (force) selection.targets else null,
-            .timeout_s = timeout_s,
-            .selection = &selection,
-            .scales = scales,
-            .parallel = parallel orelse wire.parallel_default,
+            .builds = builds.*,
+            .force = if (options.force) selection.targets else null,
+            .timeout_s = options.timeout_s,
+            .selection = selection,
+            .scales = options.scales,
+            .parallel = options.parallel orelse wire.parallel_default,
             .command = op,
-            .dry = dry or op == .plan,
+            .dry = options.dry or op == .plan,
         }, out);
     }
-    if (eq(u8, flag, "--profiles")) {
-        for (selection.declared.keys()) |key| try out.print("{s}\n", .{key});
-    } else if (json or flags.len == 0 or eq(u8, flag, "--format=json")) {
-        try vars.transform(&result, true);
-        try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
-        try out.writeByte('\n');
-    } else if (eq(u8, flag, "--services") or eq(u8, flag, "--images")) {
-        const services = result.object.get("services").?.object;
-        for (services.keys()) |key| {
-            const image = try model.imageName(arena, result.object, key);
-            try out.print("{s}\n", .{if (eq(u8, flag, "--images")) image else key});
-        }
-    } else if (!eq(u8, flag, "-q") and !eq(u8, flag, "--quiet")) return error.Usage;
+    switch (options.output) {
+        .profiles => for (selection.declared.keys()) |key| try out.print("{s}\n", .{key}),
+        .json => {
+            try vars.transform(&result, true);
+            try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
+            try out.writeByte('\n');
+        },
+        .services, .images => {
+            const services = result.object.get("services").?.object;
+            for (services.keys()) |key| {
+                const text = if (options.output == .images)
+                    try model.imageName(arena, result.object, key)
+                else
+                    key;
+                try out.print("{s}\n", .{text});
+            }
+        },
+        .quiet => {},
+    }
 }
 
 // Docker Compose 5.8.1 default file order. Explicit paths suppress discovery.
@@ -338,4 +355,61 @@ test "file count and stdin ownership are bounded before reading" {
     try t.expectError(error.Usage, files.add(""));
     for (1..files.paths.len) |_| try files.add("extra.yaml");
     try t.expectError(error.TooManyFiles, files.add("overflow.yaml"));
+}
+
+test "compose preserves file order and parses startup flags around service names" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{
+        "--file=a.yml", "-f",        "b.yml",            "--project-name=demo", "--env-file=.env",
+        "--profile",    "dev",       "--parallel=3",     "up",                  "api",
+        "--dry-run",    "-t",        "2",                "--scale",             "api=2",
+        "-d",           "--no-deps", "--force-recreate", "--no-build",
+    });
+    try t.expect(cmd.command == .up and cmd.dry and cmd.force);
+    try t.expectEqual(2, cmd.files.count);
+    try t.expectEqualStrings("a.yml", cmd.files.paths[0]);
+    try t.expectEqualStrings("b.yml", cmd.files.paths[1]);
+    try t.expectEqualStrings("demo", cmd.project.?);
+    try t.expectEqualStrings(".env", cmd.env_files.items[0]);
+    try t.expect(cmd.selection.enabled.contains("dev"));
+    try t.expect(cmd.selection.targets.contains("api"));
+    try t.expect(!cmd.selection.dependencies and cmd.builds.mode == .never);
+    try t.expectEqual(3, cmd.parallel.?);
+    try t.expectEqual(2, cmd.timeout_s.?);
+    try t.expectEqual(2, cmd.scales.values.get("api").?.integer);
+}
+
+test "compose exec leaves option-like guest arguments untouched" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    const argv: Args = &.{ "exec", "-T", "api", "echo", "--dry-run", "--timeout=30", "--profile" };
+    try cmd.parse(storage.allocator(), argv);
+    try t.expect(!cmd.dry and cmd.timeout_s == null);
+    try t.expectEqual(argv.len - 3, cmd.commands.argv.len);
+    for (argv[3..], cmd.commands.argv) |expected, actual| try t.expectEqualStrings(expected, actual);
+}
+
+test "compose rejects incomplete or conflicting flags before project discovery" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    for ([_]Args{
+        &.{"--file"},
+        &.{ "--parallel=2", "--parallel", "3", "plan" },
+        &.{ "config", "--format" },
+        &.{ "config", "--services", "--images" },
+        &.{ "start", "-t", "1" },
+        &.{ "up", "api" },
+        &.{ "up", "-d", "--build", "--no-build" },
+        &.{ "up", "-d", "--scale" },
+        &.{ "stop", "-t", "1", "--timeout=2" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try t.expectError(error.Usage, cmd.parse(storage.allocator(), args));
+    }
 }
