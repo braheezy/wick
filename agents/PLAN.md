@@ -190,7 +190,9 @@ Warm throughput approached Kiri. [Staggered expiry](BENCHMARKS.md#read-only-refi
 reduced the longest stalls but lowered sustained throughput. Keep whole-inode
 expiry. [Scoped invalidation](BENCHMARKS.md#unrelated-bind-edits) now
 avoids most refills of unchanged files when another watched file changes.
-Keep measuring the cost of expiry on an unchanged tree separately. Test
+The [refill breakdown](BENCHMARKS.md#writable-bind-refill-breakdown)
+puts over 90% of the expired read after the first MiB. Prioritize avoiding
+full transfers on unchanged files while preserving silent edit detection. Test
 concurrent writers and readers before extending the policy.
 Preserve the expiry for silent mapped edits.
 Keep direct reads as the correctness control for arbitrary host writers.

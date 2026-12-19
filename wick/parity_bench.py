@@ -650,6 +650,46 @@ def sizes(probe, staging, kernel, program, method, output, seed):
                 staged=method == "staged", small_reads=method == "pages", after_shutdown=record)
 
 
+def bind_refill(bench, program):
+    """Separate first-read invalidation from the remaining sequential transfer."""
+    import image_fixture
+    image_fixture.seed(bench.root / "store", program)
+    populate_bind(bench.project / "f", block=hashlib.shake_256(b"wick").digest(1024 * 1024))
+    samples = []
+    for index in range(8):
+        if index:
+            time.sleep(1.1)  # Age the guest inode without touching host metadata.
+        raw = bench.cli("run", "--rm", "--network", "none", "-v",
+                        f"{bench.project}:/d", "wick-test", "bind-refill")
+        prefix, total, warm = map(int, raw.split())
+        if not 0 < prefix < total or warm <= 0:
+            raise RuntimeError(("invalid refill sample", raw))
+        samples.append((prefix, total, warm))
+        print("cold" if not index else "expired", "first MiB / total / warm us",
+              prefix, total, warm, flush=True)
+    return samples
+
+
+def record_refill(bench, log, samples):
+    # Require exactly one host pass per launch including the cold control.
+    log.seek(0)
+    traffic = []
+    validations = []
+    for line in log:
+        if match := re.fullmatch(
+                rb"info: project cache fills=1 kept=(\d+) changes=0 read_bytes=(\d+)\s*", line):
+            traffic.append(tuple(map(int, match.groups())))
+        if match := re.fullmatch(rb"info: project validation_requests=(\d+)\s*", line):
+            validations.append(int(match[1]))
+    # Four passes of 1024 one-MiB reads per process, including byte verification.
+    if traffic != [(len(samples) - 1, len(samples) * 1024**3)] or validations != [len(samples) * 4096]:
+        raise RuntimeError(("unexpected refill traffic", traffic, validations))
+    for index, (prefix, total, warm) in enumerate(samples):
+        bench.emit(name="storage.bind.refill" if index else "storage.bind.cold",
+                   status="ok", sample=index, prefix_us=prefix, remaining_us=total - prefix,
+                   warm_us=warm, ns=total * 1000, value=total / 1000, unit="ms")
+
+
 def bind_copy(bench, program, method):
     import image_fixture
     image_fixture.seed(bench.root / "store", program)

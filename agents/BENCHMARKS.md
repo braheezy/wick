@@ -1957,6 +1957,50 @@ python3 -B wick/parity_bench.py kiri-balanced "$HOME/.kiri/run/docker.sock" "$wo
 kiri engine stop
 ```
 
+### Writable bind refill breakdown
+
+December 18, 2026. Use the [matrix setup](#reproduce) with the paired
+image and ordinary writable project. The offline ARM64 fixture reads
+a synced nonzero 1 GiB file in 1 MiB requests. Each fresh VM starts with
+one cold launch. Seven more launches follow, each after 1.1 s idle.
+Guest timers exclude Docker, OPEN and startup. The first MiB includes
+invalidation, metadata, scheduling and copying. It gives an upper bound
+on synchronous invalidation in that read. Total includes the first MiB.
+Warm is the second immediate readback. A fourth pass checks every byte.
+Vector comparison keeps the size-optimized verifier from dominating the
+one-second lifetime. Reject runs unless one initial OPEN fill, seven
+retained opens, 32,768 validation requests and exactly 8 GiB of project
+traffic are observed.
+
+```sh
+for window in 512 2048; do
+  parity_wick -Dwick-volumes=true -Dwick-readahead-kib="$window" -- \
+    zig-out/kernel-generation/Image --bind-refill "$work/refill-$window.jsonl" "$work/seed.ext4"
+done
+```
+
+M3 Pro, two vCPUs and 8 GiB, ReleaseSafe. Times in ms. Each column
+after cold is an independent median over seven expired launches.
+
+| Window KiB | Cold first MiB | Expired first MiB | Remaining 1023 MiB | Total | Warm |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 512 | 0.49 | 25.51 | 312.17 | 339.38 | 36.90 |
+| 512 repeat | 0.39 | 19.92 | 233.72 | 254.63 | 40.54 |
+| 2048 | 0.33 | 19.22 | 267.16 | 288.82 | 40.12 |
+
+Keep 512 KiB. Both windows issued 16,384 FUSE reads in the accepted
+runs. Three additional 2048 KiB trials with the vector verifier fetched
+more than 8 GiB and failed the traffic check. One first pass took 3 s,
+long enough to expire again during transfer. Host load varied considerably.
+The data cannot establish a window-size advantage.
+
+The first request accounts for about 8% of the default median refill.
+Even eliminating that cost leaves over 230 ms of sequential work per GiB.
+Prioritize reducing the bytes refetched after silent expiry. A candidate
+must detect mapped edits throughout the file, including untouched ranges
+between sampled positions. Keep the one-second bound and test explicit
+write invalidations separately.
+
 ### Read-only refill latency
 
 Use the balanced command above. After the unchanged 80 GiB sustained

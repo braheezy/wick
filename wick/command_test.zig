@@ -39,8 +39,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     if (std.mem.eql(u8, arg, "bind-race")) return @import("bind_race.zig").run(io, true);
     if (std.mem.eql(u8, arg, "bind-race-mapped")) return @import("bind_race.zig").run(io, false);
-    if (std.mem.eql(u8, arg, "bind-read")) return transfer(io, false);
-    if (std.mem.eql(u8, arg, "bind-sendfile")) return transfer(io, true);
+    if (std.mem.eql(u8, arg, "bind-refill")) return transfer(io, .refill);
+    if (std.mem.eql(u8, arg, "bind-read")) return transfer(io, .read);
+    if (std.mem.eql(u8, arg, "bind-sendfile")) return transfer(io, .sendfile);
     if (std.mem.eql(u8, arg, "verify-edit")) {
         const count = try std.fmt.parseInt(u8, args.next() orelse return error.NoCount, 10);
         const version = try std.fmt.parseInt(u8, args.next() orelse return error.NoVersion, 10);
@@ -191,7 +192,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 // Linux v6.12 fs/read_write.c do_sendfile and drivers/char/mem.c
 // splice_write_null. Both paths consume a GiB in 1 MiB requests. Only
 // read(2) needs to copy the contents into the process's address space.
-fn transfer(io: std.Io, send: bool) !void {
+fn transfer(io: std.Io, mode: enum { read, sendfile, refill }) !void {
     const linux = std.os.linux;
     const source = try std.Io.Dir.cwd().openFile(io, "/d/f", .{});
     defer source.close(io);
@@ -204,12 +205,20 @@ fn transfer(io: std.Io, send: bool) !void {
     if ((try source.stat(io)).size != 1024 * chunk) return error.UnexpectedSize;
     // Time both readbacks on the same descriptor. A later process could
     // change page residency or invalidate the cached inode on reopen.
+    var first_us: u64 = 0;
     var elapsed_us: [3]u64 = undefined;
     for (&elapsed_us, 0..) |*elapsed, pass| {
         if (linux.lseek(source.handle, 0, linux.SEEK.SET) != 0) return error.Rewind;
         const start = std.Io.Clock.awake.now(io);
-        for (0..1024) |_| {
-            const n = if (send and pass == 0)
+        // On the first bulk read after expiry Linux discards all cached
+        // pages before copying the first MiB. Time that prefix separately.
+        const prefix = mode == .refill and pass == 0;
+        if (prefix) {
+            if (linux.read(source.handle, buffer.ptr, chunk) != chunk) return error.ShortPrefix;
+            first_us = @intCast(start.durationTo(std.Io.Clock.awake.now(io)).toMicroseconds());
+        }
+        for (@as(usize, @intFromBool(prefix))..1024) |_| {
+            const n = if (mode == .sendfile and pass == 0)
                 linux.sendfile(sink.handle, source.handle, null, chunk)
             else
                 linux.read(source.handle, buffer.ptr, chunk);
@@ -225,13 +234,30 @@ fn transfer(io: std.Io, send: bool) !void {
     if (linux.lseek(source.handle, 0, linux.SEEK.SET) != 0) return error.Rewind;
     for (0..1024) |_| {
         if (linux.read(source.handle, buffer.ptr, chunk) != chunk) return error.IncompleteTransfer;
-        if (!std.mem.eql(u8, expected, buffer)) return error.BadData;
+        if (!equalChunk(expected, buffer)) return error.BadData;
     }
     var line: [24]u8 = undefined;
     const result = try std.fmt.bufPrint(&line, "{d} {d} {d}\n", .{
-        elapsed_us[0], elapsed_us[1], elapsed_us[2],
+        if (mode == .refill) first_us else elapsed_us[0],
+        if (mode == .refill) elapsed_us[0] else elapsed_us[1],
+        elapsed_us[2],
     });
     try std.Io.File.stdout().writeStreamingAll(io, result);
+}
+
+// The size-optimized guest's scalar comparison can extend verification
+// past a second and trigger another refill. Check every byte in vector lanes.
+fn equalChunk(expected: []const u8, actual: []const u8) bool {
+    const Block = @Vector(16, u8);
+    std.debug.assert(actual.len == expected.len);
+    std.debug.assert(actual.len == 1024 * 1024);
+    var difference: Block = @splat(0);
+    for (0..@divExact(1024 * 1024, 16)) |i| {
+        const a: Block = expected[i * 16 ..][0..16].*;
+        const b: Block = actual[i * 16 ..][0..16].*;
+        difference |= a ^ b;
+    }
+    return @reduce(.Or, difference) == 0;
 }
 
 // Time each open, non-truncating one-byte write and close in the guest.
