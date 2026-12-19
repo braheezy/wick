@@ -61,10 +61,9 @@ tap's main branch and make `braheezy/wisp` readable by Homebrew. Protect
 variable and `HOMEBREW_APP_PRIVATE_KEY` secret for a GitHub App with
 contents write access to the tap. Restrict who can deploy to that environment.
 
-The initial local 0.0.0 bottle uses the tap's adjacent `Bottles/` directory.
-Keep that binary local. To prepare a HEAD-only tap for publication, remove
-the local revision URL, version and bottle block. The workflow also accepts
-a local 0.0.0 block and replaces it completely on the first release.
+Keep only the formula in the tap. Start with the HEAD source until the
+first stable release. Store bottles in GitHub Releases and keep local
+test artifacts under `zig-out/`.
 
 1. Tag a tested main commit with a version such as `v0.1.0`.
 2. The [release workflow](../.github/workflows/release.yml) builds a bottle,

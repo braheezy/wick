@@ -29,15 +29,10 @@ end
         with self.assertRaises(ValueError):
             render(first, "v0.0.1", self.revision)
 
-    def test_local_bottle_to_first_public_release(self):
-        source = render(self.source, "v0.0.0", self.revision,
-                        self.asset.replace("0.1.0", "0.0.0"), "a" * 64)
-        local = source.replace('tag: "v0.0.0", ', '').replace(
-            "https://github.com/braheezy/wisp/releases/download/v0.0.0", "file:///tmp/Bottles")
-        published = render(local, "v0.1.0", self.revision, self.asset, "b" * 64)
+    def test_bottle_uses_release_assets(self):
+        published = render(self.source, "v0.1.0", self.revision, self.asset, "b" * 64)
+        self.assertIn('root_url "https://github.com/braheezy/wisp/releases/download/v0.1.0"', published)
         self.assertNotIn("file://", published)
-        self.assertEqual(published.count("bottle do"), 1)
-        self.assertIn("releases/download/v0.1.0", published)
 
     def test_invalid_assets(self):
         for name, digest in [(self.asset, "bad"), ("other.tar.gz", "b" * 64),
