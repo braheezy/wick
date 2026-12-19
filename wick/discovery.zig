@@ -2,6 +2,11 @@ const std = @import("std");
 const Str = []const u8;
 
 pub const mask = [4]u8{ 255, 255, 252, 0 };
+// Reserve the final usable /22 address outside the 1000 slot range.
+pub const vip = [4]u8{ 10, 74, 3, 254 };
+comptime {
+    std.debug.assert(addresses.len + 1 < 1022);
+}
 pub const gateway = [4]u8{ 10, 74, 0, 1 };
 pub const addresses = blk: {
     @setEvalBranchQuota(5000);
@@ -26,6 +31,16 @@ pub const Rotation = struct {
 // RFC 1035 §§4.1–4.2. One uncompressed IN question over UDP. Strip
 // additional records (including EDNS). Never forward or cache a lookup.
 pub fn answer(rotation: *Rotation, packet: *[512]u8, size: usize, names: []const Str) ?Str {
+    return resolve(rotation, packet, size, names, "");
+}
+
+pub fn resolve(
+    rotation: *Rotation,
+    packet: *[512]u8,
+    size: usize,
+    names: []const Str,
+    virtual: Str,
+) ?Str {
     if (size < 19 or size > packet.len) return null;
     if (packet[2] & 0xfe != 0 or packet[3] & ~@as(u8, 0x30) != 0) return null;
     if (!std.mem.eql(u8, packet[4..10], &.{ 0, 1, 0, 0, 0, 0 })) return null;
@@ -38,6 +53,12 @@ pub fn answer(rotation: *Rotation, packet: *[512]u8, size: usize, names: []const
     packet[3] = 0;
     @memset(packet[10..12], 0);
     if (names.len > addresses.len) return null;
+    if (std.ascii.eqlIgnoreCase(virtual, packet[13..][0..n])) {
+        if (kind != 1) return packet[0..end];
+        packet[7] = 1;
+        record(packet, end, vip);
+        return packet[0 .. end + 16];
+    }
     var matches: [addresses.len]u16 = undefined;
     var count: usize = 0;
     for (names, 0..) |name, i| {
@@ -60,10 +81,14 @@ pub fn answer(rotation: *Rotation, packet: *[512]u8, size: usize, names: []const
     for (0..records) |i| {
         const at = end + i * 16;
         const slot = matches[(first + i) % count];
-        @memcpy(packet[at..][0..12], &[_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4 });
-        @memcpy(packet[at + 12 ..][0..4], &addresses[slot]);
+        record(packet, at, addresses[slot]);
     }
     return packet[0 .. end + records * 16];
+}
+
+fn record(packet: *[512]u8, at: usize, ip: [4]u8) void {
+    @memcpy(packet[at..][0..12], &[_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4 });
+    @memcpy(packet[at + 12 ..][0..4], &ip);
 }
 
 test "guest DNS bounds questions and retires records on slot reuse" {
@@ -77,6 +102,14 @@ test "guest DNS bounds questions and retires records on slot reuse" {
     const result = answer(&rotation, &buf, query.len, names).?;
     try t.expectEqualSlices(u8, &addresses[1], result[query.len + 12 ..]);
     try t.expect(answer(&rotation, &buf, result.len, names) == null);
+    @memcpy(buf[0..query.len], query);
+    const virtual = resolve(&rotation, &buf, query.len, names, "api").?;
+    try t.expectEqual(1, virtual[7]);
+    try t.expectEqualSlices(u8, &vip, virtual[query.len + 12 ..]);
+    @memcpy(buf[0..query.len], query);
+    buf[query.len - 3] = 28;
+    try t.expectEqual(query.len, resolve(&rotation, &buf, query.len, names, "api").?.len);
+    try t.expect(buf[3] == 0 and buf[7] == 0);
     @memcpy(buf[0..query.len], query);
     buf[query.len - 3] = 28;
     try t.expectEqual(query.len, answer(&rotation, &buf, query.len, names).?.len);

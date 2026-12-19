@@ -11,6 +11,7 @@ const Job = @import("supervisor.zig").Job;
 const Service = @This();
 const Lifecycle = protocol.Lifecycle;
 const cgroup = @import("cgroup.zig");
+const Balancer = @import("Balancer.zig");
 const ExecChild = @import("ExecChild.zig");
 
 fd: i32,
@@ -35,6 +36,7 @@ log_overflow: bool = false,
 grace_ms: i64 = -1,
 stop_at: std.Io.Timestamp = .zero,
 killed: bool = false,
+draining: bool = false,
 action: u8 = 0,
 freezing: ?std.Io.Timestamp = null,
 frozen: bool = false,
@@ -77,12 +79,13 @@ const Live = struct {
             return;
         }
         if (count > live.name.len or live.name_len != 0 or !@import("discovery.zig").valid(live.name[0..count])) return error.BadSetup;
-        pool.bridge.attach(live.service.pid, live.service.slot_index, live.published) catch |err| {
+        const direct = live.published and live.service.saved.vip_port == 0;
+        pool.attach(live, live.name[0..count], direct) catch |err| {
             std.debug.print("bridge {s}\n", .{@errorName(err)});
             _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
             return;
         };
-        if (linux.sendto(live.ready, if (live.published) "P" else "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
+        if (linux.sendto(live.ready, if (direct) "P" else "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
     }
 
     const Source = union(enum) {
@@ -103,6 +106,7 @@ const Live = struct {
         errdefer saved.destroy();
         saved.root_fd = root_fd;
         saved.prepared = false;
+        saved.vip_port = 0;
         saved.timing = null;
         if (source == .secret) try saved.secrets.consume(pool.?.pages.?, id);
         var ready: [2]i32 = undefined;
@@ -399,6 +403,15 @@ fn reportSample(self: *Service) !void {
 fn timeout(self: *Service) !i32 {
     if (self.grace_ms < 0 or self.killed) return -1;
     const remaining = self.grace_ms - self.stop_at.durationTo(now()).toMilliseconds();
+    if (self.draining) {
+        // Spend at most half the grace period (capped at five seconds)
+        // draining, leaving the application time to handle SIGTERM.
+        const budget = @min(@divTrunc(self.grace_ms, 2), 5000);
+        const left = remaining - (self.grace_ms - budget);
+        if (left > 0 and self.hasFlows()) return @intCast(left);
+        self.draining = false;
+        if (remaining > 0) try self.signal(.TERM);
+    }
     if (remaining > 0) return @intCast(remaining);
     try self.signal(.KILL);
     self.killed = true;
@@ -466,10 +479,17 @@ fn command(self: *Service, buf: []const u8) !void {
     try self.stop(seconds);
 }
 
+fn hasFlows(self: *const Service) bool {
+    const pool = self.pool orelse return false;
+    const relay = pool.relay orelse return false;
+    return relay.busy(self.slot_index);
+}
+
 fn stop(self: *Service, seconds: u8) !void {
     self.stop_at = now();
     self.grace_ms = @as(i64, seconds) * 1000;
-    if (seconds != 0) try self.signal(.TERM);
+    self.draining = seconds != 0 and self.hasFlows();
+    if (seconds != 0 and !self.draining) try self.signal(.TERM);
     _ = try self.timeout();
 }
 
@@ -588,6 +608,8 @@ const Pool = struct {
     mutation_len: usize = 0,
     writeback: bool = false,
     bridge: @import("bridge.zig") = .{},
+    relay: ?*Balancer = null,
+    vip_configured: bool = false,
     fd: i32,
     slots: []?Live,
     pages: ?*@import("ring.zig").Region = null,
@@ -602,6 +624,42 @@ const Pool = struct {
     epoll: i32,
     active: std.StaticBitSet(limits.max) = .empty,
     received_work: bool = false,
+
+    fn attach(self: *Pool, live: *Live, name: []const u8, direct: bool) !void {
+        const service = &live.service;
+        try self.bridge.attach(service.pid, service.slot_index, direct);
+        const port = service.saved.vip_port;
+        if (port == 0) return;
+        if (!self.vip_configured) {
+            const net = @import("network.zig");
+            try net.configureSubnet("wick0:vip", @import("discovery.zig").vip, @splat(255));
+            self.vip_configured = true;
+        }
+        if (self.relay == null) self.relay = try Balancer.create(name, port, live.published);
+        const relay = self.relay.?;
+        if (relay.port != port or !std.mem.eql(u8, relay.label(), name) or
+            live.published != (relay.listeners[1] >= 0)) return error.EndpointConflict;
+        relay.members.set(service.slot_index);
+    }
+
+    pub fn routable(self: *Pool, index: usize) bool {
+        const live = if (self.slots[index]) |*item| item else return false;
+        const s = &live.service;
+        if (live.polls[4].fd >= 0 or !s.saved.prepared or live.polls[3].revents != 0)
+            return false;
+        if (s.grace_ms >= 0 or s.frozen or s.action != 0 or s.relaunch) return false;
+        return s.saved.timing == null or live.probe.state.Status == .healthy;
+    }
+
+    fn retireBackend(self: *Pool, index: usize) void {
+        const relay = self.relay orelse return;
+        if (!relay.members.isSet(index)) return;
+        relay.remove(index);
+        if (relay.members.count() == 0) {
+            relay.destroy();
+            self.relay = null;
+        }
+    }
 
     fn watchIdle(self: *Pool, index: usize, op: u32) !void {
         const live = &self.slots[index].?;
@@ -773,7 +831,7 @@ const Pool = struct {
         const width = @typeInfo(@FieldType(Live, "polls")).array.len;
         // poll counts disabled entries against RLIMIT_NOFILE. Pack only
         // active descriptors and scatter back before accepting new starts.
-        var storage: [3 + width * limits.max]linux.pollfd = undefined;
+        var storage: [3 + width * limits.max + Balancer.descriptors]linux.pollfd = undefined;
         var sources: [width * limits.max]*linux.pollfd = undefined;
         for (storage[0..3], [_]i32{ self.fd, self.bridge.fd, self.epoll }) |*item, fd| {
             item.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
@@ -798,13 +856,16 @@ const Pool = struct {
         // A failed launch or refresh can send a reply during prepare.
         // Commands read before its ACK may need a new descriptor or timer.
         if (self.received_work) return false;
+        const flow_start = used;
+        if (self.relay) |relay| used += relay.prepare(storage[used..], now(), &delay);
         const polls = storage[0..used];
         const count = linux.poll(polls.ptr, polls.len, delay);
         if (linux.errno(count) == .INTR) return false;
         if (count > polls.len) return error.ServicePoll;
-        for (polls[3..], sources[0 .. used - 3]) |event, item| item.revents = event.revents;
+        for (polls[3..flow_start], sources[0 .. flow_start - 3]) |event, item| item.revents = event.revents;
         if (polls[2].revents != 0) try self.wakeIdle();
         if (polls[0].revents != 0 and try self.receive(null, ' ')) return true;
+        if (self.relay) |relay| relay.step(polls[flow_start..], now(), self);
         if (polls[1].revents != 0) {
             var names: [limits.max][]const u8 = @splat("");
             for (self.slots, 0..) |*slot, i| {
@@ -813,7 +874,8 @@ const Pool = struct {
                 if (live.service.grace_ms >= 0 or live.polls[3].revents != 0) continue;
                 names[i] = live.name[0..live.name_len];
             }
-            self.bridge.respond(names[0..self.slots.len]);
+            const label = if (self.relay) |relay| relay.label() else "";
+            self.bridge.respond(names[0..self.slots.len], label);
         }
         var dispatch = batch.iterator(.{});
         while (dispatch.next()) |i| {
@@ -827,6 +889,7 @@ const Pool = struct {
             const code = try live.job.reap();
             const id = live.service.id;
             const suffix: []const u8 = if (live.service.log_overflow) "!" else "";
+            self.retireBackend(i);
             try Live.retire(slot);
             if (slot.* != null) {
                 self.active.set(i);
@@ -859,7 +922,7 @@ pub fn servePool(
     // for setup, streams, pidfds, exec and refresh before admitting work.
     var files: linux.rlimit = undefined;
     if (linux.getrlimit(.NOFILE, &files) != 0) return error.DescriptorBudget;
-    const required = 64 + @as(usize, greeting.count) * 16;
+    const required = 64 + Balancer.descriptors + @as(usize, greeting.count) * 16;
     if (files.cur < required) {
         files.cur = required;
         files.max = @max(files.max, required);
@@ -888,6 +951,7 @@ pub fn servePool(
     defer if (pool.pages) |pages| {
         if (linux.munmap(pages, @import("ring.zig").size) != 0) std.process.exit(53);
     };
+    defer if (pool.relay) |relay| relay.destroy();
     defer if (pool.bridge.fd >= 0) close(pool.bridge.fd);
     defer for (pool.slots) |*slot| {
         if (slot.*) |*live| live.deinit();

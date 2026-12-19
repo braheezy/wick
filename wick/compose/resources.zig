@@ -70,7 +70,7 @@ fn validName(key: Str) bool {
     return key.len != 0;
 }
 
-fn port(text: Str) !u16 {
+pub fn port(text: Str) !u16 {
     if (text.len == 0 or text[0] == '0') return error.InvalidPort;
     for (text) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidPort;
     return std.fmt.parseInt(u16, text, 10) catch error.InvalidPort;

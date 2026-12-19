@@ -38,6 +38,24 @@ MAC keeps the DNS neighbor address valid when a sibling is replaced.
 
 See the [integrated test](VOLUMES.md#two-service-check) for the invocation.
 
+### Service VIP
+
+For [explicit Compose VIPs](COMPOSE.md#tcp-service-vip), guest PID 1
+keeps the NIC for published traffic and owns a nonblocking TCP relay.
+The service name resolves to one zero-TTL A record at 10.74.3.254, reserved
+outside the slot range. Private-only services need no host listener.
+Published replicas share one libslirp forward until the last member exits.
+Taking all members down interrupts service, including stop-first replacement.
+
+The guest supervisor polls both listeners and up to 64 flows, each with two
+sockets and two 16 KiB buffers (2 MiB total payload capacity). It stops
+reading a direction until pending bytes have drained and propagates FIN
+after delivery. Connect timeout is three seconds and idle timeout is 120
+seconds. The relay closes new connections when all flow slots are occupied
+or no replica is ready. Backend exit closes associated sockets
+before slot reuse. The relay terminates TCP, so backends see the relay's
+source address. There is no replay, TLS termination or HTTP routing.
+
 ## Single-service checks
 
 Use Apple Silicon, the [pinned kernel](KERNEL.md), Docker CLI 29.10.2 and

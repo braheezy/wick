@@ -141,6 +141,11 @@ fn normalizeService(
             .working_dir => {
                 if (!std.fs.path.isAbsolute(try string(v.*))) return error.InvalidWorkingDirectory;
             },
+            .expose => {
+                if (v.* != .array or v.array.items.len != 1) return error.ExpectedSinglePort;
+                const raw = try string(v.array.items[0]);
+                _ = try @import("resources.zig").port(std.mem.cutSuffix(u8, raw, "/tcp") orelse raw);
+            },
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
@@ -306,7 +311,7 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: {a: {image: x, deploy: {replicas: 1001}}}", error.InvalidReplicaCount },
         .{ "services: {a: {image: x, scale: -1}}", error.InvalidReplicaCount },
         .{ "services: {a: {image: x, scale: 1, deploy: {replicas: 2}}}", error.ConflictingReplicaCount },
-        .{ "services: {a: {image: x, deploy: {endpoint_mode: vip}}}", error.UnsupportedEndpointMode },
+        .{ "services: {a: {image: x, deploy: {endpoint_mode: unknown}}}", error.UnsupportedEndpointMode },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_unknown}}}}", error.UnsupportedDependencyCondition },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, restart: true}}}}", error.UnsupportedDependencyRestart },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, required: false}}}}", error.UnsupportedDependencyRequired },

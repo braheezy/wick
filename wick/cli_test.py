@@ -619,14 +619,16 @@ def run(probe, image, *options):
         with tempfile.TemporaryDirectory() as tmp:
             return parity_bench.wick(probe, staging, image, "pair", Path(tmp) / "check.jsonl",
                                      runner=attach_test.run)
-    if program and len(options) == 2 and options[0] in ("--compose-health", "--compose-replicas"):
+    if program and len(options) == 2 and options[0] in ("--compose-health", "--compose-replicas", "--compose-vip"):
         import parity_bench
 
         def check(bench):
-            bench.cli("pull", "-q", "alpine", timeout=120)
+            bench.cli("pull", "-q", "busybox" if options[0] == "--compose-vip" else "alpine", timeout=120)
             suites = ("health_test.py", "lifecycle_test.py")
             if options[0] == "--compose-replicas":
                 suites = ("replicas_test.py",)
+            elif options[0] == "--compose-vip":
+                suites = ("vip_test.py",)
             for suite in suites:
                 script = Path(__file__).parent / "compose" / suite
                 subprocess.run([sys.executable, "-B", script, bench.path, "--wick", options[1]],

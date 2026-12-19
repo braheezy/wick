@@ -31,7 +31,8 @@ pub fn normalize(arena: std.mem.Allocator, service: *Map) !void {
                     return error.UnsupportedDeployMode;
             },
             .endpoint_mode => {
-                if (v.* != .string or !std.mem.eql(u8, v.string, "dnsrr"))
+                if (v.* != .string or (!std.mem.eql(u8, v.string, "dnsrr") and
+                    !std.mem.eql(u8, v.string, "vip")))
                     return error.UnsupportedEndpointMode;
             },
             .replicas => {

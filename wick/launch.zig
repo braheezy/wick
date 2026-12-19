@@ -40,6 +40,7 @@ pub const Budget = struct {
 pub const Limits = @import("Limits.zig");
 const health = @import("health.zig");
 pub const Settings = struct {
+    vip_port: u16 = 0,
     probe: ?health.Config = null,
     read_only_root: bool = false,
     private_tmp: bool = false,
@@ -62,6 +63,7 @@ pub const Defaults = struct {
 };
 
 pub const Overrides = struct {
+    vip_port: u16 = 0,
     probe: ?health.Config = null,
     resolved: ?*health.Stored = null,
     read_only_root: bool = false,
@@ -118,6 +120,7 @@ pub const Builder = struct {
             null;
         if (probe) |cfg| override.resolved.?.save(cfg);
         const settings = Settings{
+            .vip_port = override.vip_port,
             .probe = probe,
             .read_only_root = override.read_only_root,
             .private_tmp = override.private_tmp,

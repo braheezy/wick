@@ -38,6 +38,7 @@ execution: @import("Exec.zig") = .{},
 nat: ?*Nat = null,
 online: bool = false,
 binding: ?publish.Binding = null,
+vip_port: u16 = 0,
 volumes: bool = false,
 project: ?mounts.Project = null,
 workspace: ?*Workspace = null,
@@ -447,6 +448,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
             .digest = if (slot.imageBase().digest) |*digest| digest else null,
             .private = d.private,
             .published = slot.binding != null,
+            .vip = slot.vip_port != 0,
             .bound = d.project,
         };
         count += 1;
@@ -462,6 +464,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .images = images[0..image_count],
         .volumes = self.volumes,
         .publish = self.nat != null,
+        .service_vip = true,
         .export_path = if (self.project) |project| project.path else null,
         .writable = if (self.project) |project| project.writable else false,
     }, .{}, &out);
@@ -597,6 +600,25 @@ pub fn pullImage(self: *Server, fd: i32, path: []const u8) !void {
     return respond(fd, "200 OK", body);
 }
 
+// The session worker serializes starts and exits. A published VIP holds
+// one libslirp listener from the first start through the last member exit.
+fn sharesEndpoint(self: *const Server, owner: ?compose.Owner, port: u16, binding: ?publish.Binding) bool {
+    if (port == 0 or port != self.vip_port or !std.meta.eql(binding, self.binding)) return false;
+    const a = owner orelse return false;
+    const b = self.detached.identity.get() orelse return false;
+    return std.mem.eql(u8, a.project, b.project) and std.mem.eql(u8, a.service, b.service);
+}
+
+fn hasPublisher(self: *const Server) bool {
+    if (self.vip_port == 0) return false;
+    const pool = self.pool orelse return false;
+    for (pool.all()) |other| {
+        if (other == self or other.state != .running or !other.online) continue;
+        if (other.sharesEndpoint(self.detached.identity.get(), self.vip_port, self.binding)) return true;
+    }
+    return false;
+}
+
 fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: bool) !void {
     if (self.pool) |pool| {
         pool.target = self;
@@ -633,6 +655,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             Entrypoint: ?[]const []const u8 = null,
             Healthcheck: ?@import("health.zig").Config = null,
             WickSecrets: ?[]const u8 = null,
+            WickVIP: u16 = 0,
             WickCompose: ?compose.Owner = null,
             HostConfig: @import("mount.zig").HostConfig,
             Volumes: ?std.json.Value = null,
@@ -687,10 +710,17 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         const binding = publish.parse(value.HostConfig, can_publish) catch
             return respond(fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
         const online = can_publish and (self.pool == null or binding != null);
-        if (online and self.pool != null) for (self.pool.?.all()) |sibling| {
-            if (sibling == self) continue;
-            if (sibling.online and (sibling.state == .running or sibling.state == .created))
-                return respond(fd, "409 Conflict", "{\"message\":\"published interface in use\"}");
+        if (value.WickVIP != 0) {
+            if (!private or value.WickCompose == null) return error.InvalidServiceVIP;
+            if (binding) |b| if (b.guest != value.WickVIP) return error.InvalidServiceVIP;
+        }
+        if (self.pool) |pool| for (pool.all()) |sibling| {
+            if (sibling == self or sibling.state == .empty or sibling.state == .exited) continue;
+            const occupied = (online and sibling.online) or
+                (value.WickVIP != 0 and sibling.vip_port != 0);
+            if (!occupied) continue;
+            if (!sibling.sharesEndpoint(value.WickCompose, value.WickVIP, binding))
+                return respond(fd, "409 Conflict", "{\"message\":\"service endpoint in use\"}");
         };
         var host = value.HostConfig;
         const private_tmp = image_run and try mounts.takeTmp(&host);
@@ -798,6 +828,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 value.Image,
                 .{
                     .cmd = args,
+                    .vip_port = value.WickVIP,
                     .probe = value.Healthcheck,
                     .resolved = if (self.pool != null) &detached.probe else null,
                     .env = value.Env orelse &.{},
@@ -840,6 +871,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         if (named) |v| self.detached.setVolume(v);
         self.online = online;
         self.binding = binding;
+        self.vip_port = value.WickVIP;
         if (image_run)
             self.detached.created_s = std.Io.Clock.real.now(self.image_store.?.io).toSeconds();
         self.exit_code = 0;
@@ -934,7 +966,9 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
             if (try self.awaitWorkspace(fd)) return;
             if (supervised and self.inputs != null) return error.RequiresListener;
-            if (Nat != void and self.online and !self.lose_exit) {
+            const start_network = Nat != void and self.online and !self.lose_exit and
+                !self.hasPublisher();
+            if (Nat != void and start_network) {
                 self.nat.?.start(self.binding) catch {
                     self.markExited(125);
                     try self.finishClients();
@@ -943,7 +977,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     return respond(fd, "500 Internal Server Error", body);
                 };
             }
-            errdefer if (Nat != void and self.online) self.nat.?.stop();
+            errdefer if (Nat != void and start_network) self.nat.?.stop();
             try respond(fd, "204 No Content", "");
             if (self.detached.project) {
                 const access = self.project.?.access;
@@ -1558,7 +1592,7 @@ pub fn markExited(self: *Server, code: u8) void {
         self.project.?.access.store(0, .release);
     }
     self.execution.finish(self, 125);
-    if (Nat != void and self.online and self.state == .running) {
+    if (Nat != void and self.online and self.state == .running and !self.hasPublisher()) {
         if (self.nat) |nat| nat.stop();
     }
     self.clearStage();

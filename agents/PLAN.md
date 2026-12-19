@@ -37,7 +37,8 @@ now cover project inputs, service variables and build arguments.
 [Health checks](COMPOSE.md#health-checks) cover image and service probes,
 `service_healthy` dependencies, inspect and live health events.
 [Replica identity and DNS](COMPOSE.md#replicas-and-dns) now support scaling.
-Next work on readiness-aware service load balancing. Verify config against Docker Compose and
+[TCP service VIPs](COMPOSE.md#tcp-service-vip) now route by readiness.
+Next work on engine supervision and capacity. Verify config against Docker Compose and
 execution on a disposable pool for each slice.
 
 ## Single-node Compose deployments
@@ -51,8 +52,8 @@ Placement, global services, cluster scheduling and host failover stay out of sco
 | Order | Milestone | Acceptance criteria |
 | --- | --- | --- |
 | 1 | Replica identity and DNS | [Implemented](COMPOSE.md#replicas-and-dns). Verified stable IDs, gap repair, one prepared base, failure rollback and rotating DNS. A separate two-vCPU, 8 GiB VM ran 130 Alpine sleepers with networking disabled and scaled down to two. |
-| 2 | Health and graceful stop | [Implemented](COMPOSE.md#health-checks). Verified startup blocks on a failed third replica. Exercise transitions and shutdown during traffic before enabling readiness-based routing. |
-| 3 | Service load balancer | Give the service a stable host TCP listener and internal `endpoint_mode: vip` address independent of container slots. Route new connections among ready replicas, retain established flows while draining, and bound sockets, buffering and drain time. Test backend loss, port conflicts, backpressure and long connections. Leave TLS and HTTP routing to proxies such as Traefik. |
+| 2 | Health and graceful stop | [Implemented](COMPOSE.md#health-checks). Verified startup blocks on a failed third replica. Verified health transitions and shutdown with traffic in flight. |
+| 3 | Service load balancer | [Implemented for one TCP VIP](COMPOSE.md#tcp-service-vip). Verified published and private routing, port conflicts, health and pause transitions, 64 concurrent flows, half-close, a slow 4 MiB download, graceful and timed drain, forced backend loss and listener reuse. |
 | 4 | Supervision and capacity | An engine-owned controller tracks desired count and revision across CLI disconnects, serializes competing mutations and reconciles interrupted work. Honor `restart_policy` condition, delay, attempt limit and window plus `resources` reservations and limits. Prevent restart storms. Preflight spare slots, CPU, memory, ports and exclusive mounts before disruption. |
 | 5 | Rolling replacement | Support `update_config` order, parallelism, delay, monitor, failure threshold and pause, continue or rollback. Prepare each image once. For start-first, launch a temporary extra generation, wait for readiness, admit traffic, drain old flows, then stop. Test one and three replicas under continuous traffic. Reject insufficient overlap capacity without stopping the old version. Test stop-first separately. |
 | 6 | Rollback and recovery | Pin prior image digests against pruning, retain bounded config history and secret references, and define behavior when credentials expire. Apply `rollback_config` order, parallelism, delay, monitor, failure threshold and pause or continue. Test partial updates, failing rollbacks, client loss and engine restarts. Release pins when history expires. |

@@ -70,7 +70,7 @@ container. The shell in the example expands the variable inside the guest.
 Use service `scale` or `deploy.replicas` to set the desired count. If both
 appear they must agree. The default is one. Wick supports replicated mode
 and uses [private DNS round robin](NETWORK.md#private-pair-network) for
-networked replicas. Explicit `endpoint_mode: vip` and global mode are rejected.
+networked replicas by default. Use [VIP routing](#tcp-service-vip) for a shared TCP endpoint. Global mode is unsupported.
 
 ```yaml
 name: demo
@@ -95,8 +95,8 @@ Repeat `--scale SERVICE=N` for distinct services. Overrides last one invocation.
 The next plain `up -d` restores the file's counts. Zero removes all instances
 and skips startup for that service. An enabled service requiring a zero-count
 dependency fails preflight. The total must fit the configured pool including
-unmanaged containers and services omitted from the file. Shared host ports
-and exclusive bind exports are rejected for replicated services.
+unmanaged containers and services omitted from the file. Replicas can share a host port in VIP mode only. Exclusive bind exports
+remain limited to one instance.
 
 The planner indexes existing containers by project, service and positive
 number. Scaling preserves healthy or unhealthy running containers with the
@@ -106,9 +106,9 @@ for the first instance and `api[2]` for the second. Dependency barriers cover
 every desired replica. A failure rolls back newly created IDs. Stop, restart
 and down visit existing numbers even after the file's count changes.
 
-Service DNS rotates live addresses with zero TTL. Health gates startup only.
-An unhealthy running replica can still receive traffic. There is no shared
-listener, virtual IP, automatic rescheduling or continuous reconciliation.
+DNS round robin rotates live addresses with zero TTL. An unhealthy running
+replica can still receive traffic in this mode. Wick has no automatic
+rescheduling or continuous reconciliation yet.
 
 Run the five-slot hardware regression with the pinned kernel and Docker Hub
 access. It checks ID retention, a deleted middle instance, an unhealthy
@@ -121,6 +121,44 @@ zig build wick-client -Doptimize=ReleaseSafe
 zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true \
   -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
   zig-out/kernel-stream/Image --compose-replicas zig-out/bin/wick
+```
+
+## TCP service VIP
+
+Set `deploy.endpoint_mode: vip` on one service in a private network pool.
+Use one TCP target via `expose: ["8080"]` for private access or a loopback
+port mapping for both private and host access. If both are present the
+targets must match. Rebuild the client and engine together for the new
+snapshot fields. Docker Compose 5.8.1 is the config reference. Routing is
+Wick's implementation of the [deploy endpoint mode](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/deploy.md#endpoint_mode).
+
+```yaml
+services:
+  api:
+    image: busybox
+    command: [sh, -ec, "echo ready >/tmp/index.html && exec httpd -f -p 8080 -h /tmp"]
+    deploy: {replicas: 2, endpoint_mode: vip}
+    ports: ["127.0.0.1:19080:8080"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/"]
+      interval: 2s
+```
+
+New connections to `api:8080` and `127.0.0.1:19080` rotate across healthy
+replicas. Without a health check, successful exec is the readiness signal
+and may precede the application listening. Pausing or losing health
+withdraws a backend from new connections. During stop, active connections
+get up to half the grace period, capped at five seconds, before SIGTERM.
+The original kill deadline still applies. Zero timeout skips draining.
+[Relay limits](NETWORK.md#service-vip) apply across both listeners.
+
+Run the five-slot BusyBox regression using the same staging directory as
+the replica check above and a host with libslirp installed.
+
+```sh
+zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true -Dwick-nat=true \
+  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  zig-out/kernel-stream/Image --compose-vip zig-out/bin/wick
 ```
 
 ## Job dependencies and shutdown

@@ -9,6 +9,14 @@ import sys
 import tempfile
 
 CASES = {
+    "vip": """name: demo
+services:
+  api:
+    image: alpine
+    deploy: {replicas: 3, endpoint_mode: vip}
+    ports: ["127.0.0.1:19080:8080"]
+    expose: ["8080/tcp"]
+""",
     "replicas": """name: demo
 services:
   api:

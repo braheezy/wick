@@ -40,6 +40,7 @@ const Budget = struct {
     count: usize = 0,
     foreign_network: bool = false,
     published: bool = false,
+    vip: bool = false,
     bound: bool = false,
     reserved: Names = .{},
     aliases: Names = .{},
@@ -81,6 +82,7 @@ const Inventory = struct {
             }
             budget.count += 1;
             if (!own and container.private) budget.foreign_network = true;
+            if (container.vip) budget.vip = true;
             if (container.published) budget.published = true;
             if (container.bound) budget.bound = true;
         }
@@ -270,8 +272,13 @@ const Config = struct {
     WickCompose: ?wire.Owner = null,
     // Preserve the original create bytes and hashes for projects
     // without explicit checks. Health settings participate in both.
-    fn encode(self: @This(), allocator: Allocator, probe: ?Str) !Str {
-        const body = try std.json.Stringify.valueAlloc(allocator, self, .{});
+    fn encode(self: @This(), allocator: Allocator, probe: ?Str, vip: u16) !Str {
+        var body = try std.json.Stringify.valueAlloc(allocator, self, .{});
+        if (vip != 0) {
+            body = try std.fmt.allocPrint(allocator, "{s},\"WickVIP\":{d}}}", .{
+                body[0 .. body.len - 1], vip,
+            });
+        }
         const json = probe orelse return body;
         std.debug.assert(body[body.len - 1] == '}');
         return std.fmt.allocPrint(allocator, "{s},\"Healthcheck\":{s}}}", .{ body[0 .. body.len - 1], json });
@@ -284,6 +291,7 @@ const Template = struct {
     request: Request,
     config: Config,
     probe: ?Str,
+    vip: u16,
 
     const Target = struct {
         desired: u16,
@@ -347,7 +355,7 @@ const Template = struct {
         if (reserved.count() != 0 and reserved.contains(std.ascii.lowerString(&folded, name)))
             return error.NameInUse;
         result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
-        result.body = try config.encode(arena, self.probe);
+        result.body = try config.encode(arena, self.probe, self.vip);
         return result;
     }
 };
@@ -369,7 +377,8 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     if (argc + prefix > 32) return error.TooManyArguments;
     if (argc + prefix == 0 and entry != .null) return error.EmptyCommand;
     const env = try environment(arena, service.get("environment"));
-    const bindings = try ports(arena, in, budget);
+    const vip = try endpoint(in, budget);
+    const bindings = try ports(arena, in, budget, vip);
     const volumes = try mount(arena, in, budget);
     const config = Config{
         .Image = image,
@@ -387,7 +396,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         try std.json.Stringify.valueAlloc(arena, try @import("healthcheck.zig").config(arena, v.object), .{})
     else
         null;
-    const bytes = try config.encode(arena, probe);
+    const bytes = try config.encode(arena, probe, vip);
     if (bytes.len > 8192) return error.ServiceTooLarge;
     var digest: [32]u8 = undefined;
     const runtime = @import("../runtime_secrets.zig");
@@ -411,6 +420,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     return .{
         .config = config,
         .probe = probe,
+        .vip = vip,
         .request = .{
             .owner = owner,
             .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
@@ -444,10 +454,34 @@ fn environment(arena: Allocator, value: ?Value) ![]const Str {
     return env;
 }
 
-fn ports(arena: Allocator, in: Input, budget: *Budget) !?Value {
+// compose-spec 2109aa20513b6aa60c40c994b7b1496911734187 deploy.md
+// endpoint_mode. One explicit TCP destination per virtual service.
+fn endpoint(in: Input, budget: *Budget) !u16 {
+    const deploy = in.service.get("deploy") orelse return 0;
+    const mode = deploy.object.get("endpoint_mode") orelse return 0;
+    if (!eq(u8, mode.string, "vip")) return 0;
+    if (!in.snapshot.service_vip or !in.service.contains("networks")) return error.NoServiceVIP;
+    if (budget.vip) return error.VIPInUse;
+    budget.vip = true;
+    var target: u16 = 0;
+    if (in.service.get("ports")) |list| {
+        if (list.array.items.len != 1) return error.ExpectedSinglePort;
+        target = @intCast(list.array.items[0].object.get("target").?.integer);
+    }
+    if (in.service.get("expose")) |list| {
+        const raw = list.array.items[0].string;
+        const port = try @import("resources.zig").port(std.mem.cutSuffix(u8, raw, "/tcp") orelse raw);
+        if (target != 0 and target != port) return error.ConflictingServicePort;
+        target = port;
+    }
+    if (target == 0) return error.MissingServicePort;
+    return target;
+}
+
+fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?Value {
     const values = in.service.get("ports") orelse return null;
     if (!in.snapshot.publish or !in.service.contains("networks")) return error.NoPublisher;
-    if (replicas.count(in.service) > 1) return error.PublisherInUse;
+    if (vip == 0 and replicas.count(in.service) > 1) return error.PublisherInUse;
     if (values.array.items.len != 1 or budget.published) return error.PublisherInUse;
     budget.published = true;
     const port = values.array.items[0].object;
@@ -752,4 +786,42 @@ test "one service can consume the entire pool with one pull and one settings has
     const last = steps[steps.len - 2].request.?;
     try t.expectEqual(wire.slots, last.owner.number);
     try t.expectEqualStrings(steps[1].request.?.owner.hash, last.owner.hash);
+}
+
+test "VIP admission reserves one target and hashes the endpoint into every replica" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const digest: [64]u8 = @splat('d');
+    var snapshot = wire.Snapshot{
+        .capacity = 4,
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = &digest }},
+        .volumes = false,
+        .publish = true,
+        .export_path = null,
+        .writable = false,
+    };
+    const api = "services: {api: {image: alpine, deploy: {replicas: 2, endpoint_mode: vip}";
+    const valid = try model.normalize(arena, api ++ ", expose: ['80/tcp']}}", .{ .fallback = "test" });
+    try t.expectError(error.NoServiceVIP, build(arena, valid.object, snapshot, .up));
+    snapshot.service_vip = true;
+    const actions = try build(arena, valid.object, snapshot, .up);
+    for ([_]usize{ 0, 2 }) |i| {
+        try t.expect(std.mem.indexOf(u8, actions[i].request.?.body, "\"WickVIP\":80") != null);
+    }
+    const changed = try model.normalize(arena, api ++ ", expose: ['81']}}", .{ .fallback = "test" });
+    const results = try build(arena, changed.object, snapshot, .up);
+    try t.expect(!eq(u8, actions[0].request.?.owner.hash, results[0].request.?.owner.hash));
+    const cases = [_]struct { Str, anyerror }{
+        .{ api ++ "}}", error.MissingServicePort },
+        .{ api ++ ", network_mode: none, expose: ['80']}}", error.NoServiceVIP },
+        .{ api ++ ", expose: ['81'], ports: ['127.0.0.1:8000:80']}}", error.ConflictingServicePort },
+        .{ api ++ ", expose: ['80']}, db: {image: alpine, deploy: {endpoint_mode: vip}, expose: ['81']}}", error.VIPInUse },
+    };
+    for (cases) |case| {
+        const project = try model.normalize(arena, case[0], .{ .fallback = "test" });
+        try t.expectError(case[1], build(arena, project.object, snapshot, .up));
+    }
 }

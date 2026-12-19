@@ -18,7 +18,7 @@ pub fn join(fd: i32, name: []const u8, slot_index: u16) !void {
     var reply: [1]u8 = undefined;
     if (linux.read(fd, &reply, 1) != 1 or (reply[0] != '+' and reply[0] != 'P')) return error.NoLink;
     try net.configure(.LOC);
-    // Only the published service receives the VM's virtio NIC. Its
+    // Only a direct publisher receives the VM's virtio NIC. Its
     // connected route reaches the forwarder without a default route.
     if (reply[0] == 'P') try net.configureLink("eth0", @import("link.zig").guest);
     try net.configureSubnet("svc0", dns.addresses[slot_index], dns.mask);
@@ -50,13 +50,13 @@ fn init(self: *Bridge) !void {
     self.* = .{ .fd = fd, .index = req.ifru.ivalue };
 }
 
-pub fn respond(self: *Bridge, names: []const []const u8) void {
+pub fn respond(self: *Bridge, names: []const []const u8, virtual: []const u8) void {
     var buf: [512]u8 = undefined;
     var from: linux.sockaddr.in = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     const size = linux.recvfrom(self.fd, &buf, buf.len, linux.MSG.TRUNC, @ptrCast(&from), &len);
     if (size > buf.len or len != @sizeOf(linux.sockaddr.in)) return;
-    const reply = dns.answer(&self.rotation, &buf, size, names) orelse return;
+    const reply = dns.resolve(&self.rotation, &buf, size, names, virtual) orelse return;
     _ = linux.sendto(self.fd, reply.ptr, reply.len, 0, @ptrCast(&from), len);
 }
 

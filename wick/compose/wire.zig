@@ -58,10 +58,12 @@ pub const Container = struct {
     digest: ?Str,
     private: bool,
     published: bool,
+    vip: bool = false,
     bound: bool,
 };
 
 pub const Snapshot = struct {
+    service_vip: bool = false,
     runtime_secrets: bool = false,
     parallelism: u8 = 1,
     capacity: u16 = @import("../slots.zig").legacy,
