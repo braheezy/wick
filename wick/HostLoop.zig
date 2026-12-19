@@ -574,7 +574,13 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
             }
             if (try self.follow.step(&self.loop, server)) return .client;
             if (self.listener.ready) try self.accept(server);
-            if (self.ready.findFirstSet()) |i| {
+            // One volume mutation owns the guest channel. Leave overlapping
+            // Compose requests in the bounded reader set until its last ACK.
+            const available = switch (server.volume_store.op) {
+                .create, .mount, .remove => false,
+                else => true,
+            };
+            if (if (available) self.ready.findFirstSet() else null) |i| {
                 self.ready.unset(i);
                 const client = &self.clients[i];
                 std.debug.assert(client.watch.ready);

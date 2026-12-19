@@ -328,7 +328,7 @@ fn process(self: *Session) !usize {
                         // A create can require several new volumes. Queue the
                         // next mutation behind this ACK before sleeping for
                         // client work. The create client is awaiting our reply.
-                        if (catalog.op == .mount) {
+                        if (catalog.op == .mount or catalog.op == .create) {
                             const len = try catalog.command(&self.volume_command);
                             self.volume_len.store(len, .release);
                             @memcpy(self.response[0..6], "1 A V\n");

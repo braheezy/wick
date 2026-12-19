@@ -163,6 +163,7 @@ pub fn deinit(self: *Server) void {
     close(self.detached.stats.fd);
     close(self.detached.health_fd);
     close(self.detached.wait_fd);
+    self.volume_store.clear();
     close(self.volume_store.fd);
     if (self.replay) {
         for (self.peers) |peer| close(peer);
@@ -565,16 +566,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         }
         if (std.mem.eql(u8, path, "/networks") or std.mem.startsWith(u8, path, "/networks/"))
             return pool.bridge.handle(self, request, fd, path);
-        // Local volumes cannot carry user labels.
-        if (std.mem.eql(u8, request.method, "GET") and
-            std.mem.eql(u8, path, "/volumes") and request.path.len > path.len)
-        {
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            defer arena.deinit();
-            const filter = try @import("labels.zig").Query.parse(arena.allocator(), request.path);
-            if (filter.count == 0 or filter.all) return error.UnsupportedListFilter;
+        // A diskless pool has no volumes for Compose discovery.
+        if (!self.volumes and std.mem.eql(u8, request.method, "GET") and
+            std.mem.eql(u8, path, "/volumes"))
             return respond(fd, "200 OK", "{\"Volumes\":[],\"Warnings\":[]}");
-        }
         if (self.volume_store.op != .idle and !std.mem.eql(u8, path, "/_ping"))
             return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
         if (post and std.mem.eql(u8, request.path, "/wick/workspace/sync")) {
@@ -913,7 +908,9 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     if (self.preparation != null) {
                         if (!self.imageBase().matches(digest)) return error.ImageChanged;
                     } else {
-                        if (!pool.admits(selected.len != 0)) {
+                        const catalog = &self.primary().volume_store;
+                        const exclusive = catalog.requiresReservation(selected.slice());
+                        if (!pool.admits(exclusive)) {
                             return respond(fd, "409 Conflict", "{\"message\":\"preparation busy\"}");
                         }
                         self.base_index = pool.selectBase(digest) catch
@@ -922,7 +919,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                             self.preparation = .{
                                 .fd = fd,
                                 .digest = digest,
-                                .exclusive = selected.len != 0,
+                                .exclusive = exclusive,
                                 .name = detached.name,
                                 .name_len = detached.name_len,
                             };

@@ -145,6 +145,18 @@ pub const Stored = struct {
         return .{ .json = try storage.dupe(u8, out.buffered()) };
     }
 
+    // Engine v1.52 VolumeCreate labels describe disk metadata only.
+    pub fn volume(input: ?std.json.Value) !Stored {
+        const value = input orelse return .{};
+        if (value != .object) return error.InvalidLabels;
+        if (value.object.count() == 0) return .{};
+        try validateMap(value.object, true);
+        var bytes: [@import("volume_wire.zig").maximum]u8 = undefined;
+        var out = std.Io.Writer.fixed(&bytes);
+        std.json.Stringify.value(value, .{}, &out) catch return error.LabelsTooLarge;
+        return .{ .json = try storage.dupe(u8, out.buffered()) };
+    }
+
     pub fn clear(self: *Stored) void {
         if (self.json.len != 0) storage.free(self.json);
         self.* = .{};

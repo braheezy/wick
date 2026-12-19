@@ -242,6 +242,12 @@ The client reached the server by service name and the Mac reached the
 published TCP port on loopback. Inspect reports the same network ID and
 guest IPv4 address on the container and network.
 
+[Named volumes](VOLUMES.md#official-docker-compose-volumes) support
+project labels, explicit names, read-only sharing and external volumes.
+The two-VM fixture verifies persistence and removal with `down -v`.
+The 24-byte limit applies to the final volume name including the project
+prefix. Use an explicit short volume name when necessary.
+
 One Docker Compose default bridge can reserve the pool. Remove all its
 containers, including stopped containers, before removing the network.
 Use `docker compose down` to release both. A conflicting bridge or raw

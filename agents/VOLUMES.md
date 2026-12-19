@@ -6,6 +6,32 @@ keeps up to 64 names in memory and waits for guest confirmation before reporting
 a new volume or deletion to Docker. Container writes go directly to ext4.
 The host holds an exclusive advisory lock through VM teardown and disk sync.
 
+## Official Docker Compose volumes
+
+The [stock Compose fixture](../wick/compose/stack.py) uses two fresh
+Wick processes with the same disk. Run `wick-compose-stack` with
+`--docker-compose` before the kernel and ext4 seed. Docker Compose 5.8.1
+creates a project volume and an explicitly named cache together. It mounts
+the project data read-only in a second service and uses an external volume
+for comparison. After `down`, the second VM verifies label filtering,
+recreates the services and reads all three files. After `down -v`, only
+the external file survives. A stopped container still pins its volumes.
+
+The [guest](../wick/volume_guest.zig) stores at most 128 labels in 2048
+bytes of encoded JSON in `trusted.wick.labels` on the volume root inode.
+Linux requires CAP_SYS_ADMIN for this namespace. No file inside the mount
+is reserved for metadata. The guest syncs a new labeled directory under
+`.creating` before renaming it into the inventory without replacement.
+Boot removes an empty staging directory left by an interrupted create.
+
+The [control protocol](../wick/volume_wire.zig) sends 18-byte chunks as
+base64 in `1 V T` frames. Each chunk requires a guest acknowledgement
+before the next chunk or the final `1 V M <name>` request. The boot scan
+sends the same chunks before the associated volume name under individual
+inventory grants. Unlabeled volumes retain the original wire format.
+The host validates guest JSON before serving list and inspect results.
+Only metadata uses these frames. Container data stays on guest ext4.
+
 ## Run the stock CLI checks
 
 Use an Apple Silicon Mac with the Wisp kernel, Docker CLI, Python 3 and
@@ -103,10 +129,10 @@ services before SIGTERM and the remaining disk checks.
   can be mounted alongside named volumes.
 - New volume roots belong to guest UID and GID 65534. Mounts disable device
   nodes, setuid and execution. Read-only mounts also reject writes.
-- Use `docker volume create`, unfiltered `ls`, `inspect` and `rm`. First use
-  can create a missing volume. Pair mode also supports creation while a sibling
-  runs. Deletion requires idle services and removal of every container
-  referencing the volume.
+- Use `docker volume create`, `ls` with optional label filters, `inspect`
+  and `rm`. First use can create a missing volume. Pools allow creation
+  and removal while unrelated services run. Remove all referencing
+  containers before deletion. Serial sessions must also be idle.
 
 ## Adapted Wick baseline
 

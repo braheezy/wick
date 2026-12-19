@@ -5,8 +5,11 @@ const std = @import("std");
 const Server = @import("server.zig");
 const mounts = @import("mount.zig");
 const Volumes = @This();
+const labels = @import("labels.zig");
+const wire = @import("volume_wire.zig");
 
 const Name = struct {
+    tags: labels.Stored = .{},
     data: [mounts.name_max]u8 = undefined,
     len: usize = 0,
 
@@ -23,13 +26,15 @@ const Name = struct {
 };
 
 const View = struct {
-    name: []const u8,
+    item: *const Name,
 
     pub fn jsonStringify(self: View, writer: *std.json.Stringify) !void {
+        const name = self.item.slice();
         var buf: [64]u8 = undefined;
-        const path = std.fmt.bufPrint(&buf, "/image/cache/wick-volumes/{s}", .{self.name}) catch unreachable;
+        const path = std.fmt.bufPrint(&buf, "/image/cache/wick-volumes/{s}", .{name}) catch unreachable;
         try writer.write(.{
-            .Name = self.name,
+            .Name = name,
+            .Labels = self.item.tags.view(.{}),
             .Scope = "local",
             .Driver = "local",
             .Mountpoint = path,
@@ -43,6 +48,8 @@ slot_index: u16 = 0,
 op: enum { idle, scan, create, mount, remove, initialize, snapshot, apply } = .idle,
 fd: i32 = -1,
 pending: Name = .{},
+inventory: wire.Packet = .{},
+sent: usize = 0,
 remaining: [mounts.limit]Name = undefined,
 left: usize = 0,
 
@@ -60,9 +67,25 @@ fn add(self: *Volumes, name: Name) !void {
     self.count += 1;
 }
 
+pub fn clear(self: *Volumes) void {
+    for (self.names[0..self.count]) |*item| item.tags.clear();
+    self.count = 0;
+    self.pending.tags.clear();
+}
+
 pub fn begin(self: *Volumes) void {
+    self.clear();
     std.debug.assert(self.fd < 0);
     self.* = .{ .op = .scan };
+}
+
+// Existing named volumes are read-only catalog lookups at create time.
+// Their guest mounts are per slot. Only missing names mutate this catalog.
+pub fn requiresReservation(self: *const Volumes, entries: []const mounts.Named) bool {
+    for (entries) |entry| {
+        if (entry.source != .volume or self.index(entry.name) == null) return true;
+    }
+    return false;
 }
 
 // The server has already verified and staged the image. A missing volume
@@ -97,20 +120,30 @@ pub fn mount(self: *Volumes, fd: i32, name: []const u8) !bool {
     return true;
 }
 
-fn show(fd: i32, name: []const u8, status: []const u8) !void {
-    const view = View{ .name = name };
-    var buf: [256]u8 = undefined;
+fn show(fd: i32, item: *const Name, status: []const u8) !void {
+    var buf: [256 + wire.maximum]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
-    try std.json.Stringify.value(view, .{}, &writer);
+    try std.json.Stringify.value(View{ .item = item }, .{}, &writer);
     try Server.respond(fd, status, writer.buffered());
 }
 
-fn list(self: *const Volumes, fd: i32) !void {
+fn list(self: *const Volumes, fd: i32, path: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const query = try labels.Query.parse(arena.allocator(), path);
+    if (query.all) return error.UnsupportedVolumeFilter;
     var views: [mounts.volumes_max]View = undefined;
-    for (self.names[0..self.count], 0..) |*name, i| views[i] = .{ .name = name.slice() };
-    var buf: [256 * mounts.volumes_max + 64]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&buf);
-    try std.json.Stringify.value(.{ .Volumes = views[0..self.count], .Warnings = &[_][]const u8{} }, .{}, &writer);
+    var count: usize = 0;
+    var size: usize = 64;
+    for (self.names[0..self.count]) |*item| {
+        if (!try query.matches(item.tags, .{})) continue;
+        views[count] = .{ .item = item };
+        count += 1;
+        size += 256 + item.tags.json.len;
+    }
+    const buf = try arena.allocator().alloc(u8, size);
+    var writer = std.Io.Writer.fixed(buf);
+    try std.json.Stringify.value(.{ .Volumes = views[0..count], .Warnings = &[_][]const u8{} }, .{}, &writer);
     try Server.respond(fd, "200 OK", writer.buffered());
 }
 
@@ -130,8 +163,7 @@ const Create = struct {
 pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, path: []const u8) !void {
     const get = std.mem.eql(u8, req.method, "GET");
     if (get and std.mem.eql(u8, path, "/volumes")) {
-        if (req.path.len != path.len) return error.UnsupportedVolumeFilter;
-        return self.list(fd);
+        return self.list(fd, req.path);
     }
     if (!std.mem.startsWith(u8, path, "/volumes/")) return error.InvalidVolumePath;
     const name = path["/volumes/".len..];
@@ -140,23 +172,24 @@ pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, pat
         defer parsed.deinit();
         const v = parsed.value;
         if ((v.Driver.len != 0 and !std.mem.eql(u8, v.Driver, "local")) or
-            !Create.empty(v.DriverOpts) or !Create.empty(v.Labels) or v.ClusterVolumeSpec != null)
+            !Create.empty(v.DriverOpts) or v.ClusterVolumeSpec != null)
             return error.UnsupportedVolumeOptions;
-        if (self.index(v.Name) != null) return show(fd, v.Name, "201 Created");
+        if (self.index(v.Name)) |i| return show(fd, &self.names[i], "201 Created");
         if (self.count == self.names.len) return error.VolumeLimit;
         if (server.pool == null and server.state == .running) return busy(fd);
         self.pending = try Name.init(v.Name);
+        self.pending.tags = try labels.Stored.volume(v.Labels);
+        self.sent = 0;
         self.op = .create;
     } else {
-        if (self.index(name) == null)
+        const index_found = self.index(name) orelse
             return Server.respond(fd, "404 Not Found", "{\"message\":\"no such volume\"}");
-        if (get) return show(fd, name, "200 OK");
+        if (get) return show(fd, &self.names[index_found], "200 OK");
         if (!std.mem.eql(u8, req.method, "DELETE")) return error.BadMethod;
-        if (server.state == .running or (server.state != .empty and
-            server.detached.usesVolume(name))) return busy(fd);
+        if (server.pool == null and server.state == .running) return busy(fd);
+        if (server.state != .empty and server.detached.usesVolume(name)) return busy(fd);
         if (server.pool) |pool| for (pool.extra) |*peer| {
-            if (peer.state == .running or (peer.state != .empty and
-                peer.detached.usesVolume(name))) return busy(fd);
+            if (peer.state != .empty and peer.detached.usesVolume(name)) return busy(fd);
         };
         self.pending = try Name.init(name);
         self.op = .remove;
@@ -183,7 +216,13 @@ pub fn command(self: *const Volumes, output: []u8) !usize {
     if (checkpoint) |verb| {
         return (try std.fmt.bufPrint(output, "1 V W {s}\n", .{verb})).len;
     }
-    const action: u8 = if (self.op == .remove) 'D' else 'C';
+    const data = self.pending.tags.json;
+    if (self.op == .create and self.sent < data.len) {
+        var encoded: [24]u8 = undefined;
+        const text = wire.encode(data[self.sent..], &encoded);
+        return (try std.fmt.bufPrint(output, "1 V T {s}\n", .{text})).len;
+    }
+    const action: u8 = if (self.op == .remove) 'D' else if (data.len != 0) 'M' else 'C';
     return (try std.fmt.bufPrint(output, "1 V {c} {s}\n", .{ action, self.pending.slice() })).len;
 }
 
@@ -198,9 +237,21 @@ fn finishCheckpoint(wb: *Server.Writeback, applying: bool) !void {
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     if (self.op == .idle) return error.UnexpectedVolumeReply;
     if (self.op == .scan) {
+        if (std.mem.cutPrefix(u8, data, "T ")) |text| return self.inventory.append(text);
         if (std.mem.eql(u8, data, "-")) {
+            if (self.inventory.len != 0) return error.BadVolumeInventory;
             self.op = .idle;
-        } else try self.add(try Name.init(data));
+            return;
+        }
+        var item = try Name.init(data);
+        errdefer item.tags.clear();
+        if (self.inventory.len != 0) {
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.heap.smp_allocator, self.inventory.bytes[0..self.inventory.len], .{});
+            defer parsed.deinit();
+            item.tags = try labels.Stored.volume(parsed.value);
+            self.inventory.len = 0;
+        }
+        try self.add(item);
         return;
     }
     if (self.op == .initialize or self.op == .snapshot or self.op == .apply) {
@@ -240,6 +291,10 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         self.op = .idle;
         return;
     }
+    if (self.op == .create and self.sent < self.pending.tags.json.len and std.mem.eql(u8, data, "+")) {
+        self.sent = @min(self.sent + wire.chunk, self.pending.tags.json.len);
+        return;
+    }
     if (self.op == .mount and self.left > 0 and std.mem.eql(u8, data, "+")) {
         try self.add(self.pending);
         self.left -= 1;
@@ -247,6 +302,7 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         return;
     }
     defer {
+        self.pending.tags.clear();
         self.left = 0;
         Server.close(self.fd);
         self.fd = -1;
@@ -262,14 +318,16 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     const name = self.pending.slice();
     if (self.op == .remove) {
         const i = self.index(name) orelse return error.BadVolumeReply;
+        self.names[i].tags.clear();
         self.count -= 1;
         self.names[i] = self.names[self.count];
         Server.respond(self.fd, "204 No Content", "") catch return;
     } else {
         try self.add(self.pending);
+        self.pending.tags = .{};
         if (self.op == .mount) {
             server.created(self.fd) catch server.cancelCreate();
-        } else show(self.fd, name, "201 Created") catch return;
+        } else show(self.fd, &self.names[self.count - 1], "201 Created") catch return;
     }
 }
 
@@ -306,4 +364,63 @@ test "guest failure retires pending creation and preserves the existing inventor
     try t.expectEqualStrings("1 V C " ++ name ++ "\n", frame[0..n]);
     try catalog.reply(&server, "!");
     try t.expect(server.state == .empty and catalog.op == .idle and catalog.count == 0);
+}
+
+test "labeled inventory validates metadata and retains it only on the matching volume" {
+    const t = std.testing;
+    var server = Server{ .listener = -1 };
+    const catalog = &server.volume_store;
+    defer catalog.clear();
+    catalog.begin();
+    const json = "{\"com.docker.compose.project\":\"trial\",\"tier\":\"a=b\"}";
+    var offset: usize = 0;
+    while (offset < json.len) : (offset += wire.chunk) {
+        var encoded: [24]u8 = undefined;
+        var message: [26]u8 = undefined;
+        const text = wire.encode(json[offset..], &encoded);
+        try catalog.reply(&server, try std.fmt.bufPrint(&message, "T {s}", .{text}));
+    }
+    try t.expectError(error.BadVolumeInventory, catalog.reply(&server, "-"));
+    try catalog.reply(&server, "trial_data");
+    try catalog.reply(&server, "external");
+    try catalog.reply(&server, "-");
+    try t.expectEqualStrings(json, catalog.names[0].tags.json);
+    try t.expectEqualStrings("", catalog.names[1].tags.json);
+    const first = mounts.Named{ .name = "trial_data", .target = "/data" };
+    const other = mounts.Named{ .name = "external", .target = "/shared" };
+    try t.expect(!catalog.requiresReservation(&.{ first, other }));
+    try t.expect(catalog.requiresReservation(&.{ first, .{ .name = "missing", .target = "/tmp" } }));
+    catalog.begin();
+    try catalog.reply(&server, "T W10=");
+    try t.expectError(error.InvalidLabels, catalog.reply(&server, "invalid"));
+}
+
+test "labeled create holds its response until the guest commits the directory" {
+    const t = std.testing;
+    var server = Server{ .listener = -1 };
+    const catalog = &server.volume_store;
+    defer catalog.clear();
+    const path = "/volumes/create";
+    const req = Server.Request{
+        .method = "POST",
+        .path = path,
+        .body =
+        \\{"Name":"trial_db","Labels":{"com.docker.compose.project":"trial"}}
+        ,
+    };
+    try catalog.handle(&server, -1, req, path);
+    var frame: [32]u8 = undefined;
+    var decoded = wire.Packet{};
+    for (0..4) |_| {
+        const line = frame[0..try catalog.command(&frame)];
+        if (std.mem.eql(u8, line, "1 V M trial_db\n")) break;
+        try t.expect(std.mem.startsWith(u8, line, "1 V T "));
+        try decoded.append(line[6 .. line.len - 1]);
+        try catalog.reply(&server, "+");
+        try t.expect(catalog.count == 0 and catalog.op == .create);
+    } else return error.MissingVolumeCreate;
+    try t.expectEqualStrings(catalog.pending.tags.json, decoded.bytes[0..decoded.len]);
+    try catalog.reply(&server, "!");
+    try t.expect(catalog.op == .idle and catalog.count == 0);
+    try t.expectEqual(0, catalog.pending.tags.json.len);
 }

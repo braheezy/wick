@@ -405,10 +405,10 @@ def reuse_application(compose, invoke):
     return port
 
 
-def docker_compose_services(config, invoke, inspect):
+def docker_compose_services(config, invoke, inspect, resume):
     # Keep the real Docker Compose plugin on the disposable pool socket.
     plugin = shutil.which("docker-compose")
-    if plugin:
+    if plugin and not resume:
         plugins = config.parent / "config/cli-plugins"
         plugins.mkdir(parents=True, exist_ok=True)
         (plugins / "docker-compose").symlink_to(Path(plugin).resolve())
@@ -417,6 +417,8 @@ def docker_compose_services(config, invoke, inspect):
         return invoke("docker", "compose", *args).strip()
 
     print(stock("version"))
+    if resume:
+        return docker_compose_volumes(config, stock, invoke, True)
     invoke("docker", "pull", "alpine")
     service = dict(image="alpine", network_mode="none", command=["sleep", "120"])
     api = dict(service, command=["sh", "-c", "echo ready; exec sleep 120"],
@@ -449,6 +451,58 @@ def docker_compose_services(config, invoke, inspect):
     assert not invoke("docker", "ps", "-aq")
     print("Verified Docker Compose discovery, reuse, exec, logs, restart and scoped removal")
     docker_compose_bridge(config, stock, invoke, inspect)
+    docker_compose_volumes(config, stock, invoke, False)
+
+
+def docker_compose_volumes(config, stock, invoke, resume):
+    writer = dict(image="alpine", command=["sleep", "120"],
+                  volumes=["data:/data", "cache:/cache", "shared:/external"])
+    reader = dict(image="alpine", command=["sleep", "120"], volumes=["data:/view:ro"])
+    volumes = dict(data=dict(labels={"tier": "db=local"}), cache=dict(name="local_cache"),
+                   shared=dict(external=True))
+    config.write_text(json.dumps(dict(name="trial", services=dict(writer=writer, reader=reader),
+                                      volumes=volumes)))
+
+    def check_volume():
+        names = invoke("docker", "volume", "ls", "-q", "--filter", "label=com.docker.compose.project=trial")
+        assert sorted(names.splitlines()) == ["local_cache", "trial_data"], names
+        data = json.loads(invoke("docker", "volume", "inspect", "trial_data"))[0]
+        assert data["Labels"]["com.docker.compose.volume"] == "data"
+        assert data["Labels"]["tier"] == "db=local"
+
+    def execute(service, script):
+        return stock("exec", "-T", "--interactive=false", service, "sh", "-ec", script)
+
+    if not resume:
+        invoke("docker", "volume", "create", "shared")
+        stock("up", "-d")
+        check_volume()
+        execute("writer", "echo saved >/data/value; echo cache >/cache/value; echo keep >/external/value")
+        assert execute("reader", "cat /view/value; ! touch /view/forbidden") == "saved"
+        invoke("docker", "volume", "rm", "trial_data", fail=True)
+        invoke("docker", "volume", "create", "--label", "overwrite=no", "trial_data")
+        check_volume()
+        invoke("docker", "volume", "create", "--label", "owner=test", "unused")
+        invoke("docker", "volume", "rm", "unused")
+        stock("down", "-t", "0")
+        check_volume()
+        print("Verified labeled volume creation, sharing, read-only access and retention")
+        return
+
+    check_volume()
+    stock("up", "-d")
+    assert execute("writer", "cat /data/value /cache/value /external/value").splitlines() == ["saved", "cache", "keep"]
+    assert execute("reader", "cat /view/value") == "saved"
+    stock("stop", "-t", "0", "writer")
+    invoke("docker", "volume", "rm", "local_cache", fail=True)
+    stock("down", "-v", "-t", "0")
+    assert invoke("docker", "volume", "ls", "-q").splitlines() == ["shared"]
+    stock("up", "-d", "writer")
+    assert execute("writer", "test ! -e /data/value; test ! -e /cache/value; cat /external/value") == "keep"
+    stock("down", "-v", "-t", "0")
+    invoke("docker", "volume", "rm", "shared")
+    assert not invoke("docker", "volume", "ls", "-q")
+    print("Verified Compose volume recovery after VM restart, down -v and external retention")
 
 
 def docker_compose_bridge(config, stock, invoke, inspect):
@@ -1049,8 +1103,8 @@ def exercise(wick, root, host, mode, stage, phase=None):
         raise RuntimeError("private backend did not respond")
 
     config = root / "compose.yaml"
-    if phase == "stock":
-        return docker_compose_services(config, invoke, inspect)
+    if phase in ("stock", "stock-resume"):
+        return docker_compose_services(config, invoke, inspect, phase == "stock-resume")
     if phase in ("denied", "project", "direct"):
         return host_pid_services(config, compose, invoke, inspect, phase)
     if phase:
@@ -1293,7 +1347,7 @@ def main(probe, wick, staging, *args):
         disk = root / "disposable.ext4"
         shutil.copyfile(seed, disk)
         if host_pid or stock:
-            phases = ("stock",) if stock else ("denied", "project", "direct")
+            phases = ("stock", "stock-resume") if stock else ("denied", "project", "direct")
             for phase in phases:
                 with tempfile.TemporaryDirectory(dir=staging) as stage:
                     boot([probe, stage, kernel], root, disk, wick, "slots=3", phase)

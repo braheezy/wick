@@ -7,9 +7,17 @@ const Io = std.Io;
 const mounts = @import("mount.zig");
 const path = "/image/cache/wick-volumes";
 
+// This reserved staging directory cannot be a valid volume name. It is
+// always empty and never mounted. A crash before rename may leave it behind.
+const pending = ".creating";
+
 pub fn init() !void {
     const result = linux.mkdirat(linux.AT.FDCWD, path, 0o700);
     if (result != 0 and linux.errno(result) != .EXIST) return error.VolumeRoot;
+    const io = Io.Threaded.global_single_threaded.io();
+    const dir = try root(io);
+    defer dir.close(io);
+    dir.deleteDir(io, pending) catch |err| if (err != error.FileNotFound) return err;
 }
 
 fn root(io: Io) !Io.Dir {
@@ -166,9 +174,42 @@ fn move(fd: i32, target: i32) !void {
     if (linux.move_mount(fd, "", target, "", flags) != 0) return error.AttachVolume;
 }
 
+// Linux v6.12.121 fs/ext4/xattr_trusted.c and fs/xattr.c. The trusted
+// namespace requires CAP_SYS_ADMIN, which workloads never receive. Moving
+// or deleting the volume inode moves or deletes its metadata with it.
+const wire = @import("volume_wire.zig");
+const attribute = "trusted.wick.labels";
+var incoming: wire.Packet = .{};
+
+fn inventory(fd: i32, io: Io, dir: Io.Dir, name: []const u8) !void {
+    const selected = try dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true });
+    defer selected.close(io);
+    var data: [wire.maximum]u8 = undefined;
+    const size = linux.fgetxattr(selected.handle, attribute, &data, data.len);
+    if (linux.errno(size) != .NODATA) {
+        if (size == 0 or size > data.len) return error.BadVolumeLabels;
+        var offset: usize = 0;
+        while (offset < size) : (offset += wire.chunk) {
+            var encoded: [24]u8 = undefined;
+            var message: [26]u8 = undefined;
+            const text = wire.encode(data[offset..size], &encoded);
+            try send(fd, try std.fmt.bufPrint(&message, "T {s}", .{text}));
+            try grant(fd);
+        }
+    }
+    try send(fd, name);
+    try grant(fd);
+}
+
+fn grant(fd: i32) !void {
+    var ack: [32]u8 = undefined;
+    if (linux.read(fd, &ack, ack.len) != 6 or !std.mem.eql(u8, ack[0..6], "1 V L\n"))
+        return error.BadInventoryGrant;
+}
+
 // Wick v1 volume exchange. L grants one inventory entry. '-' ends the
-// scan. C and D make a named directory or remove its tree, then return
-// '+' or '!'. Deletion requires idle services. Creation may run alongside a sibling.
+// scan. T stages labels, M creates with labels, C creates without them.
+// D removes an unreferenced tree. Each mutation returns '+' or '!'.
 pub fn control(fd: i32, frame: []const u8) !void {
     if (std.mem.eql(u8, frame, "1 V L\n")) {
         const io = Io.Threaded.global_single_threaded.io();
@@ -178,10 +219,7 @@ pub fn control(fd: i32, frame: []const u8) !void {
         for (0..mounts.volumes_max + 1) |_| {
             const entry = try iter.next(io) orelse return send(fd, "-");
             if (entry.kind != .directory or !mounts.validName(entry.name)) return error.BadVolume;
-            try send(fd, entry.name);
-            var ack: [32]u8 = undefined;
-            if (linux.read(fd, &ack, ack.len) != 6 or !std.mem.eql(u8, ack[0..6], "1 V L\n"))
-                return error.BadInventoryGrant;
+            try inventory(fd, io, dir, entry.name);
         }
         return error.VolumeLimit;
     }
@@ -194,13 +232,43 @@ pub fn change(frame: []const u8) !bool {
     defer dir.close(io);
     if (frame.len < 9 or frame[5] != ' ' or frame[frame.len - 1] != '\n')
         return error.InvalidVolumeRequest;
-    mutate(io, dir, frame[4], frame[6 .. frame.len - 1]) catch return false;
+    // A single supervisor serializes complete requests for this disk.
+    const value = frame[6 .. frame.len - 1];
+    if (frame[4] == 'T') {
+        incoming.append(value) catch {
+            incoming.len = 0;
+            return false;
+        };
+        return true;
+    }
+    defer incoming.len = 0;
+    if ((frame[4] == 'M') != (incoming.len > 0)) return false;
+    mutate(io, dir, frame[4], value) catch return false;
     return true;
 }
 
 fn mutate(io: Io, dir: Io.Dir, action: u8, name: []const u8) !void {
     if (!mounts.validName(name)) return error.InvalidVolumeName;
     switch (action) {
+        // Linux v6.12.121 include/uapi/linux/fs.h RENAME_NOREPLACE.
+        // Publish the name and trusted metadata together, never replacing
+        // an existing volume or exposing an unlabeled partial creation.
+        'M' => {
+            try dir.createDir(io, pending, .fromMode(0o700));
+            errdefer dir.deleteDir(io, pending) catch {};
+            const selected = try dir.openDir(io, pending, .{ .follow_symlinks = false, .iterate = true });
+            defer selected.close(io);
+            if (linux.fchown(selected.handle, 65534, 65534) != 0) return error.VolumeOwner;
+            if (linux.fsetxattr(selected.handle, attribute, &incoming.bytes, incoming.len, 1) != 0)
+                return error.VolumeLabels;
+            if (linux.fsync(selected.handle) != 0) return error.VolumeSync;
+            var buf: [mounts.name_max + 1]u8 = undefined;
+            @memcpy(buf[0..name.len], name);
+            buf[name.len] = 0;
+            const target = buf[0..name.len :0];
+            if (linux.renameat2(dir.handle, pending, dir.handle, target.ptr, .{ .NOREPLACE = true }) != 0)
+                return error.VolumePublish;
+        },
         'C' => {
             const selected = try ensure(io, dir, name);
             defer selected.close(io);
