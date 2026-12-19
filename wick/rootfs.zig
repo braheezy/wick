@@ -513,6 +513,7 @@ fn restoreRoot(fd: i32, read_only: bool) !void {
 // copies its bounded record before execve closes the readiness channel.
 // Only the supervisor and trusted fork children retain the mapping.
 pub const LaunchRecord = struct {
+    retain_root: bool,
     host_pid: bool,
     // The supervisor owns this duplicate across retained-root restarts.
     pid_owner: ?i32,
@@ -537,6 +538,7 @@ pub const LaunchRecord = struct {
         }, -1, 0);
         if (linux.errno(raw) != .SUCCESS or raw == 0) return error.LaunchMapping;
         const mapping: *LaunchRecord = @ptrFromInt(raw);
+        mapping.retain_root = false;
         mapping.pid_owner = null;
         mapping.host_pid = false;
         return mapping;
@@ -686,7 +688,8 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     if (saved) |slot| {
         slot.merged = slot.root_fd < 0 and settings.base != null and settings.base.?.overlay;
         slot.policy = settings.policy;
-        if (settings.policy.mode != .no) {
+        slot.retain_root = settings.retain_root;
+        if (slot.retain_root or settings.policy.mode != .no) {
             // Wick pool setup v1. Wait until PID 1 pins the writable root.
             // Even an immediate exit after exec must leave a restartable tree.
             const fd = setup orelse return error.RestartNeedsPool;

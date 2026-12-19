@@ -31,6 +31,8 @@ guest_bytes: u64 = 0,
 guest_cpus: u32 = 1,
 index: u16 = 0,
 start_pending: bool = false,
+root_saved: bool = false,
+drop_root: bool = false,
 refresh: enum { idle, pending, sent } = .idle,
 refresh_failures: u8 = 0,
 detached: Detached = .{},
@@ -343,6 +345,11 @@ pub fn created(self: *const Server, fd: i32) !void {
 }
 
 fn releaseSlot(self: *Server) void {
+    if (self.root_saved) {
+        self.drop_root = true;
+        self.root_saved = false;
+        self.clearStage();
+    }
     self.detached.clearMetadata();
     self.state = .empty;
 }
@@ -472,6 +479,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
                 .exited => .exited,
             },
             .restarting = d.restarting,
+            .resumable = slot.root_saved,
             .owner = d.identity.get(),
             .digest = if (slot.imageBase().digest) |*digest| digest else null,
             .private = d.private,
@@ -854,6 +862,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         detached.tty = value.Tty;
         detached.read_only_root = host.ReadonlyRootfs;
         detached.private_tmp = private_tmp;
+        detached.setMounts(selected.slice());
         detached.pid_peer = peer;
         detached.host_pid = host_pid;
         detached.explicit_private_pid = std.mem.eql(u8, host.PidMode, "private");
@@ -955,6 +964,10 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     .monitor = info,
                     .cmd = args,
                     .policy = detached.policy,
+                    // Retain only reusable pool roots. A PID joiner cannot
+                    // safely follow its owner into a new namespace.
+                    .retain_root = self.pool != null and !host.AutoRemove and peer == null and
+                        (!detached.project or self.project.?.shared()),
                     .user = value.User,
                     .stored_user = &detached.user,
                     .stored_command = &detached.command,
@@ -997,7 +1010,6 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         detached.labels = .{};
         detached.command = "";
         self.detached.limits = limits;
-        self.detached.setMounts(selected.slice());
         self.online = online;
         self.bindings = bindings;
         self.vip_port = value.WickVIP;
@@ -1034,7 +1046,14 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         }
         if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))
             return self.execution.create(self, fd, request.body);
-        const lifecycle = self.detached.enabled or (self.serving() and self.state != .running);
+        const starting = post and std.mem.eql(u8, action, "/start");
+        const restarting = post and std.mem.eql(u8, action, "/restart");
+        const resume_root = self.state == .exited and (starting or restarting);
+        if (resume_root and !self.root_saved)
+            return respond(fd, "409 Conflict", "{\"message\":\"no retained container root\"}");
+        if (resume_root and restarting) _ = try Detached.graceSeconds(request.path);
+        if (starting and self.state == .running) return respond(fd, "304 Not Modified", "");
+        const lifecycle = !resume_root and (self.detached.enabled or (self.serving() and self.state != .running));
         if (lifecycle and try self.detached.handle(self, fd, request, &self.identity, action)) {
             return;
         }
@@ -1087,7 +1106,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             slot.* = fd;
             return;
         }
-        if (post and std.mem.eql(u8, action, "/start") and self.state == .created) {
+        if ((starting and self.state == .created) or resume_root) {
             if (self.detached.pid_peer) |peer| {
                 const target = self.pool.?.all()[peer.index];
                 if (target.state != .running or target.detached.restarting or !std.mem.eql(u8, &target.identity, &peer.id))
@@ -1102,10 +1121,20 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
             if (try self.awaitWorkspace(fd)) return;
             if (supervised and self.inputs != null) return error.RequiresListener;
+            if (resume_root and self.bindings.len != 0) {
+                for (self.pool.?.all()) |other| {
+                    if (other == self or other.state == .empty or other.state == .exited) continue;
+                    if (other.sharesEndpoint(self.detached.identity.get(), self.vip_port, self.bindings)) continue;
+                    if (self.bindings.conflicts(&other.bindings))
+                        return respond(fd, "409 Conflict", "{\"message\":\"port in use\"}");
+                }
+            }
             const start_network = Nat != void and self.online and !self.lose_exit and
                 !self.hasPublisher();
             if (Nat != void and start_network) {
                 self.nat.?.acquire(self.bindings, self.pool != null) catch {
+                    if (resume_root)
+                        return respond(fd, "409 Conflict", "{\"message\":\"network start failed\"}");
                     self.markExited(125);
                     try self.finishClients();
                     self.releaseSlot();
@@ -1117,6 +1146,15 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             try respond(fd, "204 No Content", "");
             if (self.detached.project) {
                 self.primary().project_users.update(self.project.?, self.detached.read_only, true);
+            }
+            if (resume_root) {
+                self.detached.health_state = .{};
+                self.detached.attach = .{};
+                self.detached.attach_stdin = false;
+                self.detached.attach_stdout = false;
+                self.detached.attach_stderr = false;
+                self.execution.last_started = 0;
+                self.exit_code = 0;
             }
             if (self.primary().streams and (self.attached >= 0 or self.detached.tty)) {
                 const input = self.detached.attach_stdin;
@@ -1384,7 +1422,13 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                 self.stream(line[2] == 'O', data);
                 return 0;
             },
-            'X' => self.exit_code = try self.detached.exitStatus(data, self.pool != null),
+            'X' => {
+                const retained = std.mem.endsWith(u8, data, "R");
+                if (retained and (self.pool == null or !self.staged or self.automatic or
+                    self.detached.pid_peer != null)) return error.BadGuestFrame;
+                self.exit_code = try self.detached.exitStatus(data[0 .. data.len - @intFromBool(retained)], self.pool != null);
+                self.root_saved = retained;
+            },
             else => return error.BadGuestFrame,
         }
         try self.finish(self.exit_code);
@@ -1738,7 +1782,7 @@ pub fn markExited(self: *Server, code: u8) void {
     if (Nat != void and self.online and !self.lose_exit and self.state == .running and !self.hasPublisher()) {
         if (self.nat) |nat| nat.release(self.bindings);
     }
-    self.clearStage();
+    if (!self.root_saved) self.clearStage();
     self.exit_code = code;
     self.plan = .empty;
     self.connected = false;

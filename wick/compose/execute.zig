@@ -144,7 +144,8 @@ fn checkSources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []cons
     var fd: i32 = -1;
     defer if (fd >= 0 and sdk.close(fd) != 0) std.process.exit(125);
     for (steps) |step| {
-        if (step.action != .create) continue;
+        if (step.action != .create and step.action != .start) continue;
+        if (step.request == null) continue;
         for (step.request.?.mounts_list) |item| {
             if (!std.mem.eql(u8, item.Type, "bind")) continue;
             if (mounts.Guest.parse(item.Source) != null) continue;
@@ -171,7 +172,8 @@ fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step) !void {
         for (container.bindings) |b| owned.set(b.host);
     }
     for (steps) |step| {
-        if (step.action != .create) continue;
+        if (step.action != .create and step.action != .start) continue;
+        if (step.request == null) continue;
         for (step.request.?.bindings) |b| {
             if (owned.isSet(b.host)) continue;
             const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
@@ -335,7 +337,7 @@ const Launch = struct {
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a created, running or exited container, so still attempt removal after stop.
 fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
-    const Entry = struct { id: [64]u8, service: Str, number: u16, rollback_grace_s: ?u8 };
+    const Entry = struct { id: [64]u8, service: Str, number: u16, rollback_grace_s: ?u8, created: bool = true };
     var started: [wire.slots]Entry = undefined;
     var count: usize = 0;
     errdefer {
@@ -346,6 +348,8 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
             engine.mutate(.stop, id, grace_s) catch |err| {
                 if (err != error.RequestRejected) std.log.warn("rollback stop: {t}", .{err});
             };
+            // Roll back a resumed service to stopped without deleting its root.
+            if (!started[count].created) continue;
             engine.mutate(.remove, id, 0) catch |err| {
                 std.log.warn("rollback remove {s}: {t}", .{ id, err });
             };
@@ -358,13 +362,15 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
             errdefer std.debug.print("{s} {s} failed\n", .{ @tagName(step.action), step.service });
             switch (step.action) {
                 .pull => try engine.pull(step.request.?.image),
-                .keep => {
+                .keep, .start => {
+                    if (step.action == .start) try engine.mutate(.start, step.id.?, 0);
                     std.debug.assert(count < started.len);
                     started[count] = .{
                         .id = step.id.?[0..64].*,
                         .service = step.service,
                         .number = step.number,
-                        .rollback_grace_s = null,
+                        .created = false,
+                        .rollback_grace_s = if (step.action == .start) step.grace_s else null,
                     };
                     count += 1;
                 },
@@ -383,7 +389,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
                     std.debug.assert(matched);
                 },
                 .stop, .restart, .remove => try engine.mutate(step.action, step.id.?, step.grace_s),
-                .create, .start => unreachable,
+                .create => unreachable,
             }
             index += 1;
             continue;

@@ -8,6 +8,7 @@ const eq = std.mem.eql;
 
 pub const usage =
     \\wick compose [-f FILE...] [-p PROJECT] [--env-file FILE...] [--profile NAME...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS] [SERVICE...]
+    \\wick compose [OPTIONS] start [SERVICE...]
     \\wick compose [OPTIONS] stop | restart [-t SECONDS] [SERVICE...]
     \\wick compose [OPTIONS] up -d [--scale SERVICE=N...] [-t SECONDS] [--build | --no-build] [--force-recreate] [--no-deps] [SERVICE...]
     \\wick compose [OPTIONS] ps [-a] [-q | --services | --format json] [--status STATE] [SERVICE...]
@@ -197,7 +198,8 @@ pub fn run(
                 } else return error.Usage;
             }
             if (!detached) return error.Usage;
-        } else if (op == .stop or op == .restart or op == .down) {
+        } else if (op == .start or op == .stop or op == .restart or op == .down) {
+            if (op == .start and timeout_s != null) return error.Usage;
             selection.mode = .lifecycle;
             for (flags) |arg| {
                 if (std.mem.startsWith(u8, arg, "-")) return error.Usage;
@@ -222,7 +224,7 @@ pub fn run(
         .variables = &vars,
         .resolve_labels = command == null or selection.mode == .startup,
         .resolve_files = resolve_files and command != .build and command != .down and
-            command != .stop and command != .restart and command != .ps and command != .exec and command != .logs and !eq(u8, flag, "--services") and !eq(u8, flag, "--profiles"),
+            command != .start and command != .stop and command != .restart and command != .ps and command != .exec and command != .logs and !eq(u8, flag, "--services") and !eq(u8, flag, "--profiles"),
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = project,

@@ -108,6 +108,7 @@ pub const Container = struct {
     name: Str,
     state: enum { created, running, exited },
     restarting: bool = false,
+    resumable: bool = false,
     owner: ?Owner,
     digest: ?Str,
     private: bool,

@@ -467,7 +467,7 @@ pub fn completeControl(self: *Detached, success: bool) void {
     self.pending_control = false;
 }
 
-fn graceSeconds(path: []const u8) !u8 {
+pub fn graceSeconds(path: []const u8) !u8 {
     const at = std.mem.indexOfScalar(u8, path, '?') orelse return 10;
     const query = path[at + 1 ..];
     if (!std.mem.startsWith(u8, query, "t=")) return error.UnsupportedTimeout;

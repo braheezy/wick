@@ -110,7 +110,7 @@ const Live = struct {
         }
         if (count == 1 and message[0] == '!') {
             const s = &live.service;
-            if (s.policy_fd >= 0 or s.saved.policy.mode == .no) return error.BadSetup;
+            if (s.policy_fd >= 0 or (!s.saved.retain_root and s.saved.policy.mode == .no)) return error.BadSetup;
             s.policy_fd = @import("rootfs.zig").cloneRoot(s.target, s.saved) catch {
                 _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
                 return;
@@ -271,7 +271,10 @@ const Live = struct {
             live.member = null;
         }
         if (live.service.restart_fd >= 0) close(live.service.restart_fd);
-        if (live.service.waiting != null) return;
+        if (live.service.waiting != null) {
+            if (live.service.policy_fd >= 0) close(live.service.policy_fd);
+            return;
+        }
         if (live.service.refresh_pid > 0) {
             _ = live.reapRefresh(true) catch std.process.exit(53);
         }
@@ -309,6 +312,24 @@ const Live = struct {
         const retained = service.retained;
         const overflow = service.log_overflow;
         const saved = service.saved;
+        // Only a successfully launched, reaped pool workload can hand off
+        // its detached root. Closing the other descriptors must not drop it.
+        if (root_fd < 0 and service.policy_fd >= 0 and saved.retain_root and
+            (saved.prepared or automatic))
+        {
+            const stopped = &pool.?.stopped[index];
+            std.debug.assert(stopped.* == null);
+            stopped.* = .{
+                .root = service.policy_fd,
+                .saved = saved,
+                .retained = retained,
+                .overflow = overflow,
+            };
+            service.policy_fd = -1;
+            live.releaseChild();
+            slot.* = null;
+            return cgroup.cleanup(index);
+        }
         live.releaseChild();
         slot.* = null;
         if (root_fd < 0) {
@@ -333,10 +354,10 @@ const Live = struct {
     }
 
     // The child has been reaped. Keep the slot active with a poll deadline
-    // and no watched child descriptors. A stop cancels the retained root.
+    // and no watched child descriptors. A stop cancels the retry.
     fn schedule(live: *Live, code: u8) !bool {
         const s = &live.service;
-        if (s.policy_fd < 0 or s.grace_ms >= 0 or !s.saved.prepared) return false;
+        if (s.saved.policy.mode == .no or s.policy_fd < 0 or s.grace_ms >= 0 or !s.saved.prepared) return false;
         if (s.saved.pid_owner) |owner| {
             // The owner may itself be restarting. Its new namespace must
             // never be selected by an old sidecar's automatic retry.
@@ -617,7 +638,9 @@ fn command(self: *Service, buf: []const u8) !void {
     const seconds = try std.fmt.parseInt(u8, buf[6 .. n - 1], 10);
     if (seconds > protocol.grace_max_s) return error.BadServiceCommand;
     if (self.waiting != null) {
-        if (self.restart_fd >= 0) close(self.restart_fd);
+        if (self.restart_fd >= 0) {
+            if (self.saved.retain_root) self.policy_fd = self.restart_fd else close(self.restart_fd);
+        }
         self.restart_fd = -1;
         return;
     }
@@ -753,9 +776,24 @@ fn drain(self: *Service, pipe: *linux.pollfd, kind: u8, execution: ?*ExecChild) 
     try self.send(line);
 }
 
+// A stopped slot owns no running job, watch, cgroup or live child mount.
+// Its generation ends on a D command, or at pool shutdown.
+const Stopped = struct {
+    root: i32,
+    saved: *@import("rootfs.zig").LaunchRecord,
+    retained: usize,
+    overflow: bool,
+
+    fn discard(self: Stopped) void {
+        close(self.root);
+        self.saved.destroy();
+    }
+};
+
 // One console reader and one outstanding guest reply. Slot reuse is fenced
 // by the host's exit acknowledgement, including commands crossing that exit.
 const Pool = struct {
+    stopped: []?Stopped,
     host_pid: bool,
     monitor: Observer = .{},
     volumes: bool,
@@ -911,6 +949,38 @@ const Pool = struct {
             // An import grants the previous snapshot acknowledgement.
             return awaiting == 'V' and std.mem.eql(u8, line, "1 V W apply\n");
         }
+        // Wick pool v1. D forgets an exited generation. U starts it with
+        // the requested stream mode, without reading another secret packet.
+        if (n == 6 and std.mem.startsWith(u8, line, "1 D ")) {
+            const i = try limits.resolve(tag, line[4], self.slots.len);
+            const old = self.stopped[i] orelse return error.UnknownService;
+            if (self.slots[i] != null) return error.DuplicateStart;
+            self.stopped[i] = null;
+            old.discard();
+            return false;
+        }
+        if (n == 10 and std.mem.startsWith(u8, line, "1 U ")) {
+            if (line[5] != ' ' or line[7] != ' ') return error.BadServiceCommand;
+            const i = try limits.resolve(tag, line[4], self.slots.len);
+            if (line[6] < '0' or line[6] > '5') return error.BadServiceCommand;
+            const mode: stream.Mode = @fromBackingInt(line[6]);
+            if (mode != .none and self.pages == null) return error.BadServiceCommand;
+            const published = switch (line[8]) {
+                '0' => false,
+                '1' => if (self.network) true else return error.BadServiceCommand,
+                else => return error.BadServiceCommand,
+            };
+            const old = self.stopped[i] orelse return error.UnknownService;
+            if (self.slots[i] != null) return error.DuplicateStart;
+            self.stopped[i] = null;
+            defer close(old.root);
+            self.slots[i] = try Live.start(self.fd, line[4], published, self, mode, i, old.root, .{ .restart = old.saved }, .{});
+            const service = &self.slots[i].?.service;
+            service.retained = old.retained;
+            service.log_overflow = old.overflow;
+            self.active.set(i);
+            return false;
+        }
         if (std.mem.startsWith(u8, line, "1 DET ") or std.mem.startsWith(u8, line, "1 PUB ")) {
             var mode: stream.Mode = .none;
             var options = protocol.StartOptions{};
@@ -930,7 +1000,7 @@ const Pool = struct {
             if (request.mode != .DET and !(self.network and request.mode == .PUB)) return error.BadServiceCommand;
             const index = try limits.resolve(tag, request.id, self.slots.len);
             const slot = &self.slots[index];
-            if (slot.* != null) return error.DuplicateStart;
+            if (slot.* != null or self.stopped[index] != null) return error.DuplicateStart;
             if (!self.seeded) {
                 try agent.seedClock(request.unix_ns.?);
                 self.seeded = true;
@@ -1094,7 +1164,10 @@ const Pool = struct {
                 if (linux.syncfs(disk.handle) != 0) return error.CheckpointSync;
             }
             var buf: [32]u8 = undefined;
-            try self.send(id, i, try std.fmt.bufPrint(&buf, "1 X {c} {d}{s}\n", .{ id, code, suffix }));
+            const kept: []const u8 = if (self.stopped[i] != null) "R" else "";
+            try self.send(id, i, try std.fmt.bufPrint(&buf, "1 X {c} {d}{s}{s}\n", .{
+                id, code, suffix, kept,
+            }));
         }
         return false;
     }
@@ -1125,7 +1198,14 @@ pub fn servePool(
     const epoll: i32 = @intCast(raw);
     defer close(epoll);
     try @import("cgroup.zig").initPool();
+    const stopped = try allocator.alloc(?Stopped, greeting.count);
+    defer allocator.free(stopped);
+    @memset(stopped, null);
+    defer for (stopped) |entry| {
+        if (entry) |old| old.discard();
+    };
     var pool = Pool{
+        .stopped = stopped,
         .host_pid = greeting.host_pid,
         .fd = fd,
         .volumes = volumes,

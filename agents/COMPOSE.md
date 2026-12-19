@@ -378,7 +378,7 @@ and readiness waits. Targeted `--force-recreate` forces only named services.
 Build links still participate in Bake without using extra container slots.
 Explicit `build` includes runtime dependencies only with `--with-dependencies`.
 
-`ps`, `stop`, `restart` and `down` operate on active services or just the named
+`ps`, `start`, `stop`, `restart` and `down` operate on active services or just the named
 targets. Unselected containers retain their slots and port reservations.
 The project still goes through parsing, interpolation and service field
 validation. Inactive services skip service environment file reads, secret
@@ -626,7 +626,7 @@ Use `service_completed_successfully` for one-shot jobs. Wick waits once per
 job ID before the first dependent, using Engine v1.52 ContainerWait with a
 300-second receive timeout. A failed wait or nonzero exit aborts startup and
 rolls back containers created during this invocation. Successful jobs remain
-available for logs until `down` or the next `up`, which recreates exited jobs.
+available for logs. The next `up` runs exited jobs again.
 Long syntax defaults to `required: true` and `restart: false`. Wick rejects
 optional dependencies and restart propagation.
 
@@ -645,9 +645,17 @@ services:
 ```
 
 `wick compose stop [SERVICE...]` stops running services in reverse dependency
-order and preserves containers. `wick compose restart [SERVICE...]` restarts
-running services in dependency order with the same IDs and settings.
-Both skip absent and stopped services. Use `up -d` to recreate exited services.
+order and preserves containers. `wick compose start [SERVICE...]` starts
+existing stopped services in dependency order and skips running services.
+`wick compose restart [SERVICE...]` also restarts running services. Neither
+creates missing containers or applies configuration changes.
+
+Within one VM session, `up -d` reuses a stopped container's ID, writable
+root and logs when the image and configuration still match and the guest
+retained the root. Otherwise it recreates the container. Use
+`up -d --force-recreate` to replace retained state explicitly. If a later
+startup step fails, rollback stops resumed services without removing them.
+See [detached lifecycle](DETACHED.md) for exclusions.
 Engine restrictions on in-place restart still apply, including active exec
 sessions and paused containers.
 

@@ -278,6 +278,7 @@ fn takeJoin(self: *Session, i: usize, peer: @import("Detached.zig").PidPeer) !?[
     // self reference selects the failed-launch path.
     const index = if (std.mem.eql(u8, &owner.dispatched_id, &peer.id)) peer.index else i;
     self.signal_frame[1] = Server.slots.bank(i);
+    if (bytes.len == 6 and bytes[2] == 'D') return bytes;
     const end = if (bytes.len == 25) blk: {
         self.signal_frame[24..26].* = .{ ' ', '0' };
         break :blk @as(usize, 26);
@@ -376,6 +377,8 @@ fn process(self: *Session) !usize {
             }
         }
         const size = try Server.exchange(server, line, &self.response);
+        // A force-remove completes on X, outside the client dispatch loop.
+        if (server.drop_root) _ = try self.publishSlot(server);
         if (server.pool != null and size == 6 and std.mem.startsWith(u8, &self.response, "1 A "))
             self.response[1] = Server.slots.bank(server.index);
         if (self.server.pool) |pool| {
@@ -1055,6 +1058,8 @@ test "detached stop survives backpressure and is delivered once to the current r
 const Commands = struct {
     stream_mode: stream_wire.Mode = .none,
     host_pid: bool = false,
+    resume_root: bool = false,
+    discard: std.atomic.Value(bool) = .init(false),
     peer: ?@import("Detached.zig").PidPeer = null,
     next_id: [64]u8 = @splat(0),
     // Only the VM owner reads/writes this copy after taking a start.
@@ -1073,6 +1078,12 @@ const Commands = struct {
     stop: std.atomic.Value(u8) = .init(0),
 
     fn publish(self: *Commands, record: *Server, stopping: bool, io: std.Io) !bool {
+        if (record.drop_root) {
+            std.debug.assert(record.state == .empty);
+            record.drop_root = false;
+            self.discard.store(true, .release);
+            return true;
+        }
         if (record.state != .running) return false;
         var pending = false;
         if (record.start_pending) {
@@ -1080,6 +1091,8 @@ const Commands = struct {
             const ns = std.Io.Clock.real.now(io).nanoseconds;
             const timestamp = std.math.cast(u63, ns) orelse return error.InvalidHostTime;
             const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
+            self.resume_root = record.root_saved;
+            record.root_saved = false;
             self.stream_mode = record.detached.attach.mode;
             self.peer = record.detached.pid_peer;
             self.host_pid = record.detached.host_pid;
@@ -1147,7 +1160,12 @@ const Commands = struct {
         const sampling = self.stats.load(.acquire) != 0;
         const refreshing = self.refresh.load(.acquire);
         const executing = self.exec.load(.acquire) != 0;
-        if (self.start.load(.acquire) != 0) {
+        // Observe start before checking discard. A new generation may
+        // already be queued behind the previous generation's deletion.
+        const starting = self.start.load(.acquire) != 0;
+        if (self.discard.load(.acquire) and self.discard.swap(false, .acquire))
+            return try std.fmt.bufPrint(output, "1 D {c}\n", .{id});
+        if (starting) {
             const secret = self.secrets != null;
             if (self.secrets) |packet| {
                 if (!packet.publish(self.secret_pages.?, id)) return null;
@@ -1156,6 +1174,11 @@ const Commands = struct {
             }
             self.dispatched_id = self.next_id;
             const ns = self.start.swap(0, .acquire);
+            if (self.resume_root) {
+                std.debug.assert(!secret and self.peer == null);
+                const mode = @backingInt(self.stream_mode);
+                return try std.fmt.bufPrint(output, "1 U {c} {c} {d}\n", .{ id, mode, ns >> 63 });
+            }
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
             const n = try request.encode(output);
             if (self.stream_mode == .none and !secret and !self.host_pid) return output[0..n];
@@ -1207,6 +1230,27 @@ const Commands = struct {
         return null;
     }
 };
+
+test "release precedes slot reuse and resume skips fresh launch" {
+    const t = std.testing;
+    var record = Server{ .listener = -1, .drop_root = true };
+    var commands = Commands{};
+    var frame: [32]u8 = undefined;
+    try t.expect(try commands.publish(&record, false, t.io));
+    record.state = .running;
+    record.start_pending = true;
+    try t.expect(try commands.publish(&record, false, t.io));
+    try t.expectEqualStrings("1 D 1\n", (try commands.take('1', &frame)).?);
+    const launch = try Request.decode((try commands.take('1', &frame)).?);
+    try t.expect(launch.mode == .DET and launch.id == '1');
+
+    record.root_saved = true;
+    record.start_pending = true;
+    record.detached.attach.mode = .logs;
+    try t.expect(try commands.publish(&record, false, t.io));
+    try t.expectEqualStrings("1 U 1 5 0\n", (try commands.take('1', &frame)).?);
+    try t.expect(!record.root_saved and try commands.take('1', &frame) == null);
+}
 
 test "pair commands preserve start before exec and stop across backpressure" {
     const t = std.testing;

@@ -97,10 +97,17 @@ def commands(wick, config, env, compose, invoke, inspect):
     interrupt(["run", "--rm", "--no-deps", "app", "sh", "-c", "echo ready; sleep 300"], 130)
     assert len(invoke("docker", "ps", "-aq").splitlines()) == 2
     assert all(inspect(name)["Id"] == original[name] for name in services)
+    compose("exec", "app", "touch", "/tmp/saved")
     compose("stop", "-t", "0", "app")
     assert not compose("ps", "-q", "app")
     assert compose("ps", "--status", "exited", "-q").strip() == original["app"]
     assert len(compose("ps", "-aq").splitlines()) == 2
+    for args in (("start", "app"), ("restart", "app"), ("up", "-d", "app")):
+        assert "start app" in compose(*args)
+        assert inspect("app")["Id"] == original["app"]
+        compose("exec", "app", "test", "-f", "/tmp/saved")
+        assert not compose("start", "app")
+        compose("stop", "-t", "0", "app")
     compose("down", "-t", "0")
     assert command("run", "--rm", "app", "echo", "done") == ("done\n", "")
     assert compose("ps", "--services") == "db\n"
@@ -218,6 +225,9 @@ def policies(config, compose, invoke, inspect):
     time.sleep(0.25)
     for name in ("api", "loop"):
         assert inspect(name)["State"]["Status"] == "exited"
+    compose("start", "loop", "api")
+    wait("loop", lambda r: r["State"]["Restarting"])
+    wait("api", lambda r: r["State"]["Health"]["Status"] == "healthy")
     compose("down", "-t", "0")
     print("Verified retry budgets, backoff, retained roots, health and stop during restart")
 
@@ -436,6 +446,12 @@ def docker_compose_services(config, invoke, inspect, resume):
     assert set(stock("ps", "-q").splitlines()) == ids
     assert stock("exec", "-T", "--interactive=false", "api", "printenv", "ANSWER") == "42"
     assert "ready" in stock("logs", "api")
+    api_id = inspect("api")["Id"]
+    stock("exec", "-T", "--interactive=false", "api", "touch", "/tmp/preserved")
+    stock("stop", "-t", "0", "api")
+    stock("start", "api")
+    assert inspect("api")["Id"] == api_id
+    stock("exec", "-T", "--interactive=false", "api", "test", "-f", "/tmp/preserved")
     stock("restart", "-t", "0", "api")
     stock("stop", "-t", "0", "job")
     assert len(stock("ps", "-q").splitlines()) == 2
@@ -450,8 +466,40 @@ def docker_compose_services(config, invoke, inspect, resume):
     stock("-p", "other", "down", "-t", "0")
     assert not invoke("docker", "ps", "-aq")
     print("Verified Docker Compose discovery, reuse, exec, logs, restart and scoped removal")
+    stopped_containers(invoke)
     docker_compose_bridge(config, stock, invoke, inspect)
     docker_compose_volumes(config, stock, invoke, False)
+
+
+def stopped_containers(invoke):
+    def docker(*args, **kwargs):
+        return invoke("docker", *args, **kwargs).strip()
+
+    def state():
+        return json.loads(docker("inspect", "sleeper"))[0]
+
+    cid = docker("run", "-d", "--name", "sleeper", "--network", "none",
+                 "alpine", "sh", "-ec", "echo boot; exec sleep 120")
+    for index in range(3):
+        docker("exec", "sleeper", "sh", "-ec", f"echo {index} >/tmp/value")
+        docker("stop", "-t", "0", "sleeper")
+        assert state()["State"]["Status"] == "exited"
+        if index == 1:
+            docker("restart", "-t", "0", "sleeper")
+        else:
+            docker("start", "sleeper")
+        assert state()["Id"] == cid and state()["State"]["Running"]
+        assert docker("exec", "sleeper", "cat", "/tmp/value") == str(index)
+    assert docker("logs", "sleeper").splitlines() == ["boot"] * 4
+    docker("rm", "-f", "sleeper")
+    # An immediate natural exit must still publish its writable tree.
+    docker("run", "-d", "--name", "sleeper", "--network", "none", "alpine", "sh", "-ec",
+           "test ! -e /tmp/value; if test -e /tmp/first; then exit 7; fi; touch /tmp/first")
+    assert docker("wait", "sleeper") == "0"
+    docker("start", "sleeper")
+    assert docker("wait", "sleeper") == "7"
+    docker("rm", "sleeper")
+    print("Verified stopped container roots, repeated starts, logs, immediate exits and slot reuse")
 
 
 def docker_compose_volumes(config, stock, invoke, resume):
@@ -545,6 +593,18 @@ def docker_compose_bridge(config, stock, invoke, inspect):
             assert response.status == 200 and response.read() == b"network-ok"
         finally:
             conn.close()
+        web_id = inspect("web")["Id"]
+        stock("stop", "-t", "0", "web")
+        with socket.socket() as blocker:
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            blocker.bind(("127.0.0.1", port))
+            blocker.listen()
+            invoke("docker", "start", web_id, fail=True)
+            assert inspect("web")["State"]["Status"] == "exited"
+        stock("start", "web")
+        assert inspect("web")["Id"] == web_id
+        assert stock("exec", "-T", "--interactive=false", "client", "wget", "-T", "3",
+                     "-qO-", "http://web:8080/") == "network-ok"
         stock("down", "-t", "0")
         with socket.socket() as client_socket:
             client_socket.settimeout(1)
@@ -629,6 +689,9 @@ def host_pid_services(config, compose, invoke, inspect, phase):
     worker_exec("test", "!", "-e", f"/proc/{child}")
     compose("stop", "-t", "0", "worker")
     assert inspect("worker")["State"]["Pid"] == 0
+    compose("start", "worker")
+    assert wait_ready() > 1
+    assert worker_exec("cat", "/run/secrets/key") == "fixture"
     assert inspect("private")["State"]["Running"]
     compose("down", "-t", "0")
     assert not invoke("docker", "ps", "-aq")

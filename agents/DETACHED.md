@@ -205,7 +205,7 @@ and plain kill send KILL immediately. Stop completes after observed exit.
 
 Docker Engine API v1.52 support here covers full IDs and simple names,
 unfiltered ps and ps -a, selected inspect fields, logs, wait, stop,
-kill, pause, unpause, running restart, removal after exit and forced removal of running detached containers.
+kill, pause, unpause, start after exit, restart, removal after exit and forced removal of running detached containers.
 `docker rm -f` sends KILL and completes after reaping. Restart persistence remains outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
 
 ### Docker logs
@@ -266,7 +266,24 @@ The client can disconnect without cancelling an accepted command.
 Manual restart covers running detached services with no active exec, stats
 request or attached stream. Pool services with live project binds retain the
 grant and reopen the selected sources. Serial project binds, synchronized
-workspaces, serial NAT sessions, paused and exited containers reject restart. For [automatic restart](COMPOSE.md#restart-policies) the guest launcher sends
+workspaces, serial NAT sessions and paused containers reject running restart.
+
+For Engine v1.52 ContainerStart and ContainerRestart after exit, a pooled
+container keeps its writable filesystem within the current VM session.
+Auto-remove containers, PID joiners and non-shared project workspaces are
+excluded. Each retained slot holds one nonrecursive root mount, the launch
+record and staged inputs until removal or shutdown. Child mounts are set
+up again on start. Treat tmpfs contents as transient. The old process and
+its cgroup are gone and published ports must be reacquired. A port conflict
+leaves the stopped container available for another attempt.
+
+Wick pool v1 appends `R` to the final exit status (after any `!`) when
+PID 1 retains the root. `1 U <slot> <stream-mode> <published>` consumes
+that record to launch the original command with the same identity and log
+budget. `1 D <slot>` releases it before another launch can reuse the slot.
+Both commands use the usual bank and newline framing.
+
+For root retention and [automatic restart](COMPOSE.md#restart-policies) the guest launcher sends
 a one-byte `!` on the private setup socket. PID 1 retains the root before
 acknowledging with `+`, so even a short-lived command can be retried.
 The pool releases child resources after reap and uses the existing poll

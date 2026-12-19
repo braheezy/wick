@@ -14,7 +14,7 @@ const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub const Command = enum { up, down, stop, restart, ps, plan, build, logs, exec, run };
+pub const Command = enum { up, down, start, stop, restart, ps, plan, build, logs, exec, run };
 pub const Action = enum { pull, keep, wait, healthy, restart, stop, remove, create, start };
 pub const Step = struct {
     action: Action,
@@ -299,9 +299,15 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                 .grace_s = grace_s,
                 .action = .remove,
             };
-            if (command == .restart) {
-                step.action = .restart;
-                if (old.state == .running) try startup.append(arena, step);
+            if (command == .start or command == .restart) {
+                if (old.state == .running) {
+                    if (command == .start) continue;
+                    step.action = .restart;
+                } else {
+                    if (old.state == .exited and !old.resumable) return error.ContainerNotResumable;
+                    step.action = .start;
+                }
+                try startup.append(arena, step);
                 continue;
             }
             if (command != .stop) try teardown.append(arena, step);
@@ -435,11 +441,14 @@ const Template = struct {
                 const same = local != null and old.digest != null and
                     eq(u8, local.?, old.digest.?);
                 const unchanged = eq(u8, old.owner.?.hash, self.request.owner.hash);
-                if (!target.force and same and old.state == .running and unchanged) {
+                const resume_old = old.state == .exited and old.resumable;
+                if (!target.force and same and unchanged and (old.state == .running or resume_old)) {
                     try startup.append(arena, .{
                         .service = key,
                         .number = number,
-                        .action = .keep,
+                        .action = if (resume_old) .start else .keep,
+                        .request = if (resume_old) self.request else null,
+                        .grace_s = target.grace_s,
                         .id = old.id,
                     });
                     inventory.by_number[i] = null;
@@ -763,6 +772,17 @@ test "plan deduplicates pulls, retains equivalent settings and detects changed i
     const kept = try build(arena, reordered.object, snapshot, .up);
     try std.testing.expectEqual(1, kept.len);
     try std.testing.expectEqual(Action.keep, kept[0].action);
+    var stopped = db;
+    stopped.state = .exited;
+    stopped.resumable = true;
+    snapshot.containers = &.{stopped};
+    for ([_]Command{ .up, .start, .restart }) |command| {
+        const resumed = try build(arena, reordered.object, snapshot, command);
+        try std.testing.expectEqual(1, resumed.len);
+        try std.testing.expectEqual(Action.start, resumed[0].action);
+        try std.testing.expectEqualStrings(&id, resumed[0].id.?);
+    }
+    snapshot.containers = &.{db};
     images[0].digest = &id;
     const changed = try build(arena, reordered.object, snapshot, .up);
     try std.testing.expectEqual(4, changed.len);
