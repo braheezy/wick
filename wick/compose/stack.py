@@ -166,6 +166,77 @@ def profiles(config, compose, inspect):
     print("Verified targeted startup, transitive dependencies, profile isolation and teardown")
 
 
+def identities(root, config, compose, invoke, inspect):
+    reader = dict(image="alpine", user="12345:23456", volumes=["./src:/app:ro"],
+                  command=["sh", "-ec", "touch /tmp/owned; exec sleep 300"],
+                  healthcheck=dict(test=["CMD-SHELL", "test \"$$(id -u):$$(id -g)\" = 12345:23456"],
+                                   interval="1s", timeout="1s", retries=3))
+    writer = dict(image="alpine", user="nobody:nobody", volumes=["./src:/app"],
+                  command="sleep 300")
+    # Reuse the pinned Alpine layers with a different OCI default user.
+    store = root / "store"
+
+    def blob(digest):
+        return store / digest.removeprefix("sha256:")
+
+    def save(value):
+        data = json.dumps(value).encode()
+        digest = "sha256:" + hashlib.sha256(data).hexdigest()
+        blob(digest).write_bytes(data)
+        return digest, len(data)
+
+    manifest = json.loads(blob((store / "ref-alpine@latest").read_text()).read_bytes())
+    descriptor = manifest["config"]
+    image = json.loads(blob(descriptor["digest"]).read_bytes())
+    image["config"]["User"] = "nobody"
+    descriptor["digest"], descriptor["size"] = save(image)
+    (store / "ref-userimage@latest").write_text(save(manifest)[0])
+    mirror = dict(image="userimage", command="sleep 300", volumes=["./src:/app:ro"])
+    services = dict(reader=reader, writer=writer, mirror=mirror)
+    config.write_text(json.dumps(dict(name="trial", services=services)))
+    compose("up", "-d")
+    assert inspect("reader")["Config"]["User"] == "12345:23456"
+    assert inspect("writer")["Config"]["User"] == "nobody:nobody"
+    for _ in range(50):
+        if inspect("reader")["State"]["Health"]["Status"] == "healthy":
+            break
+        time.sleep(0.1)
+    else:
+        raise AssertionError(inspect("reader"))
+    assert compose("exec", "reader", "stat", "-c", "%u:%g", "/tmp/owned") == "12345:23456\n"
+    assert compose("exec", "writer", "id", "-u") == "65534\n"
+    compose("exec", "writer", "sh", "-ec", "echo shared >/app/shared")
+    assert (root / "src/shared").read_text() == "shared\n"
+    assert compose("exec", "reader", "cat", "/app/shared") == "shared\n"
+    compose("exec", "reader", "touch", "/app/denied", fail=True)
+    assert inspect("mirror")["Config"]["User"] == "nobody"
+    assert compose("exec", "mirror", "id", "-u") == "65534\n"
+    compose("exec", "mirror", "touch", "/app/denied", fail=True)
+    assert not (root / "src/denied").exists()
+    compose("restart", "-t", "0", "writer")
+    compose("exec", "writer", "touch", "/app/active")
+    assert compose("exec", "reader", "cat", "/app/shared") == "shared\n"
+    original = inspect("reader")["Id"]
+    mirror["user"] = "daemon"
+    previous = inspect("mirror")["Id"]
+    config.write_text(json.dumps(dict(name="trial", services=services)))
+    compose("up", "-d", "-t", "0")
+    assert inspect("reader")["Id"] == original
+    assert inspect("mirror")["Id"] != previous
+    assert compose("exec", "mirror", "id", "-g") == "2\n"
+    compose("restart", "-t", "0", "mirror")
+    assert compose("exec", "mirror", "id", "-u") == "2\n"
+    compose("stop", "-t", "0", "writer")
+    assert compose("exec", "reader", "cat", "/app/shared") == "shared\n"
+    compose("down", "-t", "0")
+    for user in ("0", "root", "100:0", "missing-user", "101:missing-group"):
+        invoke("docker", "run", "--rm", "--network", "none", "--user", user,
+               "alpine", "true", fail=True)
+    assert invoke("docker", "run", "--rm", "--network", "none", "--user", "123:456",
+                  "alpine", "id", "-g") == "456\n"
+    print("Verified non-root launch, health, exec, restart, ownership and shared project grants")
+
+
 def networks(root, config, compose, invoke, inspect):
     bridge = {"default": {"name": "team.local"}}
     app = dict(image="alpine", command=["sh", "-ec",
@@ -472,6 +543,7 @@ def exercise(wick, root, host, mode, stage):
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
+        identities(root, config, compose, invoke, inspect)
         networks(root, config, compose, invoke, inspect)
         labels(root, config, compose, invoke, inspect)
         overrides(root, config, compose, inspect)

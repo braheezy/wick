@@ -225,7 +225,9 @@ fn terminated(a: std.mem.Allocator, s: Str) ![:0]const u8 {
     return a.dupeSentinel(u8, s, 0);
 }
 
-fn execute(a: std.mem.Allocator, settings: launch.Settings, saved: ?*LaunchRecord) !noreturn {
+const identity = @import("identity.zig");
+
+fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, saved: ?*LaunchRecord) !noreturn {
     var argv: [32:null]?[*:0]const u8 = @splat(null);
     var env: [64:null]?[*:0]const u8 = @splat(null);
     if (settings.argv.len == 0 or settings.argv.len > argv.len or settings.env.len > env.len)
@@ -236,7 +238,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings, saved: ?*LaunchRecor
         env[i] = try terminated(a, entry);
         if (std.mem.startsWith(u8, entry, "PATH=")) path = entry[5..];
     }
-    try @import("isolation.zig").restrict();
+    try @import("isolation.zig").restrict(ids);
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     if (saved) |slot| {
         slot.timing = if (settings.probe) |cfg| try @import("health.zig").Timing.init(cfg) else null;
@@ -506,6 +508,7 @@ fn restoreRoot(fd: i32, read_only: bool) !void {
 // copies its bounded record before execve closes the readiness channel.
 // Only the supervisor and trusted fork children retain the mapping.
 pub const LaunchRecord = struct {
+    ids: identity.Ids,
     bindings: @import("publish.zig").Set,
     vip_port: u16,
     timing: ?@import("health.zig").Timing,
@@ -563,6 +566,11 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     } else try mountRoot(io, settings, file, &offset);
     const root = Io.Dir.cwd();
     file.close(io);
+    const ids = if (saved != null and saved.?.root_fd >= 0)
+        saved.?.ids
+    else
+        try identity.resolve(io, root, settings.user);
+    if (saved) |slot| slot.ids = ids;
     try devices(io, root, terminal);
     try processes(io, root);
     const private = settings.service_name.len != 0;
@@ -637,7 +645,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     if (saved) |slot| {
         slot.merged = slot.root_fd < 0 and settings.base != null and settings.base.?.overlay;
     }
-    return execute(a, settings, saved);
+    return execute(a, settings, ids, saved);
 }
 
 test "reject traversal and whiteouts targeting parent directories" {
@@ -708,7 +716,7 @@ pub fn execExisting(
     }
     settings.env = try mergeEnv(&env, settings.env, config.Env orelse &.{});
     try enter(if (saved.merged) "/mnt/merged" else "/mnt");
-    return execute(a, settings, null);
+    return execute(a, settings, saved.ids, null);
 }
 
 const mergeEnv = @import("launch.zig").mergeEnv;

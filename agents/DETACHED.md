@@ -393,7 +393,7 @@ attached non-TTY command at a time inside a detached service. Both output
 streams must be attached. Stdin, privileged execution, user selection and
 detached exec are unsupported. The command inherits the image environment
 and working directory. Use `-e NAME=value` and `-w /absolute/path` to override
-them. Exec runs as UID and GID 65534 with no new privileges.
+them. Exec inherits the resolved service UID and GID with no new privileges.
 
 Wick stages up to 8 KiB of request JSON in a private file with mode 0600.
 A run digit and a serial identify the file. Only dispatched commands advance
@@ -479,8 +479,7 @@ without an external interface.
 
 The [guest launcher](../wick/isolation.zig) applies the same restrictions
 before each image command and each exec. It clears the capability bounding
-and ambient sets, drops supplementary groups, switches to UID and GID
-65534, clears effective, permitted and inheritable capabilities, and sets
+and ambient sets, drops supplementary groups, switches to the [resolved non-root IDs](COMPOSE.md#service-users), clears effective, permitted and inheritable capabilities, and sets
 `no_new_privs`. It installs the filter before executing the image program.
 A setup error prevents execution. PID 1 and privileged setup helpers remain
 outside the filter.
@@ -495,7 +494,7 @@ still place children directly in a [limited cgroup](#resource-limits)
 before installing the filter. See the [Linux 6.12 seccomp documentation](https://docs.kernel.org/6.12/userspace-api/seccomp_filter.html)
 and [Linux capability sets](https://man7.org/linux/man-pages/man7/capabilities.7.html).
 
-Docker inspection reports the fixed user, capability drop and no-new-privileges
+Docker inspection reports the configured user, capability drop and no-new-privileges
 setting. The [create policy](../wick/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
 It rejects privileged mode, added capabilities, host PID/IPC/UTS sharing,

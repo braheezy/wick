@@ -1,10 +1,9 @@
 // Docker Engine API v1.52 POST /containers/create, Config and HostConfig.
-// The image launcher has one fixed policy. Never acknowledge requests to
-// change the identity, weaken isolation, or add unsupported restrictions.
+// The image launcher always drops privileges, including for custom users.
 const std = @import("std");
 const Host = @import("mount.zig").HostConfig;
 const Str = []const u8;
-pub const user = "65534:65534";
+pub const user = @import("identity.zig").fallback;
 
 fn defaultsOnly(mode: Str) bool {
     return mode.len == 0 or std.mem.eql(u8, mode, "private");
@@ -32,7 +31,10 @@ pub fn accepts(host: Host, identity: Str, image: bool) bool {
     if (host.Sysctls) |map| {
         if (map != .object or map.object.count() != 0) return false;
     }
-    if (identity.len != 0 and (!image or !std.mem.eql(u8, identity, user))) return false;
+    if (identity.len != 0) {
+        if (!image) return false;
+        _ = @import("identity.zig").Spec.parse(identity) catch return false;
+    }
     const drops: []const Str = host.CapDrop orelse &.{};
     if (drops.len > 1) return false;
     if (drops.len == 1 and (!image or !std.ascii.eqlIgnoreCase(drops[0], "ALL"))) return false;

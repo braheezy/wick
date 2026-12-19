@@ -6,7 +6,7 @@ pub fn main(init: std.process.Init) !void {
         init.io,
         args[1],
         allocator,
-        .limited(1024 * 1024),
+        .limited(2 * 1024 * 1024),
     );
 
     const stdout = std.Io.File.stdout();

@@ -17,6 +17,12 @@ services:
 """
 
 CASES = {
+    "service-users": """name: demo
+services:
+  app: {image: alpine, user: "app:staff"}
+  db: {image: alpine, user: "1234"}
+  web: {image: alpine, user: "1001:1010"}
+""",
     "named-network": """name: demo
 networks:
   default: {name: "team-${WICK_TEST_SHELL}"}
@@ -316,6 +322,7 @@ services:
 }
 
 INVALID = {
+    "numeric-user": "name: demo\nservices: {app: {image: alpine, user: 1234}}",
     "both-networks": "name: demo\nservices: {app: {image: alpine, networks: [default], network_mode: none}}",
     "unknown-network": "name: demo\nservices: {app: {image: alpine, networks: [missing]}}",
     "missing-labels": "name: demo\nservices: {api: {image: alpine, label_file: missing.labels}}",

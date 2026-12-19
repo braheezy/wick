@@ -333,8 +333,12 @@ const Config = struct {
     WickCompose: ?wire.Owner = null,
     // Preserve the original create bytes and hashes for projects
     // without explicit checks. Health settings participate in both.
-    fn encode(self: @This(), allocator: Allocator, probe: ?Str, vip: u16, labels: ?Str) !Str {
+    fn encode(self: @This(), allocator: Allocator, probe: ?Str, vip: u16, labels: ?Str, user: Str) !Str {
         var body: Str = try std.json.Stringify.valueAlloc(allocator, self, .{});
+        if (user.len != 0) {
+            const json = try std.json.Stringify.valueAlloc(allocator, user, .{});
+            body = try std.fmt.allocPrint(allocator, "{s},\"User\":{s}}}", .{ body[0 .. body.len - 1], json });
+        }
         body = try withLabels(allocator, body, labels);
         if (vip != 0) {
             body = try std.fmt.allocPrint(allocator, "{s},\"WickVIP\":{d}}}", .{
@@ -356,6 +360,7 @@ fn withLabels(arena: Allocator, body: Str, labels: ?Str) !Str {
 // Build and hash the service once. Only materialize a body for missing
 // or changed replicas, sharing immutable settings and secret descriptors.
 const Template = struct {
+    user: Str,
     labels: ?Str,
     request: Request,
     config: Config,
@@ -427,7 +432,7 @@ const Template = struct {
             return error.NameInUse;
         result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
         config.HostConfig.AutoRemove = alias != null;
-        result.body = try config.encode(arena, self.probe, self.vip, self.labels);
+        result.body = try config.encode(arena, self.probe, self.vip, self.labels, self.user);
         return result;
     }
 };
@@ -462,6 +467,8 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const custom = private and !(network_name.len == name.len + "_default".len and
         std.mem.startsWith(u8, network_name, name) and std.mem.endsWith(u8, network_name, "_default"));
     if (custom and !in.snapshot.named_networks) return error.NamedNetworkUnavailable;
+    const user = if (service.get("user")) |v| v.string else "";
+    if (user.len != 0 and !in.snapshot.image_users) return error.ImageUsersUnavailable;
     const config = Config{
         .Image = image,
         .Cmd = cmd,
@@ -483,7 +490,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         if (!in.snapshot.container_labels) return error.ContainerLabelsUnavailable;
         break :blk try std.json.Stringify.valueAlloc(arena, value, .{});
     } else null;
-    const bytes = try config.encode(arena, probe, vip, labels);
+    const bytes = try config.encode(arena, probe, vip, labels, user);
     if (bytes.len > 8192) return error.ServiceTooLarge;
     var digest: [32]u8 = undefined;
     const runtime = @import("../runtime_secrets.zig");
@@ -510,6 +517,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     };
     return .{
         .config = config,
+        .user = user,
         .labels = labels,
         .probe = probe,
         .vip = vip,
@@ -609,7 +617,8 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
             const relative = try mounts.relativeSource(path, source);
             if (!in.snapshot.live_paths and (relative.len != 0 or owns_export)) return error.NoExport;
             if (!ro and !in.snapshot.writable) return error.ReadOnlyProject;
-            if (budget.bound or replicas.count(in.service) > 1) return error.ProjectInUse;
+            if (!in.snapshot.shared_project and (budget.bound or replicas.count(in.service) > 1))
+                return error.ProjectInUse;
             owns_export = true;
         } else if (!in.snapshot.volumes) return error.NoVolumeDisk;
         const resolved = if (bind)
@@ -719,6 +728,7 @@ test "reject invalid capabilities and untrusted IDs before any mutations" {
     };
     const cases = [_]struct { Str, anyerror }{
         .{ "scale: 2, ports: ['127.0.0.1:8080:80']", error.PublisherInUse },
+        .{ "user: '1234:5678'", error.ImageUsersUnavailable },
         .{ "scale: 2, volumes: ['/safe:/data:ro']", error.ProjectInUse },
         .{ "volumes: ['/safe:/data']", error.ReadOnlyProject },
         .{ "volumes: ['/other:/data:ro']", error.NoExport },

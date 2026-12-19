@@ -98,6 +98,8 @@ pub const Container = struct {
 };
 
 pub const Snapshot = struct {
+    image_users: bool = false,
+    shared_project: bool = false,
     named_networks: bool = false,
     extra_hosts: bool = false,
     container_labels: bool = false,

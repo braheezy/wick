@@ -103,7 +103,8 @@ comptime {
     std.debug.assert(allowed.len <= std.math.maxInt(u8));
 }
 
-pub fn restrict() !void {
+pub fn restrict(ids: @import("identity.zig").Ids) !void {
+    if (ids.uid == 0 or ids.gid == 0) return error.RootIdentity;
     const pr = linux.PR;
     // Drop the bounding set while CAP_SETPCAP is still effective. Refuse a
     // kernel with additional capabilities until its ABI has been reviewed.
@@ -118,7 +119,7 @@ pub fn restrict() !void {
     if (linux.prctl(@backingInt(pr.CAP_AMBIENT), pr.CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) {
         return error.AmbientSet;
     }
-    if (linux.setgroups(0, &.{}) != 0 or linux.setgid(65534) != 0 or linux.setuid(65534) != 0) {
+    if (linux.setgroups(0, &.{}) != 0 or linux.setgid(ids.gid) != 0 or linux.setuid(ids.uid) != 0) {
         return error.DropPrivileges;
     }
     const header = Header{};

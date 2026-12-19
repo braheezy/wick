@@ -41,6 +41,7 @@ bindings: publish.Set = .{},
 vip_port: u16 = 0,
 volumes: bool = false,
 project: ?mounts.Project = null,
+project_users: ProjectUsers = .{},
 workspace: ?*Workspace = null,
 volume_store: @import("Volumes.zig") = .{},
 image_stage: ?std.Io.Dir = null,
@@ -473,6 +474,8 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .images = images[0..image_count],
         .volumes = self.volumes,
         .publish = self.nat != null,
+        .image_users = true,
+        .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
         .extra_hosts = true,
         .container_labels = true,
@@ -860,6 +863,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 value.Image,
                 .{
                     .cmd = args,
+                    .user = value.User,
+                    .stored_user = &detached.user,
                     .extra_hosts = extra_hosts,
                     .vip_port = value.WickVIP,
                     .bindings = bindings.slice(),
@@ -996,7 +1001,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             // Pool services always use the acknowledged binary log path.
             // The attach socket is an optional subscriber, independent of wait.
             const supervised = self.staged and (self.pool != null or self.attached < 0);
-            if (self.detached.project and self.project.?.access.load(.acquire) != 0)
+            if (self.detached.project and !self.project.?.shared() and self.project.?.access.load(.acquire) != 0)
                 return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
             if (try self.awaitWorkspace(fd)) return;
             if (supervised and self.inputs != null) return error.RequiresListener;
@@ -1014,12 +1019,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             errdefer if (Nat != void and start_network) self.nat.?.release(self.bindings);
             try respond(fd, "204 No Content", "");
             if (self.detached.project) {
-                const access = self.project.?.access;
-                access.store(if (self.detached.read_only) 1 else 2, .release);
-                if (self.project.?.lease) |lease| {
-                    const previous = lease.fetchAdd(1, .release);
-                    std.debug.assert(previous & 1 == 0);
-                }
+                self.primary().project_users.update(self.project.?, self.detached.read_only, true);
             }
             if (self.primary().streams and (self.attached >= 0 or self.detached.tty)) {
                 const input = self.detached.attach_stdin;
@@ -1619,11 +1619,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.refresh = .idle;
     self.refresh_failures = 0;
     if (self.state == .running and self.detached.project) {
-        if (self.project.?.lease) |lease| {
-            const previous = lease.fetchAdd(1, .release);
-            std.debug.assert(previous & 1 == 1);
-        }
-        self.project.?.access.store(0, .release);
+        self.primary().project_users.update(self.project.?, self.detached.read_only, false);
     }
     self.execution.finish(self, 125);
     if (Nat != void and self.online and !self.lose_exit and self.state == .running and !self.hasPublisher()) {
@@ -1930,4 +1926,53 @@ test "pooled attach disconnect keeps the log, exit status and slot ACKs" {
     try t.expect(server.detached.logs.history == null);
     try t.expectEqual(7, server.exit_code);
     try t.expect(server.state == .empty);
+}
+
+// Only the pool event loop mutates these counts. Each service owns one
+// grant regardless of its mount count. Linux enforces each clone's RDONLY
+// flag even while another service holds a writable grant to the export.
+const ProjectUsers = struct {
+    readers: u16 = 0,
+    writers: u16 = 0,
+
+    fn update(self: *ProjectUsers, project: mounts.Project, read_only: bool, start: bool) void {
+        const empty = self.readers == 0 and self.writers == 0;
+        const count = if (read_only) &self.readers else &self.writers;
+        if (start) {
+            std.debug.assert(empty or project.shared());
+            count.* += 1;
+        } else {
+            std.debug.assert(count.* != 0);
+            count.* -= 1;
+        }
+        const active = self.readers != 0 or self.writers != 0;
+        const access: u8 = if (self.writers != 0) 2 else if (active) 1 else 0;
+        if (active) project.access.store(access, .release);
+        if (empty == active) {
+            if (project.lease) |lease| {
+                const previous = lease.fetchAdd(1, .release);
+                std.debug.assert(previous & 1 == @intFromBool(!active));
+            }
+        }
+        if (!active) project.access.store(0, .release);
+    }
+};
+
+test "mixed live grants retain the lease until the last service exits" {
+    var access = std.atomic.Value(u8).init(0);
+    var lease = std.atomic.Value(u64).init(0);
+    const project = mounts.Project{ .path = "/export", .writable = true, .access = &access, .lease = &lease };
+    var users = ProjectUsers{};
+    users.update(project, true, true);
+    try std.testing.expectEqual(1, access.load(.acquire));
+    users.update(project, false, true);
+    users.update(project, false, true);
+    users.update(project, false, false);
+    try std.testing.expectEqual(2, access.load(.acquire));
+    users.update(project, false, false);
+    try std.testing.expectEqual(1, access.load(.acquire));
+    try std.testing.expectEqual(1, lease.load(.acquire));
+    users.update(project, true, false);
+    try std.testing.expectEqual(0, access.load(.acquire));
+    try std.testing.expectEqual(2, lease.load(.acquire));
 }

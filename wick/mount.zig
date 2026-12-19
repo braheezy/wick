@@ -211,6 +211,10 @@ pub const Project = struct {
     persistent: bool = false,
     access: *std.atomic.Value(u8),
     lease: ?*std.atomic.Value(u64) = null,
+
+    pub fn shared(self: Project) bool {
+        return !self.replica and !self.persistent and !self.writeback;
+    }
 };
 
 pub const limit = 8;

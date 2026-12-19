@@ -10,6 +10,7 @@ arena: std.mem.Allocator,
 parser: yaml.yaml_parser_t = undefined,
 event: yaml.yaml_event_t = .{},
 budget: *Budget,
+plain_ids: std.AutoHashMapUnmanaged([*]const u8, void) = .empty,
 anchors: std.StringHashMapUnmanaged(?Value) = .empty,
 tags: ?*Tags,
 
@@ -49,6 +50,19 @@ pub fn parse(
     const result = try self.value(0, null);
     if (try self.next() != yaml.YAML_DOCUMENT_END_EVENT) return error.InvalidYaml;
     if (try self.next() != yaml.YAML_STREAM_END_EVENT) return error.MultipleDocuments;
+    // Docker Compose 5.8.1 requires a string for service.user. Preserve
+    // scalar provenance across YAML aliases without changing numeric
+    // environment entries or treating interpolated strings as numbers.
+    if (result == .object) {
+        if (result.object.get("services")) |services| {
+            if (services == .object) for (services.object.values()) |service| {
+                if (service != .object) continue;
+                const user = service.object.get("user") orelse continue;
+                if (user == .string and self.plain_ids.contains(user.string.ptr))
+                    return error.ExpectedString;
+            };
+        }
+    }
     return result;
 }
 
@@ -117,6 +131,11 @@ fn node(self: *Parser, depth: u8, key: ?[]const u8) anyerror!Value {
             if (self.event.data.scalar.style == yaml.YAML_PLAIN_SCALAR_STYLE) {
                 if (text.len == 0 or std.mem.eql(u8, text, "~") or
                     std.ascii.eqlIgnoreCase(text, "null")) return .null;
+                if (self.event.data.scalar.anchor != null or std.mem.eql(u8, key orelse "", "user")) {
+                    if (std.fmt.parseInt(i64, text, 0)) |_| {
+                        try self.plain_ids.put(arena, text.ptr, {});
+                    } else |_| {}
+                }
             }
             return .{ .string = text };
         },

@@ -103,10 +103,42 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 
 | Input | Current Wick behavior |
 | --- | --- |
-| `user`, `pid`, service `restart` | Rejected during configuration, including on inactive services. Manual restart is available. |
+| `pid`, service `restart` | Rejected during configuration, including on inactive services. Manual restart is available. |
 | `networks.default.name`, `extra_hosts` | [One shared bridge and guest hosts files](#named-default-networks-and-extra-hosts). Mac loopback stays private. |
 | `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Short syntax parses. Execution requires an authorized export and does not provide guest host views or a Docker socket. |
-| Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) uses UID and GID 65534, private PID namespaces and a restricted proc mount. |
+| Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) supports [non-root service users](#service-users), private PID namespaces and a restricted proc mount. |
+
+## Service users
+
+```yaml
+services:
+  app:
+    image: alpine
+    user: "1001:1002"
+    volumes: ["./src:/app:ro"]
+  writer:
+    image: alpine
+    user: "nobody:nobody"
+    volumes: ["./src:/app"]
+```
+
+`user` accepts a name or decimal UID with an optional group name or GID.
+Quote numeric values. An explicit user overrides the image's `Config.User`.
+When both are empty, Wick uses 65534 for both IDs. A bare UID uses its
+image account's primary GID. For an unlisted UID, Wick uses the same number
+as the GID to avoid inheriting group zero. Specify both IDs for portability.
+
+The [guest launcher](../wick/identity.zig) reads regular `/etc/passwd` and
+`/etc/group` files from the image before mounting project files. Each file
+is limited to 64 KiB. The user specification is limited to 127 bytes. Root,
+GID zero, unknown names and supplementary groups are unsupported. Unknown
+accounts fail during guest setup with exit 126. Exec, probes and restarts
+reuse the resolved IDs. Per-exec user overrides are unsupported.
+
+Wick exposes live project files and new volume roots as owned by 65534.
+Selecting a user does not change their ownership or map a Mac account.
+Use a writable export for the writer above. Read-only mounts remain protected
+even when another service with the same UID has a writable view.
 
 ## Named default networks and extra hosts
 
@@ -319,13 +351,13 @@ parent. The example hides the host dependency directory and writes only
 to guest ext4 there. Without `nocopy: true`, named volume targets must be
 empty. Wick does not copy image data or create host paths.
 
-One live service can use the authorized [project](PROJECTS.md) directory
+Multiple live services and replicas can share the authorized [project](PROJECTS.md) directory
 and its existing descendants. A read-only export requires every bind to
 be read-only. Each bind keeps its own permission on a writable export.
 For a file bind, in-place edits remain visible. An editor that replaces the
 file by rename leaves the mount on the original inode. Mount the enclosing
 directory for replacement visibility, or restart the service to rebind it.
-Synchronized workspaces still require the exact export root.
+Synchronized workspaces still require the exact export root and one active service.
 
 Run the [hardware acceptance](#hardware-acceptance) command with
 `--mounts` immediately before the kernel path for the focused test.
@@ -407,8 +439,7 @@ Repeat `--scale SERVICE=N` for distinct services. Overrides last one invocation.
 The next plain `up -d` restores the file's counts. Zero removes all instances
 and skips startup for that service. An enabled service requiring a zero-count
 dependency fails preflight. The total must fit the configured pool including
-unmanaged containers and services omitted from the file. Replicas can share a host port in VIP mode only. Exclusive bind exports
-remain limited to one instance.
+unmanaged containers and services omitted from the file. Replicas can share a host port in VIP mode only. Live binds can span replicas. Synchronized workspaces remain limited to one instance.
 
 The planner indexes existing containers by project, service and positive
 number. Scaling preserves healthy or unhealthy running containers with the
@@ -865,7 +896,7 @@ file inputs resolve from the Compose file directory. Standard service grants
 create files on a private read-only tmpfs under `/run/secrets`. The example
 creates `/run/secrets/token` and `/run/secrets/key`. Targets accept a single
 filename or its full path in that directory. Defaults are uid and gid 0,
-mode 0444. Wick runs processes as 65534. Set the owner appropriately for
+mode 0444. The default UID without an image or service user is 65534. Set the owner appropriately for
 0400. The mount covers any image content in that directory.
 
 `x-wick-secret-env` is a Wick extension mapping container variable names

@@ -40,6 +40,7 @@ pub const Budget = struct {
 pub const Limits = @import("Limits.zig");
 const health = @import("health.zig");
 pub const Settings = struct {
+    user: Str = "",
     extra_hosts: []const Str = &.{},
     bindings: []const @import("publish.zig").Binding = &.{},
     vip_port: u16 = 0,
@@ -65,10 +66,12 @@ pub const Defaults = struct {
 };
 
 pub const Overrides = struct {
+    user: Str = "",
     extra_hosts: []const Str = &.{},
     bindings: []const @import("publish.zig").Binding = &.{},
     vip_port: u16 = 0,
     probe: ?health.Config = null,
+    stored_user: ?*@import("identity.zig").Stored = null,
     resolved: ?*health.Stored = null,
     read_only_root: bool = false,
     private_tmp: bool = false,
@@ -111,7 +114,9 @@ pub const Builder = struct {
         const env = try mergeEnv(&env_storage, defaults.Env orelse &.{}, override.env);
         for (entry) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
         for (args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
-        if (defaults.User.len != 0) return error.UnsupportedUser;
+        const user = if (override.user.len == 0) defaults.User else override.user;
+        if (user.len != 0) _ = try @import("identity.zig").Spec.parse(user);
+        if (override.stored_user) |stored| stored.save(user);
         var argv: [32]Str = undefined;
         const count = entry.len + args.len;
         if (count == 0 or count > argv.len or env.len > 64) return error.InvalidArguments;
@@ -124,6 +129,7 @@ pub const Builder = struct {
             null;
         if (probe) |cfg| override.resolved.?.save(cfg);
         const settings = Settings{
+            .user = user,
             .extra_hosts = override.extra_hosts,
             .bindings = override.bindings,
             .vip_port = override.vip_port,

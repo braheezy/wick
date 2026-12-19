@@ -47,7 +47,7 @@ docker run --rm --mount "type=bind,source=$PWD,target=/workspace,readonly" \
   `O_NOFOLLOW_ANY` and `O_RESOLVE_BENEATH`. The guest opens each component
   without following links. Launch records carry only relative selectors and
   guest targets. Docker inspect reconstructs the host paths.
-- A writable host grant is active only when the service requests a writable
+- A writable host grant is active only while at least one service holds a writable
   bind. The guest applies read-only flags to each detached mount before
   attaching it. A read-only alias protects that path. Another writable
   view of the same files can still change their contents.
@@ -80,7 +80,9 @@ the session owners have reaped their children. The fixture, PAGE and SYNC
 protocols keep their own mount lifetimes. [Guest volume setup](../wick/volume_guest.zig)
 clones only the granted subtree before chroot. A subsequent unbound
 container has no project path. Wick still accepts one pinned project per
-session and serializes live project grants.
+session. Pool services can share that export. The first active service opens
+the lease and the last closes it. When the last writer exits, remaining
+readers retain read access. Shared access applies to live binds only.
 
 Serial `project-ro` and `project-rw` use automatic validation with the
 paired image. Stock images and pooled sessions keep direct reads.

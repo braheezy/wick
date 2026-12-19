@@ -201,6 +201,10 @@ fn normalizeService(
             .network_mode => {
                 if (!std.mem.eql(u8, try string(v.*), "none")) return error.UnsupportedNetworkMode;
             },
+            .user => {
+                const user = try string(v.*);
+                if (user.len != 0) _ = try @import("../identity.zig").Spec.parse(user);
+            },
             .working_dir => {
                 if (!std.fs.path.isAbsolute(try string(v.*))) return error.InvalidWorkingDirectory;
             },
