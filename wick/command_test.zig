@@ -75,6 +75,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var buf: [32]u8 = undefined;
     if (!std.mem.eql(u8, try cwd.readFile(io, "data", &buf), "upper")) return error.BadData;
     if (!std.mem.eql(u8, try cwd.readFile(io, "opaque/upper", &buf), "keep")) return error.Opaque;
+    if (std.mem.eql(u8, arg, "check-root")) {
+        // The fixture's /work is mode 0777. Require EROFS, not a DAC denial.
+        const linux = std.os.linux;
+        const fd = linux.openat(linux.AT.FDCWD, "/work/write", .{
+            .ACCMODE = .WRONLY,
+            .CREAT = true,
+            .CLOEXEC = true,
+        }, 0o600);
+        switch (linux.errno(fd)) {
+            .ROFS => return std.Io.File.stdout().writeStreamingAll(io, "read-only\n"),
+            .SUCCESS => {
+                if (linux.close(@intCast(fd)) != 0) return error.CloseFailed;
+                return std.Io.File.stdout().writeStreamingAll(io, "writable\n");
+            },
+            else => return error.RootWriteFailed,
+        }
+    }
     const guard_policy = std.mem.eql(u8, arg, "guard-policy");
     if (guard_policy or std.mem.eql(u8, arg, "policy")) {
         try verifyPolicy();

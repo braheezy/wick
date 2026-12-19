@@ -35,6 +35,8 @@ pub const Budget = struct {
 };
 pub const Limits = @import("Limits.zig");
 pub const Settings = struct {
+    read_only_root: bool = false,
+    private_tmp: bool = false,
     base: ?Base = null,
     service_name: Str = "",
     limits: Limits = .{},
@@ -53,6 +55,8 @@ pub const Defaults = struct {
 };
 
 pub const Overrides = struct {
+    read_only_root: bool = false,
+    private_tmp: bool = false,
     cmd: []const Str,
     env: []const Str = &.{},
     entrypoint: ?[]const Str = null,
@@ -98,6 +102,8 @@ pub const Builder = struct {
         @memcpy(argv[entry.len..count], args);
         const cwd = if (self.cwd.len > 0) self.cwd else defaults.WorkingDir;
         const settings = Settings{
+            .read_only_root = override.read_only_root,
+            .private_tmp = override.private_tmp,
             .base = self.base,
             .service_name = self.service_name,
             .argv = argv[0..count],

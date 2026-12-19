@@ -422,14 +422,14 @@ Docker inspection reports the fixed user, capability drop and no-new-privileges
 setting. The [create policy](../wick/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
 It rejects privileged mode, added capabilities, host PID/IPC/UTS sharing,
-custom seccomp profiles, devices, additional groups and read-only root
-requests. Exec rejects privileged mode and user overrides.
+custom seccomp profiles, devices and additional groups. Exec rejects
+privileged mode and user overrides.
 
-Run the two offline checks on the pinned kernel with the stock Docker CLI.
+Run the offline checks on the pinned kernel with the stock Docker CLI.
 
 ```sh
 work=$(mktemp -d)
-for mode in --policy-run --policy
+for mode in --policy-run --root-run --policy
 do
   zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseSafe -- \
     zig-out/kernel/Image "$mode" || exit 1
@@ -446,6 +446,33 @@ Use trusted images. This profile targets the verified probe workflows.
 Programs needing other syscalls may fail. The kernel lacks user namespaces,
 Wick shares the guest cgroup namespace, and online services use the VM's
 network namespace. The policy does not cover the legacy benchmark fixtures.
+
+### Read-only roots and private temporary files
+
+Docker Engine v1.52 ContainerCreate accepts `HostConfig.ReadonlyRootfs`
+and the plain `HostConfig.Tmpfs` entry for `/tmp`. ContainerInspect reports
+both. The guest prepares the container root and its child mounts, then uses
+a read-only bind remount on the private root before dropping privileges.
+An exec child enters the same mount namespace. A writable named volume or
+project bind keeps its independent grant. Image roots remain writable by
+default. No privileges or UID changes are required.
+
+```sh
+docker run --rm --read-only --tmpfs /tmp alpine sh -ec 'echo hello >/tmp/example && cat /tmp/example'
+```
+
+Wick limits this scratch mount to 16 MiB and 4,096 inodes with mode 1777,
+nodev, nosuid and noexec. The launcher checks that the mountpoint is a
+directory without following symlinks. The mount disappears with the
+namespace. Other destinations, custom options, `--mount type=tmpfs`
+and conflicting mounts at or below `/tmp` are unsupported.
+
+The offline `--root-run` probe checks EROFS in a mode-0777 directory and
+then verifies writable defaults on the next launch. The `--policy` probe
+checks inspect and exec in both modes. Run the [project test](PROJECTS.md#reproduce-on-apple-silicon)
+for Alpine scratch isolation, denied options and independent project access.
+The [offline volume test](VOLUMES.md#run-the-stock-cli-checks) writes from
+an exec child through a separate persistent mount.
 
 ### Image wall time and devices
 

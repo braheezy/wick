@@ -113,12 +113,15 @@ def exercise(docker, env, boot, live):
                 raise RuntimeError("volume creation failed")
         cli("volume", "create", "--driver", "other", "invalid", ok=False)
         cli("run", "--rm", "-v", "../escape:/data", image, ok=False)
-        command = ("sleep", "60") if live else ("service",)
-        cli("run", "-d", "--name", "writer", "-v", "persist:/data", image, *command)
+        # The service fixture writes a marker in /work. This one requires no root writes.
+        command = ("sleep", "60") if live else ("guard-policy",)
+        cli("run", "-d", "--name", "writer", "--read-only", "-v", "persist:/data", image, *command)
         write = ("sh", "-c", "echo from-wick >/data/value") if live else ("check", "volume-write")
         if cli("inspect", "-f", "{{(index .Mounts 0).Name}}", "writer") != b"persist\n":
             raise RuntimeError("volume missing from container inspection")
         cli("volume", "rm", "persist", ok=False)
+        if not live and cli("exec", "writer", "check", "check-root") != b"read-only\n":
+            raise RuntimeError("writer root should be read-only")
         cli("exec", "writer", *write)
         if live:
             cli("exec", "writer", "ln", "-s", "/image/cache/wick-volumes/other", "/data/link")

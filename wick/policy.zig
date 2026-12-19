@@ -11,7 +11,7 @@ fn defaultsOnly(mode: Str) bool {
 }
 
 pub fn accepts(host: Host, identity: Str, image: bool) bool {
-    if (host.Privileged or host.ReadonlyRootfs) return false;
+    if (host.Privileged or (host.ReadonlyRootfs and !image)) return false;
     const lists = .{
         host.CapAdd,
         host.GroupAdd,
@@ -51,6 +51,9 @@ test "image policy accepts only requests matching enforced restrictions" {
         .SecurityOpt = &.{"no-new-privileges=true"},
     };
     try t.expect(accepts(host, user, true));
+    host.ReadonlyRootfs = true;
+    try t.expect(accepts(host, user, true));
+    try t.expect(!accepts(.{ .NetworkMode = "none", .ReadonlyRootfs = true }, "", false));
     try t.expect(!accepts(host, "0", true));
     try t.expect(!accepts(host, "", false));
     host.SecurityOpt = &.{ "no-new-privileges", "seccomp=unconfined" };

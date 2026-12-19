@@ -615,15 +615,23 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             if (sibling.online and (sibling.state == .running or sibling.state == .created))
                 return respond(fd, "409 Conflict", "{\"message\":\"published interface in use\"}");
         };
+        var host = value.HostConfig;
+        const private_tmp = image_run and try mounts.takeTmp(&host);
         const named = if (image_run)
-            try mounts.imageMount(value.HostConfig, self.project, self.volumes)
+            try mounts.imageMount(host, self.project, self.volumes)
         else
             null;
+        if (private_tmp) {
+            if (named) |v| {
+                if (std.mem.eql(u8, v.target, "/tmp") or std.mem.startsWith(u8, v.target, "/tmp/"))
+                    return error.ConflictingMounts;
+            }
+        }
         const bind = if (named) |v| v.source != .volume else false;
         const plan: mounts.Plan = if (named != null)
             .empty
         else
-            try mounts.select(value.HostConfig, self.source, self.cache);
+            try mounts.select(host, self.source, self.cache);
         const cwd = value.WorkingDir;
         if (cwd.len != 0 and (cwd.len > 256 or cwd[0] != '/' or
             std.mem.indexOfScalar(u8, cwd, 0) != null)) return error.InvalidWorkingDirectory;
@@ -638,6 +646,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         else
             .{};
         detached.tty = value.Tty;
+        detached.read_only_root = host.ReadonlyRootfs;
+        detached.private_tmp = private_tmp;
         detached.open_stdin = value.OpenStdin or value.AttachStdin;
         const container_name = detached.name[0..detached.name_len];
         if (value.WickCompose) |owner| {
@@ -704,6 +714,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     .cmd = args,
                     .env = value.Env orelse &.{},
                     .entrypoint = value.Entrypoint,
+                    .read_only_root = detached.read_only_root,
+                    .private_tmp = private_tmp,
                     .clear_cmd = value.WickCompose != null and value.Cmd != null,
                 },
                 named,

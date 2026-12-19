@@ -88,6 +88,13 @@ def run(docker, env, work, writable, tools=None, mirror=None):
     cli("rm", "dev")
     print("verified live read-only project", flush=True)
     if writable:
+        # Remounting the image must leave the separately granted project writable.
+        cli("run", "--rm", "--read-only", "-v", f"{work}:/workspace", "alpine",
+            "sh", "-ec", "if touch /tmp/probe 2>/dev/null; then exit 1; fi; "
+            "printf allowed >/workspace/readonly-check")
+        if (work / "readonly-check").read_bytes() != b"allowed":
+            raise RuntimeError("read-only root altered project access")
+        scratch(cli, execute, expect, work)
         writes(cli, execute, expect, work)
     cli("run", "--rm", "alpine", "sh", "-ec", "test ! -e /workspace && test ! -e /image/src/project")
     # Regrant the same name after an unbound launch. The new read-only
@@ -101,6 +108,24 @@ def run(docker, env, work, writable, tools=None, mirror=None):
             raise RuntimeError("stale read-only grant")
     if secret.read_bytes() != b"private":
         raise RuntimeError("project escape")
+
+
+def scratch(cli, execute, expect, work):
+    options = ("--read-only", "--tmpfs", "/tmp")
+    cli("run", "--rm", *options, "-v", f"{work}:/tmp/nested", "alpine", "true", ok=False)
+    cli("run", "--rm", "--tmpfs", "/tmp:exec", "alpine", "true", ok=False)
+    cli("run", "-d", "--name", "dev", *options, "-v", f"{work}:/workspace:ro",
+        "alpine", "sleep", "60")
+    fmt = '{{.HostConfig.ReadonlyRootfs}} {{json .HostConfig.Tmpfs}}'
+    if cli("inspect", "-f", fmt, "dev") != b'true {"/tmp":""}\n':
+        raise RuntimeError("missing private tmpfs")
+    execute("sh", "-ec", "echo scratch >/tmp/test")
+    expect(["cat", "/tmp/test"], b"scratch\n")
+    execute("touch", "/workspace/denied", ok=False)
+    cli("stop", "-t", "0", "dev")
+    cli("rm", "dev")
+    cli("run", "--rm", *options, "alpine", "sh", "-ec", "test ! -e /tmp/test && touch /tmp/test")
+    print("verified read-only root and private tmpfs", flush=True)
 
 
 def writes(cli, execute, expect, work):

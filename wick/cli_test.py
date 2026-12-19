@@ -105,6 +105,8 @@ def commands(program, mode):
     override = (["wick-test", "override"], (0, b"override\n", b""))
     return {
         None: (default, override),
+        "--root-run": ((["--read-only", "wick-test", "check-root"], (0, b"read-only\n", b"")),
+                       (["wick-test", "check-root"], (0, b"writable\n", b""))),
         "--policy-run": ((["wick-test", "policy"], (0, b"restricted\n", b"")), default),
         "--resources-failure": ((["--pids-limit=1", "wick-missing"], (127, b"", b"")),
                                 (["--pids-limit=2", "wick-test"], default[1])),
@@ -211,16 +213,23 @@ def policy_runs(docker, env, stage):
 
     for flag in ("--privileged", "--cap-add=SYS_ADMIN", "--user=0", "--pid=host",
                  "--ipc=host", "--uts=host", "--security-opt=seccomp=unconfined",
-                 "--security-opt=no-new-privileges=false", "--group-add=42", "--read-only"):
+                 "--security-opt=no-new-privileges=false", "--group-add=42"):
         _, error = cli("run", "-d", flag, "wick-test", "guard-policy", status=125)
         if b"unsupported container security options" not in error or (Path(stage) / "launch").exists():
             raise RuntimeError(("expected policy rejection", flag, error))
     explicit = ("--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534")
-    for options in ((), explicit):
+    for options in ((*explicit, "--read-only"), ()):
         cli("run", "-d", "--name", "svc", *options, "wick-test", "guard-policy")
         fmt = "{{.Config.User}} {{.HostConfig.Privileged}} {{index .HostConfig.CapDrop 0}}"
         if cli("inspect", "-f", fmt, "svc")[0] != b"65534:65534 false ALL\n":
             raise RuntimeError("incorrect inspection policy")
+        readonly = "--read-only" in options
+        expected = b"true\n" if readonly else b"false\n"
+        if cli("inspect", "-f", "{{.HostConfig.ReadonlyRootfs}}", "svc")[0] != expected:
+            raise RuntimeError("incorrect root mount inspection")
+        expected = b"read-only\n" if readonly else b"writable\n"
+        if cli("exec", "svc", "check", "check-root") != (expected, b""):
+            raise RuntimeError("incorrect exec root access")
         if cli("logs", "svc") != (b"restricted\n", b""):
             raise RuntimeError("service policy failed")
         cli("exec", "--privileged", "svc", "check", "policy", status=1)

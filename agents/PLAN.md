@@ -61,9 +61,13 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Networking verified in the probe.** [Opt-in IPv4 networking](NETWORK.md) passed DNS resolution, outbound HTTP and a second run with no network route. Two detached Alpine services returned different HTTP responses on the same published loopback TCP port. Docker reported the mapping and an occupied listener failed cleanly before a successful retry.
 
-**Exec verified in the probe.** [Non-interactive exec](DETACHED.md#running-commands-inside-a-service) runs in the service's namespaces and writable root. The stock CLI passed environment and working directory overrides, independent stdout, stderr and status, client loss and stop during an active command. An exec child reached the published service through guest loopback.
+**Exec verified in the probe.** [Non-interactive exec](DETACHED.md#running-commands-inside-a-service) shares the service's namespaces and root mount policy. The stock CLI passed environment and working directory overrides, independent stdout, stderr and status, client loss and stop during an active command. An exec child reached the published service through guest loopback.
 
 **Storage verified in the probe.** A detached writer saved data through exec on a [named volume](VOLUMES.md). After a clean Wick restart, two successive Alpine services served the saved bytes on the same localhost port. The CLI verified read-only mounts, inspection, in-use protection and deletion across restarts.
+
+**Root mount policy.** [Read-only image roots](DETACHED.md#read-only-roots-and-private-temporary-files)
+apply to launch and exec. The stock CLI supports an independent writable
+mount and private scratch storage with `--tmpfs /tmp`.
 
 **Resource limits verified in the probe.** [Cgroup v2 budgets](DETACHED.md#resource-limits) apply to foreground runs, detached services and exec children. The stock CLI verified CPU throttling, memory exhaustion, PID rejection and reuse after a failed launch. Two resource-limited Alpine services read the saved volume over HTTP after Wick restarted.
 

@@ -469,6 +469,25 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         defer dir.close(io);
         try @import("volume_guest.zig").attach(io, fd, dir, volume);
     }
+    if (settings.private_tmp) {
+        // Linux 6.12.121 Documentation/filesystems/tmpfs.rst. Reject an
+        // image symlink before mounting in the still-private namespace.
+        root.createDir(io, "tmp", .default_dir) catch |err| {
+            if (err != error.PathAlreadyExists) return err;
+        };
+        const tmp = try root.openDir(io, "tmp", .{ .follow_symlinks = false, .iterate = true });
+        tmp.close(io);
+        const flags = flags_root | linux.MS.NOEXEC;
+        const data_tmp = "size=16m,nr_inodes=4096,mode=1777";
+        if (linux.mount("tmpfs", "/tmp", "tmpfs", flags, @intFromPtr(data_tmp)) != 0)
+            return error.TmpMount;
+    }
+    // Linux 6.12.121 fs/namespace.c do_reconfigure_mnt. Change only this
+    // private root mount after setup. Child mounts keep their own flags.
+    if (settings.read_only_root) {
+        const flags = flags_root | linux.MS.BIND | linux.MS.REMOUNT | linux.MS.RDONLY;
+        if (linux.mount(null, "/", null, flags, 0) != 0) return error.ReadOnlyRoot;
+    }
     if (group) |fd| try @import("cgroup.zig").join(fd);
     return execute(a, settings);
 }

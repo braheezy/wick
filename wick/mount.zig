@@ -50,6 +50,38 @@ pub const HostConfig = struct {
     Tmpfs: ?std.json.Value = null,
 };
 
+// Engine v1.52 HostConfig.Tmpfs maps absolute destinations to option
+// strings. Consume only the plain /tmp form. No client text reaches mount(2).
+pub fn takeTmp(host: *HostConfig) !bool {
+    const map = host.Tmpfs orelse return false;
+    if (map != .object or map.object.count() != 1) return error.UnsupportedMount;
+    const options = map.object.get("/tmp") orelse return error.UnsupportedMount;
+    if (options != .string or options.string.len != 0) return error.UnsupportedMount;
+    host.Tmpfs = null;
+    return true;
+}
+
+test "private tmp accepts one fixed target without mount options" {
+    const t = std.testing;
+    var host = HostConfig{ .NetworkMode = "none" };
+    try t.expect(!try takeTmp(&host));
+    const plain = try std.json.parseFromSlice(std.json.Value, t.allocator, "{\"/tmp\":\"\"}", .{});
+    defer plain.deinit();
+    host.Tmpfs = plain.value;
+    try t.expect(try takeTmp(&host));
+    try t.expect(host.Tmpfs == null);
+    const invalid = [_][]const u8{
+        "[]",                          "{}",              "{\"/tmp\":1}", "{\"/tmp\":\"exec\"}",
+        "{\"/tmp\":\"\",\"/a\":\"\"}", "{\"/dev\":\"\"}",
+    };
+    for (invalid) |json| {
+        const value = try std.json.parseFromSlice(std.json.Value, t.allocator, json, .{});
+        defer value.deinit();
+        host.Tmpfs = value.value;
+        try t.expectError(error.UnsupportedMount, takeTmp(&host));
+    }
+}
+
 pub const Plan = enum { empty, source, build };
 pub const volume = Mount{ .Type = "volume", .Source = "wick-build", .Target = "/cache" };
 
