@@ -81,6 +81,8 @@ def stalled(bench, stack):
 
 def run(bench):
     bench.cli("pull", "-q", "alpine", timeout=300)
+    import logs_test
+    logs_test.run(bench.cli, bench.env, True)
     for n in (0, 1, 15, 16, 17, 4097, 8191, 8192, 8193, 65535, 65536, 65537,
               131071, 131072, 131073, 2**20 + 13):
         data = os.urandom(n)

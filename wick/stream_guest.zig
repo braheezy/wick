@@ -59,7 +59,7 @@ fn terminal(self: *Channel) !i32 {
 // child.out on successful launch and is closed there exactly once.
 pub fn prepare(self: *Channel) !?i32 {
     if (self.mode.input()) self.buffer = try std.heap.page_allocator.create(wire.Buffer);
-    if (self.mode == .output or self.mode == .none) return null;
+    if (self.mode == .output or !self.mode.attached()) return null;
     const child = if (self.mode.terminal()) try self.terminal() else blk: {
         var ends: [2]i32 = undefined;
         if (linux.pipe2(&ends, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;

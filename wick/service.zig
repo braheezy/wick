@@ -217,6 +217,7 @@ const Live = struct {
         const fd = service.fd;
         const pool = service.pool;
         const published = live.published;
+        const mode = service.channel.mode;
         const last = service.last;
         const retained = service.retained;
         const overflow = service.log_overflow;
@@ -224,7 +225,7 @@ const Live = struct {
         slot.* = null;
         try cgroup.cleanup(index);
         if (root_fd < 0) return;
-        slot.* = Live.start(fd, id, published, pool, .none, index, root_fd) catch |err| {
+        slot.* = Live.start(fd, id, published, pool, mode, index, root_fd) catch |err| {
             std.debug.print("restart {s}\n", .{@errorName(err)});
             return;
         };
@@ -420,7 +421,7 @@ fn applyControl(self: *Service) !void {
     const code = self.action;
     if (self.grace_ms >= 0) return self.ackControl(false);
     if (code >= Lifecycle.restart) {
-        if (self.channel.mode != .none or self.execution != null or self.frozen)
+        if (self.channel.mode.attached() or self.execution != null or self.frozen)
             return self.ackControl(false);
         self.restart_fd = @import("rootfs.zig").retainRoot(self.target, self.saved) catch |err| {
             std.debug.print("retain root {s}\n", .{@errorName(err)});
@@ -559,7 +560,7 @@ const Pool = struct {
     fn park(self: *Pool, index: usize) !void {
         const live = &self.slots[index].?;
         const service = &live.service;
-        if (live.polls[4].fd >= 0 or service.channel.mode != .none) return;
+        if (live.polls[4].fd >= 0 or service.channel.mode.attached()) return;
         if (service.action != 0 or service.relaunch) return;
         if (service.grace_ms >= 0 or service.samples != 0) return;
         if (service.pending != 0 or service.execution != null) return;
@@ -625,6 +626,7 @@ const Pool = struct {
                 if (self.pages == null or buf[24] != ' ') return error.BadServiceCommand;
                 mode = switch (buf[25]) {
                     '1'...'4' => @fromBackingInt(@intCast(buf[25])),
+                    @backingInt(stream.Mode.logs) => .logs,
                     else => return error.BadServiceCommand,
                 };
                 buf[24] = '\n';

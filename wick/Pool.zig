@@ -15,6 +15,7 @@ next_victim: usize = 0,
 // touch several records before the next publication.
 dirty: std.StaticBitSet(slots.max) = .empty,
 target: ?*Server = null,
+log_slots: std.StaticBitSet(slots.max) = .empty,
 
 pub fn admission(count: usize, ram_mib: usize, descriptors: u64) !void {
     if (count == 0 or count > slots.max) return error.InvalidSlotCount;

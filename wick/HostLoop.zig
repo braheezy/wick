@@ -23,6 +23,8 @@ preparations: [@import("compose/wire.zig").parallel_max]Preparation = @splat(.{}
 follow: Follow = .{},
 timer: xev.Completion = .{},
 timer_armed: bool = false,
+log_timer: xev.Completion = .{},
+log_armed: bool = false,
 
 const Watch = struct {
     completion: xev.Completion = .{},
@@ -325,6 +327,30 @@ fn deadlines(self: *HostLoop) !void {
     }
 }
 
+fn logExpired(ctx: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result) xev.CallbackAction {
+    const self: *HostLoop = @ptrCast(@alignCast(ctx.?));
+    self.log_armed = false;
+    return .disarm;
+}
+
+// Only timed subscriptions need a wakeup. Bound the delay so an earlier
+// deadline admitted while the timer is armed is served within 50 ms.
+fn logDeadlines(self: *HostLoop, pool: *Server.Pool) void {
+    if (self.log_armed) return;
+    var delay: i32 = -1;
+    var it = pool.log_slots.iterator(.{});
+    while (it.next()) |i| {
+        const logs = &pool.records[i].detached.logs;
+        const ms = logs.timeout();
+        if (!logs.active()) pool.log_slots.unset(i);
+        if (ms >= 0 and (delay < 0 or ms < delay)) delay = ms;
+    }
+    if (delay >= 0) {
+        self.loop.timer(&self.log_timer, @intCast(@min(delay, 50)), self, logExpired);
+        self.log_armed = true;
+    }
+}
+
 fn accept(self: *HostLoop, server: *Server) !void {
     self.listener.arm(&self.loop, server.listener, &.{});
     // Drain the nonblocking listener before parsing requests. Bound each
@@ -395,6 +421,7 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 }
                 return .client;
             }
+            self.logDeadlines(server.pool.?);
             try self.deadlines();
         }
         try self.loop.run(.once);

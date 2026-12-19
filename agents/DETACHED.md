@@ -192,18 +192,51 @@ sockets and staged image.
 
 Wick control v1 uses DET with a single run ID. The guest monitors the child,
 its two pipes and the control console. Each retained output frame carries up
-to 12 bytes as hex and waits for an acknowledgement. Only the first 4 KiB
-across both streams are retained. The guest drains additional bytes locally.
+to 12 bytes as hex and waits for an acknowledgement. On this console
+transport the guest sends the first 4 KiB across both streams and drains
+additional bytes locally. PIPE uses the shared window described below.
 A stop may cross an acknowledgement or natural exit. The run ID keeps a
 late signal from targeting a subsequent child. Stop accepts 0 through 30
 seconds, defaults to 10 and escalates TERM to KILL at the deadline. Zero
 and plain kill send KILL immediately. Stop completes after observed exit.
 
 Docker Engine API v1.52 support here covers full IDs and simple names,
-unfiltered ps and ps -a, selected inspect fields, snapshot logs, wait, stop,
+unfiltered ps and ps -a, selected inspect fields, logs, wait, stop,
 kill, pause, unpause, running restart, removal after exit and forced removal of running detached containers.
-`docker rm -f` sends KILL and completes after reaping. Follow, log tail
-selection and restart persistence remain outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
+`docker rm -f` sends KILL and completes after reaping. Restart persistence remains outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
+
+### Docker logs
+
+Docker Engine API v1.52 ContainerLogs supports stdout and stderr selection,
+`--tail N`, `--tail all`, `--since`, `--until`, `--timestamps`, and `--follow`.
+The CLI converts durations and dates to Unix seconds with optional fractional
+nanoseconds. The API uses that decimal form. Wick accepts `--details` and has
+no configured logging attributes to add.
+
+- PIPE mode retains the most recent 64 KiB or 4,096 transfer fragments per
+  service, whichever fills first. Storage is allocated on first output.
+  Eviction may leave a partial first line. The stock console transport retains
+  its original first 4 KiB budget, including live delivery. Use the
+  [streaming kernel](#streaming-and-terminals) for sustained logs.
+- Wick timestamps a line at host receipt of its first retained fragment.
+  Times are UTC with nine fractional digits. The interval includes the
+  start and excludes the end. Tail counts selected lines across both
+  streams before time filtering. A trailing unterminated line counts.
+  TTY output is a single raw stream.
+- Replay and registration happen in the same session-worker turn.
+  `--tail 0 -f` starts with the next write. A follow request on an exited
+  service returns its snapshot and EOF. Running restart keeps the history
+  and followers. Final exit closes followers, and removal frees history.
+- Up to four clients can follow each service, with 32 total across a pool.
+  Nonblocking sends disconnect a stalled follower when its socket fills.
+  Subscriber admission reclaims disconnected readers even on silent
+  services. Timed follows wake the event loop for expiry without waiting
+  for further guest output. Untimed follows need no timer.
+
+The `--serve-pull`, `--pair` and `--streams` probes use the stock Docker CLI
+to check replay, split lines, binary output, time filters and following.
+The streaming probe also tests eviction, TTY merging, follower capacity,
+cancelled clients and a 4 MiB producer with stalled readers.
 
 ### Running container lifecycle
 
@@ -261,8 +294,8 @@ zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true \
 
 Engine v1.52 ContainerAttach with `stdin=1` connects the upgraded socket
 to guest fd 0. A socket half-close sends EOF after the queued bytes.
-Stdout and stderr retain Docker multiplex headers. Only the first 4 KiB
-are retained for logs. A slow reader applies backpressure to that service.
+Stdout and stderr retain Docker multiplex headers. A slow attach reader
+applies backpressure to that service. Log followers have separate sockets.
 Stop and shutdown can discard a blocked packet. A clean exit with
 incomplete delivery reports 125.
 
@@ -278,7 +311,7 @@ interactive exec remain outside this path.
 Wick control v1 advertises UIO with `1 HELLO IO`. The host selects
 `1 PIPE` only when the reserved region is available to the pool.
 A streaming start appends a space and one mode digit to DET or PUB
-(1 output, 2 duplex, 3 terminal, 4 interactive terminal). PID 1 owns
+(1 output, 2 duplex, 3 terminal, 4 interactive terminal, 5 detached logs). PID 1 owns
 the first 128 KiB of the [UIO window](NOTES.md) until it sends
 `1 B <slot> <kind><length>`. O and E publish output, I requests input
 and P retries a blocked write. I and P carry zero length. The VM owner

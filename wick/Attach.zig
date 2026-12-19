@@ -108,11 +108,8 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
     if (self.pending.len != 0) return error.BadStreamFrame;
     const d = &server.detached;
     const data = transfer.packet[8..][0..frame.size];
-    // Keep the ordinary bounded logs even when all output is forwarded.
-    const end = @min(d.data.len, d.used + data.len);
-    @memcpy(d.data[d.used..end], data[0 .. end - d.used]);
-    if (frame.kind == 'O') d.stdout.setRangeValue(.{ .start = d.used, .end = end }, true);
-    d.used = end;
+    d.logs.append(frame.kind, data);
+    if (self.mode == .logs) return 1;
     if (self.truncated) return 1;
     if (!self.mode.terminal()) {
         if (frame.kind == 'O' and !d.attach_stdout) return 1;

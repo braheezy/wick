@@ -133,6 +133,8 @@ def run(vm, docker, env, stage, mode):
             raise RuntimeError("staging leaked across generations")
     print("verified 21 starts on one socket", flush=True)
     if live:
+        import logs_test
+        logs_test.run(cli, env, False)
         request("POST", "/wick/shutdown", 202)
         return
     cli("run", "-d", "--name", "svc", *service)
@@ -283,6 +285,8 @@ def pair(cli, request, docker, env, work):
         if child.wait(timeout=6) not in (125, 137):
             raise RuntimeError(("exec termination", child.returncode, child.communicate()))
 
+    import logs_test
+    logs_test.run(cli, env, False)
     source = work / "source"
     source.write_text("before")
     a = start("alpha", "--pids-limit=8", "--memory=32m", "-v", f"{work}:/src:ro")

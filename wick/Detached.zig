@@ -39,10 +39,8 @@ stop_fd: i32 = -1,
 remove_on_exit: bool = false,
 wait_fd: i32 = -1,
 grace: ?u8 = null,
-// Retain stream selection and binary data, including partial lines. At
-// most one Docker multiplex header per byte in the worst case.
-data: [protocol.log_limit]u8 = undefined,
-stdout: std.StaticBitSet(protocol.log_limit) = .empty,
+logs: @import("Logs.zig") = .{},
+// Console-only transports enforce a cumulative wire budget.
 used: usize = 0,
 
 pub fn setVolume(self: *Detached, volume: @import("mount.zig").Named) void {
@@ -135,15 +133,15 @@ pub fn exitStatus(self: *const Detached, data: []const u8, pooled: bool) !u8 {
     return code;
 }
 
-pub fn append(self: *Detached, kind: u8, hex: []const u8) !void {
+pub fn append(self: *Detached, kind: u8, hex: []const u8, buf: *[protocol.log_chunk]u8) ![]const u8 {
     if (kind != 'O' and kind != 'E') return error.BadGuestFrame;
     if (hex.len == 0 or hex.len > protocol.log_chunk * 2 or hex.len % 2 != 0)
         return error.BadGuestFrame;
-    const end = self.used + hex.len / 2;
-    if (end > self.data.len) return error.OutputLimit;
-    _ = try std.fmt.hexToBytes(self.data[self.used..end], hex);
-    if (kind == 'O') self.stdout.setRangeValue(.{ .start = self.used, .end = end }, true);
-    self.used = end;
+    if (self.used + hex.len / 2 > protocol.log_limit) return error.OutputLimit;
+    const bytes = try std.fmt.hexToBytes(buf, hex);
+    self.used += bytes.len;
+    self.logs.append(kind, bytes);
+    return bytes;
 }
 
 pub fn matches(self: *const Detached, path: []const u8) ?[]const u8 {
@@ -261,44 +259,6 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     try Server.respond(fd, "200 OK", writer.buffered());
 }
 
-fn logs(self: *const Detached, fd: i32, path: []const u8) !void {
-    var out = false;
-    var err = false;
-    var query = std.mem.tokenizeAny(u8, path, "?&");
-    _ = query.next();
-    while (query.next()) |arg| {
-        if (std.mem.eql(u8, arg, "stdout=1")) out = true else if (std.mem.eql(u8, arg, "stderr=1"))
-            err = true
-        else if (!std.mem.eql(u8, arg, "tail=all")) return error.UnsupportedLogOption;
-    }
-    if (!out and !err) return error.MissingStream;
-    if (self.tty) {
-        try Server.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n" ++
-            "Content-Type: application/vnd.docker.raw-stream\r\n\r\n");
-        return Server.send(fd, self.data[0..self.used]);
-    }
-    try Server.send(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\n" ++
-        "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
-    // One bounded send even when every byte changes streams.
-    var packet: [protocol.log_limit * 9]u8 = undefined;
-    var writer = std.Io.Writer.fixed(&packet);
-    var start: usize = 0;
-    while (start < self.used) {
-        const stdout = self.stdout.isSet(start);
-        var end = start + 1;
-        while (end < self.used and self.stdout.isSet(end) == stdout) end += 1;
-        if (if (stdout) out else err) {
-            var header: [8]u8 = @splat(0);
-            header[0] = if (stdout) 1 else 2;
-            std.mem.writeInt(u32, header[4..8], @intCast(end - start), .big);
-            try writer.writeAll(&header);
-            try writer.writeAll(self.data[start..end]);
-        }
-        start = end;
-    }
-    try Server.send(fd, writer.buffered());
-}
-
 pub fn blocksExec(self: *const Detached) bool {
     return self.paused or self.stop_fd >= 0 or self.control == Lifecycle.pause or self.control >= Lifecycle.restart;
 }
@@ -342,7 +302,7 @@ pub fn handle(
     if (get and std.mem.eql(u8, action, "/json")) {
         try self.inspect(server, fd, id);
     } else if (get and std.mem.eql(u8, action, "/logs")) {
-        try self.logs(fd, request.path);
+        try self.logs.request(server, fd, request.path);
     } else if (get and std.mem.eql(u8, action, "/stats")) {
         try self.stats.request(server, fd, request.path);
     } else if (post and std.mem.eql(u8, action, "/resize")) {
@@ -366,7 +326,7 @@ pub fn handle(
         }
         const restart = std.mem.eql(u8, action, "/restart");
         const thaw = std.mem.eql(u8, action, "/unpause");
-        if (self.paused != thaw or (restart and ((server.pool == null and server.online) or self.attach.mode != .none or
+        if (self.paused != thaw or (restart and ((server.pool == null and server.online) or self.attach.mode.attached() or
             server.execution.state == .running or self.stats.fd >= 0 or server.refresh != .idle or self.project)))
         {
             try Server.respond(fd, "409 Conflict", conflict);
@@ -412,18 +372,18 @@ test "detached names match a complete path component" {
 
 test "detached streams preserve binary bytes and reject malformed or excess output" {
     var service: Detached = .{};
-    try service.append('O', "000a");
-    try service.append('E', "ff");
-    try std.testing.expectEqualSlices(u8, &.{ 0, 10, 255 }, service.data[0..service.used]);
-    try std.testing.expect(service.stdout.isSet(1) and !service.stdout.isSet(2));
-    try std.testing.expectError(error.BadGuestFrame, service.append('O', "a"));
-    try std.testing.expectError(error.BadGuestFrame, service.append('X', "00"));
+    defer service.logs.clear();
+    var buf: [protocol.log_chunk]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 10 }, try service.append('O', "000a", &buf));
+    try std.testing.expectEqualSlices(u8, &.{255}, try service.append('E', "ff", &buf));
+    try std.testing.expectError(error.BadGuestFrame, service.append('O', "a", &buf));
+    try std.testing.expectError(error.BadGuestFrame, service.append('X', "00", &buf));
     const excess: [2 * (protocol.log_chunk + 1)]u8 = @splat('a');
-    try std.testing.expectError(error.BadGuestFrame, service.append('E', &excess));
+    try std.testing.expectError(error.BadGuestFrame, service.append('E', &excess, &buf));
     try std.testing.expectEqual(3, service.used);
     service.used = protocol.log_limit - 1;
-    try service.append('E', "aa");
-    try std.testing.expectError(error.OutputLimit, service.append('O', "ff"));
+    _ = try service.append('E', "aa", &buf);
+    try std.testing.expectError(error.OutputLimit, service.append('O', "ff", &buf));
 }
 
 test "stop requests have bounded decimal deadlines and kill uses Linux signal numbers" {

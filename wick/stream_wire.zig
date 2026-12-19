@@ -15,6 +15,10 @@ pub const Mode = enum(u8) {
     duplex = '2',
     tty = '3',
     interactive = '4',
+    logs = '5', // Detached output, no attach backpressure or stdin.
+    pub fn attached(self: Mode) bool {
+        return self != .none and self != .logs;
+    }
     pub fn input(self: Mode) bool {
         return self == .duplex or self == .interactive;
     }

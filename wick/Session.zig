@@ -163,7 +163,10 @@ fn waitDetached(self: *Session) !void {
                 fds[1].fd = -1;
                 fds[3].fd = -1;
             }
-            if (std.c.poll(&fds, fds.len, -1) < 0) return error.PollFailed;
+            const delay = server.detached.logs.timeout();
+            const n = std.c.poll(&fds, fds.len, delay);
+            if (n < 0) return error.PollFailed;
+            if (n == 0) continue;
             if (fds[2].revents != 0) return error.Cancelled;
             if (fds[0].revents != 0) return self.consumeNotify();
             if (fds[3].revents != 0) {

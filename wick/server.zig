@@ -143,6 +143,7 @@ pub fn deinit(self: *Server) void {
         if (self.image_store) |store| self.prepared.clear(store.io, dir);
     }
     self.detached.attach.clear();
+    self.detached.logs.clear();
     close(self.attached);
     close(self.waiting);
     close(self.detached.stop_fd);
@@ -374,6 +375,7 @@ fn awaitingInspect(self: *Server) bool {
 
 fn retains(self: *const Server, fd: i32) bool {
     if (self.preparation) |job| if (job.fd == fd) return true;
+    if (self.detached.logs.retains(fd)) return true;
     return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or self.detached.control_fd == fd or
         self.detached.stats.fd == fd or self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
 }
@@ -745,6 +747,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             self.primary().volume_store.slot_index = self.index;
         } else try self.created(fd);
         self.execution = .{};
+        self.detached.logs.clear();
         self.detached = detached;
         self.detached.limits = limits;
         if (named) |v| self.detached.setVolume(v);
@@ -864,6 +867,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     (if (input) .interactive else .tty)
                 else if (input) .duplex else .output;
             }
+            if (self.primary().streams and self.detached.attach.mode == .none)
+                self.detached.attach.mode = .logs;
             self.start_pending = self.pool != null;
             self.detached.enabled = supervised;
             self.state = .running;
@@ -872,6 +877,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
             self.state == .exited)
         {
+            self.detached.logs.clear();
             self.state = .empty;
             return respond(fd, "204 No Content", "");
         }
@@ -1085,12 +1091,9 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             },
             'O', 'E' => {
                 if (self.detached.enabled) {
-                    const start = self.detached.used;
-                    try self.detached.append(line[2], data);
-                    if (self.attached >= 0) {
-                        const payload = self.detached.data[start..self.detached.used];
-                        self.detached.forward(self, line[2], payload);
-                    }
+                    var buf: [protocol.log_chunk]u8 = undefined;
+                    const payload = try self.detached.append(line[2], data, &buf);
+                    if (self.attached >= 0) self.detached.forward(self, line[2], payload);
                     if (self.workspace) |ws| ws.trace("output");
                     output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                     return 6;
@@ -1103,7 +1106,10 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         }
         try self.finish(self.exit_code);
         if (self.replay) try self.verify();
-        if (self.automatic or self.detached.remove_on_exit) self.state = .empty;
+        if (self.automatic or self.detached.remove_on_exit) {
+            self.detached.logs.clear();
+            self.state = .empty;
+        }
         if (self.pool != null) {
             output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
             return 6;
@@ -1435,6 +1441,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.detached.attach.clear();
     self.detached.completeControl(false);
     self.detached.paused = false;
+    self.detached.logs.finish();
     self.detached.stats.cancel();
     self.refresh = .idle;
     self.refresh_failures = 0;
@@ -1746,7 +1753,8 @@ test "pooled attach disconnect keeps the log, exit status and slot ACKs" {
         if (i == 0) try t.expect(server.attached >= 0);
         if (i == 1) try t.expectEqual(-1, server.attached);
     }
-    try t.expectEqualStrings("\x00A", server.detached.data[0..server.detached.used]);
+    try t.expectEqual(2, server.detached.used);
+    try t.expect(server.detached.logs.history == null);
     try t.expectEqual(7, server.exit_code);
     try t.expect(server.state == .empty);
 }
