@@ -11,14 +11,21 @@ const Timestamp = std.Io.Timestamp;
 const max_flows = 64;
 const Buffer = [16 * 1024]u8;
 const Storage = [max_flows][2]Buffer;
-pub const descriptors = 2 + 2 * max_flows;
+const publish = @import("publish.zig");
+const link = @import("link.zig");
+// One additional listener for private VIP traffic.
+const capacity = publish.per_pool + 1;
+pub const descriptors = capacity + 2 * max_flows;
+const Route = struct { fd: i32, target: u16, slot: ?u16 };
 const Mask = std.StaticBitSet(max_flows);
 const flags = linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
 
-listeners: [2]i32,
-port: u16,
+routes: [capacity]Route = undefined,
+count: usize = 0,
+port: u16 = 0,
+vip_host: u16 = 0,
 name: [63]u8 = undefined,
-name_len: usize,
+name_len: usize = 0,
 members: std.StaticBitSet(dns.addresses.len) = .empty,
 cursor: usize = 0,
 active: Mask = .empty,
@@ -50,22 +57,42 @@ fn listen(ip: [4]u8, port: u16) !i32 {
     return fd;
 }
 
-pub fn create(name: []const u8, port: u16, published: bool) !*Balancer {
-    std.debug.assert(dns.valid(name) and port != 0);
+pub fn create() !*Balancer {
     const self = try std.heap.page_allocator.create(Balancer);
     errdefer std.heap.page_allocator.destroy(self);
-    const buffers = try std.heap.page_allocator.create(Storage);
-    errdefer std.heap.page_allocator.destroy(buffers);
-    const internal = try listen(dns.vip, port);
-    errdefer close(internal);
-    const external = if (published) blk: {
-        const ip = @import("link.zig").guest;
-        try net.configureLink("eth0", ip);
-        break :blk try listen(ip, port);
-    } else -1;
-    self.* = .{ .buffers = buffers, .listeners = .{ internal, external }, .port = port, .name_len = name.len };
-    @memcpy(self.name[0..name.len], name);
+    self.* = .{ .buffers = try std.heap.page_allocator.create(Storage) };
     return self;
+}
+
+fn add(self: *Balancer, ip: [4]u8, port: u16, target: u16, slot: ?u16) !void {
+    if (self.count == capacity) return error.TooManyPorts;
+    self.routes[self.count] = .{ .fd = try listen(ip, port), .target = target, .slot = slot };
+    self.count += 1;
+}
+
+// Direct routes map a unique published port to a slot and target. Only
+// the two VIP listeners participate in replica selection.
+pub fn attach(self: *Balancer, index: u16, name: []const u8, port: u16, bindings: publish.Set) !void {
+    const start = self.count;
+    errdefer {
+        for (self.routes[start..self.count]) |route| close(route.fd);
+        self.count = start;
+    }
+    if (port == 0) {
+        for (bindings.slice()) |b| try self.add(link.guest, b.host, b.guest, index);
+        return;
+    }
+    const host = if (bindings.len == 0) 0 else bindings.entries[0].host;
+    if (self.port == 0) {
+        try self.add(dns.vip, port, port, null);
+        if (host != 0) try self.add(link.guest, host, port, null);
+        self.port = port;
+        self.vip_host = host;
+        self.name_len = name.len;
+        @memcpy(self.name[0..name.len], name);
+    } else if (self.port != port or self.vip_host != host or !std.mem.eql(u8, self.label(), name))
+        return error.EndpointConflict;
+    self.members.set(index);
 }
 
 pub fn label(self: *const Balancer) []const u8 {
@@ -73,7 +100,7 @@ pub fn label(self: *const Balancer) []const u8 {
 }
 
 pub fn destroy(self: *Balancer) void {
-    for (self.listeners) |fd| close(fd);
+    for (self.routes[0..self.count]) |route| close(route.fd);
     var iter = self.active.iterator(.{});
     while (iter.next()) |i| self.release(i);
     std.heap.page_allocator.destroy(self.buffers);
@@ -94,6 +121,21 @@ pub fn busy(self: *const Balancer, slot: usize) bool {
 // Retire both sockets before the IP can be handed to another generation.
 pub fn remove(self: *Balancer, slot: usize) void {
     self.members.unset(slot);
+    if (self.members.count() == 0) {
+        self.name_len = 0;
+        self.port = 0;
+    }
+    var kept: usize = 0;
+    for (self.routes[0..self.count]) |route| {
+        const retire = if (route.slot) |index| index == slot else self.port == 0;
+        if (retire) {
+            close(route.fd);
+        } else {
+            self.routes[kept] = route;
+            kept += 1;
+        }
+    }
+    self.count = kept;
     var iter = self.active.iterator(.{});
     while (iter.next()) |i| {
         if (self.flows[i].slot == slot) self.release(i);
@@ -152,9 +194,14 @@ const Flow = struct {
     fds: [2]i32,
     pipes: [2]Pipe = @splat(.{}),
     connecting: bool,
+    vip: bool,
     last: Timestamp,
 
     fn remaining(self: *const Flow, now: Timestamp) i32 {
+        // Direct database and debugger connections can idle indefinitely.
+        // Keep the bound on connects, VIP flows and half-closed peers.
+        if (!self.connecting and !self.vip and !self.pipes[0].eof and !self.pipes[1].eof)
+            return -1;
         const limit: i64 = if (self.connecting) 3000 else 120000;
         return @intCast(@max(0, limit - self.last.durationTo(now).toMilliseconds()));
     }
@@ -193,36 +240,34 @@ const Flow = struct {
     }
 };
 
-fn accept(self: *Balancer, listener: i32, ready: []const u16, now: Timestamp) !void {
-    const raw = linux.accept4(listener, null, null, flags);
+fn accept(self: *Balancer, route: Route, backend_slot: ?u16, now: Timestamp) !void {
+    const raw = linux.accept4(route.fd, null, null, flags);
     if (raw > std.math.maxInt(i32)) return;
     const client: i32 = @intCast(raw);
     errdefer close(client);
-    if (ready.len == 0) return error.NoBackend;
+    const slot = backend_slot orelse return error.NoBackend;
     var unused = self.active.iterator(.{ .kind = .unset });
     const index = unused.next() orelse return error.Full;
-    const selected = self.cursor % ready.len;
-    self.cursor = (selected + 1) % ready.len;
-    const slot = ready[selected];
     const backend = try socket();
     errdefer close(backend);
-    const addr = net.address(dns.addresses[slot], self.port);
+    const addr = net.address(dns.addresses[slot], route.target);
     const result = linux.connect(backend, &addr, @sizeOf(@TypeOf(addr)));
     if (result != 0 and linux.errno(result) != .INPROGRESS) return error.Connect;
     self.flows[index] = .{
         .slot = slot,
         .fds = .{ client, backend },
         .connecting = result != 0,
+        .vip = route.slot == null,
         .last = now,
     };
     self.active.set(index);
 }
 
 pub fn prepare(self: *const Balancer, polls: []linux.pollfd, now: Timestamp, delay: *i32) usize {
-    for (self.listeners, polls[0..2]) |fd, *p| {
-        p.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
+    for (self.routes[0..self.count], polls[0..self.count]) |route, *p| {
+        p.* = .{ .fd = route.fd, .events = linux.POLL.IN, .revents = 0 };
     }
-    var n: usize = 2;
+    var n = self.count;
     var iter = self.active.iterator(.{});
     while (iter.next()) |i| {
         const flow = &self.flows[i];
@@ -236,7 +281,7 @@ pub fn prepare(self: *const Balancer, polls: []linux.pollfd, now: Timestamp, del
 // Resolve old watches before accepting new sockets. One accept per listener
 // and one bounded transfer per direction leave time for lifecycle commands.
 pub fn step(self: *Balancer, polls: []const linux.pollfd, now: Timestamp, pool: anytype) void {
-    var n: usize = 2;
+    var n = self.count;
     var iter = self.active.iterator(.{});
     while (iter.next()) |i| {
         const keep = self.flows[i].step(&self.buffers[i], polls[n..][0..2], now) catch false;
@@ -244,7 +289,14 @@ pub fn step(self: *Balancer, polls: []const linux.pollfd, now: Timestamp, pool: 
         n += 2;
     }
     std.debug.assert(n == polls.len);
-    if (polls[0].revents == 0 and polls[1].revents == 0) return;
+    for (self.routes[0..self.count], polls[0..self.count]) |route, p| {
+        if (p.revents & linux.POLL.IN == 0) continue;
+        const slot = if (route.slot) |index| index else self.select(pool);
+        self.accept(route, slot, now) catch continue;
+    }
+}
+
+fn select(self: *Balancer, pool: anytype) ?u16 {
     var ready: [dns.addresses.len]u16 = undefined;
     var count: usize = 0;
     var members = self.members.iterator(.{});
@@ -253,7 +305,8 @@ pub fn step(self: *Balancer, polls: []const linux.pollfd, now: Timestamp, pool: 
         ready[count] = @intCast(slot);
         count += 1;
     }
-    for (polls[0..2]) |p| {
-        if (p.revents & linux.POLL.IN != 0) self.accept(p.fd, ready[0..count], now) catch continue;
-    }
+    if (count == 0) return null;
+    const selected = self.cursor % count;
+    self.cursor = (selected + 1) % count;
+    return ready[selected];
 }

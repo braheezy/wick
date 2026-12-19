@@ -65,6 +65,48 @@ services:
 Both argv forms preserve `$$` for config and send a single dollar to the
 container. The shell in the example expands the variable inside the guest.
 
+## Local TCP ports
+
+Use short TCP syntax. Wick maps an omitted host address to `127.0.0.1`
+at launch. The normalized config preserves the omitted field for Compose
+comparison. A host port must be unique across the pool. A container port
+may be reused by other services or reached through multiple host ports.
+
+```yaml
+services:
+  web:
+    image: nginx:alpine
+    ports: ["8080:80", "127.0.0.1:8081:80/tcp"]
+  proxy:
+    image: nginx:alpine
+    ports: ["8082:80"]
+```
+
+With `-Dwick-nat=true` the [pool relay](NETWORK.md#publish-local-services)
+supports eight mappings per service and 32 across the pool. VIP services
+still have one target. Wick rejects wildcard addresses, UDP and dynamic
+port allocation. `wick compose ps`, `docker ps`, `docker port` and inspect
+report active bindings. Rebuild the Wick client and engine together.
+
+Planning detects duplicate assignments and accounts for retained services
+outside the file. Before applying a plan, `up` probes new loopback ports on
+the Mac. A different process can acquire a port between preflight and start.
+The engine rolls back any listeners it added for the failed start. A
+previous container already removed for replacement cannot be restored.
+
+Run the BusyBox regression with libslirp, Docker Hub access and the pinned
+kernel. It publishes five ports across three services, holds a request
+through a sibling restart and replacement, and tests rollback and reuse.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/stage"
+zig build wick-client -Doptimize=ReleaseSafe
+zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true -Dwick-nat=true \
+  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  zig-out/kernel-stream/Image --compose-ports zig-out/bin/wick
+```
+
 ## Replicas and DNS
 
 Use service `scale` or `deploy.replicas` to set the desired count. If both
@@ -659,12 +701,9 @@ Short dependencies imply startup order only.
 
 The [pool](DETACHED.md#configurable-service-pool) supports 1 to 1000 slots,
 up to 128 distinct image bases,
-one private network, one explicit 127.0.0.1 TCP
-publication, one export and one mount per service. A different project cannot
+one private network, [local TCP ports](#local-tcp-ports), one export and one mount per service. A different project cannot
 join an occupied private network. Service names must be DNS labels, container
-names at most 64 bytes and resolved volume names at most 24 bytes. Use an
-explicit `127.0.0.1:HOST:TARGET` mapping. Wick refuses an unspecified host
-address at runtime. Only the selected local tag is compared. Remote tag
+names at most 64 bytes and resolved volume names at most 24 bytes. Only the selected local tag is compared. Remote tag
 updates require a separate pull. Pool transfers run on a separate worker. Concurrent image
 mutations can return 409. Managed container identity is session-local. Image and volume
 stores persist when the same paths are reused.

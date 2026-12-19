@@ -5,7 +5,8 @@ const Nat = @This();
 const std = @import("std");
 const c = @import("c");
 const link = @import("link.zig");
-const Binding = @import("publish.zig").Binding;
+const publish = @import("publish.zig");
+const Change = enum(u32) { idle, insert, remove, rejected, failed };
 const Atomic = std.atomic.Value;
 const Queue = struct {
     const Frame = struct { id: u64, len: usize, bytes: [1514]u8 };
@@ -41,6 +42,11 @@ wake: *const fn (*anyopaque) void,
 pair: [2]i32 = undefined,
 thread: ?std.Thread = null,
 pending: ?*c.Slirp = null,
+// The serial session worker owns users and submits one change at a time.
+// Only the stack thread touches libslirp between activation and join.
+users: usize = 0,
+change: Atomic(Change) = .init(.idle),
+requested: publish.Set = .{},
 listener: i32 = -1,
 binding_builder: bool = false,
 // The network thread owns the list. A closed peer may remain registered
@@ -98,8 +104,60 @@ fn ip(bytes: [4]u8) c.struct_in_addr {
     return .{ .s_addr = @bitCast(bytes) };
 }
 
-pub fn start(self: *Nat, binding: ?Binding) !void {
-    return self.startStack(binding, null);
+pub fn acquire(self: *Nat, bindings: publish.Set, pool: bool) !void {
+    if (self.users == 0) {
+        try self.startStack(bindings, pool, null);
+    } else {
+        std.debug.assert(pool and bindings.len > 0);
+        try self.update(bindings, .insert);
+    }
+    self.users += 1;
+}
+
+pub fn release(self: *Nat, bindings: publish.Set) void {
+    std.debug.assert(self.users > 0);
+    self.users -= 1;
+    if (self.users == 0) return self.stop();
+    self.update(bindings, .remove) catch {
+        self.failed.store(true, .release);
+        self.wake(self.context);
+    };
+}
+
+fn update(self: *Nat, bindings: publish.Set, op: Change) !void {
+    self.requested = bindings;
+    if (self.change.cmpxchgStrong(.idle, op, .release, .monotonic) != null)
+        return error.NetworkWorkerFailed;
+    self.notify();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    while (self.change.load(.acquire) == op)
+        io.futexWaitUncancelable(Change, &self.change.raw, op);
+    if (self.change.cmpxchgStrong(.rejected, .idle, .acq_rel, .acquire) == null)
+        return error.PortUnavailable;
+    if (self.change.load(.acquire) != .idle) return error.NetworkWorkerFailed;
+}
+
+fn complete(self: *Nat, state: Change) void {
+    self.change.store(state, .release);
+    std.Io.Threaded.global_single_threaded.io().futexWake(Change, &self.change.raw, 1);
+}
+
+// libslirp 4.9.8 libslirp.h slirp_{add,remove}_hostfwd. Pool listeners
+// use the host port as a unique guest relay key even for equal targets.
+fn changeForwards(stack: *c.Slirp, bindings: publish.Set, pool: bool, op: Change) Change {
+    for (bindings.slice(), 0..) |b, i| {
+        if (op == .remove) {
+            if (c.slirp_remove_hostfwd(stack, 0, ip(link.local), b.host) != 0) return .failed;
+            continue;
+        }
+        const target = if (pool) b.host else b.guest;
+        if (c.slirp_add_hostfwd(stack, 0, ip(link.local), b.host, ip(link.guest), target) == 0) continue;
+        for (bindings.slice()[0..i]) |previous| {
+            if (c.slirp_remove_hostfwd(stack, 0, ip(link.local), previous.host) != 0) return .failed;
+        }
+        return .rejected;
+    }
+    return .idle;
 }
 
 // libslirp 4.9.8 libslirp.h slirp_add_hostxfwd, macOS SDK sys/un.h.
@@ -107,7 +165,7 @@ pub fn start(self: *Nat, binding: ?Binding) !void {
 pub fn prepareBuilder(self: *Nat, path: []const u8) !void {
     self.binding_builder = true;
     defer self.binding_builder = false;
-    try self.startStack(null, path);
+    try self.startStack(.{}, false, path);
     if (self.listener < 0) return error.MissingListener;
 }
 
@@ -117,7 +175,7 @@ pub fn activateBuilder(self: *Nat) !void {
     self.pending = null;
 }
 
-fn startStack(self: *Nat, binding: ?Binding, path: ?[]const u8) !void {
+fn startStack(self: *Nat, bindings: publish.Set, pool: bool, path: ?[]const u8) !void {
     std.debug.assert(self.thread == null);
     // Both slots reuse the same rings. Never reuse a frame generation.
     const id = try std.math.add(u64, self.generation, 1);
@@ -136,10 +194,7 @@ fn startStack(self: *Nat, binding: ?Binding, path: ?[]const u8) !void {
     };
     const stack = c.slirp_new(&config, &callbacks, self) orelse return error.NatFailed;
     errdefer c.slirp_cleanup(stack);
-    if (binding) |b| {
-        if (c.slirp_add_hostfwd(stack, 0, ip(link.local), b.host, ip(link.guest), b.guest) != 0)
-            return error.PortUnavailable;
-    }
+    if (changeForwards(stack, bindings, pool, .insert) != .idle) return error.PortUnavailable;
     if (path) |name| {
         var host = std.mem.zeroes(c.struct_sockaddr_un);
         if (name.len == 0 or name.len >= host.sun_path.len) return error.InvalidSocketPath;
@@ -371,12 +426,19 @@ fn run(self: *Nat, stack: *c.Slirp, id: u64) void {
                 if (frame.id == id) c.slirp_input(stack, &frame.bytes, @intCast(frame.len));
             }
         }
+        const op = self.change.load(.acquire);
+        if (op == .insert or op == .remove) {
+            const result = changeForwards(stack, self.requested, true, op);
+            if (result == .failed) break;
+            self.complete(result);
+        }
         if (self.listener >= 0 and self.sample.swap(false, .acquire)) self.sampleClients();
         if (self.signal) {
             self.signal = false;
             self.wake(self.context);
         }
     } else return;
+    self.complete(.failed);
     self.failed.store(true, .release);
     self.wake(self.context);
 }

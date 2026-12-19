@@ -61,13 +61,20 @@ pub fn run(
     } else try query.writeAll(wire.route);
     var snapshot = try engine.read(arena, query.buffered());
     if (options.command == .ps) {
-        try out.writeAll("NAME\tSERVICE\tSTATE\n");
+        try out.writeAll("NAME\tSERVICE\tSTATE\tPORTS\n");
         for (snapshot.containers) |record| {
             const owner = record.owner orelse continue;
             if (!std.mem.eql(u8, owner.project, project.get("name").?.string)) continue;
-            try out.print("{s}\t{s}\t{s}\n", .{
+            try out.print("{s}\t{s}\t{s}\t", .{
                 record.name, owner.service, @tagName(record.state),
             });
+            if (record.state == .running) {
+                for (record.bindings, 0..) |b, i| {
+                    if (i != 0) try out.writeAll(", ");
+                    try out.print("127.0.0.1:{d}->{d}/tcp", .{ b.host, b.guest });
+                }
+            }
+            try out.writeByte('\n');
         }
         return;
     }
@@ -127,7 +134,42 @@ pub fn run(
             errdefer std.debug.print("services.{s}.secrets: ", .{step.service});
             try resolveSecrets(arena, &step.request.?, options.environ);
         }
+        if (options.command == .up) try checkPorts(snapshot, steps);
         try apply(steps, &engine, limit);
+    }
+}
+
+// The client and engine share a Mac. Probe new loopback addresses before
+// teardown. The engine still owns the authoritative bind and rollback if
+// another process races this check. macOS sys/socket.h and netinet/in.h.
+fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step) !void {
+    const c = @import("c");
+    var owned = std.StaticBitSet(65536).empty;
+    for (snapshot.containers) |container| {
+        if (container.state != .running) continue;
+        for (container.bindings) |b| owned.set(b.host);
+    }
+    for (steps) |step| {
+        if (step.action != .create) continue;
+        for (step.request.?.bindings) |b| {
+            if (owned.isSet(b.host)) continue;
+            const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+            if (fd < 0) return error.PortProbe;
+            defer if (c.close(fd) != 0) std.process.exit(125);
+            var addr = std.mem.zeroes(c.struct_sockaddr_in);
+            addr.sin_family = c.AF_INET;
+            addr.sin_len = @sizeOf(@TypeOf(addr));
+            addr.sin_addr.s_addr = @bitCast(@import("../link.zig").local);
+            addr.sin_port = std.mem.nativeToBig(u16, b.host);
+            const one: c_int = 1;
+            if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int)) != 0)
+                return error.PortProbe;
+            if (c.bind(fd, @ptrCast(&addr), addr.sin_len) != 0) {
+                std.debug.print("services.{s}.ports 127.0.0.1:{d} ", .{ step.service, b.host });
+                return error.PortUnavailable;
+            }
+            owned.set(b.host);
+        }
     }
 }
 

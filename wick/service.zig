@@ -79,13 +79,12 @@ const Live = struct {
             return;
         }
         if (count > live.name.len or live.name_len != 0 or !@import("discovery.zig").valid(live.name[0..count])) return error.BadSetup;
-        const direct = live.published and live.service.saved.vip_port == 0;
-        pool.attach(live, live.name[0..count], direct) catch |err| {
+        pool.attach(live, live.name[0..count]) catch |err| {
             std.debug.print("bridge {s}\n", .{@errorName(err)});
             _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
             return;
         };
-        if (linux.sendto(live.ready, if (direct) "P" else "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
+        if (linux.sendto(live.ready, "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
     }
 
     const Source = union(enum) {
@@ -482,7 +481,7 @@ fn command(self: *Service, buf: []const u8) !void {
 fn hasFlows(self: *const Service) bool {
     const pool = self.pool orelse return false;
     const relay = pool.relay orelse return false;
-    return relay.busy(self.slot_index);
+    return relay.members.isSet(self.slot_index) and relay.busy(self.slot_index);
 }
 
 fn stop(self: *Service, seconds: u8) !void {
@@ -610,6 +609,7 @@ const Pool = struct {
     bridge: @import("bridge.zig") = .{},
     relay: ?*Balancer = null,
     vip_configured: bool = false,
+    uplink_configured: bool = false,
     fd: i32,
     slots: []?Live,
     pages: ?*@import("ring.zig").Region = null,
@@ -625,21 +625,29 @@ const Pool = struct {
     active: std.StaticBitSet(limits.max) = .empty,
     received_work: bool = false,
 
-    fn attach(self: *Pool, live: *Live, name: []const u8, direct: bool) !void {
+    fn attach(self: *Pool, live: *Live, name: []const u8) !void {
         const service = &live.service;
-        try self.bridge.attach(service.pid, service.slot_index, direct);
+        try self.bridge.attach(service.pid, service.slot_index);
         const port = service.saved.vip_port;
-        if (port == 0) return;
-        if (!self.vip_configured) {
-            const net = @import("network.zig");
+        const bindings = service.saved.bindings;
+        if (live.published != (bindings.len != 0)) return error.InvalidPublication;
+        if (port == 0 and !live.published) return;
+        const net = @import("network.zig");
+        if (port != 0 and !self.vip_configured) {
             try net.configureSubnet("wick0:vip", @import("discovery.zig").vip, @splat(255));
             self.vip_configured = true;
         }
-        if (self.relay == null) self.relay = try Balancer.create(name, port, live.published);
+        if (live.published and !self.uplink_configured) {
+            try net.configureLink("eth0", @import("link.zig").guest);
+            self.uplink_configured = true;
+        }
+        if (self.relay == null) self.relay = try Balancer.create();
         const relay = self.relay.?;
-        if (relay.port != port or !std.mem.eql(u8, relay.label(), name) or
-            live.published != (relay.listeners[1] >= 0)) return error.EndpointConflict;
-        relay.members.set(service.slot_index);
+        errdefer if (relay.count == 0) {
+            relay.destroy();
+            self.relay = null;
+        };
+        try relay.attach(service.slot_index, name, port, bindings);
     }
 
     pub fn routable(self: *Pool, index: usize) bool {
@@ -653,9 +661,8 @@ const Pool = struct {
 
     fn retireBackend(self: *Pool, index: usize) void {
         const relay = self.relay orelse return;
-        if (!relay.members.isSet(index)) return;
         relay.remove(index);
-        if (relay.members.count() == 0) {
+        if (relay.count == 0) {
             relay.destroy();
             self.relay = null;
         }

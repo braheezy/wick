@@ -58,11 +58,13 @@ pub const Container = struct {
     digest: ?Str,
     private: bool,
     published: bool,
+    bindings: []const @import("../publish.zig").Binding = &.{},
     vip: bool = false,
     bound: bool,
 };
 
 pub const Snapshot = struct {
+    multiple_ports: bool = false,
     service_vip: bool = false,
     runtime_secrets: bool = false,
     parallelism: u8 = 1,

@@ -9,6 +9,15 @@ import sys
 import tempfile
 
 CASES = {
+    "multiple-ports": """name: demo
+services:
+  web:
+    image: busybox
+    ports: ["18000:8080", "127.0.0.1:18001:8081/tcp", "18002:8080"]
+  api:
+    image: busybox
+    ports: ["18003:8080"]
+""",
     "vip": """name: demo
 services:
   api:

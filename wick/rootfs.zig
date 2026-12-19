@@ -502,6 +502,7 @@ fn restoreRoot(fd: i32, read_only: bool) !void {
 // copies its bounded record before execve closes the readiness channel.
 // Only the supervisor and trusted fork children retain the mapping.
 pub const LaunchRecord = struct {
+    bindings: @import("publish.zig").Set,
     vip_port: u16,
     timing: ?@import("health.zig").Timing,
     root_fd: i32,
@@ -541,6 +542,8 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     if (saved) |slot| {
         @memcpy(slot.bytes[0..data.len], data);
         slot.len = data.len;
+        slot.bindings = .{};
+        for (settings.bindings) |binding| try slot.bindings.append(binding);
         slot.vip_port = settings.vip_port;
     }
     if (settings.layers > 32) return error.TooManyLayers;

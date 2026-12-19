@@ -100,14 +100,23 @@ def exercise(args, root):
         call("docker", "pause", two)
         assert get() == get() == one
         call("docker", "unpause", two)
-        with ExitStack() as connections:
-            held = [connections.enter_context(connect()) for _ in range(64)]
-            time.sleep(.2)
-            refused()
-            for sock in held:
-                assert finish(sock).decode().strip() in (one, two)
         for backend in (one, two):
             call("docker", "exec", backend, "dd", "if=/dev/zero", "of=/tmp/www/big", "bs=1M", "count=4")
+        with ExitStack() as connections:
+            # Wait for response headers on every flow. A Mac connect can
+            # complete before libslirp delivers its SYN to the guest.
+            held = []
+            for _ in range(64):
+                sock = connections.enter_context(connect("/big"))
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 16384)
+                sock.sendall(b"\r\n")
+                response = connections.enter_context(http.client.HTTPResponse(sock))
+                response.begin()
+                assert response.status == 200
+                held.append(response)
+            refused()
+            for response in held:
+                assert response.read(1024) == bytes(1024)
         with connect("/big") as slow:
             slow.sendall(b"\r\n")
             time.sleep(.15)

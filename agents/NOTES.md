@@ -954,7 +954,11 @@ Performance optimizations must not weaken isolation or correctness.
 
 Wisp provides virtualization primitives. Wick provides container semantics.
 
-Wick will eventually implement:
+Wick targets local development and testing on macOS. Prioritize running
+existing Compose projects, fast edit cycles and interactive debugging.
+Production deployment orchestration is outside the product scope.
+
+Wick owns:
 
 - Docker Engine API compatibility.
 - OCI image and registry management.

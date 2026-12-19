@@ -28,41 +28,29 @@ Registry and CLI results below describe earlier probes.
 
 ## Core Compose compatibility first
 
-Prioritize common service options and lifecycle behavior before implementing
-the deploy specification. [Native Compose](COMPOSE.md) now accepts scalar and
-list commands and entrypoints. [Lifecycle support](COMPOSE.md#job-dependencies-and-shutdown)
-covers startup and completion dependencies, graceful stop and in-place restart.
-[Environment files and interpolation](COMPOSE.md#environment-files-and-interpolation)
-now cover project inputs, service variables and build arguments.
-[Health checks](COMPOSE.md#health-checks) cover image and service probes,
-`service_healthy` dependencies, inspect and live health events.
-[Replica identity and DNS](COMPOSE.md#replicas-and-dns) now support scaling.
-[TCP service VIPs](COMPOSE.md#tcp-service-vip) now route by readiness.
-Next work on engine supervision and capacity. Verify config against Docker Compose and
-execution on a disposable pool for each slice.
+Optimize for a developer opening a repository on an Apple Silicon Mac,
+starting the stack, editing code, running tests and inspecting failures.
+Keep production orchestration outside Wick's roadmap. Maintain existing
+[replica and DNS](COMPOSE.md#replicas-and-dns) and [TCP VIP](COMPOSE.md#tcp-service-vip)
+behavior as regression coverage. Stop expanding the Deploy Specification.
 
-## Single-node Compose deployments
+[Native Compose](COMPOSE.md) already handles commands, entrypoints,
+[environment files and interpolation](COMPOSE.md#environment-files-and-interpolation),
+[health checks](COMPOSE.md#health-checks), [job dependencies and shutdown](COMPOSE.md#job-dependencies-and-shutdown),
+builds and secrets. Prioritize the remaining limits that prevent everyday
+projects from running unchanged.
 
-Use the pinned [Compose Deploy Specification](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/deploy.md)
-and service settings. Keep scheduling and networking policy in Wick.
-The target is a normal `wick compose up -d --build` that can update a
-stateless web service without interrupting requests on a healthy host.
-Placement, global services, cluster scheduling and host failover stay out of scope.
-
-| Order | Milestone | Acceptance criteria |
+| Order | Local workflow | Acceptance criteria |
 | --- | --- | --- |
-| 1 | Replica identity and DNS | [Implemented](COMPOSE.md#replicas-and-dns). Verified stable IDs, gap repair, one prepared base, failure rollback and rotating DNS. A separate two-vCPU, 8 GiB VM ran 130 Alpine sleepers with networking disabled and scaled down to two. |
-| 2 | Health and graceful stop | [Implemented](COMPOSE.md#health-checks). Verified startup blocks on a failed third replica. Verified health transitions and shutdown with traffic in flight. |
-| 3 | Service load balancer | [Implemented for one TCP VIP](COMPOSE.md#tcp-service-vip). Verified published and private routing, port conflicts, health and pause transitions, 64 concurrent flows, half-close, a slow 4 MiB download, graceful and timed drain, forced backend loss and listener reuse. |
-| 4 | Supervision and capacity | An engine-owned controller tracks desired count and revision across CLI disconnects, serializes competing mutations and reconciles interrupted work. Honor `restart_policy` condition, delay, attempt limit and window plus `resources` reservations and limits. Prevent restart storms. Preflight spare slots, CPU, memory, ports and exclusive mounts before disruption. |
-| 5 | Rolling replacement | Support `update_config` order, parallelism, delay, monitor, failure threshold and pause, continue or rollback. Prepare each image once. For start-first, launch a temporary extra generation, wait for readiness, admit traffic, drain old flows, then stop. Test one and three replicas under continuous traffic. Reject insufficient overlap capacity without stopping the old version. Test stop-first separately. |
-| 6 | Rollback and recovery | Pin prior image digests against pruning, retain bounded config history and secret references, and define behavior when credentials expire. Apply `rollback_config` order, parallelism, delay, monitor, failure threshold and pause or continue. Test partial updates, failing rollbacks, client loss and engine restarts. Release pins when history expires. |
+| 1 | Publish multiple ports | [Implemented](COMPOSE.md#local-tcp-ports). Verified five TCP mappings on three BusyBox services, host conflicts, listener rollback, independent restart, replacement and teardown. |
+| 2 | Mount source and dependencies together | Combine a project bind, a nested dependency volume and a config file. Support long mount syntax and per-mount read-only settings. Verify live edits, path authorization, volume persistence and cleanup after partial failure. |
+| 3 | Select local services | Support profiles, explicit service targets and dependency selection including `--no-deps`. Skip inactive builds, pulls and secret reads. Preserve unrelated containers. |
+| 4 | Inspect and run commands | Cover `compose ps`, `logs -f`, `exec` and one-off `run --rm` for development and test commands. Verify output, exit status, interruption and cleanup. |
+| 5 | Load project overrides | Support multiple `-f` files and conventional local overrides. Check merge precedence, interpolation per file, relative paths and stable plans after equivalent edits. |
 
-Measure failed requests, dropped connections, rollout and recovery times,
-warm startup p50/p95, peak memory, idle CPU and throughput against equivalent
-direct and proxy-backed workloads. Exercise concurrent old/new application
-versions with compatible data migrations. DNS rotation alone provides no
-readiness, draining or availability guarantee.
+Compare normalized configuration with Docker Compose and exercise each
+workflow on a disposable Wick pool. Track warm startup and edit latency.
+Use a small web app, API and database as a shared end-to-end regression.
 
 ## Storage milestones
 

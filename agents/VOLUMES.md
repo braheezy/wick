@@ -47,7 +47,7 @@ reads the earlier inventory. The published frontend relays requests to
 `db:8080`. The backend creates a volume on first use and writes a file.
 Its replacement mounts the volume read-only. The test checks the HTTP body
 after replacing each service, swaps the publishing slot, rejects a second
-publisher and checks listener and disk release after shutdown.
+publisher on the same host port and checks listener and disk release after shutdown.
 
 The primary owns one inventory and one pending mutation. PID 1 scans
 before PAIR. During the session it defers a crossing mutation until the

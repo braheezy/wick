@@ -16,11 +16,8 @@ pub fn join(fd: i32, name: []const u8, slot_index: u16) !void {
     if (!dns.valid(name)) return error.InvalidName;
     if (linux.sendto(fd, name.ptr, name.len, linux.MSG.NOSIGNAL, null, 0) != name.len) return error.SetupFailed;
     var reply: [1]u8 = undefined;
-    if (linux.read(fd, &reply, 1) != 1 or (reply[0] != '+' and reply[0] != 'P')) return error.NoLink;
+    if (linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.NoLink;
     try net.configure(.LOC);
-    // Only a direct publisher receives the VM's virtio NIC. Its
-    // connected route reaches the forwarder without a default route.
-    if (reply[0] == 'P') try net.configureLink("eth0", @import("link.zig").guest);
     try net.configureSubnet("svc0", dns.addresses[slot_index], dns.mask);
 }
 
@@ -103,42 +100,12 @@ comptime {
     std.debug.assert(@offsetOf(Request, "info") == 44 and @sizeOf(Request) == 112);
 }
 
-pub fn attach(self: *Bridge, pid: i32, slot_index: u16, published: bool) !void {
+pub fn attach(self: *Bridge, pid: i32, slot_index: u16) !void {
     if (self.fd < 0) try self.init();
-    if (published) try moveUplink(pid);
     // Preserve neighbors' ARP entries across slot reuse.
     const peer = Peer{ .pid = pid, .mac = .{ 2, 0, 0, dns.addresses[slot_index][2], 1, dns.addresses[slot_index][3], 0, 0 } };
     const request = Request{ .index = self.index, .info = .{ .data = .{ .peer = peer } } };
     try submit(std.mem.asBytes(&request));
-}
-
-// Linux v6.12.121 net/core/dev.c default_device_exit_batch
-// returns the physical device to the initial namespace at teardown.
-fn moveUplink(pid: i32) !void {
-    const raw = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
-    if (raw > std.math.maxInt(i32)) return error.Socket;
-    const fd: i32 = @intCast(raw);
-    defer _ = linux.close(fd);
-    var req = net.interface("eth0");
-    if (linux.ioctl(fd, linux.SIOCGIFINDEX, @intFromPtr(&req)) != 0) return error.NoUplink;
-    const Move = extern struct {
-        header: abi.struct_nlmsghdr,
-        info: abi.struct_ifinfomsg,
-        namespace: abi.struct_rtattr = attr(abi.IFLA_NET_NS_PID, 4),
-        target: i32,
-    };
-    comptime std.debug.assert(@sizeOf(Move) == 40);
-    const move = Move{
-        .header = .{
-            .nlmsg_len = @sizeOf(Move),
-            .nlmsg_type = abi.RTM_NEWLINK,
-            .nlmsg_flags = linux.NLM_F_REQUEST | linux.NLM_F_ACK,
-            .nlmsg_seq = 1,
-        },
-        .info = .{ .ifi_index = req.ifru.ivalue },
-        .target = pid,
-    };
-    try submit(std.mem.asBytes(&move));
 }
 
 fn submit(bytes: []const u8) !void {

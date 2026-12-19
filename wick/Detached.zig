@@ -165,7 +165,10 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
         all = true;
     }
     const count = if (server.pool) |pool| pool.all().len else 1;
-    const bytes = try std.heap.page_allocator.alloc(u8, count * 1024);
+    // An extra ContainerList port object fits in 80 bytes. VIP replicas
+    // still carry at most one entry each in the original 1 KiB budget.
+    const extra = @import("publish.zig").per_pool * 80;
+    const bytes = try std.heap.page_allocator.alloc(u8, count * 1024 + extra);
     defer std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');
@@ -187,6 +190,11 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var status: [32]u8 = undefined;
     const volumes = [_]struct { Type: []const u8 = "volume", Name: []const u8 }{.{ .Name = self.volumeName() }};
+    const publish = @import("publish.zig");
+    var ports: [publish.per_service]publish.ListPort = undefined;
+    for (server.bindings.slice(), 0..) |binding, i| {
+        ports[i] = .{ .PublicPort = binding.host, .PrivatePort = binding.guest };
+    }
     try std.json.Stringify.value(.{
         .Mounts = volumes[0..@as(usize, @intFromBool(self.volume_len != 0))],
         .Id = id,
@@ -194,10 +202,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Image = self.image[0..self.image_len],
         .Created = self.created_s,
         .Labels = self.identity,
-        .Ports = if (server.binding) |b| &[_]@import("publish.zig").ListPort{.{
-            .PublicPort = b.host,
-            .PrivatePort = b.guest,
-        }} else &[_]@import("publish.zig").ListPort{},
+        .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
         .State = if (self.paused) "paused" else @tagName(server.state),
         .Status = switch (server.state) {
             .running => self.runningStatus(),
@@ -254,6 +259,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         },
         .HostConfig = .{
             .AutoRemove = server.automatic,
+            .PortBindings = @import("publish.zig").Ports{ .bindings = server.bindings.slice() },
             .NetworkMode = if (self.private) "wick" else if (server.online) "default" else "none",
             .Privileged = false,
             .ReadonlyRootfs = self.read_only_root,
@@ -265,7 +271,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .NanoCpus = self.limits.nano_cpus,
         },
         .NetworkSettings = .{ .Ports = @import("publish.zig").Ports{
-            .binding = if (server.state == .running) server.binding else null,
+            .bindings = if (server.state == .running) server.bindings.slice() else &.{},
         } },
         .State = .{
             .Status = if (self.paused) "paused" else @tagName(server.state),

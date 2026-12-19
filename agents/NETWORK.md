@@ -25,33 +25,45 @@ excludes stopping slots. Reaping retires the name before slot reuse. Clients ret
 occupant of that slot. The live test exercises both directions on port
 8080, isolated access denial and replacement under a new name.
 
-### Publish one service
+### Publish local services
 
-With `-Dwick-nat=true` one named service on `--network wick` can request
-one explicit `-p 127.0.0.1:HOST:CONTAINER` TCP mapping. Either slot may own
-it. A second publisher receives HTTP 409. The host starts libslirp for the
-owner and tags queued frames with a generation shared across both slots.
-PID 1 moves the virtio NIC into that service's namespace. Its eth0 has a
-connected route to the forwarder at 10.73.0.1. Only svc0 carries private
-traffic. Linux returns eth0 to PID 1 on namespace teardown. A fixed bridge
-MAC keeps the DNS neighbor address valid when a sibling is replaced.
+With `-Dwick-nat=true`, services on `--network wick` can each publish up
+to eight TCP mappings, with 32 host ports per pool. Stock Docker CLI
+requests must use `-p 127.0.0.1:HOST:TARGET`. [Native Compose](COMPOSE.md#local-tcp-ports)
+also accepts `HOST:TARGET`. Only one service may own a given host port.
 
-See the [integrated test](VOLUMES.md#two-service-check) for the invocation.
+The first publisher starts libslirp. A single session worker submits bounded
+forwarding changes to the network thread through an atomic request and
+the existing wake socket. The session waits for completion on a futex.
+Only the network thread changes a live stack. It removes partially added
+listeners on failure and wakes the waiter on worker failure. The last
+publisher stops the stack. Removing an intermediate publisher preserves
+the frame generation and unrelated connections.
+
+Guest PID 1 keeps eth0. Each host port forwards to the same port on
+10.73.0.2, where a nonblocking relay connects to the destination slot's
+private address and target port. Multiple services can use the same
+target. The guest closes the slot's listeners and flows before reusing
+its private address. Applications must listen on svc0 or all interfaces.
+Backends see the relay as the TCP peer. Ordinary established connections
+have no relay idle deadline until one side half-closes.
+
+Run the [port regression](COMPOSE.md#local-tcp-ports) and the
+[integrated volume test](VOLUMES.md#two-service-check).
 
 ### Service VIP
 
-For [explicit Compose VIPs](COMPOSE.md#tcp-service-vip), guest PID 1
-keeps the NIC for published traffic and owns a nonblocking TCP relay.
+For [explicit Compose VIPs](COMPOSE.md#tcp-service-vip), the same relay
+chooses a ready member for each new connection.
 The service name resolves to one zero-TTL A record at 10.74.3.254, reserved
 outside the slot range. Private-only services need no host listener.
 Published replicas share one libslirp forward until the last member exits.
 Taking all members down interrupts service, including stop-first replacement.
 
-The guest supervisor polls both listeners and up to 64 flows, each with two
+The supervisor polls all listeners and up to 64 flows across the pool, each with two
 sockets and two 16 KiB buffers (2 MiB total payload capacity). It stops
 reading a direction until pending bytes have drained and propagates FIN
-after delivery. Connect timeout is three seconds and idle timeout is 120
-seconds. The relay closes new connections when all flow slots are occupied
+after delivery. Connect timeout is three seconds. VIP and half-closed flows have a 120-second idle timeout. The relay closes new connections when all flow slots are occupied
 or no replica is ready. Backend exit closes associated sockets
 before slot reuse. The relay terminates TCP, so backends see the relay's
 source address. There is no replay, TLS termination or HTTP routing.
@@ -89,10 +101,9 @@ The backend sets libslirp's disable_host_loopback flag. The single active
 networked image uses the dedicated VM's network namespace. An explicit
 `--network none` instead gets a fresh namespace without eth0.
 
-The probe accepts one explicit TCP mapping such as
+The single-service probe accepts explicit TCP mappings such as
 `-p 127.0.0.1:18080:8080`. The service must listen on the guest interface
-or all guest addresses. Wildcard host addresses, automatic ports, multiple
-mappings and UDP publishing are rejected. The [lifecycle limits](DETACHED.md)
+or all guest addresses. Wildcard host addresses, automatic ports and UDP publishing are rejected. The [lifecycle limits](DETACHED.md)
 still apply. The tests establish functionality. No throughput comparison or
 concurrent container isolation claim follows from them.
 

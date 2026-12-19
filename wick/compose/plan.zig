@@ -5,6 +5,7 @@ const std = @import("std");
 const wire = @import("wire.zig");
 const replicas = @import("replicas.zig");
 const model = @import("model.zig");
+const publish = @import("../publish.zig");
 const mounts = @import("../mount.zig");
 const Str = []const u8;
 const Map = std.json.ObjectMap;
@@ -30,6 +31,7 @@ pub const Request = struct {
     owner: wire.Owner,
     dependencies: []const Str,
     mounted: bool,
+    bindings: []const publish.Binding = &.{},
     secrets: []const @import("../secret_source.zig").Source = &.{},
     sensitive_body: ?[]u8 = null,
 };
@@ -39,11 +41,20 @@ const Names = std.StringHashMapUnmanaged(void);
 const Budget = struct {
     count: usize = 0,
     foreign_network: bool = false,
-    published: bool = false,
+    legacy_publisher: bool = false,
+    hosts: [publish.per_pool]u16 = undefined,
+    host_count: usize = 0,
     vip: bool = false,
     bound: bool = false,
     reserved: Names = .{},
     aliases: Names = .{},
+
+    fn reserve(self: *Budget, host: u16) !void {
+        for (self.hosts[0..self.host_count]) |used| if (host == used) return error.PublisherInUse;
+        if (self.host_count == publish.per_pool) return error.TooManyPorts;
+        self.hosts[self.host_count] = host;
+        self.host_count += 1;
+    }
 };
 
 // Build a list per service once. Each service consumes its list into a
@@ -82,8 +93,11 @@ const Inventory = struct {
             }
             budget.count += 1;
             if (!own and container.private) budget.foreign_network = true;
-            if (container.vip) budget.vip = true;
-            if (container.published) budget.published = true;
+            if (container.state != .exited and !(container.vip and budget.vip)) {
+                if (container.vip) budget.vip = true;
+                if (container.published and container.bindings.len == 0) budget.legacy_publisher = true;
+                for (container.bindings) |b| try budget.reserve(b.host);
+            }
             if (container.bound) budget.bound = true;
         }
         return budget;
@@ -113,6 +127,10 @@ pub fn validate(arena: Allocator, snapshot: wire.Snapshot) !void {
     defer ids.deinit(arena);
     try ids.ensureTotalCapacity(arena, @intCast(snapshot.containers.len));
     for (snapshot.containers) |container| {
+        if (container.bindings.len > publish.per_service) return error.InvalidSnapshot;
+        for (container.bindings) |b| {
+            if (b.host == 0 or b.guest == 0) return error.InvalidSnapshot;
+        }
         if (container.id.len != 64) return error.InvalidId;
         for (container.id) |byte| if (!std.ascii.isHex(byte)) return error.InvalidId;
         if (container.owner) |owner| {
@@ -266,7 +284,7 @@ const Config = struct {
     WorkingDir: Str,
     HostConfig: struct {
         NetworkMode: Str,
-        PortBindings: ?Value,
+        PortBindings: ?publish.Ports,
         Mounts: []const mounts.Mount,
     },
     WickCompose: ?wire.Owner = null,
@@ -425,6 +443,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
             .owner = owner,
             .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
             .mounted = volumes.len != 0,
+            .bindings = if (bindings) |p| p.bindings else &.{},
             .secrets = try arena.dupe(@import("../secret_source.zig").Source, inputs),
             .image = image,
             .route = "",
@@ -478,23 +497,24 @@ fn endpoint(in: Input, budget: *Budget) !u16 {
     return target;
 }
 
-fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?Value {
+fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?publish.Ports {
     const values = in.service.get("ports") orelse return null;
     if (!in.snapshot.publish or !in.service.contains("networks")) return error.NoPublisher;
     if (vip == 0 and replicas.count(in.service) > 1) return error.PublisherInUse;
-    if (values.array.items.len != 1 or budget.published) return error.PublisherInUse;
-    budget.published = true;
-    const port = values.array.items[0].object;
-    const ip = port.get("host_ip") orelse return error.ExplicitLoopbackRequired;
-    const key = try std.fmt.allocPrint(arena, "{d}/tcp", .{port.get("target").?.integer});
-    var binding: Map = .empty;
-    try binding.put(arena, "HostIp", ip);
-    try binding.put(arena, "HostPort", port.get("published").?);
-    var list = std.json.Array.init(arena);
-    try list.append(.{ .object = binding });
-    var bindings: Map = .empty;
-    try bindings.put(arena, key, .{ .array = list });
-    return .{ .object = bindings };
+    const items = values.array.items;
+    if (budget.legacy_publisher) return error.PublisherInUse;
+    if (!in.snapshot.multiple_ports and (budget.host_count != 0 or items.len != 1))
+        return error.PublisherInUse;
+    if (items.len > publish.per_service) return error.TooManyPorts;
+    const bindings = try arena.alloc(publish.Binding, items.len);
+    for (items, bindings) |item, *binding| {
+        // Short syntax with an omitted address is always local in Wick.
+        const port = item.object;
+        const host = try @import("resources.zig").port(port.get("published").?.string);
+        try budget.reserve(host);
+        binding.* = .{ .host = host, .guest = @intCast(port.get("target").?.integer) };
+    }
+    return .{ .bindings = bindings };
 }
 
 fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
@@ -609,7 +629,6 @@ test "reject invalid capabilities and untrusted IDs before any mutations" {
         .writable = false,
     };
     const cases = [_]struct { Str, anyerror }{
-        .{ "ports: ['8080:80']", error.ExplicitLoopbackRequired },
         .{ "scale: 2, ports: ['127.0.0.1:8080:80']", error.PublisherInUse },
         .{ "scale: 2, volumes: ['/safe:/data:ro']", error.ProjectInUse },
         .{ "volumes: ['/safe:/data']", error.ReadOnlyProject },
@@ -824,4 +843,36 @@ test "VIP admission reserves one target and hashes the endpoint into every repli
         const project = try model.normalize(arena, case[0], .{ .fallback = "test" });
         try t.expectError(case[1], build(arena, project.object, snapshot, .up));
     }
+}
+
+test "short ports default to loopback and reserve hosts independently of targets" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const digest: [64]u8 = @splat('d');
+    var snapshot = wire.Snapshot{
+        .capacity = 4,
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = &digest }},
+        .volumes = false,
+        .publish = true,
+        .export_path = null,
+        .writable = false,
+    };
+    const yaml = "services: {web: {image: alpine, ports: ['8000:80','8001:81']}, api: {image: alpine, ports: [";
+    const project = try model.normalize(arena, yaml ++ "'8002:80']}}", .{ .fallback = "test" });
+    try t.expectError(error.PublisherInUse, build(arena, project.object, snapshot, .up));
+    snapshot.multiple_ports = true;
+    const actions = try build(arena, project.object, snapshot, .up);
+    try t.expectEqual(4, actions.len);
+    for ([_]usize{ 0, 2 }) |i| {
+        const body = actions[i].request.?.body;
+        try t.expect(std.mem.indexOf(u8, body, "\"HostIp\":\"127.0.0.1\"") != null);
+    }
+    const conflict = try model.normalize(arena, yaml ++ "'127.0.0.1:8001:80']}}", .{ .fallback = "test" });
+    try t.expectError(error.PublisherInUse, build(arena, conflict.object, snapshot, .up));
+    var budget = Budget{};
+    for (0..publish.per_pool) |i| try budget.reserve(@intCast(1 + i));
+    try t.expectError(error.TooManyPorts, budget.reserve(65535));
 }
