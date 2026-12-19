@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and test (macOS ARM64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Zig
+        run: |
+          version=$(sed -n 's/.*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon)
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl -fsSL --retry 3 "https://ziglang.org/download/$version/zig-aarch64-macos-$version.tar.xz" -o "$archive"
+          echo "b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a  $archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/zig"
+          tar -xf "$archive" -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+
+      - name: Check formatting, layout, complexity and pure tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/quality"
+          source "$RUNNER_TEMP/quality/bin/activate"
+          python3 -m pip install lizard==1.26.2
+          python3 -B .github/homebrew/test_formula.py
+          zig build wick-quality --summary all
+
+      - name: Build release binaries
+        run: |
+          zig build install wick-client -Doptimize=ReleaseSafe
+          zig-out/bin/wisp-diagnostic
+          zig-out/bin/wick compose --help

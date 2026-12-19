@@ -180,9 +180,14 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "c", .module = bindings }},
         }),
     });
-    addCompose(b, client);
-    b.step("wick-client", "Install the native Wick client")
-        .dependOn(&b.addInstallArtifact(client, .{}).step);
+    const libyaml = b.dependency("libyaml", .{});
+    const libxev = b.dependency("libxev", .{});
+    addCompose(b, client, libyaml);
+    const install_client = b.step("wick-client", "Install the native Wick client");
+    install_client.dependOn(&b.addInstallArtifact(client, .{}).step);
+    install_client.dependOn(&b.addInstallFile(b.path("NOTICE"), "share/wick/NOTICE").step);
+    install_client.dependOn(&b.addInstallFile(libyaml.path("License"), "share/wick/LICENSE.libyaml").step);
+    install_client.dependOn(&b.addInstallFile(libxev.path("LICENSE"), "share/wick/LICENSE.libxev").step);
     check.dependOn(&client.step);
     const client_tests = b.addTest(.{ .root_module = client.root_module });
     check.dependOn(&b.addRunArtifact(client_tests).step);
@@ -204,7 +209,7 @@ pub fn build(b: *std.Build) void {
     b.step("wick-pull", "Pull a Linux ARM64 Docker Hub image into a Wick store")
         .dependOn(&download.step);
     check.dependOn(&pull.step);
-    const xev = b.dependency("libxev", .{}).module("xev");
+    const xev = libxev.module("xev");
     const workspace_bench = b.addExecutable(.{
         .name = "wick-workspace-bench",
         .root_module = b.createModule(.{
@@ -1099,7 +1104,7 @@ fn boardTree(
     return dtb;
 }
 
-fn addCompose(b: *std.Build, client: *std.Build.Step.Compile) void {
+fn addCompose(b: *std.Build, client: *std.Build.Step.Compile, yaml: *std.Build.Dependency) void {
     const generator = b.addExecutable(.{
         .name = "compose-fields",
         .root_module = b.createModule(.{
@@ -1111,7 +1116,6 @@ fn addCompose(b: *std.Build, client: *std.Build.Step.Compile) void {
     const fields = generate.captureStdOut(.{ .basename = "fields.zig" });
     client.root_module.addImport("compose_fields", b.createModule(.{ .root_source_file = fields }));
 
-    const yaml = b.dependency("libyaml", .{});
     const header = b.addTranslateC(.{
         .root_source_file = yaml.path("include/yaml.h"),
         .target = client.root_module.resolved_target.?,

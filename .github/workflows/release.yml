@@ -1,0 +1,105 @@
+name: Release Wick
+
+on:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  verify:
+    if: github.repository == 'braheezy/wisp' && github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    outputs:
+      revision: ${{ steps.tag.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tag
+        name: Require a version tag on main
+        shell: bash
+        run: |
+          [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$(git rev-parse HEAD)"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  bottle:
+    needs: verify
+    if: github.event_name == 'push'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+      - name: Build and test Apple Silicon bottle
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: bash .github/homebrew/bottle.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew
+          path: dist/*.bottle.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: bottle
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: homebrew
+          path: dist
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.bottle.tar.gz \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "Wick $GITHUB_REF_NAME" --draft
+
+  tap:
+    needs: verify
+    if: github.event_name == 'release' && !github.event.release.prerelease && !contains(github.ref_name, '-')
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.revision }}
+          persist-credentials: false
+      - name: Prepare formula from published bottle metadata
+        id: formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > release.json
+          curl -fsSL "https://api.github.com/repos/braheezy/homebrew-tap/contents/Formula/wick.rb?ref=main" > tap.json
+          python3 -I .github/homebrew/formula.py publish "$GITHUB_REF_NAME" "$(git rev-parse HEAD)"
+          if test -f update.json; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+      - name: Mint tap-only token
+        if: steps.formula.outputs.changed == 'true'
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.HOMEBREW_APP_ID }}
+          private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
+          owner: braheezy
+          repositories: homebrew-tap
+          permission-contents: write
+      - name: Update only Formula/wick.rb
+        if: steps.formula.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh api --silent --method PUT repos/braheezy/homebrew-tap/contents/Formula/wick.rb --input update.json
