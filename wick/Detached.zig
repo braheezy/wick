@@ -39,6 +39,7 @@ attach_stdin: bool = false,
 attach_stdout: bool = false,
 attach_stderr: bool = false,
 identity: @import("compose/wire.zig").Identity = .{},
+labels: @import("labels.zig").Stored = .{},
 limits: @import("Limits.zig") = .{},
 mounts: [mounts_api.limit]StoredMount = undefined,
 mount_count: usize = 0,
@@ -194,7 +195,10 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     const count = if (server.pool) |pool| pool.all().len else 1;
     // An extra ContainerList port object fits in 80 bytes. VIP replicas
     // still carry at most one entry each in the original 1 KiB budget.
-    const extra = @import("publish.zig").per_pool * 80;
+    var extra: usize = @import("publish.zig").per_pool * 80 + self.labels.json.len;
+    if (server.pool) |pool| {
+        for (pool.extra) |*peer| extra += peer.detached.labels.json.len;
+    }
     const bytes = try std.heap.page_allocator.alloc(u8, count * (1024 + 64 * mounts_api.limit) + extra);
     defer std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
@@ -234,7 +238,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
         .Image = self.image[0..self.image_len],
         .Created = self.created_s,
-        .Labels = self.identity,
+        .Labels = self.labels.view(self.identity),
         .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
         .State = if (self.paused) "paused" else @tagName(server.state),
         .Status = switch (server.state) {
@@ -258,7 +262,7 @@ fn runningStatus(self: *const Detached) []const u8 {
 
 fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
     var health_args: [33][]const u8 = undefined;
-    var buffer: [24576]u8 = undefined;
+    var buffer: [24576 + @import("labels.zig").bytes_max]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var full: [65]u8 = undefined;
@@ -294,7 +298,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .Healthcheck = self.probe.load(&health_args),
             .Tty = self.tty,
             .OpenStdin = self.open_stdin,
-            .Labels = self.identity,
+            .Labels = self.labels.view(self.identity),
             .Image = self.image[0..self.image_len],
             .User = @import("policy.zig").user,
         },

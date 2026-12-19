@@ -166,6 +166,57 @@ def profiles(config, compose, inspect):
     print("Verified targeted startup, transitive dependencies, profile isolation and teardown")
 
 
+def labels(root, config, compose, invoke, inspect):
+    primary = root / "app.labels"
+    extra = root / "dev.labels"
+    primary.write_text("tier=api\nowner=first\nmode=from-file\n")
+    extra.write_text("owner=second\n")
+    metadata = '[{"source":"test","service":"api"}]'
+    base = dict(image="alpine", command="sleep 300")
+    app = dict(base, label_file=[primary.name, extra.name],
+               labels={"mode": "local", "com.datadoghq.ad.logs": metadata})
+    config.write_text(json.dumps(dict(name="trial", services=dict(app=app, db=base))))
+    compose("up", "-d")
+    original = inspect("app")
+    db = inspect("db")["Id"]
+    actual = original["Config"]["Labels"]
+    assert actual["com.docker.compose.service"] == "app"
+    assert actual["com.datadoghq.ad.logs"] == metadata
+    assert actual["mode"] == "local" and actual["owner"] == "second"
+    assert actual["tier"] == "api"
+    assert "trial-app-1:second" in invoke("docker", "ps", "--format",
+                                         '{{.Names}}:{{.Label "owner"}}').splitlines()
+    primary.write_text("mode=masked\nowner=masked\ntier=api\n")
+    assert compose("plan", "app") == "keep app\n"
+    compose("restart", "-t", "0", "app")
+    assert inspect("app")["Config"]["Labels"] == actual
+    extra.write_text("com.docker.compose.service=fake\n")
+    compose("up", "-d", fail=True)
+    assert inspect("app")["Id"] == original["Id"]
+    extra.write_text("owner=third\n")
+    compose("up", "-d", "-t", "0")
+    changed = inspect("app")
+    assert changed["Id"] != original["Id"] and inspect("db")["Id"] == db
+    assert changed["Config"]["Labels"]["owner"] == "third"
+    extra.unlink()
+    compose("up", "-d", fail=True)
+    assert inspect("app")["Id"] == changed["Id"]
+    compose("down", "-t", "0")
+    config.write_text(json.dumps(dict(name="trial", services=dict(app=base))))
+    compose("up", "-d")
+    assert "tier" not in inspect("app")["Config"]["Labels"]
+    compose("down", "-t", "0")
+    invoke("docker", "create", "--network", "none", "--label",
+           "com.docker.compose.project=forged", "alpine", "true", fail=True)
+    direct = invoke("docker", "create", "--network", "none", "--label",
+                    "tier=standalone", "alpine", "true").strip()
+    assert json.loads(invoke("docker", "inspect", direct))[0]["Config"]["Labels"] == {
+        "tier": "standalone"
+    }
+    invoke("docker", "rm", direct)
+    print("Verified label precedence, list, inspect, restart, replacement and slot reuse")
+
+
 def overrides(root, config, compose, inspect):
     config.write_text("""name: trial
 x-base: &base
@@ -357,6 +408,7 @@ def exercise(wick, root, host, mode, stage):
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
+        labels(root, config, compose, invoke, inspect)
         overrides(root, config, compose, inspect)
         commands(wick, config, env, compose, invoke, inspect)
         profiles(config, compose, inspect)

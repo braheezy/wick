@@ -183,7 +183,11 @@ pub fn handle(server: *Server, store: image.Store, fd: i32, path: Str) !void {
     if (!verbose and !std.mem.eql(u8, path, "/system/df") and !std.mem.eql(u8, path, "/system/df?verbose=0"))
         return Server.respond(fd, "400 Bad Request", "{\"message\":\"unsupported disk usage query\"}");
     const records = if (server.pool) |pool| pool.all() else &[_]*Server{server};
-    const bytes = try pages.allocPages(1024 * 1024);
+    var size: usize = 1024 * 1024;
+    if (verbose) {
+        for (records) |record| size += record.detached.labels.json.len;
+    }
+    const bytes = try pages.allocPages(size);
     defer pages.freePages(bytes);
     var out = Writer.fixed(bytes);
     try out.writeAll("{\"ImageUsage\":");

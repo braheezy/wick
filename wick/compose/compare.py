@@ -17,6 +17,21 @@ services:
 """
 
 CASES = {
+    "labels": """name: demo
+services:
+  api:
+    image: alpine
+    label_file: [one.labels, two.labels]
+    labels: [env=inline, flag, eq=a=b, foo.bar=$WICK_TEST_SHELL]
+  job:
+    image: alpine
+    label_file: one.labels
+    labels:
+      env: changed
+      empty:
+      com.datadoghq.ad.logs: '[{"source":"test"}]'
+  off: {profiles: [debug], image: alpine, label_file: ignored.labels}
+""",
     "service-fragments": """name: fragments
 x-common: &common
   image: &image alpine
@@ -279,6 +294,8 @@ services:
 }
 
 INVALID = {
+    "missing-labels": "name: demo\nservices: {api: {image: alpine, label_file: missing.labels}}",
+    "invalid-labels": "name: demo\nservices: {api: {image: alpine, labels: {key: [nested]}}}",
     "alias-undefined": "services: {app: *unknown}",
     "alias-recursive": "services: {app: &app {<<: *app, image: alpine}}",
     "alias-nonmapping": "services: {app: {<<: [one, two], image: alpine}}",
@@ -397,6 +414,15 @@ services:
     depends_on: !override {}
 """)
     check("-f", base.name, "-f", "local/empty.yml")
+    (cwd / "base.labels").write_text("base=yes\norder=first\n")
+    (cwd / "dev.labels").write_text("order=last\n")
+    (other / "labels.yaml").write_text("""services:
+  app: {label_file: base.labels, labels: [change=old, keep]}
+""")
+    (other / "more.yaml").write_text("""services:
+  app: {label_file: [dev.labels], labels: {change: new}}
+""")
+    check("-f", base.name, "-f", "local/labels.yaml", "-f", "local/more.yaml")
     local.rename(cwd / "docker-compose.override.yml")
     check()
     base.write_text("""name: build
@@ -458,6 +484,9 @@ second'
     (cwd / "raw.env").write_text('RAW="a $LOCAL" # literal\n')
     (cwd / "bad.env").write_text("BROKEN='unterminated")
     (cwd / "profiles.env").write_text("COMPOSE_PROFILES=ci,debug\n")
+    (cwd / "one.labels").write_text(
+        '# Labels\nenv=file\nfirst="hello world"\nsecret=$WICK_TEST_SHELL\nlevel=one\n')
+    (cwd / "two.labels").write_text('level=two\ncopy=$first\nenv=second\n')
     for name, text in CASES.items():
         file.write_text(text)
         args = ["-p", "override", "-f", file.name] if name == "override" else []
@@ -472,7 +501,7 @@ second'
                 "profiles-env": ["--env-file", "profiles.env"],
                 "profiles-override": ["--env-file", "profiles.env", "--profile", "dev"],
             }.get(name, [])
-        if name == "variables":
+        if name in ("variables", "labels"):
             modes.append(["--format", "json", "--no-env-resolution"])
         for flags in modes:
             command = [*args, "config", *flags]

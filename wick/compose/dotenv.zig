@@ -27,6 +27,28 @@ pub fn project(vars: *Variables, directory: Str, files: []const Str) !void {
 }
 
 fn read(vars: *Variables, dest: *Map, explicit: Map, path: Str, required: bool, raw: bool) !void {
+    const bytes = try fileBytes(vars, path, required) orelse return;
+    try parse(vars, dest, explicit, bytes, raw);
+}
+
+// Compose 5.8.1 resolves label files against earlier labels and the
+// current file. Never substitute host or project secrets into metadata.
+pub fn labels(vars: *Variables, dest: *Map, path: Str) !void {
+    const bytes = try fileBytes(vars, path, true) orelse unreachable;
+    var isolated = Variables{
+        .arena = vars.arena,
+        .project = dest.*,
+        .output_left = vars.output_left,
+        .warnings_left = vars.warnings_left,
+    };
+    var entries: Map = .empty;
+    try parse(&isolated, &entries, .empty, bytes, false);
+    vars.output_left = isolated.output_left;
+    vars.warnings_left = isolated.warnings_left;
+    for (entries.keys(), entries.values()) |key, value| try dest.put(vars.arena, key, value);
+}
+
+fn fileBytes(vars: *Variables, path: Str, required: bool) !?Str {
     if (path.len == 0 or eq(u8, path, "-") or std.mem.findAny(u8, path, "\r\n\x00") != null)
         return error.InvalidEnvFile;
     if (vars.files_left == 0) return error.TooManyEnvFiles;
@@ -35,7 +57,7 @@ fn read(vars: *Variables, dest: *Map, explicit: Map, path: Str, required: bool, 
     // supply different overrides for references within the same file.
     const bytes = if (vars.files.get(path)) |cached| cached.string else blk: {
         const data = load(vars, path) catch |err| {
-            if (!required and err == error.FileNotFound) return;
+            if (!required and err == error.FileNotFound) return null;
             return err;
         };
         try vars.files.put(vars.arena, path, .{ .string = data });
@@ -43,7 +65,7 @@ fn read(vars: *Variables, dest: *Map, explicit: Map, path: Str, required: bool, 
     };
     if (bytes.len > vars.input_left) return error.EnvFileTooLarge;
     vars.input_left -= bytes.len;
-    try parse(vars, dest, explicit, bytes, raw);
+    return bytes;
 }
 
 // Darwin macOS 27.2 SDK sys/fcntl.h. Check the opened file itself,

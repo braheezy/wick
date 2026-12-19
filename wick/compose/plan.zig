@@ -301,8 +301,9 @@ const Config = struct {
     WickCompose: ?wire.Owner = null,
     // Preserve the original create bytes and hashes for projects
     // without explicit checks. Health settings participate in both.
-    fn encode(self: @This(), allocator: Allocator, probe: ?Str, vip: u16) !Str {
-        var body = try std.json.Stringify.valueAlloc(allocator, self, .{});
+    fn encode(self: @This(), allocator: Allocator, probe: ?Str, vip: u16, labels: ?Str) !Str {
+        var body: Str = try std.json.Stringify.valueAlloc(allocator, self, .{});
+        body = try withLabels(allocator, body, labels);
         if (vip != 0) {
             body = try std.fmt.allocPrint(allocator, "{s},\"WickVIP\":{d}}}", .{
                 body[0 .. body.len - 1], vip,
@@ -314,9 +315,16 @@ const Config = struct {
     }
 };
 
+fn withLabels(arena: Allocator, body: Str, labels: ?Str) !Str {
+    const json = labels orelse return body;
+    std.debug.assert(body[body.len - 1] == '}');
+    return std.fmt.allocPrint(arena, "{s},\"Labels\":{s}}}", .{ body[0 .. body.len - 1], json });
+}
+
 // Build and hash the service once. Only materialize a body for missing
 // or changed replicas, sharing immutable settings and secret descriptors.
 const Template = struct {
+    labels: ?Str,
     request: Request,
     config: Config,
     probe: ?Str,
@@ -386,7 +394,7 @@ const Template = struct {
         if (reserved.count() != 0 and reserved.contains(std.ascii.lowerString(&folded, name)))
             return error.NameInUse;
         result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
-        result.body = if (alias != null) try std.json.Stringify.valueAlloc(arena, .{
+        result.body = if (alias != null) try withLabels(arena, try std.json.Stringify.valueAlloc(arena, .{
             .Image = config.Image,
             .Cmd = config.Cmd,
             .Entrypoint = config.Entrypoint,
@@ -394,7 +402,7 @@ const Template = struct {
             .WorkingDir = config.WorkingDir,
             .WickCompose = owner,
             .HostConfig = .{ .NetworkMode = config.HostConfig.NetworkMode, .Mounts = config.HostConfig.Mounts, .AutoRemove = true },
-        }, .{}) else try config.encode(arena, self.probe, self.vip);
+        }, .{}), self.labels) else try config.encode(arena, self.probe, self.vip, self.labels);
         return result;
     }
 };
@@ -435,7 +443,11 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         try std.json.Stringify.valueAlloc(arena, try @import("healthcheck.zig").config(arena, v.object), .{})
     else
         null;
-    const bytes = try config.encode(arena, probe, vip);
+    const labels = if (service.get("labels")) |value| blk: {
+        if (!in.snapshot.container_labels) return error.ContainerLabelsUnavailable;
+        break :blk try std.json.Stringify.valueAlloc(arena, value, .{});
+    } else null;
+    const bytes = try config.encode(arena, probe, vip, labels);
     if (bytes.len > 8192) return error.ServiceTooLarge;
     var digest: [32]u8 = undefined;
     const runtime = @import("../runtime_secrets.zig");
@@ -460,6 +472,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     };
     return .{
         .config = config,
+        .labels = labels,
         .probe = probe,
         .vip = vip,
         .request = .{
@@ -913,4 +926,35 @@ test "short ports default to loopback and reserve hosts independently of targets
     var budget = Budget{};
     for (0..publish.per_pool) |i| try budget.reserve(@intCast(1 + i));
     try t.expectError(error.TooManyPorts, budget.reserve(65535));
+}
+
+test "service labels require capable engines and enter regular and one-off requests" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(
+        arena,
+        "services: {app: {image: alpine, labels: [tier=api, flag]}}",
+        .{ .fallback = "demo" },
+    );
+    var snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    try t.expectError(error.ContainerLabelsUnavailable, build(arena, project.object, snapshot, .up));
+    snapshot.container_labels = true;
+    for ([_]Command{ .up, .run }) |command| {
+        const temporary: ?Str = if (command == .run) "app" else null;
+        const steps = try reconcile(arena, project.object, snapshot, command, null, temporary);
+        const req = steps[1].request.?;
+        const decoded = try std.json.parseFromSliceLeaky(Value, arena, req.body, .{});
+        const labels = decoded.object.get("Labels").?.object;
+        try t.expectEqualStrings("api", labels.get("tier").?.string);
+        try t.expectEqualStrings("", labels.get("flag").?.string);
+    }
 }

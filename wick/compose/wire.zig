@@ -37,16 +37,18 @@ pub const Owner = struct {
         return std.fmt.bufPrint(buffer, "{s}-{s}-{d}", .{ self.project, self.service, self.number });
     }
 
-    pub fn jsonStringifyLabels(self: Owner, writer: *std.json.Stringify) !void {
+    pub fn writeLabelFields(self: Owner, writer: *std.json.Stringify) !void {
         // Docker Compose 5.8.1 com.docker.compose.container-number label.
         var digits: [5]u8 = undefined;
         const number = std.fmt.bufPrint(&digits, "{d}", .{self.number}) catch unreachable;
-        try writer.write(.{
-            .@"com.docker.compose.container-number" = number,
-            .@"com.docker.compose.project" = self.project,
-            .@"com.docker.compose.service" = self.service,
-            .@"com.docker.compose.config-hash" = self.hash,
-        });
+        try writer.objectField("com.docker.compose.container-number");
+        try writer.write(number);
+        try writer.objectField("com.docker.compose.project");
+        try writer.write(self.project);
+        try writer.objectField("com.docker.compose.service");
+        try writer.write(self.service);
+        try writer.objectField("com.docker.compose.config-hash");
+        try writer.write(self.hash);
     }
 };
 
@@ -64,6 +66,7 @@ pub const Container = struct {
 };
 
 pub const Snapshot = struct {
+    container_labels: bool = false,
     multiple_ports: bool = false,
     multiple_mounts: bool = false,
     live_paths: bool = false,
@@ -109,8 +112,8 @@ pub const Identity = struct {
     }
 
     pub fn jsonStringify(self: Identity, writer: *std.json.Stringify) !void {
-        if (self.get()) |owner| return owner.jsonStringifyLabels(writer);
         try writer.beginObject();
+        if (self.get()) |owner| try owner.writeLabelFields(writer);
         try writer.endObject();
     }
 };

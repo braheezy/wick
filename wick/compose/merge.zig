@@ -30,7 +30,7 @@ const Scope = enum {
             .service => {
                 if (eq(key, "build")) return .build;
                 if (eq(key, "healthcheck")) return .health;
-                if (eq(key, "environment")) return .pairs;
+                if (eq(key, "environment") or eq(key, "labels")) return .pairs;
             },
             .build => {
                 if (eq(key, "args") or eq(key, "labels") or eq(key, "additional_contexts")) {
@@ -60,7 +60,8 @@ fn clearsList(scope: Scope, key: Str, value: Value) bool {
     if (scope == .build) return eq(key, "secrets") or eq(key, "tags") or eq(key, "platforms");
     if (scope != .service) return false;
     return eq(key, "volumes") or eq(key, "ports") or eq(key, "expose") or
-        eq(key, "secrets") or eq(key, "depends_on") or eq(key, "env_file");
+        eq(key, "secrets") or eq(key, "depends_on") or eq(key, "env_file") or
+        eq(key, "label_file");
 }
 
 fn mappings(
@@ -115,7 +116,9 @@ fn canonical(arena: Allocator, scope: Scope, key: Str, value: Value) !Value {
     var map: Map = .empty;
     if (scope == .service and eq(key, "build") and value == .string) {
         try map.put(arena, "context", value);
-    } else if (scope == .service and eq(key, "env_file") and value == .string) {
+    } else if (scope == .service and (eq(key, "env_file") or eq(key, "label_file")) and
+        value == .string)
+    {
         var items = std.json.Array.init(arena);
         try items.append(value);
         return .{ .array = items };

@@ -14,6 +14,7 @@ const Options = struct {
     selection: ?*Selection = null,
     variables: ?*Variables = null,
     resolve_files: bool = true,
+    resolve_labels: bool = true,
     fallback: Str,
     directory: Str = "/",
     override: ?Str = null,
@@ -106,6 +107,15 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     for (selected.keys(), selected.values()) |key, *service| {
         if (!selection.runtime.contains(key)) continue;
         diagnostic.service = key;
+        if (service.object.contains("labels") or service.object.contains("label_file")) {
+            diagnostic.field = "labels";
+            try @import("labels.zig").normalize(
+                vars,
+                &service.object,
+                options.directory,
+                options.resolve_labels,
+            );
+        }
         if (service.object.contains("environment") or service.object.contains("env_file")) {
             diagnostic.field = if (service.object.contains("env_file")) "env_file" else "environment";
             try @import("dotenv.zig").service(vars, &service.object, options.directory, options.resolve_files);
@@ -196,7 +206,7 @@ fn normalizeService(
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
-            .profiles, .environment, .env_file, .deploy, .scale => {},
+            .labels, .label_file, .profiles, .environment, .env_file, .deploy, .scale => {},
             else => return error.UnsupportedServiceField,
         }
     }

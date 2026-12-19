@@ -220,6 +220,7 @@ pub fn run(
     var result = model.normalizeFiles(arena, inputs, .{
         .selection = &selection,
         .variables = &vars,
+        .resolve_labels = command == null or selection.mode == .startup,
         .resolve_files = resolve_files and command != .build and command != .down and
             command != .stop and command != .restart and command != .ps and command != .exec and command != .logs and !eq(u8, flag, "--services") and !eq(u8, flag, "--profiles"),
         .fallback = fallback,

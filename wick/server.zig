@@ -151,6 +151,7 @@ pub fn deinit(self: *Server) void {
         if (self.image_store) |store| self.prepared.clear(store.io, dir);
     }
     self.detached.attach.clear();
+    self.detached.labels.clear();
     self.detached.logs.clear();
     close(self.attached);
     close(self.waiting);
@@ -337,10 +338,15 @@ pub fn created(self: *const Server, fd: i32) !void {
     try respond(fd, "201 Created", body);
 }
 
+fn releaseSlot(self: *Server) void {
+    self.detached.labels.clear();
+    self.state = .empty;
+}
+
 pub fn cancelCreate(self: *Server) void {
     std.debug.assert(self.state == .created);
     self.clearStage();
-    self.state = .empty;
+    self.releaseSlot();
 }
 
 fn owns(self: *Server, path: []const u8) bool {
@@ -465,6 +471,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .images = images[0..image_count],
         .volumes = self.volumes,
         .publish = self.nat != null,
+        .container_labels = true,
         .multiple_ports = true,
         .multiple_mounts = true,
         .live_paths = if (self.project) |project| !project.replica and !project.writeback else false,
@@ -661,6 +668,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             WickSecrets: ?[]const u8 = null,
             WickVIP: u16 = 0,
             WickCompose: ?compose.Owner = null,
+            Labels: ?std.json.Value = null,
             HostConfig: @import("mount.zig").HostConfig,
             Volumes: ?std.json.Value = null,
         };
@@ -786,6 +794,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 }
             }
         };
+        detached.labels = try @import("labels.zig").Stored.init(detached.identity, value.Labels);
+        defer detached.labels.clear();
         const alias = if (value.WickCompose) |o| o.service else container_name;
         const service_name = if (private) alias else "";
         if (private and !@import("discovery.zig").valid(service_name))
@@ -876,7 +886,9 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         } else try self.created(fd);
         self.execution = .{};
         self.detached.logs.clear();
+        std.debug.assert(self.detached.labels.json.len == 0);
         self.detached = detached;
+        detached.labels = .{};
         self.detached.limits = limits;
         self.detached.setMounts(selected.slice());
         self.online = online;
@@ -924,7 +936,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         {
             self.markExited(125);
             try self.finishClients();
-            self.state = .empty;
+            self.releaseSlot();
             return respond(fd, "204 No Content", "");
         }
         if (post and std.mem.eql(u8, action, "/attach") and
@@ -982,7 +994,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 self.nat.?.acquire(self.bindings, self.pool != null) catch {
                     self.markExited(125);
                     try self.finishClients();
-                    self.state = .empty;
+                    self.releaseSlot();
                     const body = "{\"message\":\"network start failed\"}";
                     return respond(fd, "500 Internal Server Error", body);
                 };
@@ -1014,7 +1026,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             self.state == .exited)
         {
             self.detached.logs.clear();
-            self.state = .empty;
+            self.releaseSlot();
             return respond(fd, "204 No Content", "");
         }
     }
@@ -1158,7 +1170,7 @@ pub fn guestLost(self: *Server) !void {
     try self.finishClients();
     if (self.staged) return error.StagingBusy;
     if (!self.automatic or self.atLimit() or self.stopping) return error.GuestDisconnected;
-    self.state = .empty;
+    self.releaseSlot();
     self.lose_exit = false;
     self.replacement = true;
 }
@@ -1256,7 +1268,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         if (self.replay) try self.verify();
         if (self.automatic or self.detached.remove_on_exit) {
             self.detached.logs.clear();
-            self.state = .empty;
+            self.releaseSlot();
         }
         if (self.pool != null) {
             output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };

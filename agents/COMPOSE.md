@@ -104,10 +104,44 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 
 | Input | Current Wick behavior |
 | --- | --- |
-| `extra_hosts`, `label_file`, `user`, `pid`, service `restart` | Rejected during configuration, including on inactive services. Manual restart is available. |
+| `extra_hosts`, `user`, `pid`, service `restart` | Rejected during configuration, including on inactive services. Manual restart is available. |
 | `networks.default.name` | Explicit network declarations are rejected. The implicit project network provides service DNS. |
 | `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Short syntax parses. Execution requires an authorized export and does not provide guest host views or a Docker socket. |
 | Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) uses UID and GID 65534, private PID namespaces and a restricted proc mount. |
+
+## Service labels
+
+```yaml
+services:
+  api:
+    image: alpine
+    label_file: [common.labels, local.labels]
+    labels:
+      tier: api
+      com.datadoghq.ad.logs: '[{"source":"test","service":"api"}]'
+```
+
+Wick accepts [label_file](https://docs.docker.com/reference/compose-file/container-spec/#label_file)
+as a single path or an ordered list relative to the first Compose file.
+Later files override earlier entries. Inline `labels` take precedence and
+accept a mapping or a list of `key=value` strings. Bare inline keys have
+empty values. File references can use earlier file values. Host variables
+and project environment values are available to Compose YAML interpolation
+and excluded from label file expansion. Labels are visible metadata and
+should never contain credentials.
+
+Configuration and startup resolve selected label files before any engine
+changes. Build-only inputs, inactive services and lifecycle commands skip
+the reads. Missing files abort startup without disrupting running services.
+The planner hashes sorted effective labels. Changing only file paths, key
+order or masked values preserves existing containers.
+
+Engine v1.52 container list and inspect include these labels alongside Wick's
+ownership labels. The engine reserves `com.docker.compose.*` and accepts up
+to 128 user labels within 4 KiB of encoded JSON per container. Startup with
+labels requires the pool's `container_labels` capability. These are service
+labels, separate from BuildKit image labels. Agent discovery and monitoring
+access remain on the [roadmap](PLAN.md#large-local-compose-projects).
 
 ## Project overrides
 
