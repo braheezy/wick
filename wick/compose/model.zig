@@ -143,6 +143,7 @@ fn normalizeService(
             },
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},
+            .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
             .environment, .env_file => {},
             else => return error.UnsupportedServiceField,
@@ -202,9 +203,9 @@ fn dependencies(arena: Allocator, value: Value) !Value {
     for (0..count) |i| {
         const key = if (value == .array) try string(value.array.items[i]) else value.object.keys()[i];
         if (map.contains(key)) return error.DuplicateDependency;
-        if (value == .object) try validateDependency(value.object.values()[i]);
+        const condition = if (value == .object) try validateDependency(value.object.values()[i]) else "service_started";
         var options: Map = .empty;
-        try options.put(arena, "condition", .{ .string = "service_started" });
+        try options.put(arena, "condition", .{ .string = condition });
         try options.put(arena, "required", .{ .bool = true });
         try map.putNoClobber(arena, key, .{ .object = options });
     }
@@ -213,17 +214,18 @@ fn dependencies(arena: Allocator, value: Value) !Value {
 
 // 05-services.md, depends_on long syntax. Only promise conditions the
 // executor can enforce with the existing startup barrier.
-fn validateDependency(value: Value) !void {
+fn validateDependency(value: Value) !Str {
     if (value != .object or !value.object.contains("condition")) return error.MissingDependencyCondition;
     for (value.object.keys(), value.object.values()) |key, field| {
         const option = std.meta.stringToEnum(fields.Dependency, key) orelse return error.UnknownDependencyField;
         const raw = try string(field);
         switch (option) {
-            .condition => if (!std.mem.eql(u8, raw, "service_started")) return error.UnsupportedDependencyCondition,
+            .condition => if (!std.mem.eql(u8, raw, "service_started") and !std.mem.eql(u8, raw, "service_completed_successfully")) return error.UnsupportedDependencyCondition,
             .required => if (!std.ascii.eqlIgnoreCase(raw, "true")) return error.UnsupportedDependencyRequired,
             .restart => if (!std.ascii.eqlIgnoreCase(raw, "false")) return error.UnsupportedDependencyRestart,
         }
     }
+    return value.object.get("condition").?.string;
 }
 
 // Each successful pass resolves at least one service, even in reverse order.

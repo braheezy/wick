@@ -11,13 +11,14 @@ const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub const Command = enum { up, down, ps, plan, build };
-pub const Action = enum { pull, keep, stop, remove, create, start };
+pub const Command = enum { up, down, stop, restart, ps, plan, build };
+pub const Action = enum { pull, keep, wait, restart, stop, remove, create, start };
 pub const Step = struct {
     action: Action,
     service: Str,
     id: ?Str = null,
     request: ?Request = null,
+    grace_s: u8 = @import("lifecycle.zig").default_s,
 };
 
 pub const Request = struct {
@@ -91,17 +92,47 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
         if (container.published) budget.published = true;
         if (container.bound) budget.bound = true;
     }
-    if (command != .down and services.count() + budget.count > snapshot.capacity) {
+    const starting = command == .up or command == .plan;
+    if (starting and services.count() + budget.count > snapshot.capacity) {
         return error.InsufficientServiceSlots;
     }
 
     var steps: std.ArrayList(Step) = .empty;
     var teardown: std.ArrayList(Step) = .empty;
     var startup: std.ArrayList(Step) = .empty;
+    var waited: [model.services_max]bool = @splat(false);
     for (order, 0..) |index, pos| {
         const key = services.keys()[index];
         const current = try find(snapshot, name, key);
-        if (command != .down) {
+        const service = services.values()[index].object;
+        const lifecycle = @import("lifecycle.zig");
+        const grace_s = if (service.get("stop_grace_period")) |v|
+            try lifecycle.seconds(v.string[0 .. v.string.len - 1])
+        else
+            lifecycle.default_s;
+        if (command == .stop or command == .restart) {
+            const old = current orelse continue;
+            if (old.state != .running) continue;
+            const list = if (command == .stop) &teardown else &startup;
+            try list.append(arena, .{
+                .service = key,
+                .id = old.id,
+                .grace_s = grace_s,
+                .action = if (command == .stop) .stop else .restart,
+            });
+            continue;
+        }
+        if (starting) {
+            if (service.get("depends_on")) |deps| {
+                for (deps.object.keys(), deps.object.values()) |dep, options| {
+                    const dep_index = services.getIndex(dep).?;
+                    if (waited[dep_index]) continue;
+                    const condition = options.object.get("condition").?.string;
+                    if (!eq(u8, condition, "service_completed_successfully")) continue;
+                    try startup.append(arena, .{ .action = .wait, .service = dep });
+                    waited[dep_index] = true;
+                }
+            }
             const request = try prepare(arena, .{
                 .project = project,
                 .key = key,
@@ -136,14 +167,14 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                     continue;
                 }
             }
-            try startup.append(arena, .{ .service = key, .action = .create, .request = request });
+            try startup.append(arena, .{ .service = key, .action = .create, .request = request, .grace_s = grace_s });
             try startup.append(arena, .{ .service = key, .action = .start });
         }
         if (current) |old| {
             // Reverse the entire list below, including each stop/remove pair.
             try teardown.append(arena, .{ .service = key, .action = .remove, .id = old.id });
             if (old.state == .running) {
-                try teardown.append(arena, .{ .service = key, .action = .stop, .id = old.id });
+                try teardown.append(arena, .{ .service = key, .action = .stop, .id = old.id, .grace_s = grace_s });
             }
         }
     }
@@ -463,4 +494,33 @@ test "scalar commands and long dependencies reconcile like equivalent lists" {
     try std.testing.expectEqualStrings(api.body, second[3].request.?.body);
     const request = try std.json.parseFromSliceLeaky(Value, arena, api.body, .{});
     try std.testing.expectEqualStrings("echo \"$MESSAGE\"", request.object.get("Cmd").?.array.items[0].string);
+}
+
+test "a shared completion barrier separates a job from both consumers" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(arena,
+        \\services:
+        \\  api: {image: alpine, depends_on: {job: {condition: service_completed_successfully}}}
+        \\  job: {image: alpine, stop_grace_period: 3000ms}
+        \\  web: {image: alpine, depends_on: {job: {condition: service_completed_successfully}}}
+    , .{ .fallback = "test" });
+    const snapshot = wire.Snapshot{
+        .capacity = 3,
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    const steps = try build(arena, project.object, snapshot, .up);
+    const expected = [_]Action{ .pull, .create, .start, .wait, .create, .start, .create, .start };
+    try t.expectEqual(expected.len, steps.len);
+    for (steps, expected) |step, action| try t.expectEqual(action, step.action);
+    try t.expectEqualStrings("job", steps[3].service);
+    try t.expectEqual(3, steps[1].grace_s);
+    try t.expectEqual(10, steps[4].grace_s);
 }

@@ -206,6 +206,7 @@ test "reject malformed status lines, path injection and truncated attach frames"
 }
 
 pub const Response = struct {
+    receive_timeout_s: u16 = 20,
     data: [@import("compose/wire.zig").snapshot_max + 1024]u8 = undefined,
     len: usize = 0,
 
@@ -213,6 +214,7 @@ pub const Response = struct {
         if (self.len == self.data.len) return error.ResponseTooLarge;
         const space = self.data[self.len..];
         const n = c.read(fd, space.ptr, space.len);
+        if (n < 0 and std.c._errno().* == c.EAGAIN) return error.RequestTimeout;
         if (n < 0) return error.ReadFailed;
         self.len += @intCast(n);
         return n != 0;
@@ -248,8 +250,8 @@ pub const Response = struct {
         const fd = c.socket(c.AF_UNIX, c.SOCK_STREAM, 0);
         if (fd < 0) return error.SocketFailed;
         errdefer _ = c.close(fd);
-        const timeout = c.struct_timeval{ .tv_sec = 20, .tv_usec = 0 };
         for ([_]i32{ c.SO_RCVTIMEO, c.SO_SNDTIMEO }) |option| {
+            const timeout = c.struct_timeval{ .tv_sec = if (option == c.SO_RCVTIMEO) self.receive_timeout_s else 20, .tv_usec = 0 };
             if (c.setsockopt(fd, c.SOL_SOCKET, option, &timeout, @sizeOf(@TypeOf(timeout))) != 0)
                 return error.SocketFailed;
         }

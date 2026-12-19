@@ -16,6 +16,8 @@ const Options = struct {
     command: plan.Command,
     dry: bool,
     force: bool = false,
+    timeout_s: ?u8 = null,
+    selected: []const [:0]const u8 = &.{},
 };
 
 pub fn run(
@@ -25,6 +27,9 @@ pub fn run(
     out: *std.Io.Writer,
 ) !void {
     const services = project.get("services").?.object;
+    for (options.selected) |key| {
+        if (!services.contains(key)) return error.UnknownService;
+    }
     const solve = bake.Solve{
         .host = options.host,
         .environ = options.environ,
@@ -90,6 +95,18 @@ pub fn run(
             }
         }
     }
+    var kept: usize = 0;
+    for (steps) |step| {
+        if (options.selected.len != 0) {
+            for (options.selected) |key| {
+                if (std.mem.eql(u8, key, step.service)) break;
+            } else continue;
+        }
+        steps[kept] = step;
+        if (options.timeout_s) |seconds| steps[kept].grace_s = seconds;
+        kept += 1;
+    }
+    steps = steps[0..kept];
     for (steps) |step| try out.print("{s} {s}\n", .{ @tagName(step.action), step.service });
     if (!options.dry) {
         const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
@@ -157,11 +174,32 @@ const Engine = struct {
         return client.createLocal(self.path, req.route, req.body, &self.response);
     }
 
-    fn mutate(self: *Engine, action: plan.Action, id: Str) !void {
+    // Engine API v1.52 ContainerWait. The server retains the connection
+    // until exit, or replies immediately if the job already finished.
+    fn wait(self: *Engine, id: Str, service: Str) !void {
+        var buffer: [128]u8 = undefined;
+        const route = try std.fmt.bufPrint(&buffer, "/containers/{s}/wait?condition=not-running", .{id});
+        const previous = self.response.receive_timeout_s;
+        defer self.response.receive_timeout_s = previous;
+        self.response.receive_timeout_s = 300;
+        const bytes = try self.response.request(self.path, "POST", route, 200);
+        const result = try std.json.parseFromSlice(struct { StatusCode: u8 }, std.heap.page_allocator, bytes, .{});
+        defer result.deinit();
+        if (result.value.StatusCode != 0) {
+            std.debug.print("{s} exited with status {d}\n", .{ service, result.value.StatusCode });
+            return error.DependencyFailed;
+        }
+    }
+
+    fn mutate(self: *Engine, action: plan.Action, id: Str, grace_s: u8) !void {
+        const previous = self.response.receive_timeout_s;
+        defer self.response.receive_timeout_s = previous;
+        self.response.receive_timeout_s += grace_s;
+        var timed: [32]u8 = undefined;
         var buffer: [128]u8 = undefined;
         const suffix: Str = switch (action) {
             .start => "/start",
-            .stop => "/stop?t=2",
+            .stop, .restart => try std.fmt.bufPrint(&timed, "/{s}?t={d}", .{ @tagName(action), grace_s }),
             .remove => "",
             else => unreachable,
         };
@@ -208,7 +246,7 @@ const Launch = struct {
             self.failure = err;
             return;
         };
-        engine.mutate(.start, &self.id.?) catch |err| {
+        engine.mutate(.start, &self.id.?, 0) catch |err| {
             self.failure = err;
         };
     }
@@ -217,16 +255,18 @@ const Launch = struct {
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a created, running or exited container, so still attempt removal after stop.
 fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
-    var created: [wire.slots][64]u8 = undefined;
+    const Entry = struct { id: [64]u8, service: Str, rollback_grace_s: ?u8 };
+    var started: [model.services_max]Entry = undefined;
     var count: usize = 0;
     errdefer {
         while (count != 0) {
             count -= 1;
-            const id = &created[count];
-            engine.mutate(.stop, id) catch |err| {
+            const grace_s = started[count].rollback_grace_s orelse continue;
+            const id = &started[count].id;
+            engine.mutate(.stop, id, grace_s) catch |err| {
                 if (err != error.RequestRejected) std.log.warn("rollback stop: {t}", .{err});
             };
-            engine.mutate(.remove, id) catch |err| {
+            engine.mutate(.remove, id, 0) catch |err| {
                 std.log.warn("rollback remove {s}: {t}", .{ id, err });
             };
         }
@@ -238,8 +278,18 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
             errdefer std.debug.print("{s} {s} failed\n", .{ @tagName(step.action), step.service });
             switch (step.action) {
                 .pull => try engine.pull(step.request.?.image),
-                .keep => {},
-                .stop, .remove => try engine.mutate(step.action, step.id.?),
+                .keep => {
+                    started[count] = .{ .id = step.id.?[0..64].*, .service = step.service, .rollback_grace_s = null };
+                    count += 1;
+                },
+                .wait => {
+                    for (started[0..count]) |*entry| {
+                        if (!std.mem.eql(u8, step.service, entry.service)) continue;
+                        try engine.wait(&entry.id, step.service);
+                        break;
+                    } else unreachable;
+                },
+                .stop, .restart, .remove => try engine.mutate(step.action, step.id.?, step.grace_s),
                 .create, .start => unreachable,
             }
             index += 1;
@@ -258,11 +308,11 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
         jobs[0].run(engine.path);
         // Join every sibling before propagating any error. Record successful
         // creates in plan order so rollback stays deterministic.
-        for (jobs) |*job| {
+        for (jobs, 0..) |*job, i| {
             if (job.thread) |thread| thread.join();
             if (job.id) |id| {
-                std.debug.assert(count < created.len);
-                created[count] = id;
+                std.debug.assert(count < started.len);
+                started[count] = .{ .id = id, .service = job.request.owner.service, .rollback_grace_s = steps[index + i * 2].grace_s };
                 count += 1;
             }
         }

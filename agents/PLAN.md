@@ -30,10 +30,11 @@ Registry and CLI results below describe earlier probes.
 
 Prioritize common service options and lifecycle behavior before implementing
 the deploy specification. [Native Compose](COMPOSE.md) now accepts scalar and
-list commands and entrypoints plus explicit service_started dependencies.
+list commands and entrypoints. [Lifecycle support](COMPOSE.md#job-dependencies-and-shutdown)
+covers startup and completion dependencies, graceful stop and in-place restart.
 [Environment files and interpolation](COMPOSE.md#environment-files-and-interpolation)
-now cover project inputs, service variables and build arguments. Next candidates
-include health checks and dependency conditions, and graceful shutdown. Verify config
+now cover project inputs, service variables and build arguments. Next implement
+health checks and `service_healthy` dependencies. Verify config
 against Docker Compose and execution on a disposable pool for each slice.
 
 ## Future single-node Compose deployments

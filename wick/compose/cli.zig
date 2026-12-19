@@ -7,8 +7,9 @@ const Str = []const u8;
 const eq = std.mem.eql;
 
 pub const usage =
-    \\wick compose [-f FILE] [-p PROJECT] [--env-file FILE...] [--dry-run] [--parallel N] plan | ps | down
-    \\wick compose [OPTIONS] up -d [--build | --no-build] [--force-recreate]
+    \\wick compose [-f FILE] [-p PROJECT] [--env-file FILE...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS]
+    \\wick compose [OPTIONS] stop | restart [-t SECONDS] [SERVICE...]
+    \\wick compose [OPTIONS] up -d [-t SECONDS] [--build | --no-build] [--force-recreate]
     \\wick compose [OPTIONS] build [--builder NAME] [--with-dependencies] [--print]
     \\                   [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]
     \\wick compose [-f FILE] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | -q]
@@ -33,6 +34,32 @@ test "parallel flag clamps to the preparation budget" {
     for ([_]Str{ "", "0", "1_0", "-2", "x" }) |bad| {
         try t.expectError(error.Usage, parallelLimit(bad));
     }
+}
+
+fn lifecycleFlags(arena: std.mem.Allocator, flags: []const [:0]const u8, dry: *bool, timeout_s: *?u8) ![]const [:0]const u8 {
+    const filtered = try arena.alloc([:0]const u8, flags.len);
+    var n: usize = 0;
+    var j: usize = 0;
+    while (j < flags.len) : (j += 1) {
+        const arg = flags[j];
+        if (eq(u8, arg, "--dry-run")) {
+            dry.* = true;
+            continue;
+        }
+        const prefix = "--timeout=";
+        const raw = if (eq(u8, arg, "-t") or eq(u8, arg, "--timeout")) blk: {
+            j += 1;
+            if (j == flags.len) return error.Usage;
+            break :blk flags[j];
+        } else if (std.mem.startsWith(u8, arg, prefix)) arg[prefix.len..] else {
+            filtered[n] = arg;
+            n += 1;
+            continue;
+        };
+        if (timeout_s.* != null) return error.Usage;
+        timeout_s.* = try @import("lifecycle.zig").seconds(raw);
+    }
+    return filtered[0..n];
 }
 
 pub fn run(
@@ -97,9 +124,20 @@ pub fn run(
         }
         flags = filtered[0..n];
     }
+    const command = std.meta.stringToEnum(plan.Command, args[i]);
+    var timeout_s: ?u8 = null;
+    var selected: []const [:0]const u8 = &.{};
+    if (command) |op| {
+        if (op != .build and op != .ps) {
+            flags = try lifecycleFlags(arena, flags, &dry, &timeout_s);
+            if (op == .stop or op == .restart) {
+                selected = flags;
+                flags = &.{};
+            }
+        }
+    }
     const flag = if (flags.len == 0) "" else flags[0];
     const json = flags.len == 2 and eq(u8, flag, "--format") and eq(u8, flags[1], "json");
-    const command = std.meta.stringToEnum(plan.Command, args[i]);
     var force = false;
     var builds: @import("bake.zig").Options = .{};
     if (command) |op| {
@@ -114,8 +152,6 @@ pub fn run(
                 if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
                     if (detached) return error.Usage;
                     detached = true;
-                } else if (eq(u8, arg, "--dry-run")) {
-                    dry = true;
                 } else if (eq(u8, arg, "--force-recreate")) {
                     force = true;
                 } else if (builds.mode != .auto) {
@@ -156,7 +192,7 @@ pub fn run(
     var result = model.normalize(arena, bytes[0..len], .{
         .variables = &vars,
         .resolve_files = resolve_files and command != .build and command != .down and
-            command != .ps and !eq(u8, flag, "--services"),
+            command != .stop and command != .restart and command != .ps and !eq(u8, flag, "--services"),
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = project,
@@ -174,6 +210,8 @@ pub fn run(
             .environ = environ,
             .builds = builds,
             .force = force,
+            .timeout_s = timeout_s,
+            .selected = selected,
             .parallel = parallel orelse wire.parallel_default,
             .command = op,
             .dry = dry or op == .plan,

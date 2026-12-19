@@ -64,10 +64,45 @@ services:
 
 Both argv forms preserve `$$` for config and send a single dollar to the
 container. The shell in the example expands the variable inside the guest.
-Long dependencies support `service_started` with `required: true` and
-`restart: false` as defaults. Startup waits for the Engine start response.
-Health and successful completion conditions, optional dependencies and
-restart propagation are rejected.
+
+## Job dependencies and shutdown
+
+Short dependencies and `service_started` wait for the Engine start response.
+Use `service_completed_successfully` for one-shot jobs. Wick waits once per
+job ID before the first dependent, using Engine v1.52 ContainerWait with a
+300-second receive timeout. A failed wait or nonzero exit aborts startup and
+rolls back containers created during this invocation. Successful jobs remain
+available for logs until `down` or the next `up`, which recreates exited jobs.
+Long syntax defaults to `required: true` and `restart: false`. Health conditions,
+optional dependencies and restart propagation are rejected.
+
+```yaml
+services:
+  migrate:
+    image: alpine
+    command: [sh, -ec, "echo migrating"]
+  api:
+    image: alpine
+    command: sleep 300
+    stop_grace_period: 5s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+```
+
+`wick compose stop [SERVICE...]` stops running services in reverse dependency
+order and preserves containers. `wick compose restart [SERVICE...]` restarts
+running services in dependency order with the same IDs and settings.
+Both skip absent and stopped services. Use `up -d` to recreate exited services.
+Engine restrictions on in-place restart still apply, including active exec
+sessions and paused containers.
+
+Shutdown defaults to 10 seconds. The guest supports 0–30 whole seconds.
+Specify service durations in seconds or equivalent integral multiples of
+1000ms. Use `-t SECONDS` or `--timeout=SECONDS` to override the grace period
+for stop, restart, down or replacement and rollback during up. Zero forces
+immediate termination. Run `python3 wick/compose/lifecycle_test.py SOCKET`
+against a disposable pool with three free slots and Alpine available.
 
 ## Environment files and interpolation
 
@@ -445,7 +480,7 @@ Short dependencies imply startup order only.
    with equal settings and local digest is retained. Missing pulls are deduplicated
    and run before any removal. Replacements reuse the freed slot. Wick retains
    named volumes across `down` and leaves unlisted services alone.
-3. Execution uses Engine API v1.52 create, start, stop and delete. Full
+3. Execution uses Engine API v1.52 create, start, wait, stop, restart and delete. Full
    container IDs scope mutations. The snapshot advertises `parallelism`
    up to eight, defaulting to one for older servers. Consecutive independent
    create/start pairs for distinct image references run concurrently.

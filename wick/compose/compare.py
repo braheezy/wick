@@ -9,6 +9,14 @@ import sys
 import tempfile
 
 CASES = {
+    "lifecycle": """name: demo
+services:
+  job: {image: alpine, stop_grace_period: 2000ms}
+  app:
+    image: alpine
+    stop_grace_period: 10s
+    depends_on: {job: {condition: service_completed_successfully}}
+""",
     "variables": r"""name: demo
 services:
   app:
