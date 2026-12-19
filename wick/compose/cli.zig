@@ -10,6 +10,10 @@ pub const usage =
     \\wick compose [-f FILE] [-p PROJECT] [--env-file FILE...] [--profile NAME...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS] [SERVICE...]
     \\wick compose [OPTIONS] stop | restart [-t SECONDS] [SERVICE...]
     \\wick compose [OPTIONS] up -d [--scale SERVICE=N...] [-t SECONDS] [--build | --no-build] [--force-recreate] [--no-deps] [SERVICE...]
+    \\wick compose [OPTIONS] ps [-a] [-q | --services | --format json] [--status STATE] [SERVICE...]
+    \\wick compose [OPTIONS] logs [-f] [-t] [--tail N] [--index N] [--no-log-prefix] [SERVICE...]
+    \\wick compose [OPTIONS] exec [-T] [--index N] [-e KEY=VALUE] [-w DIR] SERVICE COMMAND...
+    \\wick compose [OPTIONS] run --rm [-T] [--no-deps] [-e KEY=VALUE] [-w DIR] SERVICE [COMMAND...]
     \\wick compose [OPTIONS] build [--builder NAME] [--with-dependencies] [--print]
     \\                   [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]
     \\wick compose [-f FILE] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | --profiles | -q]
@@ -68,6 +72,7 @@ pub fn run(
     host: Str,
     environ: std.process.Environ,
     out: *std.Io.Writer,
+    code: *u8,
 ) !void {
     if (args.len == 1 and eq(u8, args[0], "--help")) return out.writeAll(usage);
     var selection: @import("profiles.zig").Selection = .{};
@@ -134,8 +139,13 @@ pub fn run(
     }
     const command = std.meta.stringToEnum(plan.Command, args[i]);
     var timeout_s: ?u8 = null;
+    var commands: @import("commands.zig").Options = .{};
     if (command) |op| {
-        if (op != .build and op != .ps) {
+        if (op == .logs or op == .ps or op == .exec or op == .run) {
+            try commands.parse(arena, op, flags, &selection);
+            if (dry) return error.Usage;
+            flags = &.{};
+        } else if (op != .build) {
             flags = try lifecycleFlags(arena, flags, &dry, &timeout_s);
         }
     }
@@ -183,7 +193,7 @@ pub fn run(
                 } else return error.Usage;
             }
             if (!detached) return error.Usage;
-        } else {
+        } else if (op == .stop or op == .restart or op == .down) {
             selection.mode = .lifecycle;
             for (flags) |arg| {
                 if (std.mem.startsWith(u8, arg, "-")) return error.Usage;
@@ -220,7 +230,7 @@ pub fn run(
         .selection = &selection,
         .variables = &vars,
         .resolve_files = resolve_files and command != .build and command != .down and
-            command != .stop and command != .restart and command != .ps and !eq(u8, flag, "--services") and !eq(u8, flag, "--profiles"),
+            command != .stop and command != .restart and command != .ps and command != .exec and command != .logs and !eq(u8, flag, "--services") and !eq(u8, flag, "--profiles"),
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = project,
@@ -234,6 +244,8 @@ pub fn run(
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
         builds.directory = std.mem.span(absolute);
         return @import("execute.zig").run(arena, result.object, .{
+            .commands = commands,
+            .code = code,
             .host = host,
             .environ = environ,
             .builds = builds,

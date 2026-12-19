@@ -98,6 +98,48 @@ The three-slot stack test exercises a profiled tool, worker and database,
 a linked build input and inactive peers with unavailable inputs. It verifies
 container IDs across repeated startup, forced replacement and teardown.
 
+## Inspection and one-off commands
+
+```sh
+wick compose ps -a
+wick compose ps -q api
+wick compose ps --format json
+wick compose logs -f --tail 20 api db
+wick compose exec -T --index 2 api sh -c 'pwd && env'
+wick compose run --rm -T -e MODE=test -w /app api ./test
+```
+
+The client selects project and service owners from a validated Wick pool
+snapshot, then addresses the full container IDs. The reference CLI is Docker
+Compose 5.8.1. Wick uses Engine v1.52 ContainerLogs, ExecCreate, ExecStart,
+ExecInspect, ContainerAttach and ContainerWait.
+
+- `ps` lists running containers by default. Use `-a` for all states,
+  `--status` for running, created or exited, `--services` for distinct
+  service names or `-q` for IDs. JSON emits one object per line with ID,
+  Name, Project, Service and State.
+- `logs` reads retained output and `-f` follows the selected containers
+  concurrently. Use `--index N`, `--tail N`, `-t` for timestamps or
+  `--no-log-prefix`. The pool permits 32 simultaneous live log subscriptions.
+  Interrupting the reader leaves the services running.
+- `exec` selects replica 1 unless given `--index N`. The existing guest
+  exec path limits output to 4 KiB. Disconnecting the client does not
+  signal the guest exec process.
+- `run --rm` creates one temporary container on the service network with
+  its own generated DNS alias. It inherits the service environment, mounts,
+  secrets and entrypoint. Arguments replace the command. Service port
+  publications, replica count and health checks are omitted. Dependencies
+  start first unless given `--no-deps` and remain available after exit.
+  SIGINT and SIGTERM during the attached run request forced removal using
+  the temporary container ID.
+- Both command paths use non-TTY output with separate stdout and stderr
+  and propagate guest exit status. They accept `-T`, `-w DIR` and repeated
+  `-e KEY=VALUE`. Interactive stdin and terminal allocation remain open.
+
+The disposable three-slot stack test verifies exit 17 on both command paths,
+interrupted follow and foreground removal, stable service IDs, dependency
+startup and live output from replica 2 while replica 1 stays idle.
+
 ## Service mounts
 
 Combine live source, a nested dependency volume and a separate config file

@@ -45,7 +45,7 @@ projects from running unchanged.
 | 1 | Publish multiple ports | [Implemented](COMPOSE.md#local-tcp-ports). Verified five TCP mappings on three BusyBox services, host conflicts, listener rollback, independent restart, replacement and teardown. |
 | 2 | Mount source and dependencies together | [Implemented](COMPOSE.md#service-mounts). Verified a project bind, a nested dependency volume, a config file, a writable subdirectory and two cache views. Tested live edits, restart, denied paths and partial setup cleanup. |
 | 3 | Select local services | [Implemented](COMPOSE.md#profiles-and-service-selection). Verified profiles, explicit targets, transitive dependencies, `--no-deps`, isolated build inputs and preservation of unrelated containers. |
-| 4 | Inspect and run commands | Cover `compose ps`, `logs -f`, `exec` and one-off `run --rm` for development and test commands. Verify output, exit status, interruption and cleanup. |
+| 4 | Inspect and run commands | [Implemented for non-interactive commands](COMPOSE.md#inspection-and-one-off-commands). Verified `ps`, multi-replica `logs -f`, `exec` and `run --rm` with output, exit status, interruption and cleanup on a disposable pool. |
 | 5 | Load project overrides | Support multiple `-f` files and conventional local overrides. Check merge precedence, interpolation per file, relative paths and stable plans after equivalent edits. |
 
 Compare normalized configuration with Docker Compose and exercise each

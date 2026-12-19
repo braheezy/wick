@@ -13,7 +13,7 @@ const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub const Command = enum { up, down, stop, restart, ps, plan, build };
+pub const Command = enum { up, down, stop, restart, ps, plan, build, logs, exec, run };
 pub const Action = enum { pull, keep, wait, healthy, restart, stop, remove, create, start };
 pub const Step = struct {
     action: Action,
@@ -72,11 +72,12 @@ const Inventory = struct {
         snapshot: wire.Snapshot,
         project: Str,
         services: Map,
+        temporary: ?Str,
     ) !Budget {
         var budget = Budget{};
         for (snapshot.containers, 0..) |container, i| {
             const own = if (container.owner) |o| eq(u8, o.project, project) else false;
-            if (own) {
+            if (own and (temporary == null or !eq(u8, temporary.?, container.owner.?.service))) {
                 const key = container.owner.?.service;
                 if (services.getIndex(key)) |idx| {
                     self.next[i] = self.heads[idx];
@@ -176,18 +177,18 @@ pub fn build(
     snapshot: wire.Snapshot,
     command: Command,
 ) ![]Step {
-    return reconcile(arena, project, snapshot, command, null);
+    return reconcile(arena, project, snapshot, command, null, null);
 }
 
-pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, force: ?Map) ![]Step {
+pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, force: ?Map, temporary: ?Str) ![]Step {
     try validate(arena, snapshot);
     const name = project.get("name").?.string;
     const services = project.get("services").?.object;
     const indices = try model.order(services);
     const order = indices[0..services.count()];
     var inventory = Inventory{};
-    var budget = try inventory.index(arena, snapshot, name, services);
-    const starting = command == .up or command == .plan;
+    var budget = try inventory.index(arena, snapshot, name, services, temporary);
+    const starting = command == .up or command == .plan or command == .run;
     if (starting) {
         var needed = budget.count;
         for (services.values()) |service| {
@@ -218,7 +219,8 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                 .service = services.values()[index].object,
                 .snapshot = snapshot,
             }, &budget);
-            const alias = try std.ascii.allocLowerString(arena, key);
+            const one_off = temporary != null and eq(u8, temporary.?, key);
+            const alias = if (one_off) try uniqueAlias(arena) else try std.ascii.allocLowerString(arena, key);
             const slot = try budget.aliases.getOrPut(arena, alias);
             if (slot.found_existing) return error.DuplicateDNSName;
             const request = template.request;
@@ -237,6 +239,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                 }
             }
             try template.expand(arena, &startup, &inventory, budget.reserved, .{
+                .temporary_alias = if (one_off) alias else null,
                 .desired = desired,
                 .digest = local,
                 // An empty target set means the entire active project.
@@ -278,6 +281,12 @@ const Input = struct {
     snapshot: wire.Snapshot,
 };
 
+fn uniqueAlias(arena: Allocator) !Str {
+    var random: [8]u8 = undefined;
+    std.c.arc4random_buf(&random, random.len);
+    return std.fmt.allocPrint(arena, "run-{s}", .{std.fmt.bytesToHex(random, .lower)});
+}
+
 const Config = struct {
     Image: Str,
     Cmd: Value,
@@ -316,6 +325,7 @@ const Template = struct {
     const Target = struct {
         desired: u16,
         digest: ?Str,
+        temporary_alias: ?Str,
         force: bool,
         grace_s: u8,
     };
@@ -351,7 +361,7 @@ const Template = struct {
                 .service = key,
                 .number = number,
                 .action = .create,
-                .request = try self.create(arena, number, reserved),
+                .request = try self.create(arena, number, reserved, target.temporary_alias),
                 .grace_s = target.grace_s,
             });
             try startup.append(arena, .{
@@ -362,9 +372,10 @@ const Template = struct {
         }
     }
 
-    fn create(self: *const Template, arena: Allocator, number: u16, reserved: Names) !Request {
+    fn create(self: *const Template, arena: Allocator, number: u16, reserved: Names, alias: ?Str) !Request {
         var owner = self.request.owner;
         owner.number = number;
+        if (alias) |key| owner.service = key;
         var result = self.request;
         var config = self.config;
         config.WickCompose = owner;
@@ -375,7 +386,15 @@ const Template = struct {
         if (reserved.count() != 0 and reserved.contains(std.ascii.lowerString(&folded, name)))
             return error.NameInUse;
         result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
-        result.body = try config.encode(arena, self.probe, self.vip);
+        result.body = if (alias != null) try std.json.Stringify.valueAlloc(arena, .{
+            .Image = config.Image,
+            .Cmd = config.Cmd,
+            .Entrypoint = config.Entrypoint,
+            .Env = config.Env,
+            .WorkingDir = config.WorkingDir,
+            .WickCompose = owner,
+            .HostConfig = .{ .NetworkMode = config.HostConfig.NetworkMode, .Mounts = config.HostConfig.Mounts, .AutoRemove = true },
+        }, .{}) else try config.encode(arena, self.probe, self.vip);
         return result;
     }
 };

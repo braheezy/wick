@@ -9,6 +9,8 @@ const wire = @import("wire.zig");
 const Str = []const u8;
 
 const Options = struct {
+    commands: @import("commands.zig").Options,
+    code: *u8,
     host: Str,
     environ: std.process.Environ,
     builds: bake.Options,
@@ -46,10 +48,12 @@ pub fn run(
     const project = try options.selection.runtimeProject(arena, build_project);
     const services = project.get("services").?.object;
     try options.scales.apply(arena, services);
+    const temporary = if (options.command == .run) options.commands.target else null;
+    if (temporary != null) try options.commands.override(arena, services);
     var engine = try Engine.init(options.host);
     var storage: [wire.query_max]u8 = undefined;
     var query = std.Io.Writer.fixed(&storage);
-    const startup = options.command == .up or options.command == .plan;
+    const startup = options.command == .up or options.command == .plan or options.command == .run;
     if (startup) {
         if (services.count() > wire.slots) return error.InsufficientServiceSlots;
         try query.writeAll(wire.images_query);
@@ -61,32 +65,17 @@ pub fn run(
         }
     } else try query.writeAll(wire.route);
     var snapshot = try engine.read(arena, query.buffered());
-    if (options.command == .ps) {
-        try out.writeAll("NAME\tSERVICE\tSTATE\tPORTS\n");
-        for (snapshot.containers) |record| {
-            const owner = record.owner orelse continue;
-            if (!std.mem.eql(u8, owner.project, project.get("name").?.string)) continue;
-            if (!services.contains(owner.service)) continue;
-            try out.print("{s}\t{s}\t{s}\t", .{
-                record.name, owner.service, @tagName(record.state),
-            });
-            if (record.state == .running) {
-                for (record.bindings, 0..) |b, i| {
-                    if (i != 0) try out.writeAll(", ");
-                    try out.print("127.0.0.1:{d}->{d}/tcp", .{ b.host, b.guest });
-                }
-            }
-            try out.writeByte('\n');
-        }
+    if (options.command == .ps or options.command == .logs or options.command == .exec) {
+        options.code.* = try options.commands.inspect(arena, options.command, project, snapshot, engine.path, &engine.response, out);
         return;
     }
     // Preflight capacity, mounts and conflicts before touching any image.
-    var steps = try plan.reconcile(arena, project, snapshot, options.command, options.force);
+    var steps = try plan.reconcile(arena, project, snapshot, options.command, options.force, temporary);
     if (startup) {
         const selection = try bake.Selection.startupFor(build_services, services, snapshot.images, options.builds);
         if (selection.any()) {
             const bytes = try bake.document(arena, build_project, selection, options.builds);
-            try selection.describe(build_services, out);
+            if (temporary == null) try selection.describe(build_services, out);
             if (options.dry) {
                 // The resulting digests determine which containers can be kept.
                 try out.writeAll("replan after build\n");
@@ -94,7 +83,7 @@ pub fn run(
             }
             try solve.run(arena, build_project, selection, bytes);
             snapshot = try engine.read(arena, query.buffered());
-            steps = try plan.reconcile(arena, project, snapshot, options.command, options.force);
+            steps = try plan.reconcile(arena, project, snapshot, options.command, options.force, temporary);
             for (services.values(), snapshot.images) |service, image| {
                 if (@import("replicas.zig").count(service.object) == 0) continue;
                 if ((service.object.contains("build") or model.neverPull(service.object)) and
@@ -109,6 +98,7 @@ pub fn run(
         for (steps) |*step| step.grace_s = seconds;
     }
     for (steps) |step| {
+        if (temporary != null) break;
         try out.print("{s} {s}", .{ @tagName(step.action), step.service });
         if (step.number != 1) try out.print("[{d}]", .{step.number});
         try out.writeByte('\n');
@@ -127,11 +117,21 @@ pub fn run(
             errdefer std.debug.print("services.{s}.secrets: ", .{step.service});
             try resolveSecrets(arena, &step.request.?, options.environ);
         }
-        if (options.command == .up) {
+        if (options.command == .up or temporary != null) {
             try checkSources(arena, snapshot, steps);
             try checkPorts(snapshot, steps);
         }
-        try apply(steps, &engine, limit);
+        if (temporary) |key| {
+            // The target is the sole root of this dependency closure. Keep its
+            // create/start pair out of detached parallel batches.
+            if (steps.len < 2) return error.InvalidRunPlan;
+            const last = steps.len - 2;
+            const target = steps[last];
+            if (target.action != .create or !std.mem.eql(u8, key, target.service) or
+                steps[last + 1].action != .start) return error.InvalidRunPlan;
+            try apply(steps[0..last], &engine, limit);
+            options.code.* = try @import("stream.zig").run(arena, engine.path, &engine.response, target.request.?);
+        } else try apply(steps, &engine, limit);
     }
 }
 

@@ -1,0 +1,209 @@
+// Docker Engine v1.52 ContainerLogs, ExecCreate/Start/Inspect,
+// ContainerAttach/Wait and the non-TTY multiplexed stream format.
+const std = @import("std");
+const c = @import("c");
+const client = @import("../client.zig");
+const wire = @import("wire.zig");
+const Options = @import("commands.zig").Options;
+const Str = []const u8;
+const Allocator = std.mem.Allocator;
+
+// A read may split the header or body anywhere. Never allocate from the
+// declared frame size. Prefix each logical log line, even across packets.
+const Decoder = struct {
+    header: [8]u8 = undefined,
+    used: usize = 0,
+    remaining: u32 = 0,
+    prefix: Str = "",
+    line_start: [2]bool = .{ true, true },
+
+    fn feed(self: *Decoder, bytes: Str) !void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            if (self.remaining == 0) {
+                const n = @min(rest.len, 8 - self.used);
+                @memcpy(self.header[self.used..][0..n], rest[0..n]);
+                self.used += n;
+                rest = rest[n..];
+                if (self.used < 8) return;
+                self.used = 0;
+                if (self.header[0] != 1 and self.header[0] != 2) return error.InvalidFrame;
+                if (std.mem.readInt(u24, self.header[1..4], .big) != 0) return error.InvalidFrame;
+                self.remaining = std.mem.readInt(u32, self.header[4..8], .big);
+                continue;
+            }
+            const n = @min(rest.len, self.remaining);
+            try self.output(self.header[0], rest[0..n]);
+            self.remaining -= @intCast(n);
+            rest = rest[n..];
+        }
+    }
+
+    fn output(self: *Decoder, fd: u8, data: Str) !void {
+        if (self.prefix.len == 0) return client.writeAll(fd, data);
+        var rest = data;
+        while (rest.len > 0) {
+            if (self.line_start[fd - 1]) try client.writeAll(fd, self.prefix);
+            const end = if (std.mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
+            try client.writeAll(fd, rest[0..end]);
+            self.line_start[fd - 1] = rest[end - 1] == '\n';
+            rest = rest[end..];
+        }
+    }
+
+    fn finish(self: *const Decoder) !void {
+        if (self.remaining != 0 or self.used != 0) return error.TruncatedFrame;
+    }
+};
+
+fn drain(fds: []std.c.pollfd, decoders: []Decoder) !void {
+    var active = decoders.len;
+    var buffer: [32768]u8 = undefined;
+    while (active != 0) {
+        if (std.c.poll(fds.ptr, @intCast(fds.len), -1) < 0) {
+            if (std.c.errno(-1) == .INTR) continue;
+            return error.PollFailed;
+        }
+        if (fds.len > decoders.len and fds[decoders.len].revents != 0) return error.Cancelled;
+        for (fds[0..decoders.len], decoders) |*entry, *decoder| {
+            if (entry.revents == 0 or entry.fd < 0) continue;
+            const count = c.read(entry.fd, &buffer, buffer.len);
+            if (count < 0) return error.ReadFailed;
+            if (count == 0) {
+                try decoder.finish();
+                _ = c.close(entry.fd);
+                entry.fd = -1;
+                active -= 1;
+            } else try decoder.feed(buffer[0..@intCast(count)]);
+        }
+    }
+}
+
+pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []const wire.Container, opts: Options) !void {
+    const fds = try arena.alloc(std.c.pollfd, records.len);
+    const decoders = try arena.alloc(Decoder, records.len);
+    var opened: usize = 0;
+    defer for (fds[0..opened]) |entry| {
+        if (entry.fd >= 0) _ = c.close(entry.fd);
+    };
+    for (records, fds, decoders) |record, *entry, *decoder| {
+        const owner = record.owner.?;
+        const route = try std.fmt.allocPrint(arena, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}", .{ record.id, opts.follow, opts.timestamps, opts.tail });
+        entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
+        opened += 1;
+        decoder.* = .{ .prefix = if (opts.prefix) try std.fmt.allocPrint(arena, "{s}-{d} | ", .{ owner.service, owner.number }) else "" };
+        try decoder.feed(response.data[0..response.len]);
+    }
+    try drain(fds, decoders);
+}
+
+pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
+    const config = @import("../protocol.zig").ExecConfig{
+        .Cmd = opts.argv,
+        .WorkingDir = opts.directory,
+        .Env = opts.env.items,
+        .AttachStdout = true,
+        .AttachStderr = true,
+    };
+    try config.validate();
+    const body = try std.json.Stringify.valueAlloc(arena, config, .{});
+    const create = try std.fmt.allocPrint(arena, "/{s}/exec", .{id});
+    const key = try client.createLocal(path, create, body, response);
+    const start = try std.fmt.allocPrint(arena, "/exec/{s}/start", .{&key});
+    var fds = [_]std.c.pollfd{.{ .fd = try response.open(path, "POST", start, "{}", 101), .events = std.c.POLL.IN }};
+    defer if (fds[0].fd >= 0) {
+        _ = c.close(fds[0].fd);
+    };
+    var decoders = [_]Decoder{.{}};
+    try decoders[0].feed(response.data[0..response.len]);
+    try drain(&fds, &decoders);
+    const route = try std.fmt.allocPrint(arena, "/exec/{s}/json", .{&key});
+    const status = try response.request(path, "GET", route, 200);
+    const result = try std.json.parseFromSliceLeaky(struct { Running: bool, ExitCode: u8 }, arena, status, .{ .ignore_unknown_fields = true });
+    if (result.Running) return error.ExecStillRunning;
+    return result.ExitCode;
+}
+
+// The one-shot CLI installs handlers only around the foreground container.
+// Wake poll through a nonblocking pipe. Cleanup stays on the main thread.
+var wake_fd: std.atomic.Value(i32) = .init(-1);
+var interrupted: std.atomic.Value(u8) = .init(0);
+
+fn interrupt(signal: std.posix.SIG) callconv(.c) void {
+    const fd = wake_fd.load(.acquire);
+    if (fd < 0) return;
+    interrupted.store(if (signal == .INT) 130 else 143, .release);
+    _ = c.write(fd, "x", 1);
+}
+
+pub fn run(arena: Allocator, path: Str, response: *client.Response, req: @import("plan.zig").Request) !u8 {
+    const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (pipe) |fd| {
+        _ = c.close(fd);
+    };
+    interrupted.store(0, .release);
+    wake_fd.store(pipe[1], .release);
+    defer wake_fd.store(-1, .release);
+    const posix = std.posix;
+    const act: posix.Sigaction = .{ .handler = .{ .handler = interrupt }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART };
+    var old_int: posix.Sigaction = undefined;
+    var old_term: posix.Sigaction = undefined;
+    posix.sigaction(.INT, &act, &old_int);
+    defer posix.sigaction(.INT, &old_int, null);
+    posix.sigaction(.TERM, &act, &old_term);
+    defer posix.sigaction(.TERM, &old_term, null);
+    var old_pipe: posix.Sigaction = undefined;
+    const ignore: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+    posix.sigaction(.PIPE, &ignore, &old_pipe);
+    defer posix.sigaction(.PIPE, &old_pipe, null);
+    const id = try client.createLocal(path, req.route, req.body, response);
+    return attached(arena, path, response, &id, pipe[0]) catch |err| {
+        var buf: [128]u8 = undefined;
+        const route = try std.fmt.bufPrint(&buf, "/containers/{s}?force=1", .{&id});
+        _ = response.request(path, "DELETE", route, 204) catch |failure| {
+            std.log.warn("one-off cleanup {s} failed with {t}", .{ &id, failure });
+        };
+        const code = interrupted.load(.acquire);
+        if (code != 0) return code;
+        return err;
+    };
+}
+
+fn attached(arena: Allocator, path: Str, response: *client.Response, id: Str, cancel: i32) !u8 {
+    var fds = [_]std.c.pollfd{
+        .{ .fd = try response.post(path, id, "/attach?stream=1&stdout=1&stderr=1", "", 101), .events = std.c.POLL.IN },
+        .{ .fd = cancel, .events = std.c.POLL.IN },
+    };
+    defer if (fds[0].fd >= 0) {
+        _ = c.close(fds[0].fd);
+    };
+    if (response.len != 0) return error.EarlyOutput;
+    const wait = try arena.create(client.Response);
+    wait.* = .{};
+    const waiter = try wait.post(path, id, "/wait?condition=removed", "", 200);
+    defer _ = c.close(waiter);
+    if (interrupted.load(.acquire) != 0) return error.Cancelled;
+    const start = try response.post(path, id, "/start", "", 204);
+    _ = c.close(start);
+    var decoders = [_]Decoder{.{}};
+    try drain(&fds, &decoders);
+    try wait.finish(waiter);
+    const result = try std.json.parseFromSliceLeaky(struct { StatusCode: u8 }, arena, wait.data[0..wait.len], .{});
+    return result.StatusCode;
+}
+
+test "multiplex parser bounds partial headers and never allocates from a frame length" {
+    const t = std.testing;
+    var decoder: Decoder = .{};
+    const empty = [_]u8{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    for (0..8) |split| {
+        try decoder.feed(empty[0..split]);
+        if (split != 0) try t.expectError(error.TruncatedFrame, decoder.finish());
+        try decoder.feed(empty[split..]);
+        try decoder.finish();
+    }
+    try t.expectError(error.InvalidFrame, decoder.feed(&.{ 3, 0, 0, 0, 0, 0, 0, 0 }));
+    try t.expectError(error.InvalidFrame, decoder.feed(&.{ 1, 1, 0, 0, 0, 0, 0, 0 }));
+    try decoder.feed(&.{ 2, 0, 0, 0, 255, 255, 255, 255 });
+    try t.expectError(error.TruncatedFrame, decoder.finish());
+}

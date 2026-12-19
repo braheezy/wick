@@ -52,6 +52,82 @@ def attached_runs(env, invoke, streaming):
     print("Verified four overlapping attached runs, stream isolation, exit codes and output bounds")
 
 
+def commands(wick, config, env, compose, invoke, inspect):
+    import signal
+
+    def command(*args, status=0):
+        result = subprocess.run([wick, "compose", *args], cwd=config.parent, env=env,
+                                text=True, capture_output=True, timeout=15)
+        assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
+        return result.stdout, result.stderr
+
+    def interrupt(args, expected):
+        child = subprocess.Popen([wick, "compose", *args], cwd=config.parent, env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert select.select([child.stdout], [], [], 10)[0], args
+            line = child.stdout.readline()
+            if not line:
+                raise AssertionError((args, child.communicate(timeout=5)))
+            assert line == b"ready\n", (args, line)
+            child.send_signal(signal.SIGINT)
+            output = child.communicate(timeout=10)
+            assert child.returncode == expected, (args, child.returncode, output)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+    services = dict(db=dict(image="alpine", command="sleep 300"),
+                    app=dict(image="alpine", command=["sh", "-c", "echo old; echo ready; sleep 300"],
+                             environment={"VALUE": "initial"}, depends_on=["db"]))
+    config.write_text(json.dumps(dict(name="trial", services=services)))
+    compose("up", "-d")
+    original = {name: inspect(name)["Id"] for name in services}
+    assert compose("ps", "-q", "app").strip() == original["app"]
+    assert set(compose("ps", "--services").splitlines()) == set(services)
+    assert json.loads(compose("ps", "--format", "json", "db"))["ID"] == original["db"]
+    args = ["-T", "-w", "/tmp", "-e", "VALUE=changed", "app", "sh", "-c",
+            'echo "$VALUE:$PWD"; echo problem >&2; exit 17']
+    assert command("exec", "--index", "1", *args, status=17) == ("changed:/tmp\n", "problem\n")
+    compose("exec", "--index", "2", "app", "true", fail=True)
+    assert compose("logs", "--tail=1", "app") == "app-1 | ready\n"
+    interrupt(["logs", "-f", "--tail", "1", "--no-log-prefix", "app"], -signal.SIGINT)
+    assert command("run", "--rm", *args, status=17) == ("changed:/tmp\n", "problem\n")
+    interrupt(["run", "--rm", "--no-deps", "app", "sh", "-c", "echo ready; sleep 300"], 130)
+    assert len(invoke("docker", "ps", "-aq").splitlines()) == 2
+    assert all(inspect(name)["Id"] == original[name] for name in services)
+    compose("stop", "-t", "0", "app")
+    assert not compose("ps", "-q", "app")
+    assert compose("ps", "--status", "exited", "-q").strip() == original["app"]
+    assert len(compose("ps", "-aq").splitlines()) == 2
+    compose("down", "-t", "0")
+    assert command("run", "--rm", "app", "echo", "done") == ("done\n", "")
+    assert compose("ps", "--services") == "db\n"
+    compose("down", "-t", "0")
+    # Follow both replicas before releasing the second one. An idle first
+    # socket must never hold up the second replica's new output.
+    script = "echo waiting; while [ ! -f /tmp/go ]; do sleep 0.05; done; echo live; sleep 300"
+    config.write_text(json.dumps(dict(name="trial", services=dict(
+        worker=dict(image="alpine", scale=2, command=["sh", "-ec", script])))))
+    compose("up", "-d")
+    follower = subprocess.Popen([wick, "compose", "logs", "-f", "worker"], cwd=config.parent,
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    try:
+        def line():
+            assert select.select([follower.stdout], [], [], 5)[0]
+            return follower.stdout.readline()
+        assert {line(), line()} == {b"worker-1 | waiting\n", b"worker-2 | waiting\n"}
+        compose("exec", "--index=2", "worker", "touch", "/tmp/go")
+        assert line() == b"worker-2 | live\n"
+        assert compose("logs", "--index", "1", "--no-log-prefix", "worker") == "waiting\n"
+    finally:
+        follower.terminate()
+        follower.wait(timeout=5)
+    compose("down", "-t", "0")
+    print("Verified Compose ps, logs, exec, run, interruption and one-off cleanup")
+
+
 def profiles(config, compose, inspect):
     # Only three slots. The peer shares the target's profile but must never
     # consume one, open a file, build an image or contact a registry.
@@ -216,6 +292,7 @@ def exercise(wick, root, host, mode, stage):
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
+        commands(wick, config, env, compose, invoke, inspect)
         profiles(config, compose, inspect)
         return multi_mount(root, config, compose, invoke, inspect)
     if mode == "slots=12":

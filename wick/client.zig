@@ -18,12 +18,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "compose")) {
-        composeCommand(args[2..], host, init.environ) catch |err| {
+        const code = composeCommand(args[2..], host, init.environ) catch |err| {
             std.debug.print("wick compose: {s}\n", .{@errorName(err)});
             if (err == error.Usage) std.debug.print("{s}", .{@import("compose/cli.zig").usage});
             std.process.exit(1);
         };
-        return;
+        std.process.exit(code);
     }
     if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 5 or args.len > 70 or
         !std.mem.eql(u8, args[1], "run"))
@@ -44,12 +44,14 @@ fn buildCommand(args: []const [:0]const u8, host: Str, environ: std.process.Envi
     try builder.build(args);
 }
 
-fn composeCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ) !void {
+fn composeCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ) !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var output: std.Io.Writer.Allocating = .init(arena.allocator());
-    try @import("compose/cli.zig").run(arena.allocator(), args, host, environ, &output.writer);
+    var code: u8 = 0;
+    try @import("compose/cli.zig").run(arena.allocator(), args, host, environ, &output.writer, &code);
     try writeAll(1, output.written());
+    return code;
 }
 
 fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, response: *Response) ![64]u8 {
@@ -175,7 +177,7 @@ fn streams(bytes: Str) !void {
     }
 }
 
-fn writeAll(fd: i32, bytes: Str) !void {
+pub fn writeAll(fd: i32, bytes: Str) !void {
     var rest = bytes;
     while (rest.len != 0) {
         const n = c.write(fd, rest.ptr, rest.len);
@@ -220,11 +222,11 @@ pub const Response = struct {
         return n != 0;
     }
 
-    fn finish(self: *Response, fd: i32) !void {
+    pub fn finish(self: *Response, fd: i32) !void {
         while (try self.read(fd)) {}
     }
 
-    fn post(self: *Response, path: Str, id: Str, action: Str, body: Str, expected: u16) !i32 {
+    pub fn post(self: *Response, path: Str, id: Str, action: Str, body: Str, expected: u16) !i32 {
         const base: Str = if (std.mem.startsWith(u8, action, "/images/")) "" else "/containers";
         const separator: Str = if (id.len == 0) "" else "/";
         var buffer: [384]u8 = undefined;
@@ -241,7 +243,7 @@ pub const Response = struct {
         return self.data[0..self.len];
     }
 
-    fn open(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16) !i32 {
+    pub fn open(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16) !i32 {
         var address = std.mem.zeroes(c.struct_sockaddr_un);
         if (path.len >= address.sun_path.len) return error.PathTooLong;
         address.sun_family = c.AF_UNIX;
@@ -287,6 +289,8 @@ test {
     _ = @import("compose/plan.zig");
     _ = @import("compose/execute.zig");
     _ = @import("compose/cli.zig");
+    _ = @import("compose/commands.zig");
+    _ = @import("compose/stream.zig");
     _ = @import("compose/bake.zig");
     _ = @import("compose/build_config.zig");
 }
