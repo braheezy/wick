@@ -166,6 +166,70 @@ def profiles(config, compose, inspect):
     print("Verified targeted startup, transitive dependencies, profile isolation and teardown")
 
 
+def networks(root, config, compose, invoke, inspect):
+    bridge = {"default": {"name": "team.local"}}
+    app = dict(image="alpine", command=["sh", "-ec",
+               "while :; do printf 'HTTP/1.0 200 OK\\r\\nContent-Length: 6\\r\\n\\r\\nready\\n' "
+               "| nc -l -p 8080 >/dev/null; done"],
+               extra_hosts=["local.test=127.0.0.1", "v6:[::1]", "mac.test:host-gateway"])
+    project = dict(name="trial", services=dict(api=app), networks=bridge)
+    config.write_text(json.dumps(project))
+    compose("up", "-d")
+    original = inspect("api")
+    assert original["HostConfig"]["NetworkMode"] == "team.local"
+    assert original["NetworkSettings"]["Networks"]["team.local"]["IPAddress"].startswith("10.74.")
+    assert sorted(original["HostConfig"]["ExtraHosts"]) == [
+        "local.test:127.0.0.1", "mac.test:host-gateway", "v6:::1"]
+    hosts = compose("exec", "api", "cat", "/etc/hosts")
+    assert "10.74.0.1\tmac.test" in hosts and "::1\tv6" in hosts
+    assert compose("exec", "api", "wget", "-qO-", "http://local.test:8080/") == "ready\n"
+    app["extra_hosts"] = {"v6": "::1", "local.test": "127.0.0.1", "mac.test": "host-gateway"}
+    config.write_text(json.dumps(project))
+    assert compose("plan") == "keep api\n"
+    compose("restart", "-t", "0", "api")
+    assert compose("exec", "api", "cat", "/etc/hosts") == hosts
+
+    # Verify the bridge gateway is not a transparent Mac loopback proxy.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        address = listener.getsockname()
+        with socket.create_connection(address, timeout=1), listener.accept()[0]:
+            pass
+        compose("exec", "api", "nc", "-w", "1", "mac.test", str(address[1]), fail=True)
+        assert not select.select([listener], [], [], 0.1)[0]
+
+    other = root / "peer.yml"
+    args = ("-f", other.name)
+    peer = dict(image="alpine", command="sleep 300")
+    other.write_text(json.dumps(dict(name="second", services=dict(worker=peer))))
+    compose(*args, "up", "-d", fail=True)
+    other.write_text(json.dumps(dict(name="second", networks=bridge, services=dict(api=peer))))
+    compose(*args, "up", "-d", fail=True)
+    assert len(invoke("docker", "ps", "-aq").splitlines()) == 1
+    other.write_text(json.dumps(dict(name="second", networks=bridge, services=dict(worker=peer))))
+    compose(*args, "up", "-d")
+    assert compose(*args, "exec", "worker", "wget", "-qO-", "http://api:8080/") == "ready\n"
+    project["networks"] = {"default": {"name": "different"}}
+    config.write_text(json.dumps(project))
+    compose("up", "-d", fail=True)
+    assert inspect("api")["Id"] == original["Id"]
+    compose(*args, "down", "-t", "0")
+    compose("up", "-d", "-t", "0")
+    changed = inspect("api")
+    assert changed["Id"] != original["Id"]
+    assert changed["HostConfig"]["NetworkMode"] == "different"
+    app["extra_hosts"]["new.test"] = "192.0.2.45"
+    config.write_text(json.dumps(project))
+    compose("up", "-d", "-t", "0")
+    assert inspect("api")["Id"] != changed["Id"]
+    assert "192.0.2.45\tnew.test" in compose("exec", "api", "cat", "/etc/hosts")
+    compose("down", "-t", "0")
+    invoke("docker", "run", "--rm", "--network", "none", "--add-host", "test:127.0.0.1",
+           "alpine", "grep", "test", "/etc/hosts")
+    print("Verified named network sharing, isolation, DNS, host mappings and Mac loopback boundary")
+
+
 def labels(root, config, compose, invoke, inspect):
     primary = root / "app.labels"
     extra = root / "dev.labels"
@@ -408,6 +472,7 @@ def exercise(wick, root, host, mode, stage):
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
+        networks(root, config, compose, invoke, inspect)
         labels(root, config, compose, invoke, inspect)
         overrides(root, config, compose, inspect)
         commands(wick, config, env, compose, invoke, inspect)

@@ -574,14 +574,25 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         settings.service_name,
         slot_index,
     );
-    if (nat or private) {
+    if (nat or private or settings.extra_hosts.len != 0) {
         root.createDir(io, "etc", .default_dir) catch |err| {
             if (err != error.PathAlreadyExists) return err;
         };
         const etc = try root.openDir(io, "etc", .{ .follow_symlinks = false });
         defer etc.close(io);
-        etc.deleteFile(io, "resolv.conf") catch |err| if (err != error.FileNotFound) return err;
-        try etc.writeFile(io, .{ .sub_path = "resolv.conf", .data = if (private) "nameserver 10.74.0.1\noptions attempts:1 timeout:1\n" else "nameserver 10.73.0.3\n" });
+        if (nat or private) {
+            etc.deleteFile(io, "resolv.conf") catch |err| if (err != error.FileNotFound) return err;
+            try etc.writeFile(io, .{ .sub_path = "resolv.conf", .data = if (private) "nameserver 10.74.0.1\noptions attempts:1 timeout:1\n" else "nameserver 10.73.0.3\n" });
+        }
+        if (settings.extra_hosts.len != 0) {
+            const hosts = @import("extra_hosts.zig");
+            var buffer: [hosts.bytes_max]u8 = undefined;
+            const data_hosts = try hosts.render(settings.extra_hosts, private, &buffer);
+            // Unlink rather than follow an image-provided link. Do this before
+            // mounting any host export or volume and repeat it on restart.
+            etc.deleteFile(io, "hosts") catch |err| if (err != error.FileNotFound) return err;
+            try etc.writeFile(io, .{ .sub_path = "hosts", .data = data_hosts });
+        }
     }
     var secret_env: [64]Str = undefined;
     if (saved) |slot| {

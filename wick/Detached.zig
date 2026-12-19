@@ -40,6 +40,7 @@ attach_stdout: bool = false,
 attach_stderr: bool = false,
 identity: @import("compose/wire.zig").Identity = .{},
 labels: @import("labels.zig").Stored = .{},
+extra_hosts: @import("extra_hosts.zig").Stored = .{},
 limits: @import("Limits.zig") = .{},
 mounts: [mounts_api.limit]StoredMount = undefined,
 mount_count: usize = 0,
@@ -260,9 +261,35 @@ fn runningStatus(self: *const Detached) []const u8 {
     };
 }
 
+const Networks = struct {
+    name: []const u8,
+    address: []const u8,
+
+    pub fn jsonStringify(self: Networks, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        if (self.name.len != 0) {
+            try writer.objectField(self.name);
+            try writer.write(.{ .IPAddress = self.address });
+        }
+        try writer.endObject();
+    }
+};
+
 fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
     var health_args: [33][]const u8 = undefined;
-    var buffer: [24576 + @import("labels.zig").bytes_max]u8 = undefined;
+    const wire = @import("compose/wire.zig");
+    var network_buffer: [wire.network_max]u8 = undefined;
+    const network_name: []const u8 = if (!self.private) "" else if (self.identity.get()) |owner|
+        owner.networkName(&network_buffer)
+    else
+        "wick";
+    var ip_buffer: [15]u8 = undefined;
+    const ip = @import("discovery.zig").addresses[server.index];
+    const address = if (self.private and server.state == .running)
+        try std.fmt.bufPrint(&ip_buffer, "{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] })
+    else
+        "";
+    var buffer: [24576 + @import("labels.zig").bytes_max + 5120]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var full: [65]u8 = undefined;
@@ -305,7 +332,8 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .HostConfig = .{
             .AutoRemove = server.automatic,
             .PortBindings = @import("publish.zig").Ports{ .bindings = server.bindings.slice() },
-            .NetworkMode = if (self.private) "wick" else if (server.online) "default" else "none",
+            .ExtraHosts = self.extra_hosts,
+            .NetworkMode = if (self.private) network_name else if (server.online) "default" else "none",
             .Privileged = false,
             .ReadonlyRootfs = self.read_only_root,
             .Tmpfs = if (self.private_tmp) .{ .@"/tmp" = "" } else null,
@@ -315,7 +343,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .Memory = self.limits.memory_bytes,
             .NanoCpus = self.limits.nano_cpus,
         },
-        .NetworkSettings = .{ .Ports = @import("publish.zig").Ports{
+        .NetworkSettings = .{ .Networks = Networks{ .name = network_name, .address = address }, .Ports = @import("publish.zig").Ports{
             .bindings = if (server.state == .running) server.bindings.slice() else &.{},
         } },
         .State = .{

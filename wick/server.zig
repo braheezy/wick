@@ -151,6 +151,7 @@ pub fn deinit(self: *Server) void {
         if (self.image_store) |store| self.prepared.clear(store.io, dir);
     }
     self.detached.attach.clear();
+    self.detached.extra_hosts.clear();
     self.detached.labels.clear();
     self.detached.logs.clear();
     close(self.attached);
@@ -339,6 +340,7 @@ pub fn created(self: *const Server, fd: i32) !void {
 }
 
 fn releaseSlot(self: *Server) void {
+    self.detached.extra_hosts.clear();
     self.detached.labels.clear();
     self.state = .empty;
 }
@@ -471,6 +473,8 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .images = images[0..image_count],
         .volumes = self.volumes,
         .publish = self.nat != null,
+        .named_networks = true,
+        .extra_hosts = true,
         .container_labels = true,
         .multiple_ports = true,
         .multiple_mounts = true,
@@ -749,8 +753,11 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             try mounts.imageMounts(host, self.project, self.volumes)
         else
             mounts.List{};
+        const extra_hosts = value.HostConfig.ExtraHosts orelse &.{};
         var secret_conflict: ?[]const u8 = null;
         for (selected.slice()) |v| {
+            if (extra_hosts.len != 0 and @import("extra_hosts.zig").conflicts(v.target))
+                return error.ExtraHostsMountConflict;
             if (private_tmp and (std.mem.eql(u8, v.target, "/tmp") or std.mem.startsWith(u8, v.target, "/tmp/")))
                 return error.ConflictingMounts;
             if (@import("runtime_secrets.zig").conflicts(v.target)) secret_conflict = v.target;
@@ -783,17 +790,20 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             if (self.pool == null or !image_run) return error.RequiresPair;
             detached.identity = try compose.Identity.init(owner, container_name);
         }
+        if (value.WickCompose) |owner| {
+            if (!private and owner.network.len != 0) return error.InvalidNetworkName;
+        }
+        // A pool has one Linux bridge. Check membership on create even if
+        // another client changed the pool since the planner's snapshot.
         if (private) for (self.pool.?.all()) |sibling| {
-            if (sibling == self) continue;
-            if (sibling.state != .empty and sibling.detached.private) {
-                const other = sibling.detached.identity.get();
-                const project = if (value.WickCompose) |o| o.project else "";
-                const existing = if (other) |o| o.project else "";
-                if (!std.mem.eql(u8, project, existing)) {
-                    return respond(fd, "409 Conflict", "{\"message\":\"network in use\"}");
-                }
+            if (sibling == self or sibling.state == .empty or !sibling.detached.private) continue;
+            if (!compose.compatible(value.WickCompose, sibling.detached.identity.get())) {
+                return respond(fd, "409 Conflict", "{\"message\":\"network in use or alias taken\"}");
             }
         };
+        if (!image_run and extra_hosts.len != 0) return error.UnsupportedFixture;
+        detached.extra_hosts = try @import("extra_hosts.zig").Stored.init(extra_hosts, private);
+        defer detached.extra_hosts.clear();
         detached.labels = try @import("labels.zig").Stored.init(detached.identity, value.Labels);
         defer detached.labels.clear();
         const alias = if (value.WickCompose) |o| o.service else container_name;
@@ -850,6 +860,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 value.Image,
                 .{
                     .cmd = args,
+                    .extra_hosts = extra_hosts,
                     .vip_port = value.WickVIP,
                     .bindings = bindings.slice(),
                     .probe = value.Healthcheck,
@@ -888,6 +899,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         self.detached.logs.clear();
         std.debug.assert(self.detached.labels.json.len == 0);
         self.detached = detached;
+        detached.extra_hosts = .{};
         detached.labels = .{};
         self.detached.limits = limits;
         self.detached.setMounts(selected.slice());

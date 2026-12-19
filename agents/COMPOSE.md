@@ -30,8 +30,7 @@ or runtime support.
 
 Services require `image`, [`build`](#building-services), or both. Supported forms include string and list commands and entrypoints,
 [environment files and interpolation](#environment-files-and-interpolation),
-short or long dependencies, the implicit
-default network and `network_mode: none`. Wick also accepts absolute working
+short or long dependencies, the implicit or [named default network](#named-default-networks-and-extra-hosts) and `network_mode: none`. Wick also accepts absolute working
 directories, short TCP port mappings and [short and long mounts](#service-mounts).
 Relative sources resolve against the first file’s directory. Only a preauthorized export
 can be mounted. The configuration command never grants access. The parser treats non-null scalars as
@@ -104,10 +103,44 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 
 | Input | Current Wick behavior |
 | --- | --- |
-| `extra_hosts`, `user`, `pid`, service `restart` | Rejected during configuration, including on inactive services. Manual restart is available. |
-| `networks.default.name` | Explicit network declarations are rejected. The implicit project network provides service DNS. |
+| `user`, `pid`, service `restart` | Rejected during configuration, including on inactive services. Manual restart is available. |
+| `networks.default.name`, `extra_hosts` | [One shared bridge and guest hosts files](#named-default-networks-and-extra-hosts). Mac loopback stays private. |
 | `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Short syntax parses. Execution requires an authorized export and does not provide guest host views or a Docker socket. |
 | Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) uses UID and GID 65534, private PID namespaces and a restricted proc mount. |
+
+## Named default networks and extra hosts
+
+```yaml
+services:
+  api:
+    image: alpine
+    extra_hosts:
+      dev.test: "192.0.2.8"
+      gateway.test: host-gateway
+networks:
+  default:
+    name: team.local
+```
+
+The [private bridge](NETWORK.md#private-pair-network) has one active network
+name per pool. It defaults to `<project>_default`. An explicit name is literal
+and case sensitive, with up to 128 ASCII letters, digits, dots, underscores
+or hyphens and an alphanumeric first character. Services join by default or
+with `networks: [default]`. Use `network_mode: none` to opt out.
+
+Projects using the same name can reach each other by service DNS. Wick
+rejects different network names and duplicate service aliases across projects
+before startup. Stopped containers retain their reservations until removal.
+Each project's `down` removes only its own containers. Inspect shows the
+effective name and the running container's private IPv4 address.
+
+`extra_hosts` also accepts a list such as `["dev.test=192.0.2.8", "v6:[::1]"]`.
+Wick writes up to 64 entries into a 4096-byte guest `/etc/hosts` including
+localhost records on each launch. Mounts masking this file are rejected.
+IPv6 entries provide name lookup only. The private bridge routes IPv4.
+`host-gateway` requires that bridge and resolves to 10.74.0.1. A live Alpine
+probe could reach the other project's HTTP service but could not reach a
+listener bound to 127.0.0.1 on the Mac. Mac loopback forwarding remains disabled.
 
 ## Service labels
 
@@ -938,8 +971,7 @@ Short dependencies imply startup order only.
 
 The [pool](DETACHED.md#configurable-service-pool) supports 1 to 1000 slots,
 up to 128 distinct image bases,
-one private network, [local TCP ports](#local-tcp-ports), one export and up to eight mounts per service. A different project cannot
-join an occupied private network. Service names must be DNS labels, container
+one private network, [local TCP ports](#local-tcp-ports), one export and up to eight mounts per service. Projects sharing a bridge must agree on its name and have distinct service aliases. Service names must be DNS labels, container
 names at most 64 bytes and resolved volume names at most 24 bytes. Only the selected local tag is compared. Remote tag
 updates require a separate pull. Pool transfers run on a separate worker. Concurrent image
 mutations can return 409. Managed container identity is session-local. Image and volume

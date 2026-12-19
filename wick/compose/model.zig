@@ -1,5 +1,5 @@
 // compose-spec/compose-spec 2109aa20513b6aa60c40c994b7b1496911734187,
-// 04-version-and-name.md, 05-services.md and 06-networks.md (implicit default).
+// 04-version-and-name.md, 05-services.md and 06-networks.md (default network).
 const std = @import("std");
 const fields = @import("compose_fields");
 const Value = std.json.Value;
@@ -68,6 +68,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         }
         if (i != 0) try merge.apply(arena, &project, doc, &directives[i]);
     }
+    var network_name: ?Str = null;
     for (project.keys()) |key| {
         if (std.mem.startsWith(u8, key, "x-")) continue;
         diagnostic.field = key;
@@ -75,12 +76,14 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
             return error.UnknownProjectField;
         switch (field) {
             .services, .name, .volumes, .secrets => {},
+            .networks => network_name = try @import("network.zig").declared(project.get(key).?),
             .version => if (project.get(key).? != .string) return error.InvalidVersion,
             else => return error.UnsupportedProjectField,
         }
     }
     diagnostic.field = null;
     _ = project.orderedRemove("version");
+    _ = project.orderedRemove("networks");
     try project.put(arena, "name", .{ .string = name });
     const services = project.get("services") orelse return error.MissingServices;
     if (services != .object or services.object.count() == 0) return error.ExpectedServices;
@@ -129,7 +132,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     try @import("resources.zig").normalize(arena, &project, options.directory);
     if (network) {
         var config: Map = .empty;
-        const id = try std.fmt.allocPrint(arena, "{s}_default", .{name});
+        const id = network_name orelse try std.fmt.allocPrint(arena, "{s}_default", .{name});
         try config.put(arena, "name", .{ .string = id });
         try config.put(arena, "ipam", .{ .object = .empty });
         try project.put(arena, "networks", try defaultNetwork(arena, .{ .object = config }));
@@ -190,6 +193,11 @@ fn normalizeService(
                 }
             },
             .command, .entrypoint => v.* = try @import("command.zig").normalize(arena, v.*),
+            .extra_hosts => v.* = try @import("network.zig").normalize(arena, v.*),
+            .networks => {
+                if (service.contains("network_mode")) return error.ConflictingNetworks;
+                try @import("network.zig").membership(v.*);
+            },
             .network_mode => {
                 if (!std.mem.eql(u8, try string(v.*), "none")) return error.UnsupportedNetworkMode;
             },
@@ -216,7 +224,9 @@ fn normalizeService(
     if (!service.contains("image") and !service.contains("build")) return error.MissingImage;
     if (!service.contains("command")) try service.put(arena, "command", .null);
     if (!service.contains("entrypoint")) try service.put(arena, "entrypoint", .null);
-    if (!service.contains("network_mode")) {
+    if (!service.contains("network_mode") and
+        (service.get("networks") == null or service.get("networks").? == .array))
+    {
         try service.put(arena, "networks", try defaultNetwork(arena, .null));
     }
 }

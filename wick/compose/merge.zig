@@ -112,9 +112,14 @@ fn mappings(
 // Convert shorthand only at a merge boundary. In particular a bare
 // environment key stays null until the final project environment is known.
 fn canonical(arena: Allocator, scope: Scope, key: Str, value: Value) !Value {
+    if (scope == .service and eq(key, "extra_hosts"))
+        return @import("network.zig").normalize(arena, value);
     if (value == .object) return value;
     var map: Map = .empty;
-    if (scope == .service and eq(key, "build") and value == .string) {
+    if (scope == .service and eq(key, "networks") and value == .array) {
+        try @import("network.zig").membership(value);
+        try map.put(arena, "default", .null);
+    } else if (scope == .service and eq(key, "build") and value == .string) {
         try map.put(arena, "context", value);
     } else if (scope == .service and (eq(key, "env_file") or eq(key, "label_file")) and
         value == .string)
@@ -153,7 +158,7 @@ fn sequence(
 ) !Value {
     var items = base;
     const unique = (scope == .service and (eq(key, "ports") or eq(key, "volumes") or
-        eq(key, "expose") or eq(key, "secrets"))) or
+        eq(key, "extra_hosts") or eq(key, "expose") or eq(key, "secrets"))) or
         (scope == .build and (eq(key, "secrets") or eq(key, "tags") or eq(key, "platforms")));
     if (!unique) {
         try items.appendSlice(layer.items);

@@ -17,6 +17,28 @@ services:
 """
 
 CASES = {
+    "named-network": """name: demo
+networks:
+  default: {name: "team-${WICK_TEST_SHELL}"}
+services:
+  api:
+    image: alpine
+    networks: [default]
+    extra_hosts:
+      - dev.local=127.0.0.1
+      - ipv6:[::1]
+      - host.docker.internal:host-gateway
+  web:
+    image: alpine
+    networks: {default: {}}
+    extra_hosts:
+      peer: [192.0.2.3, 192.0.2.1]
+      loopback: "::1"
+  isolated:
+    image: alpine
+    network_mode: none
+    extra_hosts: [sample=127.0.0.1]
+""",
     "labels": """name: demo
 services:
   api:
@@ -294,6 +316,8 @@ services:
 }
 
 INVALID = {
+    "both-networks": "name: demo\nservices: {app: {image: alpine, networks: [default], network_mode: none}}",
+    "unknown-network": "name: demo\nservices: {app: {image: alpine, networks: [missing]}}",
     "missing-labels": "name: demo\nservices: {api: {image: alpine, label_file: missing.labels}}",
     "invalid-labels": "name: demo\nservices: {api: {image: alpine, labels: {key: [nested]}}}",
     "alias-undefined": "services: {app: *unknown}",
@@ -423,6 +447,15 @@ services:
   app: {label_file: [dev.labels], labels: {change: new}}
 """)
     check("-f", base.name, "-f", "local/labels.yaml", "-f", "local/more.yaml")
+    (other / "hosts.yml").write_text("""services:
+  app: {networks: [default], extra_hosts: [dev=127.0.0.1, other=192.0.2.5]}
+networks: {default: {name: first}}
+""")
+    (other / "merged.yml").write_text("""services:
+  app: {networks: [default], extra_hosts: {dev: "192.0.2.10"}}
+networks: {default: {name: second}}
+""")
+    check("-f", base.name, "-f", "local/hosts.yml", "-f", "local/merged.yml")
     local.rename(cwd / "docker-compose.override.yml")
     check()
     base.write_text("""name: build

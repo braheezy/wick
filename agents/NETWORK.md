@@ -8,6 +8,11 @@ one DNS label each (1–63 ASCII letters, digits or interior hyphens,
 excluding localhost). Pair mode has no default route, external DNS, network
 creation endpoint or aliases. Private communication works without libslirp.
 
+[Compose](COMPOSE.md#named-default-networks-and-extra-hosts) reserves this
+single bridge by effective network name. Sharing a name shares service DNS.
+The engine rejects competing names and mixing raw private containers with
+Compose projects. The bridge gateway belongs to the Linux guest.
+
 PID 1 creates `wick0` at 10.74.0.1/22 on first use. A close-on-exec socket
 carries the name from the trusted launcher and the link setup result back.
 One RTM_NEWLINK creates both veth ends, attaches the outer end to the

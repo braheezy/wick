@@ -3,6 +3,7 @@
 // Everything in a plan borrows the command arena until apply returns.
 const std = @import("std");
 const wire = @import("wire.zig");
+const network = @import("network.zig");
 const replicas = @import("replicas.zig");
 const model = @import("model.zig");
 const publish = @import("../publish.zig");
@@ -71,6 +72,7 @@ const Inventory = struct {
         arena: Allocator,
         snapshot: wire.Snapshot,
         project: Str,
+        network_name: Str,
         services: Map,
         temporary: ?Str,
     ) !Budget {
@@ -85,16 +87,21 @@ const Inventory = struct {
                     continue;
                 }
             }
-            if (own and container.private) {
-                const alias = try std.ascii.allocLowerString(arena, container.owner.?.service);
-                try budget.aliases.put(arena, alias, {});
+            if (container.private) {
+                if (container.owner) |owner| {
+                    var buffer: [wire.network_max]u8 = undefined;
+                    if (!eq(u8, network_name, owner.networkName(&buffer))) {
+                        budget.foreign_network = true;
+                    }
+                    const alias = try std.ascii.allocLowerString(arena, owner.service);
+                    try budget.aliases.put(arena, alias, {});
+                } else budget.foreign_network = true;
             }
             if (container.name.len != 0) {
                 const name = try std.ascii.allocLowerString(arena, container.name);
                 try budget.reserved.put(arena, name, {});
             }
             budget.count += 1;
-            if (!own and container.private) budget.foreign_network = true;
             if (container.state != .exited and !(container.vip and budget.vip)) {
                 if (container.vip) budget.vip = true;
                 if (container.published and container.bindings.len == 0) budget.legacy_publisher = true;
@@ -187,7 +194,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     const indices = try model.order(services);
     const order = indices[0..services.count()];
     var inventory = Inventory{};
-    var budget = try inventory.index(arena, snapshot, name, services, temporary);
+    var budget = try inventory.index(arena, snapshot, name, network.projectName(project), services, temporary);
     const starting = command == .up or command == .plan or command == .run;
     if (starting) {
         var needed = budget.count;
@@ -287,17 +294,42 @@ fn uniqueAlias(arena: Allocator) !Str {
     return std.fmt.allocPrint(arena, "run-{s}", .{std.fmt.bytesToHex(random, .lower)});
 }
 
+const HostConfig = struct {
+    NetworkMode: Str,
+    PortBindings: ?publish.Ports,
+    Mounts: []const mounts.Mount,
+    ExtraHosts: []const Str,
+    AutoRemove: bool = false,
+
+    pub fn jsonStringify(self: HostConfig, writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        try writer.objectField("NetworkMode");
+        try writer.write(self.NetworkMode);
+        if (!self.AutoRemove) {
+            try writer.objectField("PortBindings");
+            try writer.write(self.PortBindings);
+        }
+        try writer.objectField("Mounts");
+        try writer.write(self.Mounts);
+        if (self.ExtraHosts.len != 0) {
+            try writer.objectField("ExtraHosts");
+            try writer.write(self.ExtraHosts);
+        }
+        if (self.AutoRemove) {
+            try writer.objectField("AutoRemove");
+            try writer.write(true);
+        }
+        try writer.endObject();
+    }
+};
+
 const Config = struct {
     Image: Str,
     Cmd: Value,
     Entrypoint: Value,
     Env: []const Str,
     WorkingDir: Str,
-    HostConfig: struct {
-        NetworkMode: Str,
-        PortBindings: ?publish.Ports,
-        Mounts: []const mounts.Mount,
-    },
+    HostConfig: HostConfig,
     WickCompose: ?wire.Owner = null,
     // Preserve the original create bytes and hashes for projects
     // without explicit checks. Health settings participate in both.
@@ -394,15 +426,8 @@ const Template = struct {
         if (reserved.count() != 0 and reserved.contains(std.ascii.lowerString(&folded, name)))
             return error.NameInUse;
         result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
-        result.body = if (alias != null) try withLabels(arena, try std.json.Stringify.valueAlloc(arena, .{
-            .Image = config.Image,
-            .Cmd = config.Cmd,
-            .Entrypoint = config.Entrypoint,
-            .Env = config.Env,
-            .WorkingDir = config.WorkingDir,
-            .WickCompose = owner,
-            .HostConfig = .{ .NetworkMode = config.HostConfig.NetworkMode, .Mounts = config.HostConfig.Mounts, .AutoRemove = true },
-        }, .{}), self.labels) else try config.encode(arena, self.probe, self.vip, self.labels);
+        config.HostConfig.AutoRemove = alias != null;
+        result.body = try config.encode(arena, self.probe, self.vip, self.labels);
         return result;
     }
 };
@@ -427,6 +452,16 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const vip = try endpoint(in, budget);
     const bindings = try ports(arena, in, budget, vip);
     const volumes = try mount(arena, in, budget);
+    const extra_hosts = try network.engineHosts(arena, service);
+    if (extra_hosts.len != 0 and !in.snapshot.extra_hosts) return error.ExtraHostsUnavailable;
+    if (extra_hosts.len != 0) {
+        for (volumes) |v| if (@import("../extra_hosts.zig").conflicts(v.Target))
+            return error.ExtraHostsMountConflict;
+    }
+    const network_name = if (private) network.projectName(in.project) else "";
+    const custom = private and !(network_name.len == name.len + "_default".len and
+        std.mem.startsWith(u8, network_name, name) and std.mem.endsWith(u8, network_name, "_default"));
+    if (custom and !in.snapshot.named_networks) return error.NamedNetworkUnavailable;
     const config = Config{
         .Image = image,
         .Cmd = cmd,
@@ -434,6 +469,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Env = env,
         .WorkingDir = cwd,
         .HostConfig = .{
+            .ExtraHosts = extra_hosts,
             .NetworkMode = if (private) @as(Str, "wick") else "none",
             .PortBindings = bindings,
             .Mounts = volumes,
@@ -456,6 +492,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const inputs = try @import("secrets.zig").runtimeSources(service, definitions.object, &grants);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(bytes);
+    if (custom) hash.update(network_name);
     if (inputs.len != 0) {
         if (!in.snapshot.runtime_secrets) return error.RuntimeSecretsUnavailable;
         if (service.contains("secrets")) {
@@ -466,6 +503,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     }
     hash.final(&digest);
     const owner = wire.Owner{
+        .network = if (custom) network_name else "",
         .project = name,
         .service = in.key,
         .hash = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),

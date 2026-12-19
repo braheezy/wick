@@ -15,13 +15,33 @@ pub const images_query = route ++ "?images=";
 
 pub const Image = struct { name: Str, digest: ?Str };
 
+pub const network_max = 128;
+
+pub fn validateNetwork(name: Str) !void {
+    if (name.len == 0 or name.len > network_max or !std.ascii.isAlphanumeric(name[0]))
+        return error.InvalidNetworkName;
+    for (name) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.')
+            return error.InvalidNetworkName;
+    }
+}
+
 pub const Owner = struct {
+    network: Str = "",
     project: Str,
     service: Str,
     number: u16 = 1,
     hash: Str,
 
+    // Empty on legacy owners and implicit project networks.
+    pub fn networkName(self: Owner, buffer: *[network_max]u8) Str {
+        if (self.network.len != 0) return self.network;
+        // Validated container names fit in 64 bytes, including project.
+        return std.fmt.bufPrint(buffer, "{s}_default", .{self.project}) catch unreachable;
+    }
+
     pub fn name(self: Owner, buffer: *[64]u8) !Str {
+        if (self.network.len != 0) try validateNetwork(self.network);
         if (self.project.len == 0 or !std.ascii.isAlphanumeric(self.project[0])) {
             return error.InvalidProject;
         }
@@ -52,6 +72,18 @@ pub const Owner = struct {
     }
 };
 
+// Names are case sensitive. DNS aliases are not. Only replicas of the
+// same project service may share an alias on the bridge.
+pub fn compatible(left: ?Owner, right: ?Owner) bool {
+    const a = left orelse return right == null;
+    const b = right orelse return false;
+    var a_buf: [network_max]u8 = undefined;
+    var b_buf: [network_max]u8 = undefined;
+    if (!std.mem.eql(u8, a.networkName(&a_buf), b.networkName(&b_buf))) return false;
+    if (!std.ascii.eqlIgnoreCase(a.service, b.service)) return true;
+    return std.mem.eql(u8, a.project, b.project) and std.mem.eql(u8, a.service, b.service);
+}
+
 pub const Container = struct {
     id: Str,
     name: Str,
@@ -66,6 +98,8 @@ pub const Container = struct {
 };
 
 pub const Snapshot = struct {
+    named_networks: bool = false,
+    extra_hosts: bool = false,
     container_labels: bool = false,
     multiple_ports: bool = false,
     multiple_mounts: bool = false,
@@ -85,6 +119,8 @@ pub const Snapshot = struct {
 // Stored inline because a detached slot outlives its decoded create request.
 pub const Identity = struct {
     number: u16 = 1,
+    network_len: u8 = 0,
+    network: [network_max]u8 = undefined,
     project_len: u8 = 0,
     service_len: u8 = 0,
     bytes: [64]u8 = undefined,
@@ -95,6 +131,8 @@ pub const Identity = struct {
         const expected = try owner.name(&id.bytes);
         if (!std.mem.eql(u8, expected, name)) return error.InvalidComposeName;
         id.number = owner.number;
+        id.network_len = @intCast(owner.network.len);
+        @memcpy(id.network[0..owner.network.len], owner.network);
         id.project_len = @intCast(owner.project.len);
         id.service_len = @intCast(owner.service.len);
         @memcpy(&id.hash, owner.hash);
@@ -105,6 +143,7 @@ pub const Identity = struct {
         if (self.project_len == 0) return null;
         return .{
             .number = self.number,
+            .network = self.network[0..self.network_len],
             .project = self.bytes[0..self.project_len],
             .service = self.bytes[self.project_len + 1 ..][0..self.service_len],
             .hash = &self.hash,
@@ -131,7 +170,7 @@ test "snapshot holds full-length image references and identities at capacity" {
     try std.testing.expect(images_query.len + (image.len + 1) * slots <= query_max);
 
     const hash: [64]u8 = @splat('a');
-    const owner = Owner{ .project = "p", .service = &@as([60]u8, @splat('s')), .hash = &hash };
+    const owner = Owner{ .network = &@as([network_max]u8, @splat('n')), .project = "p", .service = &@as([60]u8, @splat('s')), .hash = &hash };
     var name: [64]u8 = undefined;
     const containers: [slots]Container = @splat(.{
         .id = &hash,
@@ -155,4 +194,22 @@ test "snapshot holds full-length image references and identities at capacity" {
         .export_path = "/" ++ @as([1023]u8, @splat('x')),
         .writable = false,
     }, .{}, &writer);
+}
+
+test "one bridge reserves network names and case insensitive service aliases" {
+    const hash: [64]u8 = @splat('a');
+    const a = Owner{ .project = "first", .service = "api", .hash = &hash };
+    var b = Owner{ .project = "second", .service = "db", .hash = &hash };
+    try std.testing.expect(!compatible(a, b));
+    try std.testing.expect(!compatible(a, null));
+    b.network = "first_default";
+    try std.testing.expect(compatible(a, b));
+    b.service = "API";
+    try std.testing.expect(!compatible(a, b));
+    b = a;
+    b.number = 2;
+    try std.testing.expect(compatible(a, b));
+    try std.testing.expectError(error.InvalidNetworkName, validateNetwork("../bad"));
+    const long: [network_max + 1]u8 = @splat('n');
+    try std.testing.expectError(error.InvalidNetworkName, validateNetwork(&long));
 }
