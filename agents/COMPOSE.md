@@ -65,6 +65,39 @@ services:
 Both argv forms preserve `$$` for config and send a single dollar to the
 container. The shell in the example expands the variable inside the guest.
 
+## Profiles and service selection
+
+```sh
+wick compose config --profiles
+wick compose --profile dev --profile test config --services
+wick compose plan api
+wick compose up -d api
+wick compose up -d --no-deps --force-recreate api
+wick compose --profile '*' down
+```
+
+Services without profiles participate by default. Repeat the global
+`--profile` option or set comma-separated `COMPOSE_PROFILES` through the
+shell or project environment. Explicit flags replace the environment list.
+A single matching profile enables a service. Quote the wildcard to enable all.
+
+Naming services on `up` or `plan` activates their profiles and selects only
+those services and their transitive dependencies. Enable any separate
+dependency profiles explicitly. Use `--no-deps` to omit dependency startup
+and readiness waits. Targeted `--force-recreate` forces only named services.
+Build links still participate in Bake without using extra container slots.
+Explicit `build` includes runtime dependencies only with `--with-dependencies`.
+
+`ps`, `stop`, `restart` and `down` operate on active services or just the named
+targets. Unselected containers retain their slots and port reservations.
+The project still goes through parsing, interpolation and service field
+validation. Inactive services skip service environment file reads, secret
+materialization, builds and pulls.
+
+The three-slot stack test exercises a profiled tool, worker and database,
+a linked build input and inactive peers with unavailable inputs. It verifies
+container IDs across repeated startup, forced replacement and teardown.
+
 ## Service mounts
 
 Combine live source, a nested dependency volume and a separate config file

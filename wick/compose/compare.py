@@ -8,7 +8,21 @@ import subprocess
 import sys
 import tempfile
 
+PROFILE_PROJECT = """name: demo
+services:
+  db: {image: redis, profiles: []}
+  test: {image: alpine, profiles: [dev, ci, dev], depends_on: [db]}
+  shell: {image: busybox, profiles: [dev]}
+  debug: {image: alpine, profiles: [debug]}
+"""
+
 CASES = {
+    "profiles-disabled": "name: demo\nservices: {tool: {image: alpine, profiles: [dev]}}",
+    "profiles-default": PROFILE_PROJECT,
+    "profiles-all": PROFILE_PROJECT,
+    "profiles-repeat": PROFILE_PROJECT,
+    "profiles-env": PROFILE_PROJECT,
+    "profiles-override": PROFILE_PROJECT,
     "nested-mounts": """name: demo
 services:
   web:
@@ -236,6 +250,8 @@ services:
 }
 
 INVALID = {
+    "profile-type": "name: demo\nservices: {app: {image: alpine, profiles: dev}}",
+    "profile-dependency": "name: demo\nservices: {app: {image: alpine, depends_on: [db]}, db: {image: alpine, profiles: [dev]}}",
     "required-variable": 'services: {api: {image: "${WICK_TEST_MISSING:?required}"}}',
     "bad-interpolation": 'services: {api: {image: "${WICK_TEST_MISSING"}}',
     "missing-env": "services: {api: {image: alpine, env_file: absent.env}}",
@@ -298,12 +314,21 @@ second'
     (cwd / "override.env").write_text("FROM_FIRST=$LOCAL\nLOCAL=last\n")
     (cwd / "raw.env").write_text('RAW="a $LOCAL" # literal\n')
     (cwd / "bad.env").write_text("BROKEN='unterminated")
+    (cwd / "profiles.env").write_text("COMPOSE_PROFILES=ci,debug\n")
     for name, text in CASES.items():
         file.write_text(text)
         args = ["-p", "override", "-f", file.name] if name == "override" else []
         if name == "explicit-files":
             args = ["--env-file", "first.env", "--env-file=second.env"]
         modes = [["--format", "json"], ["--services"], ["--images"], ["-q"]]
+        if name.startswith("profiles-"):
+            modes.append(["--profiles"])
+            args = {
+                "profiles-all": ["--profile", "*"],
+                "profiles-repeat": ["--profile=ci", "--profile", "debug"],
+                "profiles-env": ["--env-file", "profiles.env"],
+                "profiles-override": ["--env-file", "profiles.env", "--profile", "dev"],
+            }.get(name, [])
         if name == "variables":
             modes.append(["--format", "json", "--no-env-resolution"])
         for flags in modes:
@@ -337,6 +362,21 @@ services:
     target = json.loads(result)["target"]["svc-0-app"]
     assert target["args"] == {"WICK_TEST_PASS": "project", "TAG": "3", "WICK_TEST_SHELL": "shell"}
     assert 'echo "$HOME"' in target["dockerfile-inline"]
+    file.write_text("""name: demo
+services:
+  tool:
+    profiles: [dev]
+    build:
+      context: .
+      additional_contexts: [foundation=service:base]
+    depends_on: [worker]
+  worker: {profiles: [dev], build: .}
+  base: {profiles: [dev], build: ., env_file: missing.env}
+  peer: {profiles: [dev], build: .}
+""")
+    for flags, expected in [([], {"tool", "base"}), (["--with-dependencies"], {"tool", "base", "worker"})]:
+        doc = json.loads(invoke(wick, ["build", "--print", *flags, "tool"], cwd))
+        assert {key.split("-", 2)[2] for key in doc["target"]} == expected
     print(f"Matched {len(CASES)} projects across 4 config modes and {len(INVALID)} errors")
 
 

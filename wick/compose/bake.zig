@@ -83,9 +83,14 @@ pub const Selection = struct {
     }
 
     pub fn startup(services: Map, images: []const wire.Image, options: Options) !Selection {
-        if (services.count() != images.len) return error.MissingImageStatus;
+        return startupFor(services, services, images, options);
+    }
+
+    pub fn startupFor(services: Map, runtime: Map, images: []const wire.Image, options: Options) !Selection {
+        if (runtime.count() != images.len) return error.MissingImageStatus;
         var result = Selection{};
-        for (services.values(), images, 0..) |service, image, i| {
+        for (runtime.keys(), runtime.values(), images) |key, service, image| {
+            const i = services.getIndex(key).?;
             if (@import("replicas.zig").count(service.object) == 0) continue;
             const policy = if (service.object.get("pull_policy")) |p| p.string else "missing";
             const missing = image.digest == null;

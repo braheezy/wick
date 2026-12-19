@@ -15,21 +15,19 @@ const Options = struct {
     parallel: u8,
     command: plan.Command,
     dry: bool,
-    force: bool = false,
+    force: ?std.json.ObjectMap = null,
     timeout_s: ?u8 = null,
-    selected: []const [:0]const u8 = &.{},
+    selection: *const @import("profiles.zig").Selection,
+    scales: @import("replicas.zig").Overrides,
 };
 
 pub fn run(
     arena: std.mem.Allocator,
-    project: std.json.ObjectMap,
+    build_project: std.json.ObjectMap,
     options: Options,
     out: *std.Io.Writer,
 ) !void {
-    const services = project.get("services").?.object;
-    for (options.selected) |key| {
-        if (!services.contains(key)) return error.UnknownService;
-    }
+    const build_services = build_project.get("services").?.object;
     const solve = bake.Solve{
         .host = options.host,
         .environ = options.environ,
@@ -37,14 +35,17 @@ pub fn run(
         .limit = options.parallel,
     };
     if (options.command == .build) {
-        const selection = try bake.Selection.explicit(services, options.builds);
-        const bytes = try bake.document(arena, project, selection, options.builds);
+        const selection = try bake.Selection.explicit(build_services, options.builds);
+        const bytes = try bake.document(arena, build_project, selection, options.builds);
         if (options.builds.print) return out.print("{s}\n", .{bytes});
-        try selection.describe(services, out);
+        try selection.describe(build_services, out);
         if (options.dry or !selection.any()) return;
         try verifyEngine(options.host);
-        return solve.run(arena, project, selection, bytes);
+        return solve.run(arena, build_project, selection, bytes);
     }
+    const project = try options.selection.runtimeProject(arena, build_project);
+    const services = project.get("services").?.object;
+    try options.scales.apply(arena, services);
     var engine = try Engine.init(options.host);
     var storage: [wire.query_max]u8 = undefined;
     var query = std.Io.Writer.fixed(&storage);
@@ -65,6 +66,7 @@ pub fn run(
         for (snapshot.containers) |record| {
             const owner = record.owner orelse continue;
             if (!std.mem.eql(u8, owner.project, project.get("name").?.string)) continue;
+            if (!services.contains(owner.service)) continue;
             try out.print("{s}\t{s}\t{s}\t", .{
                 record.name, owner.service, @tagName(record.state),
             });
@@ -81,16 +83,16 @@ pub fn run(
     // Preflight capacity, mounts and conflicts before touching any image.
     var steps = try plan.reconcile(arena, project, snapshot, options.command, options.force);
     if (startup) {
-        const selection = try bake.Selection.startup(services, snapshot.images, options.builds);
+        const selection = try bake.Selection.startupFor(build_services, services, snapshot.images, options.builds);
         if (selection.any()) {
-            const bytes = try bake.document(arena, project, selection, options.builds);
-            try selection.describe(services, out);
+            const bytes = try bake.document(arena, build_project, selection, options.builds);
+            try selection.describe(build_services, out);
             if (options.dry) {
                 // The resulting digests determine which containers can be kept.
                 try out.writeAll("replan after build\n");
                 return;
             }
-            try solve.run(arena, project, selection, bytes);
+            try solve.run(arena, build_project, selection, bytes);
             snapshot = try engine.read(arena, query.buffered());
             steps = try plan.reconcile(arena, project, snapshot, options.command, options.force);
             for (services.values(), snapshot.images) |service, image| {
@@ -103,18 +105,9 @@ pub fn run(
             }
         }
     }
-    var kept: usize = 0;
-    for (steps) |step| {
-        if (options.selected.len != 0) {
-            for (options.selected) |key| {
-                if (std.mem.eql(u8, key, step.service)) break;
-            } else continue;
-        }
-        steps[kept] = step;
-        if (options.timeout_s) |seconds| steps[kept].grace_s = seconds;
-        kept += 1;
+    if (options.timeout_s) |seconds| {
+        for (steps) |*step| step.grace_s = seconds;
     }
-    steps = steps[0..kept];
     for (steps) |step| {
         try out.print("{s} {s}", .{ @tagName(step.action), step.service });
         if (step.number != 1) try out.print("[{d}]", .{step.number});

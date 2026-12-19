@@ -7,12 +7,12 @@ const Str = []const u8;
 const eq = std.mem.eql;
 
 pub const usage =
-    \\wick compose [-f FILE] [-p PROJECT] [--env-file FILE...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS]
+    \\wick compose [-f FILE] [-p PROJECT] [--env-file FILE...] [--profile NAME...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS] [SERVICE...]
     \\wick compose [OPTIONS] stop | restart [-t SECONDS] [SERVICE...]
-    \\wick compose [OPTIONS] up -d [--scale SERVICE=N...] [-t SECONDS] [--build | --no-build] [--force-recreate]
+    \\wick compose [OPTIONS] up -d [--scale SERVICE=N...] [-t SECONDS] [--build | --no-build] [--force-recreate] [--no-deps] [SERVICE...]
     \\wick compose [OPTIONS] build [--builder NAME] [--with-dependencies] [--print]
     \\                   [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]
-    \\wick compose [-f FILE] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | -q]
+    \\wick compose [-f FILE] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | --profiles | -q]
     \\
 ;
 
@@ -70,6 +70,7 @@ pub fn run(
     out: *std.Io.Writer,
 ) !void {
     if (args.len == 1 and eq(u8, args[0], "--help")) return out.writeAll(usage);
+    var selection: @import("profiles.zig").Selection = .{};
     var env_files: std.ArrayList(Str) = .empty;
     var file: ?[:0]const u8 = null;
     var project: ?Str = null;
@@ -77,6 +78,11 @@ pub fn run(
     var dry = false;
     var parallel: ?u8 = null;
     while (i < args.len and std.mem.startsWith(u8, args[i], "-")) {
+        if (std.mem.startsWith(u8, args[i], "--profile=")) {
+            try selection.enabled.put(arena, args[i]["--profile=".len..], .null);
+            i += 1;
+            continue;
+        }
         if (std.mem.startsWith(u8, args[i], "--env-file=")) {
             try env_files.append(arena, args[i]["--env-file=".len..]);
             i += 1;
@@ -95,7 +101,9 @@ pub fn run(
         }
         if (i + 1 >= args.len) return error.Usage;
         const flag = args[i];
-        if (eq(u8, flag, "--env-file")) {
+        if (eq(u8, flag, "--profile")) {
+            try selection.enabled.put(arena, args[i + 1], .null);
+        } else if (eq(u8, flag, "--env-file")) {
             try env_files.append(arena, args[i + 1]);
         } else if (eq(u8, flag, "--parallel")) {
             if (parallel != null) return error.Usage;
@@ -126,14 +134,9 @@ pub fn run(
     }
     const command = std.meta.stringToEnum(plan.Command, args[i]);
     var timeout_s: ?u8 = null;
-    var selected: []const [:0]const u8 = &.{};
     if (command) |op| {
         if (op != .build and op != .ps) {
             flags = try lifecycleFlags(arena, flags, &dry, &timeout_s);
-            if (op == .stop or op == .restart) {
-                selected = flags;
-                flags = &.{};
-            }
         }
     }
     const flag = if (flags.len == 0) "" else flags[0];
@@ -146,8 +149,12 @@ pub fn run(
             const values = try arena.alloc(Str, flags.len);
             for (flags, values) |arg, *v| v.* = arg;
             try builds.parse(arena, values);
+            selection.mode = .build;
+            selection.targets = builds.names;
+            selection.dependencies = builds.dependencies;
             dry = dry or builds.dry;
         } else if (op == .up or op == .plan) {
+            selection.mode = .startup;
             var detached = op == .plan;
             var j: usize = 0;
             while (j < flags.len) : (j += 1) {
@@ -163,6 +170,10 @@ pub fn run(
                     detached = true;
                 } else if (eq(u8, arg, "--force-recreate")) {
                     force = true;
+                } else if (eq(u8, arg, "--no-deps")) {
+                    selection.dependencies = false;
+                } else if (!std.mem.startsWith(u8, arg, "-")) {
+                    try selection.targets.put(arena, arg, .null);
                 } else if (builds.mode != .auto) {
                     return error.Usage;
                 } else if (eq(u8, arg, "--build")) {
@@ -172,7 +183,13 @@ pub fn run(
                 } else return error.Usage;
             }
             if (!detached) return error.Usage;
-        } else if (flags.len != 0) return error.Usage;
+        } else {
+            selection.mode = .lifecycle;
+            for (flags) |arg| {
+                if (std.mem.startsWith(u8, arg, "-")) return error.Usage;
+                try selection.targets.put(arena, arg, .null);
+            }
+        }
     } else if (!eq(u8, args[i], "config") or (flags.len > 1 and !json)) return error.Usage;
 
     const path = file orelse try discover();
@@ -198,10 +215,12 @@ pub fn run(
     var diagnostic: model.Diagnostic = .{};
     var vars = @import("Variables.zig"){ .arena = arena, .host = environ };
     try @import("dotenv.zig").project(&vars, std.mem.span(absolute), env_files.items);
+    try selection.environment(arena, vars.lookup("COMPOSE_PROFILES") orelse "");
     var result = model.normalize(arena, bytes[0..len], .{
+        .selection = &selection,
         .variables = &vars,
         .resolve_files = resolve_files and command != .build and command != .down and
-            command != .stop and command != .restart and command != .ps and !eq(u8, flag, "--services"),
+            command != .stop and command != .restart and command != .ps and !eq(u8, flag, "--services") and !eq(u8, flag, "--profiles"),
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = project,
@@ -212,22 +231,24 @@ pub fn run(
         return err;
     };
     if (command) |op| {
-        try scales.apply(arena, result.object.get("services").?.object);
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
         builds.directory = std.mem.span(absolute);
         return @import("execute.zig").run(arena, result.object, .{
             .host = host,
             .environ = environ,
             .builds = builds,
-            .force = force,
+            .force = if (force) selection.targets else null,
             .timeout_s = timeout_s,
-            .selected = selected,
+            .selection = &selection,
+            .scales = scales,
             .parallel = parallel orelse wire.parallel_default,
             .command = op,
             .dry = dry or op == .plan,
         }, out);
     }
-    if (json or flags.len == 0 or eq(u8, flag, "--format=json")) {
+    if (eq(u8, flag, "--profiles")) {
+        for (selection.declared.keys()) |key| try out.print("{s}\n", .{key});
+    } else if (json or flags.len == 0 or eq(u8, flag, "--format=json")) {
         try vars.transform(&result, true);
         try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
         try out.writeByte('\n');

@@ -52,6 +52,44 @@ def attached_runs(env, invoke, streaming):
     print("Verified four overlapping attached runs, stream isolation, exit codes and output bounds")
 
 
+def profiles(config, compose, inspect):
+    # Only three slots. The peer shares the target's profile but must never
+    # consume one, open a file, build an image or contact a registry.
+    base = dict(image="alpine", command="sleep 300")
+    services = {
+        "tool": dict(base, profiles=["dev"], depends_on=["worker"],
+                     build={"context": ".", "additional_contexts": ["src=service:source"]}),
+        "source": dict(build=".", profiles=["dev"], env_file="missing.env"),
+        "worker": dict(base, profiles=["dev"], depends_on=["db"]),
+        "db": base,
+        "peer": dict(image="missing.invalid/peer", profiles=["dev"], env_file="missing.env"),
+        "builder": dict(build="./missing-build", profiles=["dev"]),
+        "private": dict(base, profiles=["dev"], secrets=["token"]),
+    }
+    config.write_text(json.dumps(dict(name="trial", services=services,
+                                      secrets={"token": {"file": "missing.secret"}})))
+    compose("up", "-d")
+    db = inspect("db")["Id"]
+    compose("up", "-d", "--no-deps", "tool")
+    tool = inspect("tool")["Id"]
+    assert "trial-worker-1" not in compose("--profile", "*", "ps")
+    compose("up", "-d", "tool", "tool")
+    worker = inspect("worker")["Id"]
+    assert inspect("tool")["Id"] == tool and inspect("db")["Id"] == db
+    compose("up", "-d", "--force-recreate", "-t", "0", "tool")
+    assert inspect("tool")["Id"] != tool
+    assert inspect("worker")["Id"] == worker and inspect("db")["Id"] == db
+    compose("down", "-t", "0", "tool")
+    assert inspect("worker")["Id"] == worker and inspect("db")["Id"] == db
+    compose("up", "-d", "tool", "unknown", fail=True)
+    compose("down", "-t", "0")
+    assert inspect("worker")["Id"] == worker
+    assert "trial-tool-1" not in compose("--profile", "*", "ps")
+    compose("--profile", "*", "down", "-t", "0")
+    assert "trial-" not in compose("--profile", "*", "ps")
+    print("Verified targeted startup, transitive dependencies, profile isolation and teardown")
+
+
 def multi_mount(root, config, compose, invoke, inspect):
     src = root / "src"
     deps = src / "node_modules"
@@ -178,6 +216,7 @@ def exercise(wick, root, host, mode, stage):
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
+        profiles(config, compose, inspect)
         return multi_mount(root, config, compose, invoke, inspect)
     if mode == "slots=12":
         # Reuse verified layer bytes. JSON whitespace gives each local image

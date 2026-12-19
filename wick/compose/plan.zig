@@ -176,10 +176,10 @@ pub fn build(
     snapshot: wire.Snapshot,
     command: Command,
 ) ![]Step {
-    return reconcile(arena, project, snapshot, command, false);
+    return reconcile(arena, project, snapshot, command, null);
 }
 
-pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, force: bool) ![]Step {
+pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, force: ?Map) ![]Step {
     try validate(arena, snapshot);
     const name = project.get("name").?.string;
     const services = project.get("services").?.object;
@@ -239,7 +239,8 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
             try template.expand(arena, &startup, &inventory, budget.reserved, .{
                 .desired = desired,
                 .digest = local,
-                .force = force,
+                // An empty target set means the entire active project.
+                .force = if (force) |targets| targets.count() == 0 or targets.contains(key) else false,
                 .grace_s = grace_s,
             });
         }

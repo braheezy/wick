@@ -9,7 +9,9 @@ const Allocator = std.mem.Allocator;
 
 pub const services_max = 128;
 const Variables = @import("Variables.zig");
+const Selection = @import("profiles.zig").Selection;
 const Options = struct {
+    selection: ?*Selection = null,
     variables: ?*Variables = null,
     resolve_files: bool = true,
     fallback: Str,
@@ -60,7 +62,8 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
     const services = project.get("services") orelse return error.MissingServices;
     if (services != .object or services.object.count() == 0) return error.ExpectedServices;
     if (services.object.count() > services_max) return error.TooManyServices;
-    var network = false;
+    var defaults: Selection = .{};
+    const selection = options.selection orelse &defaults;
     for (services.object.keys(), services.object.values()) |key, *service| {
         if (key.len == 0) return error.InvalidServiceName;
         for (key) |byte| {
@@ -70,7 +73,17 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
         }
         diagnostic.service = key;
         if (service.* != .object) return error.ExpectedService;
+        diagnostic.field = "profiles";
+        try selection.register(arena, key, &service.object);
         try normalizeService(arena, &service.object, diagnostic, options.directory, vars);
+        diagnostic.* = .{};
+    }
+    const selected = try selection.select(arena, services.object);
+    project.getPtr("services").?.* = .{ .object = selected };
+    var network = false;
+    for (selected.keys(), selected.values()) |key, *service| {
+        if (!selection.runtime.contains(key)) continue;
+        diagnostic.service = key;
         if (service.object.contains("environment") or service.object.contains("env_file")) {
             diagnostic.field = if (service.object.contains("env_file")) "env_file" else "environment";
             try @import("dotenv.zig").service(vars, &service.object, options.directory, options.resolve_files);
@@ -78,8 +91,8 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
         diagnostic.* = .{};
         if (service.object.contains("networks")) network = true;
     }
-    _ = try order(services.object);
-    try @import("build_config.zig").validateGraph(services.object);
+    _ = try order(selected);
+    if (selection.mode != .lifecycle) try @import("build_config.zig").validateGraph(selected);
     try @import("secrets.zig").normalize(arena, &project, options.directory);
     try @import("resources.zig").normalize(arena, &project, options.directory);
     if (network) {
@@ -151,7 +164,7 @@ fn normalizeService(
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
-            .environment, .env_file, .deploy, .scale => {},
+            .profiles, .environment, .env_file, .deploy, .scale => {},
             else => return error.UnsupportedServiceField,
         }
     }
@@ -243,6 +256,7 @@ fn validateDependency(value: Value) !Str {
 // Each successful pass resolves at least one service, even in reverse order.
 pub fn order(services: Map) ![services_max]u8 {
     var indices: [services_max]u8 = undefined;
+    if (services.count() == 0) return indices;
     var ready: [services_max]bool = @splat(false);
     std.debug.assert(services.count() <= ready.len);
     var count: usize = 0;
@@ -339,4 +353,60 @@ pub fn imageName(arena: Allocator, project: Map, key: Str) !Str {
 pub fn neverPull(service: Map) bool {
     const policy = service.get("pull_policy") orelse return false;
     return std.mem.eql(u8, policy.string, "never");
+}
+
+test "target activates its own profiles but requires a separate dependency profile" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const input =
+        \\services:
+        \\  api: {profiles: [dev], image: alpine, depends_on: [db]}
+        \\  db: {profiles: [data], image: alpine}
+        \\  side: {profiles: [dev], image: alpine, env_file: missing.env}
+        \\  unrelated: {image: alpine, env_file: missing.env}
+    ;
+    var targets: Map = .empty;
+    try targets.put(arena, "api", .null);
+    var disabled: Selection = .{ .mode = .startup, .targets = targets };
+    try std.testing.expectError(error.DisabledDependency, normalize(arena, input, .{
+        .fallback = "demo",
+        .selection = &disabled,
+    }));
+    var isolated: Selection = .{ .mode = .startup, .targets = targets, .dependencies = false };
+    const single = try normalize(arena, input, .{ .fallback = "demo", .selection = &isolated });
+    const services = single.object.get("services").?.object;
+    try std.testing.expectEqual(1, services.count());
+    try std.testing.expect(!services.get("api").?.object.contains("depends_on"));
+
+    var active: Selection = .{ .mode = .startup, .targets = targets };
+    try active.environment(arena, "data");
+    const both = try normalize(arena, input, .{ .fallback = "demo", .selection = &active });
+    const selected = both.object.get("services").?.object;
+    try std.testing.expectEqual(2, selected.count());
+    const indices = try order(selected);
+    try std.testing.expectEqualStrings("db", selected.keys()[indices[0]]);
+}
+
+test "empty startup, unknown targets and reachable dependency cycles fail before execution" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const input =
+        \\services:
+        \\  one: {profiles: [dev], image: alpine, depends_on: [two]}
+        \\  two: {profiles: [dev], image: alpine, depends_on: [one]}
+    ;
+    for ([_]struct { ?Str, anyerror }{
+        .{ null, error.NoServiceSelected },
+        .{ "missing", error.UnknownService },
+        .{ "one", error.DependencyCycle },
+    }) |case| {
+        var selection: Selection = .{ .mode = .startup };
+        if (case[0]) |key| try selection.targets.put(arena, key, .null);
+        try std.testing.expectError(case[1], normalize(arena, input, .{
+            .fallback = "demo",
+            .selection = &selection,
+        }));
+    }
 }
