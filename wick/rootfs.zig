@@ -234,7 +234,10 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings, saved: ?*LaunchRecor
     }
     try @import("isolation.zig").restrict();
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
-    if (saved) |slot| slot.prepared = true;
+    if (saved) |slot| {
+        slot.timing = if (settings.probe) |cfg| try @import("health.zig").Timing.init(cfg) else null;
+        slot.prepared = true;
+    }
     errdefer if (saved) |slot| {
         slot.prepared = false;
     };
@@ -499,6 +502,7 @@ fn restoreRoot(fd: i32, read_only: bool) !void {
 // copies its bounded record before execve closes the readiness channel.
 // Only the supervisor and trusted fork children retain the mapping.
 pub const LaunchRecord = struct {
+    timing: ?@import("health.zig").Timing,
     root_fd: i32,
     retained: i32,
     merged: bool,
@@ -622,12 +626,19 @@ test "reject traversal and whiteouts targeting parent directories" {
 
 // Read only the original image settings. The exec child shares the live
 // tmpfs mount and must never extract layers or change its parent's root.
-pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import("protocol.zig").InlineExec, saved: *const LaunchRecord, slot: u16) !noreturn {
+pub fn execExisting(
+    io: Io,
+    run_id: u8,
+    serial: u8,
+    inline_exec: ?*const @import("protocol.zig").InlineExec,
+    saved: *const LaunchRecord,
+    slot: u16,
+) !noreturn {
     const protocol = @import("protocol.zig");
     if (saved.len == 0 or saved.len > saved.bytes.len) return error.InvalidLength;
     const data = saved.bytes[0..saved.len];
     var buf: [protocol.exec_max + 1]u8 = undefined;
-    const body = if (inline_exec.len == 0) blk: {
+    const body = if (inline_exec != null and inline_exec.?.len == 0) blk: {
         const dir = try Io.Dir.cwd().openDir(io, "/image/src", .{});
         defer dir.close(io);
         const path = protocol.execPath(run_id, serial, slot);
@@ -638,14 +649,25 @@ pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import(
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const a = fixed.allocator();
     var args: protocol.InlineExec.Args = undefined;
-    const config = if (inline_exec.len != 0) inline_exec.unpack(&args) else try std.json.parseFromSliceLeaky(
+    var settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
+    var shell: [3]Str = undefined;
+    const config: protocol.ExecConfig = if (inline_exec == null) blk: {
+        const probe = try @import("health.zig").Config.resolve(null, settings.probe) orelse
+            return error.MissingHealthcheck;
+        const test_args = probe.Test.?;
+        shell = .{ "/bin/sh", "-c", test_args[1] };
+        break :blk .{
+            .Cmd = if (std.mem.eql(u8, test_args[0], "CMD")) test_args[1..] else &shell,
+            .AttachStdout = true,
+            .AttachStderr = true,
+        };
+    } else if (inline_exec.?.len != 0) inline_exec.?.unpack(&args) else try std.json.parseFromSliceLeaky(
         protocol.ExecConfig,
         a,
         body,
         .{ .ignore_unknown_fields = true },
     );
     try config.validate();
-    var settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
     if (settings.volume) |volume| {
         if (volume.source == .disk) try @import("disk_guest.zig").refresh(io);
         if (volume.source == .replica) try @import("replica_guest.zig").refresh(io);

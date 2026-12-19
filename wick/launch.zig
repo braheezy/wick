@@ -38,7 +38,9 @@ pub const Budget = struct {
     }
 };
 pub const Limits = @import("Limits.zig");
+const health = @import("health.zig");
 pub const Settings = struct {
+    probe: ?health.Config = null,
     read_only_root: bool = false,
     private_tmp: bool = false,
     base: ?Base = null,
@@ -51,6 +53,7 @@ pub const Settings = struct {
     volume: ?@import("mount.zig").Named = null,
 };
 pub const Defaults = struct {
+    Healthcheck: ?health.Config = null,
     Entrypoint: ?[]const Str = null,
     Cmd: ?[]const Str = null,
     Env: ?[]const Str = null,
@@ -59,6 +62,8 @@ pub const Defaults = struct {
 };
 
 pub const Overrides = struct {
+    probe: ?health.Config = null,
+    resolved: ?*health.Stored = null,
     read_only_root: bool = false,
     private_tmp: bool = false,
     cmd: []const Str,
@@ -107,7 +112,13 @@ pub const Builder = struct {
         @memcpy(argv[0..entry.len], entry);
         @memcpy(argv[entry.len..count], args);
         const cwd = if (self.cwd.len > 0) self.cwd else defaults.WorkingDir;
+        const probe = if (override.resolved != null)
+            try health.Config.resolve(defaults.Healthcheck, override.probe)
+        else
+            null;
+        if (probe) |cfg| override.resolved.?.save(cfg);
         const settings = Settings{
+            .probe = probe,
             .read_only_root = override.read_only_root,
             .private_tmp = override.private_tmp,
             .base = self.base,

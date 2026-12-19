@@ -12,7 +12,7 @@ const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
 pub const Command = enum { up, down, stop, restart, ps, plan, build };
-pub const Action = enum { pull, keep, wait, restart, stop, remove, create, start };
+pub const Action = enum { pull, keep, wait, healthy, restart, stop, remove, create, start };
 pub const Step = struct {
     action: Action,
     service: Str,
@@ -100,6 +100,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     var steps: std.ArrayList(Step) = .empty;
     var teardown: std.ArrayList(Step) = .empty;
     var startup: std.ArrayList(Step) = .empty;
+    var checked: [model.services_max]bool = @splat(false);
     var waited: [model.services_max]bool = @splat(false);
     for (order, 0..) |index, pos| {
         const key = services.keys()[index];
@@ -126,9 +127,15 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
             if (service.get("depends_on")) |deps| {
                 for (deps.object.keys(), deps.object.values()) |dep, options| {
                     const dep_index = services.getIndex(dep).?;
-                    if (waited[dep_index]) continue;
                     const condition = options.object.get("condition").?.string;
-                    if (!eq(u8, condition, "service_completed_successfully")) continue;
+                    if (eq(u8, condition, "service_healthy")) {
+                        if (!checked[dep_index]) {
+                            try startup.append(arena, .{ .action = .healthy, .service = dep });
+                        }
+                        checked[dep_index] = true;
+                        continue;
+                    }
+                    if (waited[dep_index] or !eq(u8, condition, "service_completed_successfully")) continue;
                     try startup.append(arena, .{ .action = .wait, .service = dep });
                     waited[dep_index] = true;
                 }
@@ -222,6 +229,14 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
             Mounts: []const mounts.Mount,
         },
         WickCompose: ?wire.Owner = null,
+        // Preserve the original create bytes and hashes for projects
+        // without explicit checks. Health settings participate in both.
+        fn encode(self: @This(), allocator: Allocator, probe: ?Str) !Str {
+            const body = try std.json.Stringify.valueAlloc(allocator, self, .{});
+            const json = probe orelse return body;
+            std.debug.assert(body[body.len - 1] == '}');
+            return std.fmt.allocPrint(allocator, "{s},\"Healthcheck\":{s}}}", .{ body[0 .. body.len - 1], json });
+        }
     };
     var config = Config{
         .Image = image,
@@ -235,7 +250,11 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
             .Mounts = volumes,
         },
     };
-    const bytes = try std.json.Stringify.valueAlloc(arena, config, .{});
+    const probe = if (service.get("healthcheck")) |v|
+        try std.json.Stringify.valueAlloc(arena, try @import("healthcheck.zig").config(arena, v.object), .{})
+    else
+        null;
+    const bytes = try config.encode(arena, probe);
     if (bytes.len > 8192) return error.ServiceTooLarge;
     var digest: [32]u8 = undefined;
     const runtime = @import("../runtime_secrets.zig");
@@ -273,7 +292,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
         .secrets = try arena.dupe(@import("../secret_source.zig").Source, inputs),
         .image = image,
         .route = try std.fmt.allocPrint(arena, "/create?name={s}", .{container_name}),
-        .body = try std.json.Stringify.valueAlloc(arena, config, .{}),
+        .body = try config.encode(arena, probe),
     };
 }
 

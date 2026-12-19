@@ -15,6 +15,7 @@ next_victim: usize = 0,
 // touch several records before the next publication.
 dirty: std.StaticBitSet(slots.max) = .empty,
 target: ?*Server = null,
+events: @import("HealthEvents.zig") = .{},
 log_slots: std.StaticBitSet(slots.max) = .empty,
 
 pub fn admission(count: usize, ram_mib: usize, descriptors: u64) !void {
@@ -62,6 +63,7 @@ pub fn init(self: *Pool, allocator: std.mem.Allocator, root: *Server, count: u16
 }
 
 pub fn deinit(self: *Pool, allocator: std.mem.Allocator) void {
+    self.events.deinit();
     for (self.extra) |*record| record.deinit();
     const root = self.records[0];
     if (root.image_stage) |dir| {

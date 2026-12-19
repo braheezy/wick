@@ -31,6 +31,8 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("};\npub const EnvFile = enum {\n");
     const files = defs.get("env_file").?.object.get("oneOf").?.array.items[1].object;
     try properties(out, files.get("items").?.object.get("oneOf").?.array.items[1].object);
+    try out.writeAll("};\npub const Healthcheck = enum {\n");
+    try properties(out, defs.get("healthcheck").?.object);
     const workload = defs.get("workload_spec").?.object;
     try out.writeAll("};\npub const Dependency = enum {\n");
     const depends = workload.get("properties").?.object.get("depends_on").?.object;

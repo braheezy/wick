@@ -191,6 +191,18 @@ const Engine = struct {
         }
     }
 
+    fn healthy(self: *Engine, id: Str) !void {
+        var buffer: [128]u8 = undefined;
+        const route = try std.fmt.bufPrint(&buffer, "/containers/{s}/wick-health", .{id});
+        const previous = self.response.receive_timeout_s;
+        defer self.response.receive_timeout_s = previous;
+        self.response.receive_timeout_s = 300;
+        _ = self.response.request(self.path, "POST", route, 204) catch |err| {
+            if (err == error.RequestRejected) return error.DependencyNotHealthy;
+            return err;
+        };
+    }
+
     fn mutate(self: *Engine, action: plan.Action, id: Str, grace_s: u8) !void {
         const previous = self.response.receive_timeout_s;
         defer self.response.receive_timeout_s = previous;
@@ -282,10 +294,14 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
                     started[count] = .{ .id = step.id.?[0..64].*, .service = step.service, .rollback_grace_s = null };
                     count += 1;
                 },
-                .wait => {
+                .wait, .healthy => {
                     for (started[0..count]) |*entry| {
                         if (!std.mem.eql(u8, step.service, entry.service)) continue;
-                        try engine.wait(&entry.id, step.service);
+                        if (step.action == .healthy) {
+                            try engine.healthy(&entry.id);
+                        } else {
+                            try engine.wait(&entry.id, step.service);
+                        }
                         break;
                     } else unreachable;
                 },

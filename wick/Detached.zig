@@ -7,6 +7,10 @@ const protocol = @import("protocol.zig");
 
 const Lifecycle = protocol.Lifecycle;
 
+const health = @import("health.zig");
+probe: health.Stored = .{},
+health_state: health.State = .{},
+health_fd: i32 = -1,
 paused: bool = false,
 control_fd: i32 = -1,
 control: u8 = 0,
@@ -196,7 +200,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         }} else &[_]@import("publish.zig").ListPort{},
         .State = if (self.paused) "paused" else @tagName(server.state),
         .Status = switch (server.state) {
-            .running => @as([]const u8, if (self.paused) "Up (Paused)" else "Up"),
+            .running => self.runningStatus(),
             .exited => try std.fmt.bufPrint(&status, "Exited ({d})", .{server.exit_code}),
             .created => "Created",
             .empty => unreachable,
@@ -204,8 +208,19 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
     }, .{}, writer);
 }
 
+fn runningStatus(self: *const Detached) []const u8 {
+    if (self.paused) return "Up (Paused)";
+    if (self.probe.len == 0) return "Up";
+    return switch (self.health_state.Status) {
+        .starting => "Up (health: starting)",
+        .healthy => "Up (healthy)",
+        .unhealthy => "Up (unhealthy)",
+    };
+}
+
 fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
-    var buffer: [8192]u8 = undefined;
+    var health_args: [33][]const u8 = undefined;
+    var buffer: [24576]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var full: [65]u8 = undefined;
@@ -230,6 +245,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{
+            .Healthcheck = self.probe.load(&health_args),
             .Tty = self.tty,
             .OpenStdin = self.open_stdin,
             .Labels = self.identity,
@@ -253,6 +269,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         } },
         .State = .{
             .Status = if (self.paused) "paused" else @tagName(server.state),
+            .Health = if (self.probe.len != 0) self.health_state else null,
             .Paused = self.paused,
             .Running = server.state == .running,
             .ExitCode = server.exit_code,
@@ -268,6 +285,7 @@ pub fn blocksExec(self: *const Detached) bool {
 pub fn completeControl(self: *Detached, success: bool) void {
     if (self.control_fd < 0) return;
     if (success) {
+        if (self.control >= Lifecycle.restart) self.health_state = .{};
         if (self.control == Lifecycle.pause) self.paused = true;
         if (self.control == Lifecycle.unpause) self.paused = false;
     }
@@ -448,4 +466,58 @@ test "terminal dimensions require two distinct nonzero u16 fields" {
     try t.expectError(error.Overflow, terminalSize("/resize?w=65536&h=1"));
     for ([_][]const u8{ "/resize", "/resize?h=0&w=2", "/resize?w=1&w=2", "/resize?h=1", "/resize?h=-1&w=2" }) |path|
         try t.expectError(error.BadSize, terminalSize(path));
+}
+
+// Wick pool extension. One readiness subscriber per slot, released on
+// terminal health transition, container exit or server shutdown.
+pub fn waitHealthy(self: *Detached, fd: i32) !void {
+    switch (self.health_state.Status) {
+        .healthy => return Server.respond(fd, "204 No Content", ""),
+        .unhealthy => return Server.respond(fd, "409 Conflict", "{}"),
+        .starting => {},
+    }
+    if (self.health_fd >= 0) {
+        if (!@import("HealthEvents.zig").disconnected(self.health_fd))
+            return Server.respond(fd, "409 Conflict", "{}");
+        Server.close(self.health_fd);
+    }
+    self.health_fd = fd;
+}
+
+pub fn endHealth(self: *Detached, ok: bool) void {
+    if (self.health_fd < 0) return;
+    Server.respond(self.health_fd, if (ok) "204 No Content" else "409 Conflict", "") catch {};
+    Server.close(self.health_fd);
+    self.health_fd = -1;
+}
+
+pub fn healthFrame(self: *Detached, data: []const u8) !void {
+    if (self.probe.len == 0 or data.len < 3 or data[1] != ' ') return error.BadGuestFrame;
+    const status: health.Status = switch (data[0]) {
+        '0' => .starting,
+        '1' => .healthy,
+        '2' => .unhealthy,
+        else => return error.BadGuestFrame,
+    };
+    for (data[2..]) |byte| if (!std.ascii.isDigit(byte)) return error.BadGuestFrame;
+    const streak = std.fmt.parseInt(u32, data[2..], 10) catch return error.BadGuestFrame;
+    const retries = if (self.probe.config.Retries == 0) 3 else self.probe.config.Retries;
+    if ((status == .unhealthy) != (streak >= retries)) return error.BadGuestFrame;
+    self.health_state = .{ .Status = status, .FailingStreak = streak };
+    if (status != .starting) self.endHealth(status == .healthy);
+}
+
+test "guest health frames require a configured check and a consistent streak" {
+    const t = std.testing;
+    var service = Detached{};
+    try t.expectError(error.BadGuestFrame, service.healthFrame("1 0"));
+    service.probe.save(.{ .Test = &.{ "CMD", "true" }, .Retries = 2 });
+    try service.healthFrame("1 0");
+    try t.expectEqualStrings("Up (healthy)", service.runningStatus());
+    for ([_][]const u8{ "3 0", "2 1", "1 2", "1 +1", "1 4294967296", "2" }) |bad| {
+        try t.expectError(error.BadGuestFrame, service.healthFrame(bad));
+        try t.expectEqual(health.Status.healthy, service.health_state.Status);
+    }
+    try service.healthFrame("2 2");
+    try t.expectEqualStrings("Up (unhealthy)", service.runningStatus());
 }

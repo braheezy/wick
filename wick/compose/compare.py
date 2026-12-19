@@ -9,6 +9,23 @@ import sys
 import tempfile
 
 CASES = {
+    "health": """name: demo
+services:
+  db:
+    image: alpine
+    healthcheck:
+      test: "test -f /tmp/ready"
+      retries: 2
+      interval: 60s
+      timeout: 1500ms
+      start_period: 10s
+      start_interval: 100ms
+  api:
+    image: alpine
+    healthcheck: {test: [CMD, "true"]}
+    depends_on: {db: {condition: service_healthy}}
+  web: {image: alpine, healthcheck: {disable: true}}
+""",
     "lifecycle": """name: demo
 services:
   job: {image: alpine, stop_grace_period: 2000ms}

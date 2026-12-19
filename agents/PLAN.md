@@ -33,9 +33,11 @@ the deploy specification. [Native Compose](COMPOSE.md) now accepts scalar and
 list commands and entrypoints. [Lifecycle support](COMPOSE.md#job-dependencies-and-shutdown)
 covers startup and completion dependencies, graceful stop and in-place restart.
 [Environment files and interpolation](COMPOSE.md#environment-files-and-interpolation)
-now cover project inputs, service variables and build arguments. Next implement
-health checks and `service_healthy` dependencies. Verify config
-against Docker Compose and execution on a disposable pool for each slice.
+now cover project inputs, service variables and build arguments.
+[Health checks](COMPOSE.md#health-checks) cover image and service probes,
+`service_healthy` dependencies, inspect and live health events. Next work
+on replica identity and DNS. Verify config against Docker Compose and
+execution on a disposable pool for each slice.
 
 ## Future single-node Compose deployments
 
@@ -48,7 +50,7 @@ Placement, global services, cluster scheduling and host failover stay out of sco
 | Order | Milestone | Acceptance criteria |
 | --- | --- | --- |
 | 1 | Replica identity and DNS | Reconcile `deploy.mode: replicated` and `replicas` by project, service and number. Keep unchanged IDs across scale changes, share prepared image bases and rotate live addresses for `endpoint_mode: dnsrr`. Reject conflicts before mutation. |
-| 2 | Health and graceful stop | Implement bounded engine probes for image and Compose `healthcheck`, expose state in inspect and events, and honor `stop_grace_period`. Test slow starts, failing probes, recovery, hung commands and shutdown during probes. Keep readiness distinct from process startup. |
+| 2 | Health and graceful stop | [Implemented for single instances](COMPOSE.md#health-checks). Verify independent readiness, health events and shutdown during probes for each replica before routing traffic. |
 | 3 | Service load balancer | Give the service a stable host TCP listener and internal `endpoint_mode: vip` address independent of container slots. Route new connections among ready replicas, retain established flows while draining, and bound sockets, buffering and drain time. Test backend loss, port conflicts, backpressure and long connections. Leave TLS and HTTP routing to proxies such as Traefik. |
 | 4 | Supervision and capacity | An engine-owned controller tracks desired count and revision across CLI disconnects, serializes competing mutations and reconciles interrupted work. Honor `restart_policy` condition, delay, attempt limit and window plus `resources` reservations and limits. Prevent restart storms. Preflight spare slots, CPU, memory, ports and exclusive mounts before disruption. |
 | 5 | Rolling replacement | Support `update_config` order, parallelism, delay, monitor, failure threshold and pause, continue or rollback. Prepare each image once. For start-first, launch a temporary extra generation, wait for readiness, admit traffic, drain old flows, then stop. Test one and three replicas under continuous traffic. Reject insufficient overlap capacity without stopping the old version. Test stop-first separately. |

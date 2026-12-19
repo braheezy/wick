@@ -619,6 +619,19 @@ def run(probe, image, *options):
         with tempfile.TemporaryDirectory() as tmp:
             return parity_bench.wick(probe, staging, image, "pair", Path(tmp) / "check.jsonl",
                                      runner=attach_test.run)
+    if program and len(options) == 2 and options[0] == "--compose-health":
+        import parity_bench
+
+        def check(bench):
+            bench.cli("pull", "-q", "alpine", timeout=120)
+            for suite in ("health_test.py", "lifecycle_test.py"):
+                script = Path(__file__).parent / "compose" / suite
+                subprocess.run([sys.executable, "-B", script, bench.path, "--wick", options[1]],
+                               env=bench.env, check=True, timeout=180)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            return parity_bench.wick(probe, staging, image, "pair", Path(tmp) / "check.jsonl",
+                                     runner=check, slots=5)
     if program and len(options) == 2 and options[0] == "--image-compat":
         import image_compat, parity_bench
         def compatibility(bench):

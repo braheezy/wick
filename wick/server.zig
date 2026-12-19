@@ -156,6 +156,7 @@ pub fn deinit(self: *Server) void {
     close(self.detached.stop_fd);
     close(self.detached.control_fd);
     close(self.detached.stats.fd);
+    close(self.detached.health_fd);
     close(self.detached.wait_fd);
     close(self.volume_store.fd);
     if (self.replay) {
@@ -405,7 +406,8 @@ fn retains(self: *const Server, fd: i32) bool {
     if (self.preparation) |job| if (job.fd == fd) return true;
     if (self.detached.logs.retains(fd)) return true;
     return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or self.detached.control_fd == fd or
-        self.detached.stats.fd == fd or self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
+        self.detached.health_fd == fd or self.detached.stats.fd == fd or self.detached.wait_fd == fd or
+        self.execution.fd == fd or self.volume_store.fd == fd;
 }
 
 fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
@@ -471,6 +473,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const post = std.mem.eql(u8, request.method, "POST");
     std.log.info("Wick {s} {s}", .{ request.method, request.path });
     if (self.image_store) |store| {
+        if (self.pool) |pool| {
+            if (std.mem.eql(u8, path, "/events") and std.mem.eql(u8, request.method, "GET"))
+                return pool.events.subscribe(fd, request.path);
+        }
         if (post and std.mem.startsWith(u8, path, "/images/")) self.catalog.clear();
         if (std.mem.eql(u8, path, "/system/df") and std.mem.eql(u8, request.method, "GET"))
             return @import("disk_usage.zig").handle(self, store, fd, request.path);
@@ -625,6 +631,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             Cmd: ?[]const []const u8 = null,
             Env: ?[]const []const u8 = null,
             Entrypoint: ?[]const []const u8 = null,
+            Healthcheck: ?@import("health.zig").Config = null,
             WickSecrets: ?[]const u8 = null,
             WickCompose: ?compose.Owner = null,
             HostConfig: @import("mount.zig").HostConfig,
@@ -791,6 +798,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 value.Image,
                 .{
                     .cmd = args,
+                    .probe = value.Healthcheck,
+                    .resolved = if (self.pool != null) &detached.probe else null,
                     .env = value.Env orelse &.{},
                     .entrypoint = value.Entrypoint,
                     .read_only_root = detached.read_only_root,
@@ -857,6 +866,11 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         self.detached.matches(path);
     if (self.state != .empty and suffix != null) {
         const action = suffix.?;
+        if (post and std.mem.eql(u8, action, "/wick-health")) {
+            if (self.state != .running or self.detached.probe.len == 0)
+                return respond(fd, "409 Conflict", "{}");
+            return self.detached.waitHealthy(fd);
+        }
         if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))
             return self.execution.create(self, fd, request.body);
         const lifecycle = self.detached.enabled or (self.serving() and self.state != .running);
@@ -1050,6 +1064,7 @@ pub fn acceptRequest(self: *Server) !void {
 pub fn releaseClient(self: *Server, fd: i32) void {
     if (self.retains(fd)) return;
     if (self.pool) |pool| {
+        if (pool.events.retains(fd)) return;
         if (pool.target) |record| if (record.retains(fd)) return;
     }
     close(fd);
@@ -1139,6 +1154,15 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                 if (self.detached.control_fd < 0 or self.detached.pending_control or data.len != 1 or
                     (data[0] != '+' and data[0] != '!')) return error.BadGuestFrame;
                 self.detached.completeControl(data[0] == '+');
+                output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                return 6;
+            },
+            'h' => {
+                const old = self.detached.health_state.Status;
+                try self.detached.healthFrame(data);
+                if (self.pool) |pool| {
+                    if (old != self.detached.health_state.Status) pool.events.publish(self);
+                }
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
@@ -1523,6 +1547,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.detached.paused = false;
     self.detached.logs.finish();
     self.detached.stats.cancel();
+    self.detached.endHealth(false);
     self.refresh = .idle;
     self.refresh_failures = 0;
     if (self.state == .running and self.detached.project) {

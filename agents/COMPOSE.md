@@ -73,8 +73,8 @@ job ID before the first dependent, using Engine v1.52 ContainerWait with a
 300-second receive timeout. A failed wait or nonzero exit aborts startup and
 rolls back containers created during this invocation. Successful jobs remain
 available for logs until `down` or the next `up`, which recreates exited jobs.
-Long syntax defaults to `required: true` and `restart: false`. Health conditions,
-optional dependencies and restart propagation are rejected.
+Long syntax defaults to `required: true` and `restart: false`. Wick rejects
+optional dependencies and restart propagation.
 
 ```yaml
 services:
@@ -103,6 +103,71 @@ Specify service durations in seconds or equivalent integral multiples of
 for stop, restart, down or replacement and rollback during up. Zero forces
 immediate termination. Run `python3 wick/compose/lifecycle_test.py SOCKET`
 against a disposable pool with three free slots and Alpine available.
+
+## Health checks
+
+Use `service_healthy` to delay dependent creation until a prerequisite passes its
+check. The check runs in the prerequisite container with its environment,
+working directory, mounts and network. A string uses `/bin/sh -c`. An argv
+list prefixed with `CMD` runs directly. `CMD-SHELL` takes one shell string.
+
+```yaml
+services:
+  db:
+    image: alpine
+    command: [sh, -ec, "sleep 1; touch /tmp/ready; exec sleep 300"]
+    healthcheck:
+      test: [CMD, /usr/bin/test, -f, /tmp/ready]
+      start_period: 5s
+      start_interval: 100ms
+      interval: 2s
+      timeout: 1s
+      retries: 3
+  api:
+    image: alpine
+    command: sleep 300
+    depends_on:
+      db:
+        condition: service_healthy
+```
+
+Wick inherits image checks and accepts timing overrides, `disable: true`
+or `test: [NONE]`. The default interval and timeout are 30 seconds each.
+The start period defaults to zero, the start interval to five seconds and
+the retry threshold to three. Durations have millisecond resolution and
+a 24-hour ceiling. Checks are limited to 32 command arguments and 2048
+bytes including the test type and string terminators.
+
+The client waits once per prerequisite ID using Wick's pool extension
+`POST /containers/{id}/wick-health`. The worker holds one subscriber per
+container while starting. Healthy returns 204. Missing checks, failure after
+retries, exit or a second subscriber return 409. The receive timeout is
+300 seconds. Startup errors use the usual rollback. This barrier applies
+during reconciliation only. Losing readiness later leaves dependents running.
+
+The supervisor waits on a one-shot timerfd between checks and a launcher
+pidfd while running. Both can park in the guest epoll set. Interactive exec
+remains available. Each slot runs at most one probe. Timeout kills its process
+group. Failures during the start period are ignored until the first success.
+In-place restart resets readiness and the retry count.
+
+Use `docker inspect` for the resolved check, status and failing streak.
+Probe output is discarded. `docker events -f event=health_status` streams
+healthy and unhealthy transitions live, with optional container and type
+filters. The pool permits four subscribers and drops slow readers. Historical
+replay and general Docker event streams are unsupported.
+
+Run the health and lifecycle suites on a disposable five-slot pool using
+the pinned streaming kernel and Docker Hub Alpine.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/stage"
+zig build wick-client check wick-compose-test
+zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true \
+  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  zig-out/kernel-stream/Image --compose-health zig-out/bin/wick
+```
 
 ## Environment files and interpolation
 
@@ -492,8 +557,8 @@ Short dependencies imply startup order only.
    newly created ID in reverse plan order, including failed starts.
    A lost create response can leave an owned container
    to reconcile on retry. A failed replacement after removal cannot restore
-   the prior container. There is no cross-client transaction or startup health
-   check. The snapshot can become stale during concurrent operations.
+   the prior container. Health barriers apply only to explicit dependencies. There
+   is no cross-client transaction and a snapshot can become stale.
 
 The [pool](DETACHED.md#configurable-service-pool) supports 1 to 1000 slots,
 up to 128 distinct image bases,

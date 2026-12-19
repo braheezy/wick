@@ -62,7 +62,8 @@ pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
 const Live = struct {
     service: Service,
     job: Job,
-    polls: [10]linux.pollfd,
+    polls: [11]linux.pollfd,
+    probe: @import("Probe.zig") = .{},
     ready: i32,
     published: bool,
     name: [63]u8 = undefined,
@@ -102,6 +103,7 @@ const Live = struct {
         errdefer saved.destroy();
         saved.root_fd = root_fd;
         saved.prepared = false;
+        saved.timing = null;
         if (source == .secret) try saved.secrets.consume(pool.?.pages.?, id);
         var ready: [2]i32 = undefined;
         if (pool != null) {
@@ -143,7 +145,7 @@ const Live = struct {
         const raw = linux.pidfd_open(child.pid, 0);
         if (raw > std.math.maxInt(i32)) return error.PidfdFailed;
         const pidfd: i32 = @intCast(raw);
-        var polls: [10]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+        var polls: [11]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
         if (pool == null) polls[0].fd = fd;
         polls[1].fd = child.out;
         polls[2].fd = child.err;
@@ -212,6 +214,10 @@ const Live = struct {
         }
         if (live.service.execution) |*execution| execution.deinit();
         _ = live.job.abort();
+        // Exiting PID namespace init kills any in-flight probe. Join its
+        // launcher before releasing the mapping or reusing this slot.
+        live.probe.disarm();
+        if (live.probe.pid > 0) _ = live.probe.finish(&live.polls[10].fd) catch std.process.exit(53);
         if (live.service.restart_fd >= 0) close(live.service.restart_fd);
         close(live.service.target);
         live.service.channel.deinit(true);
@@ -265,12 +271,44 @@ const Live = struct {
         if (polls[1].fd < 0 and polls[2].fd < 0) polls[3].fd = self.target;
         if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
         if (polls[4].fd < 0 and self.refresh_pending) try live.refresh();
-        const stop_ms = Channel.minimum(try self.timeout(), self.channel.preparePoll(&polls[9]));
+        var stop_ms = Channel.minimum(try self.timeout(), self.channel.preparePoll(&polls[9]));
         if (polls[4].fd < 0 and (self.action != 0 or self.relaunch))
             return Channel.minimum(stop_ms, if (self.freezing == null) 0 else 1);
+        if (live.probing()) {
+            stop_ms = Channel.minimum(stop_ms, live.probe.delay(self.saved.timing.?, now()));
+        }
         if (polls[4].fd >= 0 or self.samples == 0) return stop_ms;
         const ms = self.sampleDelay();
         return if (stop_ms < 0) ms else @min(ms, stop_ms);
+    }
+
+    fn probing(live: *const Live) bool {
+        const s = &live.service;
+        return live.polls[4].fd < 0 and s.saved.prepared and s.saved.timing != null and
+            s.grace_ms < 0 and !s.frozen and s.action == 0 and !s.relaunch;
+    }
+
+    fn checkHealth(live: *Live) !void {
+        const s = &live.service;
+        const probe = &live.probe;
+        const watch = &live.polls[10];
+        const current = now();
+        const code: u8 = if (watch.revents != 0)
+            try probe.finish(&watch.fd)
+        else blk: {
+            if (!live.probing() or probe.delay(s.saved.timing.?, current) != 0) return;
+            probe.launch(s.target, s.slot_index, s.saved, &watch.fd, current) catch break :blk 125;
+            return;
+        };
+        probe.last = current;
+        if (!live.probing()) return;
+        const previous = probe.state;
+        probe.state.record(s.saved.timing.?, probe.elapsed_ms, code);
+        if (std.meta.eql(previous, probe.state)) return;
+        var buf: [32]u8 = undefined;
+        try s.send(try std.fmt.bufPrint(&buf, "1 h {c} {d} {d}\n", .{
+            s.id, @backingInt(probe.state.Status), probe.state.FailingStreak,
+        }));
     }
 
     fn step(live: *Live) !bool {
@@ -287,6 +325,7 @@ const Live = struct {
         } else if (polls[4].fd < 0 and self.action != 0) {
             try self.applyControl();
         }
+        if (live.probe.pid > 0 or live.probing()) try live.checkHealth();
         if (polls[4].fd < 0 and self.samples != 0 and self.sampleDelay() == 0)
             try self.reportSample();
         if (self.channel.mode != .none) {
@@ -567,9 +606,10 @@ const Pool = struct {
     fn watchIdle(self: *Pool, index: usize, op: u32) !void {
         const live = &self.slots[index].?;
         var event = linux.epoll_event{ .events = linux.EPOLL.IN, .data = .{ .u64 = index } };
-        for (live.polls[1..4]) |pipe| {
-            if (pipe.fd < 0) continue;
-            if (linux.epoll_ctl(self.epoll, op, pipe.fd, &event) != 0)
+        const probe_fd = if (live.probe.pid > 0) live.polls[10].fd else live.probe.timer;
+        for ([_]i32{ live.polls[1].fd, live.polls[2].fd, live.polls[3].fd, probe_fd }) |fd| {
+            if (fd < 0) continue;
+            if (linux.epoll_ctl(self.epoll, op, fd, &event) != 0)
                 return error.ServiceWatch;
         }
     }
@@ -577,6 +617,7 @@ const Pool = struct {
     fn activate(self: *Pool, index: usize) !void {
         if (self.active.isSet(index)) return;
         try self.watchIdle(index, linux.EPOLL.CTL_DEL);
+        self.slots[index].?.probe.disarm();
         self.active.set(index);
     }
 
@@ -588,6 +629,10 @@ const Pool = struct {
         if (service.grace_ms >= 0 or service.samples != 0) return;
         if (service.pending != 0 or service.execution != null) return;
         if (service.refresh_pending or service.refresh_pid >= 0) return;
+        if (live.probing() and live.probe.pid < 0) {
+            const ms = live.probe.delay(service.saved.timing.?, now());
+            if (!live.probe.arm(ms)) return;
+        }
         if (live.polls[1].fd < 0 and live.polls[2].fd < 0) live.polls[3].fd = service.target;
         try self.watchIdle(index, linux.EPOLL.CTL_ADD);
         self.active.unset(index);

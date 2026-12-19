@@ -143,6 +143,7 @@ fn normalizeService(
             },
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},
+            .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
             .environment, .env_file => {},
@@ -220,7 +221,11 @@ fn validateDependency(value: Value) !Str {
         const option = std.meta.stringToEnum(fields.Dependency, key) orelse return error.UnknownDependencyField;
         const raw = try string(field);
         switch (option) {
-            .condition => if (!std.mem.eql(u8, raw, "service_started") and !std.mem.eql(u8, raw, "service_completed_successfully")) return error.UnsupportedDependencyCondition,
+            .condition => {
+                if (!std.mem.eql(u8, raw, "service_started") and
+                    !std.mem.eql(u8, raw, "service_healthy") and
+                    !std.mem.eql(u8, raw, "service_completed_successfully")) return error.UnsupportedDependencyCondition;
+            },
             .required => if (!std.ascii.eqlIgnoreCase(raw, "true")) return error.UnsupportedDependencyRequired,
             .restart => if (!std.ascii.eqlIgnoreCase(raw, "false")) return error.UnsupportedDependencyRestart,
         }
@@ -290,8 +295,13 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: {a: {imgae: x}}", error.UnknownServiceField },
         .{ "services: {a: {image: '$VAR'}}", error.InvalidImage },
         .{ "services: {a: {image: x, command: 'echo ${VAR?missing}'}}", error.RequiredVariable },
+        .{ "services: {a: {image: x, healthcheck: {test: [CMD]}}}", error.InvalidHealthTest },
+        .{ "services: {a: {image: x, healthcheck: {test: test, disable: true}}}", error.InvalidHealthTest },
+        .{ "services: {a: {image: x, healthcheck: {timeout: 25h}}}", error.InvalidHealthDuration },
+        .{ "services: {a: {image: x, healthcheck: {interval: 0s}}}", error.InvalidHealthDuration },
+        .{ "services: {a: {image: x, healthcheck: {retries: -1}}}", error.InvalidHealthNumber },
         .{ "services: {a: {image: x, deploy: {replicas: 2}}}", error.UnsupportedServiceField },
-        .{ "services: {a: {image: x, depends_on: {b: {condition: service_healthy}}}}", error.UnsupportedDependencyCondition },
+        .{ "services: {a: {image: x, depends_on: {b: {condition: service_unknown}}}}", error.UnsupportedDependencyCondition },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, restart: true}}}}", error.UnsupportedDependencyRestart },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, required: false}}}}", error.UnsupportedDependencyRequired },
         .{ "services: {a: {image: x, depends_on: [b]}}", error.UndefinedDependency },
