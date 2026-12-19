@@ -56,13 +56,13 @@ Keep the Zig version in `build.zig.zon`, the CI archive digest and the
 engine and `DOCKER_HOST=unix:///absolute/path/to/docker.sock`.
 
 Before the first release, publish `Formula/wick.rb` on the
-tap's main branch and make `braheezy/wisp` readable by Homebrew. Protect
+tap's main branch and make `braheezy/wick` readable by Homebrew. Protect
 `v*` tags. Configure the `release` environment with the `HOMEBREW_APP_ID`
 variable and `HOMEBREW_APP_PRIVATE_KEY` secret for a GitHub App with
 contents write access to the tap. Restrict who can deploy to that environment.
 
-Keep only the formula in the tap. Start with the HEAD source until the
-first stable release. Store bottles in GitHub Releases and keep local
+Keep only the formula in the tap. Pin the initial 0.0.0 source to a public
+commit until the first stable release. Store bottles in GitHub Releases and keep local
 test artifacts under `zig-out/`.
 
 1. Tag a tested main commit with a version such as `v0.1.0`.

@@ -13,7 +13,7 @@ concurrency: release-${{ github.ref }}
 
 jobs:
   verify:
-    if: github.repository == 'braheezy/wisp' && github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
+    if: github.repository == 'braheezy/wick' && github.ref_type == 'tag' && github.ref_protected && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.tag.outputs.revision }}

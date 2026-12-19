@@ -6,8 +6,10 @@ from formula import render
 
 class FormulaTest(unittest.TestCase):
     source = '''class Wick < Formula
+  url "https://github.com/braheezy/wick.git", revision: "ffffffffffffffffffffffffffffffffffffffff"
+  version "0.0.0"
   license "Apache-2.0"
-  head "https://github.com/braheezy/wisp.git", branch: "main"
+  head "https://github.com/braheezy/wick.git", branch: "main"
 
   resource "zig" do
     url "https://ziglang.org/toolchain"
@@ -31,7 +33,7 @@ end
 
     def test_bottle_uses_release_assets(self):
         published = render(self.source, "v0.1.0", self.revision, self.asset, "b" * 64)
-        self.assertIn('root_url "https://github.com/braheezy/wisp/releases/download/v0.1.0"', published)
+        self.assertIn('root_url "https://github.com/braheezy/wick/releases/download/v0.1.0"', published)
         self.assertNotIn("file://", published)
 
     def test_invalid_assets(self):

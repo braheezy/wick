@@ -12,23 +12,24 @@ def render(source, tag, revision, asset=None, digest=None):
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise ValueError("Invalid commit")
     version = tag[1:]
-    url = "https://github.com/braheezy/wisp"
-    # Before the first release the tap contains only the HEAD source.
-    head = f'  head "{url}.git", branch: "main"'
+    url = "https://github.com/braheezy/wick"
+    # The initial 0.0.0 source pins a commit before the first tag.
+    head = f'  license "Apache-2.0"\n  head "{url}.git", branch: "main"'
     if source.count(head) != 1:
         raise ValueError("Unexpected Wick formula")
     before, after = source.split(head)
     stable = re.compile(
-        rf'^  url "{re.escape(url)}\.git", tag: "v(\d+\.\d+\.\d+)", revision: "[0-9a-f]{{40}}"\n'
+        rf'^  url "{re.escape(url)}\.git"(?:, tag: "v(\d+\.\d+\.\d+)")?, revision: "[0-9a-f]{{40}}"\n'
         r'  version "(\d+\.\d+\.\d+)"\n(?:\n  bottle do\n.*?^  end\n\n)?\Z', re.M | re.S
     )
     match = stable.search(before)
-    if match:
-        if match[1] != match[2]:
-            raise ValueError("Unexpected tap version")
-        if tuple(map(int, version.split("-")[0].split("."))) < tuple(map(int, match[2].split("."))):
-            raise ValueError("Refusing to downgrade the tap")
-        before = before[:match.start()]
+    if not match:
+        raise ValueError("Expected a pinned stable Wick source")
+    if (match[1] or "0.0.0") != match[2]:
+        raise ValueError("Unexpected tap version")
+    if tuple(map(int, version.split("-")[0].split("."))) < tuple(map(int, match[2].split("."))):
+        raise ValueError("Refusing to downgrade the tap")
+    before = before[:match.start()]
     if re.search(r"^  (url|version|bottle) ", before, re.M):
         raise ValueError("Unexpected stable source in Formula/wick.rb")
     replacement = f'  url "{url}.git", tag: "{tag}", revision: "{revision}"\n  version "{version}"'
