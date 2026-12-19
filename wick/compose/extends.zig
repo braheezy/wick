@@ -115,7 +115,7 @@ fn load(self: *Resolver, directory: Str, file: Str) !Document {
 
 // Rebase only the inherited fields. Child paths still belong to the caller.
 // Absolute paths from deeper ancestors survive further inheritance unchanged.
-fn rebase(arena: Allocator, directory: Str, service: Map) !void {
+pub fn rebase(arena: Allocator, directory: Str, service: Map) !void {
     const local = @import("build_config.zig").local;
     if (service.getPtr("build")) |build| {
         if (build.* == .string) {

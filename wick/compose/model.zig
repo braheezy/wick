@@ -66,14 +66,14 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         .budget = &budget,
         .remaining = bytes_left,
     };
-    var project = documents[0];
+    var loader = @import("include.zig"){ .diagnostic = diagnostic };
+    var project: Map = .empty;
     for (documents[0..inputs.len], 0..) |doc, i| {
-        for (doc.keys(), doc.values()) |key, *value| {
-            if (!std.mem.eql(u8, key, "name")) try vars.transform(value, false);
-        }
-        try resolver.apply(doc, options.directory, diagnostic, &directives[i]);
-        if (i == 0 and directives[i].count() != 0) return error.UnsupportedTag;
-        if (i != 0) try merge.apply(arena, &project, doc, &directives[i]);
+        const layer = try loader.expand(&resolver, doc, options.directory, &directives[i]);
+        if (i == 0) {
+            if (directives[i].count() != 0) return error.UnsupportedTag;
+            project = layer;
+        } else try merge.apply(arena, &project, layer, &directives[i]);
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
     var network_name: ?Str = null;

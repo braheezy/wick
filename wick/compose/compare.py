@@ -601,6 +601,83 @@ volumes: {data: {}}
     print("Matched local and cross-file inheritance, overrides, path resolution and cycles")
 
 
+def compare_include(docker, wick, directory):
+    cwd = directory / "includes"
+    lib = cwd / "lib"
+    nested = lib / "nested"
+    nested.mkdir(parents=True)
+    base = cwd / "compose.yaml"
+
+    def check(*flags, invalid=False):
+        args = ["config", "--format", "json", *flags]
+        outputs = [invoke(cli, args, cwd, invalid) for cli in (docker, wick)]
+        if invalid:
+            return
+        a, b = [json.dumps(json.loads(s), sort_keys=True, indent=2) for s in outputs]
+        if a != b:
+            raise AssertionError("\n".join(difflib.unified_diff(
+                a.splitlines(), b.splitlines(), "docker", "wick")))
+
+    (cwd / ".env").write_text("WICK_TEST_ROOT=root\n")
+    (lib / ".env").write_text("WICK_TEST_ROOT=ignored\nWICK_TEST_LOCAL=library\n")
+    (lib / "runtime.env").write_text("RUNTIME=file\n")
+    (lib / "tags").write_text("tier=db\n")
+    (nested / ".env").write_text("WICK_TEST_NESTED=inner\n")
+    (nested / "cache.yml").write_text("""services:
+  cache:
+    image: alpine
+    environment: [WICK_TEST_NESTED, LOCAL=$WICK_TEST_LOCAL]
+    volumes: ["./src:/src:ro"]
+""")
+    (lib / "base.yml").write_text("services: {common: {image: alpine, label_file: tags}}")
+    (lib / "db.yml").write_text("""name: ignored
+include: [nested/cache.yml]
+services:
+  db:
+    extends: {file: base.yml, service: common}
+    environment: [WICK_TEST_LOCAL, ROOT=$WICK_TEST_ROOT, PROJECT=$COMPOSE_PROJECT_NAME]
+    env_file: runtime.env
+    secrets: [key]
+    build: {args: [A=one]}
+    volumes: [data:/data, "./src:/app"]
+    depends_on: [cache]
+volumes: {data: {}}
+secrets: {key: {file: key.txt}}
+""")
+    base.write_text("""name: demo
+include: [lib/db.yml]
+services:
+  api: {image: alpine, environment: [WICK_TEST_LOCAL], depends_on: [db]}
+""")
+    check()
+    check("--no-env-resolution")
+    (cwd / "first.env").write_text("WICK_TEST_LOCAL=first\n")
+    (cwd / "last.env").write_text("WICK_TEST_LOCAL=last\n")
+    (cwd / "override.yml").write_text("""services:
+  db:
+    environment: [LAYER=$WICK_TEST_LOCAL]
+    volumes: ["./changed:/app"]
+""")
+    base.write_text("""name: demo
+include:
+  - path: [lib/db.yml, override.yml]
+    project_directory: lib
+    env_file: [first.env, last.env]
+services:
+  db: {environment: {ROOT: parent}}
+""")
+    check()
+    (cwd / "other.yml").write_text("services: {db: {image: busybox, labels: {extra: ok}}}")
+    base.write_text("include: [lib/db.yml, other.yml]")
+    check()
+    (lib / "cycle.yml").write_text("include: [../compose.yaml]")
+    for entry in ("lib/cycle.yml", "missing.yml", "{path: lib/db.yml, env_file: absent.env}",
+                  "{path: [lib/db.yml, missing.yml]}"):
+        base.write_text("include: [" + entry + "]")
+        check(invalid=True)
+    print("Matched nested includes, environment scope, path groups, resources and failures")
+
+
 def compare(wick, cwd):
     docker = ["docker", "compose"]
     print(invoke(docker, ["version"], cwd).strip(), flush=True)
@@ -694,6 +771,7 @@ services:
         assert {key.split("-", 2)[2] for key in doc["target"]} == expected
     compare_layers(docker, wick, cwd)
     compare_extends(docker, wick, cwd)
+    compare_include(docker, wick, cwd)
     print(f"Matched {len(CASES)} projects across 4 config modes and {len(INVALID)} errors")
 
 

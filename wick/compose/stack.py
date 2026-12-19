@@ -1123,6 +1123,53 @@ services:
     print("Verified inherited mounts, environment, labels, cycle rejection and selective replacement")
 
 
+def includes(root, config, compose, inspect):
+    lib = root / "subproject"
+    lib.mkdir()
+    (lib / "key").write_text("included")
+    (lib / ".env").write_text("WICK_TEST_INCLUDE=initial\n")
+    (lib / "data.yaml").write_text("""services:
+  store:
+    image: alpine
+    command: sleep 300
+    environment: [WICK_TEST_INCLUDE]
+    volumes: ["../src:/app:ro", "shared:/data"]
+    secrets: [token]
+secrets: {token: {file: key}}
+volumes: {shared: {}}
+""")
+    child = lib / "compose.yaml"
+    child.write_text("include: [data.yaml]")
+    config.write_text("""name: trial
+include: [subproject/compose.yaml]
+services:
+  app:
+    image: alpine
+    command: sleep 300
+    depends_on: [store]
+    volumes: ["shared:/view:ro"]
+""")
+    compose("up", "-d", "app")
+    ids = {s: inspect(s)["Id"] for s in ("app", "store")}
+    assert compose("exec", "store", "printenv", "WICK_TEST_INCLUDE") == "initial\n"
+    assert compose("exec", "store", "cat", "/run/secrets/token") == "included"
+    (root / "src" / "include.txt").write_text("mounted")
+    compose("exec", "store", "cp", "/app/include.txt", "/data/record")
+    assert compose("exec", "app", "cat", "/view/record") == "mounted"
+    child.write_text("include: [../compose.yaml]")
+    compose("up", "-d", fail=True)
+    assert all(inspect(s)["Id"] == old for s, old in ids.items())
+    child.write_text("include: [data.yaml]")
+    (lib / ".env").write_text("WICK_TEST_INCLUDE=edited\n")
+    compose("up", "-d", "-t", "0")
+    assert inspect("app")["Id"] == ids["app"]
+    assert inspect("store")["Id"] != ids["store"]
+    assert compose("exec", "store", "printenv", "WICK_TEST_INCLUDE") == "edited\n"
+    assert compose("exec", "store", "cat", "/data/record") == "mounted"
+    compose("down", "-t", "0")
+    print("Verified nested includes, shared volumes, secrets and isolated environment changes")
+
+
 def multi_mount(root, config, compose, invoke, inspect):
     src = root / "src"
     deps = src / "node_modules"
@@ -1272,6 +1319,7 @@ def exercise(wick, root, host, mode, stage, phase=None):
         labels(root, config, compose, invoke, inspect)
         overrides(root, config, compose, inspect)
         inheritance(root, config, compose, inspect)
+        includes(root, config, compose, inspect)
         commands(wick, config, env, compose, invoke, inspect)
         profiles(config, compose, inspect)
         multi_mount(root, config, compose, invoke, inspect)

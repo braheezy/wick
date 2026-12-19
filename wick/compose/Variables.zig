@@ -11,6 +11,7 @@ const Map = std.json.ObjectMap;
 arena: std.mem.Allocator,
 host: ?std.process.Environ = null,
 project: Map = .empty,
+defaults: []const Map = &.{},
 files: Map = .empty,
 project_name: ?Str = null,
 files_left: usize = 256,
@@ -35,6 +36,7 @@ pub fn lookup(self: *const Variables, key: Str) ?Str {
     }
     if (self.host) |host| if (host.getPosix(key)) |text| return text;
     if (self.project.get(key)) |v| return v.string;
+    for (self.defaults) |scope| if (scope.get(key)) |v| return v.string;
     return null;
 }
 

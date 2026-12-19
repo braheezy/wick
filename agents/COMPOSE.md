@@ -341,6 +341,45 @@ to 128 user labels within 4 KiB of encoded JSON per container. Startup with
 labels requires the pool's `container_labels` capability. These are service
 labels, separate from BuildKit image labels. The [monitoring adapter](MONITORING.md) exposes a limited set of labels to an isolated Agent.
 
+## Including subprojects
+
+Use [Compose include](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/14-include.md)
+to load services and their resource declarations into one Wick project.
+Use [extends](#service-inheritance) to inherit a single service instead.
+
+```yaml
+name: demo
+include:
+  - cache/compose.yaml
+  - path: [database/compose.yaml, database/dev.yaml]
+    project_directory: database
+    env_file: [defaults.env, local.env]
+services:
+  api:
+    image: alpine
+    depends_on: [db, cache]
+```
+
+Include paths, explicit environment files and the project directory resolve
+relative to the including project. Within a path list, later files override
+earlier ones. The first file's directory is the default child directory.
+Nested includes, binds, service environment and label files, file secrets
+and build contexts use that child directory.
+
+The child's optional `.env` supplies interpolation defaults unless explicit
+files are listed. The shell and parent environment take priority. Child
+defaults stay scoped to that branch. Services and named resources use the
+root project name. As observed with Docker Compose 5.8.1, the parent takes
+precedence over included definitions, and earlier include entries take
+precedence over later ones. The final project handles profiles, dependency
+ordering and reconciliation.
+
+Wick accepts up to 16 included local YAML files across the tree. They
+share the project input and expansion budgets with the root and inherited
+templates. Cycles and unreadable required files abort before execution.
+Unknown include fields fail schema validation even when Compose 5.8.1
+ignores them. Remote and stdin includes are unsupported.
+
 ## Service inheritance
 
 Wick implements [Compose extends](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/05-services.md#extends)

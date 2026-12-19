@@ -18,6 +18,9 @@ pub fn main(init: std.process.Init) !void {
     const out = &writer.interface;
     try out.writeAll("pub const Project = enum {\n");
     try properties(out, root.object);
+    const include = defs.get("include").?.object.get("oneOf").?.array.items[1].object;
+    try out.writeAll("};\npub const Include = enum {\n");
+    try properties(out, include);
     try out.writeAll("};\npub const Service = enum {\n");
     for (service.get("allOf").?.array.items) |part| {
         const ref = part.object.get("$ref").?.string;

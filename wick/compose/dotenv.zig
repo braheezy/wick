@@ -26,6 +26,19 @@ pub fn project(vars: *Variables, directory: Str, files: []const Str) !void {
     try read(vars, &vars.project, .empty, path, false, false);
 }
 
+// Only an omitted include env_file selects the subproject's optional .env.
+// The parent environment stays visible while parsing the nested defaults.
+pub fn defaults(vars: *Variables, directory: Str, files: []const Str) !Map {
+    var env: Map = .empty;
+    if (files.len == 0) {
+        const path = try std.fs.path.join(vars.arena, &.{ directory, ".env" });
+        try read(vars, &env, .empty, path, false, false);
+    } else {
+        for (files) |path| try read(vars, &env, .empty, path, true, false);
+    }
+    return env;
+}
+
 fn read(vars: *Variables, dest: *Map, explicit: Map, path: Str, required: bool, raw: bool) !void {
     const bytes = try fileBytes(vars, path, required) orelse return;
     try parse(vars, dest, explicit, bytes, raw);
