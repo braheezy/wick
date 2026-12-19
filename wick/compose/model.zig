@@ -38,7 +38,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     diagnostic.* = .{};
     var documents: [merge.files_max]Map = undefined;
     var directives: [merge.files_max]parser.Tags = @splat(.empty);
-    var remaining: u16 = parser.events_max;
+    var budget: parser.Budget = .{};
     var bytes_left: usize = parser.bytes_max;
     var empty = Variables{ .arena = arena };
     const vars = options.variables orelse &empty;
@@ -47,7 +47,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         if (input.len > bytes_left) return error.ProjectTooLarge;
         bytes_left -= input.len;
         const tags = if (i == 0) null else &directives[i];
-        const raw = try parser.parse(arena, input, &remaining, tags);
+        const raw = try parser.parse(arena, input, &budget, tags);
         if (raw != .object) return error.ExpectedProject;
         documents[i] = raw.object;
         if (raw.object.get("name")) |v| declared = try vars.expand(try string(v), .{});
@@ -68,6 +68,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         if (i != 0) try merge.apply(arena, &project, doc, &directives[i]);
     }
     for (project.keys()) |key| {
+        if (std.mem.startsWith(u8, key, "x-")) continue;
         diagnostic.field = key;
         const field = std.meta.stringToEnum(fields.Project, key) orelse
             return error.UnknownProjectField;
@@ -144,6 +145,16 @@ fn normalizeService(
     directory: Str,
     vars: *Variables,
 ) !void {
+    // Compose spec 2109aa20513b6aa60c40c994b7b1496911734187, 11-extension.md.
+    // Keep Wick's explicit secret grant extension for runtime validation.
+    var index = service.count();
+    while (index != 0) {
+        index -= 1;
+        const key = service.keys()[index];
+        if (std.mem.startsWith(u8, key, "x-") and !std.mem.eql(u8, key, "x-wick-secret-env")) {
+            service.orderedRemoveAt(index);
+        }
+    }
     for (service.keys(), service.values()) |key, *v| {
         diagnostic.field = key;
         if (std.mem.eql(u8, key, "x-wick-secret-env")) continue;
@@ -331,7 +342,7 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: [", error.InvalidYaml },
         .{ "services: {}\nservices: {}", error.DuplicateKey },
         .{ "services: {}\n---\nservices: {}", error.MultipleDocuments },
-        .{ "services: &s [*s]", error.UnsupportedAlias },
+        .{ "services: &s [*s]", error.RecursiveAlias },
         .{ "services: [[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]", error.TooDeep },
         .{ "services: {a: {image: x, build: {privileged: true}}}", error.UnsupportedBuildField },
         .{ "services: {a: {imgae: x}}", error.UnknownServiceField },

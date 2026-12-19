@@ -17,6 +17,35 @@ services:
 """
 
 CASES = {
+    "service-fragments": """name: fragments
+x-common: &common
+  image: &image alpine
+  command: &cmd [echo, "$$LITERAL", "$WICK_TEST_SHELL"]
+  environment: &env {MODE: shared, KEEP: "$WICK_TEST_SHELL"}
+x-secondary: &secondary
+  image: redis
+  working_dir: /app
+services:
+  api:
+    <<: [*common, *secondary]
+    environment: {<<: *env, MODE: local}
+  worker:
+    command: [sleep, "300"]
+    <<: *common
+    x-local: ignored
+  job:
+    image: *image
+    command: *cmd
+    environment: *env
+""",
+    "service-alias": """name: aliases
+services:
+  first: &app
+    image: alpine
+    environment: [KEY=$$VALUE]
+    healthcheck: {test: [CMD, "true"]}
+  second: *app
+""",
     "profiles-disabled": "name: demo\nservices: {tool: {image: alpine, profiles: [dev]}}",
     "profiles-default": PROFILE_PROJECT,
     "profiles-all": PROFILE_PROJECT,
@@ -250,6 +279,9 @@ services:
 }
 
 INVALID = {
+    "alias-undefined": "services: {app: *unknown}",
+    "alias-recursive": "services: {app: &app {<<: *app, image: alpine}}",
+    "alias-nonmapping": "services: {app: {<<: [one, two], image: alpine}}",
     "profile-type": "name: demo\nservices: {app: {image: alpine, profiles: dev}}",
     "profile-dependency": "name: demo\nservices: {app: {image: alpine, depends_on: [db]}, db: {image: alpine, profiles: [dev]}}",
     "required-variable": 'services: {api: {image: "${WICK_TEST_MISSING:?required}"}}',

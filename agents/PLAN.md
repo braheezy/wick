@@ -52,6 +52,61 @@ Compare normalized configuration with Docker Compose and exercise each
 workflow on a disposable Wick pool. Track warm startup and edit latency.
 Use a small web app, API and database as a shared end-to-end regression.
 
+## Large local Compose projects
+
+Prioritize these Wick workflows next. Use the [pinned schema](../wick/compose/compose-spec.json)
+and compare synthetic fixtures with Docker Compose 5.8.1. No private project
+file or real credentials are required. Keep configuration, plan and live
+results separate. A field is complete when it affects the running workload
+and survives inspect, recreation and cleanup.
+
+| Order | Scope | Acceptance criteria |
+| --- | --- | --- |
+| 1 | [YAML fragments](COMPOSE.md#yaml-fragments) | Implemented anchors, aliases, `x-*` fragments and `<<`. Verify independent service overrides, merge order and bounded expansion. |
+| 2 | [Labels and label files](https://docs.docker.com/reference/compose-file/container-spec/#label_file) | Load one or more `label_file` paths in order. Apply inline `labels` last. Reserve Compose ownership keys. Expose effective labels in list and inspect, and recreate only on effective changes. |
+| 3 | [Named default networks](https://docs.docker.com/reference/compose-file/networks/#name) and [extra hosts](https://docs.docker.com/reference/compose-file/container-spec/#extra_hosts) | Carry `networks.default.name` through network identity, DNS, inspect and teardown. Verify sharing and isolation across projects. Support list and mapping forms of `extra_hosts` in guest hosts files. Test literal addresses and evaluate `host-gateway` against a real Mac listener. |
+| 4 | Process identity and project files | Resolve `user` as names or numeric IDs with optional group against the image. Verify launch, exec, health checks, file ownership and denied writes. Exercise concurrent source mounts across services. Preserve the existing privilege boundary and report unsupported identities explicitly. |
+| 5 | [Restart policies](https://docs.docker.com/reference/compose-file/services/#restart) | Exercise `no`, `always`, `unless-stopped` and `on-failure` with retry limits, backoff, explicit stop, health transitions and shutdown. Distinguish policy from manual restart and dependency restart propagation. |
+| 6 | Monitoring containers | Run a pinned ARM64 Datadog Agent against disposable services. Verify discovery, labels, live metrics and removal. Track process visibility, logs and outbound connectivity separately. |
+
+For monitoring, inventory the agent's actual requests first. Evaluate an
+opt-in, project-scoped Docker API proxy at `/var/run/docker.sock` with an
+explicit read allowlist and filtered responses. Derive read-only procfs,
+sysfs and cgroup views from Linux guest state where feasible. Test conventional
+`/proc` and `/sys` sources with agent-specific targets. Verify denied mutations,
+unrelated project isolation, secret redaction, disconnect and teardown.
+Measure idle CPU and collection overhead as service count rises.
+
+Treat `pid: host` and `pid: service:NAME` as distinct Linux namespace requests.
+A metrics adapter alone cannot fulfill either. Keep unsupported modes explicit
+and avoid exposing the Mac control socket or unrestricted guest filesystems.
+Keep monitoring policy in Wick.
+
+**Regression fixture.** Combine `image`, `build`, `env_file`, `environment`,
+`secrets`, `volumes`, `entrypoint`, `command`, `healthcheck`, `depends_on`,
+`ports`, `stop_grace_period` and `profiles` with these additions. Verify
+the app-only profile independently of monitoring. Test cold start, warm
+no-op, one service edit, failed preflight and shutdown. Record any remaining
+limits from [native Compose](COMPOSE.md) before claiming project compatibility.
+
+## Native Dev Containers in Wick
+
+**Planned, unscheduled.** Open an existing repository on macOS and run its
+development environment directly from `devcontainer.json`. Wick owns the
+[Dev Container specification](https://containers.dev/implementors/spec/),
+workspace policy and lifecycle. Wisp supplies reusable VM and device primitives.
+
+Cover image, Dockerfile and Compose projects, Features, lifecycle commands,
+users, environment, mounts and forwarded ports. Compare first open, reopen,
+rebuild, command execution and shutdown against the reference Dev Container
+CLI. Require explicit workspace trust before running repository code on the host.
+
+Explore Wick-specific optimizations using warm VM reuse, cached Feature layers
+and guest-native dependency directories alongside live source mounts. Measure
+time to the first successful test, reopen latency and edit-to-test latency on
+equivalent Apple Silicon configurations. Verify that changed inputs invalidate
+cached work, lifecycle commands run as expected and host edits remain visible.
+
 ## Storage milestones
 
 Keep normal binds on VirtioFS, named volumes on guest ext4 and image

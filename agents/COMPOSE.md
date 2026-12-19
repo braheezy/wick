@@ -36,7 +36,7 @@ directories, short TCP port mappings and [short and long mounts](#service-mounts
 Relative sources resolve against the first file’s directory. Only a preauthorized export
 can be mounted. The configuration command never grants access. The parser treats non-null scalars as
 text. Use quoted strings for values subject to YAML type conversion. The parser
-rejects aliases, multiple documents per file and unsupported fields.
+rejects multiple documents per file and unsupported fields.
 Limits across the project are 16 files, 256 KiB and 8,192 parser events.
 Nesting is limited to 16 levels and the merged project to 128 services.
 
@@ -64,6 +64,50 @@ services:
 
 Both argv forms preserve `$$` for config and send a single dollar to the
 container. The shell in the example expands the variable inside the guest.
+
+## YAML fragments
+
+Wick resolves [Compose fragments](https://docs.docker.com/reference/compose-file/fragments/)
+inside each file before interpolation. Keep reusable blocks in top-level
+`x-*` extensions. Scalar, sequence and mapping aliases can supply whole values.
+
+```yaml
+x-service: &service
+  image: alpine
+  command: sleep 300
+  environment: &env
+    MODE: shared
+    REGION: local
+services:
+  worker: *service
+  api:
+    <<: *service
+    environment:
+      <<: *env
+      MODE: api
+```
+
+The `<<` key accepts a mapping or a sequence of mappings. Earlier mappings
+win over later ones. Explicit keys win regardless of position. Merging is
+shallow, so the example also merges the nested environment to retain REGION.
+Use a whole-list alias to reuse a sequence. The merge key cannot splice lists.
+
+Anchors must be unique in a file and precede their aliases. Wick rejects
+recursive references, cross-file aliases and anchored or aliased mapping keys.
+Expanded values share the 16-level depth limit. Copied nodes have a separate
+project budget of 32,768 nodes and 4 MiB of key and scalar bytes.
+
+## Large project compatibility
+
+See the [workload roadmap](PLAN.md#large-local-compose-projects). Representative
+offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
+
+| Input | Current Wick behavior |
+| --- | --- |
+| `extra_hosts`, `label_file`, `user`, `pid`, service `restart` | Rejected during configuration, including on inactive services. Manual restart is available. |
+| `networks.default.name` | Explicit network declarations are rejected. The implicit project network provides service DNS. |
+| `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Short syntax parses. Execution requires an authorized export and does not provide guest host views or a Docker socket. |
+| Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) uses UID and GID 65534, private PID namespaces and a restricted proc mount. |
 
 ## Project overrides
 

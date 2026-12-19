@@ -168,13 +168,17 @@ def profiles(config, compose, inspect):
 
 def overrides(root, config, compose, inspect):
     config.write_text("""name: trial
+x-base: &base
+  image: alpine
+  command: sleep 300
+  environment: &env {MODE: base, KEEP: one}
 services:
-  db: {image: alpine, command: sleep 300}
+  db: *base
   app:
-    image: alpine
+    <<: *base
     depends_on: [db]
     command: exit 1
-    environment: [MODE=base, KEEP=one]
+    environment: {<<: *env, MODE: initial}
     volumes: ["./not-exported:/workspace"]
 """)
     local = root / "compose.override.yaml"
@@ -189,6 +193,8 @@ services:
     original = {key: inspect(key)["Id"] for key in ("db", "app")}
     assert compose("exec", "app", "cat", "/workspace/layer") == "from-base-directory"
     assert compose("exec", "app", "printenv", "MODE") == "local\n"
+    assert compose("exec", "app", "printenv", "KEEP") == "one\n"
+    assert compose("exec", "db", "printenv", "MODE") == "base\n"
     assert compose("-f", config.name, "config", "--services").splitlines() == ["db", "app"]
     local.unlink()
     directory = root / "overrides"
