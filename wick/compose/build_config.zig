@@ -18,7 +18,7 @@ pub fn platform(v: Value) !void {
     if (!eq(u8, try text(v), "linux/arm64")) return error.UnsupportedPlatform;
 }
 
-fn local(arena: Allocator, directory: Str, value: Value) !Value {
+pub fn local(arena: Allocator, directory: Str, value: Value) !Value {
     const path = try text(value);
     if (path[0] == '~' or eq(u8, path, "-") or std.mem.findAny(u8, path, ":\r\n") != null) {
         return error.ExpectedLocalContext;

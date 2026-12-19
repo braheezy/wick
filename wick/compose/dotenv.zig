@@ -56,7 +56,7 @@ fn fileBytes(vars: *Variables, path: Str, required: bool) !?Str {
     // Share the input bytes, never the expansion. Each service can
     // supply different overrides for references within the same file.
     const bytes = if (vars.files.get(path)) |cached| cached.string else blk: {
-        const data = load(vars, path) catch |err| {
+        const data = readText(vars.arena, path, vars.input_left) catch |err| {
             if (!required and err == error.FileNotFound) return null;
             return err;
         };
@@ -70,10 +70,10 @@ fn fileBytes(vars: *Variables, path: Str, required: bool) !?Str {
 
 // Darwin macOS 27.2 SDK sys/fcntl.h. Check the opened file itself,
 // using O_NONBLOCK so a FIFO cannot stall project evaluation.
-fn load(vars: *Variables, path: Str) !Str {
+pub fn readText(arena: std.mem.Allocator, path: Str, limit: usize) !Str {
     const sdk = @import("c");
     const c = std.c;
-    const name = try vars.arena.dupeSentinel(u8, path, 0);
+    const name = try arena.dupeSentinel(u8, path, 0);
     const fd = sdk.open(name.ptr, sdk.O_RDONLY | sdk.O_CLOEXEC | sdk.O_NOCTTY | sdk.O_NONBLOCK);
     if (fd < 0) {
         if (c._errno().* == @backingInt(c.E.NOENT)) return error.FileNotFound;
@@ -83,8 +83,8 @@ fn load(vars: *Variables, path: Str) !Str {
     var stat: c.Stat = undefined;
     if (c.fstat(fd, &stat) != 0 or !c.S.ISREG(stat.mode)) return error.InvalidEnvFile;
     const size = std.math.cast(usize, stat.size) orelse return error.InvalidEnvFile;
-    if (size > @min(vars.input_left, 256 * 1024)) return error.EnvFileTooLarge;
-    const bytes = try vars.arena.alloc(u8, size + 1);
+    if (size > @min(limit, 256 * 1024)) return error.EnvFileTooLarge;
+    const bytes = try arena.alloc(u8, size + 1);
     const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = true } };
     const io = std.Io.Threaded.global_single_threaded.io();
     if (try file.readPositionalAll(io, bytes, 0) != size) return error.EnvFileChanged;

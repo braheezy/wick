@@ -47,7 +47,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     for (inputs, 0..) |input, i| {
         if (input.len > bytes_left) return error.ProjectTooLarge;
         bytes_left -= input.len;
-        const tags = if (i == 0) null else &directives[i];
+        const tags = &directives[i];
         const raw = try parser.parse(arena, input, &budget, tags);
         if (raw != .object) return error.ExpectedProject;
         documents[i] = raw.object;
@@ -61,13 +61,21 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
             byte != '-' and byte != '_') return error.InvalidProjectName;
     }
     vars.project_name = name;
+    var resolver = @import("extends.zig"){
+        .vars = vars,
+        .budget = &budget,
+        .remaining = bytes_left,
+    };
     var project = documents[0];
     for (documents[0..inputs.len], 0..) |doc, i| {
         for (doc.keys(), doc.values()) |key, *value| {
             if (!std.mem.eql(u8, key, "name")) try vars.transform(value, false);
         }
+        try resolver.apply(doc, options.directory, diagnostic, &directives[i]);
+        if (i == 0 and directives[i].count() != 0) return error.UnsupportedTag;
         if (i != 0) try merge.apply(arena, &project, doc, &directives[i]);
     }
+    if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
     var network_name: ?Str = null;
     for (project.keys()) |key| {
         if (std.mem.startsWith(u8, key, "x-")) continue;

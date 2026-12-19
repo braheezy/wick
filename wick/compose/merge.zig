@@ -64,6 +64,10 @@ fn clearsList(scope: Scope, key: Str, value: Value) bool {
         eq(key, "label_file");
 }
 
+pub fn inherit(arena: Allocator, inherited: *Map, child: Map, tags: *parser.Tags) !void {
+    try mappings(arena, inherited, child, .service, tags, 2);
+}
+
 fn mappings(
     arena: Allocator,
     base: *Map,

@@ -518,6 +518,89 @@ secrets: {updated: {file: ./new}}
     print("Matched Compose file discovery, ordered merges, path resolution and override errors")
 
 
+def compare_extends(docker, wick, directory):
+    cwd = directory / "inheritance"
+    library = cwd / "library"
+    nested = library / "nested"
+    nested.mkdir(parents=True)
+    base = cwd / "compose.yaml"
+
+    def check(*args, invalid=False):
+        flags = [*args, "config", "--format", "json"]
+        outputs = [invoke(cli, flags, cwd, invalid) for cli in (docker, wick)]
+        if not invalid:
+            a, b = [json.dumps(json.loads(s), sort_keys=True, indent=2) for s in outputs]
+            if a != b:
+                raise AssertionError("\n".join(difflib.unified_diff(
+                    a.splitlines(), b.splitlines(), "docker", "wick")))
+
+    base.write_text("""services:
+  left:
+    extends: middle
+    environment: {A: child}
+    command: [echo, new]
+    volumes: ["./child:/app:ro"]
+  right: {extends: {service: middle}}
+  cleared:
+    extends: shared
+    command: !reset []
+    labels: !override {only: mine}
+  middle:
+    extends: shared
+    environment: [B=middle]
+    labels: [source=middle]
+  shared:
+    image: alpine
+    command: [echo, old]
+    environment: [A=base, KEEP=$$literal, HOST=$WICK_TEST_SHELL]
+    labels: {source: original, other: hello}
+    volumes: ["./shared:/app"]
+""")
+    check()
+    (cwd / "override.yml").write_text("services: {shared: {environment: {A: override}}}")
+    check("-f", "compose.yaml", "-f", "override.yml")
+    (nested / "base.env").write_text("SOURCE=nested\n")
+    (library / "tags").write_text("tier=template\n")
+    (nested / "base.yaml").write_text("""services:
+  source:
+    image: alpine
+    build: {context: ./context, args: [A=base], additional_contexts: [lib=./lib]}
+    env_file: [{path: base.env}]
+    volumes: ["./src:/src:ro", "data:/data"]
+    depends_on: [db]
+    healthcheck: {test: [CMD, echo], interval: 2s}
+  unused: {image: ignored}
+""")
+    (library / "services.yml").write_text("""services:
+  common:
+    extends: {file: nested/base.yaml, service: source}
+    label_file: tags
+    volumes: [{type: bind, source: ./config, target: /etc/app, read_only: true}]
+    environment: {MODE: "$WICK_TEST_SHELL"}
+  derived: {extends: common, restart: always, environment: !override {MODE: derived}}
+""")
+    base.write_text("""services:
+  app:
+    extends: {file: "library/${WICK_TEST_FILE:-services.yml}", service: derived}
+    build: {args: {A: own}}
+    healthcheck: {test: [CMD, "true"]}
+    volumes: ["./local:/src"]
+  worker: {extends: {file: library/services.yml, service: common}}
+  db: {image: alpine}
+volumes: {data: {}}
+""")
+    check()
+    for value in ("absent", "{service: app}", "{file: absent.yml, service: app}",
+                  "{file: library/services.yml}", "{service: app, invalid: value}"):
+        base.write_text("services: {app: {extends: " + value + "}}")
+        check(invalid=True)
+    (library / "cycle.yml").write_text(
+        "services: {again: {extends: {file: ../compose.yaml, service: app}}}")
+    base.write_text("services: {app: {extends: {file: library/cycle.yml, service: again}}}")
+    check(invalid=True)
+    print("Matched local and cross-file inheritance, overrides, path resolution and cycles")
+
+
 def compare(wick, cwd):
     docker = ["docker", "compose"]
     print(invoke(docker, ["version"], cwd).strip(), flush=True)
@@ -610,6 +693,7 @@ services:
         doc = json.loads(invoke(wick, ["build", "--print", *flags, "tool"], cwd))
         assert {key.split("-", 2)[2] for key in doc["target"]} == expected
     compare_layers(docker, wick, cwd)
+    compare_extends(docker, wick, cwd)
     print(f"Matched {len(CASES)} projects across 4 config modes and {len(INVALID)} errors")
 
 

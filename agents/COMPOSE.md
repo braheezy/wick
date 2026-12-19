@@ -341,6 +341,42 @@ to 128 user labels within 4 KiB of encoded JSON per container. Startup with
 labels requires the pool's `container_labels` capability. These are service
 labels, separate from BuildKit image labels. The [monitoring adapter](MONITORING.md) exposes a limited set of labels to an isolated Agent.
 
+## Service inheritance
+
+Wick implements [Compose extends](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/05-services.md#extends)
+for local services and regular files. A library can supply templates without
+adding those services to the running project.
+
+```yaml
+services:
+  api:
+    extends: {file: templates/base.yaml, service: common}
+    environment: {MODE: api}
+  worker:
+    extends: api
+    command: [./worker]
+    environment: {MODE: worker}
+```
+
+Here both services inherit the library settings. The worker replaces the
+command and MODE independently. A same-file parent remains a normal project
+service. Declare referenced volumes, secrets and dependency services in the
+consuming project. External files contribute only the requested service and
+its ancestors.
+
+Wick interpolates each document once, resolves inheritance within that
+document, then applies the ordered project overrides. Inherited file paths
+for binds, environment files, label files and build contexts follow the
+declaring file. Dockerfiles stay relative to their build context. Use
+`!reset` or `!override` on a child field to discard inherited values.
+
+The resolver caches up to 16 external documents per invocation and bounds
+active inheritance traversal to 16 edges. All YAML inputs share the 256 KiB
+project limit, parser event budget and expansion limits. Remote sources and
+stdin as an extends target are unsupported. The disposable stack test
+verifies that a rejected cycle leaves the running project intact and that
+edits affecting only one child replace only that container.
+
 ## Project overrides
 
 ```sh

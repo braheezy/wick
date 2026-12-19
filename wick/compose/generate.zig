@@ -28,6 +28,9 @@ pub fn main(init: std.process.Init) !void {
         try properties(out, base);
     }
     try properties(out, service);
+    const extends = service.get("properties").?.object.get("extends").?.object;
+    try out.writeAll("};\npub const Extends = enum {\n");
+    try properties(out, extends.get("oneOf").?.array.items[1].object);
     try out.writeAll("};\npub const EnvFile = enum {\n");
     const files = defs.get("env_file").?.object.get("oneOf").?.array.items[1].object;
     try properties(out, files.get("items").?.object.get("oneOf").?.array.items[1].object);

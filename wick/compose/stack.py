@@ -1081,6 +1081,48 @@ services:
     print(f"Override up median of 5 warm calls {sorted(warm_ms)[2]:.2f} ms, one edit {edit_ms:.2f} ms")
 
 
+def inheritance(root, config, compose, inspect):
+    templates = root / "templates"
+    templates.mkdir()
+    (templates / "shared.env").write_text("FROM_FILE=external\n")
+    (root / "src" / "inherited").write_text("shared source")
+    parent = templates / "parent.yaml"
+    parent.write_text("""services:
+  shared:
+    image: alpine
+    command: sleep 300
+    env_file: shared.env
+    environment: {MODE: inherited}
+    volumes: ["../src:/project:ro"]
+  web: {extends: shared, labels: [tier=web]}
+""")
+    config.write_text("""name: trial
+services:
+  api: {extends: {file: templates/parent.yaml, service: web}}
+  worker:
+    extends: {file: templates/parent.yaml, service: shared}
+    environment: {MODE: worker}
+""")
+    compose("up", "-d")
+    ids = {s: inspect(s)["Id"] for s in ("api", "worker")}
+    assert inspect("api")["Config"]["Labels"]["tier"] == "web"
+    for service, mode in (("api", "inherited"), ("worker", "worker")):
+        assert compose("exec", service, "printenv", "MODE", "FROM_FILE") == f"{mode}\nexternal\n"
+        assert compose("exec", service, "cat", "/project/inherited") == "shared source"
+    assert compose("plan").count("keep ") == 2
+    previous = parent.read_text()
+    parent.write_text("services: {shared: {extends: web}, web: {extends: shared}}")
+    compose("up", "-d", fail=True)
+    assert all(inspect(s)["Id"] == old for s, old in ids.items())
+    parent.write_text(previous.replace("MODE: inherited", "MODE: edited"))
+    compose("up", "-d", "-t", "0")
+    assert inspect("worker")["Id"] == ids["worker"]
+    assert inspect("api")["Id"] != ids["api"]
+    assert compose("exec", "api", "printenv", "MODE") == "edited\n"
+    compose("down", "-t", "0")
+    print("Verified inherited mounts, environment, labels, cycle rejection and selective replacement")
+
+
 def multi_mount(root, config, compose, invoke, inspect):
     src = root / "src"
     deps = src / "node_modules"
@@ -1229,6 +1271,7 @@ def exercise(wick, root, host, mode, stage, phase=None):
         networks(root, config, compose, invoke, inspect)
         labels(root, config, compose, invoke, inspect)
         overrides(root, config, compose, inspect)
+        inheritance(root, config, compose, inspect)
         commands(wick, config, env, compose, invoke, inspect)
         profiles(config, compose, inspect)
         multi_mount(root, config, compose, invoke, inspect)

@@ -186,6 +186,11 @@ fn mapping(self: *Parser, depth: u8) !Value {
 
 // Normalization mutates maps and arrays in place. Sharing those objects
 // would interpolate a literal dollar twice or leak overrides into siblings.
+pub fn duplicate(arena: std.mem.Allocator, budget: *Budget, source: Value) !Value {
+    var copier = Parser{ .arena = arena, .budget = budget, .tags = null };
+    return copier.copy(source, 2);
+}
+
 fn copy(self: *Parser, source: Value, depth: u8) anyerror!Value {
     if (depth >= 16) return error.TooDeep;
     if (self.budget.copies == 0) return error.AliasExpansionLimit;
