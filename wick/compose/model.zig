@@ -201,6 +201,7 @@ fn normalizeService(
             .network_mode => {
                 if (!std.mem.eql(u8, try string(v.*), "none")) return error.UnsupportedNetworkMode;
             },
+            .pid => _ = try string(v.*),
             .restart => _ = try @import("../restart.zig").parse(try string(v.*)),
             .user => {
                 const user = try string(v.*);
@@ -222,6 +223,10 @@ fn normalizeService(
             .labels, .label_file, .profiles, .environment, .env_file, .deploy, .scale => {},
             else => return error.UnsupportedServiceField,
         }
+    }
+    if (service.get("pid")) |pid| {
+        diagnostic.field = "pid";
+        try normalizePid(arena, service, pid.string);
     }
     diagnostic.field = if (service.contains("deploy")) "deploy" else "scale";
     try @import("replicas.zig").normalize(arena, service);
@@ -268,6 +273,23 @@ fn projectName(arena: Allocator, raw: Str) !Str {
         len += 1;
     }
     return buffer[0..len];
+}
+
+// Compose spec 2109aa20, 05-services.md, pid and depends_on.
+// Compose 5.8.1 adds a startup edge unless the service already specified one.
+fn normalizePid(arena: Allocator, service: *Map, mode: Str) !void {
+    if (std.mem.eql(u8, mode, "private") or std.mem.eql(u8, mode, "host")) return;
+    const peer = std.mem.cutPrefix(u8, mode, "service:") orelse return error.UnsupportedPidMode;
+    if (peer.len == 0) return error.InvalidPidService;
+    if (!service.contains("depends_on")) try service.put(arena, "depends_on", .{ .object = .empty });
+    const deps = &service.getPtr("depends_on").?.object;
+    if (deps.contains(peer)) return;
+    if (deps.count() >= services_max) return error.ExpectedDependencies;
+    var edge: Map = .empty;
+    try edge.put(arena, "condition", .{ .string = "service_started" });
+    try edge.put(arena, "required", .{ .bool = true });
+    try edge.put(arena, "restart", .{ .bool = true });
+    try deps.putNoClobber(arena, peer, .{ .object = edge });
 }
 
 fn dependencies(arena: Allocator, value: Value) !Value {

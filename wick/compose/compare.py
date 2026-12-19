@@ -17,6 +17,18 @@ services:
 """
 
 CASES = {
+    "pid-modes": """name: demo
+services:
+  db: {image: alpine, pid: private}
+  api: {image: alpine, pid: "service:db"}
+  tool: {image: alpine, pid: host}
+  dependent: {image: alpine, pid: "service:db", depends_on: {db: {condition: service_healthy}}}
+""",
+    "profiles-pid": """name: demo
+services:
+  api: {image: alpine}
+  side: {image: alpine, profiles: [optional], pid: host}
+""",
     "restart-policies": """name: demo
 services:
   api: {image: alpine, restart: unless-stopped}

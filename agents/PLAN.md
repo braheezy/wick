@@ -72,17 +72,12 @@ and survives inspect, recreation and cleanup.
 Measure idle CPU and collection overhead as service count rises. Test
 partial requests and peer disconnects during shutdown.
 
-Treat `pid: host` and `pid: service:NAME` as distinct Linux namespace requests.
-A metrics adapter alone cannot fulfill either. Keep unsupported modes explicit
-and avoid exposing the Mac control socket or unrestricted guest filesystems.
-Keep monitoring policy in Wick.
-
-**Regression fixture.** Combine `image`, `build`, `env_file`, `environment`,
-`secrets`, `volumes`, `entrypoint`, `command`, `healthcheck`, `depends_on`,
-`ports`, `stop_grace_period` and `profiles` with these additions. Verify
-the app-only profile independently of monitoring. Test cold start, warm
-no-op, one service edit, failed preflight and shutdown. Record any remaining
-limits from [native Compose](COMPOSE.md) before claiming project compatibility.
+**Application profile regression.** Verified the [combined application
+fixture](COMPOSE.md#large-project-compatibility) in a three-slot VM with
+preloaded Alpine. Config handles shared PID declarations in optional
+profiles. Explicit private PID mode runs. Shared namespace execution for
+`pid: host` and `pid: service:NAME` remains open. Exercise a cold BuildKit
+solve and persistent named data in the combined fixture next.
 
 ## Native Dev Containers in Wick
 

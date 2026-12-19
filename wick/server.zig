@@ -811,6 +811,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         detached.tty = value.Tty;
         detached.read_only_root = host.ReadonlyRootfs;
         detached.private_tmp = private_tmp;
+        detached.explicit_private_pid = std.mem.eql(u8, host.PidMode, "private");
         detached.open_stdin = value.OpenStdin or value.AttachStdin;
         const container_name = detached.name[0..detached.name_len];
         if (value.WickCompose) |owner| {

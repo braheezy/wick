@@ -199,6 +199,9 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     if (starting) {
         var needed = budget.count;
         for (services.values()) |service| {
+            if (service.object.get("pid")) |pid| {
+                if (!eq(u8, pid.string, "private")) return error.SharedPidNamespaceUnavailable;
+            }
             needed += replicas.count(service.object);
             if (needed > snapshot.capacity) return error.InsufficientServiceSlots;
         }
@@ -296,6 +299,7 @@ fn uniqueAlias(arena: Allocator) !Str {
 
 const HostConfig = struct {
     NetworkMode: Str,
+    explicit_private_pid: bool = false,
     PortBindings: ?publish.Ports,
     Mounts: []const mounts.Mount,
     ExtraHosts: []const Str,
@@ -306,6 +310,10 @@ const HostConfig = struct {
         try writer.beginObject();
         try writer.objectField("NetworkMode");
         try writer.write(self.NetworkMode);
+        if (self.explicit_private_pid) {
+            try writer.objectField("PidMode");
+            try writer.write("private");
+        }
         if (!self.AutoRemove) {
             if (self.policy.mode != .no) {
                 try writer.objectField("RestartPolicy");
@@ -488,6 +496,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Env = env,
         .WorkingDir = cwd,
         .HostConfig = .{
+            .explicit_private_pid = service.contains("pid"),
             .policy = policy,
             .ExtraHosts = extra_hosts,
             .NetworkMode = if (private) @as(Str, "wick") else "none",
@@ -1025,5 +1034,30 @@ test "service labels require capable engines and enter regular and one-off reque
         const labels = decoded.object.get("Labels").?.object;
         try t.expectEqualStrings("api", labels.get("tier").?.string);
         try t.expectEqualStrings("", labels.get("flag").?.string);
+    }
+}
+
+test "shared PID requests cannot silently start private workloads" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const snapshot = wire.Snapshot{
+        .capacity = 2,
+        .containers = &.{},
+        .images = &.{
+            .{ .name = "alpine", .digest = null },
+            .{ .name = "alpine", .digest = null },
+        },
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    inline for (.{ "host", "service:db" }) |mode| {
+        const project = try model.normalize(arena, "services: {db: {image: alpine}, app: {image: alpine, pid: '" ++ mode ++ "'}}", .{ .fallback = "demo" });
+        for ([_]Command{ .plan, .up, .run }) |command| {
+            const temporary: ?Str = if (command == .run) "app" else null;
+            try std.testing.expectError(error.SharedPidNamespaceUnavailable, reconcile(arena, project.object, snapshot, command, null, temporary));
+        }
     }
 }

@@ -103,11 +103,28 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 
 | Input | Current Wick behavior |
 | --- | --- |
-| `pid` | Rejected during configuration, including on inactive services. |
+| `pid` | Explicit `private` runs and appears in inspect. Config accepts `host` and `service:NAME`. Selecting either shared mode for startup fails preflight with `SharedPidNamespaceUnavailable`. |
 | Service `restart` | [Automatic restart policies](#restart-policies) apply within the current VM session. |
 | `networks.default.name`, `extra_hosts` | [One shared bridge and guest hosts files](#named-default-networks-and-extra-hosts). Mac loopback stays private. |
 | `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Opt in per pool with `monitor=PROJECT`. Fixed read-only binds expose [guest monitoring views](MONITORING.md) and a scoped socket. Process IDs stay private. |
 | Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) supports [non-root service users](#service-users), private PID namespaces and a restricted proc mount. |
+
+A service behind an inactive profile can declare a shared PID namespace
+without blocking the application. The `service:NAME` form adds the same
+implicit dependency as Docker Compose 5.8.1 and keeps an explicit condition
+when present. Neither shared mode falls back to private execution.
+
+The [application profile test](../wick/compose/stack.py) runs as part of
+`wick-compose-stack --mounts` (pass `--mounts` before the kernel path).
+A non-root web service waits for a healthy backend on a named network.
+It reads a file secret, checks environment overrides and an extra host,
+and serves a live project file through a loopback port. Both services
+inherit a private PID namespace, user, restart policy and stop timeout
+through a YAML merge. The test checks stable IDs on a second up, failed
+preflight with a missing secret, selective replacement after editing a
+label file, HTTP availability and clean shutdown. It checks the Bake
+target and reuses preloaded Alpine. The separate build test exercises
+the remote builder.
 
 ## Service users
 

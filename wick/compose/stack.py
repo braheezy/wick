@@ -222,6 +222,117 @@ def policies(config, compose, invoke, inspect):
     print("Verified retry budgets, backoff, retained roots, health and stop during restart")
 
 
+def application(root, config, compose, invoke, inspect):
+    # Exercise the application profile independently of optional namespace
+    # sharing. Alpine is preloaded so no external BuildKit daemon is needed.
+    (root / "src/Dockerfile").write_text("FROM alpine\n")
+    (root / "src/banner").write_text("ready")
+    (root / "app.env").write_text("COLOR=blue\nREGION=west\n")
+    (root / "app.labels").write_text("team=tools\n")
+    token = root / "app.key"
+    token.write_text("fixture-only")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    config.write_text(r"""name: trial
+x-app: &app
+  image: alpine
+  user: "12345:23456"
+  pid: private
+  stop_grace_period: 1s
+  restart: unless-stopped
+services:
+  db:
+    <<: *app
+    command: sleep 300
+    healthcheck:
+      test: ["CMD", "test", "-r", "/proc/1/status"]
+      interval: 1s
+      timeout: 1s
+      retries: 3
+  web:
+    <<: *app
+    profiles: [app]
+    build: ./src
+    env_file: app.env
+    environment: {COLOR: green}
+    label_file: app.labels
+    secrets: [key]
+    extra_hosts: ["fixture.local=192.0.2.10"]
+    volumes: ["./src:/src:ro"]
+    ports: ["127.0.0.1:PORT:8080"]
+    depends_on: {db: {condition: service_healthy}}
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        test "$$(wc -c < /run/secrets/key)" -eq 12
+        test "$$COLOR:$$REGION" = green:west
+        grep -q fixture.local /etc/hosts
+        while :; do
+          { printf 'HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\n'; cat /src/banner; } | nc -l -p 8080 >/dev/null
+        done
+  optional:
+    <<: *app
+    profiles: [optional]
+    pid: host
+    command: sleep 300
+networks:
+  default: {name: trial-local}
+secrets:
+  key: {file: app.key}
+""".replace("PORT", str(port)))
+
+    def app(*args, **kwargs):
+        return compose("--profile", "app", *args, **kwargs)
+
+    def fetch():
+        for _ in range(50):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+            try:
+                conn.request("GET", "/banner")
+                response = conn.getresponse()
+                if response.status == 200 and response.read(32) == b"ready":
+                    return
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                conn.close()
+            time.sleep(0.05)
+        raise AssertionError(invoke("docker", "logs", "trial-web-1"))
+
+    def ids():
+        return [inspect(name)["Id"] for name in ("db", "web")]
+
+    assert {k.split("-", 2)[2] for k in json.loads(app("build", "--print"))["target"]} == {"web"}
+    assert "optional" not in app("plan")
+    app("up", "-d")
+    fetch()
+    assert inspect("db")["State"]["Health"]["Status"] == "healthy"
+    web = inspect("web")
+    assert web["HostConfig"]["PidMode"] == "private"
+    assert web["Config"]["Labels"]["team"] == "tools"
+    assert "fixture-only" not in json.dumps(web)
+    assert app("exec", "web", "cat", "/proc/1/comm").strip() == "sh"
+    before = ids()
+    assert app("up", "-d") == "keep db\nhealthy db\nkeep web\n"
+    assert ids() == before
+    compose("--profile", "*", "up", "-d", fail=True)
+    (root / "app.labels").write_text("team=infra\n")
+    token.unlink()
+    app("up", "-d", fail=True)
+    assert ids() == before
+    fetch()
+    token.write_text("fixture-only")
+    app("up", "-d")
+    after = ids()
+    assert before[0] == after[0] and before[1] != after[1]
+    assert inspect("web")["Config"]["Labels"]["team"] == "infra"
+    fetch()
+    app("down")
+    assert not invoke("docker", "ps", "-aq")
+    print("Verified application profile, health, HTTP, secrets, failed preflight and selective recreation")
+
+
 def identities(root, config, compose, invoke, inspect):
     reader = dict(image="alpine", user="12345:23456", volumes=["./src:/app:ro"],
                   command=["sh", "-ec", "touch /tmp/owned; exec sleep 300"],
@@ -599,6 +710,7 @@ def exercise(wick, root, host, mode, stage):
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
+        application(root, config, compose, invoke, inspect)
         policies(config, compose, invoke, inspect)
         identities(root, config, compose, invoke, inspect)
         networks(root, config, compose, invoke, inspect)
