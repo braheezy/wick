@@ -17,6 +17,45 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Writable bind default
+
+December 18, 2026. On the same M3 Pro, two vCPUs, 8 GiB and ReleaseSafe,
+the serial matrix used the paired generation image with ordinary
+`project-rw`. The guest wrote a 1 GiB file, then read it in eight separate
+container launches including three warmups. Host counters recorded
+1 GiB total read traffic, one fill, seven retained opens and 8,200 demand
+checks. Guest writes still went through direct handles.
+
+| Matrix workload, MiB/s | Stock direct median / min | Paired default median / min |
+| --- | ---: | ---: |
+| Writable bind read | 5797 / 5569 | 18365 / 18160 |
+| Writable bind write | 2092 / 1800 | 1876 / 528 |
+
+These are separate runs. The [earlier matrix](#full-comparison-after-density-and-stream-optimizations)
+measured Kiri at 17,962 MiB/s on reads. Do not infer a lead from that
+small difference. The large write tail needs a repeat on an idle host.
+The warm read row omits cold fills and the periodic one-second expiry.
+
+The writable probe passed held guest write and truncate, sequential
+read-only → writable → read-only grants, denied append, host overwrite
+with restored timestamps, host truncate, rename and reopen. A dirty
+mapped store was stale immediately and fresh at the 1.1 s recheck.
+The final verification run overlapped other VM work. It measured 3,564
+MiB/s warm, 12,582 MiB/s sustained and 4,913 MiB/s across 60 launches.
+Earlier runs of that same timing phase reached 17,940–18,281 MiB/s
+warm and 13,737–14,511 across 60 launches. Those runs stopped later in
+the correctness harness before the serial output and marker fixes.
+Keep the warm matrix number separate from throughput under load.
+
+Use the [matrix setup](#reproduce) and run this additional check with a
+fresh output path. It uses a host-created file for the read and refill
+series, then exercises writes on the same export. The check requires
+generation and traffic counters, including actual reuse across launches.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel-generation/Image --bind-writable "$work/writable.jsonl" "$work/seed.ext4"
+```
+
 ### Full comparison after density and stream optimizations
 
 December 18, 2026. Wick `51061ee` ReleaseSafe ran first, then Kiri 0.3.3.
@@ -59,9 +98,10 @@ Wick led 12 of 15 shared medians and 9 of 15 slow tails.
 - CLI run, exec and four simultaneous launches led at the median but
   trailed in the slow tail. API exec differed by only 21 µs. Total API
   lifecycle includes the wait for exit, since start acknowledgements differ.
-- Live bind reads remain the largest gap at 3.10× in Kiri's favor. The
-  file is stable throughout the read test. This measures warm throughput
-  without testing whether edits become visible to existing readers.
+- Writable bind reads (`project-rw`) remain the largest gap at 3.10× in
+  Kiri's favor. Wick uses direct reads here. The file stays unchanged
+  during timing. See the [read-only recheck](#automatic-read-only-cache-recheck)
+  for the automatic cache and separate host edit probes.
 - BuildKit is unsupported on Wick. Stock nginx exited with permission
   denied creating `/var/cache/nginx/client_temp` under UID 65534.
   Neither row contributes to the shared comparisons.
@@ -73,6 +113,28 @@ Wick led 12 of 15 shared medians and 9 of 15 slow tails.
   container stopped gave 4.622 / 4.589 Gbit/s for one stream and
   7.079 / 6.937 for four. Wick led both repeat medians but lost the
   four-stream tail. This does not isolate the cause of the variation.
+
+### Automatic read-only cache recheck
+
+December 18, 2026. Same machine and VM sizing as above, one VM per
+engine using the [balanced workload](#balanced-read-only-binds). Wick
+used the generation-aware kernel in serial mode with a read-only export
+(`project-ro`). Host writers used ordinary file operations. No publication
+step was required. The matrix uses a guest-written file on a writable
+bind. This run reads a host-prepared file, so the two workloads cannot
+isolate the effect of caching alone.
+
+| MiB/s | First | Warm median | Warm minimum | After edit |
+| --- | ---: | ---: | ---: | ---: |
+| Wick | 3524 | 15875 | 3933 | 4305 |
+| Kiri | 5004 | 18931 | 18637 | 4222 |
+
+On a held descriptor, Wick saw a host pwrite with restored timestamps
+immediately. A store through an already-dirty host mapping returned stale
+bytes on the first guest read and fresh bytes at the 1.1 s recheck.
+The balanced harness accepts this delay on Wick. Strict coherence fails.
+Kiri returned stale bytes at both observations in both bulk probes and
+failed the visibility checks. These probes exercise read-only binds only.
 
 ### Full comparison after image compatibility
 
@@ -693,8 +755,10 @@ repeat both engines together before claiming parity.
 ### Reproduce
 
 Use a disposable, idle Kiri engine. Install Docker CLI, buildx, iperf3
-and e2fsprogs. Prepare `zig-out/kernel/Image` and `zig-out/kernel-stream/Image`
-with `zig build kernel kernel-stream`. The stock pool skips the two bulk I/O rows.
+and e2fsprogs. Prepare the stock, generation and streaming images
+with `zig build kernel kernel-generation kernel-stream`. Use the generation
+image for serial live binds. Substitute the stock image for the historical
+direct comparison and label the result separately. The stock pool skips the two bulk I/O rows.
 BuildKit state and pulled images can remain cached. Use fresh output paths.
 
 ```sh
@@ -708,7 +772,7 @@ parity_wick() {
   zig build wick-cli -Dwick=true -Dwick-parity=true -Dtree=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe "$@"
 }
 parity_wick -- zig-out/kernel-stream/Image --parity pair "$work/pair.jsonl"
-parity_wick -Dwick-volumes=true -- zig-out/kernel/Image --parity serve "$work/serve.jsonl" "$work/seed.ext4"
+parity_wick -Dwick-volumes=true -- zig-out/kernel-generation/Image --parity serve "$work/serve.jsonl" "$work/seed.ext4"
 parity_wick -Dwick-nat=true -- zig-out/kernel/Image --parity nat "$work/nat.jsonl"
 python3 -B wick/parity_bench.py compare "$work/kiri.jsonl" "$work/serve.jsonl" "$work/pair.jsonl" "$work/nat.jsonl"
 ```
@@ -1969,7 +2033,7 @@ rates averaged 23,033 versus 20,806 MiB/s and the final pair reversed
 the difference. Recheck under controlled host load before attributing
 the difference to validation cost.
 
-The [balanced reader](NOTES.md#balanced-read-only-binds) still observed
+The [balanced reader](NOTES.md#balanced-live-binds) still observed
 ordinary edits on held files. Mapped edits were stale on the immediate
 bulk read and visible after 1.1 seconds. The small pread and sendfile
 probes saw 200 versions each for ordinary and mapped edits without a

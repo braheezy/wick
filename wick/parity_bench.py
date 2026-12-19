@@ -1380,6 +1380,55 @@ def check_cached_handles(bench):
     return passed
 
 
+def bind_writable(bench):
+    """Exercise project-rw without selecting a cache policy on the command line."""
+    bench.soak = True
+    ok = bind_read(bench)
+    source = bench.project / "shared"
+    source.write_bytes(b"A" * 1048576)
+
+    def run(script, suffix=""):
+        # Serial control frames require one newline-terminated result.
+        return bench.cli("run", "--rm", "--network", "none", "-v",
+                         f"{bench.project}:/d{suffix}", "alpine", "sh", "-ec", script + "\necho")
+
+    sample = """
+        cd /d
+        sample() {
+            dd bs=1M count=1 of=/tmp/blob 2>/dev/null
+            test "$(wc -c </tmp/blob)" = 1048576
+            head -c1 /tmp/blob
+        }
+    """
+    # Keep readers open across descriptor upgrades, writes and truncation.
+    held = run(sample + """
+        exec 3<shared 4<shared
+        sample <shared
+        printf B | dd of=shared conv=notrunc 2>/dev/null
+        sample <&3
+        : >shared
+        dd bs=1M count=1 of=/tmp/empty <&4 2>/dev/null
+        test ! -s /tmp/empty
+    """)
+    if held != b"AB\n" or source.stat().st_size:
+        raise RuntimeError(("guest write or truncation stale", held))
+    source.write_bytes(b"C" * 1048576)
+    before = run(sample + "sample <shared", ":ro")
+    written = run(sample + "printf D | dd of=shared conv=notrunc 2>/dev/null; sample <shared")
+    after = run(sample + "sample <shared; if (echo x >>shared) 2>/dev/null; then exit 1; fi", ":ro")
+    if before + written + after != b"C\nD\nD\n" or source.read_bytes() != b"D" + b"C" * 1048575:
+        raise RuntimeError(("cross-container edit stale", before, after))
+    print("guest write, truncate and sequential container grants verified", flush=True)
+    ok = check_cached_handles(bench) and ok
+    ok = check_bulk(bench, False) and ok
+    ok = check_bulk(bench, True, allow_delay=True) and ok
+    return check_region_expiry(bench) and ok
+
+
+def check_writable_cache(bench, log, result):
+    check_generation(log, "balanced", False)
+
+
 def check_bind_visibility(bench, run):
     # Keep a descriptor open across a host edit. The first byte primes the
     # same guest page as the next byte, even with readahead disabled.
@@ -1392,7 +1441,7 @@ def check_bind_visibility(bench, run):
         dd bs=1 count=1 <&3 2>/dev/null
         echo ready > ready
         for i in $(seq 150); do
-            if test -e go; then
+            if test -e probe-go; then
                 dd bs=1 count=1 <&3 2>/dev/null
                 cat probe
                 exit 0
@@ -1412,7 +1461,7 @@ def check_bind_visibility(bench, run):
         with probe.open("r+b") as stream:
             stream.write(b"aXcd\n")
         os.utime(probe, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-        (bench.project / "go").touch()
+        (bench.project / "probe-go").touch()
         data = result.result()
     replacement = bench.project / "swap"
     replacement.write_bytes(b"swap\n")

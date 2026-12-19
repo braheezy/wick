@@ -6,7 +6,8 @@ outside the project. Use a separate staging directory and image store.
 
 ## Reproduce on Apple Silicon
 
-Build the [kernel](KERNEL.md) and install Docker CLI and Python 3. The live
+Build the [paired kernel](KERNEL.md#shared-generation-experiment) with
+`zig build kernel-generation` and install Docker CLI and Python 3. The live
 tests pull Alpine and create a fresh store and project for each invocation.
 
 ```sh
@@ -14,7 +15,7 @@ work=$(mktemp -d /private/tmp/wick-project.XXXXXXXX)
 mkdir "$work/stage" "$work/store" "$work/project"
 for mode in --project-ro --project; do
   zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
-    -Doptimize=ReleaseSafe -- zig-out/kernel/Image "$mode" || exit 1
+    -Doptimize=ReleaseSafe -- zig-out/kernel-generation/Image "$mode" || exit 1
 done
 ```
 
@@ -25,7 +26,7 @@ the grant at read-only. A writable request then fails at container creation.
 echo before >"$work/project/source"
 echo "$work/project"
 zig build linux-smoke -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
-  -Doptimize=ReleaseSafe -- zig-out/kernel/Image serve \
+  -Doptimize=ReleaseSafe -- zig-out/kernel-generation/Image serve \
   "project-rw=$work/project" "store=$work/store"
 ```
 
@@ -56,8 +57,11 @@ docker run --rm --mount "type=bind,source=$PWD,target=/workspace,readonly" \
 - Path walks reject symlinks. Project lookups reject multiply linked files.
   An already open file remains pinned across replacement. Avoid moving
   private trees into the grant or linking open project files elsewhere.
-- Attribute and entry leases are zero. Direct I/O avoids stale guest page
-  cache data. The probe checks restored timestamps, concurrent atomic
+- The [balanced cache](NOTES.md#balanced-live-binds) validates large
+  reads on read-only descriptors. Guest writers use direct I/O. A silent
+  host mapped edit may remain stale until the one-second expiry. Use
+  `project-rw-direct` or `project-direct` for strict writable or read-only
+  access respectively. The probe checks restored timestamps, concurrent atomic
   replacement, denied writes, traversal and reuse without a bind.
 
 ## Persistent source mount
@@ -71,8 +75,9 @@ clones only the granted subtree before chroot. A subsequent unbound
 container has no project path. Wick still accepts one pinned project per
 session and serializes live project grants.
 
-Both `project-ro` and `project-rw` keep direct reads. A read-only container
-can have a concurrent host editor. The [cache benchmark](BENCHMARKS.md#persistent-mount-results)
+Serial `project-ro` and `project-rw` use automatic validation with the
+paired image. Stock images and pooled sessions keep direct reads.
+The original [cache benchmark](BENCHMARKS.md#persistent-mount-results)
 uses a separate `project-cache-probe=` export for disposable files which
 remain unchanged while open. The probe rejects writable mounts. It gives
 regular files a two-second name lease under normal capacity and keeps

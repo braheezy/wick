@@ -156,6 +156,14 @@ fn changed(self: *Generation) void {
         std.debug.assert(actual == 0);
 }
 
+// The filesystem worker and validating vCPU can publish concurrently.
+// Increment per bucket so a delayed vnode batch cannot undo a guest write.
+pub fn invalidate(self: *Generation, node_id: u64) void {
+    std.debug.assert(isBalanced(self.mode));
+    const bucket = &self.page.buckets[node_id % bucket_count];
+    if (bucket.fetchAdd(1, .acq_rel) == std.math.maxInt(u64)) self.disable();
+}
+
 // Return zero on any uncertainty. The guest then goes through FUSE.
 // Neither the address nor the value supplied by the guest selects an fd.
 pub fn validate(context: *anyopaque) u32 {
@@ -181,13 +189,7 @@ pub fn validate(context: *anyopaque) u32 {
     if (n != 0) {
         self.changed();
         if (isBalanced(self.mode)) {
-            // validate owns the queue until every affected bucket is published.
-            // One batch gets one stamp. Global zero overrides all local stamps.
-            const epoch = self.page.generation.load(.acquire);
-            for (events[0..@intCast(n)]) |event| {
-                const index = event.udata % bucket_count;
-                self.page.buckets[index].store(epoch, .release);
-            }
+            for (events[0..@intCast(n)]) |event| self.invalidate(event.udata);
         }
     }
     return @intFromBool(self.page.generation.load(.acquire) != 0);
@@ -386,8 +388,11 @@ test "balanced event batches stamp only the affected buckets, including collisio
     try t.expectEqual(1, page.buckets[25].load(.acquire));
 
     try alias.writePositionalAll(t.io, "collision", 0);
-    try t.expectEqual(1, validate(&state));
+    // A guest write precedes the drain of the queued aliased host edit.
+    state.invalidate(node_id);
     try t.expectEqual(3, page.buckets[23].load(.acquire));
+    try t.expectEqual(1, validate(&state));
+    try t.expectEqual(4, page.buckets[23].load(.acquire));
     try t.expectEqual(2, page.buckets[24].load(.acquire));
     try t.expectEqual(1, validate(&state));
     try t.expectEqual(3, page.generation.load(.acquire));

@@ -69,11 +69,11 @@ The generation guest also rejects buffered
 mmap under automatic invalidation and routes splice through read_iter.
 The [managed probe](NOTES.md#cooperative-generation-cache) requires the
 matching generation image and adds a shared epoch per FUSE inode.
-This image enables [balanced read-only binds](NOTES.md#balanced-read-only-binds)
-by default on serial project-ro exports. Its shared table starts at byte
+This image enables [balanced live binds](NOTES.md#balanced-live-binds)
+by default on serial `project-ro` and `project-rw` exports. Its shared table starts at byte
 40 and spans multiple guest pages. Map the full structure when changing
 the private ABI and update the host and Image lock together. Use
-project-direct for strict reads.
+`project-direct` or `project-rw-direct` for strict reads.
 The stock and change-time image hashes are unchanged.
 
 ## Paired direct read experiment

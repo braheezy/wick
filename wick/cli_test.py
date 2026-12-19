@@ -569,6 +569,11 @@ def run(probe, image, *options):
                                  small_reads=method == "live-pages-sendfile",
                                  after_shutdown=parity_bench.record_copy,
                                  place_reads=method == "vector")
+    if program and len(options) == 3 and options[0] == "--bind-writable":
+        import parity_bench
+        return parity_bench.wick(probe, staging, image, "serve", *options[1:],
+                                 runner=parity_bench.bind_writable, prime=True,
+                                 after_shutdown=parity_bench.check_writable_cache)
     if program and len(options) == 3 and options[0] in (
             "--bind-read", "--bind-cache", "--bind-primed", "--bind-vector", "--bind-auto",
             "--bind-snapshot", "--bind-snapshot-warm", "--bind-snapshot-many", "--bind-snapshot-plain",

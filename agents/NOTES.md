@@ -302,8 +302,9 @@ on every request. The [read-only cache experiment](PROJECTS.md#persistent-source
 requires files to stay stable while open.
 
 For live Wick projects, use [bounded polling after lookups](BENCHMARKS.md#live-project-worker).
-Keep host I/O on the VirtioFS worker and retain zero entry and attribute
-leases. Measure the paired mount penalty, process CPU time and host edit
+Keep host I/O on the VirtioFS worker. Direct exports retain zero entry
+and attribute leases. Balanced exports recheck regular file names on OPEN
+and closed-file GETATTR during the two-second name lease. Measure the paired mount penalty, process CPU time and host edit
 visibility together when changing this policy.
 
 Prioritize:
@@ -677,7 +678,7 @@ placement rules. It gives no snapshot guarantee across racing host writes.
 
 The [read-only experiment](BENCHMARKS.md#shared-read-validation) pairs
 [Generation.zig](../src/hvf/Generation.zig) with the [experimental guest](../guest/kernel/generation.h).
-The paired serial host selects [balanced validation](#balanced-read-only-binds) for read-only projects.
+The paired serial host selects [balanced validation](#balanced-live-binds) for read-only handles on live projects.
 
 - The smoke process maps a zero-padded 16 KiB page read-only at IPA
   `0x30000000` before VM entry, below RAM and outside all queue ranges.
@@ -737,14 +738,21 @@ readers, timestamp collisions and grant changes in flight before any
 broader use. Two completed polls cannot prove the kernel delivered every
 host write event. Keep stock mounts direct.
 
-### Balanced read-only binds
+### Balanced live binds
 
-The serial Wick `serve` host selects this policy for `project-ro=/absolute/path`
-only when the loaded Image matches the [generation lock](../guest/kernel/generation.sha256).
-Use `project-direct=/absolute/path` for read-only access with direct data
-reads even on that image. Stock kernels, pooled servers and writable
-exports keep their existing paths. A Docker `:ro` request inside a writable
-export does not select the cache.
+Serial Wick `serve` selects this policy for `project-ro` and `project-rw`
+when the Image matches the [generation lock](../guest/kernel/generation.sha256).
+Stock kernels, pooled servers, `project-direct` and `project-rw-direct`
+keep direct reads. Only read-only file handles can reuse pages, regardless
+of mount permissions. The active container still needs a writable grant
+for each mutation.
+
+The filesystem worker installs a replacement generation watch before
+closing a descriptor with held readers during writer upgrade. Closing
+can discard queued events, so the worker also clears the OPEN stamp and
+invalidates the bucket. Successful pwrite and truncate invalidate before
+reply, including truncation followed by a failed stat. Writer handles stay
+direct. Host writers need no publishing step.
 
 The [Linux reader](../guest/kernel/generation.h) uses private OPEN bits
 31 and 29 for watched files. Check the grant before reading. Requests
@@ -755,8 +763,9 @@ validation takes the direct path. Generation zero disables cache reuse
 until shutdown.
 
 The host passes the FUSE node ID as the vnode filter's kevent64 user
-data. For each event in a valid batch, it stores the batch generation
-in the slot indexed by the low ten bits of that ID. It releases the
+data. For each event in a valid batch, it atomically increments the
+slot indexed by the low ten bits of that ID. Guest mutations increment
+the same slot so concurrent publishers cannot overwrite one another. It releases the
 validation lock after publishing every affected stamp. Linux uses the
 same index from `ff->nodeid` both before and under the inode lock.
 Two IDs sharing a slot invalidate together. There is no eviction or

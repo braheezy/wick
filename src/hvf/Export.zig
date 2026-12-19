@@ -625,7 +625,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
         abi.FUSE_WRITE, abi.FUSE_SETATTR, abi.FUSE_CREATE, abi.FUSE_RENAME, abi.FUSE_RENAME2, abi.FUSE_UNLINK => {
             if (!self.writable()) return reply.fail(.ROFS);
             switch (header.opcode) {
-                abi.FUSE_WRITE => writeData(node, body, reply),
+                abi.FUSE_WRITE => self.writeData(node, body, reply),
                 abi.FUSE_SETATTR => self.resize(node, body, reply),
                 abi.FUSE_CREATE => self.create(node, body, reply),
                 else => self.changeName(node, header.opcode, body, reply),
@@ -668,7 +668,11 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
                 if (!self.writable()) return reply.fail(.ROFS);
                 if (mode == 3 or node.directory or header.opcode != abi.FUSE_OPEN) return reply.fail(.INVAL);
                 if (node.opens == std.math.maxInt(u16)) return reply.fail(.MFILE);
-                const fd = self.openWriter(node) orelse return reply.fail(.ACCES);
+                const fd = self.openWriter(node) orelse {
+                    // Retry a stale leased name through a fresh Linux lookup.
+                    if (self.cache != null and self.cachedStat(node) == null) return reply.fail(.STALE);
+                    return reply.fail(.ACCES);
+                };
                 return self.installWriter(node, fd, reply);
             }
             if (node.directory != (header.opcode == abi.FUSE_OPENDIR)) return reply.fail(.INVAL);
@@ -1859,7 +1863,10 @@ comptime {
 }
 
 fn writable(self: *Export) bool {
-    return self.cache == null and self.nodes[0].id == project_id and self.access.load(.acquire) == 2;
+    if (self.nodes[0].id != project_id or self.access.load(.acquire) != 2) return false;
+    if (self.cache == null) return true;
+    const changes = self.changes orelse return false;
+    return Generation.isBalanced(changes.mode);
 }
 
 fn validHandle(node: *Node, handle: u64) bool {
@@ -1880,10 +1887,24 @@ fn openWriter(self: *Export, node: *Node) ?c_int {
     return null;
 }
 
+fn invalidateReaders(self: *Export, node: *Node) void {
+    const cache = self.cache orelse return;
+    if (node.fd >= 0) cache.stamps[node.fd_slot] = null;
+    self.changes.?.invalidate(node.id);
+}
+
 fn installWriter(self: *Export, node: *Node, fd: c_int, reply: *Reply) void {
     if (node.fd >= 0) {
+        // Closing the old descriptor drops its watches and queued edits.
+        // Arm the replacement first. A failed registration poisons reuse.
+        if (self.cache != null and node.opens > node.writers) {
+            if (!self.changes.?.watch(fd, node.id)) {
+                std.debug.assert(self.changes.?.page.generation.load(.acquire) == 0);
+            }
+        }
         close(node.fd);
         node.fd = fd;
+        self.invalidateReaders(node);
     } else if (!self.attach(node, fd)) {
         close(fd);
         return reply.fail(.MFILE);
@@ -1897,7 +1918,7 @@ fn writerHandle(node: *Node) abi.fuse_open_out {
     return .{ .fh = node.id | write_bit, .open_flags = abi.FOPEN_DIRECT_IO };
 }
 
-fn writeData(node: *Node, body: []const u8, reply: *Reply) void {
+fn writeData(self: *Export, node: *Node, body: []const u8, reply: *Reply) void {
     const prefix = @sizeOf(abi.fuse_write_in);
     if (body.len < prefix or reply.capacity < @sizeOf(abi.fuse_write_out)) return reply.fail(.INVAL);
     const input = fs.decode(abi.fuse_write_in, body[0..prefix]);
@@ -1907,6 +1928,7 @@ fn writeData(node: *Node, body: []const u8, reply: *Reply) void {
     if (input.fh == node.id or !validHandle(node, input.fh)) return reply.fail(.BADF);
     const count = c.pwrite(node.fd, data.ptr, data.len, @intCast(input.offset));
     if (count < 0) return reply.fail(.IO);
+    self.invalidateReaders(node);
     reply.put(abi.fuse_write_out{ .size = @intCast(count) });
 }
 
@@ -1922,7 +1944,9 @@ fn resize(self: *Export, node: *Node, body: []const u8, reply: *Reply) void {
     const fd = if (handle) node.fd else self.openWriter(node) orelse return reply.fail(.ACCES);
     defer if (!handle) close(fd);
     var stat: c.Stat = undefined;
-    if (c.ftruncate(fd, @intCast(input.size)) != 0 or c.fstat(fd, &stat) != 0) return reply.fail(.IO);
+    if (c.ftruncate(fd, @intCast(input.size)) != 0) return reply.fail(.IO);
+    self.invalidateReaders(node);
+    if (c.fstat(fd, &stat) != 0) return reply.fail(.IO);
     reply.put(abi.fuse_attr_out{ .attr = self.attr(node.id, stat) });
 }
 
@@ -2034,6 +2058,52 @@ test "cache watches expire on edits, replacement, revocation and reset" {
     try t.expect(try root.testLookup(project_id, "file") != id);
     reset(&root);
     for (tree.cache.?.stamps) |stamp| try t.expect(stamp == null);
+}
+
+test "writer upgrade preserves held reader watches and direct writer grants" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var page: Generation.Page align(16384) = .{};
+    var changes: Generation = undefined;
+    try changes.start(t.io, &page, .balanced);
+    defer changes.stop();
+    var root = Export{};
+    try root.open(path);
+    defer root.deinit();
+    var tree = Export{};
+    try tree.adoptProject(try pin(path));
+    root.project = &tree;
+    try tree.enableCacheProbe(false);
+    tree.access.store(2, .release);
+    try t.expect(!tree.writable());
+    tree.changes = &changes;
+
+    const file = try tmp.dir.createFile(t.io, "file", .{});
+    defer file.close(t.io);
+    const id = try root.testLookup(project_id, "file");
+    const stamp = &page.buckets[id % page.buckets.len];
+    const header = fs.Input{ .nodeid = id, .opcode = abi.FUSE_OPEN };
+    var reply = Reply{};
+    request(&root, header, std.mem.asBytes(&abi.fuse_open_in{}), &reply);
+    try t.expectEqual(0, reply.status);
+    const reader_flags = std.mem.readInt(u32, reply.payload()[8..12], .little);
+    try t.expectEqual(Generation.tracked | Generation.balanced, reader_flags);
+
+    reply = .{};
+    const writer = abi.fuse_open_in{ .flags = 2 };
+    request(&root, header, std.mem.asBytes(&writer), &reply);
+    try t.expectEqual(0, reply.status);
+    const writer_flags = std.mem.readInt(u32, reply.payload()[8..12], .little);
+    try t.expectEqual(@as(u32, abi.FOPEN_DIRECT_IO), writer_flags);
+    try t.expectEqual(2, stamp.load(.acquire));
+    try file.writePositionalAll(t.io, "host", 0);
+    try t.expectEqual(1, Generation.validate(&changes));
+    try t.expectEqual(3, stamp.load(.acquire));
+    tree.access.store(1, .release);
+    try t.expect(!tree.writable());
 }
 
 test "project mutations require a live grant, complete input and a writer handle" {

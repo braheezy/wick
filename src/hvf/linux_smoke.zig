@@ -7,7 +7,7 @@ pub fn main(init: std.process.Init) !void {
     var trial = Trial{};
     var base: ?u64 = null;
     var automatic = false;
-    var live_read_only = false;
+    var live_project = false;
     var batch: @import("wick").Workspace.SnapshotBatch = undefined;
     if (wick_enabled and !@import("options").replay and !cache_enabled and args.len > expected) {
         const last = args[args.len - 1];
@@ -28,8 +28,10 @@ pub fn main(init: std.process.Init) !void {
         trial.parallel_reads = std.mem.startsWith(u8, option, "project-rw-parallel=");
         const writable = staged or trial.delay_read or trial.merge_reads or trial.small_reads or
             trial.parallel_reads or
+            std.mem.startsWith(u8, option, "project-rw=") or
+            std.mem.startsWith(u8, option, "project-rw-direct=");
+        live_project = std.mem.startsWith(u8, option, "project-ro=") or
             std.mem.startsWith(u8, option, "project-rw=");
-        live_read_only = std.mem.startsWith(u8, option, "project-ro=");
         if (std.mem.startsWith(u8, option, "project-cache-balanced-loss="))
             trial.generations = .balanced_loss;
         if (std.mem.startsWith(u8, option, "project-cache-managed=")) trial.generations = .managed;
@@ -54,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
         const cached = trial.place_reads or std.mem.startsWith(u8, option, "project-cache-probe=");
         const replica = std.mem.startsWith(u8, option, "workspace-ro=");
         const sync = std.mem.startsWith(u8, option, "workspace-rw=");
-        if (cached or sync or replica or writable or live_read_only or
+        if (cached or sync or replica or writable or live_project or
             std.mem.startsWith(u8, option, "project-direct="))
         {
             const offset = std.mem.indexOfScalar(u8, option, '=').? + 1;
@@ -270,8 +272,8 @@ pub fn main(init: std.process.Init) !void {
         .limited(dtb_offset),
     );
     // Private OPEN bits require the exact paired reader. Unrecognized images
-    // and pooled sessions retain the direct read-only policy.
-    const candidate = live_read_only and trial.serve and trial.slot_count == null;
+    // and pooled sessions retain the direct read policy.
+    const candidate = live_project and trial.serve and trial.slot_count == null;
     if (candidate or trial.generations == .managed or trial.generations == .balanced_loss) {
         var hash: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(image, &hash, .{});
@@ -283,7 +285,7 @@ pub fn main(init: std.process.Init) !void {
             trial.generations = .balanced;
             trial.auto_invalidate = true;
             trial.cache_probe = true;
-            std.log.info("live read-only project uses balanced cache", .{});
+            std.log.info("live project uses balanced cache", .{});
         }
     }
     if (@import("options").vm_recovery) {

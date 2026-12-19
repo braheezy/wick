@@ -98,9 +98,21 @@ tails. Excluding both unusually slow Kiri network results leaves 10 of
 13 medians and 7 slow tails. BuildKit is unsupported and stock nginx
 cannot write its cache directory. [Stats sampling](BENCHMARKS.md#density-after-reducing-stats-latency)
 brought the density workload to 42 containers/s versus 21 on Kiri.
-Live bind reads remain the largest gap. Prioritize first workspace
-population and repeated small-file opens in a verified edit and rebuild
-loop. Keep direct binds as the host edit visibility control.
+**Live bind reads without writer cooperation.** Serial `project-rw` and
+`project-ro` now default to the [balanced cache](BENCHMARKS.md#writable-bind-default)
+with the paired kernel. The stock guest remains a direct control. Target
+15,000 MiB/s warm and track refill tails and aggregate throughput separately.
+Keep testing ordered ordinary writes, restored timestamps, held descriptors,
+truncation, replacement, watcher loss and grant changes. Before extending
+this to concurrent grants, stress writes during fills and isolate readers
+across separate grant lifetimes. Keep pooled sessions direct.
+Allow delayed bulk visibility only for stores through an already-dirty host
+mapping. Retain the one-second cache lifetime without renewal on hits.
+Record the immediate result and require fresh data at the 1.1 s recheck.
+Prefer immediate mapped visibility if it costs only a few percent of warm
+throughput. Compare against the same mode and check refill tails too.
+Cooperative publication and immutable snapshots are separate modes.
+
 The [capacity check](BENCHMARKS.md#thousand-container-capacity) verified
 1,000 idle Alpine containers sharing one image with two vCPUs and 8 GiB.
 Wick checks guest memory and descriptor budgets at startup. Full-ID requests
@@ -173,7 +185,7 @@ event ordering and measure contention between two filesystem clients.
 The experimental guest rejects buffered mmap. [Demand validation](BENCHMARKS.md#demand-driven-validation)
 removed the polling thread and nearly halved CPU cost versus the fence.
 Host mapped writes stayed stale even with per-read GETATTR. The [balanced policy](BENCHMARKS.md#balanced-read-only-binds) now runs by
-default for serial read-only projects with the paired generation kernel.
+default for serial live projects with the paired generation kernel.
 Warm throughput approached Kiri. [Staggered expiry](BENCHMARKS.md#read-only-refill-latency)
 reduced the longest stalls but lowered sustained throughput. Keep whole-inode
 expiry. [Scoped invalidation](BENCHMARKS.md#unrelated-bind-edits) now
