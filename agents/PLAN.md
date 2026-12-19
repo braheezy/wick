@@ -130,7 +130,7 @@ replica, but 659 ms to install and build on first use. Profile initial
 replica population and repeated small-file opens before tuning more
 sequential transfers.
 
-The two-vCPU, 8 GiB profile verified warm pull revalidation and brought
+The two-vCPU, 8 GiB profile verified [warm pull revalidation](BENCHMARKS.md#warm-pull-request-buffering) and brought
 volume reads close to Kiri. The [attached lifecycle](BENCHMARKS.md#attached-lifecycle)
 now uses pidfd readiness. Keep the native Wick client and stock Docker
 measurements separate. [Bounded metadata parsing](BENCHMARKS.md#warm-create-optimization)

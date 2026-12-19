@@ -4,6 +4,7 @@
 const std = @import("std");
 const image = @import("image.zig");
 const Str = []const u8;
+const token_max = 8 * 1024;
 const accept = "application/vnd.oci.image.index.v1+json, " ++
     "application/vnd.docker.distribution.manifest.list.v2+json, " ++
     "application/vnd.oci.image.manifest.v1+json, " ++
@@ -46,6 +47,7 @@ const Hub = struct {
     ref: image.Ref,
     bearer: Str,
     unchanged: bool = false,
+    registry_ns: i96 = 0,
 
     pub fn get(self: *Hub, route: image.Route, selector: Str, buf: []u8) !usize {
         var path: [512]u8 = undefined;
@@ -63,6 +65,11 @@ const Hub = struct {
             .{ .name = "If-None-Match", .value = &self.index.etag },
         };
         const count: usize = if (cached) 3 else 2;
+        const start = std.Io.Clock.boot.now(self.client.io);
+        defer {
+            const end = std.Io.Clock.boot.now(self.client.io);
+            self.registry_ns += start.durationTo(end).toNanoseconds();
+        }
         const n = fetch(self.client, url, headers[0..count], buf, route == .blobs) catch |err| {
             if (err != error.NotModified or !cached) return err;
             if (self.index.len > buf.len) return error.InvalidSize;
@@ -129,7 +136,7 @@ pub const Registry = struct {
     index: ?*Index = null,
     repository: [96]u8 = undefined,
     repository_len: usize = 0,
-    auth: [8200]u8 = undefined,
+    auth: ["Bearer ".len + token_max]u8 = undefined,
     auth_len: usize = 0,
     expires_ns: i96 = 0,
 
@@ -183,6 +190,9 @@ pub const Registry = struct {
         if (self.client == null) self.client = .{
             .io = store.io,
             .allocator = store.allocator,
+            // Zig 0.17 std.http.Client defaults to 1 KiB. Keep the bearer,
+            // validator and request line together until sendBodiless flushes.
+            .write_buffer_size = token_max + 2 * 1024,
             .connection_pool = .{ .free_size = 3 },
         };
         const start = std.Io.Clock.boot.now(store.io);
@@ -200,9 +210,11 @@ pub const Registry = struct {
         };
         const digest = try store.pull(ref, &source);
         const end = std.Io.Clock.boot.now(store.io);
-        std.log.info("pull auth_ms={d} registry_and_verify_ms={d} unchanged={}", .{
+        const local_ns = authenticated.durationTo(end).toNanoseconds() - source.registry_ns;
+        std.log.info("pull auth_ms={d} registry_us={d} local_us={d} unchanged={}", .{
             start.durationTo(authenticated).toMilliseconds(),
-            authenticated.durationTo(end).toMilliseconds(),
+            @divTrunc(source.registry_ns, std.time.ns_per_us),
+            @divTrunc(local_ns, std.time.ns_per_us),
             source.unchanged,
         });
         return digest;
@@ -225,7 +237,7 @@ pub const Registry = struct {
         );
         defer parsed.deinit();
         const token = parsed.value.token;
-        if (token.len == 0 or token.len > 8192) return error.InvalidToken;
+        if (token.len == 0 or token.len > token_max) return error.InvalidToken;
         for (token) |c| {
             if (std.ascii.isAlphanumeric(c)) continue;
             if (std.mem.indexOfScalar(u8, "-._~+/=", c) == null) return error.InvalidToken;

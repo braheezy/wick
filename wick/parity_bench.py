@@ -650,6 +650,29 @@ def sizes(probe, staging, kernel, program, method, output, seed):
                 staged=method == "staged", small_reads=method == "pages", after_shutdown=record)
 
 
+def pull_warm(bench):
+    """Prime the image outside the warm pull timing, as in the full matrix."""
+    def pull():
+        return bench.cli("pull", "-q", "alpine", timeout=300)
+
+    expected = pull()
+    def check(output):
+        if output != expected:
+            raise RuntimeError("pull output changed during measurement")
+
+    return bench.measure("cli.pull.warm", pull, check=check)
+
+
+def check_warm_pull(bench, log, result):
+    log.seek(0)
+    pulls = [line for line in log if line.startswith(b"info: pull auth_ms=")]
+    repeats = WARMUPS + samples("cli.pull.warm")
+    if len(pulls) != repeats + 1 or not all(
+            line.startswith(b"info: pull auth_ms=0 ") and line.rstrip().endswith(b"unchanged=true")
+            for line in pulls[1:]):
+        raise RuntimeError("expected conditional registry hits on all repeat pulls")
+
+
 def bind_refill(bench, program):
     """Separate first-read invalidation from the remaining sequential transfer."""
     import image_fixture
@@ -1738,7 +1761,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] in (["compare"], ["compare-md"]):
         sys.exit(compare(*sys.argv[2:], markdown=sys.argv[1] == "compare-md"))
     _, engine, socket_path, output = sys.argv
-    engines = ("kiri", "kiri-read", "kiri-cache", "kiri-primed", "kiri-held", "kiri-balanced")
+    engines = ("kiri", "kiri-pull", "kiri-read", "kiri-cache", "kiri-primed", "kiri-held", "kiri-balanced")
     if engine not in engines or not Path(socket_path).is_socket():
         raise ValueError("expected kiri and explicit Unix socket")
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name, open(output, "x") as stream:
@@ -1752,7 +1775,10 @@ if __name__ == "__main__":
             plugins.mkdir(parents=True)
             (plugins / "docker-buildx").symlink_to(plugin)
         bench = Bench("kiri", socket_path, root, stream)
-        if engine != "kiri":
+        if engine == "kiri-pull":
+            if not pull_warm(bench):
+                raise RuntimeError("warm pull failed")
+        elif engine != "kiri":
             bench.cache_probe = engine != "kiri-read"
             bench.prime = engine in ("kiri-primed", "kiri-held", "kiri-balanced")
             bench.soak = engine == "kiri-balanced"

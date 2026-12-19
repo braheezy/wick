@@ -17,6 +17,56 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Warm pull request buffering
+
+December 18, 2026. M3 Pro, Docker CLI 29.10.2, Alpine latest, two vCPUs
+and 8 GiB per engine. Wick used ReleaseSafe with the generation image.
+One engine ran at a time. Prime outside timing, then run three warmups
+and five samples of `docker pull -q alpine`. Network and CLI startup
+vary between runs. The [full comparison](#full-comparison-after-density-and-stream-optimizations)
+predates this change.
+
+| Engine | Median ms | Worst ms |
+| --- | ---: | ---: |
+| Wick 1 KiB | 197.5 | 245.7 |
+| Wick 10 KiB | 127.2 | 129.4 |
+| Kiri 0.3.3 | 208.0 | 225.1 |
+| Wick 1 KiB repeat | 193.0 | 333.2 |
+| Wick 10 KiB repeat | 130.2 | 131.5 |
+| Wick 10 KiB final build | 201.8 | 253.0 |
+| Wick 1 KiB third run | 213.4 | 218.7 |
+| Wick 10 KiB final build repeat | 116.5 | 239.7 |
+
+Across all timed samples, Wick fell from 198.1 ms (15 pulls) to
+128.8 ms (20 pulls). The first final-build run saw 139–176 ms of
+registry time on the five timed pulls. Its repeat saw 85–89 ms.
+Kiri ran once, so avoid generalizing its five samples to other networks.
+
+Zig 0.17.0 `std/http/Client.zig` defaults to 1 KiB of request buffering.
+Wick now reserves the maximum 8 KiB token plus 2 KiB for the request
+line and headers so the request fits before `sendBodiless` flushes.
+This costs 9 KiB more per connection. The timing improvement is consistent
+with removing a network round trip. Packet timing was not measured.
+
+On the 130.2 ms repeat, timed registry checks took 85–87 ms and local
+work took 9–11 ms. The latter includes verification and atomic reference
+publication. All eight repeats received 304. A separate same-size byte
+change to a cached layer caused CorruptCache, left the reference intact
+and allowed recovery after restoring the byte. Keep [conditional GET](#warm-pull).
+On a separate pooled HTTPS connection conditional GET and HEAD took
+89.3 and 88.6 ms respectively across six requests each.
+
+Use the [matrix setup](#reproduce) with fresh output paths and an idle Kiri.
+The Wick check requires conditional hits and reused authorization on
+every repeat. Both checks require stable CLI output.
+
+```sh
+parity_wick -Dwick-volumes=true -- zig-out/kernel-generation/Image --pull-warm "$work/wick-pull.jsonl" "$work/seed.ext4"
+kiri engine start
+python3 -B wick/parity_bench.py kiri-pull "$HOME/.kiri/run/docker.sock" "$work/kiri-pull.jsonl"
+kiri engine stop
+```
+
 ### Writable bind default
 
 December 18, 2026. On the same M3 Pro, two vCPUs, 8 GiB and ReleaseSafe,

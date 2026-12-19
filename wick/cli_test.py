@@ -558,6 +558,10 @@ def run(probe, image, *options):
     if program and len(options) == 4 and options[0] == "--bind-sizes":
         import parity_bench
         return parity_bench.sizes(probe, staging, image, program, *options[1:])
+    if program and len(options) == 3 and options[0] == "--pull-warm":
+        import parity_bench
+        return parity_bench.wick(probe, staging, image, "serve", *options[1:],
+                                 runner=parity_bench.pull_warm, after_shutdown=parity_bench.check_warm_pull)
     if program and len(options) == 3 and options[0] == "--bind-refill":
         import parity_bench
         return parity_bench.wick(probe, staging, image, "serve", *options[1:],
