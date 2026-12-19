@@ -146,6 +146,7 @@ pub fn deinit(self: *Server) void {
     close(self.attached);
     close(self.waiting);
     close(self.detached.stop_fd);
+    close(self.detached.control_fd);
     close(self.detached.stats.fd);
     close(self.detached.wait_fd);
     close(self.volume_store.fd);
@@ -373,7 +374,7 @@ fn awaitingInspect(self: *Server) bool {
 
 fn retains(self: *const Server, fd: i32) bool {
     if (self.preparation) |job| if (job.fd == fd) return true;
-    return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or
+    return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or self.detached.control_fd == fd or
         self.detached.stats.fd == fd or self.detached.wait_fd == fd or self.execution.fd == fd or self.volume_store.fd == fd;
 }
 
@@ -1048,6 +1049,13 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             return error.BadGuestFrame;
         const data = line[6..];
         switch (line[2]) {
+            'l' => {
+                if (self.detached.control_fd < 0 or self.detached.pending_control or data.len != 1 or
+                    (data[0] != '+' and data[0] != '!')) return error.BadGuestFrame;
+                self.detached.completeControl(data[0] == '+');
+                output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                return 6;
+            },
             's' => {
                 try self.detached.stats.frame(self, data);
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
@@ -1425,6 +1433,8 @@ pub fn markExited(self: *Server, code: u8) void {
     if (attach.total >= 16 * 1024 * 1024)
         std.log.info("attach bytes={d} requests={d} retries={d}", .{ attach.total, attach.requests, attach.retries });
     self.detached.attach.clear();
+    self.detached.completeControl(false);
+    self.detached.paused = false;
     self.detached.stats.cancel();
     self.refresh = .idle;
     self.refresh_failures = 0;

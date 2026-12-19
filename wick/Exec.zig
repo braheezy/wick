@@ -23,7 +23,7 @@ fn id(run: *const [64]u8, sequence: u64, buffer: *[64]u8) []const u8 {
 }
 
 pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
-    if (server.preparation != null or server.state != .running or server.detached.stop_fd >= 0 or
+    if (server.preparation != null or server.state != .running or server.detached.blocksExec() or
         self.state == .running or self.sequence == std.math.maxInt(u64))
         return Server.respond(fd, "409 Conflict", "{\"message\":\"exec unavailable\"}");
     if (body.len > protocol.exec_max) return error.ExecTooLarge;
@@ -101,7 +101,7 @@ pub fn handle(
     if (!std.mem.eql(u8, request.method, "POST") or !std.mem.eql(u8, action, "/start"))
         return Server.respond(fd, "404 Not Found", "{}");
     if (tag != self.sequence or self.state != .created or
-        server.state != .running or server.detached.stop_fd >= 0)
+        server.state != .running or server.detached.blocksExec())
         return Server.respond(fd, "409 Conflict", "{\"message\":\"cannot start exec\"}");
     if (server.preparation) |job| {
         if (job.fd != fd) return Server.respond(fd, "409 Conflict", "{}");

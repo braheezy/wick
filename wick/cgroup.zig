@@ -41,10 +41,10 @@ fn set(path: [*:0]const u8, comptime fmt: []const u8, args: anytype) !void {
 
 // Open the membership file before chroot. Charge the workload after
 // staging so that tar buffers do not consume the application budget.
-pub fn prepare(limits: Limits, slot_index: u16, pooled: bool) !?i32 {
+pub fn prepare(limits: Limits, slot_index: u16, pooled: bool, supervised: bool) !?i32 {
     const group = groups[slot_index];
     try limits.validate();
-    if (!pooled and !limits.enabled()) return null;
+    if (!supervised and !limits.enabled()) return null;
     if (!pooled and limits.pids != null) try set(control, "+pids", .{});
     if (!pooled and limits.memory_bytes != 0) try set(control, "+memory", .{});
     if (limits.nano_cpus != 0) try set(control, "+cpu", .{});
@@ -142,4 +142,16 @@ pub fn sample(index: u16, kind: enum { baseline, current }) !@import("protocol.z
         .memory_kib = std.math.cast(u32, (try counter(resident[index].ptr, "")) / 1024) orelse return error.Overflow,
         .pids = std.math.cast(u16, try counter(tasks[index].ptr, "")) orelse return error.Overflow,
     };
+}
+
+// Linux 6.12.121 Documentation/admin-guide/cgroup-v2.rst, cgroup.freeze.
+// A successful write requests a transition. cgroup.events confirms it.
+pub fn freeze(index: u16, enabled: bool) !void {
+    const paths = slots.paths(root ++ "/work", false, "/cgroup.freeze");
+    try set(paths[index].ptr, "{d}", .{@intFromBool(enabled)});
+}
+
+pub fn frozen(index: u16) !bool {
+    const paths = slots.paths(root ++ "/work", false, "/cgroup.events");
+    return try counter(paths[index].ptr, "frozen ") == 1;
 }

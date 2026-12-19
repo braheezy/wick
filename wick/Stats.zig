@@ -36,7 +36,7 @@ fn count(path: []const u8) !u8 {
 
 pub fn request(self: *Stats, server: *Server, fd: i32, path: []const u8) !void {
     if (server.pool == null) return error.UnsupportedQuery;
-    if (server.state != .running or self.fd >= 0)
+    if (server.state != .running or server.detached.control >= @import("protocol.zig").Lifecycle.restart or self.fd >= 0)
         return Server.respond(fd, "409 Conflict", "{\"message\":\"stats unavailable\"}");
     const n = try count(path);
     self.* = .{ .fd = fd, .pending = n, .remaining = n };

@@ -1,10 +1,16 @@
 // Docker Engine API v1.52 ContainerInspect, ContainerLogs, ContainerStop,
-// ContainerKill and ContainerDelete. Owned by the session worker.
+// ContainerKill, ContainerPause, ContainerUnpause, ContainerRestart and ContainerDelete. Owned by the session worker.
 const Detached = @This();
 const std = @import("std");
 const Server = @import("server.zig");
 const protocol = @import("protocol.zig");
 
+const Lifecycle = protocol.Lifecycle;
+
+paused: bool = false,
+control_fd: i32 = -1,
+control: u8 = 0,
+pending_control: bool = false,
 enabled: bool = false,
 attach: @import("Attach.zig") = .{},
 tty: bool = false,
@@ -188,9 +194,9 @@ fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.Writ
             .PublicPort = b.host,
             .PrivatePort = b.guest,
         }} else &[_]@import("publish.zig").ListPort{},
-        .State = @tagName(server.state),
+        .State = if (self.paused) "paused" else @tagName(server.state),
         .Status = switch (server.state) {
-            .running => @as([]const u8, "Up"),
+            .running => @as([]const u8, if (self.paused) "Up (Paused)" else "Up"),
             .exited => try std.fmt.bufPrint(&status, "Exited ({d})", .{server.exit_code}),
             .created => "Created",
             .empty => unreachable,
@@ -246,7 +252,8 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .binding = if (server.state == .running) server.binding else null,
         } },
         .State = .{
-            .Status = @tagName(server.state),
+            .Status = if (self.paused) "paused" else @tagName(server.state),
+            .Paused = self.paused,
             .Running = server.state == .running,
             .ExitCode = server.exit_code,
         },
@@ -292,14 +299,28 @@ fn logs(self: *const Detached, fd: i32, path: []const u8) !void {
     try Server.send(fd, writer.buffered());
 }
 
-fn graceSeconds(path: []const u8, kill: bool) !u8 {
-    const at = std.mem.indexOfScalar(u8, path, '?') orelse return if (kill) 0 else 10;
-    const query = path[at + 1 ..];
-    if (kill) {
-        if (std.mem.eql(u8, query, "signal=KILL") or std.mem.eql(u8, query, "signal=SIGKILL"))
-            return 0;
-        return error.UnsupportedSignal;
+pub fn blocksExec(self: *const Detached) bool {
+    return self.paused or self.stop_fd >= 0 or self.control == Lifecycle.pause or self.control >= Lifecycle.restart;
+}
+
+pub fn completeControl(self: *Detached, success: bool) void {
+    if (self.control_fd < 0) return;
+    if (success) {
+        if (self.control == Lifecycle.pause) self.paused = true;
+        if (self.control == Lifecycle.unpause) self.paused = false;
     }
+    Server.respond(self.control_fd, if (success) "204 No Content" else "409 Conflict", if (success) "" else "{\"message\":\"container control failed\"}") catch |err| {
+        std.log.debug("control client closed: {s}", .{@errorName(err)});
+    };
+    Server.close(self.control_fd);
+    self.control_fd = -1;
+    self.control = 0;
+    self.pending_control = false;
+}
+
+fn graceSeconds(path: []const u8) !u8 {
+    const at = std.mem.indexOfScalar(u8, path, '?') orelse return 10;
+    const query = path[at + 1 ..];
     if (!std.mem.startsWith(u8, query, "t=")) return error.UnsupportedTimeout;
     for (query[2..]) |byte| if (!std.ascii.isDigit(byte)) return error.UnsupportedTimeout;
     const seconds = std.fmt.parseInt(u8, query[2..], 10) catch return error.UnsupportedTimeout;
@@ -328,25 +349,39 @@ pub fn handle(
         if (!self.tty or server.state != .running) return error.NotTerminal;
         self.attach.size = try terminalSize(request.path);
         try Server.respond(fd, "200 OK", "");
-    } else if (post and kill and self.tty and server.state == .running and
-        (std.mem.endsWith(u8, request.path, "?signal=WINCH") or
-            std.mem.endsWith(u8, request.path, "?signal=SIGWINCH")))
+    } else if (post and (kill or std.mem.eql(u8, action, "/pause") or std.mem.eql(u8, action, "/unpause") or
+        std.mem.eql(u8, action, "/restart") or std.mem.eql(u8, action, "/stop")))
     {
-        self.attach.winch = true;
-        try Server.respond(fd, "204 No Content", "");
-    } else if (post and (kill or std.mem.eql(u8, action, "/stop"))) {
-        if (server.state != .running or self.stop_fd >= 0) {
-            try Server.respond(fd, "409 Conflict", "{\"message\":\"cannot stop container\"}");
-        } else {
-            self.grace = try graceSeconds(request.path, kill);
-            self.stop_fd = fd;
+        const conflict = "{\"message\":\"container lifecycle conflict\"}";
+        if (server.state != .running or self.stop_fd >= 0 or self.control_fd >= 0) {
+            try Server.respond(fd, "409 Conflict", conflict);
+            return true;
         }
+        const query = request.path[std.mem.indexOfScalar(u8, request.path, '?') orelse request.path.len ..];
+        const sig = if (kill) try Lifecycle.signal(query) else 0;
+        if (sig == 9 or std.mem.eql(u8, action, "/stop")) {
+            self.grace = if (kill) 0 else try graceSeconds(request.path);
+            self.stop_fd = fd;
+            return true;
+        }
+        const restart = std.mem.eql(u8, action, "/restart");
+        const thaw = std.mem.eql(u8, action, "/unpause");
+        if (self.paused != thaw or (restart and ((server.pool == null and server.online) or self.attach.mode != .none or
+            server.execution.state == .running or self.stats.fd >= 0 or server.refresh != .idle or self.project)))
+        {
+            try Server.respond(fd, "409 Conflict", conflict);
+            return true;
+        }
+        if (!kill and !restart and query.len != 0) return error.UnsupportedQuery;
+        self.control = if (kill) sig else if (restart) Lifecycle.restart + try graceSeconds(request.path) else if (thaw) Lifecycle.unpause else Lifecycle.pause;
+        self.pending_control = true;
+        self.control_fd = fd;
     } else if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
         server.state == .running)
     {
         const query = std.mem.indexOfScalar(u8, request.path, '?') orelse request.path.len;
         const flags = request.path[query..];
-        if (self.stop_fd < 0 and (std.mem.eql(u8, flags, "?force=1") or std.mem.eql(u8, flags, "?force=true"))) {
+        if (self.stop_fd < 0 and self.control_fd < 0 and (std.mem.eql(u8, flags, "?force=1") or std.mem.eql(u8, flags, "?force=true"))) {
             self.grace = 0;
             self.stop_fd = fd;
             self.remove_on_exit = true;
@@ -391,15 +426,21 @@ test "detached streams preserve binary bytes and reject malformed or excess outp
     try std.testing.expectError(error.OutputLimit, service.append('O', "ff"));
 }
 
-test "stop requests have bounded decimal deadlines and kill only accepts SIGKILL" {
-    try std.testing.expectEqual(10, try graceSeconds("/stop", false));
-    try std.testing.expectEqual(30, try graceSeconds("/stop?t=30", false));
-    try std.testing.expectEqual(0, try graceSeconds("/kill?signal=KILL", true));
-    try std.testing.expectError(error.UnsupportedSignal, graceSeconds("/kill?signal=TERM", true));
+test "stop requests have bounded decimal deadlines and kill uses Linux signal numbers" {
+    try std.testing.expectEqual(10, try graceSeconds("/stop"));
+    try std.testing.expectEqual(30, try graceSeconds("/stop?t=30"));
+    try std.testing.expectEqual(9, try Lifecycle.signal("?signal=KILL"));
+    try std.testing.expectEqual(15, try Lifecycle.signal("?signal=sigterm"));
+    try std.testing.expectEqual(10, try Lifecycle.signal("?signal=USR1"));
+    try std.testing.expectEqual(12, try Lifecycle.signal("?signal=12"));
+    for ([_][]const u8{ "0", "32", "255", "SIG", "1_2", "HUP&t=1" }) |bad| {
+        var query: [64]u8 = undefined;
+        try std.testing.expectError(error.UnsupportedSignal, Lifecycle.signal(try std.fmt.bufPrint(&query, "?signal={s}", .{bad})));
+    }
     for ([_][]const u8{ "31", "256", "-1", "1_0", "", "2&t=1" }) |seconds| {
         var buf: [32]u8 = undefined;
         const path = try std.fmt.bufPrint(&buf, "/stop?t={s}", .{seconds});
-        try std.testing.expectError(error.UnsupportedTimeout, graceSeconds(path, false));
+        try std.testing.expectError(error.UnsupportedTimeout, graceSeconds(path));
     }
 }
 

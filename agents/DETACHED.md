@@ -186,7 +186,7 @@ generation so an old packet cannot match a reused console digit.
 The session worker owns the Docker connections and retained state. During a
 detached run it blocks on the listener, guest notifications and cancellation.
 It parses one client request at a time. It can hold the CLI's pre-start waiter,
-one additional running waiter and one stop or kill request. The VM owner alone
+one additional running waiter and one lifecycle request. The VM owner alone
 writes console commands. Shutdown interrupts the worker before releasing its
 sockets and staged image.
 
@@ -201,9 +201,39 @@ and plain kill send KILL immediately. Stop completes after observed exit.
 
 Docker Engine API v1.52 support here covers full IDs and simple names,
 unfiltered ps and ps -a, selected inspect fields, snapshot logs, wait, stop,
-kill, removal after exit and forced removal of running detached containers.
+kill, pause, unpause, running restart, removal after exit and forced removal of running detached containers.
 `docker rm -f` sends KILL and completes after reaping. Follow, log tail
 selection and restart persistence remain outside this workflow. See [networking](NETWORK.md) for the opt-in localhost publishing checks.
+
+### Running container lifecycle
+
+Wick v1 sends `1 L <slot> <code>` and waits for `1 l <slot> +` or
+`1 l <slot> !` before completing the Docker request. The guest waits for
+the usual ACK. Only one lifecycle request can be outstanding per slot.
+The client can disconnect without cancelling an accepted command.
+
+- Codes 1 through 31 follow the Linux arm64 signal table. Docker kill accepts
+  decimal numbers or case-insensitive names with an optional SIG prefix.
+  KILL uses the existing stop path and waits for exit. Other signals go to
+  the container init process. Linux PID 1 signal handling rules apply.
+- Codes 32 and 33 freeze and thaw the whole service cgroup. PID 1 checks
+  `cgroup.events` for up to one second while servicing other slots.
+  Inspect reports both running and paused. New execs conflict until thaw.
+  Stop and forced removal thaw the group first.
+- Codes 64 through 94 restart with a 0–30 second grace period. A trusted
+  guest helper enters the mount namespace via pidfd and uses nonrecursive
+  `open_tree` to retain the root. After reap and cgroup cleanup, the next
+  launcher uses `move_mount` and rebuilds private mounts and process state.
+  ID, writable root, log budget, waiters and exec sequence span the restart.
+  A failed root capture leaves the original service running.
+
+Manual restart covers running detached services with no active exec, stats
+request, attached stream or project bind. Serial NAT sessions, paused and
+exited containers reject restart. Automatic restart policies and recovery
+across VM loss are outside this workflow. The `--pair` probe exercises
+signals, paused state, peer progress, graceful and immediate restarts,
+writable file retention, read-only remount and fresh private tmpfs.
+The `--serve` probe exercises serial restart and exec after replacement.
 
 ## Attached runs in a service pool
 
@@ -270,7 +300,7 @@ immediately on an empty socket for a terminal or a burst below 8 KiB, and
 allows up to 48 consecutive retries for larger nonterminal bursts.
 
 Resize is `1 W <slot> <hex>` with rows in the high 16 bits and columns in
-the low 16 bits. Omitting the packed dimensions forwards WINCH.
+the low 16 bits. WINCH uses the same signal path as other kill requests.
 
 ## Service statistics
 

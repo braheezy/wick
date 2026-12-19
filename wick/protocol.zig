@@ -421,3 +421,39 @@ test "pool stats counters have fixed widths and strict framing" {
     try std.testing.expectError(error.BadGuestFrame, Sample.decode(frame[1..]));
     try std.testing.expectError(error.BadGuestFrame, Sample.decode("123456789abc00001000001z"));
 }
+
+// Wick control v1, L request and l result. Signal numbers follow Linux
+// 6.12.121 include/uapi/asm-generic/signal.h on arm64, never Darwin.
+pub const Lifecycle = struct {
+    pub const pause = 32;
+    pub const unpause = 33;
+    pub const restart = 64;
+    pub const signals = [_][]const u8{
+        "",     "HUP",   "INT",  "QUIT", "ILL",  "TRAP", "ABRT", "BUS",    "FPE",
+        "KILL", "USR1",  "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "CHLD",
+        "CONT", "STOP",  "TSTP", "TTIN", "TTOU", "URG",  "XCPU", "XFSZ",   "VTALRM",
+        "PROF", "WINCH", "IO",   "PWR",  "SYS",
+    };
+
+    pub fn valid(code: u8) bool {
+        return (code > 0 and code <= unpause) or (code >= restart and code <= restart + grace_max_s);
+    }
+
+    pub fn signal(query: []const u8) !u8 {
+        if (query.len == 0) return 9;
+        if (!std.mem.startsWith(u8, query, "?signal=")) return error.UnsupportedSignal;
+        const value = query["?signal=".len..];
+        if (value.len == 0) return error.UnsupportedSignal;
+        if (std.ascii.isDigit(value[0])) {
+            for (value) |c| if (!std.ascii.isDigit(c)) return error.UnsupportedSignal;
+            const n = std.fmt.parseInt(u8, value, 10) catch return error.UnsupportedSignal;
+            if (n == 0 or n >= signals.len) return error.UnsupportedSignal;
+            return n;
+        }
+        const name = if (std.ascii.startsWithIgnoreCase(value, "SIG")) value[3..] else value;
+        for (signals[1..], 1..) |candidate, i| {
+            if (std.ascii.eqlIgnoreCase(candidate, name)) return @intCast(i);
+        }
+        return error.UnsupportedSignal;
+    }
+};

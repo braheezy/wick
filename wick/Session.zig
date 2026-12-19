@@ -313,6 +313,8 @@ fn process(self: *Session) !usize {
                 self.response[1] = Server.slots.bank(slot);
                 return reply.len;
             }
+            if (line[2] == 'l' and self.commands[slot].lifecycle.load(.acquire) != 0)
+                return error.BadGuestFrame;
             if (line[2] == 's' and self.commands[slot].stats.load(.acquire) != 0)
                 return error.BadGuestFrame;
             if (line[2] == 'r' and self.commands[slot].refresh.load(.acquire))
@@ -477,7 +479,7 @@ pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
                     @memcpy(self.transfer.packet[8..][0..frame.size], pages[0..frame.size]);
                 },
                 'X', 'O', 'E' => {},
-                'x', 'o', 'e', 'r', 's' => if (!self.detached) return error.BadGuestFrame,
+                'x', 'o', 'e', 'r', 's', 'l' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
             }
         },
@@ -994,7 +996,6 @@ test "detached stop survives backpressure and is delivered once to the current r
 // acquiring them also observes the preceding start for the same slot.
 const Commands = struct {
     stream_mode: stream_wire.Mode = .none,
-    winch: std.atomic.Value(bool) = .init(false),
     resize: std.atomic.Value(u32) = .init(0),
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
@@ -1002,6 +1003,7 @@ const Commands = struct {
     upload: []const u8 = &.{},
     inline_exec: @import("protocol.zig").InlineExec = .{},
     refresh: std.atomic.Value(bool) = .init(false),
+    lifecycle: std.atomic.Value(u8) = .init(0),
     stats: std.atomic.Value(u8) = .init(0),
     stop: std.atomic.Value(u8) = .init(0),
 
@@ -1017,14 +1019,14 @@ const Commands = struct {
             self.start.store(publish_bit | timestamp, .release);
             pending = true;
         }
-        if (record.detached.attach.winch) {
-            record.detached.attach.winch = false;
-            self.winch.store(true, .release);
-            pending = true;
-        }
         if (record.detached.attach.size) |size| {
             record.detached.attach.size = null;
             self.resize.store(size, .release);
+            pending = true;
+        }
+        if (record.detached.pending_control) {
+            record.detached.pending_control = false;
+            self.lifecycle.store(record.detached.control, .release);
             pending = true;
         }
         if (record.detached.stats.pending != 0) {
@@ -1062,15 +1064,15 @@ const Commands = struct {
         self.refresh.store(false, .release);
         self.exec.store(0, .release);
         self.stop.store(0, .release);
+        self.lifecycle.store(0, .release);
         self.stats.store(0, .release);
         self.resize.store(0, .release);
-        self.winch.store(false, .release);
     }
 
     fn take(self: *Commands, id: u8, output: *[32]u8) !?[]const u8 {
         const stopping = self.stop.load(.acquire) != 0;
-        const winch = self.winch.load(.acquire);
         const resizing = self.resize.load(.acquire) != 0;
+        const controlling = self.lifecycle.load(.acquire) != 0;
         const sampling = self.stats.load(.acquire) != 0;
         const refreshing = self.refresh.load(.acquire);
         const executing = self.exec.load(.acquire) != 0;
@@ -1083,8 +1085,6 @@ const Commands = struct {
             output[24..27].* = .{ ' ', @backingInt(self.stream_mode), '\n' };
             return output[0..27];
         }
-        if (winch and self.winch.swap(false, .acquire))
-            return try std.fmt.bufPrint(output, "1 W {c}\n", .{id});
         if (resizing) {
             const size = self.resize.swap(0, .acquire);
             if (size != 0) return try std.fmt.bufPrint(output, "1 W {c} {x}\n", .{ id, size });
@@ -1100,6 +1100,10 @@ const Commands = struct {
                 @memcpy(pages[4..][0..self.upload.len], self.upload);
                 return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}{s}\n", .{ id, serial, self.inline_exec.suffix() });
             }
+        }
+        if (controlling) {
+            const code = self.lifecycle.swap(0, .acquire);
+            if (code != 0) return try std.fmt.bufPrint(output, "1 L {c} {d}\n", .{ id, code });
         }
         if (sampling) {
             const n = self.stats.swap(0, .acquire);
@@ -1358,4 +1362,34 @@ test "ready words span the pool and skip retired commands under backpressure" {
         try t.expectEqualStrings(&expected, (try session.pollControl(true)).?);
     }
     try t.expect(try session.pollControl(true) == null);
+}
+
+test "lifecycle changes state only on acknowledgement and retires on exit" {
+    const t = std.testing;
+    var slot = Server{ .listener = -1, .state = .running, .number = '2' };
+    var commands = Commands{};
+    var output: [32]u8 = undefined;
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer Server.close(pair[1]);
+    defer Server.close(slot.detached.control_fd);
+    slot.detached.control_fd = pair[0];
+    slot.detached.control = @import("protocol.zig").Lifecycle.pause;
+    slot.detached.pending_control = true;
+    try t.expect(slot.detached.blocksExec() and !slot.detached.paused);
+    try t.expectError(error.BadGuestFrame, Server.exchange(&slot, "1 l 2 +", &output));
+    try t.expect(try commands.publish(&slot, false, t.io));
+    try t.expectEqualStrings("1 L 2 32\n", (try commands.take('2', &output)).?);
+    try t.expectError(error.BadGuestFrame, Server.exchange(&slot, "1 l 2 ++", &output));
+    const size = try Server.exchange(&slot, "1 l 2 +", &output);
+    try t.expectEqualStrings("1 A 2\n", output[0..size]);
+    try t.expect(slot.detached.paused and slot.detached.control_fd == -1);
+    try t.expectError(error.BadGuestFrame, Server.exchange(&slot, "1 l 2 +", &output));
+    slot.detached.control = @import("protocol.zig").Lifecycle.unpause;
+    slot.detached.pending_control = true;
+    try t.expect(try commands.publish(&slot, false, t.io));
+    commands.retire();
+    slot.markExited(137);
+    try t.expect(!slot.detached.paused);
+    try t.expect(try commands.take('2', &output) == null);
 }

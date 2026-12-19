@@ -9,6 +9,8 @@ const stream = @import("stream_wire.zig");
 const Channel = @import("stream_guest.zig");
 const Job = @import("supervisor.zig").Job;
 const Service = @This();
+const Lifecycle = protocol.Lifecycle;
+const cgroup = @import("cgroup.zig");
 const ExecChild = @import("ExecChild.zig");
 
 fd: i32,
@@ -33,18 +35,28 @@ log_overflow: bool = false,
 grace_ms: i64 = -1,
 stop_at: std.Io.Timestamp = .zero,
 killed: bool = false,
+action: u8 = 0,
+freezing: ?std.Io.Timestamp = null,
+frozen: bool = false,
+restart_fd: i32 = -1,
+relaunch: bool = false,
 
 pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
-    var live = try Live.start(fd, id, connected, null, .none, 0);
-    defer live.deinit();
-    while (true) {
+    var slot: ?Live = try Live.start(fd, id, connected, null, .none, 0, -1);
+    defer if (slot) |*live| live.deinit();
+    while (slot) |*live| {
         const timeout_ms = try live.prepare();
         const count = linux.poll(&live.polls, live.polls.len, timeout_ms);
         if (linux.errno(count) == .INTR) continue;
         if (count > live.polls.len) return error.ServicePoll;
         if (live.polls[0].revents != 0) _ = try live.service.control(false);
-        if (try live.step()) return live.job.reap();
+        if (!try live.step()) continue;
+        const code = try live.job.reap();
+        if (live.service.restart_fd < 0) return code;
+        try Live.retire(&slot);
+        if (slot == null) return 125;
     }
+    unreachable;
 }
 
 const Live = struct {
@@ -72,11 +84,13 @@ const Live = struct {
         if (linux.sendto(live.ready, if (live.published) "P" else "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
     }
 
-    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16) !Live {
+    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16, root_fd: i32) !Live {
         // The final writer closes on execve or startup failure. Do not join
         // the child's mount namespace while it is still assembling the root.
         const saved = try @import("rootfs.zig").LaunchRecord.create();
         errdefer saved.destroy();
+        saved.root_fd = root_fd;
+        saved.prepared = false;
         var ready: [2]i32 = undefined;
         if (pool != null) {
             if (linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &ready) != 0) return error.SocketPair;
@@ -181,12 +195,44 @@ const Live = struct {
         }
         if (live.service.execution) |*execution| execution.deinit();
         _ = live.job.abort();
+        if (live.service.restart_fd >= 0) close(live.service.restart_fd);
         live.service.saved.destroy();
         close(live.service.target);
         live.service.channel.deinit(true);
         close(live.job.child.out);
         close(live.job.child.err);
         close(live.ready);
+    }
+
+    // The old service is already reaped. Transfer the cloned mount to
+    // the new child via fork, then close the supervisor copy on every path.
+    fn retire(slot: *?Live) !void {
+        const live = &slot.*.?;
+        const service = &live.service;
+        const root_fd = service.restart_fd;
+        service.restart_fd = -1;
+        defer if (root_fd >= 0) close(root_fd);
+        const index = service.slot_index;
+        const id = service.id;
+        const fd = service.fd;
+        const pool = service.pool;
+        const published = live.published;
+        const last = service.last;
+        const retained = service.retained;
+        const overflow = service.log_overflow;
+        live.deinit();
+        slot.* = null;
+        try cgroup.cleanup(index);
+        if (root_fd < 0) return;
+        slot.* = Live.start(fd, id, published, pool, .none, index, root_fd) catch |err| {
+            std.debug.print("restart {s}\n", .{@errorName(err)});
+            return;
+        };
+        const replacement = &slot.*.?.service;
+        replacement.relaunch = true;
+        replacement.retained = retained;
+        replacement.last = last;
+        replacement.log_overflow = overflow;
     }
 
     fn prepare(live: *Live) !i32 {
@@ -196,6 +242,8 @@ const Live = struct {
         if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
         if (polls[4].fd < 0 and self.refresh_pending) try live.refresh();
         const stop_ms = Channel.minimum(try self.timeout(), self.channel.preparePoll(&polls[9]));
+        if (polls[4].fd < 0 and (self.action != 0 or self.relaunch))
+            return Channel.minimum(stop_ms, if (self.freezing == null) 0 else 1);
         if (polls[4].fd >= 0 or self.samples == 0) return stop_ms;
         const ms = self.sampleDelay();
         return if (stop_ms < 0) ms else @min(ms, stop_ms);
@@ -208,6 +256,12 @@ const Live = struct {
         if (polls[8].revents != 0) try self.reportRefresh(try live.reapRefresh(false));
         if (polls[4].revents != 0) {
             if (self.pool) |pool| try live.setup(pool) else polls[4].fd = -1;
+        }
+        if (polls[4].fd < 0 and self.relaunch) {
+            self.relaunch = false;
+            try self.ackControl(self.saved.prepared);
+        } else if (polls[4].fd < 0 and self.action != 0) {
+            try self.applyControl();
         }
         if (polls[4].fd < 0 and self.samples != 0 and self.sampleDelay() == 0)
             try self.reportSample();
@@ -300,9 +354,11 @@ fn control(self: *Service, awaiting_ack: bool) !bool {
 
 fn command(self: *Service, buf: []const u8) !void {
     const n = buf.len;
-    if (n == 6 and std.mem.eql(u8, buf[0..4], "1 W ")) {
-        if (!self.channel.mode.terminal()) return error.BadServiceCommand;
-        return self.signal(.WINCH);
+    if ((n == 8 or n == 9) and std.mem.eql(u8, buf[0..4], "1 L ") and buf[5] == ' ') {
+        const code = try std.fmt.parseInt(u8, buf[6 .. n - 1], 10);
+        if (!Lifecycle.valid(code) or self.action != 0 or self.relaunch) return error.BadServiceCommand;
+        self.action = code;
+        return;
     }
     if (n >= 8 and n <= 15 and std.mem.eql(u8, buf[0..4], "1 W ") and buf[5] == ' ') {
         try self.channel.resize(try std.fmt.parseInt(u32, buf[6 .. n - 1], 16));
@@ -331,14 +387,67 @@ fn command(self: *Service, buf: []const u8) !void {
         self.pending = tag[0];
         return;
     }
-    if (self.grace_ms >= 0 or n < 8 or !std.mem.eql(u8, buf[0..4], "1 K ") or buf[5] != ' ')
+    if (n < 8 or !std.mem.eql(u8, buf[0..4], "1 K ") or buf[5] != ' ')
         return error.BadServiceCommand;
     const seconds = try std.fmt.parseInt(u8, buf[6 .. n - 1], 10);
     if (seconds > protocol.grace_max_s) return error.BadServiceCommand;
+    if (self.restart_fd >= 0) {
+        close(self.restart_fd);
+        self.restart_fd = -1;
+    } else if (self.grace_ms >= 0) return error.BadServiceCommand;
+    if (self.frozen or self.freezing != null) {
+        try cgroup.freeze(self.slot_index, false);
+        self.freezing = null;
+        self.frozen = false;
+    }
+    try self.stop(seconds);
+}
+
+fn stop(self: *Service, seconds: u8) !void {
     self.stop_at = now();
     self.grace_ms = @as(i64, seconds) * 1000;
     if (seconds != 0) try self.signal(.TERM);
     _ = try self.timeout();
+}
+
+fn ackControl(self: *Service, success: bool) !void {
+    self.action = 0;
+    const frame = [_]u8{ '1', ' ', 'l', ' ', self.id, ' ', if (success) '+' else '!', '\n' };
+    try self.send(&frame);
+}
+
+fn applyControl(self: *Service) !void {
+    const code = self.action;
+    if (self.grace_ms >= 0) return self.ackControl(false);
+    if (code >= Lifecycle.restart) {
+        if (self.channel.mode != .none or self.execution != null or self.frozen)
+            return self.ackControl(false);
+        self.restart_fd = @import("rootfs.zig").retainRoot(self.target, self.saved) catch |err| {
+            std.debug.print("retain root {s}\n", .{@errorName(err)});
+            return self.ackControl(false);
+        };
+        self.action = 0;
+        return self.stop(code - Lifecycle.restart);
+    }
+    if (code == Lifecycle.pause or code == Lifecycle.unpause) {
+        const pause = code == Lifecycle.pause;
+        if (self.freezing == null) {
+            cgroup.freeze(self.slot_index, pause) catch return self.ackControl(false);
+            self.freezing = now();
+        }
+        // Keep polling other slots while tasks reach a freezer checkpoint.
+        if ((cgroup.frozen(self.slot_index) catch !pause) != pause) {
+            if (self.freezing.?.durationTo(now()).toMilliseconds() < 1000) return;
+            try cgroup.freeze(self.slot_index, self.frozen);
+            self.freezing = null;
+            return self.ackControl(false);
+        }
+        self.freezing = null;
+        self.frozen = pause;
+        return self.ackControl(true);
+    }
+    std.debug.assert(code > 0 and code < Lifecycle.signals.len);
+    try self.ackControl(linux.kill(self.pid, @fromBackingInt(@intCast(code))) == 0);
 }
 
 fn launch(self: *Service, polls: *[3]linux.pollfd) !void {
@@ -375,8 +484,8 @@ fn report(self: *Service, code: u8) !void {
 fn send(self: *Service, line: []const u8) !void {
     if (self.pool) |pool| return pool.send(self.id, self.slot_index, line);
     if (linux.write(self.fd, line.ptr, line.len) != line.len) return error.Disconnected;
-    // One exec and one stop may cross the acknowledgement.
-    for (0..3) |_| {
+    // One exec, lifecycle request and stop may cross the acknowledgement.
+    for (0..4) |_| {
         if (try self.control(true)) return;
     }
     return error.MissingAck;
@@ -451,6 +560,7 @@ const Pool = struct {
         const live = &self.slots[index].?;
         const service = &live.service;
         if (live.polls[4].fd >= 0 or service.channel.mode != .none) return;
+        if (service.action != 0 or service.relaunch) return;
         if (service.grace_ms >= 0 or service.samples != 0) return;
         if (service.pending != 0 or service.execution != null) return;
         if (service.refresh_pending or service.refresh_pid >= 0) return;
@@ -528,7 +638,7 @@ const Pool = struct {
                 try agent.seedClock(request.unix_ns.?);
                 self.seeded = true;
             }
-            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index);
+            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1);
             self.active.set(slot.*.?.service.slot_index);
             return false;
         }
@@ -555,7 +665,7 @@ const Pool = struct {
         @memcpy(frame[0..line.len], line);
         frame[1] = limits.bank(index);
         if (linux.write(self.fd, &frame, line.len) != line.len) return error.Disconnected;
-        // Each slot admits at most one start, one exec, one refresh, one stats request, one resize, one WINCH and one stop before ACK.
+        // Each slot admits at most one start, one exec, one refresh, one stats request, one resize, one lifecycle request and one stop before ACK.
         // One shared volume mutation may also cross the acknowledgement.
         for (0..7 * self.slots.len + 2) |_| if (try self.receive(id, frame[1])) return;
         return error.MissingAck;
@@ -643,9 +753,11 @@ const Pool = struct {
             const code = try live.job.reap();
             const id = live.service.id;
             const suffix: []const u8 = if (live.service.log_overflow) "!" else "";
-            live.deinit();
-            slot.* = null;
-            try @import("cgroup.zig").cleanup(@intCast(i));
+            try Live.retire(slot);
+            if (slot.* != null) {
+                self.active.set(i);
+                continue;
+            }
             // Persist even unexported changes before acknowledging stop.
             if (self.writeback) {
                 const io = std.Io.Threaded.global_single_threaded.io();

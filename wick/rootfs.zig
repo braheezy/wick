@@ -167,7 +167,7 @@ fn terminated(a: std.mem.Allocator, s: Str) ![:0]const u8 {
     return a.dupeSentinel(u8, s, 0);
 }
 
-fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
+fn execute(a: std.mem.Allocator, settings: launch.Settings, saved: ?*LaunchRecord) !noreturn {
     var argv: [32:null]?[*:0]const u8 = @splat(null);
     var env: [64:null]?[*:0]const u8 = @splat(null);
     if (settings.argv.len == 0 or settings.argv.len > argv.len or settings.env.len > env.len)
@@ -180,6 +180,10 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
     }
     try @import("isolation.zig").restrict();
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
+    if (saved) |slot| slot.prepared = true;
+    errdefer if (saved) |slot| {
+        slot.prepared = false;
+    };
     const command = settings.argv[0];
     if (std.mem.indexOfScalar(u8, command, '/') != null) {
         _ = linux.execve(argv[0].?, &argv, &env);
@@ -193,6 +197,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings) !noreturn {
             _ = linux.execve(full, &argv, &env);
         }
     }
+    if (saved) |slot| slot.prepared = false;
     std.process.exit(127);
 }
 
@@ -397,10 +402,52 @@ fn mountRoot(io: Io, settings: launch.Settings, file: Io.File, offset: *u64) !vo
     try extract(io, file, offset, settings);
 }
 
+// Linux 6.12.121 include/uapi/linux/mount.h and fs/namespace.c.
+// Clone only the root mount. Keep its backing files alive through reap,
+// leaving /proc, /dev, private tmpfs and volumes to the next launch.
+// Linux 6.12.121 kernel/nsproxy.c setns(pidfd) and kernel/fork.c.
+// open_tree requires a mount in the caller's namespace. A trusted helper
+// shares only the fd table and launch mapping, never PID 1's fs context.
+// PID 1 waits before using the descriptor or destroying the mapping.
+pub fn retainRoot(target: i32, saved: *LaunchRecord) !i32 {
+    if (!saved.prepared) return error.NotReady;
+    const flags = linux.CLONE.FILES | @as(u32, @backingInt(linux.SIG.CHLD));
+    const pid = linux.syscall5(.clone, flags, 0, 0, 0, 0);
+    if (pid > std.math.maxInt(i32)) return error.CloneFailed;
+    if (pid == 0) {
+        if (linux.setns(target, linux.CLONE.NEWNS) != 0) std.process.exit(1);
+        const path: [*:0]const u8 = if (saved.merged) "/mnt/merged" else "/mnt";
+        const open_tree_clone = 1;
+        const cloexec: u32 = @bitCast(linux.O{ .CLOEXEC = true });
+        const raw = linux.syscall3(.open_tree, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(path), open_tree_clone | cloexec);
+        if (raw > std.math.maxInt(i32)) std.process.exit(2);
+        saved.retained = @intCast(raw);
+        std.process.exit(0);
+    }
+    var status: i32 = 0;
+    if (linux.wait4(@intCast(pid), &status, 0, null) != pid) std.process.exit(53);
+    if (status != 0) return error.CloneRoot;
+    return saved.retained;
+}
+
+fn restoreRoot(fd: i32, read_only: bool) !void {
+    const move_mount_f_empty_path = 4;
+    if (linux.syscall5(.move_mount, @intCast(fd), @intFromPtr(""), @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr("/mnt"), move_mount_f_empty_path) != 0) return error.RestoreRoot;
+    // Setup writes resolv.conf before restoring the original read-only
+    // policy below. This detached clone is private to the trusted child.
+    if (read_only and linux.mount(null, "/mnt", null, flags_root | linux.MS.BIND | linux.MS.REMOUNT, 0) != 0)
+        return error.RestoreRoot;
+    try enter("/mnt");
+}
+
 // Linux v6.12 mmap(2), MAP_SHARED | MAP_ANONYMOUS. The launch child
 // copies its bounded record before execve closes the readiness channel.
 // Only the supervisor and trusted fork children retain the mapping.
 pub const LaunchRecord = struct {
+    root_fd: i32,
+    retained: i32,
+    merged: bool,
+    prepared: bool,
     len: usize,
     bytes: [launch.settings_max]u8,
 
@@ -434,12 +481,14 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         slot.len = data.len;
     }
     if (settings.layers > 32) return error.TooManyLayers;
-    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup != null);
+    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup != null, saved != null);
     const tree = if (settings.volume) |volume|
         try @import("volume_guest.zig").prepare(io, volume)
     else
         null;
-    try mountRoot(io, settings, file, &offset);
+    if (saved != null and saved.?.root_fd >= 0) {
+        try restoreRoot(saved.?.root_fd, settings.read_only_root);
+    } else try mountRoot(io, settings, file, &offset);
     const root = Io.Dir.cwd();
     file.close(io);
     try devices(io, root, terminal);
@@ -489,7 +538,10 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         if (linux.mount(null, "/", null, flags, 0) != 0) return error.ReadOnlyRoot;
     }
     if (group) |fd| try @import("cgroup.zig").join(fd);
-    return execute(a, settings);
+    if (saved) |slot| {
+        slot.merged = slot.root_fd < 0 and settings.base != null and settings.base.?.overlay;
+    }
+    return execute(a, settings, saved);
 }
 
 test "reject traversal and whiteouts targeting parent directories" {
@@ -536,8 +588,8 @@ pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import(
     if (config.WorkingDir.len > 0) settings.cwd = config.WorkingDir;
     var env: [64]Str = undefined;
     settings.env = try mergeEnv(&env, settings.env, config.Env orelse &.{});
-    try enter(if (settings.base != null and settings.base.?.overlay) "/mnt/merged" else "/mnt");
-    return execute(a, settings);
+    try enter(if (saved.merged) "/mnt/merged" else "/mnt");
+    return execute(a, settings, null);
 }
 
 const mergeEnv = @import("launch.zig").mergeEnv;

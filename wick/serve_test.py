@@ -96,7 +96,10 @@ def run(vm, docker, env, stage, mode):
             if cli("run", "--rm", *foreground) != b"ok\n":
                 raise RuntimeError("foreground output")
         else:
-            key = cli("run", "-d", "--name", "svc", "--pids-limit=8", *service).decode().strip()
+            # The service fixture deliberately rejects a previous run's marker.
+            # Use the repeatable policy probe for the in-place restart.
+            target = ("wick-test", "guard-policy") if index == 0 and not live else service
+            key = cli("run", "-d", "--name", "svc", "--pids-limit=8", *target).decode().strip()
             if len(key) != 64 or key in ids or cli("ps", "--no-trunc", "-q").decode().strip() != key:
                 raise RuntimeError(("container identity", key))
             ids.add(key)
@@ -105,6 +108,11 @@ def run(vm, docker, env, stage, mode):
             if cli("exec", "svc", *command) != b"restricted\n":
                 raise RuntimeError("exec output")
             if index == 0:
+                cli("pause", "svc")
+                cli("unpause", "svc")
+                cli("restart", "-t", "0", "svc")
+                if cli("exec", "svc", *command) != b"restricted\n":
+                    raise RuntimeError("serial restart exec")
                 data = {"Cmd": command, "AttachStdout": True, "AttachStderr": True}
                 token = json.loads(request("POST", f"/containers/{key}/exec", 201, data))["Id"]
                 stale = key, token
@@ -173,6 +181,63 @@ def check_busy_stats(cli, request):
     print("half-CPU (reported, bracket) and CLI", percentages, cpu.strip(), flush=True)
 
 
+def lifecycle(cli, request):
+    route = "/v1.52/containers/cycle"
+    script = ("trap 'echo caught' USR1; trap 'echo term; exit 23' TERM; "
+              "echo boot; while :; do sleep 0.05; done")
+    key = cli("run", "-d", "--name", "cycle", "--network", "wick",
+              "alpine", "sh", "-c", script).strip()
+
+    def logs(expected):
+        for _ in range(100):
+            data = cli("logs", "cycle")
+            if data == expected:
+                return
+            time.sleep(0.01)
+        raise RuntimeError(("lifecycle logs", data, expected))
+
+    logs(b"boot\n")
+    cli("exec", "cycle", "sh", "-c", "echo saved >/tmp/marker")
+    cli("pause", "cycle")
+    state = json.loads(request("GET", route + "/json", 200))["State"]
+    if not state["Paused"] or not state["Running"] or state["Status"] != "paused":
+        raise RuntimeError(("paused inspect", state))
+    request("POST", route + "/pause", 409)
+    request("POST", route + "/exec", 409, {"Cmd": ["true"]})
+    cli("exec", "alpha", "true")
+    cli("unpause", "cycle")
+    request("POST", route + "/unpause", 409)
+    request("POST", route + "/kill?signal=33", 400)
+    cli("kill", "--signal", "USR1", "cycle")
+    logs(b"boot\ncaught\n")
+    for seconds, expected in (("2", b"boot\ncaught\nterm\nboot\n"),
+                              ("0", b"boot\ncaught\nterm\nboot\nboot\n")):
+        try:
+            cli("restart", "-t", seconds, "cycle")
+        except subprocess.CalledProcessError:
+            time.sleep(0.1)
+            print("restart logs", cli("logs", "cycle"), flush=True)
+            raise
+        logs(expected)
+        if cli("inspect", "-f", "{{.Id}}", "cycle").strip() != key:
+            raise RuntimeError("restart replaced container")
+        if cli("exec", "cycle", "cat", "/tmp/marker") != b"saved\n":
+            raise RuntimeError("restart lost writable layer")
+    cli("pause", "cycle")
+    cli("stop", "-t", "2", "cycle")
+    if cli("wait", "cycle") != b"23\n":
+        raise RuntimeError("paused stop skipped TERM")
+    cli("rm", "cycle")
+    cli("run", "-d", "--name", "cycle", "--network", "wick", "--read-only",
+        "--tmpfs", "/tmp", "alpine", "sleep", "60")
+    cli("exec", "cycle", "touch", "/tmp/marker")
+    cli("restart", "-t", "0", "cycle")
+    cli("exec", "cycle", "sh", "-ec",
+        "test ! -e /tmp/marker && touch /tmp/ok && grep -q ' / .*ro,' /proc/self/mounts")
+    cli("rm", "-f", "cycle")
+    print("verified freeze, peer progress, signals, restart and root mount policy", flush=True)
+
+
 def pair(cli, request, docker, env, work):
     def start(name, *options):
         return cli("run", "-d", "--network", "wick", "--name", name, *options, "alpine", "sh", "-ec",
@@ -181,7 +246,17 @@ def pair(cli, request, docker, env, work):
                    f"\\r\\n\\r\\n{name}\\n' | nc -l -p 8080 >/dev/null || exit 1; done").decode().strip()
 
     def fetch(source, target):
-        data = cli("exec", source, "wget", "-T", "2", "-qO-", f"http://{target}:8080/name")
+        # Docker start acknowledges dispatch before the shell runs nc.
+        # Retry only a refused connection during that short listen race.
+        for attempt in range(10):
+            result = subprocess.run([docker, "exec", source, "wget", "-T", "2", "-qO-",
+                                     f"http://{target}:8080/name"], env=env, capture_output=True, timeout=6)
+            if result.returncode == 0:
+                break
+            if attempt == 9 or b"Connection refused" not in result.stderr:
+                raise RuntimeError(("service fetch failed", source, target, result))
+            time.sleep(0.02)
+        data = result.stdout
         if data != f"{target}\n".encode():
             raise RuntimeError(("wrong service", source, target, data))
 
@@ -211,6 +286,7 @@ def pair(cli, request, docker, env, work):
     source = work / "source"
     source.write_text("before")
     a = start("alpha", "--pids-limit=8", "--memory=32m", "-v", f"{work}:/src:ro")
+    lifecycle(cli, request)
     # A slow HTTP reader must not stop another client or the guest ACK path.
     with socket.socket(socket.AF_UNIX) as slow:
         slow.settimeout(3)
@@ -299,9 +375,12 @@ def pair(cli, request, docker, env, work):
     if cli("exec", a[:12], "cat", "/src/source") != b"before":
         raise RuntimeError("missing bind")
     with busy("beta") as child:
+        request("POST", "/v1.52/containers/beta/restart?t=0", 409)
+        cli("pause", "beta")
         source.write_text("edited")
         if cli("exec", a, "cat", "/src/source") != b"edited":
             raise RuntimeError("sibling blocked edit")
+        cli("unpause", "beta")
         cli("stop", "-t", "0", "beta")
         stopped(child)
     cli("rm", b)
