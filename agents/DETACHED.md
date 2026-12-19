@@ -266,8 +266,16 @@ The client can disconnect without cancelling an accepted command.
 Manual restart covers running detached services with no active exec, stats
 request or attached stream. Pool services with live project binds retain the
 grant and reopen the selected sources. Serial project binds, synchronized
-workspaces, serial NAT sessions, paused and exited containers reject restart. Automatic restart policies and recovery
-across VM loss are outside this workflow. The `--pair` probe exercises
+workspaces, serial NAT sessions, paused and exited containers reject restart. For [automatic restart](COMPOSE.md#restart-policies) the guest launcher sends
+a one-byte `!` on the private setup socket. PID 1 retains the root before
+acknowledging with `+`, so even a short-lived command can be retried.
+The pool releases child resources after reap and uses the existing poll
+deadline for backoff. Wick pool v1 sends `1 P <slot> <exit-code>` when it
+schedules a retry and `1 P <slot> +` on successful relaunch, each with the
+usual slot ACK. Only a final exit sends `1 X`. Shutdown cancels retries.
+Container state does not survive VM loss.
+
+The `--pair` probe exercises
 signals, paused state, peer progress, graceful and immediate restarts,
 writable file retention, read-only remount and fresh private tmpfs.
 The `--serve` probe exercises serial restart and exec after replacement.

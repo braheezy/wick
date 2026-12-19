@@ -17,6 +17,14 @@ services:
 """
 
 CASES = {
+    "restart-policies": """name: demo
+services:
+  api: {image: alpine, restart: unless-stopped}
+  db: {image: alpine, restart: always}
+  task: {image: alpine, restart: "on-failure:3"}
+  retry: {image: alpine, restart: on-failure}
+  once: {image: alpine, restart: "no"}
+""",
     "service-users": """name: demo
 services:
   app: {image: alpine, user: "app:staff"}

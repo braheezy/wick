@@ -42,6 +42,11 @@ freezing: ?std.Io.Timestamp = null,
 frozen: bool = false,
 restart_fd: i32 = -1,
 relaunch: bool = false,
+policy_fd: i32 = -1,
+attempts: @import("restart.zig").Attempts = .{},
+started: std.Io.Timestamp = .zero,
+waiting: ?u8 = null,
+automatic: bool = false,
 
 pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
     var slot: ?Live = try Live.start(fd, id, connected, null, .none, 0, -1, .fresh);
@@ -72,13 +77,26 @@ const Live = struct {
     name_len: usize = 0,
 
     fn setup(live: *Live, pool: *Pool) !void {
-        const count = linux.recvfrom(live.ready, &live.name, live.name.len, linux.MSG.TRUNC, null, null);
+        var message: [63]u8 = undefined;
+        const count = linux.recvfrom(live.ready, &message, message.len, linux.MSG.TRUNC, null, null);
         if (linux.errno(count) == .INTR) return;
         if (count == 0 or linux.errno(count) == .CONNRESET) {
             live.polls[4].fd = -1;
             return;
         }
-        if (count > live.name.len or live.name_len != 0 or !@import("discovery.zig").valid(live.name[0..count])) return error.BadSetup;
+        if (count == 1 and message[0] == '!') {
+            const s = &live.service;
+            if (s.policy_fd >= 0 or s.saved.policy.mode == .no) return error.BadSetup;
+            s.policy_fd = @import("rootfs.zig").cloneRoot(s.target, s.saved) catch {
+                _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
+                return;
+            };
+            s.started = now();
+            _ = linux.sendto(live.ready, "+", 1, linux.MSG.NOSIGNAL, null, 0);
+            return;
+        }
+        if (count > live.name.len or live.name_len != 0 or !@import("discovery.zig").valid(message[0..count])) return error.BadSetup;
+        @memcpy(live.name[0..count], message[0..count]);
         pool.attach(live, live.name[0..count]) catch |err| {
             std.debug.print("bridge {s}\n", .{@errorName(err)});
             _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
@@ -212,6 +230,8 @@ const Live = struct {
     }
 
     fn releaseChild(live: *Live) void {
+        if (live.service.restart_fd >= 0) close(live.service.restart_fd);
+        if (live.service.waiting != null) return;
         if (live.service.refresh_pid > 0) {
             _ = live.reapRefresh(true) catch std.process.exit(53);
         }
@@ -221,7 +241,7 @@ const Live = struct {
         // launcher before releasing the mapping or reusing this slot.
         live.probe.disarm();
         if (live.probe.pid > 0) _ = live.probe.finish(&live.polls[10].fd) catch std.process.exit(53);
-        if (live.service.restart_fd >= 0) close(live.service.restart_fd);
+        if (live.service.policy_fd >= 0) close(live.service.policy_fd);
         close(live.service.target);
         live.service.channel.deinit(true);
         close(live.job.child.out);
@@ -234,6 +254,8 @@ const Live = struct {
     fn retire(slot: *?Live) !void {
         const live = &slot.*.?;
         const service = &live.service;
+        const automatic = service.waiting != null;
+        const attempts = service.attempts;
         const root_fd = service.restart_fd;
         service.restart_fd = -1;
         defer if (root_fd >= 0) close(root_fd);
@@ -263,12 +285,69 @@ const Live = struct {
         };
         const replacement = &slot.*.?.service;
         replacement.relaunch = true;
+        replacement.automatic = automatic;
+        if (automatic) replacement.attempts = attempts;
         replacement.retained = retained;
         replacement.last = last;
         replacement.log_overflow = overflow;
     }
 
+    // The child has been reaped. Keep the slot active with a poll deadline
+    // and no watched child descriptors. A stop cancels the retained root.
+    fn schedule(live: *Live, code: u8) !bool {
+        const s = &live.service;
+        if (s.policy_fd < 0 or s.grace_ms >= 0 or !s.saved.prepared) return false;
+        const current = now();
+        const uptime = s.started.durationTo(current).toMilliseconds();
+        _ = s.attempts.next(s.saved.policy, code, uptime) orelse return false;
+        // Release PID, probe and pipe resources now, including for a long
+        // backoff. Only the mapping, root and log/exec counters survive.
+        const root = s.policy_fd;
+        const mode = s.channel.mode;
+        const executing = s.execution != null;
+        s.policy_fd = -1;
+        live.releaseChild();
+        s.channel.mode = mode;
+        s.execution = null;
+        s.restart_fd = root;
+        s.waiting = code;
+        s.stop_at = current;
+        s.saved.prepared = false;
+        var frame: [32]u8 = undefined;
+        try s.send(try std.fmt.bufPrint(&frame, "1 P {c} {d}\n", .{ s.id, code }));
+        if (executing) try s.report(125);
+        try live.drainRequests();
+        return true;
+    }
+
+    fn remaining(live: *Live) i32 {
+        const s = &live.service;
+        if (s.restart_fd < 0) return 0;
+        return @intCast(@max(0, s.attempts.delay_ms - s.stop_at.durationTo(now()).toMilliseconds()));
+    }
+
+    // Requests already in transit at exit belong to the old process.
+    fn drainRequests(live: *Live) !void {
+        const s = &live.service;
+        if (s.pending != 0) {
+            s.last = s.pending;
+            s.pending = 0;
+            try s.report(125);
+        }
+        if (s.action != 0) try s.ackControl(false);
+        if (s.samples != 0) {
+            s.samples = 0;
+            const frame = [_]u8{ '1', ' ', 's', ' ', s.id, ' ', '!', '\n' };
+            try s.send(&frame);
+        }
+    }
+
     fn prepare(live: *Live) !i32 {
+        if (live.service.waiting != null) {
+            const s = &live.service;
+            if (s.pending != 0 or s.action != 0 or s.samples != 0) return 0;
+            return live.remaining();
+        }
         const polls = &live.polls;
         const self = &live.service;
         if (polls[1].fd < 0 and polls[2].fd < 0) polls[3].fd = self.target;
@@ -317,14 +396,24 @@ const Live = struct {
     fn step(live: *Live) !bool {
         const polls = &live.polls;
         const self = &live.service;
-        if (polls[3].revents != 0) return true;
+        if (self.waiting != null) {
+            try live.drainRequests();
+            return live.remaining() == 0;
+        }
+        if (polls[3].revents != 0 and polls[4].fd < 0) return true;
         if (polls[8].revents != 0) try self.reportRefresh(try live.reapRefresh(false));
         if (polls[4].revents != 0) {
             if (self.pool) |pool| try live.setup(pool) else polls[4].fd = -1;
         }
         if (polls[4].fd < 0 and self.relaunch) {
             self.relaunch = false;
-            try self.ackControl(self.saved.prepared);
+            if (self.automatic) {
+                self.automatic = false;
+                if (self.saved.prepared) {
+                    const frame = [_]u8{ '1', ' ', 'P', ' ', self.id, ' ', '+', '\n' };
+                    try self.send(&frame);
+                }
+            } else try self.ackControl(self.saved.prepared);
         } else if (polls[4].fd < 0 and self.action != 0) {
             try self.applyControl();
         }
@@ -466,6 +555,11 @@ fn command(self: *Service, buf: []const u8) !void {
         return error.BadServiceCommand;
     const seconds = try std.fmt.parseInt(u8, buf[6 .. n - 1], 10);
     if (seconds > protocol.grace_max_s) return error.BadServiceCommand;
+    if (self.waiting != null) {
+        if (self.restart_fd >= 0) close(self.restart_fd);
+        self.restart_fd = -1;
+        return;
+    }
     if (self.restart_fd >= 0) {
         close(self.restart_fd);
         self.restart_fd = -1;
@@ -689,6 +783,7 @@ const Pool = struct {
     fn park(self: *Pool, index: usize) !void {
         const live = &self.slots[index].?;
         const service = &live.service;
+        if (service.waiting != null) return;
         if (live.polls[4].fd >= 0 or service.channel.mode.attached()) return;
         if (service.action != 0 or service.relaunch) return;
         if (service.grace_ms >= 0 or service.samples != 0) return;
@@ -851,6 +946,7 @@ const Pool = struct {
         while (prepare.next()) |i| {
             const live = &self.slots[i].?;
             delay = Channel.minimum(delay, try live.prepare());
+            if (live.service.waiting != null) continue;
             for (&live.polls, 0..) |*item, j| {
                 item.revents = 0;
                 if (item.fd < 0) continue;
@@ -892,11 +988,15 @@ const Pool = struct {
                 try self.park(i);
                 continue;
             }
+            const code = live.service.waiting orelse blk: {
+                const status = try live.job.reap();
+                self.retireBackend(i);
+                if (try live.schedule(status)) continue;
+                break :blk status;
+            };
             self.active.unset(i);
-            const code = try live.job.reap();
             const id = live.service.id;
             const suffix: []const u8 = if (live.service.log_overflow) "!" else "";
-            self.retireBackend(i);
             try Live.retire(slot);
             if (slot.* != null) {
                 self.active.set(i);

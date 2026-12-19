@@ -40,6 +40,7 @@ pub const Budget = struct {
 pub const Limits = @import("Limits.zig");
 const health = @import("health.zig");
 pub const Settings = struct {
+    policy: @import("restart.zig") = .{},
     user: Str = "",
     extra_hosts: []const Str = &.{},
     bindings: []const @import("publish.zig").Binding = &.{},
@@ -66,6 +67,7 @@ pub const Defaults = struct {
 };
 
 pub const Overrides = struct {
+    policy: @import("restart.zig") = .{},
     user: Str = "",
     extra_hosts: []const Str = &.{},
     bindings: []const @import("publish.zig").Binding = &.{},
@@ -129,6 +131,7 @@ pub const Builder = struct {
             null;
         if (probe) |cfg| override.resolved.?.save(cfg);
         const settings = Settings{
+            .policy = override.policy,
             .user = user,
             .extra_hosts = override.extra_hosts,
             .bindings = override.bindings,

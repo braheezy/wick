@@ -24,6 +24,9 @@ const StoredMount = struct {
 };
 
 const health = @import("health.zig");
+policy: @import("restart.zig") = .{},
+restarting: bool = false,
+restart_count: u32 = 0,
 probe: health.Stored = .{},
 health_state: health.State = .{},
 health_fd: i32 = -1,
@@ -242,7 +245,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Created = self.created_s,
         .Labels = self.labels.view(self.identity),
         .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
-        .State = if (self.paused) "paused" else @tagName(server.state),
+        .State = if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state),
         .Status = switch (server.state) {
             .running => self.runningStatus(),
             .exited => try std.fmt.bufPrint(&status, "Exited ({d})", .{server.exit_code}),
@@ -253,6 +256,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
 }
 
 fn runningStatus(self: *const Detached) []const u8 {
+    if (self.restarting) return "Restarting";
     if (self.paused) return "Up (Paused)";
     if (self.probe.len == 0) return "Up";
     return switch (self.health_state.Status) {
@@ -330,7 +334,9 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .Image = self.image[0..self.image_len],
             .User = self.user.get(),
         },
+        .RestartCount = self.restart_count,
         .HostConfig = .{
+            .RestartPolicy = self.policy.wire(),
             .AutoRemove = server.automatic,
             .PortBindings = @import("publish.zig").Ports{ .bindings = server.bindings.slice() },
             .ExtraHosts = self.extra_hosts,
@@ -348,8 +354,9 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .bindings = if (server.state == .running) server.bindings.slice() else &.{},
         } },
         .State = .{
-            .Status = if (self.paused) "paused" else @tagName(server.state),
+            .Status = if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state),
             .Health = if (self.probe.len != 0) self.health_state else null,
+            .Restarting = self.restarting,
             .Paused = self.paused,
             .Running = server.state == .running,
             .ExitCode = server.exit_code,
@@ -358,8 +365,29 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     try Server.respond(fd, "200 OK", writer.buffered());
 }
 
+// Wick pool v1 P carries the last exit code while waiting, then + after
+// successful setup. The slot, waiters, logs and port reservations survive.
+pub fn policyFrame(self: *Detached, server: *Server, data: []const u8) !void {
+    if (self.policy.mode == .no) return error.BadGuestFrame;
+    if (std.mem.eql(u8, data, "+")) {
+        if (!self.restarting) return error.BadGuestFrame;
+        self.restarting = false;
+        server.exit_code = 0;
+    } else {
+        if (self.restarting or data.len == 0 or data.len > 3) return error.BadGuestFrame;
+        for (data) |ch| if (!std.ascii.isDigit(ch)) return error.BadGuestFrame;
+        const code = std.fmt.parseInt(u8, data, 10) catch return error.BadGuestFrame;
+        if (self.policy.mode == .@"on-failure" and code == 0) return error.BadGuestFrame;
+        self.restarting = true;
+        self.restart_count +|= 1;
+        server.exit_code = code;
+        self.health_state = .{};
+        self.paused = false;
+    }
+}
+
 pub fn blocksExec(self: *const Detached) bool {
-    return self.paused or self.stop_fd >= 0 or self.control == Lifecycle.pause or self.control >= Lifecycle.restart;
+    return self.restarting or self.paused or self.stop_fd >= 0 or self.control == Lifecycle.pause or self.control >= Lifecycle.restart;
 }
 
 pub fn completeControl(self: *Detached, success: bool) void {
@@ -430,7 +458,7 @@ pub fn handle(
         // Replica and writeback sessions require a fresh sync boundary.
         const needs_sync = self.project and (server.pool == null or
             server.project.?.replica or server.project.?.writeback);
-        if (self.paused != thaw or (restart and ((server.pool == null and server.online) or
+        if (self.restarting or self.paused != thaw or (restart and ((server.pool == null and server.online) or
             self.attach.mode.attached() or server.execution.state == .running or
             self.stats.fd >= 0 or server.refresh != .idle or needs_sync)))
         {
@@ -605,4 +633,25 @@ test "guest health frames require a configured check and a consistent streak" {
     }
     try service.healthFrame("2 2");
     try t.expectEqualStrings("Up (unhealthy)", service.runningStatus());
+}
+
+test "restart notifications require ordered transitions and an enabled policy" {
+    const t = std.testing;
+    var server = Server{ .listener = -1 };
+    const d = &server.detached;
+    try t.expectError(error.BadGuestFrame, d.policyFrame(&server, "1"));
+    d.policy = try @import("restart.zig").parse("on-failure:2");
+    for ([_][]const u8{ "+", "0", "-3", "256", "1!", "" }) |bad|
+        try t.expectError(error.BadGuestFrame, d.policyFrame(&server, bad));
+    d.health_state.Status = .healthy;
+    try d.policyFrame(&server, "17");
+    try t.expect(d.blocksExec());
+    try t.expectEqual(17, server.exit_code);
+    try t.expectEqual(1, d.restart_count);
+    try t.expect(d.health_state.Status == .starting);
+    try t.expectError(error.BadGuestFrame, d.policyFrame(&server, "17"));
+    try d.policyFrame(&server, "+");
+    try t.expect(!d.blocksExec());
+    try t.expectEqual(0, server.exit_code);
+    try t.expectError(error.BadGuestFrame, d.policyFrame(&server, "+"));
 }

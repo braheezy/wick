@@ -166,6 +166,62 @@ def profiles(config, compose, inspect):
     print("Verified targeted startup, transitive dependencies, profile isolation and teardown")
 
 
+def policies(config, compose, invoke, inspect):
+    def wait(name, predicate):
+        for _ in range(120):
+            row = inspect(name)
+            if predicate(row):
+                return row
+            time.sleep(0.04)
+        raise AssertionError(row)
+
+    def service(policy, script):
+        return dict(image="alpine", restart=policy, command=["sh", "-ec", script])
+
+    def save(**services):
+        config.write_text(json.dumps(dict(name="trial", services=services)))
+
+    save(fail=service("on-failure:3", "echo attempt; exit 17"),
+         ok=service("on-failure", "exit 0"), once=service("no", "exit 7"))
+    start = time.monotonic()
+    compose("up", "-d")
+    failed = wait("fail", lambda r: r["State"]["Status"] == "exited")
+    assert failed["RestartCount"] == 3 and failed["State"]["ExitCode"] == 17, failed
+    assert time.monotonic() - start >= 0.68
+    assert failed["HostConfig"]["RestartPolicy"] == dict(Name="on-failure", MaximumRetryCount=3)
+    assert invoke("docker", "logs", "trial-fail-1").count("attempt") == 4
+    for name in ("ok", "once"):
+        assert wait(name, lambda r: r["State"]["Status"] == "exited")["RestartCount"] == 0
+    compose("down", "-t", "0")
+
+    recovering = service("unless-stopped",
+                         "if ! test -f /tmp/first; then touch /tmp/first; exit 0; fi; exec sleep 300")
+    recovering["healthcheck"] = dict(test=["CMD", "test", "-f", "/tmp/first"],
+                                      interval="1s", timeout="1s", retries=1)
+    save(api=recovering, loop=service("always", "exit 0"), peer=service("no", "sleep 300"))
+    compose("up", "-d")
+    row = wait("api", lambda r: r["State"]["Health"]["Status"] == "healthy")
+    assert row["RestartCount"] == 1, row
+    assert sorted(compose("plan").splitlines()) == ["keep api", "keep loop", "keep peer"]
+    compose("exec", "peer", "nslookup", "api", "10.74.0.1")
+    compose("exec", "api", "rm", "/tmp/first")
+    unhealthy = wait("api", lambda r: r["State"]["Health"]["Status"] == "unhealthy")
+    assert unhealthy["RestartCount"] == 1
+    compose("exec", "api", "touch", "/tmp/first")
+    compose("restart", "-t", "0", "api")
+    assert inspect("api")["RestartCount"] == 1
+    wait("loop", lambda r: r["State"]["Restarting"] and r["RestartCount"] >= 5)
+    assert "trial-loop-1" in compose("ps", "--status", "restarting")
+    compose("exec", "loop", "true", fail=True)
+    compose("stop", "-t", "0", "loop")
+    compose("stop", "-t", "0", "api")
+    time.sleep(0.25)
+    for name in ("api", "loop"):
+        assert inspect(name)["State"]["Status"] == "exited"
+    compose("down", "-t", "0")
+    print("Verified retry budgets, backoff, retained roots, health and stop during restart")
+
+
 def identities(root, config, compose, invoke, inspect):
     reader = dict(image="alpine", user="12345:23456", volumes=["./src:/app:ro"],
                   command=["sh", "-ec", "touch /tmp/owned; exec sleep 300"],
@@ -543,13 +599,24 @@ def exercise(wick, root, host, mode, stage):
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
+        policies(config, compose, invoke, inspect)
         identities(root, config, compose, invoke, inspect)
         networks(root, config, compose, invoke, inspect)
         labels(root, config, compose, invoke, inspect)
         overrides(root, config, compose, inspect)
         commands(wick, config, env, compose, invoke, inspect)
         profiles(config, compose, inspect)
-        return multi_mount(root, config, compose, invoke, inspect)
+        multi_mount(root, config, compose, invoke, inspect)
+        # Terminate the VM with a retry deadline outstanding. Exercise the
+        # stock CLI path independently of Compose container creation.
+        cid = invoke("docker", "run", "-d", "--network", "none", "--restart", "always",
+                     "alpine", "false").strip()
+        for _ in range(100):
+            row = json.loads(invoke("docker", "inspect", cid))[0]
+            if row["State"]["Restarting"] and row["RestartCount"] >= 4:
+                return
+            time.sleep(0.04)
+        raise AssertionError(row)
     if mode == "slots=12":
         # Reuse verified layer bytes. JSON whitespace gives each local image
         # a distinct manifest digest without fetching unrelated registries.

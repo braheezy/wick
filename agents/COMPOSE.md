@@ -103,7 +103,8 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 
 | Input | Current Wick behavior |
 | --- | --- |
-| `pid`, service `restart` | Rejected during configuration, including on inactive services. Manual restart is available. |
+| `pid` | Rejected during configuration, including on inactive services. |
+| Service `restart` | [Automatic restart policies](#restart-policies) apply within the current VM session. |
 | `networks.default.name`, `extra_hosts` | [One shared bridge and guest hosts files](#named-default-networks-and-extra-hosts). Mac loopback stays private. |
 | `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Short syntax parses. Execution requires an authorized export and does not provide guest host views or a Docker socket. |
 | Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) supports [non-root service users](#service-users), private PID namespaces and a restricted proc mount. |
@@ -542,6 +543,41 @@ Specify service durations in seconds or equivalent integral multiples of
 for stop, restart, down or replacement and rollback during up. Zero forces
 immediate termination. Run `python3 wick/compose/lifecycle_test.py SOCKET`
 against a disposable pool with three free slots and Alpine available.
+
+## Restart policies
+
+The [service restart field](https://docs.docker.com/reference/compose-file/services/#restart)
+controls what happens when a detached container process exits.
+
+| Setting | Behavior within one pool session |
+| --- | --- |
+| `"no"` or omitted | Leave the container exited. |
+| `on-failure` | Retry nonzero exits until stopped. |
+| `"on-failure:3"` | Allow three retries after the initial launch. A zero limit means unlimited retries. |
+| `always`, `unless-stopped` | Retry any application exit, including success. Explicit stops suppress both policies. |
+
+Wick keeps container state only for the lifetime of the VM. Neither policy
+restores containers after engine shutdown. Both preserve container ID, logs,
+writable root, live bind grants and port reservations across automatic retries.
+Setup errors such as an unknown image user end the launch. An unhealthy
+probe alone does not trigger a retry. Each new process starts with fresh
+health state.
+
+The [guest supervisor](DETACHED.md#running-container-lifecycle) follows
+[Moby v28.5.1 backoff](https://github.com/moby/moby/blob/v28.5.1/restartmanager/restartmanager.go).
+The first delay is 100 ms and doubles up to one minute. A run lasting at
+least 10 seconds resets the delay. Use `wick compose ps --status restarting`
+to see pending retries. Docker inspect exposes `HostConfig.RestartPolicy`,
+`RestartCount`, `State.Restarting` and the previous exit code during backoff.
+Exec and stats are unavailable during the wait. Stop, forced removal and
+VM shutdown cancel the pending retry.
+
+Manual restart of a running service resets the retry budget without
+incrementing the automatic restart count. Changing the policy causes
+replacement on the next `up`. One-off `run --rm` drops the policy. Automatic
+restart requires detached pool mode without a TTY, stdin or synchronized
+workspace. Dependency restart propagation (`depends_on.*.restart: true`)
+remains unsupported.
 
 ## Health checks
 

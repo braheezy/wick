@@ -299,6 +299,7 @@ const HostConfig = struct {
     PortBindings: ?publish.Ports,
     Mounts: []const mounts.Mount,
     ExtraHosts: []const Str,
+    policy: @import("../restart.zig"),
     AutoRemove: bool = false,
 
     pub fn jsonStringify(self: HostConfig, writer: *std.json.Stringify) !void {
@@ -306,6 +307,10 @@ const HostConfig = struct {
         try writer.objectField("NetworkMode");
         try writer.write(self.NetworkMode);
         if (!self.AutoRemove) {
+            if (self.policy.mode != .no) {
+                try writer.objectField("RestartPolicy");
+                try writer.write(self.policy.wire());
+            }
             try writer.objectField("PortBindings");
             try writer.write(self.PortBindings);
         }
@@ -469,6 +474,13 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     if (custom and !in.snapshot.named_networks) return error.NamedNetworkUnavailable;
     const user = if (service.get("user")) |v| v.string else "";
     if (user.len != 0 and !in.snapshot.image_users) return error.ImageUsersUnavailable;
+    const Policy = @import("../restart.zig");
+    const policy = if (service.get("restart")) |v| try Policy.parse(v.string) else Policy{};
+    if (policy.mode != .no) {
+        if (!in.snapshot.restart_policies) return error.RestartPolicyUnavailable;
+        for (volumes) |v| if (eq(u8, v.Type, "bind") and !in.snapshot.shared_project)
+            return error.RestartNeedsLiveProject;
+    }
     const config = Config{
         .Image = image,
         .Cmd = cmd,
@@ -476,6 +488,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Env = env,
         .WorkingDir = cwd,
         .HostConfig = .{
+            .policy = policy,
             .ExtraHosts = extra_hosts,
             .NetworkMode = if (private) @as(Str, "wick") else "none",
             .PortBindings = bindings,
@@ -728,6 +741,7 @@ test "reject invalid capabilities and untrusted IDs before any mutations" {
     };
     const cases = [_]struct { Str, anyerror }{
         .{ "scale: 2, ports: ['127.0.0.1:8080:80']", error.PublisherInUse },
+        .{ "restart: always", error.RestartPolicyUnavailable },
         .{ "user: '1234:5678'", error.ImageUsersUnavailable },
         .{ "scale: 2, volumes: ['/safe:/data:ro']", error.ProjectInUse },
         .{ "volumes: ['/safe:/data']", error.ReadOnlyProject },

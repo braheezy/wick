@@ -14,6 +14,7 @@ pub const Mount = struct {
 
 pub const HostConfig = struct {
     NetworkMode: []const u8,
+    RestartPolicy: ?@import("restart.zig").Wire = null,
     ExtraHosts: ?[]const []const u8 = null,
     Privileged: bool = false,
     CapAdd: ?[]const []const u8 = null,

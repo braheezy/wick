@@ -504,7 +504,7 @@ pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
                     @memcpy(self.transfer.packet[8..][0..frame.size], pages[0..frame.size]);
                 },
                 'X', 'O', 'E' => {},
-                'x', 'o', 'e', 'r', 's', 'l', 'h' => if (!self.detached) return error.BadGuestFrame,
+                'x', 'o', 'e', 'r', 's', 'l', 'h', 'P' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
             }
         },

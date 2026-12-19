@@ -453,6 +453,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
                 .running => .running,
                 .exited => .exited,
             },
+            .restarting = d.restarting,
             .owner = d.identity.get(),
             .digest = if (slot.imageBase().digest) |*digest| digest else null,
             .private = d.private,
@@ -474,6 +475,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .images = images[0..image_count],
         .volumes = self.volumes,
         .publish = self.nat != null,
+        .restart_policies = true,
         .image_users = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
@@ -784,6 +786,17 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             try Detached.init(request.path, value.Image)
         else
             .{};
+        const Policy = @import("restart.zig");
+        detached.policy = Policy.fromWire(host.RestartPolicy orelse .{}) catch
+            return respond(fd, "400 Bad Request", "{\"message\":\"invalid restart policy\"}");
+        if (detached.policy.mode != .no) {
+            if (self.pool == null or !image_run or host.AutoRemove or value.Tty or
+                value.OpenStdin or value.AttachStdin)
+                return respond(fd, "400 Bad Request", "{\"message\":\"restart requires a detached pool container without auto-remove\"}");
+            for (selected.slice()) |v| {
+                if (v.source != .volume and v.source != .live) return error.RestartNeedsLiveProject;
+            }
+        }
         detached.tty = value.Tty;
         detached.read_only_root = host.ReadonlyRootfs;
         detached.private_tmp = private_tmp;
@@ -863,6 +876,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 value.Image,
                 .{
                     .cmd = args,
+                    .policy = detached.policy,
                     .user = value.User,
                     .stored_user = &detached.user,
                     .extra_hosts = extra_hosts,
@@ -960,6 +974,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             (self.state == .created or (self.scheduled and self.state == .running)) and
             self.attached < 0)
         {
+            if (self.detached.policy.mode != .no)
+                return respond(fd, "409 Conflict", "{\"message\":\"restart requires detached mode\"}");
             if (self.primary().streams) {
                 // Darwin sys/socket.h (macOS 27.2 SDK). Absorb several
                 // transfers while the peer drains a previous packet.
@@ -1222,6 +1238,13 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                 if (self.detached.control_fd < 0 or self.detached.pending_control or data.len != 1 or
                     (data[0] != '+' and data[0] != '!')) return error.BadGuestFrame;
                 self.detached.completeControl(data[0] == '+');
+                output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                return 6;
+            },
+            'P' => {
+                if (self.pool == null) return error.BadGuestFrame;
+                try self.detached.policyFrame(self, data);
+                self.pool.?.events.publish(self);
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
@@ -1613,6 +1636,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.detached.attach.clear();
     self.detached.completeControl(false);
     self.detached.paused = false;
+    self.detached.restarting = false;
     self.detached.logs.finish();
     self.detached.stats.cancel();
     self.detached.endHealth(false);

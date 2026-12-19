@@ -475,6 +475,10 @@ fn mountRoot(io: Io, settings: launch.Settings, file: Io.File, offset: *u64) !vo
 // PID 1 waits before using the descriptor or destroying the mapping.
 pub fn retainRoot(target: i32, saved: *LaunchRecord) !i32 {
     if (!saved.prepared) return error.NotReady;
+    return cloneRoot(target, saved);
+}
+
+pub fn cloneRoot(target: i32, saved: *LaunchRecord) !i32 {
     const flags = linux.CLONE.FILES | @as(u32, @backingInt(linux.SIG.CHLD));
     const pid = linux.syscall5(.clone, flags, 0, 0, 0, 0);
     if (pid > std.math.maxInt(i32)) return error.CloneFailed;
@@ -508,6 +512,7 @@ fn restoreRoot(fd: i32, read_only: bool) !void {
 // copies its bounded record before execve closes the readiness channel.
 // Only the supervisor and trusted fork children retain the mapping.
 pub const LaunchRecord = struct {
+    policy: @import("restart.zig"),
     ids: identity.Ids,
     bindings: @import("publish.zig").Set,
     vip_port: u16,
@@ -644,6 +649,15 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     if (group) |fd| try @import("cgroup.zig").join(fd);
     if (saved) |slot| {
         slot.merged = slot.root_fd < 0 and settings.base != null and settings.base.?.overlay;
+        slot.policy = settings.policy;
+        if (settings.policy.mode != .no) {
+            // Wick pool setup v1. Wait until PID 1 pins the writable root.
+            // Even an immediate exit after exec must leave a restartable tree.
+            const fd = setup orelse return error.RestartNeedsPool;
+            var reply: [1]u8 = undefined;
+            if (linux.sendto(fd, "!", 1, linux.MSG.NOSIGNAL, null, 0) != 1 or
+                linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.RestartRoot;
+        }
     }
     return execute(a, settings, ids, saved);
 }

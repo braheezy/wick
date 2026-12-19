@@ -84,7 +84,7 @@ pub const Options = struct {
             self.format = .json;
         } else if (eq(arg, "--status") or std.mem.startsWith(u8, arg, "--status=")) {
             const value = if (eq(arg, "--status")) try next(args, i) else arg[9..];
-            if (!eq(value, "running") and !eq(value, "created") and !eq(value, "exited")) return error.Usage;
+            if (!eq(value, "running") and !eq(value, "created") and !eq(value, "restarting") and !eq(value, "exited")) return error.Usage;
             self.status = value;
         } else return error.Usage;
     }
@@ -121,6 +121,7 @@ pub const Options = struct {
         _ = service.orderedRemove("ports");
         _ = service.orderedRemove("deploy");
         _ = service.orderedRemove("healthcheck");
+        _ = service.orderedRemove("restart");
         try service.put(arena, "scale", .{ .integer = 1 });
         if (self.directory.len != 0) try service.put(arena, "working_dir", .{ .string = self.directory });
         if (self.argv.len != 0) {
@@ -153,8 +154,9 @@ pub const Options = struct {
                 try matches.append(arena, record);
                 continue;
             }
+            const state = if (record.restarting) "restarting" else @tagName(record.state);
             if (self.status) |status| {
-                if (!eq(status, @tagName(record.state))) continue;
+                if (!eq(status, state)) continue;
             } else if (!self.all and record.state != .running) continue;
             switch (self.format) {
                 .quiet => try out.print("{s}\n", .{record.id}),
@@ -165,11 +167,11 @@ pub const Options = struct {
                     try out.print("{s}\n", .{owner.service});
                 },
                 .json => {
-                    try std.json.Stringify.value(.{ .ID = record.id, .Name = record.name, .Project = name, .Service = owner.service, .State = @tagName(record.state) }, .{}, out);
+                    try std.json.Stringify.value(.{ .ID = record.id, .Name = record.name, .Project = name, .Service = owner.service, .State = state }, .{}, out);
                     try out.writeByte('\n');
                 },
                 .table => {
-                    try out.print("{s}\t{s}\t{s}\t", .{ record.name, owner.service, @tagName(record.state) });
+                    try out.print("{s}\t{s}\t{s}\t", .{ record.name, owner.service, state });
                     if (record.state == .running) for (record.bindings, 0..) |b, i| {
                         if (i != 0) try out.writeAll(", ");
                         try out.print("127.0.0.1:{d}->{d}/tcp", .{ b.host, b.guest });
@@ -179,7 +181,7 @@ pub const Options = struct {
             }
         }
         if (op == .exec) {
-            if (matches.items.len != 1 or matches.items[0].state != .running) return error.ServiceNotRunning;
+            if (matches.items.len != 1 or matches.items[0].state != .running or matches.items[0].restarting) return error.ServiceNotRunning;
             return stream.exec(arena, path, response, matches.items[0].id, self);
         }
         if (op == .logs) try stream.logs(arena, path, response, matches.items, self);

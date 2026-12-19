@@ -88,6 +88,7 @@ pub const Container = struct {
     id: Str,
     name: Str,
     state: enum { created, running, exited },
+    restarting: bool = false,
     owner: ?Owner,
     digest: ?Str,
     private: bool,
@@ -98,6 +99,7 @@ pub const Container = struct {
 };
 
 pub const Snapshot = struct {
+    restart_policies: bool = false,
     image_users: bool = false,
     shared_project: bool = false,
     named_networks: bool = false,
