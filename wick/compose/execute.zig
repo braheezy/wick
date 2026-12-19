@@ -87,6 +87,7 @@ pub fn run(
             snapshot = try engine.read(arena, query.buffered());
             steps = try plan.reconcile(arena, project, snapshot, options.command, options.force);
             for (services.values(), snapshot.images) |service, image| {
+                if (@import("replicas.zig").count(service.object) == 0) continue;
                 if ((service.object.contains("build") or model.neverPull(service.object)) and
                     image.digest == null)
                 {
@@ -107,7 +108,11 @@ pub fn run(
         kept += 1;
     }
     steps = steps[0..kept];
-    for (steps) |step| try out.print("{s} {s}\n", .{ @tagName(step.action), step.service });
+    for (steps) |step| {
+        try out.print("{s} {s}", .{ @tagName(step.action), step.service });
+        if (step.number != 1) try out.print("[{d}]", .{step.number});
+        try out.writeByte('\n');
+    }
     if (!options.dry) {
         const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
         // Resolve every selected create before pulling, stopping or removing
@@ -152,7 +157,7 @@ const Engine = struct {
         const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, data, .{
             .allocate = .alloc_always,
         });
-        try plan.validate(snapshot);
+        if (std.mem.eql(u8, route, wire.route)) try plan.validate(arena, snapshot);
         if (std.mem.startsWith(u8, route, wire.images_query)) {
             var names = std.mem.splitScalar(u8, route[wire.images_query.len..], ',');
             for (snapshot.images) |image| {
@@ -267,8 +272,8 @@ const Launch = struct {
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a created, running or exited container, so still attempt removal after stop.
 fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
-    const Entry = struct { id: [64]u8, service: Str, rollback_grace_s: ?u8 };
-    var started: [model.services_max]Entry = undefined;
+    const Entry = struct { id: [64]u8, service: Str, number: u16, rollback_grace_s: ?u8 };
+    var started: [wire.slots]Entry = undefined;
     var count: usize = 0;
     errdefer {
         while (count != 0) {
@@ -291,19 +296,28 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
             switch (step.action) {
                 .pull => try engine.pull(step.request.?.image),
                 .keep => {
-                    started[count] = .{ .id = step.id.?[0..64].*, .service = step.service, .rollback_grace_s = null };
+                    std.debug.assert(count < started.len);
+                    started[count] = .{
+                        .id = step.id.?[0..64].*,
+                        .service = step.service,
+                        .number = step.number,
+                        .rollback_grace_s = null,
+                    };
                     count += 1;
                 },
                 .wait, .healthy => {
+                    var matched = false;
                     for (started[0..count]) |*entry| {
                         if (!std.mem.eql(u8, step.service, entry.service)) continue;
+                        errdefer std.debug.print("replica {d}: ", .{entry.number});
                         if (step.action == .healthy) {
                             try engine.healthy(&entry.id);
                         } else {
                             try engine.wait(&entry.id, step.service);
                         }
-                        break;
-                    } else unreachable;
+                        matched = true;
+                    }
+                    std.debug.assert(matched);
                 },
                 .stop, .restart, .remove => try engine.mutate(step.action, step.id.?, step.grace_s),
                 .create, .start => unreachable,
@@ -328,14 +342,20 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
             if (job.thread) |thread| thread.join();
             if (job.id) |id| {
                 std.debug.assert(count < started.len);
-                started[count] = .{ .id = id, .service = job.request.owner.service, .rollback_grace_s = steps[index + i * 2].grace_s };
+                started[count] = .{
+                    .id = id,
+                    .service = job.request.owner.service,
+                    .number = job.request.owner.number,
+                    .rollback_grace_s = steps[index + i * 2].grace_s,
+                };
                 count += 1;
             }
         }
         for (jobs) |*job| {
             if (job.failure) |err| {
                 const action: Str = if (job.id == null) "create" else "start";
-                std.debug.print("{s} {s} failed\n", .{ action, job.request.owner.service });
+                const owner = job.request.owner;
+                std.debug.print("{s} {s}[{d}] failed\n", .{ action, owner.service, owner.number });
                 return err;
             }
         }

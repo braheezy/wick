@@ -65,6 +65,64 @@ services:
 Both argv forms preserve `$$` for config and send a single dollar to the
 container. The shell in the example expands the variable inside the guest.
 
+## Replicas and DNS
+
+Use service `scale` or `deploy.replicas` to set the desired count. If both
+appear they must agree. The default is one. Wick supports replicated mode
+and uses [private DNS round robin](NETWORK.md#private-pair-network) for
+networked replicas. Explicit `endpoint_mode: vip` and global mode are rejected.
+
+```yaml
+name: demo
+services:
+  api:
+    image: alpine
+    command: sleep 300
+    deploy:
+      mode: replicated
+      replicas: 3
+      endpoint_mode: dnsrr
+```
+
+```sh
+wick compose up -d
+wick compose plan --scale api=5
+wick compose up -d --scale api=5
+wick compose up -d --scale api=0
+```
+
+Repeat `--scale SERVICE=N` for distinct services. Overrides last one invocation.
+The next plain `up -d` restores the file's counts. Zero removes all instances
+and skips startup for that service. An enabled service requiring a zero-count
+dependency fails preflight. The total must fit the configured pool including
+unmanaged containers and services omitted from the file. Shared host ports
+and exclusive bind exports are rejected for replicated services.
+
+The planner indexes existing containers by project, service and positive
+number. Scaling preserves healthy or unhealthy running containers with the
+same image digest and settings. It fills holes without renumbering survivors
+and removes surplus numbers highest first. Plan output uses the service name
+for the first instance and `api[2]` for the second. Dependency barriers cover
+every desired replica. A failure rolls back newly created IDs. Stop, restart
+and down visit existing numbers even after the file's count changes.
+
+Service DNS rotates live addresses with zero TTL. Health gates startup only.
+An unhealthy running replica can still receive traffic. There is no shared
+listener, virtual IP, automatic rescheduling or continuous reconciliation.
+
+Run the five-slot hardware regression with the pinned kernel and Docker Hub
+access. It checks ID retention, a deleted middle instance, an unhealthy
+non-primary replica, rollback, shared image preparation and live DNS rotation.
+
+```sh
+work=$(mktemp -d)
+mkdir "$work/stage"
+zig build wick-client -Doptimize=ReleaseSafe
+zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true \
+  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  zig-out/kernel-stream/Image --compose-replicas zig-out/bin/wick
+```
+
 ## Job dependencies and shutdown
 
 Short dependencies and `service_started` wait for the Engine start response.
@@ -138,7 +196,7 @@ the retry threshold to three. Durations have millisecond resolution and
 a 24-hour ceiling. Checks are limited to 32 command arguments and 2048
 bytes including the test type and string terminators.
 
-The client waits once per prerequisite ID using Wick's pool extension
+The client waits once per prerequisite replica ID using Wick's pool extension
 `POST /containers/{id}/wick-health`. The worker holds one subscriber per
 container while starting. Healthy returns 204. Missing checks, failure after
 retries, exit or a second subscriber return 409. The receive timeout is
@@ -538,8 +596,9 @@ Short dependencies imply startup order only.
 1. `GET /wick/compose/v1` returns the pool's capacity, inventory and capabilities.
    Add `?images=ref,ref` to request local manifest digests. Validated [Docker Hub references](IMAGES.md)
    include namespaces and SHA-256 selectors. Slot metadata owns its strings.
-   Container names follow `project-service-1`. List and inspect expose project,
-   service and Wick's own configuration hash as Compose labels.
+   Container names follow `project-service-number`. List and inspect expose
+   project, service, container number and Wick's configuration hash as
+   Compose labels.
 2. The pure planner checks the whole project against the snapshot. It hashes
    effective create settings with sorted environment entries. A running service
    with equal settings and local digest is retained. Missing pulls are deduplicated

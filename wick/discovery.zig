@@ -17,9 +17,15 @@ pub fn valid(name: Str) bool {
     return !std.ascii.eqlIgnoreCase(name, "localhost");
 }
 
+// The first matching slot owns the cursor for its group. No names or
+// addresses survive a lookup, so slot reuse can only affect ordering.
+pub const Rotation = struct {
+    next: [addresses.len]u16 = @splat(0),
+};
+
 // RFC 1035 §§4.1–4.2. One uncompressed IN question over UDP. Strip
 // additional records (including EDNS). Never forward or cache a lookup.
-pub fn answer(packet: *[512]u8, size: usize, names: []const Str) ?Str {
+pub fn answer(rotation: *Rotation, packet: *[512]u8, size: usize, names: []const Str) ?Str {
     if (size < 19 or size > packet.len) return null;
     if (packet[2] & 0xfe != 0 or packet[3] & ~@as(u8, 0x30) != 0) return null;
     if (!std.mem.eql(u8, packet[4..10], &.{ 0, 1, 0, 0, 0, 0 })) return null;
@@ -32,36 +38,78 @@ pub fn answer(packet: *[512]u8, size: usize, names: []const Str) ?Str {
     packet[3] = 0;
     @memset(packet[10..12], 0);
     if (names.len > addresses.len) return null;
-    for (names, addresses[0..names.len]) |name, ip| {
+    var matches: [addresses.len]u16 = undefined;
+    var count: usize = 0;
+    for (names, 0..) |name, i| {
         if (!std.ascii.eqlIgnoreCase(name, packet[13..][0..n])) continue;
         if (kind != 1) return packet[0..end];
-        packet[7] = 1;
-        @memcpy(packet[end..][0..12], &[_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4 });
-        @memcpy(packet[end + 12 ..][0..4], &ip);
-        return packet[0 .. end + 16];
+        matches[count] = @intCast(i);
+        count += 1;
     }
-    packet[3] = 3;
-    return packet[0..end];
+    if (count == 0) {
+        packet[3] = 3;
+        return packet[0..end];
+    }
+    const cursor = &rotation.next[matches[0]];
+    const first = cursor.* % count;
+    cursor.* = @intCast((first + 1) % count);
+    // Return a rotating subset when the full set exceeds one UDP packet.
+    // Each compressed A record is exactly 16 bytes and has zero TTL.
+    const records = @min(count, (packet.len - end) / 16);
+    packet[7] = @intCast(records);
+    for (0..records) |i| {
+        const at = end + i * 16;
+        const slot = matches[(first + i) % count];
+        @memcpy(packet[at..][0..12], &[_]u8{ 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4 });
+        @memcpy(packet[at + 12 ..][0..4], &addresses[slot]);
+    }
+    return packet[0 .. end + records * 16];
 }
 
 test "guest DNS bounds questions and retires records on slot reuse" {
     const t = std.testing;
+    var rotation = Rotation{};
     const query = "\x77\x12\x01\x00\x00\x01" ++ "\x00\x00\x00\x00\x00\x00" ++ "\x03Api\x00\x00\x01\x00\x01";
     var buf: [512]u8 = undefined;
     @memcpy(buf[0..query.len], query);
     const names = &[_]Str{ "db", "api" };
-    for (0..query.len) |size| try t.expect(answer(&buf, size, names) == null);
-    const result = answer(&buf, query.len, names).?;
+    for (0..query.len) |size| try t.expect(answer(&rotation, &buf, size, names) == null);
+    const result = answer(&rotation, &buf, query.len, names).?;
     try t.expectEqualSlices(u8, &addresses[1], result[query.len + 12 ..]);
-    try t.expect(answer(&buf, result.len, names) == null);
+    try t.expect(answer(&rotation, &buf, result.len, names) == null);
     @memcpy(buf[0..query.len], query);
     buf[query.len - 3] = 28;
-    try t.expectEqual(query.len, answer(&buf, query.len, names).?.len);
+    try t.expectEqual(query.len, answer(&rotation, &buf, query.len, names).?.len);
     try t.expect(buf[3] == 0 and buf[7] == 0);
     @memcpy(buf[0..query.len], query);
-    try t.expect(answer(&buf, query.len, &.{ "db", "new" }).?[3] == 3);
+    try t.expect(answer(&rotation, &buf, query.len, &.{ "db", "new" }).?[3] == 3);
     @memcpy(buf[0..query.len], query);
     buf[12] = 0xc0;
-    try t.expect(answer(&buf, query.len, names) == null);
+    try t.expect(answer(&rotation, &buf, query.len, names) == null);
     for ([_]Str{ "", "-a", "a-", "localhost", "a.b", &@as([64]u8, @splat('x')) }) |name| try t.expect(!valid(name));
+}
+
+test "DNS rotates each service independently and bounds large groups" {
+    const t = std.testing;
+    const query = "\x77\x12\x01\x00\x00\x01" ++ "\x00\x00\x00\x00\x00\x00" ++
+        "\x03Api\x00\x00\x01\x00\x01";
+    var buf: [512]u8 = undefined;
+    var rotation = Rotation{};
+    const names = [_]Str{ "dbx", "api", "dbx", "API", "", "api" };
+    for ([_]usize{ 1, 3, 5, 1 }) |slot| {
+        @memcpy(buf[0..query.len], query);
+        const reply = answer(&rotation, &buf, query.len, &names).?;
+        try t.expectEqual(3, reply[7]);
+        try t.expectEqualSlices(u8, &addresses[slot], reply[query.len + 12 ..][0..4]);
+        @memcpy(buf[0..query.len], query);
+        @memcpy(buf[13..16], "dbx");
+        try t.expectEqual(2, answer(&rotation, &buf, query.len, &names).?[7]);
+    }
+    const full: [addresses.len]Str = @splat("api");
+    for (0..full.len) |slot| {
+        @memcpy(buf[0..query.len], query);
+        const reply = answer(&rotation, &buf, query.len, &full).?;
+        try t.expectEqual(30, reply[7]);
+        try t.expectEqualSlices(u8, &addresses[slot], reply[query.len + 12 ..][0..4]);
+    }
 }

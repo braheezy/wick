@@ -146,10 +146,12 @@ fn normalizeService(
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
-            .environment, .env_file => {},
+            .environment, .env_file, .deploy, .scale => {},
             else => return error.UnsupportedServiceField,
         }
     }
+    diagnostic.field = if (service.contains("deploy")) "deploy" else "scale";
+    try @import("replicas.zig").normalize(arena, service);
     diagnostic.field = null;
     if (!service.contains("image") and !service.contains("build")) return error.MissingImage;
     if (!service.contains("command")) try service.put(arena, "command", .null);
@@ -300,7 +302,11 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: {a: {image: x, healthcheck: {timeout: 25h}}}", error.InvalidHealthDuration },
         .{ "services: {a: {image: x, healthcheck: {interval: 0s}}}", error.InvalidHealthDuration },
         .{ "services: {a: {image: x, healthcheck: {retries: -1}}}", error.InvalidHealthNumber },
-        .{ "services: {a: {image: x, deploy: {replicas: 2}}}", error.UnsupportedServiceField },
+        .{ "services: {a: {image: x, deploy: {mode: global}}}", error.UnsupportedDeployMode },
+        .{ "services: {a: {image: x, deploy: {replicas: 1001}}}", error.InvalidReplicaCount },
+        .{ "services: {a: {image: x, scale: -1}}", error.InvalidReplicaCount },
+        .{ "services: {a: {image: x, scale: 1, deploy: {replicas: 2}}}", error.ConflictingReplicaCount },
+        .{ "services: {a: {image: x, deploy: {endpoint_mode: vip}}}", error.UnsupportedEndpointMode },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_unknown}}}}", error.UnsupportedDependencyCondition },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, restart: true}}}}", error.UnsupportedDependencyRestart },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, required: false}}}}", error.UnsupportedDependencyRequired },

@@ -18,6 +18,7 @@ pub const Image = struct { name: Str, digest: ?Str };
 pub const Owner = struct {
     project: Str,
     service: Str,
+    number: u16 = 1,
     hash: Str,
 
     pub fn name(self: Owner, buffer: *[64]u8) !Str {
@@ -32,11 +33,16 @@ pub const Owner = struct {
         if (!@import("../discovery.zig").valid(self.service)) return error.InvalidService;
         if (self.hash.len != 64) return error.InvalidHash;
         for (self.hash) |ch| if (!std.ascii.isHex(ch)) return error.InvalidHash;
-        return std.fmt.bufPrint(buffer, "{s}-{s}-1", .{ self.project, self.service });
+        if (self.number == 0 or self.number > slots) return error.InvalidReplicaNumber;
+        return std.fmt.bufPrint(buffer, "{s}-{s}-{d}", .{ self.project, self.service, self.number });
     }
 
     pub fn jsonStringifyLabels(self: Owner, writer: *std.json.Stringify) !void {
+        // Docker Compose 5.8.1 com.docker.compose.container-number label.
+        var digits: [5]u8 = undefined;
+        const number = std.fmt.bufPrint(&digits, "{d}", .{self.number}) catch unreachable;
         try writer.write(.{
+            .@"com.docker.compose.container-number" = number,
             .@"com.docker.compose.project" = self.project,
             .@"com.docker.compose.service" = self.service,
             .@"com.docker.compose.config-hash" = self.hash,
@@ -69,6 +75,7 @@ pub const Snapshot = struct {
 
 // Stored inline because a detached slot outlives its decoded create request.
 pub const Identity = struct {
+    number: u16 = 1,
     project_len: u8 = 0,
     service_len: u8 = 0,
     bytes: [64]u8 = undefined,
@@ -78,6 +85,7 @@ pub const Identity = struct {
         var id: Identity = .{};
         const expected = try owner.name(&id.bytes);
         if (!std.mem.eql(u8, expected, name)) return error.InvalidComposeName;
+        id.number = owner.number;
         id.project_len = @intCast(owner.project.len);
         id.service_len = @intCast(owner.service.len);
         @memcpy(&id.hash, owner.hash);
@@ -87,6 +95,7 @@ pub const Identity = struct {
     pub fn get(self: *const Identity) ?Owner {
         if (self.project_len == 0) return null;
         return .{
+            .number = self.number,
             .project = self.bytes[0..self.project_len],
             .service = self.bytes[self.project_len + 1 ..][0..self.service_len],
             .hash = &self.hash,

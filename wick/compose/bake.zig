@@ -86,6 +86,7 @@ pub const Selection = struct {
         if (services.count() != images.len) return error.MissingImageStatus;
         var result = Selection{};
         for (services.values(), images, 0..) |service, image, i| {
+            if (@import("replicas.zig").count(service.object) == 0) continue;
             const policy = if (service.object.get("pull_policy")) |p| p.string else "missing";
             const missing = image.digest == null;
             const allowed = !model.neverPull(service.object);

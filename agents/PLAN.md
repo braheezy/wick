@@ -35,11 +35,12 @@ covers startup and completion dependencies, graceful stop and in-place restart.
 [Environment files and interpolation](COMPOSE.md#environment-files-and-interpolation)
 now cover project inputs, service variables and build arguments.
 [Health checks](COMPOSE.md#health-checks) cover image and service probes,
-`service_healthy` dependencies, inspect and live health events. Next work
-on replica identity and DNS. Verify config against Docker Compose and
+`service_healthy` dependencies, inspect and live health events.
+[Replica identity and DNS](COMPOSE.md#replicas-and-dns) now support scaling.
+Next work on readiness-aware service load balancing. Verify config against Docker Compose and
 execution on a disposable pool for each slice.
 
-## Future single-node Compose deployments
+## Single-node Compose deployments
 
 Use the pinned [Compose Deploy Specification](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/deploy.md)
 and service settings. Keep scheduling and networking policy in Wick.
@@ -49,8 +50,8 @@ Placement, global services, cluster scheduling and host failover stay out of sco
 
 | Order | Milestone | Acceptance criteria |
 | --- | --- | --- |
-| 1 | Replica identity and DNS | Reconcile `deploy.mode: replicated` and `replicas` by project, service and number. Keep unchanged IDs across scale changes, share prepared image bases and rotate live addresses for `endpoint_mode: dnsrr`. Reject conflicts before mutation. |
-| 2 | Health and graceful stop | [Implemented for single instances](COMPOSE.md#health-checks). Verify independent readiness, health events and shutdown during probes for each replica before routing traffic. |
+| 1 | Replica identity and DNS | [Implemented](COMPOSE.md#replicas-and-dns). Verified stable IDs, gap repair, one prepared base, failure rollback and rotating DNS. A separate two-vCPU, 8 GiB VM ran 130 Alpine sleepers with networking disabled and scaled down to two. |
+| 2 | Health and graceful stop | [Implemented](COMPOSE.md#health-checks). Verified startup blocks on a failed third replica. Exercise transitions and shutdown during traffic before enabling readiness-based routing. |
 | 3 | Service load balancer | Give the service a stable host TCP listener and internal `endpoint_mode: vip` address independent of container slots. Route new connections among ready replicas, retain established flows while draining, and bound sockets, buffering and drain time. Test backend loss, port conflicts, backpressure and long connections. Leave TLS and HTTP routing to proxies such as Traefik. |
 | 4 | Supervision and capacity | An engine-owned controller tracks desired count and revision across CLI disconnects, serializes competing mutations and reconciles interrupted work. Honor `restart_policy` condition, delay, attempt limit and window plus `resources` reservations and limits. Prevent restart storms. Preflight spare slots, CPU, memory, ports and exclusive mounts before disruption. |
 | 5 | Rolling replacement | Support `update_config` order, parallelism, delay, monitor, failure threshold and pause, continue or rollback. Prepare each image once. For start-first, launch a temporary extra generation, wait for readiness, admit traffic, drain old flows, then stop. Test one and three replicas under continuous traffic. Reject insufficient overlap capacity without stopping the old version. Test stop-first separately. |

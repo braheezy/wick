@@ -3,6 +3,7 @@
 // Everything in a plan borrows the command arena until apply returns.
 const std = @import("std");
 const wire = @import("wire.zig");
+const replicas = @import("replicas.zig");
 const model = @import("model.zig");
 const mounts = @import("../mount.zig");
 const Str = []const u8;
@@ -16,6 +17,7 @@ pub const Action = enum { pull, keep, wait, healthy, restart, stop, remove, crea
 pub const Step = struct {
     action: Action,
     service: Str,
+    number: u16 = 1,
     id: ?Str = null,
     request: ?Request = null,
     grace_s: u8 = @import("lifecycle.zig").default_s,
@@ -32,41 +34,120 @@ pub const Request = struct {
     sensitive_body: ?[]u8 = null,
 };
 
+const Names = std.StringHashMapUnmanaged(void);
+
 const Budget = struct {
     count: usize = 0,
     foreign_network: bool = false,
     published: bool = false,
     bound: bool = false,
+    reserved: Names = .{},
+    aliases: Names = .{},
 };
 
-fn find(snapshot: wire.Snapshot, project: Str, service: Str) !?wire.Container {
-    var result: ?wire.Container = null;
-    for (snapshot.containers) |container| {
-        const owner = container.owner orelse continue;
-        if (eq(u8, owner.project, project) and eq(u8, owner.service, service)) {
-            if (result != null) return error.AmbiguousService;
-            result = container;
+// Build a list per service once. Each service consumes its list into a
+// reusable, number-indexed table. Holes stay vacant until explicitly filled.
+const Inventory = struct {
+    heads: [model.services_max]?u16 = @splat(null),
+    next: [wire.slots]?u16 = undefined,
+    by_number: [wire.slots]?*const wire.Container = @splat(null),
+    highest: usize = 0,
+
+    fn index(
+        self: *Inventory,
+        arena: Allocator,
+        snapshot: wire.Snapshot,
+        project: Str,
+        services: Map,
+    ) !Budget {
+        var budget = Budget{};
+        for (snapshot.containers, 0..) |container, i| {
+            const own = if (container.owner) |o| eq(u8, o.project, project) else false;
+            if (own) {
+                const key = container.owner.?.service;
+                if (services.getIndex(key)) |idx| {
+                    self.next[i] = self.heads[idx];
+                    self.heads[idx] = @intCast(i);
+                    continue;
+                }
+            }
+            if (own and container.private) {
+                const alias = try std.ascii.allocLowerString(arena, container.owner.?.service);
+                try budget.aliases.put(arena, alias, {});
+            }
+            if (container.name.len != 0) {
+                const name = try std.ascii.allocLowerString(arena, container.name);
+                try budget.reserved.put(arena, name, {});
+            }
+            budget.count += 1;
+            if (!own and container.private) budget.foreign_network = true;
+            if (container.published) budget.published = true;
+            if (container.bound) budget.bound = true;
+        }
+        return budget;
+    }
+
+    fn select(self: *Inventory, snapshot: wire.Snapshot, idx: usize) !void {
+        @memset(self.by_number[0..self.highest], null);
+        self.highest = 0;
+        var slot = self.heads[idx];
+        // Links point strictly back to earlier snapshot entries.
+        while (slot) |i| : (slot = self.next[i]) {
+            std.debug.assert(self.next[i] == null or self.next[i].? < i);
+            const old = &snapshot.containers[i];
+            const number = old.owner.?.number;
+            if (self.by_number[number - 1] != null) return error.AmbiguousService;
+            self.by_number[number - 1] = old;
+            self.highest = @max(self.highest, number);
         }
     }
-    return result;
-}
+};
 
-pub fn validate(snapshot: wire.Snapshot) !void {
+pub fn validate(arena: Allocator, snapshot: wire.Snapshot) !void {
     if (snapshot.capacity == 0 or snapshot.capacity > wire.slots) return error.InvalidCapacity;
-    if (snapshot.containers.len > snapshot.capacity or snapshot.images.len > wire.slots) {
+    if (snapshot.containers.len > snapshot.capacity or snapshot.images.len > wire.slots)
         return error.InvalidSnapshot;
-    }
-    for (snapshot.containers, 0..) |container, i| {
+    var ids = Names.empty;
+    defer ids.deinit(arena);
+    try ids.ensureTotalCapacity(arena, @intCast(snapshot.containers.len));
+    for (snapshot.containers) |container| {
         if (container.id.len != 64) return error.InvalidId;
         for (container.id) |byte| if (!std.ascii.isHex(byte)) return error.InvalidId;
         if (container.owner) |owner| {
             _ = try wire.Identity.init(owner, container.name);
         }
-        for (snapshot.containers[0..i]) |other| {
-            if (eq(u8, container.id, other.id)) return error.DuplicateId;
-        }
+        if (ids.getOrPutAssumeCapacity(container.id).found_existing) return error.DuplicateId;
     }
 }
+
+const Barriers = struct {
+    checked: [model.services_max]bool = @splat(false),
+    waited: [model.services_max]bool = @splat(false),
+
+    fn append(
+        self: *Barriers,
+        arena: Allocator,
+        startup: *std.ArrayList(Step),
+        services: Map,
+        service: Map,
+    ) !void {
+        const deps = service.get("depends_on") orelse return;
+        for (deps.object.keys(), deps.object.values()) |dep, options| {
+            const idx = services.getIndex(dep).?;
+            if (replicas.count(services.values()[idx].object) == 0)
+                return error.DependencyScaledToZero;
+            const condition = options.object.get("condition").?.string;
+            if (eq(u8, condition, "service_healthy") and !self.checked[idx]) {
+                try startup.append(arena, .{ .action = .healthy, .service = dep });
+                self.checked[idx] = true;
+            }
+            if (eq(u8, condition, "service_completed_successfully") and !self.waited[idx]) {
+                try startup.append(arena, .{ .action = .wait, .service = dep });
+                self.waited[idx] = true;
+            }
+        }
+    }
+};
 
 pub fn build(
     arena: Allocator,
@@ -78,79 +159,48 @@ pub fn build(
 }
 
 pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, force: bool) ![]Step {
-    try validate(snapshot);
+    try validate(arena, snapshot);
     const name = project.get("name").?.string;
     const services = project.get("services").?.object;
     const indices = try model.order(services);
     const order = indices[0..services.count()];
-    var budget = Budget{};
-    for (snapshot.containers) |container| {
-        const own = if (container.owner) |o| eq(u8, o.project, name) else false;
-        if (own and services.contains(container.owner.?.service)) continue;
-        budget.count += 1;
-        if (!own and container.private) budget.foreign_network = true;
-        if (container.published) budget.published = true;
-        if (container.bound) budget.bound = true;
-    }
+    var inventory = Inventory{};
+    var budget = try inventory.index(arena, snapshot, name, services);
     const starting = command == .up or command == .plan;
-    if (starting and services.count() + budget.count > snapshot.capacity) {
-        return error.InsufficientServiceSlots;
+    if (starting) {
+        var needed = budget.count;
+        for (services.values()) |service| {
+            needed += replicas.count(service.object);
+            if (needed > snapshot.capacity) return error.InsufficientServiceSlots;
+        }
     }
 
     var steps: std.ArrayList(Step) = .empty;
     var teardown: std.ArrayList(Step) = .empty;
     var startup: std.ArrayList(Step) = .empty;
-    var checked: [model.services_max]bool = @splat(false);
-    var waited: [model.services_max]bool = @splat(false);
-    for (order, 0..) |index, pos| {
+    var barriers = Barriers{};
+    for (order) |index| {
         const key = services.keys()[index];
-        const current = try find(snapshot, name, key);
+        try inventory.select(snapshot, index);
         const service = services.values()[index].object;
         const lifecycle = @import("lifecycle.zig");
         const grace_s = if (service.get("stop_grace_period")) |v|
             try lifecycle.seconds(v.string[0 .. v.string.len - 1])
         else
             lifecycle.default_s;
-        if (command == .stop or command == .restart) {
-            const old = current orelse continue;
-            if (old.state != .running) continue;
-            const list = if (command == .stop) &teardown else &startup;
-            try list.append(arena, .{
-                .service = key,
-                .id = old.id,
-                .grace_s = grace_s,
-                .action = if (command == .stop) .stop else .restart,
-            });
-            continue;
-        }
-        if (starting) {
-            if (service.get("depends_on")) |deps| {
-                for (deps.object.keys(), deps.object.values()) |dep, options| {
-                    const dep_index = services.getIndex(dep).?;
-                    const condition = options.object.get("condition").?.string;
-                    if (eq(u8, condition, "service_healthy")) {
-                        if (!checked[dep_index]) {
-                            try startup.append(arena, .{ .action = .healthy, .service = dep });
-                        }
-                        checked[dep_index] = true;
-                        continue;
-                    }
-                    if (waited[dep_index] or !eq(u8, condition, "service_completed_successfully")) continue;
-                    try startup.append(arena, .{ .action = .wait, .service = dep });
-                    waited[dep_index] = true;
-                }
-            }
-            const request = try prepare(arena, .{
+        const desired = if (starting) replicas.count(service) else 0;
+        if (desired > 0) {
+            try barriers.append(arena, &startup, services, service);
+            const template = try prepare(arena, .{
                 .project = project,
                 .key = key,
                 .service = services.values()[index].object,
                 .snapshot = snapshot,
             }, &budget);
-            for (order[0..pos]) |previous| {
-                if (std.ascii.eqlIgnoreCase(key, services.keys()[previous])) {
-                    return error.DuplicateDNSName;
-                }
-            }
+            const alias = try std.ascii.allocLowerString(arena, key);
+            const slot = try budget.aliases.getOrPut(arena, alias);
+            if (slot.found_existing) return error.DuplicateDNSName;
+            const request = template.request;
             const local = for (snapshot.images) |image| {
                 if (eq(u8, image.name, request.image)) break image.digest;
             } else return error.MissingImageStatus;
@@ -165,24 +215,32 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                     });
                 }
             }
-            if (current) |old| {
-                const same = local != null and old.digest != null and
-                    eq(u8, local.?, old.digest.?);
-                const unchanged = eq(u8, old.owner.?.hash, request.owner.hash);
-                if (!force and same and old.state == .running and unchanged) {
-                    try startup.append(arena, .{ .service = key, .action = .keep, .id = old.id });
-                    continue;
-                }
-            }
-            try startup.append(arena, .{ .service = key, .action = .create, .request = request, .grace_s = grace_s });
-            try startup.append(arena, .{ .service = key, .action = .start });
+            try template.expand(arena, &startup, &inventory, budget.reserved, .{
+                .desired = desired,
+                .digest = local,
+                .force = force,
+                .grace_s = grace_s,
+            });
         }
-        if (current) |old| {
-            // Reverse the entire list below, including each stop/remove pair.
-            try teardown.append(arena, .{ .service = key, .action = .remove, .id = old.id });
-            if (old.state == .running) {
-                try teardown.append(arena, .{ .service = key, .action = .stop, .id = old.id, .grace_s = grace_s });
+        // Unclaimed records are replacements or surplus replicas. Explicit
+        // lifecycle commands visit all existing numbers regardless of scale.
+        for (inventory.by_number[0..inventory.highest]) |item| {
+            const old = item orelse continue;
+            var step = Step{
+                .service = key,
+                .number = old.owner.?.number,
+                .id = old.id,
+                .grace_s = grace_s,
+                .action = .remove,
+            };
+            if (command == .restart) {
+                step.action = .restart;
+                if (old.state == .running) try startup.append(arena, step);
+                continue;
             }
+            if (command != .stop) try teardown.append(arena, step);
+            step.action = .stop;
+            if (old.state == .running) try teardown.append(arena, step);
         }
     }
     std.mem.reverse(Step, teardown.items);
@@ -198,9 +256,105 @@ const Input = struct {
     snapshot: wire.Snapshot,
 };
 
+const Config = struct {
+    Image: Str,
+    Cmd: Value,
+    Entrypoint: Value,
+    Env: []const Str,
+    WorkingDir: Str,
+    HostConfig: struct {
+        NetworkMode: Str,
+        PortBindings: ?Value,
+        Mounts: []const mounts.Mount,
+    },
+    WickCompose: ?wire.Owner = null,
+    // Preserve the original create bytes and hashes for projects
+    // without explicit checks. Health settings participate in both.
+    fn encode(self: @This(), allocator: Allocator, probe: ?Str) !Str {
+        const body = try std.json.Stringify.valueAlloc(allocator, self, .{});
+        const json = probe orelse return body;
+        std.debug.assert(body[body.len - 1] == '}');
+        return std.fmt.allocPrint(allocator, "{s},\"Healthcheck\":{s}}}", .{ body[0 .. body.len - 1], json });
+    }
+};
+
+// Build and hash the service once. Only materialize a body for missing
+// or changed replicas, sharing immutable settings and secret descriptors.
+const Template = struct {
+    request: Request,
+    config: Config,
+    probe: ?Str,
+
+    const Target = struct {
+        desired: u16,
+        digest: ?Str,
+        force: bool,
+        grace_s: u8,
+    };
+
+    fn expand(
+        self: *const Template,
+        arena: Allocator,
+        startup: *std.ArrayList(Step),
+        inventory: *Inventory,
+        reserved: Names,
+        target: Target,
+    ) !void {
+        const key = self.request.owner.service;
+        const local = target.digest;
+        for (0..target.desired) |i| {
+            const number: u16 = @intCast(i + 1);
+            if (inventory.by_number[i]) |old| {
+                const same = local != null and old.digest != null and
+                    eq(u8, local.?, old.digest.?);
+                const unchanged = eq(u8, old.owner.?.hash, self.request.owner.hash);
+                if (!target.force and same and old.state == .running and unchanged) {
+                    try startup.append(arena, .{
+                        .service = key,
+                        .number = number,
+                        .action = .keep,
+                        .id = old.id,
+                    });
+                    inventory.by_number[i] = null;
+                    continue;
+                }
+            }
+            try startup.append(arena, .{
+                .service = key,
+                .number = number,
+                .action = .create,
+                .request = try self.create(arena, number, reserved),
+                .grace_s = target.grace_s,
+            });
+            try startup.append(arena, .{
+                .service = key,
+                .number = number,
+                .action = .start,
+            });
+        }
+    }
+
+    fn create(self: *const Template, arena: Allocator, number: u16, reserved: Names) !Request {
+        var owner = self.request.owner;
+        owner.number = number;
+        var result = self.request;
+        var config = self.config;
+        config.WickCompose = owner;
+        var buffer: [64]u8 = undefined;
+        result.owner = owner;
+        const name = try owner.name(&buffer);
+        var folded: [64]u8 = undefined;
+        if (reserved.count() != 0 and reserved.contains(std.ascii.lowerString(&folded, name)))
+            return error.NameInUse;
+        result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
+        result.body = try config.encode(arena, self.probe);
+        return result;
+    }
+};
+
 // Engine API v1.52 ContainerCreate. Hash the effective request in fixed field
 // order, excluding dependency order, project metadata and YAML spelling.
-fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
+fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const service = in.service;
     const name = in.project.get("name").?.string;
     const image = try model.imageName(arena, in.project, in.key);
@@ -217,28 +371,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
     const env = try environment(arena, service.get("environment"));
     const bindings = try ports(arena, in, budget);
     const volumes = try mount(arena, in, budget);
-    const Config = struct {
-        Image: Str,
-        Cmd: Value,
-        Entrypoint: Value,
-        Env: []const Str,
-        WorkingDir: Str,
-        HostConfig: struct {
-            NetworkMode: Str,
-            PortBindings: ?Value,
-            Mounts: []const mounts.Mount,
-        },
-        WickCompose: ?wire.Owner = null,
-        // Preserve the original create bytes and hashes for projects
-        // without explicit checks. Health settings participate in both.
-        fn encode(self: @This(), allocator: Allocator, probe: ?Str) !Str {
-            const body = try std.json.Stringify.valueAlloc(allocator, self, .{});
-            const json = probe orelse return body;
-            std.debug.assert(body[body.len - 1] == '}');
-            return std.fmt.allocPrint(allocator, "{s},\"Healthcheck\":{s}}}", .{ body[0 .. body.len - 1], json });
-        }
-    };
-    var config = Config{
+    const config = Config{
         .Image = image,
         .Cmd = cmd,
         .Entrypoint = entry,
@@ -275,24 +408,18 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
         .service = in.key,
         .hash = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),
     };
-    var buffer: [64]u8 = undefined;
-    const container_name = try owner.name(&buffer);
-    for (in.snapshot.containers) |other| {
-        if (!std.ascii.eqlIgnoreCase(container_name, other.name)) continue;
-        const existing = other.owner orelse return error.NameInUse;
-        if (!eq(u8, existing.project, name) or !eq(u8, existing.service, in.key)) {
-            return error.NameInUse;
-        }
-    }
-    config.WickCompose = owner;
     return .{
-        .owner = owner,
-        .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
-        .mounted = volumes.len != 0,
-        .secrets = try arena.dupe(@import("../secret_source.zig").Source, inputs),
-        .image = image,
-        .route = try std.fmt.allocPrint(arena, "/create?name={s}", .{container_name}),
-        .body = try config.encode(arena, probe),
+        .config = config,
+        .probe = probe,
+        .request = .{
+            .owner = owner,
+            .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
+            .mounted = volumes.len != 0,
+            .secrets = try arena.dupe(@import("../secret_source.zig").Source, inputs),
+            .image = image,
+            .route = "",
+            .body = "",
+        },
     };
 }
 
@@ -320,6 +447,7 @@ fn environment(arena: Allocator, value: ?Value) ![]const Str {
 fn ports(arena: Allocator, in: Input, budget: *Budget) !?Value {
     const values = in.service.get("ports") orelse return null;
     if (!in.snapshot.publish or !in.service.contains("networks")) return error.NoPublisher;
+    if (replicas.count(in.service) > 1) return error.PublisherInUse;
     if (values.array.items.len != 1 or budget.published) return error.PublisherInUse;
     budget.published = true;
     const port = values.array.items[0].object;
@@ -346,7 +474,7 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
         const path = in.snapshot.export_path orelse return error.NoExport;
         if (!eq(u8, path, source)) return error.NoExport;
         if (!ro and !in.snapshot.writable) return error.ReadOnlyProject;
-        if (budget.bound) return error.ProjectInUse;
+        if (budget.bound or replicas.count(in.service) > 1) return error.ProjectInUse;
         budget.bound = true;
     } else if (!in.snapshot.volumes) return error.NoVolumeDisk;
     const resolved = if (bind)
@@ -448,6 +576,8 @@ test "reject invalid capabilities and untrusted IDs before any mutations" {
     };
     const cases = [_]struct { Str, anyerror }{
         .{ "ports: ['8080:80']", error.ExplicitLoopbackRequired },
+        .{ "scale: 2, ports: ['127.0.0.1:8080:80']", error.PublisherInUse },
+        .{ "scale: 2, volumes: ['/safe:/data:ro']", error.ProjectInUse },
         .{ "volumes: ['/safe:/data']", error.ReadOnlyProject },
         .{ "volumes: ['/other:/data:ro']", error.NoExport },
         .{ "volumes: ['/safe:/../data:ro']", error.InvalidVolumeTarget },
@@ -470,7 +600,7 @@ test "reject invalid capabilities and untrusted IDs before any mutations" {
         .published = false,
         .bound = false,
     }};
-    try std.testing.expectError(error.InvalidId, validate(bad));
+    try std.testing.expectError(error.InvalidId, validate(arena, bad));
 }
 
 test "scalar commands and long dependencies reconcile like equivalent lists" {
@@ -542,4 +672,84 @@ test "a shared completion barrier separates a job from both consumers" {
     try t.expectEqualStrings("job", steps[3].service);
     try t.expectEqual(3, steps[1].grace_s);
     try t.expectEqual(10, steps[4].grace_s);
+}
+
+test "replica planning fills holes, rejects collisions and removes highest numbers first" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(arena,
+        \\services:
+        \\  api: {image: alpine, deploy: {replicas: 3}}
+    , .{ .fallback = "test" });
+    const digest: [64]u8 = @splat('d');
+    var snapshot = wire.Snapshot{
+        .capacity = 4,
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = &digest }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    const initial = try build(arena, project.object, snapshot, .up);
+    try t.expectEqual(6, initial.len);
+    var rows: [2]wire.Container = undefined;
+    for (&rows, [_]usize{ 3, 1 }) |*row, number| {
+        const request = initial[(number - 1) * 2].request.?;
+        try t.expectEqual(number, request.owner.number);
+        try t.expectEqualStrings(initial[0].request.?.owner.hash, request.owner.hash);
+        row.* = .{
+            .name = request.route["/create?name=".len..],
+            .id = try std.fmt.allocPrint(arena, "{d:0>64}", .{number}),
+            .digest = &digest,
+            .private = true,
+            .bound = false,
+            .published = false,
+            .state = .running,
+            .owner = request.owner,
+        };
+    }
+    snapshot.containers = &rows;
+    const repair = try build(arena, project.object, snapshot, .up);
+    try t.expectEqual(4, repair.len);
+    try t.expectEqual(Action.keep, repair[0].action);
+    try t.expectEqual(Action.create, repair[1].action);
+    try t.expectEqual(2, repair[1].number);
+    try t.expectEqual(Action.keep, repair[3].action);
+    try t.expectEqual(3, repair[3].number);
+    const down = try build(arena, project.object, snapshot, .down);
+    try t.expectEqualStrings(rows[0].id, down[0].id.?);
+    try t.expectEqualStrings(rows[1].id, down[2].id.?);
+    rows[0].owner.?.number = 0;
+    try t.expectError(error.InvalidReplicaNumber, validate(arena, snapshot));
+    rows[0].owner = null;
+    rows[0].private = false;
+    rows[0].name = "Test-API-2";
+    try t.expectError(error.NameInUse, build(arena, project.object, snapshot, .up));
+}
+
+test "one service can consume the entire pool with one pull and one settings hash" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const yaml = try std.fmt.allocPrint(arena, "services: {{worker: {{image: alpine, scale: {d}}}}}", .{wire.slots});
+    const project = try model.normalize(arena, yaml, .{ .fallback = "test" });
+    const snapshot = wire.Snapshot{
+        .capacity = wire.slots,
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    const steps = try build(arena, project.object, snapshot, .up);
+    try t.expectEqual(2 * wire.slots + 1, steps.len);
+    try t.expectEqual(Action.pull, steps[0].action);
+    const last = steps[steps.len - 2].request.?;
+    try t.expectEqual(wire.slots, last.owner.number);
+    try t.expectEqualStrings(steps[1].request.?.owner.hash, last.owner.hash);
 }

@@ -619,15 +619,21 @@ def run(probe, image, *options):
         with tempfile.TemporaryDirectory() as tmp:
             return parity_bench.wick(probe, staging, image, "pair", Path(tmp) / "check.jsonl",
                                      runner=attach_test.run)
-    if program and len(options) == 2 and options[0] == "--compose-health":
+    if program and len(options) == 2 and options[0] in ("--compose-health", "--compose-replicas"):
         import parity_bench
 
         def check(bench):
             bench.cli("pull", "-q", "alpine", timeout=120)
-            for suite in ("health_test.py", "lifecycle_test.py"):
+            suites = ("health_test.py", "lifecycle_test.py")
+            if options[0] == "--compose-replicas":
+                suites = ("replicas_test.py",)
+            for suite in suites:
                 script = Path(__file__).parent / "compose" / suite
                 subprocess.run([sys.executable, "-B", script, bench.path, "--wick", options[1]],
                                env=bench.env, check=True, timeout=180)
+            if options[0] == "--compose-replicas":
+                output = os.pread(bench.log_fd, 2 * 1024 * 1024, 0)
+                assert output.count(b"prepared base slot=") == 1, "expected a shared image base"
 
         with tempfile.TemporaryDirectory() as tmp:
             return parity_bench.wick(probe, staging, image, "pair", Path(tmp) / "check.jsonl",

@@ -9,6 +9,7 @@ const dns = @import("discovery.zig");
 const Bridge = @This();
 
 fd: i32 = -1,
+rotation: dns.Rotation = .{},
 index: i32 = 0,
 
 pub fn join(fd: i32, name: []const u8, slot_index: u16) !void {
@@ -49,13 +50,13 @@ fn init(self: *Bridge) !void {
     self.* = .{ .fd = fd, .index = req.ifru.ivalue };
 }
 
-pub fn respond(self: Bridge, names: []const []const u8) void {
+pub fn respond(self: *Bridge, names: []const []const u8) void {
     var buf: [512]u8 = undefined;
     var from: linux.sockaddr.in = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     const size = linux.recvfrom(self.fd, &buf, buf.len, linux.MSG.TRUNC, @ptrCast(&from), &len);
     if (size > buf.len or len != @sizeOf(linux.sockaddr.in)) return;
-    const reply = dns.answer(&buf, size, names) orelse return;
+    const reply = dns.answer(&self.rotation, &buf, size, names) orelse return;
     _ = linux.sendto(self.fd, reply.ptr, reply.len, 0, @ptrCast(&from), len);
 }
 

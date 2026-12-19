@@ -9,6 +9,14 @@ import sys
 import tempfile
 
 CASES = {
+    "replicas": """name: demo
+services:
+  api:
+    image: alpine
+    deploy: {mode: replicated, replicas: 3, endpoint_mode: dnsrr}
+  worker: {image: alpine, scale: 2}
+  idle: {image: alpine, deploy: {replicas: 0}}
+""",
     "health": """name: demo
 services:
   db:

@@ -9,7 +9,7 @@ const eq = std.mem.eql;
 pub const usage =
     \\wick compose [-f FILE] [-p PROJECT] [--env-file FILE...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS]
     \\wick compose [OPTIONS] stop | restart [-t SECONDS] [SERVICE...]
-    \\wick compose [OPTIONS] up -d [-t SECONDS] [--build | --no-build] [--force-recreate]
+    \\wick compose [OPTIONS] up -d [--scale SERVICE=N...] [-t SECONDS] [--build | --no-build] [--force-recreate]
     \\wick compose [OPTIONS] build [--builder NAME] [--with-dependencies] [--print]
     \\                   [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]
     \\wick compose [-f FILE] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | -q]
@@ -138,6 +138,7 @@ pub fn run(
     }
     const flag = if (flags.len == 0) "" else flags[0];
     const json = flags.len == 2 and eq(u8, flag, "--format") and eq(u8, flags[1], "json");
+    var scales: @import("replicas.zig").Overrides = .{};
     var force = false;
     var builds: @import("bake.zig").Options = .{};
     if (command) |op| {
@@ -148,8 +149,16 @@ pub fn run(
             dry = dry or builds.dry;
         } else if (op == .up or op == .plan) {
             var detached = op == .plan;
-            for (flags) |arg| {
-                if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
+            var j: usize = 0;
+            while (j < flags.len) : (j += 1) {
+                const arg = flags[j];
+                if (eq(u8, arg, "--scale")) {
+                    j += 1;
+                    if (j == flags.len) return error.Usage;
+                    try scales.add(arena, flags[j]);
+                } else if (std.mem.startsWith(u8, arg, "--scale=")) {
+                    try scales.add(arena, arg["--scale=".len..]);
+                } else if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
                     if (detached) return error.Usage;
                     detached = true;
                 } else if (eq(u8, arg, "--force-recreate")) {
@@ -203,6 +212,7 @@ pub fn run(
         return err;
     };
     if (command) |op| {
+        try scales.apply(arena, result.object.get("services").?.object);
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
         builds.directory = std.mem.span(absolute);
         return @import("execute.zig").run(arena, result.object, .{

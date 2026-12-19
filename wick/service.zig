@@ -809,7 +809,9 @@ const Pool = struct {
             var names: [limits.max][]const u8 = @splat("");
             for (self.slots, 0..) |*slot, i| {
                 const live = if (slot.*) |*live| live else continue;
-                if (live.polls[4].fd < 0) names[i] = live.name[0..live.name_len];
+                if (live.polls[4].fd >= 0 or !live.service.saved.prepared) continue;
+                if (live.service.grace_ms >= 0 or live.polls[3].revents != 0) continue;
+                names[i] = live.name[0..live.name_len];
             }
             self.bridge.respond(names[0..self.slots.len]);
         }
