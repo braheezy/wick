@@ -2,15 +2,20 @@
 // Engine v1.52 ContainerCreate/Start/Stop/Delete and full IDs from this session.
 const std = @import("std");
 const client = @import("../client.zig");
+const model = @import("model.zig");
+const bake = @import("bake.zig");
 const plan = @import("plan.zig");
 const wire = @import("wire.zig");
 const Str = []const u8;
 
 const Options = struct {
     host: Str,
+    environ: std.process.Environ,
+    builds: bake.Options,
     parallel: u8,
     command: plan.Command,
     dry: bool,
+    force: bool = false,
 };
 
 pub fn run(
@@ -19,27 +24,38 @@ pub fn run(
     options: Options,
     out: *std.Io.Writer,
 ) !void {
-    if (!std.mem.startsWith(u8, options.host, "unix:///")) return error.ExpectedWickSocket;
-    var engine = Engine{ .path = options.host["unix://".len..] };
+    const services = project.get("services").?.object;
+    const solve = bake.Solve{
+        .host = options.host,
+        .environ = options.environ,
+        .opts = options.builds,
+        .limit = options.parallel,
+    };
+    if (options.command == .build) {
+        const selection = try bake.Selection.explicit(services, options.builds);
+        const bytes = try bake.document(arena, project, selection, options.builds);
+        if (options.builds.print) return out.print("{s}\n", .{bytes});
+        try selection.describe(services, out);
+        if (options.dry or !selection.any()) return;
+        try verifyEngine(options.host);
+        return solve.run(arena, project, selection, bytes);
+    }
+    var engine = try Engine.init(options.host);
     var storage: [wire.query_max]u8 = undefined;
     var query = std.Io.Writer.fixed(&storage);
-    if (options.command == .up or options.command == .plan) {
-        const services = project.get("services").?.object;
+    const startup = options.command == .up or options.command == .plan;
+    if (startup) {
         if (services.count() > wire.slots) return error.InsufficientServiceSlots;
         try query.writeAll(wire.images_query);
-        for (services.values(), 0..) |service, i| {
-            const image = service.object.get("image").?.string;
-            _ = try @import("../image.zig").Ref.parseName(image);
+        for (services.keys(), 0..) |key, i| {
+            const image = try model.imageName(arena, project, key);
+            _ = try @import("../reference.zig").Ref.parseName(image);
             if (i != 0) try query.writeByte(',');
             try query.writeAll(image);
         }
     } else try query.writeAll(wire.route);
-    const data = try engine.response.request(engine.path, "GET", query.buffered(), 200);
-    const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, data, .{
-        .allocate = .alloc_always,
-    });
+    var snapshot = try engine.read(arena, query.buffered());
     if (options.command == .ps) {
-        try plan.validate(snapshot);
         try out.writeAll("NAME\tSERVICE\tSTATE\n");
         for (snapshot.containers) |record| {
             const owner = record.owner orelse continue;
@@ -50,24 +66,95 @@ pub fn run(
         }
         return;
     }
-    const steps = try plan.build(arena, project, snapshot, options.command);
+    // Preflight capacity, mounts and conflicts before touching any image.
+    var steps = try plan.reconcile(arena, project, snapshot, options.command, options.force);
+    if (startup) {
+        const selection = try bake.Selection.startup(services, snapshot.images, options.builds);
+        if (selection.any()) {
+            const bytes = try bake.document(arena, project, selection, options.builds);
+            try selection.describe(services, out);
+            if (options.dry) {
+                // The resulting digests determine which containers can be kept.
+                try out.writeAll("replan after build\n");
+                return;
+            }
+            try solve.run(arena, project, selection, bytes);
+            snapshot = try engine.read(arena, query.buffered());
+            steps = try plan.reconcile(arena, project, snapshot, options.command, options.force);
+            for (services.values(), snapshot.images) |service, image| {
+                if ((service.object.contains("build") or model.neverPull(service.object)) and
+                    image.digest == null)
+                {
+                    return error.BuildImageMissing;
+                }
+            }
+        }
+    }
     for (steps) |step| try out.print("{s} {s}\n", .{ @tagName(step.action), step.service });
     if (!options.dry) {
         const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
+        // Resolve every selected create before pulling, stopping or removing
+        // containers. A missing input must leave the running project intact.
+        defer for (steps) |step| {
+            if (step.request) |req| {
+                if (req.sensitive_body) |bytes| @import("../runtime_secrets.zig").wipe(bytes);
+            }
+        };
+        for (steps) |*step| {
+            if (step.action != .create or step.request.?.secrets.len == 0) continue;
+            errdefer std.debug.print("services.{s}.secrets: ", .{step.service});
+            try resolveSecrets(arena, &step.request.?, options.environ);
+        }
         try apply(steps, &engine, limit);
     }
+}
+
+// Verify the Wick endpoint before starting a client-side BuildKit session.
+pub fn verifyEngine(host: Str) !void {
+    _ = try supportsSecrets(host);
+}
+
+pub fn supportsSecrets(host: Str) !bool {
+    var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer storage.deinit();
+    var engine = try Engine.init(host);
+    return (try engine.read(storage.allocator(), wire.route)).runtime_secrets;
 }
 
 const Engine = struct {
     path: Str,
     response: client.Response = .{},
 
+    fn init(host: Str) !Engine {
+        if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
+        return .{ .path = host["unix://".len..] };
+    }
+
+    fn read(self: *Engine, arena: std.mem.Allocator, route: Str) !wire.Snapshot {
+        const data = try self.response.request(self.path, "GET", route, 200);
+        const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, data, .{
+            .allocate = .alloc_always,
+        });
+        try plan.validate(snapshot);
+        if (std.mem.startsWith(u8, route, wire.images_query)) {
+            var names = std.mem.splitScalar(u8, route[wire.images_query.len..], ',');
+            for (snapshot.images) |image| {
+                const expected = names.next() orelse return error.InvalidSnapshot;
+                if (!std.mem.eql(u8, expected, image.name)) return error.InvalidSnapshot;
+            }
+            if (names.next() != null) return error.MissingImageStatus;
+        }
+        return snapshot;
+    }
+
     fn pull(self: *Engine, image: Str) !void {
         try client.pull(self.path, image, &self.response);
     }
 
     fn create(self: *Engine, req: plan.Request) ![64]u8 {
-        return client.create(self.path, req.image, req.route, req.body, &self.response);
+        // Pulls are explicit plan steps. A disappearing local build must
+        // never trigger a fallback registry request during container creation.
+        return client.createLocal(self.path, req.route, req.body, &self.response);
     }
 
     fn mutate(self: *Engine, action: plan.Action, id: Str) !void {
@@ -219,4 +306,18 @@ test "startup batches respect dependencies, mount barriers, images and host capa
     try t.expectEqual(1, batchLen(storage[4..], 4));
     storage[2].request.?.image = "db";
     try t.expectEqual(1, batchLen(&storage, 4));
+}
+
+fn resolveSecrets(arena: std.mem.Allocator, req: *plan.Request, environ: std.process.Environ) !void {
+    const runtime = @import("../runtime_secrets.zig");
+    var packet = runtime.Packet{};
+    defer runtime.wipe(&packet.bytes);
+    for (req.secrets) |source| try source.append(&packet, environ);
+    var buffer: [runtime.encoded_max]u8 = undefined;
+    defer runtime.wipe(&buffer);
+    const encoded = try packet.encode(&buffer);
+    std.debug.assert(req.body[req.body.len - 1] == '}');
+    const body = try std.fmt.allocPrint(arena, "{s},\"WickSecrets\":\"{s}\"}}", .{ req.body[0 .. req.body.len - 1], encoded });
+    req.sensitive_body = body;
+    req.body = body;
 }

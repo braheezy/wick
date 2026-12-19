@@ -4,7 +4,9 @@ const std = @import("std");
 const Io = std.Io;
 const linux = std.os.linux;
 const launch = @import("launch.zig");
+const pages = @import("pages.zig");
 const Str = []const u8;
+const runtime = @import("runtime_secrets.zig");
 
 fn safe(name: Str) !void {
     var parts = std.mem.splitScalar(u8, name, '/');
@@ -24,8 +26,11 @@ fn parent(io: Io, root: Io.Dir, path: Str) !Io.Dir {
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
         if (parts.peek() == null) break;
-        dir.createDir(io, part, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
-        const next = try dir.openDir(io, part, .{ .follow_symlinks = false });
+        const next = dir.openDir(io, part, .{ .follow_symlinks = false }) catch |err| blk: {
+            if (err != error.FileNotFound) return err;
+            try dir.createDir(io, part, .default_dir);
+            break :blk try dir.openDir(io, part, .{ .follow_symlinks = false });
+        };
         dir.close(io);
         dir = next;
     }
@@ -99,17 +104,58 @@ fn linkPath(field: Str) Str {
     return if (std.mem.startsWith(u8, value, "./")) value[2..] else value;
 }
 
-fn apply(io: Io, root: Io.Dir, tar: Str, whiteouts: bool) !void {
+// Only sibling insertions can share a walk. A different parent, hard link
+// or end of pass drops the descriptor before an ancestor can be replaced.
+const Parent = struct {
+    dir: ?Io.Dir = null,
+    bytes: [1024]u8 = undefined,
+    len: usize = 0,
+
+    fn close(self: *Parent, io: Io) void {
+        if (self.dir) |dir| dir.close(io);
+        self.dir = null;
+    }
+
+    fn get(self: *Parent, io: Io, root: Io.Dir, path: Str) !Io.Dir {
+        const prefix = std.fs.path.dirname(path) orelse "";
+        if (prefix.len > self.bytes.len) return error.BadPath;
+        if (self.dir) |dir| {
+            if (std.mem.eql(u8, self.bytes[0..self.len], prefix)) return dir;
+            self.close(io);
+        }
+        const dir = try parent(io, root, path);
+        self.dir = dir;
+        self.len = prefix.len;
+        @memcpy(self.bytes[0..self.len], prefix);
+        return dir;
+    }
+};
+
+fn apply(io: Io, root: Io.Dir, tar: []u8, whiteouts: bool) !void {
+    var cached: Parent = .{};
+    defer cached.close(io);
     var input = Io.Reader.fixed(tar);
     var name_buf: [1024]u8 = undefined;
     var link_buf: [1024]u8 = undefined;
     var it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
+    // Linux v6.12 madvise(2), MADV_DONTNEED. On the second pass the
+    // page-allocated record is dead behind the reader. Reclaim whole pages
+    // before writing more tmpfs data so a large layer fits a small guest.
+    var released: usize = 0;
+    const batch = 1024 * 1024;
     for (0..16384) |_| {
+        if (!whiteouts and input.seek - released >= batch) {
+            const end = std.mem.alignBackward(usize, input.seek, batch);
+            if (linux.madvise(tar.ptr + released, end - released, linux.MADV.DONTNEED) != 0)
+                return error.LayerReclaim;
+            released = end;
+        }
         const skipped = it.unread_file_bytes +| it.padding;
         const before = input.bufferedLen();
         const item = (it.next() catch |err| {
             if (err != error.TarUnsupportedHeader) return err;
             if (before - input.bufferedLen() != skipped +| 512) return err;
+            cached.close(io);
             try hardLink(io, root, &it.header_buffer, whiteouts);
             continue;
         }) orelse return;
@@ -124,8 +170,7 @@ fn apply(io: Io, root: Io.Dir, tar: Str, whiteouts: bool) !void {
             continue;
         }
         if (whiteouts) continue;
-        const dir = try parent(io, root, path);
-        defer dir.close(io);
+        const dir = try cached.get(io, root, path);
         const perms = Io.File.Permissions.fromMode(@intCast(item.mode & 0o1777));
         if (item.kind == .directory) {
             dir.createDir(io, name, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
@@ -134,13 +179,20 @@ fn apply(io: Io, root: Io.Dir, tar: Str, whiteouts: bool) !void {
             try child.setPermissions(io, perms);
             continue;
         }
-        try dir.deleteTree(io, name);
         if (item.kind == .sym_link) {
             if (std.mem.indexOfScalar(u8, item.link_name, 0) != null) return error.BadLink;
-            try dir.symLink(io, item.link_name, name, .{});
+            dir.symLink(io, item.link_name, name, .{}) catch |err| {
+                if (err != error.PathAlreadyExists) return err;
+                try dir.deleteTree(io, name);
+                try dir.symLink(io, item.link_name, name, .{});
+            };
             continue;
         }
-        const file = try dir.createFile(io, name, .{ .exclusive = true });
+        const file = dir.createFile(io, name, .{ .exclusive = true }) catch |err| blk: {
+            if (err != error.PathAlreadyExists) return err;
+            try dir.deleteTree(io, name);
+            break :blk try dir.createFile(io, name, .{ .exclusive = true });
+        };
         defer file.close(io);
         var writer = file.writer(io, &.{});
         try it.streamRemaining(item, &writer.interface);
@@ -155,8 +207,10 @@ fn record(io: Io, file: Io.File, offset: *u64, limit: usize) ![]u8 {
     if (try file.readPositionalAll(io, &header, offset.*) != 4) return error.ShortRecord;
     const size = std.mem.readInt(u32, &header, .little);
     if (size == 0 or size > limit) return error.InvalidLength;
-    const data = try std.heap.page_allocator.alloc(u8, size);
-    errdefer std.heap.page_allocator.free(data);
+    // Only expose a complete read. Raw pages avoid touching discarded
+    // MADV_DONTNEED batches again during safety-mode teardown.
+    const data = try pages.allocPages(size);
+    errdefer pages.freePages(data);
     if (try file.readPositionalAll(io, data, offset.* + 4) != size) return error.ShortRecord;
     offset.* += 4 + size;
     return data;
@@ -259,6 +313,7 @@ var budget = launch.Budget.forGuest(false);
 fn rootOptions(comptime mode: []const u8) [:0]const u8 {
     const suffix = ",nr_inodes=32768,mode=" ++ mode;
     if (budget.archive == launch.Budget.forGuest(true).archive) return "size=384m" ++ suffix;
+    if (budget.archive == launch.Budget.compact.archive) return "size=136m" ++ suffix;
     return "size=72m" ++ suffix;
 }
 const flags_root = linux.MS.NODEV | linux.MS.NOSUID;
@@ -282,7 +337,7 @@ fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void
     var remaining = budget.archive;
     for (0..settings.layers) |i| {
         const tar = try record(io, file, offset, @min(remaining, budget.layer));
-        defer std.heap.page_allocator.free(tar);
+        defer pages.freePages(tar);
         remaining -= tar.len;
         if (settings.base) |base| {
             var digest: [32]u8 = undefined;
@@ -450,6 +505,7 @@ pub const LaunchRecord = struct {
     prepared: bool,
     len: usize,
     bytes: [launch.settings_max]u8,
+    secrets: runtime.Packet,
 
     pub fn create() !*LaunchRecord {
         const raw = linux.mmap(null, @sizeOf(LaunchRecord), .{ .READ = true, .WRITE = true }, .{
@@ -472,10 +528,11 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         return error.InvalidMagic;
     var offset: u64 = magic.len;
     const data = try record(io, file, &offset, launch.settings_max);
+    defer pages.freePages(data);
     var scratch: [131072]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const a = fixed.allocator();
-    const settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
+    var settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
     if (saved) |slot| {
         @memcpy(slot.bytes[0..data.len], data);
         slot.len = data.len;
@@ -510,6 +567,15 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         defer etc.close(io);
         etc.deleteFile(io, "resolv.conf") catch |err| if (err != error.FileNotFound) return err;
         try etc.writeFile(io, .{ .sub_path = "resolv.conf", .data = if (private) "nameserver 10.74.0.1\noptions attempts:1 timeout:1\n" else "nameserver 10.73.0.3\n" });
+    }
+    var secret_env: [64]Str = undefined;
+    if (saved) |slot| {
+        if (slot.secrets.len != 0) {
+            var entries: [runtime.limit]runtime.Entry = undefined;
+            const grants = try slot.secrets.parse(&entries);
+            try installSecrets(io, root, grants, settings);
+            settings.env = try secretEnvironment(a, &secret_env, settings.env, grants);
+        }
     }
     if (tree) |fd| {
         const volume = settings.volume.?;
@@ -587,6 +653,11 @@ pub fn execExisting(io: Io, run_id: u8, serial: u8, inline_exec: *const @import(
     settings.argv = config.Cmd;
     if (config.WorkingDir.len > 0) settings.cwd = config.WorkingDir;
     var env: [64]Str = undefined;
+    var secret_env: [64]Str = undefined;
+    if (saved.secrets.len != 0) {
+        var entries: [runtime.limit]runtime.Entry = undefined;
+        settings.env = try secretEnvironment(a, &secret_env, settings.env, try saved.secrets.parse(&entries));
+    }
     settings.env = try mergeEnv(&env, settings.env, config.Env orelse &.{});
     try enter(if (saved.merged) "/mnt/merged" else "/mnt");
     return execute(a, settings, null);
@@ -631,4 +702,59 @@ test "hard links require an existing regular file within the extraction root" {
     try t.expectError(error.BadLink, hardLink(t.io, dir, &header, false));
     header[156] = '3';
     try t.expectError(error.TarUnsupportedHeader, hardLink(t.io, dir, &header, false));
+}
+
+test "sibling walks drop the cached parent before replacing an ancestor" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var cached: Parent = .{};
+    defer cached.close(t.io);
+    const first = try cached.get(t.io, tmp.dir, "a/b/first");
+    const second = try cached.get(t.io, tmp.dir, "a/b/second");
+    try t.expectEqual(first.handle, second.handle);
+    const root = try cached.get(t.io, tmp.dir, "a");
+    try root.deleteTree(t.io, "a");
+    try root.symLink(t.io, ".", "a", .{});
+    if (cached.get(t.io, tmp.dir, "a/b/third")) |_| return error.FollowedSymlink else |err| switch (err) {
+        error.SymLinkLoop, error.NotDir => {},
+        else => return err,
+    }
+    try t.expect(cached.dir == null);
+}
+
+fn secretEnvironment(a: std.mem.Allocator, env: *[64]Str, base: []const Str, grants: []const runtime.Entry) ![]const Str {
+    var overrides: [runtime.limit]Str = undefined;
+    var n: usize = 0;
+    for (grants) |entry| {
+        if (!entry.env) continue;
+        overrides[n] = try std.fmt.allocPrint(a, "{s}={s}", .{ entry.target, entry.value });
+        n += 1;
+    }
+    return mergeEnv(env, base, overrides[0..n]);
+}
+
+// Linux v6.8 mount(2), tmpfs(5). The container has no processes yet.
+// Walk without following image links before mounting inside the private root.
+fn installSecrets(io: Io, root: Io.Dir, grants: []const runtime.Entry, settings: launch.Settings) !void {
+    for (grants) |entry| {
+        if (!entry.env) break;
+    } else return;
+    if (settings.volume) |v| if (runtime.conflicts(v.target)) return error.SecretMountConflict;
+    const mountpoint = try parent(io, root, "run/secrets/.");
+    mountpoint.close(io);
+    const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+    const path = "/run/secrets";
+    if (linux.mount("tmpfs", path, "tmpfs", flags, @intFromPtr("size=128k,nr_inodes=32,mode=0755")) != 0) return error.SecretMount;
+    const dir = try root.openDir(io, path, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    for (grants) |entry| {
+        if (entry.env) continue;
+        const file = try dir.createFile(io, entry.target, .{ .exclusive = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, entry.value);
+        if (linux.fchown(file.handle, entry.uid, entry.gid) != 0 or linux.fchmod(file.handle, entry.mode) != 0)
+            return error.SecretPermissions;
+    }
+    if (linux.mount(null, path, null, flags | linux.MS.RDONLY | linux.MS.REMOUNT, 0) != 0) return error.SecretReadOnly;
 }

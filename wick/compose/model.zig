@@ -7,8 +7,11 @@ const Map = std.json.ObjectMap;
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 
-const services_max = 128;
+pub const services_max = 128;
+const Variables = @import("Variables.zig");
 const Options = struct {
+    variables: ?*Variables = null,
+    resolve_files: bool = true,
     fallback: Str,
     directory: Str = "/",
     override: ?Str = null,
@@ -32,19 +35,26 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
         const field = std.meta.stringToEnum(fields.Project, key) orelse
             return error.UnknownProjectField;
         switch (field) {
-            .services, .name, .volumes => {},
+            .services, .name, .volumes, .secrets => {},
             .version => if (project.get(key).? != .string) return error.InvalidVersion,
             else => return error.UnsupportedProjectField,
         }
     }
     diagnostic.field = null;
     _ = project.orderedRemove("version");
-    const declared = if (project.get("name")) |v| try string(v) else options.fallback;
-    const name = options.override orelse try projectName(arena, declared);
+    var empty = Variables{ .arena = arena };
+    const vars = options.variables orelse &empty;
+    const override = options.override orelse vars.lookup("COMPOSE_PROJECT_NAME");
+    const declared = if (project.get("name")) |v| try vars.expand(try string(v), .{}) else options.fallback;
+    const name = override orelse try projectName(arena, declared);
     if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidProjectName;
     for (name) |byte| {
         if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and
             byte != '-' and byte != '_') return error.InvalidProjectName;
+    }
+    vars.project_name = name;
+    for (project.keys(), project.values()) |key, *value| {
+        if (!std.mem.eql(u8, key, "name")) try vars.transform(value, false);
     }
     try project.put(arena, "name", .{ .string = name });
     const services = project.get("services") orelse return error.MissingServices;
@@ -60,11 +70,17 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
         }
         diagnostic.service = key;
         if (service.* != .object) return error.ExpectedService;
-        try normalizeService(arena, &service.object, diagnostic);
+        try normalizeService(arena, &service.object, diagnostic, options.directory, vars);
+        if (service.object.contains("environment") or service.object.contains("env_file")) {
+            diagnostic.field = if (service.object.contains("env_file")) "env_file" else "environment";
+            try @import("dotenv.zig").service(vars, &service.object, options.directory, options.resolve_files);
+        }
         diagnostic.* = .{};
         if (service.object.contains("networks")) network = true;
     }
     _ = try order(services.object);
+    try @import("build_config.zig").validateGraph(services.object);
+    try @import("secrets.zig").normalize(arena, &project, options.directory);
     try @import("resources.zig").normalize(arena, &project, options.directory);
     if (network) {
         var config: Map = .empty;
@@ -87,23 +103,38 @@ fn string(v: Value) !Str {
     return v.string;
 }
 
-fn normalizeService(arena: Allocator, service: *Map, diagnostic: *Diagnostic) !void {
+fn normalizeService(
+    arena: Allocator,
+    service: *Map,
+    diagnostic: *Diagnostic,
+    directory: Str,
+    vars: *Variables,
+) !void {
     for (service.keys(), service.values()) |key, *v| {
         diagnostic.field = key;
+        if (std.mem.eql(u8, key, "x-wick-secret-env")) continue;
         const field = std.meta.stringToEnum(fields.Service, key) orelse
             return error.UnknownServiceField;
         switch (field) {
+            .secrets => try @import("secrets.zig").serviceGrants(arena, v.*),
+            .build => v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars),
+            .platform => try @import("build_config.zig").platform(v.*),
+            .pull_policy => {
+                const policy = try string(v.*);
+                if (!std.mem.eql(u8, policy, "missing") and
+                    !std.mem.eql(u8, policy, "never") and
+                    !std.mem.eql(u8, policy, "build")) return error.UnsupportedPullPolicy;
+                if (std.mem.eql(u8, policy, "build") and !service.contains("build")) {
+                    return error.MissingBuild;
+                }
+            },
             .image => {
                 const image = try string(v.*);
                 if (image.len == 0 or std.mem.findAny(u8, image, " \r\n\t") != null) {
                     return error.InvalidImage;
                 }
             },
-            .command, .entrypoint => {
-                if (v.* == .null) continue;
-                if (v.* != .array) return error.ExpectedArgumentList;
-                for (v.array.items) |item| _ = try string(item);
-            },
+            .command, .entrypoint => v.* = try @import("command.zig").normalize(arena, v.*),
             .network_mode => {
                 if (!std.mem.eql(u8, try string(v.*), "none")) return error.UnsupportedNetworkMode;
             },
@@ -113,12 +144,12 @@ fn normalizeService(arena: Allocator, service: *Map, diagnostic: *Diagnostic) !v
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},
             .depends_on => v.* = try dependencies(arena, v.*),
-            .environment => v.* = try environment(arena, v.*),
+            .environment, .env_file => {},
             else => return error.UnsupportedServiceField,
         }
     }
     diagnostic.field = null;
-    if (!service.contains("image")) return error.MissingImage;
+    if (!service.contains("image") and !service.contains("build")) return error.MissingImage;
     if (!service.contains("command")) try service.put(arena, "command", .null);
     if (!service.contains("entrypoint")) try service.put(arena, "entrypoint", .null);
     if (!service.contains("network_mode")) {
@@ -126,7 +157,7 @@ fn normalizeService(arena: Allocator, service: *Map, diagnostic: *Diagnostic) !v
     }
 }
 
-fn environment(arena: Allocator, value: Value) !Value {
+pub fn environment(arena: Allocator, value: Value) !Value {
     var map: Map = .empty;
     switch (value) {
         .object => |object| {
@@ -161,17 +192,38 @@ fn projectName(arena: Allocator, raw: Str) !Str {
 }
 
 fn dependencies(arena: Allocator, value: Value) !Value {
-    if (value != .array or value.array.items.len == 0) return error.ExpectedDependencies;
+    const count = switch (value) {
+        .array => value.array.items.len,
+        .object => value.object.count(),
+        else => return error.ExpectedDependencies,
+    };
+    if (count == 0 or count > services_max) return error.ExpectedDependencies;
     var map: Map = .empty;
-    for (value.array.items) |item| {
-        const key = try string(item);
+    for (0..count) |i| {
+        const key = if (value == .array) try string(value.array.items[i]) else value.object.keys()[i];
         if (map.contains(key)) return error.DuplicateDependency;
+        if (value == .object) try validateDependency(value.object.values()[i]);
         var options: Map = .empty;
         try options.put(arena, "condition", .{ .string = "service_started" });
         try options.put(arena, "required", .{ .bool = true });
         try map.putNoClobber(arena, key, .{ .object = options });
     }
     return .{ .object = map };
+}
+
+// 05-services.md, depends_on long syntax. Only promise conditions the
+// executor can enforce with the existing startup barrier.
+fn validateDependency(value: Value) !void {
+    if (value != .object or !value.object.contains("condition")) return error.MissingDependencyCondition;
+    for (value.object.keys(), value.object.values()) |key, field| {
+        const option = std.meta.stringToEnum(fields.Dependency, key) orelse return error.UnknownDependencyField;
+        const raw = try string(field);
+        switch (option) {
+            .condition => if (!std.mem.eql(u8, raw, "service_started")) return error.UnsupportedDependencyCondition,
+            .required => if (!std.ascii.eqlIgnoreCase(raw, "true")) return error.UnsupportedDependencyRequired,
+            .restart => if (!std.ascii.eqlIgnoreCase(raw, "false")) return error.UnsupportedDependencyRestart,
+        }
+    }
 }
 
 // Each successful pass resolves at least one service, even in reverse order.
@@ -232,9 +284,14 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: {}\n---\nservices: {}", error.MultipleDocuments },
         .{ "services: &s [*s]", error.UnsupportedAlias },
         .{ "services: [[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]", error.TooDeep },
-        .{ "services: {a: {image: x, build: .}}", error.UnsupportedServiceField },
+        .{ "services: {a: {image: x, build: {privileged: true}}}", error.UnsupportedBuildField },
         .{ "services: {a: {imgae: x}}", error.UnknownServiceField },
-        .{ "services: {a: {image: '$VAR'}}", error.UnsupportedInterpolation },
+        .{ "services: {a: {image: '$VAR'}}", error.InvalidImage },
+        .{ "services: {a: {image: x, command: 'echo ${VAR?missing}'}}", error.RequiredVariable },
+        .{ "services: {a: {image: x, deploy: {replicas: 2}}}", error.UnsupportedServiceField },
+        .{ "services: {a: {image: x, depends_on: {b: {condition: service_healthy}}}}", error.UnsupportedDependencyCondition },
+        .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, restart: true}}}}", error.UnsupportedDependencyRestart },
+        .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, required: false}}}}", error.UnsupportedDependencyRequired },
         .{ "services: {a: {image: x, depends_on: [b]}}", error.UndefinedDependency },
         .{ "services: {a: {image: x, depends_on: [a]}}", error.DependencyCycle },
     };
@@ -243,4 +300,15 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
             .fallback = "test",
         }));
     }
+}
+
+pub fn imageName(arena: Allocator, project: Map, key: Str) !Str {
+    const service = project.get("services").?.object.get(key).?.object;
+    if (service.get("image")) |image| return image.string;
+    return std.fmt.allocPrint(arena, "{s}-{s}", .{ project.get("name").?.string, key });
+}
+
+pub fn neverPull(service: Map) bool {
+    const policy = service.get("pull_policy") orelse return false;
+    return std.mem.eql(u8, policy.string, "never");
 }

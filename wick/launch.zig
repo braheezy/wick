@@ -24,8 +24,12 @@ pub const Budget = struct {
     // Leave space for concurrent extraction, private roots and guest RAM.
     pub fn forSession(ram_mib: usize, count: u16) Budget {
         std.debug.assert(count > 0 and count <= @import("slots.zig").max);
-        return forGuest(ram_mib >= 8192 and count <= 8);
+        if (ram_mib >= 8192 and count <= 8) return forGuest(true);
+        if (ram_mib >= 256 and count <= 2) return compact;
+        return forGuest(false);
     }
+
+    pub const compact: Budget = .{ .layer = 112 * 1024 * 1024, .archive = 128 * 1024 * 1024 };
 
     pub fn forGuest(large: bool) Budget {
         const mib = 1024 * 1024;
@@ -62,6 +66,8 @@ pub const Overrides = struct {
     entrypoint: ?[]const Str = null,
     clear_cmd: bool = false,
 };
+
+const pages = @import("pages.zig");
 
 pub const Builder = struct {
     overrides: Overrides = .{ .cmd = &.{} },
@@ -121,29 +127,65 @@ pub const Builder = struct {
     }
 
     pub fn append(self: *Builder, compressed: Str, expected: Str) !void {
-        const allocator = std.heap.page_allocator;
         // RFC 1952 §2.3.1 ISIZE is a hint only. Bound it before allocation
         // and still verify the complete single member, trailer and diff ID.
         if (compressed.len < 18) return error.InvalidGzip;
         const size = std.mem.readInt(u32, compressed[compressed.len - 4 ..][0..4], .little);
         const limit = @min(self.remaining, self.layer_max);
-        const buffer = try allocator.alloc(u8, @min(size, limit) + 1);
-        defer allocator.free(buffer);
+        const buffer = try pages.allocPages(@min(size, limit) + 1);
+        defer pages.freePages(buffer);
         const tar = inflateLayer(compressed, buffer) catch |err| {
             if (err == error.LayerTooLarge and size < limit) return error.InvalidGzip;
             return err;
         };
+        if (tar.len > limit) return error.LayerTooLarge;
+        try self.appendInflated(tar, expected);
+    }
+
+    fn appendInflated(self: *Builder, tar: Str, expected: Str) !void {
+        std.debug.assert(tar.len <= @min(self.remaining, self.layer_max));
         var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(tar, &digest, .{});
+        // Store.prepare owns an unpublished atomic file. Overlap hashing
+        // with its write, joining before any return or buffer release.
+        const worker = if (self.archive_only and tar.len >= 4 * 1024 * 1024)
+            std.Thread.spawn(.{ .stack_size = 128 * 1024 }, checksum, .{ tar, &digest }) catch null
+        else
+            null;
+        if (worker) |thread| {
+            const result = self.record(tar);
+            thread.join();
+            try result;
+        } else checksum(tar, &digest);
         if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected)) return error.DiffMismatch;
+        if (worker == null) try self.record(tar);
         self.remaining -= tar.len;
+    }
+
+    fn checksum(bytes: Str, out: *[32]u8) void {
+        std.crypto.hash.sha2.Sha256.hash(bytes, out, .{});
+    }
+
+    // OCI v1.1.1 config.md DiffID. For an uncompressed layer mapLayer
+    // already hashed precisely the bytes covered by the diff ID.
+    pub fn appendVerifiedRaw(self: *Builder, tar: Str, verified: Str, expected: Str) !void {
+        if (tar.len > @min(self.remaining, self.layer_max)) return error.LayerTooLarge;
+        if (!std.mem.eql(u8, verified, expected)) return error.DiffMismatch;
         try self.record(tar);
+        self.remaining -= tar.len;
     }
 };
 
+// RFC 1952 §2.3.1 ISIZE is a sizing hint. The independent output limit
+// and zlib trailer check still apply to every member.
+pub fn inflateCapacity(data: Str, limit: usize) usize {
+    if (data.len < 18) return limit + 1;
+    const hint = std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little);
+    return @min(hint, limit) + 1;
+}
+
 // macOS SDK zlib 1.2.12, inflateInit2 and inflate. Require a single gzip
 // member with a valid trailer. An extra byte detects oversized output.
-fn inflateLayer(compressed: Str, buffer: []u8) !Str {
+pub fn inflateLayer(compressed: Str, buffer: []u8) !Str {
     const z = @import("zlib");
     std.debug.assert(buffer.len > 0 and buffer.len <= Budget.forGuest(true).layer + 1);
     if (compressed.len > std.math.maxInt(c_uint)) return error.LayerTooLarge;
@@ -170,8 +212,20 @@ pub fn mergeEnv(buffer: *[64]Str, base: []const Str, overrides: []const Str) ![]
     @memcpy(buffer[0..count], base);
     for (overrides) |entry| {
         const key = std.mem.sliceTo(entry, '=');
-        if (key.len == 0 or key.len == entry.len or std.mem.findScalar(u8, entry, 0) != null) {
+        if (key.len == 0 or std.mem.findScalar(u8, entry, 0) != null) {
             return error.InvalidEnvironment;
+        }
+        // Docker Engine v1.52 Config.Env. A bare name removes an
+        // inherited value, while NAME= sets it to the empty string.
+        if (key.len == entry.len) {
+            var kept: usize = 0;
+            for (buffer[0..count]) |existing| {
+                if (std.mem.eql(u8, std.mem.sliceTo(existing, '='), key)) continue;
+                buffer[kept] = existing;
+                kept += 1;
+            }
+            count = kept;
+            continue;
         }
         for (buffer[0..count]) |*existing| {
             if (std.mem.eql(u8, std.mem.sliceTo(existing.*, '='), key)) {
@@ -187,9 +241,39 @@ pub fn mergeEnv(buffer: *[64]Str, base: []const Str, overrides: []const Str) ![]
     return buffer[0..count];
 }
 
-test "compact and dense guests retain small archive budgets" {
+test "archive budgets follow guest memory and slot count" {
     const t = std.testing;
-    try t.expectEqual(Budget.forGuest(false), Budget.forSession(256, 1));
+    try t.expectEqual(Budget.forGuest(false), Budget.forSession(128, 1));
+    try t.expectEqual(Budget.compact, Budget.forSession(256, 2));
     try t.expectEqual(Budget.forGuest(false), Budget.forSession(8192, 9));
     try t.expectEqual(Budget.forGuest(true), Budget.forSession(8192, 8));
+}
+
+test "a large diff mismatch keeps the previously published archive intact" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = archive, .data = "old" });
+    const tar = try t.allocator.alloc(u8, 4 * 1024 * 1024);
+    defer t.allocator.free(tar);
+    @memset(tar, 0);
+    {
+        var output = try tmp.dir.createFileAtomic(t.io, archive, .{ .replace = true });
+        defer output.deinit(t.io);
+        var builder = Builder{ .io = t.io, .file = output.file, .archive_only = true, .remaining = tar.len };
+        const wrong = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
+        try t.expectError(error.DiffMismatch, builder.appendVerifiedRaw(tar, "verified", &wrong));
+        try t.expectError(error.DiffMismatch, builder.appendInflated(tar, &wrong));
+        try t.expectEqual(tar.len, builder.remaining);
+    }
+    var buf: [8]u8 = undefined;
+    try t.expectEqualStrings("old", try tmp.dir.readFile(t.io, archive, &buf));
+}
+
+test "bare overrides unset image defaults and empty assignments preserve the key" {
+    var env: [64]Str = undefined;
+    const merged = try mergeEnv(&env, &.{ "APP=old", "OTHER=value", "APP2=keep" }, &.{ "APP", "OTHER=", "ABSENT" });
+    try std.testing.expectEqual(2, merged.len);
+    try std.testing.expectEqualStrings("OTHER=", merged[0]);
+    try std.testing.expectEqualStrings("APP2=keep", merged[1]);
 }

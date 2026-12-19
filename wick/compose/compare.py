@@ -9,6 +9,128 @@ import sys
 import tempfile
 
 CASES = {
+    "variables": r"""name: demo
+services:
+  app:
+    image: "${WICK_TEST_IMAGE:-alpine}:${WICK_TEST_TAG:-${WICK_TEST_FALLBACK:-latest}}"
+    command: [echo, "$$HOSTNAME", "$WICK_TEST_SHELL", "${WICK_TEST_QUOTED}"]
+    env_file:
+      - service.env
+      - {path: missing, required: false}
+      - {path: override.env, required: true}
+      - {path: raw.env, format: raw}
+    environment:
+      WICK_TEST_PASS:
+      WICK_TEST_MISSING:
+      EXPLICIT: "from yaml"
+      PROJECT: "$COMPOSE_PROJECT_NAME"
+      EMPTY: ""
+      REQUIRED: "${WICK_TEST_PASS:?must exist}"
+      ALTERNATE: "${WICK_TEST_EMPTY+set}/${WICK_TEST_EMPTY:+nonempty}"
+      DEFAULTS: "${WICK_TEST_EMPTY-s}/${WICK_TEST_EMPTY:-n}"
+      ESCAPE: "$$LITERAL"
+  sibling:
+    image: alpine
+    environment: [WICK_TEST_SHELL, WICK_TEST_PASS, WICK_TEST_MISSING, EMPTY=, TEST=$WICK_TEST_QUOTED]
+    build:
+      context: "./${WICK_TEST_PASS}"
+      args: [WICK_TEST_PASS, WICK_TEST_MISSING, TAG=$WICK_TEST_TAG]
+""",
+    "explicit-files": """name: demo
+services:
+  app:
+    image: alpine
+    env_file: service.env
+    environment: [WICK_TEST_PASS, WICK_TEST_QUOTED, WICK_TEST_TAG, WICK_TEST_SHELL, CHECK=$WICK_TEST_REF]
+""",
+    "scalar-commands": r"""name: demo
+services:
+  api:
+    image: alpine
+    entrypoint: /bin/sh -c
+    command: >-
+      'echo "$$HOSTNAME" && sleep 30'
+    depends_on:
+      db:
+        condition: service_started
+        required: true
+        restart: false
+  db:
+    image: alpine
+    command: >-
+      echo before" and "after '' a\ b
+  worker:
+    image: alpine
+    entrypoint: ""
+    command: [sh, -c, "echo $$HOME"]
+  empty:
+    image: alpine
+    command: ""
+""",
+    "runtime-secrets": """name: demo
+services:
+  api:
+    image: alpine
+    secrets:
+      - config
+      - source: credential
+        target: token
+        mode: 0400
+        uid: "65534"
+        gid: "65534"
+  worker: {image: alpine}
+secrets:
+  config: {file: ../private/config}
+  credential: {environment: WICK_TEST_SECRET}
+  unused: {file: missing}
+""",
+    "build-secrets": """name: demo
+services:
+  api:
+    build:
+      dockerfile_inline: |
+        FROM alpine
+        RUN --mount=type=secret,id=access,env=KEY test -n "$$KEY"
+      secrets:
+        - config
+        - source: credential
+          target: access
+          mode: 0400
+          uid: "1000"
+          gid: "1001"
+  worker: {build: .}
+secrets:
+  config: {file: ../private/credential.txt}
+  credential: {environment: WICK_TEST_SECRET, name: custom}
+  unused: {environment: NOT_SET}
+""",
+    "build": """name: trial
+services:
+  api:
+    build:
+      context: ./api
+      dockerfile: dev.Dockerfile
+      target: release
+      args: [MODE=dev, QUERY=a=b]
+      labels: {example.test: yesplease}
+      tags: [demo/api:other]
+      additional_contexts: [base=service:base, assets=./assets]
+      platforms: [linux/arm64]
+      pull: true
+      no_cache: true
+      network: none
+    platform: linux/arm64
+    image: demo/api:dev
+    pull_policy: build
+    depends_on: [base]
+  base: {build: ./base}
+  inline:
+    build:
+      dockerfile_inline: |
+        FROM scratch
+        COPY data /data
+      no_cache: false
+""",
     "resources": """name: trial
 services:
   web:
@@ -45,6 +167,20 @@ services:
 }
 
 INVALID = {
+    "required-variable": 'services: {api: {image: "${WICK_TEST_MISSING:?required}"}}',
+    "bad-interpolation": 'services: {api: {image: "${WICK_TEST_MISSING"}}',
+    "missing-env": "services: {api: {image: alpine, env_file: absent.env}}",
+    "malformed-env": "services: {api: {image: alpine, env_file: bad.env}}",
+    "unclosed-quote": """services: {api: {image: alpine, command: "echo 'oops"}}""",
+    "missing-condition": ("services: {api: {image: alpine, depends_on: {db: {}}}, "
+                          "db: {image: alpine}}"),
+    "undefined-secret": "services: {api: {build: {secrets: [missing]}}}",
+    "secret-source": "services: {api: {build: {secrets: [a]}}}\nsecrets: {a: {}}",
+    "secret-both": ("services: {api: {build: {secrets: [a]}}}\n"
+                    "secrets: {a: {file: token, environment: TOKEN}}"),
+    "both-files": "services: {a: {build: {dockerfile: test, dockerfile_inline: test}}}",
+    "missing-image-build": "services: {worker: {command: [echo]}}",
+    "unknown-build": "services: {api: {build: {typo: foo}}}",
     "undefined-volume": "services: {web: {image: alpine, volumes: ['missing:/data']}}",
     "cycle": "services: {a: {image: x, depends_on: [b]}, b: {image: x, depends_on: [a]}}",
     "missing": "services: {web: {image: alpine, depends_on: [db]}}",
@@ -55,7 +191,8 @@ INVALID = {
 
 
 def invoke(cli, args, cwd, invalid=False):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "WICK_TEST_"))}
+    env["WICK_TEST_SHELL"] = "shell"
     result = subprocess.run(
         [*cli, *args], cwd=cwd, env=env, capture_output=True, text=True, timeout=15
     )
@@ -71,10 +208,36 @@ def compare(wick, cwd):
     docker = ["docker", "compose"]
     print(invoke(docker, ["version"], cwd).strip(), flush=True)
     file = cwd / "compose.yaml"
+    (cwd / ".env").write_text("""WICK_TEST_PASS=project
+WICK_TEST_EMPTY=
+WICK_TEST_TAG=3
+WICK_TEST_QUOTED='literal $NAME'
+WICK_TEST_SHELL=ignored
+""")
+    (cwd / "first.env").write_text("WICK_TEST_PASS=first\nWICK_TEST_TAG=4\n")
+    (cwd / "second.env").write_text("WICK_TEST_PASS=last\nWICK_TEST_REF=$WICK_TEST_TAG\n")
+    (cwd / "service.env").write_text(r"""# comment
+export LOCAL=first
+EXPLICIT=from-file
+REF=$LOCAL
+QUOTED="line\nnext" # comment
+HASH=abc#123
+SINGLE='literal $VAR'
+MULTI='first
+second'
+""")
+    (cwd / "override.env").write_text("FROM_FIRST=$LOCAL\nLOCAL=last\n")
+    (cwd / "raw.env").write_text('RAW="a $LOCAL" # literal\n')
+    (cwd / "bad.env").write_text("BROKEN='unterminated")
     for name, text in CASES.items():
         file.write_text(text)
         args = ["-p", "override", "-f", file.name] if name == "override" else []
-        for flags in (["--format", "json"], ["--services"], ["--images"], ["-q"]):
+        if name == "explicit-files":
+            args = ["--env-file", "first.env", "--env-file=second.env"]
+        modes = [["--format", "json"], ["--services"], ["--images"], ["-q"]]
+        if name == "variables":
+            modes.append(["--format", "json", "--no-env-resolution"])
+        for flags in modes:
             command = [*args, "config", *flags]
             outputs = [invoke(cli, command, cwd) for cli in (docker, wick)]
             if flags[0] == "--format":
@@ -88,6 +251,23 @@ def compare(wick, cwd):
         file.write_text(text)
         for cli in (docker, wick):
             invoke(cli, ["config", "--format", "json"], cwd, invalid=True)
+    # No daemon required. Build arguments use project inputs, never the
+    # resolved container environment. Missing runtime files must not block Bake.
+    file.write_text("""name: demo
+services:
+  app:
+    image: alpine
+    env_file: missing.env
+    build:
+      args: [WICK_TEST_PASS, WICK_TEST_MISSING, TAG=$WICK_TEST_TAG]
+      dockerfile_inline: |
+        FROM alpine
+        RUN echo "$$HOME"
+""")
+    result = invoke(wick, ["build", "--print", "--build-arg", "WICK_TEST_SHELL"], cwd)
+    target = json.loads(result)["target"]["svc-0-app"]
+    assert target["args"] == {"WICK_TEST_PASS": "project", "TAG": "3", "WICK_TEST_SHELL": "shell"}
+    assert 'echo "$HOME"' in target["dockerfile-inline"]
     print(f"Matched {len(CASES)} projects across 4 config modes and {len(INVALID)} errors")
 
 

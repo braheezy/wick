@@ -42,7 +42,7 @@ restart_fd: i32 = -1,
 relaunch: bool = false,
 
 pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
-    var slot: ?Live = try Live.start(fd, id, connected, null, .none, 0, -1);
+    var slot: ?Live = try Live.start(fd, id, connected, null, .none, 0, -1, .fresh);
     defer if (slot) |*live| live.deinit();
     while (slot) |*live| {
         const timeout_ms = try live.prepare();
@@ -84,13 +84,25 @@ const Live = struct {
         if (linux.sendto(live.ready, if (live.published) "P" else "+", 1, linux.MSG.NOSIGNAL, null, 0) == 1) live.name_len = count;
     }
 
-    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16, root_fd: i32) !Live {
+    const Source = union(enum) {
+        fresh,
+        secret,
+        restart: *@import("rootfs.zig").LaunchRecord,
+    };
+
+    fn start(fd: i32, id: u8, connected: bool, pool: ?*Pool, stream_mode: stream.Mode, slot_index: u16, root_fd: i32, source: Source) !Live {
         // The final writer closes on execve or startup failure. Do not join
         // the child's mount namespace while it is still assembling the root.
-        const saved = try @import("rootfs.zig").LaunchRecord.create();
+        // A restart takes ownership of the original private mapping, including
+        // secret grants. Never read a second launch packet from shared pages.
+        const saved = switch (source) {
+            .restart => |record| record,
+            else => try @import("rootfs.zig").LaunchRecord.create(),
+        };
         errdefer saved.destroy();
         saved.root_fd = root_fd;
         saved.prepared = false;
+        if (source == .secret) try saved.secrets.consume(pool.?.pages.?, id);
         var ready: [2]i32 = undefined;
         if (pool != null) {
             if (linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &ready) != 0) return error.SocketPair;
@@ -101,7 +113,7 @@ const Live = struct {
         errdefer channel.deinit(false);
         var child = blk: {
             const input = try channel.prepare();
-            defer if (input) |source| close(source);
+            defer if (input) |input_fd| close(input_fd);
             defer close(ready[1]);
             const setup_fds = if (pool != null) ready else null;
             const mode: protocol.Mode = if (connected and pool == null) .NAT else .IMG;
@@ -190,13 +202,17 @@ const Live = struct {
     }
 
     fn deinit(live: *Live) void {
+        live.releaseChild();
+        live.service.saved.destroy();
+    }
+
+    fn releaseChild(live: *Live) void {
         if (live.service.refresh_pid > 0) {
             _ = live.reapRefresh(true) catch std.process.exit(53);
         }
         if (live.service.execution) |*execution| execution.deinit();
         _ = live.job.abort();
         if (live.service.restart_fd >= 0) close(live.service.restart_fd);
-        live.service.saved.destroy();
         close(live.service.target);
         live.service.channel.deinit(true);
         close(live.job.child.out);
@@ -221,11 +237,18 @@ const Live = struct {
         const last = service.last;
         const retained = service.retained;
         const overflow = service.log_overflow;
-        live.deinit();
+        const saved = service.saved;
+        live.releaseChild();
         slot.* = null;
-        try cgroup.cleanup(index);
-        if (root_fd < 0) return;
-        slot.* = Live.start(fd, id, published, pool, mode, index, root_fd) catch |err| {
+        if (root_fd < 0) {
+            saved.destroy();
+            return cgroup.cleanup(index);
+        }
+        {
+            errdefer saved.destroy();
+            try cgroup.cleanup(index);
+        }
+        slot.* = Live.start(fd, id, published, pool, mode, index, root_fd, .{ .restart = saved }) catch |err| {
             std.debug.print("restart {s}\n", .{@errorName(err)});
             return;
         };
@@ -620,11 +643,13 @@ const Pool = struct {
             // An import grants the previous snapshot acknowledgement.
             return awaiting == 'V' and std.mem.eql(u8, line, "1 V W apply\n");
         }
-        if (n == 25 or n == 27) {
+        const secret = n == 28 and buf[26] == 'S';
+        if (n == 25 or n == 27 or secret) {
             var mode: stream.Mode = .none;
-            if (n == 27) {
+            if (n == 27 or secret) {
                 if (self.pages == null or buf[24] != ' ') return error.BadServiceCommand;
                 mode = switch (buf[25]) {
+                    '0' => if (secret) .none else return error.BadServiceCommand,
                     '1'...'4' => @fromBackingInt(@intCast(buf[25])),
                     @backingInt(stream.Mode.logs) => .logs,
                     else => return error.BadServiceCommand,
@@ -640,7 +665,7 @@ const Pool = struct {
                 try agent.seedClock(request.unix_ns.?);
                 self.seeded = true;
             }
-            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1);
+            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1, if (secret) .secret else .fresh);
             self.active.set(slot.*.?.service.slot_index);
             return false;
         }

@@ -40,6 +40,16 @@ context: *anyopaque,
 wake: *const fn (*anyopaque) void,
 pair: [2]i32 = undefined,
 thread: ?std.Thread = null,
+pending: ?*c.Slirp = null,
+listener: i32 = -1,
+binding_builder: bool = false,
+// The network thread owns the list. A closed peer may remain registered
+// for TCP teardown well after Buildx exits. Only live peers hold the VM.
+peers: [256]i32 = undefined,
+peers_len: usize = 0,
+clients: Atomic(usize) = .init(0),
+sample: Atomic(bool) = .init(false),
+draining: Atomic(bool) = .init(false),
 generation: u64 = 0,
 active: Atomic(u64) = .init(0),
 failed: Atomic(bool) = .init(false),
@@ -56,6 +66,7 @@ pub fn init(self: *Nat) !void {
 
 pub fn deinit(self: *Nat) void {
     self.stop();
+    if (self.pending) |stack| c.slirp_cleanup(stack);
     for (self.pair) |fd| @import("server.zig").close(fd);
 }
 
@@ -88,6 +99,25 @@ fn ip(bytes: [4]u8) c.struct_in_addr {
 }
 
 pub fn start(self: *Nat, binding: ?Binding) !void {
+    return self.startStack(binding, null);
+}
+
+// libslirp 4.9.8 libslirp.h slirp_add_hostxfwd, macOS SDK sys/un.h.
+// A private AF_UNIX listener never publishes a host TCP port.
+pub fn prepareBuilder(self: *Nat, path: []const u8) !void {
+    self.binding_builder = true;
+    defer self.binding_builder = false;
+    try self.startStack(null, path);
+    if (self.listener < 0) return error.MissingListener;
+}
+
+pub fn activateBuilder(self: *Nat) !void {
+    const stack = self.pending orelse return error.MissingListener;
+    try self.activate(stack, self.generation);
+    self.pending = null;
+}
+
+fn startStack(self: *Nat, binding: ?Binding, path: ?[]const u8) !void {
     std.debug.assert(self.thread == null);
     // Both slots reuse the same rings. Never reuse a frame generation.
     const id = try std.math.add(u64, self.generation, 1);
@@ -110,6 +140,27 @@ pub fn start(self: *Nat, binding: ?Binding) !void {
         if (c.slirp_add_hostfwd(stack, 0, ip(link.local), b.host, ip(link.guest), b.guest) != 0)
             return error.PortUnavailable;
     }
+    if (path) |name| {
+        var host = std.mem.zeroes(c.struct_sockaddr_un);
+        if (name.len == 0 or name.len >= host.sun_path.len) return error.InvalidSocketPath;
+        host.sun_family = c.AF_UNIX;
+        host.sun_len = @sizeOf(@TypeOf(host));
+        @memcpy(host.sun_path[0..name.len], name);
+        var guest = std.mem.zeroes(c.struct_sockaddr_in);
+        guest.sin_family = c.AF_INET;
+        guest.sin_len = @sizeOf(@TypeOf(guest));
+        guest.sin_addr = ip(link.guest);
+        guest.sin_port = std.mem.nativeToBig(u16, 1234);
+        if (c.slirp_add_hostxfwd(stack, @ptrCast(&host), host.sun_len, @ptrCast(&guest), guest.sin_len, 0) != 0) return error.SocketUnavailable;
+    }
+    if (path != null) {
+        self.pending = stack;
+        return;
+    }
+    try self.activate(stack, id);
+}
+
+fn activate(self: *Nat, stack: *c.Slirp, id: u64) !void {
     self.active.store(id, .release);
     errdefer self.active.store(0, .release);
     self.thread = try std.Thread.spawn(.{}, run, .{ self, stack, id });
@@ -142,8 +193,8 @@ const callbacks = c.SlirpCb{
     .send_packet = receive,
     .guest_error = guestError,
     .clock_get_ns = clock,
-    .register_poll_socket = socketChanged,
-    .unregister_poll_socket = socketChanged,
+    .register_poll_socket = registered,
+    .unregister_poll_socket = unregistered,
     .notify = changed,
 };
 
@@ -161,7 +212,82 @@ fn clock(_: ?*anyopaque) callconv(.c) i64 {
 }
 // Poll descriptors are rebuilt on each iteration. There are no other
 // producers inside libslirp and IPv6 router advertisement timers are off.
-fn socketChanged(_: i32, _: ?*anyopaque) callconv(.c) void {}
+// libslirp v4.9.8 socket.c tcp_listen_fwd, tcp_subr.c tcp_connect
+// and tcp_close. Registration follows listen/accept, removal precedes
+// close. Only forwarded Unix connections are BuildKit client leases.
+fn localSocket(fd: i32) bool {
+    var addr: c.struct_sockaddr_un = undefined;
+    var len: c.socklen_t = @sizeOf(@TypeOf(addr));
+    return c.getsockname(fd, @ptrCast(&addr), &len) == 0 and addr.sun_family == c.AF_UNIX;
+}
+
+fn registered(fd: i32, ctx: ?*anyopaque) callconv(.c) void {
+    const self: *Nat = @ptrCast(@alignCast(ctx.?));
+    if (self.binding_builder) {
+        self.listener = fd;
+        return;
+    }
+    if (self.listener < 0 or !localSocket(fd)) return;
+    const yes: c_int = 1;
+    if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &yes, @sizeOf(c_int)) != 0) {
+        self.failed.store(true, .release);
+        return;
+    }
+    if (self.draining.load(.acquire)) {
+        _ = c.shutdown(fd, c.SHUT_RDWR);
+        return;
+    }
+    if (self.peers_len == self.peers.len) {
+        self.failed.store(true, .release);
+        return;
+    }
+    self.peers[self.peers_len] = fd;
+    self.peers_len += 1;
+    self.clients.store(self.peers_len, .release);
+}
+
+fn unregistered(fd: i32, ctx: ?*anyopaque) callconv(.c) void {
+    const self: *Nat = @ptrCast(@alignCast(ctx.?));
+    if (self.listener < 0) return;
+    for (self.peers[0..self.peers_len], 0..) |peer, i| {
+        if (peer != fd) continue;
+        self.peers_len -= 1;
+        self.peers[i] = self.peers[self.peers_len];
+        break;
+    }
+}
+
+// Request a non-consuming liveness sample at guest heartbeat frequency.
+// Only the libslirp owner can safely peek before descriptor reuse.
+pub fn builderBusy(self: *Nat) bool {
+    self.sample.store(true, .release);
+    self.notify();
+    return self.clients.load(.acquire) != 0;
+}
+
+// Release incomplete gRPC handshakes before BuildKit waits in GracefulStop.
+// libslirp still owns close and forwards EOF to the guest.
+pub fn drainBuilder(self: *Nat) void {
+    self.draining.store(true, .release);
+    self.sample.store(true, .release);
+    self.notify();
+}
+
+fn sampleClients(self: *Nat) void {
+    const draining = self.draining.load(.acquire);
+    var live: usize = 0;
+    for (self.peers[0..self.peers_len]) |fd| {
+        if (draining) {
+            _ = c.shutdown(fd, c.SHUT_RDWR);
+            continue;
+        }
+        var byte: u8 = undefined;
+        const n = c.recv(fd, &byte, 1, c.MSG_PEEK | c.MSG_DONTWAIT);
+        if (n != 0) live += 1;
+    }
+    self.clients.store(live, .release);
+}
+
 fn changed(_: ?*anyopaque) callconv(.c) void {}
 
 fn add(fd: i32, events: i32, ctx: ?*anyopaque) callconv(.c) i32 {
@@ -182,7 +308,15 @@ fn add(fd: i32, events: i32, ctx: ?*anyopaque) callconv(.c) i32 {
 fn ready(index: i32, ctx: ?*anyopaque) callconv(.c) i32 {
     const self: *Nat = @ptrCast(@alignCast(ctx.?));
     if (index < 1 or index >= self.count) return 0;
-    const mask = self.polls[@intCast(index)].revents;
+    const descriptor = self.polls[@intCast(index)];
+    const mask = descriptor.revents;
+    // macOS poll(2) returns HUP even on a write-only watch. libslirp
+    // v4.9.8 slirp.c:1096-1115 calls soread first and skips sowrite on EOF.
+    // Once reading is disabled, let sowrite observe the disconnected peer
+    // and retire the pending output instead of polling that EOF forever.
+    if (self.listener >= 0 and disconnectedWriter(descriptor, self.peers[0..self.peers_len])) {
+        return c.SLIRP_POLL_OUT;
+    }
     var events: i32 = 0;
     if (mask & c.POLLIN != 0) events |= c.SLIRP_POLL_IN;
     if (mask & c.POLLOUT != 0) events |= c.SLIRP_POLL_OUT;
@@ -190,6 +324,24 @@ fn ready(index: i32, ctx: ?*anyopaque) callconv(.c) i32 {
     if (mask & c.POLLERR != 0) events |= c.SLIRP_POLL_ERR;
     if (mask & c.POLLHUP != 0) events |= c.SLIRP_POLL_HUP;
     return events;
+}
+
+fn disconnectedWriter(descriptor: std.c.pollfd, peers: []const i32) bool {
+    if (descriptor.events != c.POLLOUT) return false;
+    if (descriptor.revents & (c.POLLHUP | c.POLLERR) == 0) return false;
+    return std.mem.findScalar(i32, peers, descriptor.fd) != null;
+}
+
+test "forwarded hangups are writable only after libslirp disables reads" {
+    const t = std.testing;
+    var poll = std.c.pollfd{ .fd = 14, .events = c.POLLOUT, .revents = c.POLLHUP };
+    try t.expect(disconnectedWriter(poll, &.{14}));
+    try t.expect(!disconnectedWriter(poll, &.{15}));
+    poll.events |= c.POLLIN;
+    try t.expect(!disconnectedWriter(poll, &.{14}));
+    poll.events = c.POLLOUT;
+    poll.revents = c.POLLOUT;
+    try t.expect(!disconnectedWriter(poll, &.{14}));
 }
 
 fn run(self: *Nat, stack: *c.Slirp, id: u64) void {
@@ -219,6 +371,7 @@ fn run(self: *Nat, stack: *c.Slirp, id: u64) void {
                 if (frame.id == id) c.slirp_input(stack, &frame.bytes, @intCast(frame.len));
             }
         }
+        if (self.listener >= 0 and self.sample.swap(false, .acquire)) self.sampleClients();
         if (self.signal) {
             self.signal = false;
             self.wake(self.context);

@@ -11,7 +11,7 @@ const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub const Command = enum { up, down, ps, plan };
+pub const Command = enum { up, down, ps, plan, build };
 pub const Action = enum { pull, keep, stop, remove, create, start };
 pub const Step = struct {
     action: Action,
@@ -27,6 +27,8 @@ pub const Request = struct {
     owner: wire.Owner,
     dependencies: []const Str,
     mounted: bool,
+    secrets: []const @import("../secret_source.zig").Source = &.{},
+    sensitive_body: ?[]u8 = null,
 };
 
 const Budget = struct {
@@ -70,7 +72,11 @@ pub fn build(
     project: Map,
     snapshot: wire.Snapshot,
     command: Command,
-) ![]const Step {
+) ![]Step {
+    return reconcile(arena, project, snapshot, command, false);
+}
+
+pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, force: bool) ![]Step {
     try validate(snapshot);
     const name = project.get("name").?.string;
     const services = project.get("services").?.object;
@@ -125,7 +131,7 @@ pub fn build(
                 const same = local != null and old.digest != null and
                     eq(u8, local.?, old.digest.?);
                 const unchanged = eq(u8, old.owner.?.hash, request.owner.hash);
-                if (same and old.state == .running and unchanged) {
+                if (!force and same and old.state == .running and unchanged) {
                     try startup.append(arena, .{ .service = key, .action = .keep, .id = old.id });
                     continue;
                 }
@@ -159,7 +165,7 @@ const Input = struct {
 fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
     const service = in.service;
     const name = in.project.get("name").?.string;
-    const image = service.get("image").?.string;
+    const image = try model.imageName(arena, in.project, in.key);
     const private = service.contains("networks");
     if (private and budget.foreign_network) return error.NetworkInUse;
     const cwd = if (service.get("working_dir")) |v| v.string else "";
@@ -201,7 +207,19 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
     const bytes = try std.json.Stringify.valueAlloc(arena, config, .{});
     if (bytes.len > 8192) return error.ServiceTooLarge;
     var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    const runtime = @import("../runtime_secrets.zig");
+    var grants: [runtime.limit]@import("../secret_source.zig").Source = undefined;
+    const definitions = in.project.get("secrets") orelse Value{ .object = .empty };
+    const inputs = try @import("secrets.zig").runtimeSources(service, definitions.object, &grants);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(bytes);
+    if (inputs.len != 0) {
+        if (!in.snapshot.runtime_secrets) return error.RuntimeSecretsUnavailable;
+        if (service.contains("secrets") and volumes.len != 0 and runtime.conflicts(volumes[0].Target)) return error.SecretMountConflict;
+        // Source descriptors only. Rotation is explicit via --force-recreate.
+        hash.update(try std.json.Stringify.valueAlloc(arena, inputs, .{}));
+    }
+    hash.final(&digest);
     const owner = wire.Owner{
         .project = name,
         .service = in.key,
@@ -221,6 +239,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Request {
         .owner = owner,
         .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
         .mounted = volumes.len != 0,
+        .secrets = try arena.dupe(@import("../secret_source.zig").Source, inputs),
         .image = image,
         .route = try std.fmt.allocPrint(arena, "/create?name={s}", .{container_name}),
         .body = try std.json.Stringify.valueAlloc(arena, config, .{}),
@@ -233,10 +252,15 @@ fn environment(arena: Allocator, value: ?Value) ![]const Str {
     const env = try arena.alloc(Str, map.count());
     for (map.keys(), map.values(), env) |key, v, *entry| {
         if (std.mem.findScalar(u8, key, '=') != null) return error.InvalidEnvironment;
-        entry.* = try std.fmt.allocPrint(arena, "{s}={s}", .{ key, v.string });
+        entry.* = if (v == .null) key else try std.fmt.allocPrint(arena, "{s}={s}", .{ key, v.string });
     }
     std.mem.sort(Str, env, {}, struct {
         fn less(_: void, a: Str, b: Str) bool {
+            // Apply removals before additions so a full image environment
+            // can trade one variable for another at the 64-entry limit.
+            const remove_a = std.mem.findScalar(u8, a, '=') == null;
+            const remove_b = std.mem.findScalar(u8, b, '=') == null;
+            if (remove_a != remove_b) return remove_a;
             return std.mem.lessThan(u8, a, b);
         }
     }.less);
@@ -397,4 +421,46 @@ test "reject invalid capabilities and untrusted IDs before any mutations" {
         .bound = false,
     }};
     try std.testing.expectError(error.InvalidId, validate(bad));
+}
+
+test "scalar commands and long dependencies reconcile like equivalent lists" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const scalar = try model.normalize(arena,
+        \\services:
+        \\  api:
+        \\    image: alpine
+        \\    command: >-
+        \\      'echo "$$MESSAGE"'
+        \\    entrypoint: sh -ec
+        \\    depends_on: {db: {condition: service_started, restart: false}}
+        \\  db: {image: alpine, command: sleep 30}
+    , .{ .fallback = "demo" });
+    const list = try model.normalize(arena,
+        \\services:
+        \\  api:
+        \\    image: alpine
+        \\    command: ['echo "$$MESSAGE"']
+        \\    entrypoint: [sh, -ec]
+        \\    depends_on: [db]
+        \\  db: {image: alpine, command: [sleep, "30"]}
+    , .{ .fallback = "demo" });
+    const snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    const first = try build(arena, scalar.object, snapshot, .up);
+    const second = try build(arena, list.object, snapshot, .up);
+    try std.testing.expectEqualStrings("db", first[1].service);
+    try std.testing.expectEqualStrings(first[1].request.?.body, second[1].request.?.body);
+    const api = first[3].request.?;
+    try std.testing.expectEqualStrings("db", api.dependencies[0]);
+    try std.testing.expectEqualStrings(api.body, second[3].request.?.body);
+    const request = try std.json.parseFromSliceLeaky(Value, arena, api.body, .{});
+    try std.testing.expectEqualStrings("echo \"$MESSAGE\"", request.object.get("Cmd").?.array.items[0].string);
 }

@@ -10,6 +10,55 @@ docker run --rm alpine echo "hello from wisp"
 
 Use the stock Docker CLI pointed at Wick. The first invocation must pull a real Linux ARM64 image. The second must reuse the cached image and warm VM. Both print exactly `hello from wisp` on stdout, exit zero and leave no container behind.
 
+## Image management
+
+[Wick image management](IMAGES.md) covers namespaced pulls, pinned manifests,
+local metadata, Docker archive interchange, [disk reports and explicit pruning](IMAGES.md#disk-usage-and-pruning).
+[Independent BuildKit exports](IMAGES.md#buildx-and-bake) passed with
+stock Buildx, two parallel Bake targets, multiple tags and a pinned
+Alpine build with RUN. The [native builder](BUILDER.md) now activates an
+isolated BuildKit VM on demand and preserves cache across idle shutdown.
+[Native Compose builds](COMPOSE.md#building-services) now plan linked
+targets and reconcile services after loading. [Build secrets](BUILDER.md#build-secrets)
+cover file and environment sources on direct and Compose builds.
+[Runtime secrets](COMPOSE.md#runtime-secrets) cover private files and explicit
+environment grants on PIPE pools. Next measure cold and cached
+rebuilds against equivalent configurations and extend build input support.
+Registry and CLI results below describe earlier probes.
+
+## Core Compose compatibility first
+
+Prioritize common service options and lifecycle behavior before implementing
+the deploy specification. [Native Compose](COMPOSE.md) now accepts scalar and
+list commands and entrypoints plus explicit service_started dependencies.
+[Environment files and interpolation](COMPOSE.md#environment-files-and-interpolation)
+now cover project inputs, service variables and build arguments. Next candidates
+include health checks and dependency conditions, and graceful shutdown. Verify config
+against Docker Compose and execution on a disposable pool for each slice.
+
+## Future single-node Compose deployments
+
+Use the pinned [Compose Deploy Specification](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/deploy.md)
+and service settings. Keep scheduling and networking policy in Wick.
+The target is a normal `wick compose up -d --build` that can update a
+stateless web service without interrupting requests on a healthy host.
+Placement, global services, cluster scheduling and host failover stay out of scope.
+
+| Order | Milestone | Acceptance criteria |
+| --- | --- | --- |
+| 1 | Replica identity and DNS | Reconcile `deploy.mode: replicated` and `replicas` by project, service and number. Keep unchanged IDs across scale changes, share prepared image bases and rotate live addresses for `endpoint_mode: dnsrr`. Reject conflicts before mutation. |
+| 2 | Health and graceful stop | Implement bounded engine probes for image and Compose `healthcheck`, expose state in inspect and events, and honor `stop_grace_period`. Test slow starts, failing probes, recovery, hung commands and shutdown during probes. Keep readiness distinct from process startup. |
+| 3 | Service load balancer | Give the service a stable host TCP listener and internal `endpoint_mode: vip` address independent of container slots. Route new connections among ready replicas, retain established flows while draining, and bound sockets, buffering and drain time. Test backend loss, port conflicts, backpressure and long connections. Leave TLS and HTTP routing to proxies such as Traefik. |
+| 4 | Supervision and capacity | An engine-owned controller tracks desired count and revision across CLI disconnects, serializes competing mutations and reconciles interrupted work. Honor `restart_policy` condition, delay, attempt limit and window plus `resources` reservations and limits. Prevent restart storms. Preflight spare slots, CPU, memory, ports and exclusive mounts before disruption. |
+| 5 | Rolling replacement | Support `update_config` order, parallelism, delay, monitor, failure threshold and pause, continue or rollback. Prepare each image once. For start-first, launch a temporary extra generation, wait for readiness, admit traffic, drain old flows, then stop. Test one and three replicas under continuous traffic. Reject insufficient overlap capacity without stopping the old version. Test stop-first separately. |
+| 6 | Rollback and recovery | Pin prior image digests against pruning, retain bounded config history and secret references, and define behavior when credentials expire. Apply `rollback_config` order, parallelism, delay, monitor, failure threshold and pause or continue. Test partial updates, failing rollbacks, client loss and engine restarts. Release pins when history expires. |
+
+Measure failed requests, dropped connections, rollout and recovery times,
+warm startup p50/p95, peak memory, idle CPU and throughput against equivalent
+direct and proxy-backed workloads. Exercise concurrent old/new application
+versions with compatible data migrations. DNS rotation alone provides no
+readiness, draining or availability guarantee.
+
 ## Storage milestones
 
 Keep normal binds on VirtioFS, named volumes on guest ext4 and image
@@ -75,7 +124,7 @@ mount and private scratch storage with `--tmpfs /tmp`.
 
 **Sustained sessions verified.** [Serve mode](DETACHED.md#sustained-sessions) passed 21 mixed Alpine starts in one VM and over 255 execs on one offline service. In the [long volume check](VOLUMES.md), a resource-limited Alpine service returned persisted data after 125 seconds. Eleven replacements reused the same loopback port and volume. The CLI verified logs, inspection, guest loopback access via exec, stop and removal. Shutdown released the disk for a fresh Wick process. Separate tests covered idle shutdown, interrupted requests and termination during exec.
 
-**Remaining scope.** The networked `serve` session supports one active container and one IPv4 loopback TCP mapping. Image inspection, richer logs, interactive exec and more signals remain open. Review user and cgroup namespace isolation before using untrusted workloads.
+**Remaining scope.** The networked `serve` session supports one active container and one IPv4 loopback TCP mapping. Richer logs, interactive exec and more signals remain open. Review user and cgroup namespace isolation before using untrusted workloads.
 
 **Done when** a stock CLI can start a detached service, reach it on a published localhost port, inspect it, read logs, execute a command, stop and remove it. Recreate it with the same volume and verify the data survived. Check resource limits and cleanup after a Wick restart.
 
@@ -99,8 +148,8 @@ Run the [full Docker matrix](BENCHMARKS.md#docker-performance-parity)
 for performance comparisons. The [December 18 rerun](BENCHMARKS.md#full-comparison-after-density-and-stream-optimizations)
 covered all 17 workloads. Wick led 12 of 15 shared medians and 9 slow
 tails. Excluding both unusually slow Kiri network results leaves 10 of
-13 medians and 7 slow tails. BuildKit is unsupported and stock nginx
-cannot write its cache directory. [Stats sampling](BENCHMARKS.md#density-after-reducing-stats-latency)
+13 medians and 7 slow tails. That run lacked a BuildKit builder and stock nginx
+could not write its cache directory. [Stats sampling](BENCHMARKS.md#density-after-reducing-stats-latency)
 brought the density workload to 42 containers/s versus 21 on Kiri.
 **Live bind reads without writer cooperation.** Serial `project-rw` and
 `project-ro` now default to the [balanced cache](BENCHMARKS.md#writable-bind-default)

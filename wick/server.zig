@@ -8,6 +8,8 @@ pub const Bulk = @import("Bulk.zig");
 pub const Port = @import("binary.zig").Port;
 pub const Session = @import("Session.zig");
 const Server = @This();
+pub const seedGuest = @import("seed.zig").seedGuest;
+pub const lockStore = @import("image.zig").lockStore;
 pub const Pool = @import("Pool.zig");
 pub const slots = @import("slots.zig");
 pub const Writeback = @import("Writeback.zig");
@@ -53,8 +55,12 @@ preparation: ?struct {
 prepared: @import("image.zig").Prepared = .{},
 base_index: u8 = 0,
 staged: bool = false,
+runtime_secrets: bool = false,
+secrets: ?*@import("runtime_secrets.zig").Packet = null,
 lose_exit: bool = false,
 replacement: bool = false,
+catalog: @import("catalog.zig").Cache = .{},
+import_cache: @import("archive.zig").DiffCache = .{},
 registry: @import("pull.zig").Registry = .{},
 image_store: ?@import("image.zig").Store = null,
 scheduled: bool = false,
@@ -136,6 +142,7 @@ pub fn imageBase(self: *Server) *@import("image.zig").Prepared {
 }
 
 pub fn deinit(self: *Server) void {
+    self.catalog.clear();
     self.registry.deinit();
     self.execution.finish(self, 125);
     self.clearStage();
@@ -223,6 +230,8 @@ pub const Request = struct {
     method: []const u8,
     path: []const u8,
     body: []const u8,
+    upload: bool = false,
+    length: ?usize = null,
 
     fn read(fd: i32, cancel: i32, buffer: []u8) !Request {
         return readUntil(fd, cancel, -1, buffer);
@@ -252,15 +261,33 @@ pub const Request = struct {
         if (!std.mem.eql(u8, version, "HTTP/1.1") or fields.next() != null)
             return error.BadRequest;
         var length: usize = 0;
+        const upload = std.mem.eql(u8, method, "POST") and
+            std.mem.eql(u8, std.mem.sliceTo(path, '?'), "/images/load");
+        var chunked = false;
         var has_length = false;
         while (lines.next()) |line| {
-            if (std.ascii.startsWithIgnoreCase(line, "Transfer-Encoding:"))
-                return error.BadRequest;
+            if (std.ascii.startsWithIgnoreCase(line, "Transfer-Encoding:")) {
+                if (!upload or chunked or
+                    !std.ascii.eqlIgnoreCase(line, "Transfer-Encoding: chunked"))
+                    return error.BadRequest;
+                chunked = true;
+            }
             if (std.ascii.startsWithIgnoreCase(line, "Content-Length:")) {
                 if (has_length) return error.BadRequest;
                 has_length = true;
                 length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " "), 10);
             }
+        }
+        if (upload) {
+            if (chunked == has_length or length > @import("archive.zig").max_bytes)
+                return error.BadRequest;
+            return .{
+                .method = method,
+                .path = path,
+                .body = buffer[end + 4 .. count],
+                .upload = true,
+                .length = if (chunked) null else length,
+            };
         }
         if (length > buffer.len - end - 4) return error.RequestTooLarge;
         if (count - end - 4 < length) return null;
@@ -327,6 +354,7 @@ fn owns(self: *Server, path: []const u8) bool {
 // Install shared backends before starting the worker and detach NAT after join.
 pub fn setImageStore(self: *Server, store: @import("image.zig").Store) void {
     std.debug.assert(self.index == 0);
+    self.catalog.clear();
     self.image_store = store;
     if (self.pool) |pool| {
         for (pool.extra) |*record| record.image_store = store;
@@ -425,6 +453,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     defer std.heap.page_allocator.free(buffer);
     var out = std.Io.Writer.fixed(buffer);
     try std.json.Stringify.value(compose.Snapshot{
+        .runtime_secrets = self.pool.?.records[0].runtime_secrets,
         .parallelism = @min(compose.parallel_max, self.pool.?.all().len),
         .capacity = @intCast(self.pool.?.all().len),
         .containers = containers[0..count],
@@ -441,6 +470,43 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const path = std.mem.sliceTo(request.path, '?');
     const post = std.mem.eql(u8, request.method, "POST");
     std.log.info("Wick {s} {s}", .{ request.method, request.path });
+    if (self.image_store) |store| {
+        if (post and std.mem.startsWith(u8, path, "/images/")) self.catalog.clear();
+        if (std.mem.eql(u8, path, "/system/df") and std.mem.eql(u8, request.method, "GET"))
+            return @import("disk_usage.zig").handle(self, store, fd, request.path);
+        // Engine v1.52 SystemInfo. Buildx v0.39.1 util/dockerutil/features.go
+        // selects the Docker exporter when DriverStatus has no OCI snapshotter.
+        if (std.mem.eql(u8, path, "/info") and std.mem.eql(u8, request.method, "GET")) {
+            var bytes: [256]u8 = undefined;
+            var out = std.Io.Writer.fixed(&bytes);
+            try std.json.Stringify.value(.{
+                .Driver = "wick",
+                .DriverStatus = &[_][2][]const u8{},
+                .OSType = "linux",
+                .Architecture = "aarch64",
+                .NCPU = self.guest_cpus,
+            }, .{}, &out);
+            return respond(fd, "200 OK", out.buffered());
+        }
+        const Prune = @import("Prune.zig");
+        if (Prune.matches(request)) {
+            if (self.catalog.suspended) return respond(fd, "409 Conflict", "{}");
+            var prune: Prune = .{};
+            prune.capture(self) catch return respond(fd, "409 Conflict", "{}");
+            prune.run(store, request);
+            return prune.complete(fd);
+        }
+        if (request.upload or
+            (std.mem.eql(u8, path, "/images/get") and std.mem.eql(u8, request.method, "GET")))
+            return @import("archive.zig").handle(store, fd, request, &self.import_cache);
+        if (std.mem.startsWith(u8, path, "/images/") and !std.mem.eql(u8, path, "/images/create")) {
+            return @import("catalog.zig").handle(self, store, fd, request) catch |err| {
+                if (err == error.FileNotFound)
+                    return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
+                return err;
+            };
+        }
+    }
     if (self.image_stage != null and std.mem.eql(u8, request.method, "GET") and
         std.mem.eql(u8, path, "/containers/json"))
         return self.detached.list(self, fd, request.path);
@@ -509,10 +575,10 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
     try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
-fn pullImage(self: *Server, fd: i32, path: []const u8) !void {
+pub fn pullImage(self: *Server, fd: i32, path: []const u8) !void {
     const store = self.image_store orelse
         return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
-    var decoded: [106]u8 = undefined;
+    var decoded: [512]u8 = undefined;
     const ref = @import("pull.zig").fromQuery(path, &decoded) catch
         return respond(fd, "400 Bad Request", "{\"message\":\"Unsupported image reference\"}");
     const digest = self.registry.download(store, ref) catch |err| {
@@ -559,6 +625,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             Cmd: ?[]const []const u8 = null,
             Env: ?[]const []const u8 = null,
             Entrypoint: ?[]const []const u8 = null,
+            WickSecrets: ?[]const u8 = null,
             WickCompose: ?compose.Owner = null,
             HostConfig: @import("mount.zig").HostConfig,
             Volumes: ?std.json.Value = null,
@@ -630,6 +697,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     return error.ConflictingMounts;
             }
         }
+        if (value.WickSecrets != null and (!image_run or self.pool == null or !self.primary().runtime_secrets))
+            return error.RuntimeSecretsUnavailable;
         const bind = if (named) |v| v.source != .volume else false;
         const plan: mounts.Plan = if (named != null)
             .empty
@@ -710,6 +779,13 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     }
                 } else try store.prepare(dir, digest, &self.prepared);
             }
+            // Preparation may defer this request. Decode only on the final pass.
+            var pending: ?*@import("runtime_secrets.zig").Packet = null;
+            defer if (pending) |packet| packet.destroy();
+            if (value.WickSecrets) |encoded| {
+                pending = try std.heap.page_allocator.create(@import("runtime_secrets.zig").Packet);
+                try pending.?.decode(encoded, if (named) |v| v.target else null);
+            }
             store.stageMounted(
                 dir,
                 value.Image,
@@ -732,6 +808,8 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                     return respond(fd, "404 Not Found", "{\"message\":\"No such image\"}");
                 return err;
             };
+            self.secrets = pending;
+            pending = null;
             self.staged = true;
         }
         errdefer self.clearStage();
@@ -1000,6 +1078,8 @@ pub fn limit(self: *const Server) u8 {
 }
 
 fn clearStage(self: *Server) void {
+    if (self.secrets) |packet| packet.destroy();
+    self.secrets = null;
     if (!self.staged) return;
     const io = self.image_store.?.io;
     const dir = self.image_stage.?;

@@ -56,6 +56,7 @@ pub const Container = struct {
 };
 
 pub const Snapshot = struct {
+    runtime_secrets: bool = false,
     parallelism: u8 = 1,
     capacity: u16 = @import("../slots.zig").legacy,
     containers: []const Container,

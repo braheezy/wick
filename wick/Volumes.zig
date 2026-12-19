@@ -17,7 +17,7 @@ const Name = struct {
         return name;
     }
 
-    fn slice(self: *const Name) []const u8 {
+    pub fn slice(self: *const Name) []const u8 {
         return self.data[0..self.len];
     }
 };

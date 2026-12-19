@@ -6,52 +6,117 @@ const c = @import("c");
 const Str = []const u8;
 
 pub fn main(init: std.process.Init.Minimal) !void {
-    var arg_memory: [1024]u8 = undefined;
+    var arg_memory: [4096]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&arg_memory);
     const args = init.args.toSlice(fixed.allocator()) catch std.process.exit(125);
     const host = init.environ.getPosix("DOCKER_HOST") orelse "";
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "build")) {
+        buildCommand(args[2..], host, init.environ) catch |err| {
+            std.debug.print("wick build: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        return;
+    }
     if (args.len >= 2 and std.mem.eql(u8, args[1], "compose")) {
-        composeCommand(args[2..], host) catch |err| {
+        composeCommand(args[2..], host, init.environ) catch |err| {
             std.debug.print("wick compose: {s}\n", .{@errorName(err)});
             if (err == error.Usage) std.debug.print("{s}", .{@import("compose/cli.zig").usage});
             std.process.exit(1);
         };
         return;
     }
-    if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 6 or args.len > 38 or
-        !std.mem.eql(u8, args[1], "run") or !std.mem.eql(u8, args[2], "--rm") or
-        !std.mem.eql(u8, args[3], "--network") or !std.mem.eql(u8, args[4], "none"))
+    if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 5 or args.len > 70 or
+        !std.mem.eql(u8, args[1], "run"))
     {
-        std.debug.print("usage: DOCKER_HOST=unix:///path/to/docker.sock wick run --rm --network none IMAGE [COMMAND...]\n", .{});
+        std.debug.print("usage: DOCKER_HOST=unix:///path/to/docker.sock wick run --rm --network none [--secret id=NAME,src=FILE|env=VAR[,type=env,target=NAME]] IMAGE [COMMAND...]\n", .{});
         std.process.exit(125);
     }
-    const code = run(host["unix://".len..], args[5], args[6..]) catch |err| {
+    const code = run(host, args[2..], init.environ) catch |err| {
         std.debug.print("wick run: {s}\n", .{@errorName(err)});
         std.process.exit(125);
     };
     std.process.exit(code);
 }
 
-fn composeCommand(args: []const [:0]const u8, host: Str) !void {
+fn buildCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ) !void {
+    try @import("compose/execute.zig").verifyEngine(host);
+    const builder = @import("buildx.zig"){ .host = host, .environ = environ };
+    try builder.build(args);
+}
+
+fn composeCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var output: std.Io.Writer.Allocating = .init(arena.allocator());
-    try @import("compose/cli.zig").run(arena.allocator(), args, host, &output.writer);
+    try @import("compose/cli.zig").run(arena.allocator(), args, host, environ, &output.writer);
     try writeAll(1, output.written());
 }
 
-fn run(path: Str, image: Str, args: []const [:0]const u8) !u8 {
-    var storage: [8192]u8 = undefined;
+fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, response: *Response) ![64]u8 {
+    const runtime = @import("runtime_secrets.zig");
+    const path = host["unix://".len..];
+    var packet = runtime.Packet{};
+    defer runtime.wipe(packet.bytes[0..packet.len]);
+    var remove = false;
+    var isolated = false;
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < argv.len) {
+        const arg = argv[i];
+        if (!remove and std.mem.eql(u8, arg, "--rm")) {
+            remove = true;
+            i += 1;
+            continue;
+        }
+        if (!isolated and std.mem.eql(u8, arg, "--network") and i + 1 < argv.len and std.mem.eql(u8, argv[i + 1], "none")) {
+            isolated = true;
+            i += 2;
+            continue;
+        }
+        if (!isolated and std.mem.eql(u8, arg, "--network=none")) {
+            isolated = true;
+            i += 1;
+            continue;
+        }
+        const spec = if (std.mem.eql(u8, arg, "--secret")) blk: {
+            i += 1;
+            if (i == argv.len) return error.MissingSecret;
+            break :blk argv[i];
+        } else if (std.mem.startsWith(u8, arg, "--secret=")) arg[9..] else break;
+        if (count == runtime.limit) return error.TooManySecrets;
+        count += 1;
+        const source = try @import("secret_source.zig").parse(spec);
+        try source.append(&packet, environ);
+        i += 1;
+    }
+    if (!remove or !isolated or i == argv.len or argv.len - i > 33 or std.mem.startsWith(u8, argv[i], "-")) return error.InvalidArguments;
+    const image = argv[i];
+    const args = argv[i + 1 ..];
+    var encoded: [runtime.encoded_max]u8 = undefined;
+    defer if (packet.len != 0) runtime.wipe(&encoded);
+    if (packet.len != 0 and !try @import("compose/execute.zig").supportsSecrets(host)) return error.RuntimeSecretsUnavailable;
+    var storage: [30000]u8 = undefined;
+    defer if (packet.len != 0) runtime.wipe(&storage);
     var body = std.Io.Writer.fixed(&storage);
     try std.json.Stringify.value(.{
         .Image = image,
+        .WickSecrets = if (packet.len == 0) null else try packet.encode(&encoded),
         .Cmd = args,
         .AttachStdout = true,
         .AttachStderr = true,
         .HostConfig = .{ .NetworkMode = "none", .AutoRemove = true },
     }, .{}, &body);
+    return createLocal(path, "/create", body.buffered(), response) catch |err| {
+        if (err != error.MissingImage) return err;
+        try pull(path, image, response);
+        return createLocal(path, "/create", body.buffered(), response);
+    };
+}
+
+fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ) !u8 {
+    const path = host["unix://".len..];
     var response = Response{};
-    const id = try create(path, image, "/create", body.buffered(), &response);
+    const id = try createRun(host, argv, environ, &response);
     const attach = try response.post(path, &id, "/attach?stream=1&stdout=1&stderr=1", "", 101);
     defer _ = c.close(attach);
     if (response.len != 0) return error.EarlyOutput;
@@ -69,12 +134,8 @@ fn run(path: Str, image: Str, args: []const [:0]const u8) !u8 {
     return result.value.StatusCode;
 }
 
-pub fn create(path: Str, image: Str, route: Str, body: Str, response: *Response) ![64]u8 {
-    const fd = response.post(path, "", route, body, 201) catch |err| blk: {
-        if (err != error.MissingImage) return err;
-        try pull(path, image, response);
-        break :blk try response.post(path, "", route, body, 201);
-    };
+pub fn createLocal(path: Str, route: Str, body: Str, response: *Response) ![64]u8 {
+    const fd = try response.post(path, "", route, body, 201);
     defer _ = c.close(fd);
     try response.finish(fd);
     const result = try std.json.parseFromSlice(struct { Id: Str }, std.heap.page_allocator, response.data[0..response.len], .{ .ignore_unknown_fields = true });
@@ -218,8 +279,12 @@ pub const Response = struct {
 };
 
 test {
+    _ = @import("secret_source.zig");
+    _ = @import("runtime_secrets.zig");
     _ = @import("compose/model.zig");
     _ = @import("compose/plan.zig");
     _ = @import("compose/execute.zig");
     _ = @import("compose/cli.zig");
+    _ = @import("compose/bake.zig");
+    _ = @import("compose/build_config.zig");
 }

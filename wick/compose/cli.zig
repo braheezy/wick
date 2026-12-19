@@ -7,8 +7,11 @@ const Str = []const u8;
 const eq = std.mem.eql;
 
 pub const usage =
-    \\wick compose [-f FILE] [-p PROJECT] [--dry-run] [--parallel N] plan | up -d | ps | down
-    \\wick compose [-f FILE] [-p PROJECT] config [--format json | --services | --images | -q]
+    \\wick compose [-f FILE] [-p PROJECT] [--env-file FILE...] [--dry-run] [--parallel N] plan | ps | down
+    \\wick compose [OPTIONS] up -d [--build | --no-build] [--force-recreate]
+    \\wick compose [OPTIONS] build [--builder NAME] [--with-dependencies] [--print]
+    \\                   [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]
+    \\wick compose [-f FILE] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | -q]
     \\
 ;
 
@@ -36,15 +39,22 @@ pub fn run(
     arena: std.mem.Allocator,
     args: []const [:0]const u8,
     host: Str,
+    environ: std.process.Environ,
     out: *std.Io.Writer,
 ) !void {
     if (args.len == 1 and eq(u8, args[0], "--help")) return out.writeAll(usage);
+    var env_files: std.ArrayList(Str) = .empty;
     var file: ?[:0]const u8 = null;
     var project: ?Str = null;
     var i: usize = 0;
     var dry = false;
     var parallel: ?u8 = null;
     while (i < args.len and std.mem.startsWith(u8, args[i], "-")) {
+        if (std.mem.startsWith(u8, args[i], "--env-file=")) {
+            try env_files.append(arena, args[i]["--env-file=".len..]);
+            i += 1;
+            continue;
+        }
         if (eq(u8, args[i], "--dry-run")) {
             dry = true;
             i += 1;
@@ -58,7 +68,9 @@ pub fn run(
         }
         if (i + 1 >= args.len) return error.Usage;
         const flag = args[i];
-        if (eq(u8, flag, "--parallel")) {
+        if (eq(u8, flag, "--env-file")) {
+            try env_files.append(arena, args[i + 1]);
+        } else if (eq(u8, flag, "--parallel")) {
             if (parallel != null) return error.Usage;
             parallel = try parallelLimit(args[i + 1]);
         } else if (eq(u8, flag, "-f") or eq(u8, flag, "--file")) {
@@ -70,14 +82,51 @@ pub fn run(
         i += 2;
     }
     if (i == args.len) return error.Usage;
-    const flags = args[i + 1 ..];
+    var flags = args[i + 1 ..];
+    var resolve_files = true;
+    if (eq(u8, args[i], "config")) {
+        const filtered = try arena.alloc([:0]const u8, flags.len);
+        var n: usize = 0;
+        for (flags) |arg| {
+            if (eq(u8, arg, "--no-env-resolution")) {
+                resolve_files = false;
+                continue;
+            }
+            filtered[n] = arg;
+            n += 1;
+        }
+        flags = filtered[0..n];
+    }
     const flag = if (flags.len == 0) "" else flags[0];
     const json = flags.len == 2 and eq(u8, flag, "--format") and eq(u8, flags[1], "json");
     const command = std.meta.stringToEnum(plan.Command, args[i]);
+    var force = false;
+    var builds: @import("bake.zig").Options = .{};
     if (command) |op| {
-        if (op == .up) {
-            if (flags.len != 1) return error.Usage;
-            if (!eq(u8, flag, "-d") and !eq(u8, flag, "--detach")) return error.Usage;
+        if (op == .build) {
+            const values = try arena.alloc(Str, flags.len);
+            for (flags, values) |arg, *v| v.* = arg;
+            try builds.parse(arena, values);
+            dry = dry or builds.dry;
+        } else if (op == .up or op == .plan) {
+            var detached = op == .plan;
+            for (flags) |arg| {
+                if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
+                    if (detached) return error.Usage;
+                    detached = true;
+                } else if (eq(u8, arg, "--dry-run")) {
+                    dry = true;
+                } else if (eq(u8, arg, "--force-recreate")) {
+                    force = true;
+                } else if (builds.mode != .auto) {
+                    return error.Usage;
+                } else if (eq(u8, arg, "--build")) {
+                    builds.mode = .force;
+                } else if (eq(u8, arg, "--no-build")) {
+                    builds.mode = .never;
+                } else return error.Usage;
+            }
+            if (!detached) return error.Usage;
         } else if (flags.len != 0) return error.Usage;
     } else if (!eq(u8, args[i], "config") or (flags.len > 1 and !json)) return error.Usage;
 
@@ -102,7 +151,12 @@ pub fn run(
     defer c.free(absolute);
     const fallback = std.fs.path.basename(std.mem.span(absolute));
     var diagnostic: model.Diagnostic = .{};
-    const result = model.normalize(arena, bytes[0..len], .{
+    var vars = @import("Variables.zig"){ .arena = arena, .host = environ };
+    try @import("dotenv.zig").project(&vars, std.mem.span(absolute), env_files.items);
+    var result = model.normalize(arena, bytes[0..len], .{
+        .variables = &vars,
+        .resolve_files = resolve_files and command != .build and command != .down and
+            command != .ps and !eq(u8, flag, "--services"),
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = project,
@@ -113,20 +167,26 @@ pub fn run(
         return err;
     };
     if (command) |op| {
+        builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
+        builds.directory = std.mem.span(absolute);
         return @import("execute.zig").run(arena, result.object, .{
             .host = host,
+            .environ = environ,
+            .builds = builds,
+            .force = force,
             .parallel = parallel orelse wire.parallel_default,
             .command = op,
             .dry = dry or op == .plan,
         }, out);
     }
     if (json or flags.len == 0 or eq(u8, flag, "--format=json")) {
+        try vars.transform(&result, true);
         try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
         try out.writeByte('\n');
     } else if (eq(u8, flag, "--services") or eq(u8, flag, "--images")) {
         const services = result.object.get("services").?.object;
-        for (services.keys(), services.values()) |key, service| {
-            const image = service.object.get("image").?.string;
+        for (services.keys()) |key| {
+            const image = try model.imageName(arena, result.object, key);
             try out.print("{s}\n", .{if (eq(u8, flag, "--images")) image else key});
         }
     } else if (!eq(u8, flag, "-q") and !eq(u8, flag, "--quiet")) return error.Usage;

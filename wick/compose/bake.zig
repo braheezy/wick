@@ -1,0 +1,412 @@
+// Docker Buildx v0.39.1 bake/bake.go (Group, Target, linked targets)
+// and commands/bake.go. Generate one JSON document per solve. The plugin
+// owns session transfer, parallel execution, caching and Docker export.
+const std = @import("std");
+const config = @import("build_config.zig");
+const model = @import("model.zig");
+const wire = @import("wire.zig");
+const Ref = @import("../reference.zig").Ref;
+const Str = []const u8;
+const Map = std.json.ObjectMap;
+const Value = std.json.Value;
+const Allocator = std.mem.Allocator;
+const eq = std.mem.eql;
+
+pub const Options = struct {
+    mode: enum { auto, force, never } = .auto,
+    builder: ?Str = null,
+    directory: Str = ".",
+    print: bool = false,
+    dry: bool = false,
+    dependencies: bool = false,
+    pull: bool = false,
+    no_cache: bool = false,
+    arguments: Map = .empty,
+    names: Map = .empty,
+
+    pub fn parse(self: *Options, arena: Allocator, flags: []const Str) !void {
+        var i: usize = 0;
+        while (i < flags.len) : (i += 1) {
+            const flag = flags[i];
+            if (eq(u8, flag, "--print")) {
+                self.print = true;
+            } else if (eq(u8, flag, "--dry-run")) {
+                self.dry = true;
+            } else if (eq(u8, flag, "--with-dependencies")) {
+                self.dependencies = true;
+            } else if (eq(u8, flag, "--pull")) {
+                self.pull = true;
+            } else if (eq(u8, flag, "--no-cache")) {
+                self.no_cache = true;
+            } else if (option(flag, "--builder")) {
+                self.builder = try argument(flags, &i);
+            } else if (option(flag, "--build-arg")) {
+                const arg = try argument(flags, &i);
+                const key = std.mem.sliceTo(arg, '=');
+                if (key.len == 0) return error.Usage;
+                try self.arguments.put(arena, key, if (key.len == arg.len) .null else .{ .string = arg[key.len + 1 ..] });
+            } else if (std.mem.startsWith(u8, flag, "-")) {
+                return error.Usage;
+            } else try self.names.put(arena, flag, .null);
+        }
+    }
+
+    fn option(flag: Str, comptime key: Str) bool {
+        return eq(u8, flag, key) or std.mem.startsWith(u8, flag, key ++ "=");
+    }
+
+    fn argument(flags: []const Str, i: *usize) !Str {
+        const flag = flags[i.*];
+        if (std.mem.findScalar(u8, flag, '=')) |pos| return flag[pos + 1 ..];
+        i.* += 1;
+        if (i.* == flags.len) return error.Usage;
+        return flags[i.*];
+    }
+};
+
+pub const Selection = struct {
+    selected: [model.services_max]bool = @splat(false),
+
+    // An explicit build traverses runtime dependencies only on request.
+    // Linked build contexts are always part of the same solve.
+    pub fn explicit(services: Map, options: Options) !Selection {
+        var result = Selection{};
+        if (options.names.count() == 0) {
+            @memset(result.selected[0..services.count()], true);
+        }
+        for (options.names.keys()) |name| {
+            const i = services.getIndex(name) orelse return error.UnknownService;
+            result.selected[i] = true;
+        }
+        result.expand(services, options.dependencies);
+        return result;
+    }
+
+    pub fn startup(services: Map, images: []const wire.Image, options: Options) !Selection {
+        if (services.count() != images.len) return error.MissingImageStatus;
+        var result = Selection{};
+        for (services.values(), images, 0..) |service, image, i| {
+            const policy = if (service.object.get("pull_policy")) |p| p.string else "missing";
+            const missing = image.digest == null;
+            const allowed = !model.neverPull(service.object);
+            if (service.object.contains("build")) {
+                result.selected[i] = switch (options.mode) {
+                    .force => true,
+                    .never => false,
+                    .auto => eq(u8, policy, "build") or (allowed and missing),
+                };
+                if (missing and !result.selected[i]) return error.BuildRequired;
+            } else if (missing and !allowed) return error.MissingImage;
+        }
+        result.expand(services, false);
+        return result;
+    }
+
+    fn expand(self: *Selection, services: Map, runtime: bool) void {
+        for (0..services.count()) |_| {
+            var changed = false;
+            for (services.values(), 0..) |item, i| {
+                if (!self.selected[i]) continue;
+                if (runtime) {
+                    if (item.object.get("depends_on")) |deps| {
+                        for (deps.object.keys()) |key| {
+                            const j = services.getIndex(key).?;
+                            if (!self.selected[j]) changed = true;
+                            self.selected[j] = true;
+                        }
+                    }
+                }
+                for (config.contexts(item.object).values()) |ctx| {
+                    const key = config.dependency(ctx) orelse continue;
+                    const j = services.getIndex(key).?;
+                    if (!self.selected[j]) changed = true;
+                    self.selected[j] = true;
+                }
+            }
+            if (!changed) break;
+        }
+        for (services.values(), 0..) |item, i| {
+            if (!item.object.contains("build")) self.selected[i] = false;
+        }
+    }
+
+    pub fn any(self: *const Selection) bool {
+        return std.mem.findScalar(bool, &self.selected, true) != null;
+    }
+
+    pub fn describe(self: *const Selection, services: Map, out: *std.Io.Writer) !void {
+        for (services.keys(), 0..) |name, i| {
+            if (self.selected[i]) try out.print("build {s}\n", .{name});
+        }
+    }
+};
+
+fn targetName(arena: Allocator, services: Map, i: usize) !Str {
+    const id = try std.fmt.allocPrint(arena, "svc-{d}-{s}", .{ i, services.keys()[i] });
+    std.mem.replaceScalar(u8, id, '.', '-');
+    return id;
+}
+
+fn addTag(arena: Allocator, tags: *std.json.Array, seen: *Map, name: Str) !void {
+    const ref = try Ref.parseName(name);
+    if (ref.pinned()) return error.InvalidBuildTag;
+    const canonical = try std.fmt.allocPrint(arena, "{s}:{s}", .{ ref.name, ref.tag });
+    if (seen.contains(canonical)) return error.DuplicateBuildTag;
+    try seen.putNoClobber(arena, canonical, .null);
+    try tags.append(.{ .string = name });
+}
+
+pub fn document(arena: Allocator, project: Map, selection: Selection, opts: Options) !Str {
+    const services = project.get("services").?.object;
+    var targets: Map = .empty;
+    var names = std.json.Array.init(arena);
+    var seen: Map = .empty;
+    for (services.keys(), services.values(), 0..) |name, service, i| {
+        if (!selection.selected[i]) continue;
+        const id = try targetName(arena, services, i);
+        try names.append(.{ .string = id });
+        const build = service.object.get("build").?.object;
+        var target: Map = .empty;
+        if (build.get("secrets")) |grants| {
+            const secrets = try @import("secrets.zig").descriptors(arena, project, grants);
+            try target.put(arena, "secret", secrets);
+        }
+        var tags = std.json.Array.init(arena);
+        try addTag(arena, &tags, &seen, try model.imageName(arena, project, name));
+        if (build.get("tags")) |extra| {
+            for (extra.array.items) |tag| try addTag(arena, &tags, &seen, tag.string);
+        }
+        try target.put(arena, "tags", .{ .array = tags });
+        var platforms = std.json.Array.init(arena);
+        try platforms.append(.{ .string = "linux/arm64" });
+        try target.put(arena, "platforms", .{ .array = platforms });
+        for ([_]Str{ "context", "dockerfile", "target", "labels", "network" }) |key| {
+            if (build.get(key)) |value| try target.put(arena, key, value);
+        }
+        if (build.get("dockerfile_inline")) |inline_file| {
+            try target.put(arena, "dockerfile-inline", inline_file);
+        }
+        if (opts.no_cache or build.contains("no_cache")) {
+            try target.put(arena, "no-cache", .{ .bool = true });
+        }
+        if (opts.pull or build.contains("pull")) try target.put(arena, "pull", .{ .bool = true });
+        var args: Map = .empty;
+        if (build.get("args")) |defaults| {
+            for (defaults.object.keys(), defaults.object.values()) |key, v| {
+                try args.put(arena, key, v);
+            }
+        }
+        for (opts.arguments.keys(), opts.arguments.values()) |key, v| {
+            try args.put(arena, key, v);
+        }
+        if (args.count() != 0) try target.put(arena, "args", .{ .object = args });
+        var contexts: Map = .empty;
+        const inputs = config.contexts(service.object);
+        for (inputs.keys(), inputs.values()) |key, v| {
+            const path = if (config.dependency(v)) |dep| blk: {
+                const j = services.getIndex(dep).?;
+                std.debug.assert(selection.selected[j]);
+                const linked = try targetName(arena, services, j);
+                break :blk try std.fmt.allocPrint(arena, "target:{s}", .{linked});
+            } else v.string;
+            try contexts.put(arena, key, .{ .string = path });
+        }
+        if (contexts.count() != 0) try target.put(arena, "contexts", .{ .object = contexts });
+        try targets.putNoClobber(arena, id, .{ .object = target });
+    }
+    const bytes = try std.json.Stringify.valueAlloc(arena, .{
+        .group = .{ .default = .{ .targets = Value{ .array = names } } },
+        .target = Value{ .object = targets },
+    }, .{ .whitespace = .indent_2 });
+    // Bake accepts HCL JSON. Never let literal inputs become HCL expressions.
+    if (std.mem.find(u8, bytes, "${") != null or std.mem.find(u8, bytes, "%{") != null) {
+        return error.UnsupportedInterpolation;
+    }
+    return bytes;
+}
+
+// Buildx v0.39.1 rejects --jobs below the target count for linked
+// targets. Merge overlapping context graphs, then batch independent
+// components. Ids are dense in first-service order, independent of YAML
+// traversal through a diamond. No layer crosses a process boundary here.
+const Groups = struct {
+    ids: [model.services_max]usize = undefined,
+    count: usize = 0,
+    linked: bool = false,
+
+    fn init(services: Map, selection: Selection) Groups {
+        var result = Groups{};
+        const ids = result.ids[0..services.count()];
+        for (ids, 0..) |*id, i| id.* = i;
+        for (services.values(), 0..) |service, i| {
+            if (!selection.selected[i]) continue;
+            for (config.contexts(service.object).values()) |ctx| {
+                const name = config.dependency(ctx) orelse continue;
+                const j = services.getIndex(name).?;
+                std.debug.assert(selection.selected[j]);
+                const from = ids[j];
+                if (ids[i] == from) continue;
+                result.linked = true;
+                for (ids) |*id| {
+                    if (id.* == from) id.* = ids[i];
+                }
+            }
+        }
+        var dense: [model.services_max]?usize = @splat(null);
+        for (ids, 0..) |*id, i| {
+            if (!selection.selected[i]) continue;
+            if (dense[id.*] == null) {
+                dense[id.*] = result.count;
+                result.count += 1;
+            }
+            id.* = dense[id.*].?;
+        }
+        return result;
+    }
+};
+
+pub const Solve = struct {
+    environ: std.process.Environ,
+    host: Str,
+    opts: Options,
+    limit: u8,
+
+    pub fn run(
+        self: Solve,
+        arena: Allocator,
+        project: Map,
+        selection: Selection,
+        bytes: Str,
+    ) !void {
+        const services = project.get("services").?.object;
+        try @import("secrets.zig").preflight(project, &selection.selected, self.environ);
+        const groups = Groups.init(services, selection);
+        std.debug.assert(self.limit > 0 and groups.count > 0);
+        if (!groups.linked or groups.count <= self.limit) {
+            return self.invoke(bytes, !groups.linked, &.{});
+        }
+        var start: usize = 0;
+        while (start < groups.count) : (start += self.limit) {
+            var targets: std.ArrayList(Str) = .empty;
+            for (0..services.count()) |i| {
+                if (!selection.selected[i]) continue;
+                const group = groups.ids[i];
+                if (group >= start and group < start + self.limit) {
+                    try targets.append(arena, try targetName(arena, services, i));
+                }
+            }
+            std.debug.assert(targets.items.len > 0);
+            try self.invoke(bytes, false, targets.items);
+        }
+    }
+
+    fn invoke(self: Solve, bytes: Str, jobs_flag: bool, targets: []const Str) !void {
+        const builder = @import("../buildx.zig"){
+            .environ = self.environ,
+            .host = self.host,
+            .builder = self.opts.builder,
+            .directory = self.opts.directory,
+        };
+        var buf: [4]u8 = undefined;
+        const base = [_]Str{ "--load", "--file", "-" };
+        var argv: [base.len + 2 + model.services_max]Str = undefined;
+        @memcpy(argv[0..base.len], &base);
+        var count: usize = base.len;
+        if (jobs_flag) {
+            argv[count] = "--jobs";
+            argv[count + 1] = try std.fmt.bufPrint(&buf, "{d}", .{self.limit});
+            count += 2;
+        }
+        @memcpy(argv[count..][0..targets.len], targets);
+        try builder.run(.bake, argv[0 .. count + targets.len], bytes);
+    }
+};
+
+// Linked build inputs always travel together. A runtime dependency enters
+// the build graph only with --with-dependencies, even in reverse file order.
+test "selected Bake graph preserves explicit args and resolves target links" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = (try model.normalize(arena,
+        \\services:
+        \\  api:
+        \\    build:
+        \\      context: ../src
+        \\      args: {MODE: old}
+        \\      tags: [demo:second]
+        \\      additional_contexts: [foundation=service:base, assets=./assets]
+        \\    depends_on: [db]
+        \\  db: {image: test/db, build: .}
+        \\  base: {build: {dockerfile_inline: "FROM scratch"}}
+    , .{ .fallback = "demo", .directory = "/work/project" })).object;
+    const services = project.get("services").?.object;
+    var opts = Options{};
+    try opts.parse(arena, &.{ "api", "--build-arg", "MODE=a=b", "--no-cache", "--pull" });
+    const chosen = try Selection.explicit(services, opts);
+    try t.expectEqualSlices(bool, &.{ true, false, true }, chosen.selected[0..3]);
+    const bytes = try document(arena, project, chosen, opts);
+    const result = try std.json.parseFromSliceLeaky(Value, arena, bytes, .{});
+    const targets = result.object.get("target").?.object;
+    try t.expectEqual(2, targets.count());
+    const api = targets.get("svc-0-api").?.object;
+    try t.expectEqualStrings("/work/src", api.get("context").?.string);
+    try t.expectEqualStrings("a=b", api.get("args").?.object.get("MODE").?.string);
+    try t.expectEqualStrings("demo-api", api.get("tags").?.array.items[0].string);
+    try t.expectEqualStrings("demo:second", api.get("tags").?.array.items[1].string);
+    try t.expect(api.get("no-cache").?.bool and api.get("pull").?.bool);
+    const ctx = api.get("contexts").?.object;
+    try t.expectEqualStrings("target:svc-2-base", ctx.get("foundation").?.string);
+    try t.expectEqualStrings("/work/project/assets", ctx.get("assets").?.string);
+    opts.dependencies = true;
+    const all = try Selection.explicit(services, opts);
+    try t.expect(all.selected[1]);
+    const groups = Groups.init(services, all);
+    try t.expectEqual(2, groups.count);
+    try t.expectEqualSlices(usize, &.{ 0, 1, 0 }, groups.ids[0..3]);
+    try opts.parse(arena, &.{"unknown"});
+    try t.expectError(error.UnknownService, Selection.explicit(services, opts));
+}
+
+test "build policies distinguish missing images, forced rebuilds and no-build" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(arena,
+        \\services:
+        \\  api: {build: .}
+        \\  db: {build: ., pull_policy: build}
+        \\  worker: {image: alpine}
+    , .{ .fallback = "demo" });
+    const services = project.object.get("services").?.object;
+    var images = [_]wire.Image{
+        .{ .name = "demo-api", .digest = "abc" },
+        .{ .name = "demo-db", .digest = "def" },
+        .{ .name = "alpine", .digest = null },
+    };
+    const auto = try Selection.startup(services, &images, .{});
+    try t.expectEqualSlices(bool, &.{ false, true, false }, auto.selected[0..3]);
+    const force = try Selection.startup(services, &images, .{ .mode = .force });
+    try t.expectEqualSlices(bool, &.{ true, true, false }, force.selected[0..3]);
+    const skip = try Selection.startup(services, &images, .{ .mode = .never });
+    try t.expect(!skip.any());
+    images[0].digest = null;
+    const disabled = Options{ .mode = .never };
+    try t.expectError(error.BuildRequired, Selection.startup(services, &images, disabled));
+    try t.expectError(error.MissingImageStatus, Selection.startup(services, &.{}, .{}));
+}
+
+test "two selected targets cannot overwrite the same canonical tag" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = (try model.normalize(arena,
+        \\services:
+        \\  a: {build: .}
+        \\  b: {build: {tags: ['docker.io/library/demo-a:latest']}}
+    , .{ .fallback = "demo" })).object;
+    const all = try Selection.explicit(project.get("services").?.object, .{});
+    try std.testing.expectError(error.DuplicateBuildTag, document(arena, project, all, .{}));
+}

@@ -177,12 +177,14 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     try Server.respond(fd, "200 OK", result.buffered());
 }
 
-fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.Writer) !void {
+pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.Writer) !void {
     const id: []const u8 = &server.identity;
     var full: [65]u8 = undefined;
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var status: [32]u8 = undefined;
+    const volumes = [_]struct { Type: []const u8 = "volume", Name: []const u8 }{.{ .Name = self.volumeName() }};
     try std.json.Stringify.value(.{
+        .Mounts = volumes[0..@as(usize, @intFromBool(self.volume_len != 0))],
         .Id = id,
         .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
         .Image = self.image[0..self.image_len],

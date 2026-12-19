@@ -78,6 +78,5 @@ fn scalar(self: *Parser) ![]const u8 {
     if (data.tag != null) return error.UnsupportedTag;
     const text = data.value[0..data.length];
     if (std.mem.findScalar(u8, text, 0) != null) return error.InvalidScalar;
-    if (std.mem.findScalar(u8, text, '$') != null) return error.UnsupportedInterpolation;
     return self.arena.dupe(u8, text);
 }

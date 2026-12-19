@@ -4,14 +4,14 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
-const metadata_max = 512 * 1024;
+pub const metadata_max = 512 * 1024;
 const scratch_max = 8 * 1024 * 1024;
 const small_manifest_max = 16 * 1024;
 const small_scratch_bytes = 64 * 1024;
-const layer_max = 128 * 1024 * 1024;
-const layers_max = 32;
-const image_max = 128 * 1024 * 1024;
-pub const Digest = [64]u8;
+pub const layer_max = 128 * 1024 * 1024;
+pub const layers_max = 32;
+pub const image_max = 128 * 1024 * 1024;
+pub const Digest = @import("reference.zig").Digest;
 
 pub const Prepared = struct {
     index: u8 = 0,
@@ -31,81 +31,8 @@ pub const Prepared = struct {
     }
 };
 
-pub const Ref = struct {
-    name: Str,
-    tag: Str,
-
-    pub fn parseName(name: Str) !Ref {
-        var parts = std.mem.splitScalar(u8, name, ':');
-        const repository = parts.first();
-        const tag = parts.next() orelse "latest";
-        if (parts.next() != null) return error.InvalidReference;
-        return init(repository, tag);
-    }
-
-    pub fn init(repository: Str, tag: Str) !Ref {
-        const hub = "docker.io/";
-        const path = if (std.mem.startsWith(u8, repository, hub)) repository[hub.len..] else repository;
-        const official = "library/";
-        var name = path;
-        if (std.mem.startsWith(u8, path, official)) {
-            name = path[official.len..];
-            if (std.mem.indexOfScalar(u8, name, '/') != null) return error.InvalidReference;
-        }
-        const ref = Ref{ .name = name, .tag = tag };
-        try ref.validate();
-        return ref;
-    }
-
-    // Docker distribution/reference v0.6.0 regexp.go, restricted to Docker
-    // Hub with one optional namespace. A dotted first component is a host.
-    pub fn validate(self: Ref) !void {
-        if (self.name.len == 0 or self.name.len > 96) return error.InvalidReference;
-        if (self.tag.len == 0 or self.tag.len > 96) return error.InvalidReference;
-        if (!std.ascii.isAlphanumeric(self.tag[0]) and self.tag[0] != '_') return error.InvalidReference;
-        for (self.tag) |c| {
-            if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.')
-                return error.InvalidReference;
-        }
-        if (std.mem.indexOfScalar(u8, self.name, '/')) |slash| {
-            const namespace = self.name[0..slash];
-            if (std.mem.indexOfScalar(u8, namespace, '.') != null or
-                eq(namespace, "localhost") or eq(namespace, "library")) return error.InvalidReference;
-            try component(namespace);
-            try component(self.name[slash + 1 ..]);
-        } else try component(self.name);
-    }
-
-    fn component(part: Str) !void {
-        var i: usize = 0;
-        while (true) {
-            const start = i;
-            while (i < part.len and (std.ascii.isLower(part[i]) or std.ascii.isDigit(part[i]))) i += 1;
-            if (start == i) return error.InvalidReference;
-            if (i == part.len) return;
-            switch (part[i]) {
-                '.' => i += 1,
-                '_' => i += if (i + 1 < part.len and part[i + 1] == '_') @as(usize, 2) else 1,
-                '-' => while (i < part.len and part[i] == '-') {
-                    i += 1;
-                },
-                else => return error.InvalidReference,
-            }
-        }
-    }
-
-    pub fn prefix(self: Ref) Str {
-        return if (std.mem.indexOfScalar(u8, self.name, '/') == null) "library/" else "";
-    }
-
-    // @ cannot occur in a validated repository or tag. Keep old official keys.
-    fn filename(self: Ref, buffer: *[210]u8) !Str {
-        try self.validate();
-        const path = try std.fmt.bufPrint(buffer, "ref-{s}@{s}", .{ self.name, self.tag });
-        if (std.mem.indexOfScalar(u8, path, '/')) |slash| buffer[slash] = '@';
-        return path;
-    }
-};
+pub const Ref = @import("reference.zig").Ref;
+pub const key = @import("reference.zig").key;
 
 const Platform = struct {
     os: Str,
@@ -116,20 +43,20 @@ const Platform = struct {
         return self.variant == null or eq(self.variant.?, "v8");
     }
 };
-const Descriptor = struct {
+pub const Descriptor = struct {
     mediaType: Str,
     digest: Str,
     size: usize,
     platform: ?Platform = null,
 };
 const Index = struct { schemaVersion: u32, manifests: []const Descriptor };
-const Manifest = struct {
+pub const Manifest = struct {
     schemaVersion: u32,
     config: Descriptor,
     layers: []const Descriptor,
 };
 const launch = @import("launch.zig");
-const Config = struct {
+pub const Config = struct {
     config: ?launch.Defaults = null,
     architecture: Str,
     os: Str,
@@ -146,14 +73,6 @@ pub fn hash(data: Str) Digest {
     return std.fmt.bytesToHex(result, .lower);
 }
 
-fn key(raw: Str) !Digest {
-    if (raw.len != 71 or !std.mem.startsWith(u8, raw, "sha256:")) return error.InvalidDigest;
-    for (raw[7..]) |c| {
-        if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidDigest;
-    }
-    return raw[7..71].*;
-}
-
 fn select(index: Index) !Descriptor {
     if (index.schemaVersion != 2 or index.manifests.len > 256) return error.InvalidIndex;
     for (index.manifests) |item| {
@@ -163,6 +82,12 @@ fn select(index: Index) !Descriptor {
             eq(item.mediaType, "application/vnd.docker.distribution.manifest.v2+json")) return item;
     }
     return error.NoArm64Image;
+}
+
+// Darwin open(2), O_EXLOCK | O_NONBLOCK. Every writer holds the directory
+// for the session so prune cannot race a second Wick or standalone pull.
+pub fn lockStore(io: Io, dir: Io.Dir) !Io.File {
+    return dir.openFile(io, ".", .{ .lock = .exclusive, .lock_nonblocking = true });
 }
 
 pub const Store = struct {
@@ -210,6 +135,49 @@ pub const Store = struct {
         return buf;
     }
 
+    fn downloadLayer(self: Store, source: anytype, item: Descriptor, digest: Digest) !void {
+        var temp = try self.dir.createFileAtomic(self.io, &digest, .{
+            .replace = true,
+            .permissions = .fromMode(0o600),
+        });
+        defer temp.deinit(self.io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var file = temp.file.writer(self.io, &buffer);
+        var hashed = file.interface.hashed(std.crypto.hash.sha2.Sha256.init(.{}), &.{});
+        try source.streamLayer(item.digest, item.size, &hashed.writer);
+        try hashed.writer.flush();
+        try file.interface.flush();
+        const actual = std.fmt.bytesToHex(hashed.hasher.finalResult(), .lower);
+        if (!eq(&actual, &digest)) return error.DigestMismatch;
+        try temp.replace(self.io);
+    }
+
+    fn ensureLayer(self: Store, source: anytype, item: Descriptor) !void {
+        const digest = try key(item.digest);
+        var fresh = false;
+        const file = self.dir.openFile(self.io, &digest, .{
+            .follow_symlinks = false,
+        }) catch |err| blk: {
+            if (err != error.FileNotFound) return err;
+            try self.downloadLayer(source, item, digest);
+            fresh = true;
+            break :blk try self.dir.openFile(self.io, &digest, .{ .follow_symlinks = false });
+        };
+        defer file.close(self.io);
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file or stat.size != item.size) return error.CorruptCache;
+        if (source.verified.hit(digest, stat)) return;
+        if (!fresh) {
+            var map = try file.createMemoryMap(self.io, .{
+                .len = item.size,
+                .protection = .{ .read = true },
+            });
+            defer map.destroy(self.io);
+            if (!eq(&hash(map.memory), &digest)) return error.CorruptCache;
+        }
+        source.verified.remember(digest, stat);
+    }
+
     fn verify(self: Store, source: anytype, manifest: Manifest, arena: Allocator, builder: ?*launch.Builder) !void {
         if (manifest.schemaVersion != 2 or manifest.layers.len > layers_max)
             return error.InvalidManifest;
@@ -237,27 +205,81 @@ pub const Store = struct {
         var remaining: usize = image_max;
         for (manifest.layers, config.rootfs.diff_ids) |layer, diff_id| {
             _ = try key(diff_id);
-            if (!eq(layer.mediaType, "application/vnd.oci.image.layer.v1.tar+gzip") and
+            const raw = eq(layer.mediaType, "application/vnd.oci.image.layer.v1.tar");
+            if (!raw and !eq(layer.mediaType, "application/vnd.oci.image.layer.v1.tar+gzip") and
                 !eq(layer.mediaType, "application/vnd.docker.image.rootfs.diff.tar.gzip"))
                 return error.UnsupportedLayer;
             if (layer.size > remaining) return error.ImageTooLarge;
             remaining -= layer.size;
-            const payload = try self.obtain(source, layer, .layer);
-            defer self.allocator.free(payload);
-            if (builder) |b| try b.append(payload[0..layer.size], diff_id[7..]);
+            if (layer.size == 0 or layer.size > layer_max) return error.InvalidSize;
+            if (comptime @hasDecl(std.meta.Child(@TypeOf(source)), "streamLayer")) {
+                try self.ensureLayer(source, layer);
+                continue;
+            }
+            if (builder) |b| {
+                var data = try self.mapLayer(layer);
+                defer data.destroy(self.io);
+                if (raw) {
+                    try b.appendVerifiedRaw(data.memory, layer.digest, diff_id);
+                } else try b.append(data.memory, diff_id[7..]);
+            } else {
+                const payload = try self.obtain(source, layer, .layer);
+                self.allocator.free(payload);
+            }
         }
     }
 
+    // Immutable blobs are atomically published. Never truncate a mapped inode.
+    pub fn mapLayer(self: Store, layer: Descriptor) !Io.File.MemoryMap {
+        if (layer.size == 0 or layer.size > layer_max) return error.InvalidSize;
+        const digest = try key(layer.digest);
+        const file = try self.dir.openFile(self.io, &digest, .{ .follow_symlinks = false });
+        defer file.close(self.io);
+        if (try file.length(self.io) != layer.size) return error.CorruptCache;
+        var map = try file.createMemoryMap(self.io, .{
+            .len = layer.size,
+            .protection = .{ .read = true },
+        });
+        errdefer map.destroy(self.io);
+        if (!eq(&hash(map.memory), &digest)) return error.CorruptCache;
+        return map;
+    }
+
     const Offline = struct {
-        fn get(_: Offline, _: Route, _: Str, _: []u8) error{MissingBlob}!usize {
+        fn get(_: *const Offline, _: Route, _: Str, _: []u8) error{MissingBlob}!usize {
             return error.MissingBlob;
         }
     };
 
+    // Earlier main stores encoded the namespace separator as a second @.
+    // Preserve that key on refresh or removal instead of creating a second tag.
+    pub fn refPath(self: Store, ref: Ref, buf: *[224]u8) !Str {
+        const path = try ref.path(buf);
+        const slash = std.mem.findScalar(u8, path, '+') orelse return path;
+        if (ref.pinned() or std.mem.findScalar(u8, path, '~') != null) return path;
+        buf[slash] = '@';
+        self.dir.access(self.io, path, .{}) catch |err| {
+            if (err != error.FileNotFound) return err;
+            buf[slash] = '+';
+        };
+        return path;
+    }
+
     pub fn resolve(self: Store, name: Str) !Digest {
+        if (std.mem.startsWith(u8, name, "sha256:")) return @import("catalog.zig").byId(self, name);
         const ref = try Ref.parseName(name);
-        var buf: [210]u8 = undefined;
-        const path = try ref.filename(&buf);
+        var buf: [224]u8 = undefined;
+        const path = try self.refPath(ref, &buf);
+        return self.readRef(path) catch |err| {
+            if (err == error.FileNotFound and ref.pinned())
+                return @import("catalog.zig").byManifest(self, ref);
+            if (err == error.FileNotFound and name.len >= 12 and name.len <= 64)
+                return @import("catalog.zig").byId(self, name);
+            return err;
+        };
+    }
+
+    pub fn readRef(self: Store, path: Str) !Digest {
         const file = try self.dir.openFile(self.io, path, .{ .follow_symlinks = false });
         defer file.close(self.io);
         var raw: [72]u8 = undefined;
@@ -301,7 +323,7 @@ pub const Store = struct {
             if (err == error.OutOfMemory) return error.MetadataSpace;
             return err;
         };
-        try self.verify(Offline{}, manifest, arena, builder);
+        try self.verify(&Offline{}, manifest, arena, builder);
     }
 
     // One owner per unpinned base. Only publish after every diff ID passes.
@@ -389,16 +411,120 @@ pub const Store = struct {
         const arena = fixed.allocator();
         const root = try arena.alloc(u8, metadata_max);
         const n = try source.get(.manifests, ref.tag, root);
-        const descriptor = try select(try parse(Index, arena, root[0..n]));
-        const bytes = try self.obtain(source, descriptor, .manifest);
-        defer self.allocator.free(bytes);
-        const manifest = try parse(Manifest, arena, bytes[0..descriptor.size]);
+        const root_hash = hash(root[0..n]);
+        if (ref.pinned() and !eq(&root_hash, ref.tag[7..])) return error.DigestMismatch;
+        const info = try parse(
+            struct { manifests: ?[]const Descriptor = null, schemaVersion: u32 },
+            arena,
+            root[0..n],
+        );
+        var selected = root_hash;
+        var data: Str = root[0..n];
+        var owned: ?[]u8 = null;
+        defer if (owned) |bytes| self.allocator.free(bytes);
+        if (info.manifests) |entries| {
+            const descriptor = try select(.{
+                .schemaVersion = info.schemaVersion,
+                .manifests = entries,
+            });
+            selected = try key(descriptor.digest);
+            owned = try self.obtain(source, descriptor, .manifest);
+            data = owned.?[0..descriptor.size];
+        } else try self.put(root[0..n]);
+        const manifest = try parse(Manifest, arena, data);
         try self.verify(source, manifest, arena, null);
         // The reference is the only commit point. Failed refreshes leave it untouched.
-        var path: [210]u8 = undefined;
-        const name = try ref.filename(&path);
-        try self.publish(name, descriptor.digest);
-        return key(descriptor.digest);
+        try self.bind(ref, selected);
+        return selected;
+    }
+
+    pub fn bind(self: Store, ref: Ref, digest: Digest) !void {
+        var path: [224]u8 = undefined;
+        const name = try self.refPath(ref, &path);
+        const previous = self.readRef(name) catch |err| switch (err) {
+            error.FileNotFound, error.InvalidDigest => null,
+            else => return err,
+        };
+        if (previous) |old| {
+            if (eq(&old, &digest)) return;
+        } else try @import("catalog.zig").checkCapacity(self, 1);
+        try self.publish(name, &("sha256:".* ++ digest));
+    }
+
+    // Stage all names before the first rename. Only one writer holds the
+    // store. A failed rename restores already changed names in reverse order.
+    pub fn bindTags(self: Store, arena: Allocator, refs: []const Ref, digest: Digest) !void {
+        if (refs.len == 0 or refs.len > 32) return error.InvalidTagCount;
+        if (refs.len == 1) return self.bind(refs[0], digest);
+        const Change = struct {
+            path: Str,
+            old: ?Digest,
+            file: Io.File.Atomic = undefined,
+        };
+        const changes = try arena.alloc(Change, refs.len);
+        var count: usize = 0;
+        var added: usize = 0;
+        for (refs) |ref| {
+            var buf: [224]u8 = undefined;
+            const path = try self.refPath(ref, &buf);
+            const old = self.readRef(path) catch |err| switch (err) {
+                error.FileNotFound => null,
+                else => return err,
+            };
+            if (old) |previous| {
+                if (eq(&previous, &digest)) continue;
+            } else added += 1;
+            changes[count] = .{ .path = try arena.dupe(u8, path), .old = old };
+            count += 1;
+        }
+        try @import("catalog.zig").checkCapacity(self, added);
+        var staged: usize = 0;
+        defer for (changes[0..staged]) |*change| change.file.deinit(self.io);
+        for (changes[0..count]) |*change| {
+            change.file = try self.dir.createFileAtomic(self.io, change.path, .{
+                .replace = true,
+                .permissions = .fromMode(0o600),
+            });
+            staged += 1;
+            try change.file.file.writeStreamingAll(self.io, &("sha256:".* ++ digest));
+        }
+        var committed: usize = 0;
+        errdefer while (committed > 0) {
+            committed -= 1;
+            const change = changes[committed];
+            const restore = if (change.old) |old|
+                self.publish(change.path, &("sha256:".* ++ old))
+            else
+                self.dir.deleteFile(self.io, change.path);
+            restore catch |err| std.log.err("tag rollback failed: {s}", .{@errorName(err)});
+        };
+        for (changes[0..count]) |*change| {
+            try change.file.replace(self.io);
+            committed += 1;
+        }
+    }
+
+    pub fn put(self: Store, data: Str) !void {
+        try self.putVerified(hash(data), data);
+    }
+
+    pub fn putVerified(self: Store, digest: Digest, data: Str) !void {
+        if (data.len == 0) return error.InvalidSize;
+        for (digest) |ch| if (!std.ascii.isHex(ch)) return error.InvalidDigest;
+        const file = self.dir.openFile(self.io, &digest, .{
+            .follow_symlinks = false,
+        }) catch |err| {
+            if (err != error.FileNotFound) return err;
+            return self.publish(&digest, data);
+        };
+        defer file.close(self.io);
+        if (try file.length(self.io) != data.len) return error.CorruptCache;
+        var map = try file.createMemoryMap(self.io, .{
+            .len = data.len,
+            .protection = .{ .read = true },
+        });
+        defer map.destroy(self.io);
+        if (!eq(data, map.memory)) return error.CorruptCache;
     }
 };
 
@@ -654,6 +780,67 @@ test "failed base replacements preserve a verified archive" {
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archive, &header));
 }
 
+test "hub aliases share immutable content and digest lookup is repository scoped" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    var sample = Sample{};
+    const ref = try Ref.parseName("docker.io/library/alpine");
+    const digest = try store.pull(ref, &sample);
+    const alias = try Ref.parseName("docker.io/team/app:dev");
+    try store.bind(alias, digest);
+    try t.expectEqual(digest, try store.resolve("team/app:dev"));
+    try t.expectError(error.FileNotFound, store.resolve("team/app:Dev"));
+    try store.bind(try Ref.parseName("team/app:Dev"), digest);
+    try t.expectEqual(digest, try store.resolve("team/app:Dev"));
+    try t.expectEqual(digest, try store.resolve("alpine@sha256:" ++ Sample.expected));
+    try t.expectError(error.FileNotFound, store.resolve("other@sha256:" ++ Sample.expected));
+    try t.expectEqual(digest, try store.resolve("4c7ac54147d7"));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "ref-team", .{}));
+    for ([_]Str{
+        "../escape",
+        "a//b",
+        "example.com/foo",
+        "localhost/foo",
+        "x:y:z",
+        "a/../b",
+        "docker.io/library/foo/bar",
+        "a@sha256:123",
+    }) |bad| {
+        try t.expectError(error.InvalidReference, Ref.parseName(bad));
+    }
+}
+
+test "load verifies a saved archive before replacing an existing tag" {
+    const t = std.testing;
+    var src = t.tmpDir(.{});
+    defer src.cleanup();
+    var dst = t.tmpDir(.{});
+    defer dst.cleanup();
+    const from = Store{ .io = t.io, .allocator = t.allocator, .dir = src.dir };
+    const to = Store{ .io = t.io, .allocator = t.allocator, .dir = dst.dir };
+    var sample = Sample{};
+    const ref = try Ref.parseName("team/demo:latest");
+    _ = try from.pull(ref, &sample);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bytes: [16384]u8 = undefined;
+    var writer = Io.Writer.fixed(&bytes);
+    const archive = @import("archive.zig");
+    try archive.save(from, a, "team/demo:latest", &writer);
+    const data = writer.buffered();
+    try t.expectEqualStrings("team/demo:latest", (try archive.load(to, a, data))[0]);
+    try to.stage(dst.dir, "team/demo", &.{"true"});
+    const before = try to.resolve("team/demo");
+    const pos = std.mem.find(u8, data, Sample.layer).?;
+    bytes[pos] ^= 1;
+    try t.expectError(error.DigestMismatch, archive.load(to, a, data));
+    try t.expectError(error.InvalidArchive, archive.load(to, a, data[0 .. data.len - 1]));
+    try t.expectEqual(before, try to.resolve("team/demo"));
+}
+
 test "Docker Hub canonical names have distinct flat references" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -668,12 +855,27 @@ test "Docker Hub canonical names have distinct flat references" {
     try t.expectError(error.FileNotFound, store.resolve("iperf3"));
     try t.expectError(error.FileNotFound, store.resolve("other/iperf3"));
     var path: [210]u8 = undefined;
-    try t.expectEqualStrings("ref-networkstatic@iperf3@latest", try ref.filename(&path));
+    try t.expectEqualStrings("ref-networkstatic+iperf3@latest", try ref.path(&path));
     const official = try Ref.parseName("docker.io/library/alpine");
     try t.expectEqualStrings("library/", official.prefix());
-    try t.expectEqualStrings("ref-alpine@latest", try official.filename(&path));
+    try t.expectEqualStrings("ref-alpine@latest", try official.path(&path));
     for ([_]Str{
         "a/b/c",           "a/...x",           "a/.b",                      "a/b.",                    "a/b:tag/part",                   "a/B",
         "a/b@sha256:1234", "localhost:5000/x", "docker.io/library/other/x", &@as([97]u8, @splat('a')), "a:" ++ @as([97]u8, @splat('t')),
     }) |invalid| try t.expectError(error.InvalidReference, Ref.parseName(invalid));
+}
+
+test "existing namespace keys survive catalog lookup and refresh" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    const legacy = "ref-team@app@dev";
+    try store.publish(legacy, "sha256:" ++ Sample.expected);
+    try t.expectEqualStrings(Sample.expected, &try store.resolve("team/app:dev"));
+    const replacement = hash("replacement");
+    try store.bind(try Ref.parseName("team/app:dev"), replacement);
+    try t.expectEqual(replacement, try store.readRef(legacy));
+    try t.expectEqual(replacement, try store.resolve(&("team/app@sha256:".* ++ replacement)));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "ref-team+app@dev", .{}));
 }

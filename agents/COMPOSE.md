@@ -28,23 +28,147 @@ supports `--services`, `--images` and `--quiet`. A successful check means the
 configuration fits this parser's subset. It says nothing about image availability
 or runtime support.
 
-Services require an image. Supported forms include list commands and entrypoints,
-literal environment mappings or KEY=VALUE lists, short dependencies, the implicit
+Services require `image`, [`build`](#building-services), or both. Supported forms include string and list commands and entrypoints,
+[environment files and interpolation](#environment-files-and-interpolation),
+short or long dependencies, the implicit
 default network and `network_mode: none`. Wick also accepts absolute working
 directories, short TCP port mappings, local named volumes and short bind syntax.
 Relative sources resolve against the file directory. Only a preauthorized export
 can be mounted. The configuration command never grants access. The parser treats non-null scalars as
 text. Use quoted strings for values subject to YAML type conversion. The parser
-rejects interpolation, aliases, explicit tags, multiple documents and unsupported
-fields. It has no .env loading, parent directory search or automatic overrides.
+rejects aliases, explicit tags, multiple documents and unsupported fields.
+It has no parent directory search or automatic Compose file overrides.
 Limits are 256 KiB, 8,192 parser events, 16 levels and 128 services.
+
+Wick splits scalar `command` and `entrypoint` into arguments. Use lists for
+exact argument boundaries. Empty strings and empty lists clear image defaults.
+Omission or null preserves inheritance, subject to the image command being
+cleared when overriding the entrypoint. Wick rejects unquoted shell operators
+in scalar commands. Invoke a shell explicitly for pipelines or expansion.
+
+```yaml
+services:
+  api:
+    image: alpine
+    entrypoint: /bin/sh -ec
+    command: >-
+      'echo "$$MESSAGE" && exec sleep 300'
+    environment: {MESSAGE: "ready to start"}
+    depends_on:
+      db:
+        condition: service_started
+  db:
+    image: alpine
+    command: sleep 300
+```
+
+Both argv forms preserve `$$` for config and send a single dollar to the
+container. The shell in the example expands the variable inside the guest.
+Long dependencies support `service_started` with `required: true` and
+`restart: false` as defaults. Startup waits for the Engine start response.
+Health and successful completion conditions, optional dependencies and
+restart propagation are rejected.
+
+## Environment files and interpolation
+
+Wick separates project inputs from the environment passed to a container.
+For example, put `TAG=latest` in `.env` and `LOG_LEVEL=info` in `service.env`
+beside the Compose file.
+
+```yaml
+name: demo
+services:
+  app:
+    image: "alpine:${TAG:-latest}"
+    env_file:
+      - service.env
+      - path: local.env
+        required: false
+    environment:
+      APP_NAME: "${COMPOSE_PROJECT_NAME}"
+      LOG_LEVEL: "${LEVEL:-warn}"
+      REGION:
+    command: ["sh", "-c", "echo $$APP_NAME $$LOG_LEVEL && exec sleep 300"]
+```
+
+The image uses `TAG`. The container receives `APP_NAME=demo` and, when
+`LEVEL` is missing or empty, `LOG_LEVEL=warn`. The explicit mapping wins over
+`service.env`. The bare `REGION` entry inherits the project value if available.
+A missing bare key removes an image default. Use `REGION: ""` or `REGION=`
+in list syntax for an intentionally empty value.
+
+### Project inputs
+
+The invoking shell has highest precedence. By default Wick loads `.env` in
+the Compose file directory. Explicit `--env-file` paths resolve from the
+invocation directory and replace that default. Later files override earlier
+ones. With no flags, `COMPOSE_ENV_FILES` accepts a comma-separated list.
+`COMPOSE_DISABLE_ENV_FILE=1` or `true` disables automatic loading.
+`-p` overrides `COMPOSE_PROJECT_NAME`, followed by top-level `name` and
+the directory fallback. The selected project name is available to service
+expressions. Only explicitly requested values enter containers or builds.
+
+```sh
+wick compose --env-file dev.env --env-file overrides.env config --format json
+wick compose config --no-env-resolution
+wick compose up -d
+```
+
+Interpolation applies to YAML values before normalization, including image
+tags, paths, commands and build arguments. Mapping keys stay literal. Use
+list form for variable names that need substitution. Both `$NAME` and
+`${NAME}` work. An unresolved plain reference warns and becomes empty.
+Use `$$` for a literal dollar. Substituted values are never evaluated again.
+
+| Expression | Behavior |
+| --- | --- |
+| `${X-default}`, `${X:-default}` | Use the fallback if X is unset, or with the colon, unset or empty. |
+| `${X?message}`, `${X:?message}` | Fail on missing X, also on empty X with the colon. |
+| `${X+alternate}`, `${X:+alternate}` | Use the alternate if X is set, also requiring a nonempty value with the colon. |
+
+Defaults and alternates can nest, as in `${TAG:-${BRANCH:-latest}}`.
+Only the selected branch expands. Wick never executes shell commands
+during parsing. Bake still rejects HCL expression markers in its output.
+
+### Service inputs
+
+A service accepts `env_file: service.env` or a list of paths and mappings.
+Paths resolve from the Compose file directory. Later files win, followed
+by `environment` in mapping or list form. Standard files support comments,
+`export`, quotes, multiline quoted strings, variable references and common
+double-quoted escapes. Single quotes keep values literal. Use
+`{path: app.env, format: raw}` to preserve text after the equals sign,
+including quotes, dollar signs and inline comments. Only a missing file
+is tolerated by `required: false`. Files shared across services are read
+once per invocation and expanded independently.
+
+Config normally includes resolved environment values and escapes dollars for
+a subsequent Compose read. `config --no-env-resolution` retains service file
+descriptors without reading those files. Project interpolation still runs.
+Build, ps, down and config --services also skip service file reads.
+Changing an effective variable triggers recreation on the next up. Editing
+an overridden value leaves the container running.
+
+Use trusted project files. Ordinary variables can appear in config, build
+output and staged launch settings. Use [runtime secrets](#runtime-secrets)
+for credentials. Wick accepts UTF-8 regular files up to 256 KiB each, at
+most 256 file references and 2 MiB of parsed file inputs per invocation.
+Expansion has a 4 MiB budget and nesting is bounded to 16 levels.
+Engine limits include 64 process environment entries.
+
+Run the [environment probe](../wick/compose/env_test.py) against a disposable
+pool with Alpine available.
+
+```sh
+python3 -B wick/compose/env_test.py "${DOCKER_HOST#unix://}"
+```
 
 ## Keeping up with upstream
 
 1. Run `zig build check` on each change. With dependencies cached this runs
    offline. The host Zig generator checks the SHA-256 of the local
    [Compose schema](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/schema/compose-spec.json)
-   and emits project and service enums into Zig's build cache. It follows
+   and emits project, service, dependency, environment file, build and secret enums into Zig's build cache. It follows
    service allOf references. New fields default to unsupported. The generator
    covers field names only. Value validation, normalization and dependency
    checks stay explicit in model.zig. The client links the parser sources from
@@ -53,8 +177,8 @@ Limits are 256 KiB, 8,192 parser events, 16 levels and 128 services.
    upgrade. It prints the installed version, compares complete parsed JSON,
    compares service and image lines as multisets, checks quiet output and
    requires both CLIs to reject negative cases. Add fixtures for each supported
-   syntax. Docker Compose 5.8.1 matched five projects
-   and six invalid inputs. Keep checking the same release when changing Wick
+   syntax. Docker Compose 5.8.1 matched eleven projects
+   and eighteen invalid inputs. Keep checking the same release when changing Wick
    to distinguish regressions from reference changes.
 3. Periodically run `zig build wick-compose-drift` with network access. It
    resolves upstream HEAD, prints the immutable schema URL and digest and
@@ -63,6 +187,220 @@ Limits are 256 KiB, 8,192 parser events, 16 levels and 128 services.
    Replace compose-spec.json from that URL, review LICENSE, update the pin
    and revision references and rerun both suites. The check never writes
    source files. Schema comparison cannot detect behavior-only changes.
+
+## Building services
+
+Register the [Wick builder](BUILDER.md) once and point DOCKER_HOST at a
+Wick pool with an image store. Wick parses Compose and owns image selection,
+build dependencies and container reconciliation. It runs the Docker CLI
+Buildx plugin to transfer local contexts and execute a generated Bake graph.
+The Docker Compose plugin is only used for differential testing.
+
+```yaml
+name: demo
+services:
+  base:
+    build: ./base
+  api:
+    image: demo/api:dev
+    build:
+      context: ./api
+      dockerfile: Dockerfile.dev
+      args: {MODE: debug}
+      additional_contexts: {foundation: "service:base"}
+      tags: ["demo/api:local"]
+```
+
+Here `FROM foundation` in api/Dockerfile.dev uses the base target directly.
+A `service:` link creates a build dependency. Only `depends_on` orders service
+startup. With this example, `up` starts both services. Use multi-stage
+Dockerfiles for intermediate stages that should have no service.
+
+```sh
+wick compose config --images
+wick compose build --print api
+wick compose --dry-run build api
+wick compose build --with-dependencies --build-arg MODE=test api
+wick compose up -d
+wick compose plan --build
+wick compose up -d --build
+wick compose up -d --no-build
+```
+
+- Config, build preview and `build --print` work offline. The JSON contains
+  resolved arguments. Keep secrets out of build args. A real build needs the
+  private Wick endpoint. Builder selection uses `build --builder NAME`,
+  then BUILDX_BUILDER, then wick-native.
+- `build [SERVICE...]` builds selected targets without changing containers.
+  By default it selects all buildable services. Named targets always include
+  linked build inputs. `--with-dependencies` adds transitive runtime
+  dependencies. `--pull` refreshes base images and `--no-cache` bypasses
+  cached steps. Repeat `--build-arg KEY=VALUE` to override YAML values. A bare
+  `--build-arg KEY` takes its value from the project environment.
+- `up -d` uses local images and builds missing buildable services directly,
+  including services with an explicit image. This is Wick's local-first
+  policy. It skips context reads and Buildx entirely on a local hit. Use
+  `--build` after a source edit or set `pull_policy: build`. The other
+  accepted policies are `missing` and `never`. With `never`, a missing
+  image needs an explicit build or prior load. `--no-build` fails early
+  on a missing buildable image. Image-only services retain normal pulls
+  unless disabled. A build without an image gets the project-service tag.
+- Preflight checks capacity, mounts and identity before the build. A preview
+  reports pending builds and a replan because output digests are unknown.
+  After a successful load, Wick reads fresh digests and repeats preflight
+  before removing anything. Equal digests and runtime settings keep running
+  containers. A failed solve leaves existing containers running. Exported
+  tags and cache from completed targets may remain. There is no multi-image
+  transaction.
+- Independent targets share one Bake invocation with `--parallel` as the
+  jobs limit. Buildx 0.39.1 rejects a smaller jobs limit on linked targets.
+  Wick counts each connected set as one job and batches independent sets
+  when needed. BuildKit schedules work inside each set.
+
+Local string and mapping contexts resolve from the Compose file directory.
+Dockerfile paths resolve from their context. The mapping supports
+`dockerfile` or `dockerfile_inline`, `target`, `args`, `labels`, `tags`,
+`additional_contexts` (paths and service links), `pull`, `no_cache`,
+[`secrets`](#build-secrets), `network: none` and a single linux/arm64 platform.
+The parser rejects remote contexts, SSH mounts, privileged
+builds and unsupported fields.
+Only build trusted projects. Build inputs are readable by Buildx independently
+of the engine's runtime bind permissions. Use .dockerignore where appropriate.
+
+The [live build test](../wick/compose/build_test.py) needs a disposable pool
+with at least two slots, a named builder and registry access. It leaves
+randomly tagged images and builder cache. It checks a pinned Alpine base,
+inline and alternate Dockerfiles, linked targets, aliases, changed files,
+a failed rebuild, a CLI argument override and serial scheduling.
+
+```sh
+python3 -B wick/compose/build_test.py "${DOCKER_HOST#unix://}" wick-native
+```
+
+On Apple Silicon with ReleaseSafe, four service slots and a two-vCPU
+builder, one run took 7 ms for an unchanged up, 348 ms for an unchanged
+forced build and 2347 ms for an edited API including stop and restart.
+These are individual client wall times with a warm builder and cached
+Alpine layers. An idle CPU sample after the run was 0.1%. A prior sample
+showed a core busy handling EOF on disconnected Buildx sockets. The
+forwarder now reports write failure readiness on a write-only hangup so
+libslirp can finish teardown.
+
+## Build secrets
+
+Define sources once, then grant each service its own build inputs. File
+paths resolve from the Compose file directory. Environment sources name
+variables exported to the Wick client. The example uses the Dockerfile
+from [Build secrets](BUILDER.md#build-secrets).
+
+```yaml
+services:
+  api:
+    build:
+      context: ./app
+      secrets:
+        - auth
+        - source: package_token
+          target: access
+  worker:
+    build: ./worker
+secrets:
+  auth:
+    file: ./private/auth
+  package_token:
+    environment: PACKAGE_TOKEN
+```
+
+Only api gets the BuildKit IDs auth and access. The short form uses the
+source key. A long-form target renames the ID. As in Docker Compose 5.8.1
+`build --print`, uid, gid and mode are preserved in config. Set actual mount
+permissions and paths on the Dockerfile RUN instruction. For inline
+Dockerfiles use `$$TOKEN` to pass `$TOKEN` to the shell. Braced HCL
+expressions remain unsupported.
+
+Wick checks selected grants before the first solve. It rejects undefined
+sources, conflicting IDs, missing environment variables and non-file paths.
+Each build accepts up to 64 grants. Config, dry runs, build --print and
+cached startup can run without the source values. Output can contain source
+paths and variable names. External secret drivers remain unsupported.
+See the [Compose build specification](https://docs.docker.com/reference/compose-file/build/#secrets).
+
+## Runtime secrets
+
+A Wick service pool with [PIPE](DETACHED.md) accepts runtime grants from
+`wick run` and `wick compose up`. Build and runtime grants are independent.
+A service only receives the sources it explicitly requests.
+
+```yaml
+services:
+  api:
+    image: alpine
+    command: ["sleep", "300"]
+    secrets:
+      - token
+      - source: credential
+        target: key
+        uid: "65534"
+        gid: "65534"
+        mode: 0400
+    x-wick-secret-env:
+      API_TOKEN: token
+secrets:
+  token:
+    environment: HOST_TOKEN
+  credential:
+    file: ../private/key
+```
+
+Compose `environment` names an input in the client's environment. Relative
+file inputs resolve from the Compose file directory. Standard service grants
+create files on a private read-only tmpfs under `/run/secrets`. The example
+creates `/run/secrets/token` and `/run/secrets/key`. Targets accept a single
+filename or its full path in that directory. Defaults are uid and gid 0,
+mode 0444. Wick runs processes as 65534. Set the owner appropriately for
+0400. The mount covers any image content in that directory.
+
+`x-wick-secret-env` is a Wick extension mapping container variable names
+to top-level secrets. Omit it for file-only delivery. Both input methods
+work for either destination. Environment values cannot contain NUL.
+They are visible to the application, its children and subsequent exec
+sessions. An explicit exec environment can override them. Prefer files
+when possible. Only grant secrets to trusted images and commands. They
+can print or copy anything they can read.
+
+For the same grants with the direct client, run
+
+```sh
+wick run --rm --network none \
+  --secret id=token,env=HOST_TOKEN \
+  --secret id=key,src=../private/key,uid=65534,gid=65534,mode=0400 \
+  --secret id=token,env=HOST_TOKEN,type=env,target=API_TOKEN \
+  alpine sh -ec 'test -s /run/secrets/key && test -n "$API_TOKEN"'
+```
+
+The direct client's default delivery is `type=mount`. File inputs preserve
+binary bytes and trailing newlines. Each container accepts up to 16 grants
+and 14 KiB total including target names and 14 bytes per grant. Existing
+limits on process environment entries still apply. A volume cannot overlap
+the secret directory. Use a trusted local Wick socket. Values travel in the
+create request and guest memory. The launch file, config hash, plan and
+inspect output omit values. The project model can show source paths,
+variable names and targets. Keep input files outside build contexts and
+shared project mounts.
+
+Only create steps read inputs. Wick checks every selected runtime source
+before pulling or tearing down containers, after any requested builds.
+Changes to source paths or grant settings trigger reconciliation. To rotate
+contents at the same source use `wick compose up -d --force-recreate`.
+This replaces all project services in the current file. Missing inputs
+do not block config, planning, reuse, ps or down.
+
+Run the [runtime probe](../wick/runtime_secrets_test.py) on a disposable
+PIPE pool with at least two free slots and Alpine available.
+
+```sh
+python3 -B wick/runtime_secrets_test.py "${DOCKER_HOST#unix://}" --stage "$stage"
+```
 
 ## Planning and execution
 
@@ -98,8 +436,8 @@ The guest resolves a service by its DNS name even when its container changes.
 Short dependencies imply startup order only.
 
 1. `GET /wick/compose/v1` returns the pool's capacity, inventory and capabilities.
-   Add `?images=ref,ref` to request local manifest digests. Only validated single-component
-   Docker Hub references are accepted. Slot metadata owns its strings.
+   Add `?images=ref,ref` to request local manifest digests. Validated [Docker Hub references](IMAGES.md)
+   include namespaces and SHA-256 selectors. Slot metadata owns its strings.
    Container names follow `project-service-1`. List and inspect expose project,
    service and Wick's own configuration hash as Compose labels.
 2. The pure planner checks the whole project against the snapshot. It hashes
@@ -130,8 +468,8 @@ join an occupied private network. Service names must be DNS labels, container
 names at most 64 bytes and resolved volume names at most 24 bytes. Use an
 explicit `127.0.0.1:HOST:TARGET` mapping. Wick refuses an unspecified host
 address at runtime. Only the selected local tag is compared. Remote tag
-updates require a separate pull. The lifecycle worker can pause during registry
-requests. Managed container identity is session-local. Image and volume
+updates require a separate pull. Pool transfers run on a separate worker. Concurrent image
+mutations can return 409. Managed container identity is session-local. Image and volume
 stores persist when the same paths are reused.
 
 ## Hardware acceptance

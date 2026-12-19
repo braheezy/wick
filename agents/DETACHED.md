@@ -52,10 +52,12 @@ this check. No image-specific privileges or Redis safety overrides apply.
 
 Docker Hub references allow an optional `docker.io/` prefix and one
 namespace. Official names normalize to the old cache key. A namespaced
-reference uses `ref-namespace@repository@tag` with no path separator.
+reference uses `ref-namespace+repository@tag` and retains existing
+`ref-namespace@repository@tag` keys. See [image management](IMAGES.md)
+for SHA-256 selectors and case-sensitive tags.
 The bearer, registry URL and conditional index lookup all use the same
 repository identity. Other registries, private credentials, arbitrary
-nested names and digest references remain unsupported.
+nested names remain unsupported.
 
 Keep the 128 MiB compressed total across at most 32 layers. The old
 16 MiB per-layer ceiling rejected nginx. Each layer may now use the
@@ -76,8 +78,9 @@ in each launch file. A miss verifies compressed layers and uncompressed
 diff IDs before committing a read-only archive in the private stage.
 The shared [budget](../wick/launch.zig) permits 320 MiB per unpacked
 layer and 352 MiB per archive on 8 GiB guests with up to eight slots.
-Smaller guests and denser pools retain 32 MiB per layer and 64 MiB per
-archive. Length prefixes are separate. The launch record carries a separate
+Other guests with at least 256 MiB and up to two slots allow
+112 MiB per layer and 128 MiB per archive with guest page reclamation.
+Remaining configurations retain 32 MiB per layer and 64 MiB per archive. Length prefixes are separate. The launch record carries a separate
 zero-based base index. Created, running and exited containers pin the
 referenced entry until removal. The lifecycle worker derives pins from
 the occupied slots, fills unused entries first and evicts idle entries
@@ -111,7 +114,7 @@ invalidates the old marker, verifies the archive's diff IDs and applies
 whiteouts in a child chroot. Only a complete extraction gets a ready marker.
 A fresh tmpfs upper and work directory belong to each mount namespace.
 The upper receives the remaining space and inode budget after the lower
-is charged against 72 MiB (384 MiB for the larger profile) and 32,768 inodes per slot. Exec joins the live
+is charged against 72, 136 or 384 MiB depending on the archive budget and 32,768 inodes per slot. Exec joins the live
 merged mount. No writable state is reused. Base pages are outside container
 cgroups. Named volumes and project grants remain separate mounts.
 
@@ -308,7 +311,17 @@ half-close, so stdin EOF injects a single Ctrl-D. Arbitrary raw terminal
 modes need their own exit sequence. Live attachment after start and
 interactive exec remain outside this path.
 
-Wick control v1 advertises UIO with `1 HELLO IO`. The host selects
+Wick control v1 advertises UIO with `1 HELLO IO`. New guests add ` S` for
+[runtime secrets](COMPOSE.md#runtime-secrets). Only PIPE pools advertise
+`runtime_secrets` in the Wick Compose snapshot. The engine accepts the
+[base64 packet](../wick/runtime_secrets.zig) in ContainerCreate.WickSecrets.
+A secret start appends S after the mode digit (0 for detached without streams).
+The VM owner publishes a slot byte, little-endian u16 length and packet in
+the last 16 KiB of UIO. PID 1 copies the packet to the service launch mapping,
+clears the payload and releases the slot before another secret start. The
+mapping lives through exec sessions and is unmapped at service teardown.
+
+The host selects
 `1 PIPE` only when the reserved region is available to the pool.
 A streaming start appends a space and one mode digit to DET or PUB
 (1 output, 2 duplex, 3 terminal, 4 interactive terminal, 5 detached logs). PID 1 owns
@@ -607,7 +620,7 @@ estimate overhead for shared-image sleepers. They do not reserve resources
 or account for arbitrary application memory and simultaneous attachments.
 The pool keeps at most 128 distinct image bases. A new digest returns
 HTTP 409 when all bases are pinned. Existing digests remain reusable. Each
-cached manifest uses a guest tmpfs lower capped at 72 MiB. With 32 distinct
+cached manifest uses a guest tmpfs lower capped at 72 MiB for dense pools. With 32 distinct
 images those lowers alone could use 2.25 GiB.
 The [capacity check](BENCHMARKS.md#idle-service-capacity) uses one shared image.
 The 256 MiB profile can exhaust guest RAM well before the slot limit.

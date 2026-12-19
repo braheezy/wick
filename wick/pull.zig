@@ -41,6 +41,39 @@ const Index = struct {
     }
 };
 
+// Bounded per-registry hints for immutable private blobs. A metadata change
+// forces SHA-256 again. Launch always verifies content independently.
+const Verified = struct {
+    const Stamp = struct {
+        digest: image.Digest,
+        inode: std.Io.File.INode,
+        changed: i96,
+        modified: i96,
+    };
+    entries: [64]?Stamp = @splat(null),
+    next: usize = 0,
+
+    pub fn hit(self: *Verified, digest: image.Digest, stat: std.Io.File.Stat) bool {
+        for (self.entries) |entry| {
+            const old = entry orelse continue;
+            if (old.inode == stat.inode and old.changed == stat.ctime.nanoseconds and
+                old.modified == stat.mtime.nanoseconds and std.mem.eql(u8, &old.digest, &digest))
+                return true;
+        }
+        return false;
+    }
+
+    pub fn remember(self: *Verified, digest: image.Digest, stat: std.Io.File.Stat) void {
+        self.entries[self.next] = .{
+            .digest = digest,
+            .inode = stat.inode,
+            .changed = stat.ctime.nanoseconds,
+            .modified = stat.mtime.nanoseconds,
+        };
+        self.next = (self.next + 1) % self.entries.len;
+    }
+};
+
 const Hub = struct {
     index: *Index,
     client: *std.http.Client,
@@ -48,6 +81,55 @@ const Hub = struct {
     bearer: Str,
     unchanged: bool = false,
     registry_ns: i96 = 0,
+    verified: *Verified,
+
+    // Stream at most the declared size, including on the CDN hop.
+    pub fn streamLayer(self: *Hub, digest: Str, size: usize, out: *std.Io.Writer) !void {
+        var path: [512]u8 = undefined;
+        const pattern = "https://registry-1.docker.io/v2/{s}{s}/blobs/{s}";
+        const url = try std.fmt.bufPrint(&path, pattern, .{
+            self.ref.prefix(),
+            self.ref.name,
+            digest,
+        });
+        const auth = [_]std.http.Header{.{ .name = "Authorization", .value = self.bearer }};
+        const start = std.Io.Clock.boot.now(self.client.io);
+        defer self.registry_ns += start.durationTo(std.Io.Clock.boot.now(self.client.io)).toNanoseconds();
+        try stream(self.client, url, &auth, size, out);
+    }
+
+    fn stream(
+        client: *std.http.Client,
+        url: Str,
+        headers: []const std.http.Header,
+        size: usize,
+        out: *std.Io.Writer,
+    ) anyerror!void {
+        var req = try client.request(.GET, try std.Uri.parse(url), .{
+            .redirect_behavior = .unhandled,
+            .extra_headers = headers,
+            .headers = .{ .accept_encoding = .{ .override = "identity" } },
+        });
+        defer req.deinit();
+        try req.sendBodiless();
+        var response = try req.receiveHead(&.{});
+        switch (response.head.status) {
+            .ok => {},
+            .temporary_redirect, .found => {
+                const location = response.head.location orelse return error.MissingLocation;
+                if (headers.len == 0 or !std.mem.startsWith(u8, location, "https://"))
+                    return error.UnexpectedRedirect;
+                return stream(client, location, &.{}, size, out);
+            },
+            .unauthorized => return error.Unauthorized,
+            else => return error.LayerDownloadFailed,
+        }
+        if (response.head.content_length) |n| if (n != size) return error.SizeMismatch;
+        const reader = response.reader(&.{});
+        try reader.streamExact(out, size);
+        var extra: [1]u8 = undefined;
+        if (try reader.readSliceShort(&extra) != 0) return error.SizeMismatch;
+    }
 
     pub fn get(self: *Hub, route: image.Route, selector: Str, buf: []u8) !usize {
         var path: [512]u8 = undefined;
@@ -134,6 +216,7 @@ fn fetch(
 pub const Registry = struct {
     client: ?std.http.Client = null,
     index: ?*Index = null,
+    verified: Verified = .{},
     repository: [96]u8 = undefined,
     repository_len: usize = 0,
     auth: ["Bearer ".len + token_max]u8 = undefined,
@@ -204,6 +287,7 @@ pub const Registry = struct {
         }
         var source = Hub{
             .index = self.index.?,
+            .verified = &self.verified,
             .client = &self.client.?,
             .ref = ref,
             .bearer = self.auth[0..self.auth_len],
@@ -295,6 +379,8 @@ pub fn main(init: std.process.Init) !void {
     }
     const dir = try std.Io.Dir.cwd().openDir(init.io, args[1], .{ .follow_symlinks = false });
     defer dir.close(init.io);
+    const lock = try image.lockStore(init.io, dir);
+    defer lock.close(init.io);
     var registry = Registry{};
     defer registry.deinit();
     const ref = try image.Ref.init(args[2], args[3]);
@@ -308,34 +394,29 @@ pub fn main(init: std.process.Init) !void {
 }
 
 // Docker Engine API v1.52 ImageCreate. Accept the canonical form emitted
-// by CLI 29.10.2 and plain slashes from the native client.
-pub fn fromQuery(path: Str, decoded: *[106]u8) !image.Ref {
+// by CLI 29.10.2 for docker run, plus the unqualified official image form.
+pub fn decode(raw: Str, buffer: []u8) !Str {
+    if (raw.len > buffer.len) return error.InvalidReference;
+    @memcpy(buffer[0..raw.len], raw);
+    return std.Uri.percentDecodeInPlace(buffer[0..raw.len]);
+}
+
+pub fn fromQuery(path: Str, buffer: []u8) !image.Ref {
     const prefix = "/images/create?fromImage=";
     if (!std.mem.startsWith(u8, path, prefix)) return error.InvalidReference;
-    var parts = std.mem.splitSequence(u8, path[prefix.len..], "&tag=");
-    const name = parts.first();
-    const tag = parts.next() orelse return error.InvalidReference;
-    if (parts.next() != null) return error.InvalidReference;
-    var used: usize = 0;
-    var rest = name;
-    while (rest.len > 0) {
-        if (used == decoded.len) return error.InvalidReference;
-        if (std.mem.startsWith(u8, rest, "%2F") or std.mem.startsWith(u8, rest, "%2f")) {
-            decoded[used] = '/';
-            rest = rest[3..];
-        } else {
-            decoded[used] = rest[0];
-            rest = rest[1..];
-        }
-        used += 1;
-    }
-    return image.Ref.init(decoded[0..used], tag);
+    return queryRef(path[prefix.len..], buffer);
+}
+
+pub fn queryRef(query: Str, buffer: []u8) !image.Ref {
+    const parts = try decode(query, buffer);
+    const at = std.mem.find(u8, parts, "&tag=") orelse return error.InvalidReference;
+    return image.Ref.init(parts[0..at], parts[at + 5 ..]);
 }
 
 test "Docker Hub pull query cannot select a different registry or inject parameters" {
     const t = std.testing;
     const prefix = "/images/create?fromImage=";
-    var decoded: [106]u8 = undefined;
+    var decoded: [512]u8 = undefined;
     const ref = try fromQuery(prefix ++ "docker.io%2Flibrary%2Falpine&tag=latest", &decoded);
     try t.expectEqualStrings("alpine", ref.name);
     try t.expectEqualStrings("latest", ref.tag);

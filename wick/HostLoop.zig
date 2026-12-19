@@ -5,6 +5,7 @@ const HostLoop = @This();
 const std = @import("std");
 const c = @import("c");
 const xev = @import("xev").Kqueue;
+const Prune = @import("Prune.zig");
 const Server = @import("server.zig");
 const idle_ms = 15_000;
 const min_clients = 8;
@@ -21,6 +22,8 @@ occupied: Readers = .empty,
 
 preparations: [@import("compose/wire.zig").parallel_max]Preparation = @splat(.{}),
 follow: Follow = .{},
+transfer: Transfer = .{},
+upload_ticket: u64 = 0,
 timer: xev.Completion = .{},
 timer_armed: bool = false,
 log_timer: xev.Completion = .{},
@@ -171,6 +174,7 @@ const Preparation = struct {
         self.digest = target.preparation.?.digest;
         @memcpy(self.buffer[0..bytes.len], bytes);
         self.count = bytes.len;
+        errdefer @import("runtime_secrets.zig").wipe(self.buffer[0..self.count]);
         if (self.digest) |digest| {
             for (&host.preparations) |*other| {
                 if (other.thread == null) continue;
@@ -180,7 +184,8 @@ const Preparation = struct {
                 return;
             }
         }
-        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0) return error.SocketPairFailed;
+        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0)
+            return error.SocketPairFailed;
         errdefer for (self.signal) |fd| Server.close(fd);
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         self.watch.arm(&host.loop, self.signal[0], &self.byte);
@@ -204,6 +209,7 @@ const Preparation = struct {
     }
 
     fn complete(self: *Preparation, cancelled: bool) void {
+        defer @import("runtime_secrets.zig").wipe(self.buffer[0..self.count]);
         const target = self.target;
         const server = target.primary();
         const fd = target.preparation.?.fd;
@@ -233,11 +239,76 @@ const Preparation = struct {
     }
 };
 
+// The worker owns one socket, a copy of the request and exclusive use of
+// Registry. Pruning exclusively owns the store and stage until join.
+// Other transfers only publish immutable blobs and atomically replace refs.
+// A create already in preparation checks the digest again before staging.
+const Transfer = struct {
+    pruning: bool = false,
+    uploading: bool = false,
+    prune: Prune = .{},
+    watch: Watch = .{},
+    signal: [2]i32 = .{ -1, -1 },
+    byte: [1]u8 = undefined,
+    worker: ?std.Thread = null,
+    fd: i32 = -1,
+    buffer: [32768]u8 = undefined,
+    count: usize = 0,
+
+    fn run(self: *Transfer, server: *Server) void {
+        defer Server.close(self.signal[1]);
+        const req = (Server.Request.parse(&self.buffer, self.count) catch unreachable).?;
+        if (self.pruning) return self.prune.run(server.image_store.?, req);
+        const path = std.mem.sliceTo(req.path, '?');
+        const result = if (std.mem.eql(u8, path, "/images/create"))
+            server.pullImage(self.fd, req.path)
+        else
+            @import("archive.zig").handle(server.image_store.?, self.fd, req, &server.import_cache);
+        result catch |err| {
+            std.log.warn("image transfer: {s}", .{@errorName(err)});
+            if (err != error.ClientDisconnected) {
+                const body = "{\"message\":\"image transfer failed\"}";
+                Server.respond(self.fd, "400 Bad Request", body) catch {};
+            }
+        };
+    }
+
+    fn start(self: *Transfer, loop: *xev.Loop, server: *Server, fd: i32, data: []const u8) !void {
+        std.debug.assert(self.worker == null);
+        if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &self.signal) != 0)
+            return error.SocketPairFailed;
+        errdefer for (self.signal) |socket| Server.close(socket);
+        @memcpy(self.buffer[0..data.len], data);
+        self.count = data.len;
+        self.fd = fd;
+        self.worker = try std.Thread.spawn(.{}, run, .{ self, server });
+        self.watch.arm(loop, self.signal[0], &self.byte);
+    }
+
+    fn finish(self: *Transfer, cancel: bool) void {
+        const worker = self.worker orelse return;
+        if (cancel and self.pruning) self.prune.cancelled.store(true, .monotonic);
+        if (cancel and c.shutdown(self.fd, c.SHUT_RDWR) != 0 and std.c._errno().* != c.ENOTCONN)
+            std.log.warn("image transfer shutdown failed", .{});
+        worker.join();
+        if (self.pruning) self.prune.complete(if (cancel) -1 else self.fd) catch |err| {
+            std.log.warn("prune response: {s}", .{@errorName(err)});
+        };
+        self.pruning = false;
+        self.uploading = false;
+        Server.close(self.fd);
+        Server.close(self.signal[0]);
+        self.worker = null;
+        self.watch.ready = false;
+    }
+};
+
 const Client = struct {
     watch: Watch = .{},
     fd: i32 = -1,
     count: usize = 0,
     deadline_ms: i64 = 0,
+    queued: ?u64 = null,
     buffer: [32768]u8 = undefined,
 
     fn read(self: *Client, loop: *xev.Loop) void {
@@ -246,20 +317,111 @@ const Client = struct {
         self.watch.arm(loop, self.fd, self.buffer[self.count..]);
     }
 
-    fn handle(self: *Client, loop: *xev.Loop, server: *Server) !void {
+    fn handle(self: *Client, host: *HostLoop, server: *Server) !void {
+        const loop = &host.loop;
         const fd = self.fd;
         self.fd = -1;
         self.watch.ready = false;
-        defer if (self.fd < 0) server.releaseClient(fd);
+        var transferred = false;
+        defer if (!transferred and self.fd < 0) server.releaseClient(fd);
         if (self.watch.bytes == 0 or self.deadline_ms == 0) return;
         self.count += self.watch.bytes;
         const request = Server.Request.parse(&self.buffer, self.count) catch return;
-        if (request) |req| return server.dispatch(fd, req);
+        if (request) |req| {
+            const path = std.mem.sliceTo(req.path, '?');
+            const prune = Prune.matches(req);
+            const images = std.mem.startsWith(u8, path, "/images/");
+            if (host.transfer.pruning and (images or prune or std.mem.eql(u8, path, "/system/df") or
+                std.mem.eql(u8, path, "/containers/create") or
+                std.mem.eql(u8, path, @import("compose/wire.zig").route)))
+            {
+                Server.respond(fd, "409 Conflict", "{\"message\":\"image scan busy\"}") catch {};
+                return;
+            }
+            if (server.image_store != null and (images or prune)) {
+                const get = std.mem.eql(u8, req.method, "GET");
+                const pull = std.mem.eql(u8, req.method, "POST") and
+                    std.mem.eql(u8, path, "/images/create");
+                const save = get and std.mem.eql(u8, path, "/images/get");
+                if (req.upload and host.transfer.uploading and host.enqueue(self, fd)) return;
+                if ((!get or save or prune) and host.transfer.worker != null) {
+                    const body = "{\"message\":\"image transfer busy\"}";
+                    Server.respond(fd, "409 Conflict", body) catch {};
+                    return;
+                }
+                if (pull or save or req.upload or prune) {
+                    if (prune) {
+                        host.transfer.prune.capture(server) catch {
+                            const msg = "{\"message\":\"image preparation busy\"}";
+                            Server.respond(fd, "409 Conflict", msg) catch {};
+                            return;
+                        };
+                        host.transfer.pruning = true;
+                    }
+                    host.transfer.start(loop, server, fd, self.buffer[0..self.count]) catch {
+                        host.transfer.pruning = false;
+                        Server.respond(fd, "503 Service Unavailable", "{}") catch {};
+                        return;
+                    };
+                    host.transfer.uploading = req.upload;
+                    server.catalog.clear();
+                    server.catalog.suspended = true;
+                    transferred = true;
+                    return;
+                }
+            }
+            return server.dispatch(fd, req);
+        }
         if (self.count == self.buffer.len) return;
         self.fd = fd;
         self.read(loop);
     }
 };
+
+// Bake may deliver several Docker exporters simultaneously. Keep just
+// the received prefix in the existing client slot. Socket backpressure
+// bounds the rest. Reserve two slots for lifecycle and metadata requests.
+fn enqueue(self: *HostLoop, client: *Client, fd: i32) bool {
+    var count: usize = 0;
+    for (self.clients) |*other| {
+        if (other.queued != null) count += 1;
+    }
+    if (count + 2 >= self.clients.len) return false;
+    std.debug.assert(client.fd < 0 and !client.watch.ready);
+    client.fd = fd;
+    client.queued = self.upload_ticket;
+    self.upload_ticket += 1;
+    client.deadline_ms = self.loop.now() +| idle_ms;
+    return true;
+}
+
+fn nextUpload(self: *HostLoop, server: *Server) void {
+    std.debug.assert(self.transfer.worker == null);
+    for (0..self.clients.len) |_| {
+        var first: ?*Client = null;
+        for (self.clients) |*candidate| {
+            const ticket = candidate.queued orelse continue;
+            if (first == null or ticket < first.?.queued.?) first = candidate;
+        }
+        const client = first orelse return;
+        const fd = client.fd;
+        client.fd = -1;
+        client.queued = null;
+        self.occupied.unset(client.watch.index);
+        defer @import("runtime_secrets.zig").wipe(client.buffer[0..client.count]);
+        if (client.deadline_ms <= self.loop.now()) {
+            Server.close(fd);
+            continue;
+        }
+        self.transfer.start(&self.loop, server, fd, client.buffer[0..client.count]) catch {
+            Server.respond(fd, "503 Service Unavailable", "{}") catch {};
+            Server.close(fd);
+            continue;
+        };
+        self.transfer.uploading = true;
+        return;
+    }
+}
 
 pub fn create(server: *Server, notify: i32) !*HostLoop {
     const self = try std.heap.page_allocator.create(HostLoop);
@@ -288,6 +450,7 @@ pub fn create(server: *Server, notify: i32) !*HostLoop {
 pub fn destroy(self: *HostLoop) void {
     // No pool or in-flight callbacks after the session worker joins.
     self.loop.deinit();
+    self.transfer.finish(true);
     if (self.follow.worker != null) self.follow.join();
     if (self.follow.scans != 0) std.log.info("workspace scans={d}", .{self.follow.scans});
     for (&self.preparations) |*job| job.finish(self, true);
@@ -311,6 +474,15 @@ fn deadlines(self: *HostLoop) !void {
         const client = &self.clients[i];
         if (client.fd < 0 or client.deadline_ms == 0) continue;
         if (client.deadline_ms <= now) {
+            if (client.queued != null) {
+                // Queued clients have no outstanding read completion.
+                Server.close(client.fd);
+                client.fd = -1;
+                client.queued = null;
+                self.occupied.unset(i);
+                @import("runtime_secrets.zig").wipe(client.buffer[0..client.count]);
+                continue;
+            }
             // Wake the pending read with EOF. Keep its fd and storage until
             // libxev has disarmed the completion, even on timeout.
             client.deadline_ms = 0;
@@ -390,6 +562,11 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 server.stopping = true;
                 return .client;
             }
+            if (self.transfer.watch.ready) {
+                self.transfer.finish(false);
+                self.nextUpload(server);
+                server.catalog.suspended = self.transfer.uploading;
+            }
             for (&self.preparations) |*job| {
                 if (!job.watch.ready) continue;
                 job.finish(self, false);
@@ -403,7 +580,9 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 std.debug.assert(client.watch.ready);
                 const fd = client.fd;
                 server.pool.?.target = null;
-                try client.handle(&self.loop, server);
+                defer if (client.fd < 0 and client.queued == null)
+                    @import("runtime_secrets.zig").wipe(client.buffer[0..client.count]);
+                try client.handle(self, server);
                 if (client.fd < 0) self.occupied.unset(i);
                 // Only this request can have made a new reservation. A prior
                 // worker may still be writing a different base.
@@ -453,7 +632,7 @@ test "idle reader retires through EOF before its completion storage is reused" {
     try t.expect(client.fd >= 0);
     try host.loop.run(.once);
     try t.expect(client.watch.ready);
-    try client.handle(&host.loop, &server);
+    try client.handle(&host, &server);
     try t.expectEqual(-1, client.fd);
 }
 
@@ -521,6 +700,26 @@ test "shutdown joins workspace scan and releases its reserved client" {
     try loop.preparations[0].start(loop, &target, "");
     loop.destroy();
     try t.expect(target.preparation == null and target.state == .running);
+    var byte: u8 = undefined;
+    try t.expectEqual(0, c.recv(sockets[1], &byte, 1, c.MSG_DONTWAIT));
+}
+
+test "queued uploads reserve lifecycle capacity and expire without an armed read" {
+    const t = std.testing;
+    var clients: [3]Client = @splat(.{});
+    var host = HostLoop{ .loop = try xev.Loop.init(.{}), .clients = &clients };
+    defer host.loop.deinit();
+    var sockets: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets));
+    defer Server.close(sockets[1]);
+    host.occupied.set(0);
+    try t.expect(host.enqueue(&clients[0], sockets[0]));
+    defer Server.close(clients[0].fd);
+    try t.expect(!host.enqueue(&clients[1], sockets[1]));
+    clients[0].deadline_ms = host.loop.now();
+    try host.deadlines();
+    try t.expect(!host.occupied.isSet(0));
+    try t.expect(clients[0].queued == null and clients[0].fd == -1);
     var byte: u8 = undefined;
     try t.expectEqual(0, c.recv(sockets[1], &byte, 1, c.MSG_DONTWAIT));
 }

@@ -430,6 +430,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     addEmbedExample(b, wisp, target, optimize, archive, recovery);
+    addBuilder(b, wisp, target, optimize, archive);
     const pack = b.addRunArtifact(archive);
     pack.addArtifactArg(init);
     if (wick or replay or scale) {
@@ -912,12 +913,13 @@ fn addKernel(b: *std.Build) void {
     for (std.enums.values(Kernel)) |kind| addKernelTarget(b, context, rebuild, kind);
 }
 
-const Kernel = enum { stock, stream, ctime, generation, pipeline };
+const Kernel = enum { stock, stream, builder, ctime, generation, pipeline };
 
 fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Kernel) void {
     const name = switch (kind) {
         .stock => "kernel",
         .stream => "kernel-stream",
+        .builder => "kernel-builder",
         .ctime => "kernel-ctime",
         .generation => "kernel-generation",
         .pipeline => "kernel-pipeline",
@@ -925,6 +927,7 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
     const step = b.step(name, switch (kind) {
         .stock => "Build and verify the pinned ARM64 Linux Image with BuildKit",
         .stream => "Build the pinned ARM64 Linux Image with UIO for Wick streams",
+        .builder => "Build the pinned ARM64 Linux Image for BuildKit and runc",
         .ctime => "Build the experimental change-time invalidation kernel",
         .generation => "Build the shared generation probe kernel",
         .pipeline => "Build the paired direct read probe kernel",
@@ -942,7 +945,10 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.sed"), "generation.sed");
     }
     for ([_][]const u8{ "Dockerfile", "packages.sha256", "wisp.config" }) |file| {
-        if (kind == .stream and std.mem.eql(u8, file, "wisp.config")) {
+        if (kind == .builder and std.mem.eql(u8, file, "wisp.config")) {
+            _ = inputs.add(file, @embedFile("guest/kernel/wisp.config") ++
+                @embedFile("guest/kernel/builder.config"));
+        } else if (kind == .stream and std.mem.eql(u8, file, "wisp.config")) {
             _ = inputs.add(file, @embedFile("guest/kernel/wisp.config") ++
                 "\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n");
         } else _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
@@ -951,7 +957,7 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
     if (context) |builder| compile.addArgs(&.{ "--context", builder });
     compile.addArgs(&.{ "buildx", "build", "--platform", "linux/arm64", "--quiet" });
     switch (kind) {
-        .stock, .stream => {},
+        .stock, .stream, .builder => {},
         .ctime => compile.addArgs(&.{ "--target", "cache-test" }),
         .generation => compile.addArgs(&.{ "--target", "generation-test" }),
         .pipeline => compile.addArgs(&.{ "--target", "pipeline-test" }),
@@ -969,6 +975,7 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
     const hashes = switch (kind) {
         .stock => "guest/kernel/artifacts.sha256",
         .stream => "guest/kernel/stream.sha256",
+        .builder => "guest/kernel/builder.sha256",
         .ctime => "guest/kernel/ctime.sha256",
         .generation => "guest/kernel/generation.sha256",
         .pipeline => "guest/kernel/pipeline.sha256",
@@ -1107,4 +1114,58 @@ fn addCompose(b: *std.Build, client: *std.Build.Step.Compile) void {
     compare.addFileArg(b.path("wick/compose/compare.py"));
     compare.addArtifactArg(client);
     b.step("wick-compose-test", "Compare Wick config with Docker Compose").dependOn(&compare.step);
+}
+
+fn addBuilder(
+    b: *std.Build,
+    wisp: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    archive: *std.Build.Step.Compile,
+) void {
+    const step = b.step("wick-builder", "Install the standalone Wick BuildKit VM");
+    const guest = b.addExecutable(.{
+        .name = "builder-init",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wick/builder_init.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux }),
+            .optimize = .small,
+        }),
+    });
+    const pack = b.addRunArtifact(archive);
+    pack.addArtifactArg(guest);
+    const host = b.addExecutable(.{
+        .name = "wick-builder",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wick/builder.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    const cpus = b.option(u8, "builder-cpus", "BuildKit guest CPUs") orelse 2;
+    const ram = b.option(u16, "builder-ram-mib", "BuildKit guest RAM in MiB") orelse 2048;
+    const boot = @import("src/boot_layout.zig");
+    if (cpus == 0 or cpus > boot.max_cpus or ram < 512 or ram > boot.max_mib or ram % 2 != 0) {
+        step.dependOn(&b.addFail("builder needs 1–4 CPUs and even RAM in 512–8192 MiB").step);
+        return;
+    }
+    const options = b.addOptions();
+    options.addOption(u8, "cpus", cpus);
+    options.addOption(u16, "ram_mib", ram);
+    host.root_module.addOptions("config", options);
+    host.root_module.addImport("wisp", wisp);
+    host.root_module.addImport("shutdown", b.createModule(.{
+        .root_source_file = b.path("src/hvf/Shutdown.zig"),
+    }));
+    host.root_module.addImport("c", b.createModule(.{ .root_source_file = hostBindings(b, .wick_nat) }));
+    host.root_module.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
+    host.root_module.linkSystemLibrary("slirp", .{ .use_pkg_config = .no });
+    host.root_module.addAnonymousImport("dtb", .{
+        .root_source_file = boardTree(b, cpus, boot.calculate(ram) catch unreachable, .embed),
+    });
+    host.root_module.addAnonymousImport("initramfs", .{
+        .root_source_file = pack.captureStdOut(.{ .basename = "builder.cpio" }),
+    });
+    step.dependOn(&b.addInstallFile(signProbe(b, host), "bin/wick-builder").step);
 }

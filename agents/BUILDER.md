@@ -1,0 +1,158 @@
+# Native ARM64 builds
+
+Wick runs upstream BuildKit v0.26.2 in a dedicated Wisp VM on Apple Silicon.
+The small host launcher waits on a private Unix socket. The first client
+starts Linux. The last disconnect starts an idle timer. The VM powers off
+and releases its memory while the launcher keeps the disk locked for reuse.
+BuildKit owns snapshots and build cache. Wick owns the images loaded into
+the [service pool](IMAGES.md#live-acceptance). Application VMs use their
+existing kernel and resource limits.
+
+## One-time setup
+
+Use the repository Zig toolchain, Homebrew libslirp (tested with 4.9.8),
+Python 3, curl, e2fsprogs and Docker CLI with Buildx. Building the pinned
+Linux 6.12.121 kernel from source uses an existing ARM64-capable Docker
+context. Skip that step if the verified builder Image is already available.
+The running builder needs no external Docker daemon.
+
+```sh
+zig build kernel-builder -Dkernel-context="$BUILDER_CONTEXT"
+zig build wick-builder -Doptimize=ReleaseSafe
+state="$HOME/.wick/builder"
+python3 -B wick/builder_disk.py "$state/cache.ext4"
+```
+
+The [provisioner](../wick/builder_disk.py) creates a private directory,
+checks the ARM64 release SHA-256 and copies only buildkitd and buildkit-runc
+from the release. It seeds the CA bundle from /etc/ssl/cert.pem. Use
+`--archive /absolute/path/to/buildkit-v0.26.2.linux-arm64.tar.gz` for
+offline provisioning and `--mkfs` for an alternate mke2fs path. The sparse
+ext4 disk defaults to 16 GiB. Choose `--gib 1` through `--gib 128` at
+creation. Existing disks are never overwritten. An upgrade requires a new
+disk. Keep this file private and outside any build context.
+
+## Start and select
+
+Run the launcher in its own terminal. The default is two vCPUs and 2048 MiB
+while active. Set `-Dbuilder-cpus` and `-Dbuilder-ram-mib` at compile time.
+The optional last argument sets idle seconds (2 through 86400, default 120).
+
+```sh
+state="$HOME/.wick/builder"
+zig-out/bin/wick-builder zig-out/kernel-builder/Image "$state/cache.ext4" "$state/buildkit.sock"
+```
+
+In the project shell, set DOCKER_HOST to the Wick pool's printed Unix URL.
+Use a short private socket path (under 104 bytes). Register the Buildx
+instance once. Select it per shell so other projects keep their builder.
+
+```sh
+state="$HOME/.wick/builder"
+docker buildx create --name wick-native --driver remote --driver-opt default-load=true "unix://$state/buildkit.sock"
+export BUILDX_BUILDER=wick-native
+docker build -t demo:dev .
+docker run --rm --pull never demo:dev
+docker buildx build --platform linux/arm64 --load -t demo:dev .
+docker buildx bake --load
+docker buildx du
+```
+
+Bake needs a project with tagged ARM64 targets. The remote driver sends
+contexts over the BuildKit session. No host tree is mounted in the VM.
+The Docker exporter loads into Wick via [images/load](IMAGES.md#buildx-and-bake).
+Engine `system df` and image prune cover loaded images separately. Use
+`docker builder prune --builder wick-native -a` to reclaim unused build
+cache. BuildKit's logical bytes can differ from the APFS space occupied
+by the sparse disk. Deleting cache does not guarantee host file compaction.
+
+## Build secrets
+
+Build the Wick client with `zig build wick-client -Doptimize=ReleaseSafe`.
+With the pool and builder above, `wick build` checks the Wick endpoint and
+runs the Buildx build client with Docker loading enabled. It uses
+BUILDX_BUILDER or defaults to wick-native. Stock `docker build` also works
+with BUILDX_BUILDER set. Supply the name of an exported variable or a file
+path. Keep the actual value out of command arguments.
+
+```sh
+wick build --secret id=access,env=PACKAGE_TOKEN \
+  --secret id=auth,src="$HOME/.config/example/auth" -t demo:dev .
+```
+
+A Dockerfile can request both sources for just one instruction.
+
+```dockerfile
+FROM alpine
+RUN --mount=type=secret,id=access,env=TOKEN,required=true \
+    --mount=type=secret,id=auth,required=true,mode=0400 \
+    test -n "$TOKEN" && test -s /run/secrets/auth
+```
+
+[BuildKit secret mounts](https://docs.docker.com/build/building/secrets/)
+use the Buildx session between client and builder. The Engine receives the
+exported image via /images/load. No Engine /build implementation, daemon
+secret database or runtime secret mounts are involved. Direct builds follow
+Buildx source resolution. Check for a nonempty value inside the step when
+needed. See [Compose grants](COMPOSE.md#build-secrets) for multi-service use.
+
+Keep secret files outside build contexts or exclude them with .dockerignore.
+Any Dockerfile allowed to read a secret can deliberately print, transmit or
+copy it into a layer. Avoid shell tracing, ARG and ENV for secret values.
+Use trusted builders and Dockerfiles. Changing a secret alone does not
+invalidate a cached step. Use `--no-cache` to force fresh authentication.
+
+Run the [secret probe](../wick/build_secrets_test.py) with a disposable
+two-slot pool, registry access and a named builder. It creates synthetic
+credentials and leaves tagged test images and BuildKit cache. It tests
+stock Docker, Wick, Compose, missing grants, service isolation, command
+output and the contents of exported layers.
+
+```sh
+python3 -B wick/build_secrets_test.py "${DOCKER_HOST#unix://}" wick-native
+```
+
+## Boundaries
+
+Use trusted local builds. The host listener requires an owner-only directory.
+libslirp forwards it to the guest's plaintext BuildKit endpoint on
+10.73.0.2 port 1234. The OCI worker shares the guest network with build
+steps, so those steps can reach the daemon. The VM has outbound networking.
+Do not expose the socket to other users or share a disk across trust domains.
+
+Ctrl-C or TERM asks PID 1 to stop BuildKit, unmount the disk and power off.
+The host watchdog stops an unresponsive VM after 30 seconds without guest
+control traffic. A client connecting during idle teardown can need a retry
+while the socket is rebound. After a forced kill, check that the launcher
+has exited before removing a stale socket. Existing client connections can
+keep the VM awake. See [Compose builds](COMPOSE.md#building-services) for orchestration. Engine /build,
+multi-platform builds and loading directly from Wick's local image tags
+as base images remain outside this workflow.
+
+## Live checks
+
+Use a disposable pool and a separately provisioned disposable disk. The
+probe isolates Buildx configuration, leaves test images in the pool and
+optionally prunes all unused BuildKit cache on that disk. Omit both flags
+for scratch-only offline builds with no prune.
+
+```sh
+python3 -B wick/builder_test.py "${DOCKER_HOST#unix://}" "$state/test.ext4" --registry --prune
+```
+
+On Apple Silicon with Docker CLI 29.10.2 and Buildx 0.39.1, stock build,
+Buildx, repeated two-target Bake, pinned Alpine RUN and cache mounts passed.
+An eight-second RUN survived a six-second idle timeout in a multi-stage
+build. A manual prune took Buildx usage from 119.2 MB to zero. The loaded
+image still ran with pulls disabled. Two launcher observations were 378 ms
+and 337 ms from pending connection to guest readiness, excluding CLI time.
+
+The image transfer worker remembers up to 64 verified gzip diff IDs and
+expanded sizes keyed by compressed digest. It hashes each upload, checks
+its requested diff ID and budget and still verifies stored content. On a
+ReleaseSafe one-vCPU 256 MiB two-slot pool, a Docker export of a scratch
+COPY of 32 MiB of zeros produced a 40,448-byte archive. Replaying it by
+Unix HTTP POST with Content-Length after one warmup gave median times of
+27.64 ms before and 0.92 ms after over ten repeats each. This isolates
+redundant inflation on a highly compressible layer. It excludes build,
+registry, CLI and container startup time.

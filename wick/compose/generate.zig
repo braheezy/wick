@@ -28,6 +28,23 @@ pub fn main(init: std.process.Init) !void {
         try properties(out, base);
     }
     try properties(out, service);
+    try out.writeAll("};\npub const EnvFile = enum {\n");
+    const files = defs.get("env_file").?.object.get("oneOf").?.array.items[1].object;
+    try properties(out, files.get("items").?.object.get("oneOf").?.array.items[1].object);
+    const workload = defs.get("workload_spec").?.object;
+    try out.writeAll("};\npub const Dependency = enum {\n");
+    const depends = workload.get("properties").?.object.get("depends_on").?.object;
+    const patterns = depends.get("oneOf").?.array.items[1].object.get("patternProperties").?.object;
+    if (patterns.count() != 1) return error.UnsupportedDependencySchema;
+    try properties(out, patterns.values()[0].object);
+    const build = workload.get("properties").?.object.get("build").?.object;
+    try out.writeAll("};\npub const Build = enum {\n");
+    try properties(out, build.get("oneOf").?.array.items[1].object);
+    try out.writeAll("};\npub const Secret = enum {\n");
+    try properties(out, defs.get("secret").?.object);
+    try out.writeAll("};\npub const Grant = enum {\n");
+    const grant = defs.get("service_config_or_secret").?.object.get("items").?.object;
+    try properties(out, grant.get("oneOf").?.array.items[1].object);
     try out.writeAll("};\n");
     try out.flush();
 }

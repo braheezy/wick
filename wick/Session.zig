@@ -113,6 +113,10 @@ pub fn stop(self: *Session) void {
     self.revoke();
     self.submit.set(self.io);
     self.thread.join();
+    for (&self.commands) |*commands| {
+        if (commands.secrets) |packet| packet.destroy();
+        commands.secrets = null;
+    }
     if (self.overlap) |*jobs| jobs.deinit();
     if (self.bulk) |bulk| bulk.deinit();
     self.closePair();
@@ -238,6 +242,9 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
                     self.signal_frame[1] = Server.slots.bank(i);
                     return bytes;
                 }
+                // A busy secret page defers this start. Keep the slot in
+                // the draining set until the guest consumes the prior grant.
+                if (self.commands[i].start.load(.acquire) != 0) return null;
                 mask.* &= mask.* - 1;
             }
         }
@@ -448,7 +455,13 @@ pub fn submitFixture(context: *anyopaque, line: []const u8, _: []u8) !usize {
 
 pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
     const self: *Session = @ptrCast(@alignCast(context));
-    const capable = self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO");
+    const secrets = self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO S");
+    const capable = secrets or (self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO"));
+    if (secrets and self.stream_pages != null and self.commands[0].pages == null and self.server.pool != null) {
+        @memset(self.stream_pages.?[stream_wire.capacity..], 0);
+        for (&self.commands) |*commands| commands.secret_pages = self.stream_pages;
+        self.server.runtime_secrets = true;
+    }
     const line = if (capable) incoming[0..7] else incoming;
     if (capable and self.stream_pages != null) self.server.streams = true;
     switch (self.phase) {
@@ -1003,6 +1016,8 @@ const Commands = struct {
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
     pages: ?*Server.ring.Region = null,
+    secret_pages: ?*Server.ring.Region = null,
+    secrets: ?*@import("runtime_secrets.zig").Packet = null,
     upload: []const u8 = &.{},
     inline_exec: @import("protocol.zig").InlineExec = .{},
     refresh: std.atomic.Value(bool) = .init(false),
@@ -1019,6 +1034,9 @@ const Commands = struct {
             const timestamp = std.math.cast(u63, ns) orelse return error.InvalidHostTime;
             const publish_bit = @as(u64, @intFromBool(record.online)) << 63;
             self.stream_mode = record.detached.attach.mode;
+            // Release transfers sole packet ownership to the VM owner.
+            self.secrets = record.secrets;
+            record.secrets = null;
             self.start.store(publish_bit | timestamp, .release);
             pending = true;
         }
@@ -1080,9 +1098,19 @@ const Commands = struct {
         const refreshing = self.refresh.load(.acquire);
         const executing = self.exec.load(.acquire) != 0;
         if (self.start.load(.acquire) != 0) {
+            const secret = self.secrets != null;
+            if (self.secrets) |packet| {
+                if (!packet.publish(self.secret_pages.?, id)) return null;
+                packet.destroy();
+                self.secrets = null;
+            }
             const ns = self.start.swap(0, .acquire);
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
             const n = try request.encode(output);
+            if (secret) {
+                output[24..28].* = .{ ' ', @backingInt(self.stream_mode), 'S', '\n' };
+                return output[0..28];
+            }
             if (self.stream_mode == .none) return output[0..n];
             std.debug.assert(n == 25);
             output[24..27].* = .{ ' ', @backingInt(self.stream_mode), '\n' };
@@ -1395,4 +1423,51 @@ test "lifecycle changes state only on acknowledgement and retires on exit" {
     slot.markExited(137);
     try t.expect(!slot.detached.paused);
     try t.expect(try commands.take('2', &output) == null);
+}
+
+test "a busy PIPE secret grant keeps a banked log-only start pending" {
+    const t = std.testing;
+    const Packet = @import("runtime_secrets.zig").Packet;
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    const index = Server.slots.bank_size;
+    var primary = Server{ .listener = -1 };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &primary, index + 1);
+    defer pool.deinit(t.allocator);
+    var session = Session{
+        .io = t.io,
+        .server = &primary,
+        .context = &primary,
+        .wake = Wake.notify,
+        .phase = .running,
+        .detached = true,
+        .notify = .{ 0, -1 },
+    };
+    var pages: Server.ring.Region = @splat(0);
+    var first = Packet{};
+    try first.append(.{ .target = "key", .value = "first" });
+    try t.expect(first.publish(&pages, '1'));
+    const record = pool.records[index];
+    record.state = .running;
+    record.start_pending = true;
+    record.detached.attach.mode = .logs;
+    record.secrets = try std.heap.page_allocator.create(Packet);
+    record.secrets.?.* = .{};
+    try record.secrets.?.append(.{ .target = "key", .value = "second" });
+    const command = &session.commands[index];
+    command.secret_pages = &pages;
+    defer if (command.secrets) |pending| pending.destroy();
+    try t.expect(try session.publishSlot(record));
+    try t.expect(try session.pollControl(true) == null);
+    var received = Packet{};
+    try received.consume(&pages, '1');
+    const frame = (try session.pollControl(true)).?;
+    try t.expectEqual(Server.slots.bank(index), frame[1]);
+    try t.expectEqualStrings(" 5S\n", frame[24..]);
+    try received.consume(&pages, Server.slots.id(index));
+    var entries: [@import("runtime_secrets.zig").limit]@import("runtime_secrets.zig").Entry = undefined;
+    try t.expectEqualStrings("second", (try received.parse(&entries))[0].value);
+    try t.expect(try session.pollControl(true) == null);
 }
