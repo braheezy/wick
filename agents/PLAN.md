@@ -92,12 +92,15 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 ## 5. Docker performance parity (in progress)
 
 Run the [full Docker matrix](BENCHMARKS.md#docker-performance-parity)
-for performance comparisons. The [December 17 rerun](BENCHMARKS.md#full-comparison-after-image-compatibility)
-covered all 17 workloads. Wick led 8 of 15 shared medians and 6 slow
-tails. BuildKit is unsupported and stock nginx cannot write its cache
-directory. The largest gaps were live bind reads and container density.
-[Stats sampling](BENCHMARKS.md#density-after-reducing-stats-latency)
-subsequently reduced the 20-container stats phase from 1,029 to 122–124 ms.
+for performance comparisons. The [December 18 rerun](BENCHMARKS.md#full-comparison-after-density-and-stream-optimizations)
+covered all 17 workloads. Wick led 12 of 15 shared medians and 9 slow
+tails. Excluding both unusually slow Kiri network results leaves 10 of
+13 medians and 7 slow tails. BuildKit is unsupported and stock nginx
+cannot write its cache directory. [Stats sampling](BENCHMARKS.md#density-after-reducing-stats-latency)
+brought the density workload to 42 containers/s versus 21 on Kiri.
+Live bind reads remain the largest gap. Prioritize first workspace
+population and repeated small-file opens in a verified edit and rebuild
+loop. Keep direct binds as the host edit visibility control.
 The [capacity check](BENCHMARKS.md#thousand-container-capacity) verified
 1,000 idle Alpine containers sharing one image with two vCPUs and 8 GiB.
 Wick checks guest memory and descriptor budgets at startup. Full-ID requests

@@ -17,6 +17,63 @@ Median / slow tail (p95 latency or p05 throughput, nearest rank).
 Three warmups, 30 samples for run, exec and both API rows, five elsewhere.
 The five-sample tail is the worst observation.
 
+### Full comparison after density and stream optimizations
+
+December 18, 2026. Wick `51061ee` ReleaseSafe ran first, then Kiri 0.3.3.
+Both used Docker CLI 29.10.2 on the same M3 Pro with two vCPUs and 8 GiB
+configured per VM. Kiri uses dynamic ballooning. Wick ran the stock
+6.12.121-wisp guest for serial and NAT workloads and the streaming kernel
+for the 20-slot pool. All three Wick boots reported two CPUs and 8192 MiB.
+Verified the Linux ARM64 manifests in Kiri's Docker Hub indexes against
+the Wick store for Alpine `b5ac4df5e996`, nginx `a8fb18930226` and
+iperf3 `ca9a67845f80`. The [matrix](#reproduce) uses direct live binds
+and the stock CLI. Samples include three warmups followed by 30 timed
+runs for CLI run, CLI exec and both API rows, five for each other row.
+
+| Workload | Unit | Kiri median / slow tail | Wick median / slow tail | Wick speed / Kiri |
+| --- | --- | ---: | ---: | ---: |
+| cli.run | ms | 19.861 / 20.583 | 18.188 / 22.491 | 1.092× |
+| cli.build | ms | 475.115 / 595.785 | unsupported | — |
+| cli.pull.warm | ms | 169.186 / 175.108 | 206.202 / 219.286 | 0.820× |
+| storage.bind.write | MiB/s | 1522.676 / 1010.707 | 2092.457 / 1800.411 | 1.374× |
+| storage.bind.read | MiB/s | 17961.538 / 16729.919 | 5796.935 / 5569.151 | 0.323× |
+| storage.volume.write | MiB/s | 1753.408 / 1165.071 | 1940.359 / 1511.634 | 1.107× |
+| storage.volume.read | MiB/s | 18970.428 / 16046.562 | 20000.700 / 19677.928 | 1.054× |
+| cli.exec | ms | 17.780 / 18.551 | 16.627 / 20.447 | 1.069× |
+| api.lifecycle | ms | 2.411 / 2.912 | 1.281 / 1.494 | 1.882× |
+| api.exec | ms | 0.560 / 0.642 | 0.581 / 0.742 | 0.964× |
+| resources.density | containers/s | 20.987 / 20.468 | 41.970 / 40.857 | 2.000× |
+| cli.parallel | containers/s | 130.059 / 127.791 | 141.369 / 108.266 | 1.087× |
+| cli.stdout | MiB/s | 288.181 / 189.653 | 309.548 / 306.839 | 1.074× |
+| cli.stdin | MiB/s | 141.457 / 140.328 | 150.007 / 148.785 | 1.060× |
+| network.iperf.single | Gbit/s | 1.513 / 1.448 | 7.363 / 7.343 | 4.866× |
+| network.iperf.parallel | Gbit/s | 2.494 / 2.349 | 7.506 / 5.160 | 3.010× |
+| network.http.connections | requests/s | 1736.180 / 1234.315 | failed | — |
+
+Wick led 12 of 15 shared medians and 9 of 15 slow tails.
+
+- Density reached 42.0 versus 21.0 containers/s. Of the 20-container
+  batch, median stats took 123 ms on Wick and 522 ms on Kiri. Starting
+  the containers took 333 and 401 ms respectively. Each phase is an
+  independent median. The engines sample counters over different intervals.
+- CLI run, exec and four simultaneous launches led at the median but
+  trailed in the slow tail. API exec differed by only 21 µs. Total API
+  lifecycle includes the wait for exit, since start acknowledgements differ.
+- Live bind reads remain the largest gap at 3.10× in Kiri's favor. The
+  file is stable throughout the read test. This measures warm throughput
+  without testing whether edits become visible to existing readers.
+- BuildKit is unsupported on Wick. Stock nginx exited with permission
+  denied creating `/var/cache/nginx/client_temp` under UID 65534.
+  Neither row contributes to the shared comparisons.
+- The Kiri iperf3 results dropped markedly from December 17. All eight
+  single-stream trials including warmups were between 1.45 and 1.57
+  Gbit/s with zero reported retransmissions. Excluding both iperf3
+  rows, Wick led 10 of 13 shared medians and 7 of 13 slow tails.
+  A network-only Kiri repeat after a fresh boot with the BuildKit
+  container stopped gave 4.622 / 4.589 Gbit/s for one stream and
+  7.079 / 6.937 for four. Wick led both repeat medians but lost the
+  four-stream tail. This does not isolate the cause of the variation.
+
 ### Full comparison after image compatibility
 
 December 17, 2026. Wick `a060bba` ReleaseSafe ran first, then Kiri 0.3.3.
@@ -656,7 +713,10 @@ parity_wick -Dwick-nat=true -- zig-out/kernel/Image --parity nat "$work/nat.json
 python3 -B wick/parity_bench.py compare "$work/kiri.jsonl" "$work/serve.jsonl" "$work/pair.jsonl" "$work/nat.jsonl"
 ```
 
-The comparison requires complete sample sequences or explicit dispositions.
+For the Markdown table, replace `compare` with `compare-md` and keep the
+same four file arguments. This also counts strictly faster medians and
+slow tails before rounding. Both modes require complete sample sequences
+or explicit dispositions.
 A speed ratio above one favors Wick. Keep raw JSONL local. Both clients
 use isolated Docker configuration and explicit sockets. Use the default
 buildx builder on that socket. The three-layer build disables cache.

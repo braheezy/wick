@@ -38,6 +38,11 @@ def samples(name):
     return SAMPLES if name in ("cli.run", "cli.exec", "api.lifecycle", "api.exec", "native.run", "api.attached") else 5
 
 
+def slow_tail(values, unit):
+    # Nearest rank on the slow side, including the worst of five for rates.
+    return sorted(values, reverse=unit != "ms")[math.ceil(len(values) * .95) - 1]
+
+
 def summary(path, mode, names):
     groups = {name: [] for name in names}
     with open(path) as stream:
@@ -51,7 +56,7 @@ def summary(path, mode, names):
     results = {}
     for name, rows in groups.items():
         if rows and rows[-1]["status"] in ("failed", "unsupported", "blocked"):
-            results[name] = (rows[-1]["status"], None)
+            results[name] = (rows[-1]["status"], None, None)
             continue
         if [r["sample"] for r in rows] != list(range(samples(name))):
             raise ValueError(("missing or duplicate samples", path, name))
@@ -59,13 +64,13 @@ def summary(path, mode, names):
         if any(r["status"] != "ok" or r["unit"] != unit or
                not math.isfinite(r["value"]) or r["value"] <= 0 for r in rows):
             raise ValueError(("invalid samples", path, name))
-        results[name] = (unit, statistics.median(r["value"] for r in rows))
+        values = [r["value"] for r in rows]
+        results[name] = (unit, statistics.median(values), slow_tail(values, unit))
     return results
 
 
-def compare(kiri, serve, pair, nat):
+def comparisons(kiri, serve, pair, nat):
     baseline = summary(kiri, "kiri", sum(MATRIX.values(), ()))
-    print("workload unit kiri wick wick_speed/kiri_speed")
     # Historical serial runs contain unsupported rows now measured by
     # the pool. Accept those files and prefer the current pool results.
     moved = {"cli.parallel", "cli.stdout", "cli.stdin"}
@@ -79,18 +84,47 @@ def compare(kiri, serve, pair, nat):
             names += tuple(sorted(legacy))
         if mode == "pair":
             names = tuple(name for name in names if name not in legacy - pooled)
-        for name, (unit, value) in summary(path, mode, names).items():
+        for name, result in summary(path, mode, names).items():
             if mode == "serve" and name in pooled:
                 continue
-            other, ref = baseline[name]
-            if ref is None or value is None:
-                print(name, other if ref else unit, round(ref, 3) if ref else other,
-                      round(value, 3) if value else unit, "-")
-                continue
-            if unit != other:
+            other, ref, _ = baseline[name]
+            unit, value, _ = result
+            if ref is not None and value is not None and unit != other:
                 raise ValueError(("unit mismatch", name))
+            yield name, other if ref is not None else unit, baseline[name], result
+
+
+def compare(kiri, serve, pair, nat, markdown=False):
+    rows = list(comparisons(kiri, serve, pair, nat))
+    if markdown:
+        print("| Workload | Unit | Kiri median / slow tail | Wick median / slow tail | Wick speed / Kiri |")
+        print("| --- | --- | ---: | ---: | ---: |")
+    else:
+        print("workload unit kiri wick wick_speed/kiri_speed")
+
+    def cell(result):
+        status, median, tail = result
+        if median is None:
+            return status
+        return f"{median:.3f} / {tail:.3f}" if markdown else round(median, 3)
+
+    shared = wins = tails = 0
+    for name, unit, kiri_result, wick_result in rows:
+        _, ref, ref_tail = kiri_result
+        _, value, tail = wick_result
+        ratio = "—" if markdown else "-"
+        if ref is not None and value is not None:
             speed = ref / value if unit == "ms" else value / ref
-            print(name, unit, round(ref, 3), round(value, 3), round(speed, 3))
+            ratio = f"{speed:.3f}×" if markdown else round(speed, 3)
+            shared += 1
+            wins += speed > 1
+            tails += tail < ref_tail if unit == "ms" else tail > ref_tail
+        if markdown:
+            print(f"| {name} | {unit} | {cell(kiri_result)} | {cell(wick_result)} | {ratio} |")
+        else:
+            print(name, unit, cell(kiri_result), cell(wick_result), ratio)
+    if markdown:
+        print(f"\nWick led {wins} of {shared} shared medians and {tails} of {shared} slow tails.")
 
 
 class Bench:
@@ -163,7 +197,7 @@ class Bench:
                 self.emit(name=name, status="ok", sample=i, ns=ns, unit=unit, value=value,
                           phases=result if isinstance(result, dict) else None)
         # Throughput uses the slow tail.
-        tail = sorted(values, reverse=unit != "ms")[math.ceil(count * .95) - 1]
+        tail = slow_tail(values, unit)
         print(name, unit, count, round(statistics.median(values), 3), round(tail, 3), flush=True)
         return True
 
@@ -1612,8 +1646,8 @@ def wick(probe, staging, kernel, mode, output, seed=None, runner=Bench.run,
 if __name__ == "__main__":
     if sys.argv[1:2] == ["host-flow"]:
         sys.exit(host_flow(*sys.argv[2:]))
-    if sys.argv[1:2] == ["compare"]:
-        sys.exit(compare(*sys.argv[2:]))
+    if sys.argv[1:2] in (["compare"], ["compare-md"]):
+        sys.exit(compare(*sys.argv[2:], markdown=sys.argv[1] == "compare-md"))
     _, engine, socket_path, output = sys.argv
     engines = ("kiri", "kiri-read", "kiri-cache", "kiri-primed", "kiri-held", "kiri-balanced")
     if engine not in engines or not Path(socket_path).is_socket():
