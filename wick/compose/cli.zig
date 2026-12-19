@@ -7,7 +7,7 @@ const Str = []const u8;
 const eq = std.mem.eql;
 
 pub const usage =
-    \\wick compose [-f FILE] [-p PROJECT] [--env-file FILE...] [--profile NAME...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS] [SERVICE...]
+    \\wick compose [-f FILE...] [-p PROJECT] [--env-file FILE...] [--profile NAME...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS] [SERVICE...]
     \\wick compose [OPTIONS] stop | restart [-t SECONDS] [SERVICE...]
     \\wick compose [OPTIONS] up -d [--scale SERVICE=N...] [-t SECONDS] [--build | --no-build] [--force-recreate] [--no-deps] [SERVICE...]
     \\wick compose [OPTIONS] ps [-a] [-q | --services | --format json] [--status STATE] [SERVICE...]
@@ -16,7 +16,7 @@ pub const usage =
     \\wick compose [OPTIONS] run --rm [-T] [--no-deps] [-e KEY=VALUE] [-w DIR] SERVICE [COMMAND...]
     \\wick compose [OPTIONS] build [--builder NAME] [--with-dependencies] [--print]
     \\                   [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]
-    \\wick compose [-f FILE] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | --profiles | -q]
+    \\wick compose [-f FILE...] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | --profiles | -q]
     \\
 ;
 
@@ -77,12 +77,17 @@ pub fn run(
     if (args.len == 1 and eq(u8, args[0], "--help")) return out.writeAll(usage);
     var selection: @import("profiles.zig").Selection = .{};
     var env_files: std.ArrayList(Str) = .empty;
-    var file: ?[:0]const u8 = null;
+    var files: Files = .{};
     var project: ?Str = null;
     var i: usize = 0;
     var dry = false;
     var parallel: ?u8 = null;
     while (i < args.len and std.mem.startsWith(u8, args[i], "-")) {
+        if (std.mem.startsWith(u8, args[i], "--file=")) {
+            try files.add(args[i]["--file=".len..]);
+            i += 1;
+            continue;
+        }
         if (std.mem.startsWith(u8, args[i], "--profile=")) {
             try selection.enabled.put(arena, args[i]["--profile=".len..], .null);
             i += 1;
@@ -114,8 +119,7 @@ pub fn run(
             if (parallel != null) return error.Usage;
             parallel = try parallelLimit(args[i + 1]);
         } else if (eq(u8, flag, "-f") or eq(u8, flag, "--file")) {
-            if (file != null) return error.MultipleFiles;
-            file = args[i + 1];
+            try files.add(args[i + 1]);
         } else if (eq(u8, flag, "-p") or eq(u8, flag, "--project-name")) {
             project = args[i + 1];
         } else return error.Usage;
@@ -202,22 +206,9 @@ pub fn run(
         }
     } else if (!eq(u8, args[i], "config") or (flags.len > 1 and !json)) return error.Usage;
 
-    const path = file orelse try discover();
-    const stdin = eq(u8, path, "-");
-    const fd = if (stdin) 0 else c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
-    if (fd < 0) return error.OpenProject;
-    defer if (!stdin) {
-        _ = c.close(fd);
-    };
-    const bytes = try arena.alloc(u8, @import("parse.zig").bytes_max + 1);
-    var len: usize = 0;
-    while (len < bytes.len) {
-        const n = c.read(fd, bytes[len..].ptr, bytes.len - len);
-        if (n < 0) return error.ReadProject;
-        if (n == 0) break;
-        len += @intCast(n);
-    }
-    const dir = std.fs.path.dirname(path) orelse ".";
+    if (files.count == 0) try files.discover();
+    const inputs = try files.read(arena);
+    const dir = std.fs.path.dirname(files.paths[0]) orelse ".";
     const absolute = c.realpath((try arena.dupeSentinel(u8, dir, 0)).ptr, null) orelse
         return error.ProjectDirectory;
     defer c.free(absolute);
@@ -226,7 +217,7 @@ pub fn run(
     var vars = @import("Variables.zig"){ .arena = arena, .host = environ };
     try @import("dotenv.zig").project(&vars, std.mem.span(absolute), env_files.items);
     try selection.environment(arena, vars.lookup("COMPOSE_PROFILES") orelse "");
-    var result = model.normalize(arena, bytes[0..len], .{
+    var result = model.normalizeFiles(arena, inputs, .{
         .selection = &selection,
         .variables = &vars,
         .resolve_files = resolve_files and command != .build and command != .down and
@@ -273,12 +264,75 @@ pub fn run(
     } else if (!eq(u8, flag, "-q") and !eq(u8, flag, "--quiet")) return error.Usage;
 }
 
-fn discover() ![:0]const u8 {
-    const names = [_][:0]const u8{
-        "compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml",
-    };
-    for (names) |name| {
-        if (c.access(name.ptr, c.F_OK) == 0) return name;
+// Docker Compose 5.8.1 default file order. Explicit paths suppress discovery.
+const Files = struct {
+    paths: [@import("merge.zig").files_max][:0]const u8 = undefined,
+    count: usize = 0,
+    stdin: bool = false,
+
+    fn add(self: *Files, path: [:0]const u8) !void {
+        if (self.count == self.paths.len) return error.TooManyFiles;
+        if (path.len == 0) return error.Usage;
+        if (eq(u8, path, "-")) {
+            if (self.stdin) return error.DuplicateStdin;
+            self.stdin = true;
+        }
+        self.paths[self.count] = path;
+        self.count += 1;
     }
-    return error.ProjectNotFound;
+
+    fn discover(self: *Files) !void {
+        const bases = [_][:0]const u8{
+            "compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml",
+        };
+        const overrides = [_][:0]const u8{
+            "compose.override.yml",        "compose.override.yaml",
+            "docker-compose.override.yml", "docker-compose.override.yaml",
+        };
+        for (bases) |path| {
+            if (c.access(path.ptr, c.F_OK) != 0) continue;
+            try self.add(path);
+            break;
+        } else return error.ProjectNotFound;
+        for (overrides) |path| {
+            if (c.access(path.ptr, c.F_OK) != 0) continue;
+            try self.add(path);
+            break;
+        }
+    }
+
+    fn read(self: *const Files, arena: std.mem.Allocator) ![]const Str {
+        const bytes = try arena.alloc(u8, @import("parse.zig").bytes_max + 1);
+        const inputs = try arena.alloc(Str, self.count);
+        var len: usize = 0;
+        for (self.paths[0..self.count], inputs) |path, *input| {
+            errdefer std.debug.print("{f}: ", .{std.zig.fmtString(path)});
+            const stdin = eq(u8, path, "-");
+            const fd = if (stdin) 0 else c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+            if (fd < 0) return error.OpenProject;
+            defer if (!stdin) {
+                _ = c.close(fd);
+            };
+            const start = len;
+            while (len < bytes.len) {
+                const n = c.read(fd, bytes[len..].ptr, bytes.len - len);
+                if (n < 0) return error.ReadProject;
+                if (n == 0) break;
+                len += @intCast(n);
+            }
+            if (len == bytes.len) return error.ProjectTooLarge;
+            input.* = bytes[start..len];
+        }
+        return inputs;
+    }
+};
+
+test "file count and stdin ownership are bounded before reading" {
+    const t = std.testing;
+    var files = Files{};
+    try files.add("-");
+    try t.expectError(error.DuplicateStdin, files.add("-"));
+    try t.expectError(error.Usage, files.add(""));
+    for (1..files.paths.len) |_| try files.add("extra.yaml");
+    try t.expectError(error.TooManyFiles, files.add("overflow.yaml"));
 }

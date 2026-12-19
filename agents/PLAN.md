@@ -46,7 +46,7 @@ projects from running unchanged.
 | 2 | Mount source and dependencies together | [Implemented](COMPOSE.md#service-mounts). Verified a project bind, a nested dependency volume, a config file, a writable subdirectory and two cache views. Tested live edits, restart, denied paths and partial setup cleanup. |
 | 3 | Select local services | [Implemented](COMPOSE.md#profiles-and-service-selection). Verified profiles, explicit targets, transitive dependencies, `--no-deps`, isolated build inputs and preservation of unrelated containers. |
 | 4 | Inspect and run commands | [Implemented for non-interactive commands](COMPOSE.md#inspection-and-one-off-commands). Verified `ps`, multi-replica `logs -f`, `exec` and `run --rm` with output, exit status, interruption and cleanup on a disposable pool. |
-| 5 | Load project overrides | Support multiple `-f` files and conventional local overrides. Check merge precedence, interpolation per file, relative paths and stable plans after equivalent edits. |
+| 5 | Load project overrides | [Implemented](COMPOSE.md#project-overrides). Verified explicit file order, automatic discovery, interpolation per file, base-relative paths, stable plans and isolated service replacement. |
 
 Compare normalized configuration with Docker Compose and exercise each
 workflow on a disposable Wick pool. Track warm startup and edit latency.

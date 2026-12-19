@@ -21,9 +21,9 @@ YAML
 
 ## Verified scope
 
-Use one YAML or JSON document via `-f FILE`, `-f -` or a standard Compose
-filename in the current directory. Project name precedence is `-p`, top-level
-`name`, then the project directory. Wick emits JSON by default. It also
+Use one YAML or JSON document per [Compose file](#project-overrides).
+Project name precedence is `-p`, `COMPOSE_PROJECT_NAME`, the last declared
+`name`, then the first file's directory name. Wick emits JSON by default. It also
 supports `--services`, `--images` and `--quiet`. A successful check means the
 configuration fits this parser's subset. It says nothing about image availability
 or runtime support.
@@ -33,12 +33,12 @@ Services require `image`, [`build`](#building-services), or both. Supported form
 short or long dependencies, the implicit
 default network and `network_mode: none`. Wick also accepts absolute working
 directories, short TCP port mappings and [short and long mounts](#service-mounts).
-Relative sources resolve against the file directory. Only a preauthorized export
+Relative sources resolve against the first file’s directory. Only a preauthorized export
 can be mounted. The configuration command never grants access. The parser treats non-null scalars as
 text. Use quoted strings for values subject to YAML type conversion. The parser
-rejects aliases, explicit tags, multiple documents and unsupported fields.
-It has no parent directory search or automatic Compose file overrides.
-Limits are 256 KiB, 8,192 parser events, 16 levels and 128 services.
+rejects aliases, multiple documents per file and unsupported fields.
+Limits across the project are 16 files, 256 KiB and 8,192 parser events.
+Nesting is limited to 16 levels and the merged project to 128 services.
 
 Wick splits scalar `command` and `entrypoint` into arguments. Use lists for
 exact argument boundaries. Empty strings and empty lists clear image defaults.
@@ -64,6 +64,38 @@ services:
 
 Both argv forms preserve `$$` for config and send a single dollar to the
 container. The shell in the example expands the variable inside the guest.
+
+## Project overrides
+
+```sh
+wick compose config
+wick compose -f compose.yaml -f local/dev.yml plan
+wick compose -f compose.yaml --file local/dev.yml -f local/test.yml up -d
+```
+
+Without explicit files Wick searches the working directory for the first
+of `compose.yaml`, `compose.yml`, `docker-compose.yml`, `docker-compose.yaml`.
+It then loads the first available override in Docker Compose 5.8.1 order,
+`compose.override.yml`, `compose.override.yaml`, `docker-compose.override.yml`,
+`docker-compose.override.yaml`. Explicit `-f` or `--file` disables discovery.
+Specify files in merge order. One may be `-` for stdin. File arguments
+are relative to the invocation directory. Wick does not search parents
+or select files through `COMPOSE_FILE`.
+
+Wick interpolates each file before applying the
+[Compose merge rules](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/13-merge.md).
+Commands, entrypoints and health test arrays replace earlier values.
+Environment entries, build arguments and dependencies merge by key.
+Service environment files append in order. A later mount or secret grant
+replaces the entry at the same container target. Duplicate short TCP port
+mappings collapse. Overlay mapping values accept `!reset` to remove a field
+and `!override` to replace a complete field, for example `ports: !reset []`.
+Other YAML tags and tagged sequence items are unsupported.
+
+Service file reads, relative path resolution, profile selection and
+planning use the merged project. The three-slot VM test checks stable IDs
+after rewriting a local override, a missing env file before any mutation,
+and replacement of only the edited service.
 
 ## Profiles and service selection
 
@@ -469,7 +501,7 @@ the Compose file directory. Explicit `--env-file` paths resolve from the
 invocation directory and replace that default. Later files override earlier
 ones. With no flags, `COMPOSE_ENV_FILES` accepts a comma-separated list.
 `COMPOSE_DISABLE_ENV_FILE=1` or `true` disables automatic loading.
-`-p` overrides `COMPOSE_PROJECT_NAME`, followed by top-level `name` and
+`-p` overrides `COMPOSE_PROJECT_NAME`, followed by the last top-level `name` and
 the directory fallback. The selected project name is available to service
 expressions. Only explicitly requested values enter containers or builds.
 

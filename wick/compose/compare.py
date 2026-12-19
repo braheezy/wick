@@ -289,6 +289,117 @@ def invoke(cli, args, cwd, invalid=False):
     return result.stdout
 
 
+def compare_layers(docker, wick, directory):
+    cwd = directory / "layers"
+    cwd.mkdir()
+    other = cwd / "local"
+    other.mkdir()
+    base = cwd / "compose.yaml"
+    local = cwd / "compose.override.yaml"
+    (cwd / "first.env").write_text("FROM_FILE=first\nBEFORE=first\n")
+    (cwd / "last.env").write_text("FROM_FILE=last\n")
+    base.write_text("""name: original
+services:
+  app:
+    image: alpine
+    command: [echo, original]
+    entrypoint: [sh, -c]
+    environment: [A=base, KEEP=$WICK_TEST_SHELL, PROJECT=$COMPOSE_PROJECT_NAME]
+    env_file: first.env
+    ports: ["18000:8080"]
+    volumes: ["./old:/work:ro", "data:/data"]
+    depends_on: [db]
+    healthcheck:
+      test: [CMD, "true"]
+      interval: 5s
+  db: {image: redis}
+volumes: {data: {}}
+""")
+    override = """name: local
+services:
+  app:
+    command: [echo, "$$USER", "$WICK_TEST_SHELL"]
+    entrypoint: []
+    environment: {A: local, B: added}
+    env_file: [last.env]
+    volumes: [{type: bind, source: ./new, target: /work, read_only: true}]
+    ports: ["18000:8080/tcp", "18001:8081"]
+    depends_on: {cache: {condition: service_started}}
+    healthcheck:
+      test: [CMD, echo, ready]
+      timeout: 1s
+  cache: {image: redis}
+"""
+    local.write_text(override)
+    (other / "dev.yml").write_text(override)
+    (other / "last.yaml").write_text("""services:
+  app:
+    command: null
+    environment: [A=third, B=final]
+    ports: !reset []
+    volumes: !override ["./selected:/work"]
+    depends_on: !override [db]
+    healthcheck: !reset null
+""")
+
+    def check(*files, invalid=False):
+        args = [*files, "config", "--format", "json"]
+        outputs = [invoke(cli, args, cwd, invalid) for cli in (docker, wick)]
+        if invalid:
+            return
+        left, right = [json.dumps(json.loads(s), sort_keys=True, indent=2) for s in outputs]
+        if left != right:
+            diff = difflib.unified_diff(left.splitlines(), right.splitlines(), "docker", "wick")
+            raise AssertionError(f"{args}\n" + "\n".join(diff))
+
+    check()
+    check("-f", "compose.yaml")
+    check("-f", "compose.yaml", "--file=local/dev.yml")
+    check("-p", "chosen", "-f", "compose.yaml", "--file", "local/dev.yml",
+          "-f", "local/last.yaml")
+    (other / "empty.yml").write_text("""services:
+  app:
+    volumes: !override []
+    ports: !override []
+    command: !override []
+    depends_on: !override {}
+""")
+    check("-f", base.name, "-f", "local/empty.yml")
+    local.rename(cwd / "docker-compose.override.yml")
+    check()
+    base.write_text("""name: build
+services:
+  app:
+    build: ./src
+    secrets: [token]
+    environment: {DELETE: old, KEEP: same}
+secrets: {token: {file: ./old}}
+""")
+    extra = cwd / "docker-compose.override.yml"
+    extra.write_text("""services:
+  app:
+    build: {args: [A=one, KEEP=yes]}
+    secrets: [{source: updated, target: /run/secrets/token}]
+    environment: {DELETE: !reset null}
+secrets: {updated: {file: ./new}}
+""")
+    check()
+    (other / "build.yaml").write_text("""services:
+  app:
+    build:
+      args: {A: two}
+      dockerfile: Devfile
+""")
+    check("-f", base.name, "-f", extra.name, "-f", "local/build.yaml")
+    base.write_text('services: {app: {image: "${WICK_TEST_ABSENT:?missing}"}}\n')
+    extra.write_text("services: {app: {image: alpine}}\n")
+    check(invalid=True)
+    base.write_text("services: {app: {image: alpine}}\n")
+    extra.write_text("services: [\n")
+    check(invalid=True)
+    print("Matched Compose file discovery, ordered merges, path resolution and override errors")
+
+
 def compare(wick, cwd):
     docker = ["docker", "compose"]
     print(invoke(docker, ["version"], cwd).strip(), flush=True)
@@ -377,6 +488,7 @@ services:
     for flags, expected in [([], {"tool", "base"}), (["--with-dependencies"], {"tool", "base", "worker"})]:
         doc = json.loads(invoke(wick, ["build", "--print", *flags, "tool"], cwd))
         assert {key.split("-", 2)[2] for key in doc["target"]} == expected
+    compare_layers(docker, wick, cwd)
     print(f"Matched {len(CASES)} projects across 4 config modes and {len(INVALID)} errors")
 
 

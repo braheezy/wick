@@ -26,12 +26,47 @@ pub const Diagnostic = struct {
 };
 
 pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
+    return normalizeFiles(arena, &.{input}, options);
+}
+
+pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !Value {
+    const parser = @import("parse.zig");
+    const merge = @import("merge.zig");
+    if (inputs.len == 0 or inputs.len > merge.files_max) return error.InvalidFileCount;
     var scratch: Diagnostic = .{};
     const diagnostic = options.diagnostic orelse &scratch;
     diagnostic.* = .{};
-    const raw = try @import("parse.zig").parse(arena, input);
-    if (raw != .object) return error.ExpectedProject;
-    var project = raw.object;
+    var documents: [merge.files_max]Map = undefined;
+    var directives: [merge.files_max]parser.Tags = @splat(.empty);
+    var remaining: u16 = parser.events_max;
+    var bytes_left: usize = parser.bytes_max;
+    var empty = Variables{ .arena = arena };
+    const vars = options.variables orelse &empty;
+    var declared = options.fallback;
+    for (inputs, 0..) |input, i| {
+        if (input.len > bytes_left) return error.ProjectTooLarge;
+        bytes_left -= input.len;
+        const tags = if (i == 0) null else &directives[i];
+        const raw = try parser.parse(arena, input, &remaining, tags);
+        if (raw != .object) return error.ExpectedProject;
+        documents[i] = raw.object;
+        if (raw.object.get("name")) |v| declared = try vars.expand(try string(v), .{});
+    }
+    const override = options.override orelse vars.lookup("COMPOSE_PROJECT_NAME");
+    const name = override orelse try projectName(arena, declared);
+    if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidProjectName;
+    for (name) |byte| {
+        if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and
+            byte != '-' and byte != '_') return error.InvalidProjectName;
+    }
+    vars.project_name = name;
+    var project = documents[0];
+    for (documents[0..inputs.len], 0..) |doc, i| {
+        for (doc.keys(), doc.values()) |key, *value| {
+            if (!std.mem.eql(u8, key, "name")) try vars.transform(value, false);
+        }
+        if (i != 0) try merge.apply(arena, &project, doc, &directives[i]);
+    }
     for (project.keys()) |key| {
         diagnostic.field = key;
         const field = std.meta.stringToEnum(fields.Project, key) orelse
@@ -44,20 +79,6 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
     }
     diagnostic.field = null;
     _ = project.orderedRemove("version");
-    var empty = Variables{ .arena = arena };
-    const vars = options.variables orelse &empty;
-    const override = options.override orelse vars.lookup("COMPOSE_PROJECT_NAME");
-    const declared = if (project.get("name")) |v| try vars.expand(try string(v), .{}) else options.fallback;
-    const name = override orelse try projectName(arena, declared);
-    if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidProjectName;
-    for (name) |byte| {
-        if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and
-            byte != '-' and byte != '_') return error.InvalidProjectName;
-    }
-    vars.project_name = name;
-    for (project.keys(), project.values()) |key, *value| {
-        if (!std.mem.eql(u8, key, "name")) try vars.transform(value, false);
-    }
     try project.put(arena, "name", .{ .string = name });
     const services = project.get("services") orelse return error.MissingServices;
     if (services != .object or services.object.count() == 0) return error.ExpectedServices;
@@ -409,4 +430,47 @@ test "empty startup, unknown targets and reachable dependency cycles fail before
             .selection = &selection,
         }));
     }
+}
+
+test "override files share resource limits and reject misplaced YAML directives" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const base = "services: {app: {image: alpine}}";
+    const options: Options = .{ .fallback = "demo" };
+    for ([_]Str{
+        "services: {app: {image: !unknown other}}",
+        "services: {app: {command: [!reset null]}}",
+        "services: {app: {command: !override [!unknown a]}}",
+        "!override {services: {}}",
+    }) |invalid| {
+        try t.expectError(error.UnsupportedTag, normalizeFiles(arena, &.{ base, invalid }, options));
+    }
+    const padded = try arena.alloc(u8, @import("parse.zig").bytes_max);
+    @memset(padded, ' ');
+    try t.expectError(error.ProjectTooLarge, normalizeFiles(arena, &.{ base, padded }, options));
+    var list: std.ArrayList(u8) = .empty;
+    try list.appendSlice(arena, "services: {app: {command: [");
+    for (0..2050) |_| try list.appendSlice(arena, "a,");
+    try list.appendSlice(arena, "a]}}");
+    const crowded = list.items;
+    const layers = [_]Str{ base, crowded, crowded, crowded, crowded };
+    try t.expectError(error.TooManyEvents, normalizeFiles(arena, &layers, options));
+}
+
+test "override tags remain local to their mapping and preserve literal dollars" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const result = try normalizeFiles(storage.allocator(), &.{
+        "services: {a: {image: alpine, environment: {X: old}}, b: {image: alpine, environment: {X: keep}}}",
+        "services: {a: {environment: {X: !reset null}}, b: {environment: [Y=$$LITERAL]}}",
+        "services: {b: {environment: {Z: next}}}",
+    }, .{ .fallback = "demo" });
+    const services = result.object.get("services").?.object;
+    try t.expect(!services.get("a").?.object.contains("environment"));
+    const env = services.get("b").?.object.get("environment").?.object;
+    try t.expectEqualStrings("keep", env.get("X").?.string);
+    try t.expectEqualStrings("$LITERAL", env.get("Y").?.string);
 }

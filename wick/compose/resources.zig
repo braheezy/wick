@@ -59,6 +59,10 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
     }
 }
 
+pub fn mountTarget(arena: Allocator, value: Value) !Str {
+    return (try Mount.parse(arena, value)).target;
+}
+
 const Mount = struct {
     source: Str,
     target: Str,

@@ -1,0 +1,192 @@
+// compose-spec 2109aa20513b6aa60c40c994b7b1496911734187,
+// 12-interpolation.md and 13-merge.md. Docker Compose 5.8.1 config.
+// Merge raw values before inserting defaults, resolving service files or
+// pruning resources. Each parsed tree belongs to this invocation's arena.
+const std = @import("std");
+const parser = @import("parse.zig");
+const Allocator = std.mem.Allocator;
+const Str = []const u8;
+const Map = std.json.ObjectMap;
+const Value = std.json.Value;
+pub const files_max = 16;
+
+fn eq(a: Str, b: Str) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+const Scope = enum {
+    project,
+    services,
+    service,
+    build,
+    health,
+    pairs,
+    other,
+
+    fn child(scope: Scope, key: Str) Scope {
+        switch (scope) {
+            .project => if (eq(key, "services")) return .services,
+            .services => return .service,
+            .service => {
+                if (eq(key, "build")) return .build;
+                if (eq(key, "healthcheck")) return .health;
+                if (eq(key, "environment")) return .pairs;
+            },
+            .build => {
+                if (eq(key, "args") or eq(key, "labels") or eq(key, "additional_contexts")) {
+                    return .pairs;
+                }
+            },
+            else => {},
+        }
+        return .other;
+    }
+};
+
+pub fn apply(arena: Allocator, base: *Map, layer: Map, tags: *parser.Tags) !void {
+    try mappings(arena, base, layer, .project, tags, 0);
+    if (tags.count() != 0) return error.UnsupportedTag;
+}
+
+// An explicit empty command clears the image command. Empty resource
+// overrides instead remove the inherited declarations entirely.
+fn clearsList(scope: Scope, key: Str, value: Value) bool {
+    const empty = switch (value) {
+        .array => value.array.items.len == 0,
+        .object => value.object.count() == 0,
+        else => false,
+    };
+    if (!empty) return false;
+    if (scope == .build) return eq(key, "secrets") or eq(key, "tags") or eq(key, "platforms");
+    if (scope != .service) return false;
+    return eq(key, "volumes") or eq(key, "ports") or eq(key, "expose") or
+        eq(key, "secrets") or eq(key, "depends_on") or eq(key, "env_file");
+}
+
+fn mappings(
+    arena: Allocator,
+    base: *Map,
+    layer: Map,
+    scope: Scope,
+    tags: *parser.Tags,
+    depth: u8,
+) anyerror!void {
+    if (depth >= 16) return error.TooDeep;
+    for (layer.keys(), layer.values()) |key, value| {
+        if (tags.fetchRemove(key.ptr)) |tag| {
+            if (scope == .project and eq(key, "name")) return error.UnsupportedTag;
+            if (tag.value == .reset or clearsList(scope, key, value)) {
+                _ = base.orderedRemove(key);
+            } else {
+                try base.put(arena, key, value);
+            }
+            continue;
+        }
+        if ((scope == .service and (eq(key, "command") or eq(key, "entrypoint"))) or
+            (scope == .health and eq(key, "test")))
+        {
+            try base.put(arena, key, value);
+            continue;
+        }
+        const previous = base.get(key);
+        if (previous != null and value == .null and scope != .pairs) continue;
+        const child = scope.child(key);
+        var left = previous orelse Value.null;
+        var right = value;
+        if (left != .null and right != .null) {
+            left = try canonical(arena, scope, key, left);
+            right = try canonical(arena, scope, key, right);
+        }
+        if (right == .object) {
+            var merged: Map = if (left == .object) left.object else .empty;
+            try mappings(arena, &merged, right.object, child, tags, depth + 1);
+            right = .{ .object = merged };
+        } else if (left == .array and right == .array) {
+            right = try sequence(arena, scope, key, left.array, right.array);
+        }
+        try base.put(arena, key, right);
+    }
+}
+
+// Convert shorthand only at a merge boundary. In particular a bare
+// environment key stays null until the final project environment is known.
+fn canonical(arena: Allocator, scope: Scope, key: Str, value: Value) !Value {
+    if (value == .object) return value;
+    var map: Map = .empty;
+    if (scope == .service and eq(key, "build") and value == .string) {
+        try map.put(arena, "context", value);
+    } else if (scope == .service and eq(key, "env_file") and value == .string) {
+        var items = std.json.Array.init(arena);
+        try items.append(value);
+        return .{ .array = items };
+    } else if (scope == .service and eq(key, "depends_on") and value == .array) {
+        for (value.array.items) |item| {
+            if (item != .string) return error.ExpectedString;
+            if (map.contains(item.string)) return error.DuplicateDependency;
+            var options: Map = .empty;
+            try options.put(arena, "condition", .{ .string = "service_started" });
+            try map.put(arena, item.string, .{ .object = options });
+        }
+    } else if (scope.child(key) == .pairs and value == .array) {
+        for (value.array.items) |item| {
+            if (item != .string) return error.InvalidEnvironment;
+            const name = std.mem.sliceTo(item.string, '=');
+            const entry: Value = if (name.len == item.string.len)
+                .null
+            else
+                .{ .string = item.string[name.len + 1 ..] };
+            try map.put(arena, name, entry);
+        }
+    } else return value;
+    return .{ .object = map };
+}
+
+fn sequence(
+    arena: Allocator,
+    scope: Scope,
+    key: Str,
+    base: std.json.Array,
+    layer: std.json.Array,
+) !Value {
+    var items = base;
+    const unique = (scope == .service and (eq(key, "ports") or eq(key, "volumes") or
+        eq(key, "expose") or eq(key, "secrets"))) or
+        (scope == .build and (eq(key, "secrets") or eq(key, "tags") or eq(key, "platforms")));
+    if (!unique) {
+        try items.appendSlice(layer.items);
+        return .{ .array = items };
+    }
+    // The first occurrence owns its position. Later files replace the entry.
+    var indexed: Map = .empty;
+    for ([_]std.json.Array{ base, layer }) |list| {
+        for (list.items) |item| {
+            const id = try identity(arena, scope, key, item);
+            try indexed.put(arena, id, item);
+        }
+    }
+    items.clearRetainingCapacity();
+    try items.appendSlice(indexed.values());
+    return .{ .array = items };
+}
+
+fn identity(arena: Allocator, scope: Scope, key: Str, item: Value) !Str {
+    if (eq(key, "volumes")) return @import("resources.zig").mountTarget(arena, item);
+    if (eq(key, "secrets")) {
+        var source = item;
+        if (item == .object) {
+            if (item.object.get("target")) |target| {
+                if (target != .string) return error.InvalidSecret;
+                return target.string;
+            }
+            source = item.object.get("source") orelse return error.MissingSecretSource;
+        }
+        if (source != .string) return error.InvalidSecret;
+        if (scope == .build) return source.string;
+        return std.fmt.allocPrint(arena, "/run/secrets/{s}", .{source.string});
+    }
+    if (item != .string) return error.ExpectedString;
+    if (eq(key, "ports") or eq(key, "expose")) {
+        return std.mem.cutSuffix(u8, item.string, "/tcp") orelse item.string;
+    }
+    return item.string;
+}

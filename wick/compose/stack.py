@@ -166,6 +166,65 @@ def profiles(config, compose, inspect):
     print("Verified targeted startup, transitive dependencies, profile isolation and teardown")
 
 
+def overrides(root, config, compose, inspect):
+    config.write_text("""name: trial
+services:
+  db: {image: alpine, command: sleep 300}
+  app:
+    image: alpine
+    depends_on: [db]
+    command: exit 1
+    environment: [MODE=base, KEEP=one]
+    volumes: ["./not-exported:/workspace"]
+""")
+    local = root / "compose.override.yaml"
+    local.write_text("""services:
+  app:
+    command: sleep 300
+    environment: {MODE: local}
+    volumes: ["./src:/workspace:ro"]
+""")
+    (root / "src" / "layer").write_text("from-base-directory")
+    compose("up", "-d")
+    original = {key: inspect(key)["Id"] for key in ("db", "app")}
+    assert compose("exec", "app", "cat", "/workspace/layer") == "from-base-directory"
+    assert compose("exec", "app", "printenv", "MODE") == "local\n"
+    assert compose("-f", config.name, "config", "--services").splitlines() == ["db", "app"]
+    local.unlink()
+    directory = root / "overrides"
+    directory.mkdir()
+    override = directory / "local.yml"
+    override.write_text("""services:
+  app:
+    command: [sleep, "300"]
+    environment: [KEEP=one, MODE=local]
+    volumes: ["./src:/workspace:ro"]
+""")
+    args = ("-f", config.name, "--file", "overrides/local.yml")
+    assert compose(*args, "plan") == "keep db\nkeep app\n"
+    warm_ms = []
+    for _ in range(5):
+        start = time.monotonic_ns()
+        compose(*args, "up", "-d")
+        warm_ms.append((time.monotonic_ns() - start) / 1e6)
+    assert all(inspect(k)["Id"] == v for k, v in original.items())
+    extra = directory / "last.yml"
+    extra.write_text("services: {app: {env_file: missing.env}}")
+    args += ("-f", "overrides/last.yml")
+    compose(*args, "up", "-d", fail=True)
+    assert all(inspect(k)["Id"] == v for k, v in original.items())
+    extra.write_text("services: {app: {environment: {MODE: changed}}}")
+    start = time.monotonic_ns()
+    compose(*args, "up", "-d", "-t", "0")
+    edit_ms = (time.monotonic_ns() - start) / 1e6
+    assert inspect("db")["Id"] == original["db"]
+    assert inspect("app")["Id"] != original["app"]
+    assert compose("exec", "app", "printenv", "MODE") == "changed\n"
+    compose(*args, "down", "-t", "0")
+    print("Verified automatic overrides, stable plans, failed preflight and isolated replacement")
+    print(f"Override up median of 5 warm calls {sorted(warm_ms)[2]:.2f} ms, one edit {edit_ms:.2f} ms")
+
+
 def multi_mount(root, config, compose, invoke, inspect):
     src = root / "src"
     deps = src / "node_modules"
@@ -292,6 +351,7 @@ def exercise(wick, root, host, mode, stage):
     if mode == "slots=3":
         if not (root / "store/ref-alpine@latest").exists():
             invoke("docker", "pull", "alpine")
+        overrides(root, config, compose, inspect)
         commands(wick, config, env, compose, invoke, inspect)
         profiles(config, compose, inspect)
         return multi_mount(root, config, compose, invoke, inspect)
