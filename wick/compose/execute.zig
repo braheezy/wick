@@ -147,6 +147,7 @@ fn checkSources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []cons
         if (step.action != .create) continue;
         for (step.request.?.mounts_list) |item| {
             if (!std.mem.eql(u8, item.Type, "bind")) continue;
+            if (mounts.Guest.parse(item.Source) != null) continue;
             const relative = try mounts.relativeSource(root, item.Source);
             if (relative.len == 0) continue;
             if (fd < 0) {

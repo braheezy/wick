@@ -30,11 +30,11 @@ pub const Trees = struct {
     fds: [mounts.limit]i32 = undefined,
     count: usize = 0,
 
-    pub fn prepareAll(self: *Trees, io: Io, entries: []const mounts.Named) !void {
+    pub fn prepareAll(self: *Trees, io: Io, entries: []const mounts.Named, slot: u16) !void {
         std.debug.assert(self.count == 0);
         for (entries) |entry| try self.list.insert(entry);
         for (self.list.slice()) |entry| {
-            const fd = try prepare(io, entry);
+            const fd = if (entry.source == .guest) try guestTree(mounts.Guest.parse(entry.name).?, slot) else try prepare(io, entry);
             self.fds[self.count] = fd;
             self.count += 1;
             if (entry.read_only) try protect(fd);
@@ -101,6 +101,31 @@ pub fn prepare(io: Io, volume: mounts.Named) !i32 {
     const selected = try dir.openDir(io, volume.name, .{ .follow_symlinks = false, .iterate = true });
     defer selected.close(io);
     return cloneTree(selected.handle);
+}
+
+// Linux v6.12.121 fs/namespace.c open_tree(OPEN_TREE_CLONE).
+// The launcher owns a private mount namespace. Pin a single filesystem
+// before chroot, without recursively importing any guest submounts.
+fn guestTree(kind: mounts.Guest, slot: u16) !i32 {
+    const source_path: [*:0]const u8 = switch (kind) {
+        .socket => @import("monitor/observer.zig").path,
+        .cgroup => @import("cgroup.zig").groups[slot].ptr,
+        .proc, .sys => "/mnt",
+    };
+    // work<N> starts at 0700. Grant traversal only on this slot's
+    // directory. The parent stays private and the clone is read-only.
+    if (kind == .cgroup and linux.syscall3(.fchmodat, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(source_path), 0o755) != 0) return error.MonitorMode;
+    const temporary = kind == .proc or kind == .sys;
+    if (temporary) {
+        const fs: [*:0]const u8 = if (kind == .proc) "proc" else "sysfs";
+        const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC | linux.MS.RDONLY;
+        if (linux.mount(fs, source_path, fs, flags, 0) != 0) return error.MonitorMount;
+    }
+    defer if (temporary and linux.umount2(source_path, 0) != 0) std.process.exit(64);
+    const fd = linux.openat(linux.AT.FDCWD, source_path, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+    if (fd > std.math.maxInt(i32)) return error.MonitorSource;
+    defer _ = linux.close(@intCast(fd));
+    return cloneTree(@intCast(fd));
 }
 
 fn cloneTree(fd: i32) !i32 {

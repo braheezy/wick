@@ -18,6 +18,13 @@ pub fn main(init: std.process.Init) !void {
             args = args[0 .. args.len - 1];
         }
     }
+    if (trial.store != null and args.len > expected) {
+        if (std.mem.cutPrefix(u8, args[args.len - 1], "monitor=")) |project| {
+            if (project.len == 0 or project.len > 63) return error.InvalidMonitorProject;
+            trial.monitor = project;
+            args = args[0 .. args.len - 1];
+        }
+    }
     defer if (trial.store) |dir| dir.close(init.io);
     const store_lock: ?std.Io.File = if (wick_enabled and trial.store != null)
         try @import("wick").lockStore(init.io, trial.store.?)
@@ -606,6 +613,7 @@ fn imageSession(
         };
     }
     server.image_stage = stage;
+    server.monitor = trial.monitor;
     server.prepared.overlay = trial.overlay;
     server.volumes = volumes_enabled;
     var pool: @import("wick").Pool = undefined;
@@ -633,6 +641,7 @@ fn imageSession(
 }
 
 const Trial = struct {
+    monitor: ?[]const u8 = null,
     serve: bool = false,
     overlay: bool = true,
     slot_count: ?u16 = null,

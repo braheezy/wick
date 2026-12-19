@@ -53,6 +53,7 @@ read_only_root: bool = false,
 private_tmp: bool = false,
 project: bool = false,
 created_s: i64 = 0,
+started_ns: u64 = 0,
 private: bool = false,
 name: [64]u8 = undefined,
 name_len: usize = 0,
@@ -73,11 +74,11 @@ pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
     self.mount_count = entries.len;
     for (self.mounts[0..entries.len], entries) |*entry, item| {
         entry.bind = item.source != .volume;
-        if (entry.bind) {
+        if (entry.bind and item.source != .guest) {
             self.project = true;
             self.read_only = self.read_only and item.read_only;
         }
-        const src = if (entry.bind) item.relative else item.name;
+        const src = if (entry.bind and item.source != .guest) item.relative else item.name;
         entry.source_len = @intCast(src.len);
         entry.target_len = @intCast(item.target.len);
         @memcpy(entry.source[0..src.len], src);
@@ -281,6 +282,7 @@ const Networks = struct {
 };
 
 fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
+    var timestamp: [31]u8 = undefined;
     var health_args: [33][]const u8 = undefined;
     const wire = @import("compose/wire.zig");
     var network_buffer: [wire.network_max]u8 = undefined;
@@ -309,7 +311,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     var paths: [mounts_api.limit][1281]u8 = undefined;
     var mounts: [mounts_api.limit]Mount = undefined;
     for (self.mounts[0..self.mount_count], 0..) |*item, i| {
-        const src = if (!item.bind) item.name() else if (item.source_len == 0)
+        const src = if (!item.bind or std.mem.startsWith(u8, item.name(), "/")) item.name() else if (item.source_len == 0)
             server.project.?.path
         else
             try std.fmt.bufPrint(&paths[i], "{s}/{s}", .{ server.project.?.path, item.name() });
@@ -356,6 +358,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .State = .{
             .Status = if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state),
             .Health = if (self.probe.len != 0) self.health_state else null,
+            .StartedAt = if (self.started_ns == 0) "0001-01-01T00:00:00Z" else @import("Logs.zig").stamp(self.started_ns, &timestamp)[0..30],
             .Restarting = self.restarting,
             .Paused = self.paused,
             .Running = server.state == .running,
@@ -372,6 +375,7 @@ pub fn policyFrame(self: *Detached, server: *Server, data: []const u8) !void {
     if (std.mem.eql(u8, data, "+")) {
         if (!self.restarting) return error.BadGuestFrame;
         self.restarting = false;
+        self.started_ns = @import("c").clock_gettime_nsec_np(@import("c").CLOCK_REALTIME);
         server.exit_code = 0;
     } else {
         if (self.restarting or data.len == 0 or data.len > 3) return error.BadGuestFrame;
@@ -393,7 +397,10 @@ pub fn blocksExec(self: *const Detached) bool {
 pub fn completeControl(self: *Detached, success: bool) void {
     if (self.control_fd < 0) return;
     if (success) {
-        if (self.control >= Lifecycle.restart) self.health_state = .{};
+        if (self.control >= Lifecycle.restart) {
+            self.health_state = .{};
+            self.started_ns = @import("c").clock_gettime_nsec_np(@import("c").CLOCK_REALTIME);
+        }
         if (self.control == Lifecycle.pause) self.paused = true;
         if (self.control == Lifecycle.unpause) self.paused = false;
     }

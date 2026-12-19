@@ -106,7 +106,7 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 | `pid` | Rejected during configuration, including on inactive services. |
 | Service `restart` | [Automatic restart policies](#restart-policies) apply within the current VM session. |
 | `networks.default.name`, `extra_hosts` | [One shared bridge and guest hosts files](#named-default-networks-and-extra-hosts). Mac loopback stays private. |
-| `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Short syntax parses. Execution requires an authorized export and does not provide guest host views or a Docker socket. |
+| `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Opt in per pool with `monitor=PROJECT`. Fixed read-only binds expose [guest monitoring views](MONITORING.md) and a scoped socket. Process IDs stay private. |
 | Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) supports [non-root service users](#service-users), private PID namespaces and a restricted proc mount. |
 
 ## Service users
@@ -206,8 +206,7 @@ Engine v1.52 container list and inspect include these labels alongside Wick's
 ownership labels. The engine reserves `com.docker.compose.*` and accepts up
 to 128 user labels within 4 KiB of encoded JSON per container. Startup with
 labels requires the pool's `container_labels` capability. These are service
-labels, separate from BuildKit image labels. Agent discovery and monitoring
-access remain on the [roadmap](PLAN.md#large-local-compose-projects).
+labels, separate from BuildKit image labels. The [monitoring adapter](MONITORING.md) exposes a limited set of labels to an isolated Agent.
 
 ## Project overrides
 

@@ -169,7 +169,33 @@ pub fn validName(name: []const u8) bool {
     return true;
 }
 
-pub const Source = enum { volume, live, replica, disk, writeback };
+pub const Guest = enum {
+    socket,
+    proc,
+    sys,
+    cgroup,
+    pub fn path(self: Guest) []const u8 {
+        return switch (self) {
+            .socket => "/var/run/docker.sock",
+            .proc => "/proc",
+            .sys => "/sys",
+            .cgroup => "/sys/fs/cgroup",
+        };
+    }
+    pub fn parse(name: []const u8) ?Guest {
+        inline for (std.meta.tags(Guest)) |kind| {
+            if (std.mem.eql(u8, std.mem.trimEnd(u8, name, "/"), kind.path())) return kind;
+        }
+        return null;
+    }
+    pub fn check(self: Guest, target: []const u8, ro: bool) !void {
+        if (!ro) return error.ReadOnlyMonitor;
+        const dest = if (self == .socket) target else std.mem.cutPrefix(u8, target, "/host") orelse return error.InvalidVolumeTarget;
+        if (!std.mem.eql(u8, dest, self.path())) return error.InvalidVolumeTarget;
+    }
+};
+
+pub const Source = enum { guest, volume, live, replica, disk, writeback };
 
 pub const Named = struct {
     name: []const u8,
@@ -181,6 +207,12 @@ pub const Named = struct {
     file: bool = false,
 
     pub fn validate(self: Named) !void {
+        if (self.source == .guest) {
+            const kind = Guest.parse(self.name) orelse return error.UnsupportedMount;
+            if (!std.mem.eql(u8, self.name, kind.path())) return error.UnsupportedMount;
+            if (self.relative.len != 0 or !self.no_copy or self.file != (kind == .socket)) return error.UnsupportedMount;
+            return kind.check(self.target, self.read_only);
+        }
         if (self.source != .volume and !std.mem.eql(u8, self.name, "project"))
             return error.InvalidProject;
         if ((self.source == .replica or self.source == .disk) and !self.read_only) return error.ReadOnlyProject;
@@ -272,6 +304,7 @@ pub const List = struct {
         try entry.validate();
         var at = self.len;
         for (self.slice(), 0..) |other, i| {
+            if ((other.source == .guest) != (entry.source == .guest)) return error.ConflictingMounts;
             if (std.mem.eql(u8, other.target, entry.target)) return error.ConflictingMounts;
             if (other.target.len > entry.target.len) at = @min(at, i);
         }
@@ -300,7 +333,7 @@ pub fn imageMounts(host: HostConfig, project: ?Project, volumes: bool) !List {
     }
     var workspace = false;
     for (result.slice()) |m| {
-        if (m.source == .volume or m.source == .live) continue;
+        if (m.source == .guest or m.source == .volume or m.source == .live) continue;
         if (workspace) return error.ConflictingMounts;
         workspace = true;
     }
@@ -358,6 +391,14 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
         }
     }
     if (result.source == .live) {
+        if (Guest.parse(result.name)) |kind| {
+            result.source = .guest;
+            result.name = kind.path();
+            result.file = kind == .socket;
+            result.no_copy = true;
+            try result.validate();
+            return result;
+        }
         if (!std.fs.path.isAbsolute(result.name)) return error.UnsupportedMount;
         const allowed = project orelse return error.UnsupportedMount;
         result.relative = try relativeSource(allowed.path, result.name);
@@ -507,4 +548,28 @@ test "bind descendants require a complete prefix and normal relative components"
     for ([_][]const u8{ "/work2/x", "/work/", "/work/.", "/work/../etc", "/work/a//b", "/work/a/..", "/work/\x00" }) |bad| {
         try t.expectError(error.NoExport, relativeSource("/work", bad));
     }
+}
+
+test "monitor binds require fixed read-only views and no project export" {
+    const t = std.testing;
+    var host = HostConfig{ .NetworkMode = "none", .Binds = &.{
+        "/sys/:/host/sys:ro",
+        "/var/run/docker.sock:/var/run/docker.sock:ro",
+        "/sys/fs/cgroup:/host/sys/fs/cgroup:ro",
+        "/proc:/host/proc:ro",
+    } };
+    const list = try imageMounts(host, null, false);
+    try t.expectEqual(4, list.len);
+    for (list.slice()) |entry| {
+        try t.expect(entry.source == .guest and entry.read_only and entry.no_copy);
+        try t.expectEqual(entry.file, Guest.parse(entry.name).? == .socket);
+    }
+    host.Binds = &.{"/proc:/host/proc"};
+    try t.expectError(error.ReadOnlyMonitor, imageMounts(host, null, false));
+    host.Binds = &.{"/proc:/host/other:ro"};
+    try t.expectError(error.InvalidVolumeTarget, imageMounts(host, null, false));
+    host.Binds = &.{"/proc/1:/host/proc:ro"};
+    try t.expectError(error.UnsupportedMount, imageMounts(host, null, false));
+    host.Binds = &.{ "/proc:/host/proc:ro", "cache:/host" };
+    try t.expectError(error.ConflictingMounts, imageMounts(host, null, true));
 }

@@ -57,6 +57,7 @@ preparation: ?struct {
 prepared: @import("image.zig").Prepared = .{},
 base_index: u8 = 0,
 staged: bool = false,
+monitor: ?[]const u8 = null,
 runtime_secrets: bool = false,
 secrets: ?*@import("runtime_secrets.zig").Packet = null,
 lose_exit: bool = false,
@@ -483,6 +484,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .container_labels = true,
         .multiple_ports = true,
         .multiple_mounts = true,
+        .monitor = self.pool.?.records[0].monitor,
         .live_paths = if (self.project) |project| !project.replica and !project.writeback else false,
         .service_vip = true,
         .export_path = if (self.project) |project| project.path else null,
@@ -759,8 +761,17 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         else
             mounts.List{};
         const extra_hosts = value.HostConfig.ExtraHosts orelse &.{};
+        const monitored = if (self.primary().monitor) |project|
+            self.pool != null and value.WickCompose != null and std.mem.eql(u8, value.WickCompose.?.project, project)
+        else
+            false;
+        var observer = false;
         var secret_conflict: ?[]const u8 = null;
         for (selected.slice()) |v| {
+            if (v.source == .guest) {
+                if (!monitored) return error.MonitorUnavailable;
+                if (v.file) observer = true;
+            }
             if (extra_hosts.len != 0 and @import("extra_hosts.zig").conflicts(v.target))
                 return error.ExtraHostsMountConflict;
             if (private_tmp and (std.mem.eql(u8, v.target, "/tmp") or std.mem.startsWith(u8, v.target, "/tmp/")))
@@ -794,7 +805,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 value.OpenStdin or value.AttachStdin)
                 return respond(fd, "400 Bad Request", "{\"message\":\"restart requires a detached pool container without auto-remove\"}");
             for (selected.slice()) |v| {
-                if (v.source != .volume and v.source != .live) return error.RestartNeedsLiveProject;
+                if (v.source != .guest and v.source != .volume and v.source != .live) return error.RestartNeedsLiveProject;
             }
         }
         detached.tty = value.Tty;
@@ -832,6 +843,10 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         if (self.serving() and reservedName(detached.name[0..detached.name_len])) {
             return error.ReservedName;
         }
+        const next = if (self.pool != null)
+            slots.id(self.index)
+        else if (self.number == '9') '1' else self.number + 1;
+        try self.assignId(next);
         if (image_run) {
             if (plan != .empty or connected) return error.BadMount;
             const store = self.image_store orelse return error.MissingStore;
@@ -871,10 +886,24 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
                 pending = try std.heap.page_allocator.create(@import("runtime_secrets.zig").Packet);
                 try pending.?.decode(encoded, secret_conflict);
             }
+            const primary_server = self.primary();
+            const memory = primary_server.guest_bytes;
+            const a = config.arena.allocator();
+            const info: ?@import("monitor/api.zig").Row = if (monitored and !observer) .{
+                .id = &self.identity,
+                .name = try std.fmt.allocPrint(a, "/{s}", .{detached.name[0..detached.name_len]}),
+                .digest = try std.fmt.allocPrint(a, "sha256:{s}", .{self.imageBase().digest.?}),
+                .image = value.Image,
+                .labels = try @import("monitor/metadata.zig").labels(a, value.WickCompose.?, value.Labels orelse .{ .object = .empty }),
+                .memory = if (limits.memory_bytes == 0) memory else @min(memory, limits.memory_bytes),
+                .pids = limits.pids orelse 0,
+                .cpus = primary_server.guest_cpus,
+            } else null;
             store.stageMounted(
                 dir,
                 value.Image,
                 .{
+                    .monitor = info,
                     .cmd = args,
                     .policy = detached.policy,
                     .user = value.User,
@@ -906,10 +935,6 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             self.staged = true;
         }
         errdefer self.clearStage();
-        const next = if (self.pool != null)
-            slots.id(self.index)
-        else if (self.number == '9') '1' else self.number + 1;
-        try self.assignId(next);
         const pending = try self.primary().volume_store.mountAll(fd, selected.slice());
         if (pending) {
             self.primary().volume_store.slot_index = self.index;
@@ -1045,6 +1070,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             }
             if (self.primary().streams and self.detached.attach.mode == .none)
                 self.detached.attach.mode = .logs;
+            self.detached.started_ns = c.clock_gettime_nsec_np(c.CLOCK_REALTIME);
             self.start_pending = self.pool != null;
             self.detached.enabled = supervised;
             self.state = .running;

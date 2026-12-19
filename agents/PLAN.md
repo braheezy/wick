@@ -67,15 +67,10 @@ and survives inspect, recreation and cleanup.
 | 3 | [Named default networks and extra hosts](COMPOSE.md#named-default-networks-and-extra-hosts) | Implemented single-bridge sharing, conflict rejection and list or mapping host records. Verified cross-project DNS, inspect, teardown and restart. `host-gateway` reaches the Linux bridge address only. A real Mac loopback listener remained unreachable. |
 | 4 | [Process identity and project files](COMPOSE.md#service-users) | Implemented non-root image and service users plus concurrent live project binds. Verified launch, exec, health, restart, ownership, selective replacement and mixed read-only and writable grants in a three-service VM. |
 | 5 | [Restart policies](COMPOSE.md#restart-policies) | Implemented session-local policies for detached pool services. Verified retry limits, exponential backoff, writable root retention, DNS, health transitions, manual restart, stop during backoff and VM shutdown with a pending retry. |
-| 6 | Monitoring containers | Run a pinned ARM64 Datadog Agent against disposable services. Verify discovery, labels, live metrics and removal. Track process visibility, logs and outbound connectivity separately. |
+| 6 | [Monitoring containers](MONITORING.md) | A project grant enables guest procfs, sysfs, a private cgroup and a read-only Docker API. Pinned ARM64 Datadog checks cover scoped discovery, tags, cgroup samples and removal. Stock image startup, continuous discovery, host process views, logs and telemetry remain open. |
 
-For monitoring, inventory the agent's actual requests first. Evaluate an
-opt-in, project-scoped Docker API proxy at `/var/run/docker.sock` with an
-explicit read allowlist and filtered responses. Derive read-only procfs,
-sysfs and cgroup views from Linux guest state where feasible. Test conventional
-`/proc` and `/sys` sources with agent-specific targets. Verify denied mutations,
-unrelated project isolation, secret redaction, disconnect and teardown.
-Measure idle CPU and collection overhead as service count rises.
+Measure idle CPU and collection overhead as service count rises. Test
+partial requests and peer disconnects during shutdown.
 
 Treat `pid: host` and `pid: service:NAME` as distinct Linux namespace requests.
 A metrics adapter alone cannot fulfill either. Keep unsupported modes explicit

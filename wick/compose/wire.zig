@@ -109,6 +109,7 @@ pub const Snapshot = struct {
     multiple_mounts: bool = false,
     live_paths: bool = false,
     service_vip: bool = false,
+    monitor: ?[]const u8 = null,
     runtime_secrets: bool = false,
     parallelism: u8 = 1,
     capacity: u16 = @import("../slots.zig").legacy,

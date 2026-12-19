@@ -242,6 +242,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, s
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     if (saved) |slot| {
         slot.timing = if (settings.probe) |cfg| try @import("health.zig").Timing.init(cfg) else null;
+        slot.monitored = settings.monitor != null;
         slot.prepared = true;
     }
     errdefer if (saved) |slot| {
@@ -512,6 +513,7 @@ fn restoreRoot(fd: i32, read_only: bool) !void {
 // copies its bounded record before execve closes the readiness channel.
 // Only the supervisor and trusted fork children retain the mapping.
 pub const LaunchRecord = struct {
+    monitored: bool,
     policy: @import("restart.zig"),
     ids: identity.Ids,
     bindings: @import("publish.zig").Set,
@@ -565,7 +567,14 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     const volumes = @import("volume_guest.zig");
     var mount_trees = volumes.Trees{};
     defer mount_trees.close();
-    try mount_trees.prepareAll(io, settings.mounts);
+    for (settings.mounts) |entry| {
+        if (entry.source != .guest or !entry.file) continue;
+        const fd = setup orelse return error.MonitorNeedsPool;
+        var reply: [1]u8 = undefined;
+        if (linux.sendto(fd, "?", 1, linux.MSG.NOSIGNAL, null, 0) != 1 or
+            linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.MonitorSetup;
+    }
+    try mount_trees.prepareAll(io, settings.mounts, slot_index);
     if (saved != null and saved.?.root_fd >= 0) {
         try restoreRoot(saved.?.root_fd, settings.read_only_root);
     } else try mountRoot(io, settings, file, &offset);
@@ -622,7 +631,21 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
             const suffix = std.mem.cutPrefix(u8, volume.target, outer.target) orelse continue;
             if (std.mem.startsWith(u8, suffix, "/")) break true;
         } else false;
-        const dir = try walkParent(io, root, volume.target[1..], !nested);
+        // Many images make /var/run a link to /run. Recognize only
+        // those exact spellings and walk the new parent without links.
+        var target = volume.target[1..];
+        if (volume.source == .guest and volume.file) {
+            const parent_dir = try walkParent(io, root, "var/run", true);
+            defer parent_dir.close(io);
+            var buf: [16]u8 = undefined;
+            const n = linux.readlinkat(parent_dir.handle, "run", &buf, buf.len);
+            if (n <= buf.len) {
+                if (!std.mem.eql(u8, buf[0..n], "/run") and !std.mem.eql(u8, buf[0..n], "../run"))
+                    return error.InvalidVolumeTarget;
+                target = "run/docker.sock";
+            }
+        }
+        const dir = try walkParent(io, root, target, !nested);
         defer dir.close(io);
         try volumes.attach(io, mount_trees.fds[i], dir, volume, !nested);
     }

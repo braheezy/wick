@@ -517,6 +517,17 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addAnonymousImport("ring_dtb", .{ .root_source_file = ring_tree });
     linux_probe.root_module.addAnonymousImport("dtb", .{ .root_source_file = guest_tree });
     const signed_linux = signProbe(b, linux_probe);
+    const monitor = b.step("wick-monitor-test", "Exercise the ARM64 Datadog checks on a disposable pool");
+    if (wick and parity and tree and root != null and !volumes and !nat) {
+        const test_agent = b.addSystemCommand(&.{ "python3", "-B" });
+        test_agent.addFileArg(b.path("wick/monitor/test.py"));
+        test_agent.addFileArg(signed_linux);
+        test_agent.addArtifactArg(client);
+        test_agent.addArg(root.?);
+        test_agent.addPassthruArgs();
+        test_agent.stdio = .inherit;
+        monitor.dependOn(&test_agent.step);
+    } else monitor.dependOn(&b.addFail("Use -Dwick=true -Dwick-parity=true -Dtree=true -Dfs-root=...").step);
     const stack = b.step("wick-compose-stack", "Exercise native Compose on disposable pool VMs");
     if (wick and nat and volumes and tree and root != null and !replay) {
         const test_stack = b.addSystemCommand(&.{ "python3", "-B" });

@@ -620,12 +620,18 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
     if (items.len > 1 and !in.snapshot.multiple_mounts) return error.OneMountPerService;
     const result = try arena.alloc(mounts.Mount, items.len);
     var owns_export = false;
+    var guest_count: usize = 0;
     for (items, result) |item, *out| {
         const m = item.object;
         const source = m.get("source").?.string;
         const ro = m.contains("read_only");
         const bind = eq(u8, m.get("type").?.string, "bind");
-        if (bind) {
+        const guest = if (bind) mounts.Guest.parse(source) else null;
+        if (guest) |kind| {
+            guest_count += 1;
+            if (!eq(u8, in.snapshot.monitor orelse return error.MonitorUnavailable, in.project.get("name").?.string)) return error.MonitorUnavailable;
+            try kind.check(m.get("target").?.string, ro);
+        } else if (bind) {
             const path = in.snapshot.export_path orelse return error.NoExport;
             const relative = try mounts.relativeSource(path, source);
             if (!in.snapshot.live_paths and (relative.len != 0 or owns_export)) return error.NoExport;
@@ -655,6 +661,7 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
             }
         }
     }
+    if (guest_count != 0 and guest_count != items.len) return error.ConflictingMounts;
     if (owns_export) budget.bound = true;
     return result;
 }

@@ -283,6 +283,8 @@ pub const Response = struct {
 };
 
 test {
+    _ = @import("monitor/api.zig");
+    _ = @import("monitor/metadata.zig");
     _ = @import("secret_source.zig");
     _ = @import("runtime_secrets.zig");
     _ = @import("compose/model.zig");

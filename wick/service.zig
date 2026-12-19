@@ -66,7 +66,9 @@ pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
     unreachable;
 }
 
+const Observer = @import("monitor/observer.zig");
 const Live = struct {
+    member: ?*Observer.Member = null,
     service: Service,
     job: Job,
     polls: [11]linux.pollfd,
@@ -82,6 +84,21 @@ const Live = struct {
         if (linux.errno(count) == .INTR) return;
         if (count == 0 or linux.errno(count) == .CONNRESET) {
             live.polls[4].fd = -1;
+            const saved = live.service.saved;
+            if (saved.prepared and saved.monitored) {
+                live.member = Observer.Member.create(saved.bytes[0..saved.len]) catch |err| {
+                    std.debug.print("monitor member {s}\n", .{@errorName(err)});
+                    return;
+                };
+            }
+            return;
+        }
+        if (count == 1 and message[0] == '?') {
+            pool.monitor.open() catch {
+                _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
+                return;
+            };
+            _ = linux.sendto(live.ready, "+", 1, linux.MSG.NOSIGNAL, null, 0);
             return;
         }
         if (count == 1 and message[0] == '!') {
@@ -230,6 +247,10 @@ const Live = struct {
     }
 
     fn releaseChild(live: *Live) void {
+        if (live.member) |member| {
+            member.destroy();
+            live.member = null;
+        }
         if (live.service.restart_fd >= 0) close(live.service.restart_fd);
         if (live.service.waiting != null) return;
         if (live.service.refresh_pid > 0) {
@@ -695,6 +716,7 @@ fn drain(self: *Service, pipe: *linux.pollfd, kind: u8, execution: ?*ExecChild) 
 // One console reader and one outstanding guest reply. Slot reuse is fenced
 // by the host's exit acknowledgement, including commands crossing that exit.
 const Pool = struct {
+    monitor: Observer = .{},
     volumes: bool,
     network: bool,
     mutation: [32]u8 = undefined,
@@ -933,7 +955,7 @@ const Pool = struct {
         const width = @typeInfo(@FieldType(Live, "polls")).array.len;
         // poll counts disabled entries against RLIMIT_NOFILE. Pack only
         // active descriptors and scatter back before accepting new starts.
-        var storage: [3 + width * limits.max + Balancer.descriptors]linux.pollfd = undefined;
+        var storage: [4 + width * limits.max + Balancer.descriptors]linux.pollfd = undefined;
         var sources: [width * limits.max]*linux.pollfd = undefined;
         for (storage[0..3], [_]i32{ self.fd, self.bridge.fd, self.epoll }) |*item, fd| {
             item.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
@@ -959,13 +981,20 @@ const Pool = struct {
         // A failed launch or refresh can send a reply during prepare.
         // Commands read before its ACK may need a new descriptor or timer.
         if (self.received_work) return false;
+        const monitor_index = used;
+        if (self.monitor.listener >= 0) {
+            storage[used] = self.monitor.prepare();
+            used += 1;
+            delay = Channel.minimum(delay, self.monitor.delay(now()));
+        }
         const flow_start = used;
         if (self.relay) |relay| used += relay.prepare(storage[used..], now(), &delay);
         const polls = storage[0..used];
         const count = linux.poll(polls.ptr, polls.len, delay);
         if (linux.errno(count) == .INTR) return false;
         if (count > polls.len) return error.ServicePoll;
-        for (polls[3..flow_start], sources[0 .. flow_start - 3]) |event, item| item.revents = event.revents;
+        if (monitor_index < flow_start) self.monitor.step(polls[monitor_index], now(), self.slots);
+        for (polls[3..monitor_index], sources[0 .. monitor_index - 3]) |event, item| item.revents = event.revents;
         if (polls[2].revents != 0) try self.wakeIdle();
         if (polls[0].revents != 0 and try self.receive(null, ' ')) return true;
         if (self.relay) |relay| relay.step(polls[flow_start..], now(), self);
@@ -1058,6 +1087,7 @@ pub fn servePool(
     defer if (pool.pages) |pages| {
         if (linux.munmap(pages, @import("ring.zig").size) != 0) std.process.exit(53);
     };
+    defer pool.monitor.deinit();
     defer if (pool.relay) |relay| relay.destroy();
     defer if (pool.bridge.fd >= 0) close(pool.bridge.fd);
     defer for (pool.slots) |*slot| {

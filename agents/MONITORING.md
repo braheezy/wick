@@ -1,0 +1,72 @@
+# Project monitoring
+
+Wick's guest supervisor owns the monitoring socket. To grant monitoring
+to one trusted Compose project, put `monitor=trial` immediately before
+`store=/absolute/path` in the pool launch arguments. Omit it to disable
+monitoring. Both the Compose planner and the engine check the project.
+Any service in that project can request these mounts. The local control
+socket owner already controls the entire pool and can choose project names.
+
+For an observer in project `trial`, select any of these fixed bind pairs.
+
+```yaml
+volumes:
+  - /var/run/docker.sock:/var/run/docker.sock:ro
+  - /proc:/host/proc:ro
+  - /sys:/host/sys:ro
+  - /sys/fs/cgroup:/host/sys/fs/cgroup:ro
+```
+
+Keep ordinary project binds and named volumes off that service. Other
+services can use them normally. No project export, separate host process,
+snapshot files or extra executable in the image are required.
+
+## Visibility
+
+- These filesystems belong to the ARM64 Linux guest. The monitoring procfs
+  includes aggregate guest counters such as meminfo. Process entries remain
+  private to the container's PID namespace. Sysfs exposes guest devices and
+  topology. Both can reveal VM-wide activity outside the project.
+- The cgroup mount shows the observer's own cgroup v2 directory. Get
+  per-service usage through the socket. Host PID and cgroup namespace
+  sharing and privileged containers remain unsupported.
+- Read-only mounts alone cannot restrict Unix socket requests. The
+  [guest listener](../wick/monitor/observer.zig) serves a separate
+  [read-only API](../wick/monitor/api.zig) with no forwarding to the
+  Mac. It handles ping, info, version, lists, inspect and one-shot stats.
+  It denies writes, logs, process lists, event streams and unknown routes.
+- Containers become visible after launch and leave on retirement. Only
+  members of the granted project are included. Socket recipients exclude
+  themselves from discovery. The supervisor caches identity, start time,
+  image, manifest digest, limits, Compose project and service, and the
+  Datadog service, env and version labels. It reads live CPU, memory and
+  task counts from the selected cgroup on stats requests. No environment,
+  command, mounts, secrets or other labels are exposed through the API.
+- One nonblocking exchange at a time uses a one-second deadline, an 8 KiB
+  request buffer and a 1 MiB response buffer. The listener starts on first
+  socket mount and closes at pool shutdown. Lists are bounded to 128
+  monitored members. An oversized project gets HTTP 503.
+
+## Hardware check
+
+```sh
+work=$(mktemp -d /private/tmp/wick-monitor.XXXXXXXX)
+mkdir "$work/stage"
+zig build wick-monitor-test -Dwick=true -Dwick-parity=true -Dtree=true \
+  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
+  zig-out/kernel-stream/Image "$work/cache"
+```
+
+The [fixture](../wick/monitor/fixture.py) pins the ARM64 manifest digest and
+verifies the layer digest for `datadog/agent:7.67.0`. Its 286,026,090-byte compressed layer
+exceeds Wick's 128 MiB limit. The fixture repacks the original binary,
+libraries and selected utilities. The [hardware check](../wick/monitor/test.py)
+executes the Agent's container and docker checks with a dummy key and
+networking disabled. It tests read-only guest mounts, project scope, tags,
+PID count changes and removal. Discovery is asynchronous, so a check
+returning zero samples gets up to five retries.
+
+[Datadog's Linux deployment](https://docs.datadoghq.com/containers/docker/)
+uses broader namespace visibility. Stock image startup, continuous
+event discovery, host processes, I/O, OOM events and telemetry remain
+unverified. Unsupported counters may appear as zero.
