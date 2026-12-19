@@ -133,7 +133,9 @@ pub fn selectBase(self: *Pool, digest: image.Digest) !u8 {
     return error.NoFreeBase;
 }
 
-pub fn available(self: *const Pool, name: []const u8) !*Server {
+// A null result means the name is free but all slots are occupied.
+// A pending replacement only needs the name, not another slot.
+pub fn freeSlotForName(self: *const Pool, name: []const u8) !?*Server {
     var first: ?*Server = null;
     for (self.all()) |record| {
         if (record.state == .empty and record.preparation == null) {
@@ -146,7 +148,11 @@ pub fn available(self: *const Pool, name: []const u8) !*Server {
             record.detached.name[0..record.detached.name_len];
         if (name.len != 0 and std.ascii.eqlIgnoreCase(name, other)) return error.NameInUse;
     }
-    return first orelse error.NoFreeSlot;
+    return first;
+}
+
+pub fn available(self: *const Pool, name: []const u8) !*Server {
+    return try self.freeSlotForName(name) orelse error.NoFreeSlot;
 }
 
 test "slot reservations, retained exits and duplicate names survive holes" {

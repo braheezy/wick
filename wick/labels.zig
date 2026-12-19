@@ -31,7 +31,10 @@ fn validateMap(map: Map, external: bool) !void {
 
 // Docker Compose 5.8.1 service labels. Check the complete service identity
 // against the requested name, but never populate WickCompose from labels.
-fn validateExternal(map: Map, name: Str) !void {
+const External = enum { none, service, replacement };
+pub const replacement_prefix = 13;
+
+fn validateExternal(map: Map, name: Str) !External {
     const prefix = "com.docker.compose.";
     const project = map.get(prefix ++ "project") orelse return error.ReservedLabel;
     const service = map.get(prefix ++ "service") orelse return error.ReservedLabel;
@@ -47,7 +50,14 @@ fn validateExternal(map: Map, name: Str) !void {
         .hash = map.get(prefix ++ "config-hash").?.string,
     };
     var buffer: [64]u8 = undefined;
-    if (!std.mem.eql(u8, try owner.name(&buffer), name)) return error.ReservedLabel;
+    const canonical = try owner.name(&buffer);
+    if (std.mem.eql(u8, canonical, name)) return .service;
+    // Compose 5.8.1 stages <old short ID>_<canonical name> before removal.
+    // Server checks the prefix against the previous generation in this pool.
+    if (name.len <= replacement_prefix or name[12] != '_') return error.ReservedLabel;
+    if (!std.mem.eql(u8, canonical, name[replacement_prefix..])) return error.ReservedLabel;
+    for (name[0..12]) |ch| if (!std.ascii.isHex(ch)) return error.ReservedLabel;
+    return .replacement;
 }
 
 // Engine v1.52 ContainerList, NetworkList and VolumeList. Docker Compose
@@ -118,6 +128,7 @@ pub const Query = struct {
 // Encode once at create. Never retain a borrowed request slice or allocate
 // for an unlabeled slot. The complete object includes the verified owner.
 pub const Stored = struct {
+    external: External = .none,
     json: Str = "",
 
     pub fn init(identity: wire.Identity, input: ?std.json.Value) !Stored {
@@ -131,7 +142,7 @@ pub const Stored = struct {
         const external = identity.get() == null and name.len != 0 and
             value.object.contains("com.docker.compose.config-hash");
         try validateMap(value.object, external);
-        if (external) try validateExternal(value.object, name);
+        const kind = if (external) try validateExternal(value.object, name) else .none;
         var bytes: [bytes_max + 512]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
         var writer = std.json.Stringify{ .writer = &out };
@@ -142,7 +153,7 @@ pub const Stored = struct {
             try writer.write(entry.string);
         }
         try writer.endObject();
-        return .{ .json = try storage.dupe(u8, out.buffered()) };
+        return .{ .external = kind, .json = try storage.dupe(u8, out.buffered()) };
     }
 
     // Engine v1.52 VolumeCreate labels describe disk metadata only.
@@ -240,6 +251,11 @@ test "Docker Compose service metadata cannot confer native identity or override 
     try t.expectError(error.ReservedLabel, Stored.create(.{}, input, "other-api-1"));
     var external = try Stored.create(.{}, input, name);
     defer external.clear();
+    try t.expect(external.external == .service);
+    var staged = try Stored.create(.{}, input, "0123456789ab_" ++ name);
+    defer staged.clear();
+    try t.expect(staged.external == .replacement);
+    try t.expectError(error.ReservedLabel, Stored.create(.{}, input, "z123456789ab_" ++ name));
     const query = try Query.parse(a, "?filters={\"label\":{\"com.docker.compose.oneoff=False\":true}}");
     try t.expect(try query.matches(external, .{}));
     try t.expect(!try query.matches(.{}, native));

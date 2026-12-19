@@ -309,6 +309,42 @@ pub fn serving(self: *const Server) bool {
     return self.shutdown_fd >= 0;
 }
 
+// Compose 5.8.1 creates the replacement before stopping the old service.
+// Only that exact generation may overlap its port reservation. The guest
+// cannot launch until ContainerRename completes the handoff.
+fn replacedService(self: *Server, candidate: *const Detached) !?*Server {
+    if (candidate.labels.external != .replacement) return null;
+    const pool = self.pool orelse return error.RequiresPair;
+    const name = candidate.name[0..candidate.name_len];
+    const target = name[@import("labels.zig").replacement_prefix..];
+    for (pool.all()) |old| {
+        if (old.state == .empty or old.detached.labels.external != .service) continue;
+        if (!std.mem.eql(u8, old.identity[0..12], name[0..12])) continue;
+        const d = &old.detached;
+        if (std.mem.eql(u8, d.name[0..d.name_len], target)) return old;
+    }
+    return error.UnknownPredecessor;
+}
+
+// Docker Engine v1.52 ContainerRename. Preserve the service DNS alias
+// and immutable labels. A full pool can still finish a pending rename.
+fn finishReplacement(self: *Server, fd: i32, path: []const u8) !void {
+    const d = &self.detached;
+    if (self.state != .created or d.labels.external != .replacement)
+        return respond(fd, "409 Conflict", "{\"message\":\"no pending replacement\"}");
+    const target = d.name[@import("labels.zig").replacement_prefix..d.name_len];
+    const query = std.mem.indexOfScalar(u8, path, '?') orelse return error.InvalidName;
+    const argument = path[query + 1 ..];
+    if (!std.mem.startsWith(u8, argument, "name=") or !std.mem.eql(u8, argument[5..], target))
+        return error.InvalidName;
+    _ = self.pool.?.freeSlotForName(target) catch
+        return respond(fd, "409 Conflict", "{\"message\":\"container name in use\"}");
+    std.mem.copyForwards(u8, d.name[0..target.len], target);
+    d.name_len = target.len;
+    d.labels.external = .service;
+    return respond(fd, "204 No Content", "");
+}
+
 fn reservedName(name: []const u8) bool {
     if (name.len != 12 and name.len != 64) return false;
     for (name) |ch| if (!std.ascii.isHex(ch)) return false;
@@ -788,23 +824,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
             if (!private or value.WickCompose == null) return error.InvalidServiceVIP;
             if (bindings.len > 1 or (bindings.len == 1 and bindings.entries[0].guest != value.WickVIP)) return error.InvalidServiceVIP;
         }
-        if (self.pool) |pool| {
-            var ports = bindings.len;
-            var counted_vip = false;
-            for (pool.all()) |sibling| {
-                if (sibling == self or sibling.state == .empty or sibling.state == .exited) continue;
-                if (sibling.sharesEndpoint(value.WickCompose, value.WickVIP, bindings)) continue;
-                if (bindings.conflicts(&sibling.bindings) or (value.WickVIP != 0 and sibling.vip_port != 0))
-                    return respond(fd, "409 Conflict", "{\"message\":\"service endpoint in use\"}");
-                if (sibling.vip_port != 0) {
-                    if (counted_vip) continue;
-                    counted_vip = true;
-                }
-                ports += sibling.bindings.len;
-            }
-            if (ports > publish.per_pool)
-                return respond(fd, "409 Conflict", "{\"message\":\"too many published ports\"}");
-        }
+
         var host = value.HostConfig;
         const private_tmp = image_run and try mounts.takeTmp(&host);
         const selected = if (image_run)
@@ -887,8 +907,32 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         detached.extra_hosts = try @import("extra_hosts.zig").Stored.init(extra_hosts, private);
         defer detached.clearMetadata();
         detached.labels = try @import("labels.zig").Stored.create(detached.identity, value.Labels, container_name);
+        const predecessor = try self.replacedService(&detached);
+        if (self.pool) |pool| {
+            var ports = bindings.len;
+            var counted_vip = false;
+            for (pool.all()) |sibling| {
+                if (sibling == predecessor) continue;
+                if (sibling == self or sibling.state == .empty or sibling.state == .exited) continue;
+                if (sibling.sharesEndpoint(value.WickCompose, value.WickVIP, bindings)) continue;
+                if (bindings.conflicts(&sibling.bindings) or (value.WickVIP != 0 and sibling.vip_port != 0))
+                    return respond(fd, "409 Conflict", "{\"message\":\"service endpoint in use\"}");
+                if (sibling.vip_port != 0) {
+                    if (counted_vip) continue;
+                    counted_vip = true;
+                }
+                ports += sibling.bindings.len;
+            }
+            if (ports > publish.per_pool)
+                return respond(fd, "409 Conflict", "{\"message\":\"too many published ports\"}");
+        }
+        // Compose supplies the final alias even during temporary creation.
+        const canonical = if (predecessor) |old|
+            old.detached.name[0..old.detached.name_len]
+        else
+            container_name;
         const alias = if (external)
-            try self.pool.?.bridge.service(value.Labels, value.NetworkingConfig, container_name)
+            try self.pool.?.bridge.service(value.Labels, value.NetworkingConfig, canonical)
         else if (value.WickCompose) |o| o.service else container_name;
         const service_name = if (private) alias else "";
         if (private and !@import("discovery.zig").valid(service_name))
@@ -1046,8 +1090,12 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         }
         if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))
             return self.execution.create(self, fd, request.body);
+        if (post and std.mem.eql(u8, action, "/rename"))
+            return self.finishReplacement(fd, request.path);
         const starting = post and std.mem.eql(u8, action, "/start");
         const restarting = post and std.mem.eql(u8, action, "/restart");
+        if ((starting or restarting) and self.detached.labels.external == .replacement)
+            return respond(fd, "409 Conflict", "{\"message\":\"replacement pending rename\"}");
         const resume_root = self.state == .exited and (starting or restarting);
         if (resume_root and !self.root_saved)
             return respond(fd, "409 Conflict", "{\"message\":\"no retained container root\"}");

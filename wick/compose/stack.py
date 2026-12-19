@@ -460,15 +460,48 @@ def docker_compose_services(config, invoke, inspect, resume):
     assert not invoke("docker", "ps", "-aq")
     # Reuse slots across projects and verify filtered removal.
     stock("up", "-d", "api")
+    first = inspect("api")["Id"]
+    replacement_guards(invoke, inspect("api"))
+    api["privileged"] = True
+    config.write_text(json.dumps(dict(name="trial", services=dict(api=api, db=service, job=service))))
+    invoke("docker", "compose", "up", "-d", "api", fail=True)
+    assert inspect("api")["Id"] == first
+    assert stock("exec", "-T", "--interactive=false", "api", "printenv", "ANSWER") == "42"
+    del api["privileged"]
+    api["environment"]["ANSWER"] = "43"
+    config.write_text(json.dumps(dict(name="trial", services=dict(api=api, db=service, job=service))))
+    stock("up", "-d", "-t", "0", "api")
+    assert inspect("api")["Id"] != first
+    assert stock("exec", "-T", "--interactive=false", "api", "printenv", "ANSWER") == "43"
     stock("-p", "other", "up", "-d", "db")
     stock("down", "-t", "0")
     assert stock("-p", "other", "exec", "-T", "--interactive=false", "db", "echo", "alive") == "alive"
     stock("-p", "other", "down", "-t", "0")
     assert not invoke("docker", "ps", "-aq")
-    print("Verified Docker Compose discovery, reuse, exec, logs, restart and scoped removal")
+    print("Verified Compose discovery, reuse, guarded replacement, exec, logs, restart and scoped removal")
     stopped_containers(invoke)
     docker_compose_bridge(config, stock, invoke, inspect)
     docker_compose_volumes(config, stock, invoke, False)
+
+
+def replacement_guards(invoke, original):
+    # Exercise the intermediate state that Compose normally removes immediately.
+    labels = []
+    for key, value in original["Config"]["Labels"].items():
+        labels.extend(["--label", f"{key}={value}"])
+
+    def stage(prefix, fail=False):
+        return invoke("docker", "create", "--name", prefix + "_trial-api-1",
+                      "--network", "none", *labels, "alpine", "true", fail=fail).strip()
+
+    prefix = original["Id"][:12]
+    stage(f"{int(prefix, 16) ^ 1:012x}", fail=True)
+    pending = stage(prefix)
+    invoke("docker", "start", pending, fail=True)
+    invoke("docker", "rename", pending, "unrelated", fail=True)
+    invoke("docker", "rename", pending, "trial-api-1", fail=True)
+    assert json.loads(invoke("docker", "inspect", pending))[0]["State"]["Status"] == "created"
+    invoke("docker", "rm", pending)
 
 
 def stopped_containers(invoke):
@@ -526,6 +559,11 @@ def docker_compose_volumes(config, stock, invoke, resume):
         stock("up", "-d")
         check_volume()
         execute("writer", "echo saved >/data/value; echo cache >/cache/value; echo keep >/external/value")
+        previous = stock("ps", "-q", "writer")
+        stock("up", "-d", "-t", "0", "--force-recreate", "writer")
+        assert stock("ps", "-q", "writer") != previous
+        assert execute("writer", "cat /data/value /cache/value /external/value").splitlines() == [
+            "saved", "cache", "keep"]
         assert execute("reader", "cat /view/value; ! touch /view/forbidden") == "saved"
         invoke("docker", "volume", "rm", "trial_data", fail=True)
         invoke("docker", "volume", "create", "--label", "overwrite=no", "trial_data")
@@ -593,7 +631,14 @@ def docker_compose_bridge(config, stock, invoke, inspect):
             assert response.status == 200 and response.read() == b"network-ok"
         finally:
             conn.close()
+        client_id = inspect("client")["Id"]
+        original = inspect("web")["Id"]
+        stock("up", "-d", "-t", "0", "--force-recreate", "web")
+        assert inspect("client")["Id"] == client_id
         web_id = inspect("web")["Id"]
+        assert web_id != original
+        stock("up", "-d")
+        assert set(stock("ps", "-q").splitlines()) == {web_id, client_id}
         stock("stop", "-t", "0", "web")
         with socket.socket() as blocker:
             blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

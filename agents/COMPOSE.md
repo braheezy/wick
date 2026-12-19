@@ -248,6 +248,24 @@ The two-VM fixture verifies persistence and removal with `down -v`.
 The 24-byte limit applies to the final volume name including the project
 prefix. Use an explicit short volume name when necessary.
 
+### Service replacement
+
+Verified Docker Compose 5.8.1 `up -d` after an environment change and
+`up -d --force-recreate` with a published TCP port and named volumes.
+The plugin first creates `<old short ID>_<project>-<service>-<number>`.
+Wick checks the old ID and name against a Compose service in the pool.
+The pending container can reserve the old ports but cannot start. After
+the plugin removes the old container, Engine v1.52 ContainerRename accepts
+only the final name from the validated Compose labels. Arbitrary Docker
+renames remain unsupported.
+
+Allow a spare slot per concurrent replacement and 13 bytes for the temporary
+prefix within the 64-byte name limit. A rejected create leaves the original
+service running. Once the plugin removes it, a failed start cannot restore
+its writable filesystem. Keep persistent data in named volumes.
+
+### Bridge limits
+
 One Docker Compose default bridge can reserve the pool. Remove all its
 containers, including stopped containers, before removing the network.
 Use `docker compose down` to release both. A conflicting bridge or raw
