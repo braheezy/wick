@@ -48,6 +48,7 @@ const Invocation = struct {
     dry: bool = false,
     force: bool = false,
     preserve: bool = false,
+    remove_orphans: bool = false,
     wait_ready: bool = false,
     resolve_files: bool = true,
     output: Output = .json,
@@ -172,6 +173,9 @@ const Invocation = struct {
                 self.timeout_s = try @import("lifecycle.zig").seconds(raw);
             } else if (!std.mem.startsWith(u8, arg, "-")) {
                 try self.selection.targets.put(arena, arg, .null);
+            } else if (eq(u8, arg, "--remove-orphans")) {
+                if (!startup and op != .down) return error.Usage;
+                self.remove_orphans = true;
             } else if (!startup) {
                 return error.Usage;
             } else if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
@@ -259,7 +263,11 @@ pub fn run(
             .host = if (environ.getPosix("DOCKER_HOST") == null and !(op == .build and (options.dry or builds.print))) try @import("../runtime/local.zig").manage(arena, environ, .start) else host,
             .environ = environ,
             .builds = builds.*,
-            .policy = .{ .force = if (options.force) selection.targets else null, .preserve = options.preserve },
+            .policy = .{
+                .force = if (options.force) selection.targets else null,
+                .preserve = options.preserve,
+                .declared = if (options.remove_orphans) selection.all_services else null,
+            },
             .wait_ready = options.wait_ready,
             .timeout_s = options.timeout_s,
             .selection = selection,
@@ -410,6 +418,7 @@ test "compose rejects incomplete or conflicting flags before project discovery" 
         &.{ "config", "--format" },
         &.{ "config", "--services", "--images" },
         &.{ "start", "-t", "1" },
+        &.{ "stop", "--remove-orphans" },
         &.{ "up", "api" },
         &.{ "up", "-d", "--build", "--no-build" },
         &.{ "up", "-d", "--scale" },

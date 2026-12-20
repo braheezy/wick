@@ -62,10 +62,26 @@ const Budget = struct {
 // Build a list per service once. Each service consumes its list into a
 // reusable, number-indexed table. Holes stay vacant until explicitly filled.
 const Inventory = struct {
+    declared: ?Map = null,
+    orphans: std.ArrayList(Step) = .empty,
     heads: [model.services_max]?u16 = @splat(null),
     next: [wire.slots]?u16 = undefined,
     by_number: [wire.slots]?*const wire.Container = @splat(null),
     highest: usize = 0,
+
+    // Docker Compose v5.8.1 pkg/compose/containers.go isOrphan.
+    // Only validated, same-project owners can reach this path. Exclude their
+    // slots and bindings from the budget only when teardown is scheduled.
+    fn orphan(self: *Inventory, arena: Allocator, container: wire.Container) !bool {
+        const declared = self.declared orelse return false;
+        const owner = container.owner.?;
+        if (declared.contains(owner.service)) return false;
+        var step = Step{ .action = .stop, .service = owner.service, .number = owner.number, .id = container.id };
+        if (container.state == .running) try self.orphans.append(arena, step);
+        step.action = .remove;
+        try self.orphans.append(arena, step);
+        return true;
+    }
 
     fn index(
         self: *Inventory,
@@ -79,6 +95,7 @@ const Inventory = struct {
         var budget = Budget{};
         for (snapshot.containers, 0..) |container, i| {
             const own = if (container.owner) |o| eq(u8, o.project, project) else false;
+            if (own and try self.orphan(arena, container)) continue;
             if (own and (temporary == null or !eq(u8, temporary.?, container.owner.?.service))) {
                 const key = container.owner.?.service;
                 if (services.getIndex(key)) |idx| {
@@ -114,6 +131,35 @@ const Inventory = struct {
             if (container.bound) budget.bound = true;
         }
         return budget;
+    }
+
+    fn remaining(self: *const Inventory, arena: Allocator, command: Command, grace_s: u8, startup: *std.ArrayList(Step), teardown: *std.ArrayList(Step)) !void {
+        // Unclaimed records are replacements or surplus replicas. Explicit
+        // lifecycle commands visit all existing numbers regardless of scale.
+        for (self.by_number[0..self.highest]) |item| {
+            const old = item orelse continue;
+            var step = Step{
+                .service = old.owner.?.service,
+                .number = old.owner.?.number,
+                .id = old.id,
+                .grace_s = grace_s,
+                .action = .remove,
+            };
+            if (command == .start or command == .restart) {
+                if (old.state == .running) {
+                    if (command == .start) continue;
+                    step.action = .restart;
+                } else {
+                    if (old.state == .exited and !old.resumable) return error.ContainerNotResumable;
+                    step.action = .start;
+                }
+                try startup.append(arena, step);
+                continue;
+            }
+            if (command != .stop) try teardown.append(arena, step);
+            step.action = .stop;
+            if (old.state == .running) try teardown.append(arena, step);
+        }
     }
 
     fn select(self: *Inventory, snapshot: wire.Snapshot, idx: usize) !void {
@@ -214,7 +260,11 @@ fn validatePid(services: Map, service: Map, supported: bool, host_allowed: bool)
         return error.PidOwnerMustRun;
 }
 
-pub const Recreate = struct { force: ?Map = null, preserve: bool = false };
+pub const Recreate = struct {
+    force: ?Map = null,
+    preserve: bool = false,
+    declared: ?Map = null,
+};
 
 pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, policy: Recreate, temporary: ?Str) ![]Step {
     try validate(arena, snapshot);
@@ -222,7 +272,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     const services = project.get("services").?.object;
     const indices = try model.order(services);
     const order = indices[0..services.count()];
-    var inventory = Inventory{};
+    var inventory = Inventory{ .declared = policy.declared };
     var budget = try inventory.index(arena, snapshot, name, network.projectName(project), services, temporary);
     var replacing: [model.services_max]bool = @splat(false);
     const starting = command == .up or command == .plan or command == .run;
@@ -295,34 +345,10 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                 if (step.action == .create) replacing[index] = true;
             }
         }
-        // Unclaimed records are replacements or surplus replicas. Explicit
-        // lifecycle commands visit all existing numbers regardless of scale.
-        for (inventory.by_number[0..inventory.highest]) |item| {
-            const old = item orelse continue;
-            var step = Step{
-                .service = key,
-                .number = old.owner.?.number,
-                .id = old.id,
-                .grace_s = grace_s,
-                .action = .remove,
-            };
-            if (command == .start or command == .restart) {
-                if (old.state == .running) {
-                    if (command == .start) continue;
-                    step.action = .restart;
-                } else {
-                    if (old.state == .exited and !old.resumable) return error.ContainerNotResumable;
-                    step.action = .start;
-                }
-                try startup.append(arena, step);
-                continue;
-            }
-            if (command != .stop) try teardown.append(arena, step);
-            step.action = .stop;
-            if (old.state == .running) try teardown.append(arena, step);
-        }
+        try inventory.remaining(arena, command, grace_s, &startup, &teardown);
     }
     std.mem.reverse(Step, teardown.items);
+    try steps.appendSlice(arena, inventory.orphans.items);
     try steps.appendSlice(arena, teardown.items);
     try steps.appendSlice(arena, startup.items);
     return steps.items;
@@ -809,6 +835,48 @@ test "plan deduplicates pulls, retains equivalent settings and detects changed i
     , .{ .fallback = "other" });
     try std.testing.expectError(error.NetworkInUse, build(arena, other.object, snapshot, .up));
     try std.testing.expectEqual(0, (try build(arena, other.object, snapshot, .down)).len);
+}
+
+test "orphan cleanup frees capacity only for verified owners in the current project" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(arena, "services: {web: {image: alpine}}", .{ .fallback = "test" });
+    const policy = Recreate{ .declared = project.object.get("services").?.object };
+    const id = &@as([64]u8, @splat('a'));
+    var old = wire.Container{
+        .id = id,
+        .name = "test-old-1",
+        .owner = .{ .project = "test", .service = "old", .hash = id },
+        .state = .running,
+        .digest = id,
+        .private = false,
+        .published = false,
+        .bound = false,
+    };
+    const snapshot = wire.Snapshot{
+        .capacity = 1,
+        .containers = (&old)[0..1],
+        .images = &.{.{ .name = "alpine", .digest = id }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    try t.expectError(error.InsufficientServiceSlots, build(arena, project.object, snapshot, .up));
+    const steps = try reconcile(arena, project.object, snapshot, .up, policy, null);
+    try t.expectEqual(4, steps.len);
+    try t.expectEqual(Action.stop, steps[0].action);
+    try t.expectEqual(Action.remove, steps[1].action);
+    try t.expectEqualStrings(id, steps[1].id.?);
+    try t.expectEqual(Action.create, steps[2].action);
+    old.owner.?.project = "other";
+    old.name = "other-old-1";
+    try t.expectEqual(0, (try reconcile(arena, project.object, snapshot, .down, policy, null)).len);
+    old.owner = null;
+    old.name = "test-old-1";
+    try t.expectEqual(0, (try reconcile(arena, project.object, snapshot, .down, policy, null)).len);
 }
 
 test "reject invalid capabilities and untrusted IDs before any mutations" {

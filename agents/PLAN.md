@@ -25,7 +25,10 @@ alone does not establish engine support.
    Start with existing config, build, detached up, ps, logs, exec, run and
    teardown. Verify version, builds and pulls with
    `python3 wick/harness/compose_images_test.py zig-out/bin/wick`.
-   Close gaps in --remove-orphans. Check TTY behavior separately from -T.
+   Verify profile selection, overrides, forced recreation and orphan cleanup
+   with `python3 wick/harness/compose_orphans_test.py zig-out/bin/wick`.
+   Runtime follow-ups include interactive exec TTY allocation and port 80
+   binding for the default service user. The non-TTY curl fixture uses 8080.
 2. Extend Docker lifecycle tests for ephemeral loopback ports and
    templates. Use disposable resources. Verify age-filtered system pruning
    with `python3 wick/harness/system_prune_test.py zig-out/bin/wick`.
@@ -56,7 +59,7 @@ alone does not establish engine support.
    Separate per-builder workers and direct Docker plugin creation remain open. Verify
    AMD64 RUN and multi-platform output with `wick/harness/amd64_test.py`
    and authenticated pushes with `wick/harness/buildx_registry_test.py`.
-   Test actual browser dependencies separately from Alpine shell commands.
+   Test Dockerfile.playwright and its browser dependencies separately from Alpine shell commands.
 
 ## Registry credentials
 

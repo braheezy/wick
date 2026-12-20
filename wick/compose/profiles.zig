@@ -11,6 +11,8 @@ pub const Selection = struct {
     declared: Map = .empty,
     targets: Map = .empty,
     runtime: Map = .empty,
+    // Borrow the merged service keys before profile and target selection.
+    all_services: Map = .empty,
     mode: enum { config, startup, build, pull, lifecycle } = .config,
     dependencies: bool = true,
 
@@ -78,6 +80,7 @@ pub const Selection = struct {
     }
 
     pub fn select(self: *Selection, arena: Allocator, all: Map) !Map {
+        self.all_services = all;
         for (self.targets.keys()) |key| if (!all.contains(key)) return error.UnknownService;
         var included: Map = .empty;
         for (all.keys(), all.values()) |key, service| {

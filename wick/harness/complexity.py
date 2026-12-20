@@ -20,7 +20,6 @@ EXCEPTIONS = {
     "compose/model.zig:normalizeFiles": (71, 120),
     "compose/model.zig:normalizeService": (79, 120),
     "compose/plan.zig:prepare": (65, 120),
-    "compose/plan.zig:reconcile": (54, 120),
     "container/mount.zig:imageMount": (56, 120),
     "engine/Detached.zig:handle": (68, 120),
     "engine/Session.zig:exchange": (60, 120),

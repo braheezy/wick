@@ -5,6 +5,12 @@ protocol. Configuration runs locally
 without a Docker plugin, engine socket, VM or image pull. Docker Compose is the
 reference implementation for differential tests.
 
+Use `wick compose up -d --remove-orphans` or `wick compose down --remove-orphans`
+to remove containers owned by the current project whose service has disappeared
+from the merged files. Service targets and inactive profiles never narrow the
+set of declared names used for this check. Preview with `wick compose plan
+--remove-orphans`. Without this flag Wick leaves orphans in place.
+
 `wick compose version` reports the Wick release offline. Use `--short`
 for the number or `--format json` for structured output. Development
 builds default to build.zig.zon and bottles use the formula version.
