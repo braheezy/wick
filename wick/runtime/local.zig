@@ -139,6 +139,9 @@ const State = struct {
             if (c.access(disk.ptr, c.F_OK) != 0) {
                 try client.writeAll(2, "Preparing the local BuildKit cache...\n");
                 try checked(s.io, &.{ "/opt/homebrew/bin/python3", "-I", try s.tool("libexec/builder_disk.py"), disk });
+            } else if (c.access((try s.path("cache.ext4.qemu-x86_64")).ptr, c.F_OK) != 0) {
+                try client.writeAll(2, "Preparing AMD64 build support...\n");
+                try checked(s.io, &.{ "/opt/homebrew/bin/python3", "-I", try s.tool("libexec/builder_disk.py"), disk, "--emulator-only" });
             }
             try s.clearSocket("buildkit.sock");
             try s.spawn("wick-builder", &.{ try s.tool("libexec/wick-builder"), image, disk, socket });

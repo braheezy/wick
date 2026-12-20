@@ -48,7 +48,7 @@ pub fn main(init: std.process.Init) !void {
     try output.flush();
 }
 
-const Entry = struct {
+pub const Entry = struct {
     inode: u32,
     name: []const u8,
     mode: u32,
@@ -57,7 +57,23 @@ const Entry = struct {
     minor: u32 = 0,
 };
 
-fn entry(writer: *std.Io.Writer, file: Entry) !void {
+pub fn entry(writer: *std.Io.Writer, file: Entry) !void {
+    try header(writer, file, @intCast(file.data.len));
+    try writer.writeAll(file.data);
+    try padding(writer, file.data.len);
+}
+
+// Reserve a payload in a fixed output buffer for direct positional I/O.
+// Fill the returned slice before writing the next entry.
+pub fn reserve(writer: *std.Io.Writer, file: Entry, size: u32) ![]u8 {
+    std.debug.assert(file.data.len == 0);
+    try header(writer, file, size);
+    const bytes = try writer.writableSlice(size);
+    try padding(writer, size);
+    return bytes;
+}
+
+fn header(writer: *std.Io.Writer, file: Entry, size: u32) !void {
     // Linux Documentation/driver-api/early-userspace/buffer-format.rst defines newc.
     const fields = [_]u32{
         file.inode,
@@ -66,7 +82,7 @@ fn entry(writer: *std.Io.Writer, file: Entry) !void {
         0, // GID.
         1, // Link count.
         0, // Modification time.
-        @intCast(file.data.len),
+        size,
         0, // Device major.
         0, // Device minor.
         file.major,
@@ -79,8 +95,6 @@ fn entry(writer: *std.Io.Writer, file: Entry) !void {
     try writer.writeAll(file.name);
     try writer.writeByte(0);
     try padding(writer, 110 + file.name.len + 1);
-    try writer.writeAll(file.data);
-    try padding(writer, file.data.len);
 }
 
 fn padding(writer: *std.Io.Writer, size_bytes: usize) !void {

@@ -1220,6 +1220,9 @@ fn addBuilder(
     }
     const options = b.addOptions();
     options.addOption(u8, "cpus", cpus);
+    const initrd_capacity = 10 * boot.mib;
+    options.addOption(usize, "initrd_capacity", initrd_capacity);
+    host.root_module.addAnonymousImport("newc", .{ .root_source_file = b.path("guest/archive.zig") });
     options.addOption(u16, "ram_mib", ram);
     host.root_module.addOptions("config", options);
     host.root_module.addImport("wisp", wisp);
@@ -1230,7 +1233,7 @@ fn addBuilder(
     host.root_module.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
     host.root_module.linkSystemLibrary("slirp", .{ .use_pkg_config = .no });
     host.root_module.addAnonymousImport("dtb", .{
-        .root_source_file = boardTree(b, cpus, boot.calculate(ram) catch unreachable, .embed),
+        .root_source_file = boardTree(b, cpus, boot.calculateWithInitrd(ram, initrd_capacity) catch unreachable, .embed),
     });
     host.root_module.addAnonymousImport("initramfs", .{
         .root_source_file = pack.captureStdOut(.{ .basename = "builder.cpio" }),

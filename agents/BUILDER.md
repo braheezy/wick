@@ -1,4 +1,4 @@
-# Native ARM64 builds
+# ARM64 and AMD64 builds
 
 Wick runs upstream BuildKit v0.26.2 in a dedicated Wisp VM on Apple Silicon.
 The small host launcher waits on a private Unix socket. The first client
@@ -41,7 +41,27 @@ Mac loopback. Buildx v0.39.1 imagetools verifies authentication, single-source
 copy, multiple tags, platform digests and index annotations with the VM stopped.
 No public registry receives test images. This checks HTTP loopback only.
 Cache retrieval does not establish a cold-worker cache hit. The AMD64 recipe
-uses COPY only. Foreign RUN instructions still require an appropriate worker.
+runs Alpine uname and grep before publishing its result.
+
+## AMD64 execution
+
+BuildKit v0.26.2 runs native ARM64 instructions and dispatches Linux AMD64
+RUN commands through its buildkit-qemu-x86_64 helper. Only the builder VM
+advertises both platforms. Use --push or an explicit output for foreign
+images. Loading and running AMD64 containers in Wick remains unsupported.
+
+The managed launcher downloads the verified release once when the helper
+is missing, including upgrades from ARM64-only disks. Restart an already
+running launcher after upgrading. For standalone disks run
+`python3 wick/harness/builder_disk.py /absolute/path/cache.ext4 --emulator-only`.
+The helper lives beside the disk as cache.ext4.qemu-x86_64. The launcher
+checks its size and digest while loading directly into the builder's
+10 MiB initramfs region. The default Wisp region stays at 2 MiB.
+
+Run `python3 wick/harness/amd64_test.py zig-out/bin/wick` to check
+multi-platform nested shell execution, tamper rejection and cache reuse.
+The test pulls Alpine 3.22. Browser and Playwright workloads still need
+their own acceptance tests.
 
 ## One-time setup
 
@@ -59,8 +79,8 @@ python3 -B wick/harness/builder_disk.py "$state/cache.ext4"
 ```
 
 The [provisioner](../wick/harness/builder_disk.py) creates a private directory,
-checks the ARM64 release SHA-256 and copies only buildkitd and buildkit-runc
-from the release. It seeds the CA bundle from /etc/ssl/cert.pem. Use
+checks the ARM64 release SHA-256 and installs buildkitd and buildkit-runc
+on the disk and the AMD64 helper beside it. It seeds the CA bundle from /etc/ssl/cert.pem. Use
 `--archive /absolute/path/to/buildkit-v0.26.2.linux-arm64.tar.gz` for
 offline provisioning and `--mkfs` for an alternate mke2fs path. The sparse
 ext4 disk defaults to 16 GiB. Choose `--gib 1` through `--gib 128` at
@@ -160,8 +180,8 @@ The host watchdog stops an unresponsive VM after 30 seconds without guest
 control traffic. A client connecting during idle teardown can need a retry
 while the socket is rebound. After a forced kill, check that the launcher
 has exited before removing a stale socket. Existing client connections can
-keep the VM awake. See [Compose builds](COMPOSE.md#building-services) for orchestration. Engine /build,
-multi-platform builds and loading directly from Wick's local image tags
+keep the VM awake. See [Compose builds](COMPOSE.md#building-services) for orchestration. Engine /build
+and loading directly from Wick's local image tags
 as base images remain outside this workflow.
 
 ## Live checks

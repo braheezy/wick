@@ -13,13 +13,19 @@ pub const Layout = struct {
 };
 
 pub fn calculate(ram_mib: usize) !Layout {
+    return calculateWithInitrd(ram_mib, region_bytes);
+}
+
+pub fn calculateWithInitrd(ram_mib: usize, capacity: usize) !Layout {
     if (ram_mib < 128 or ram_mib > max_mib or ram_mib % 2 != 0)
         return error.InvalidRamSize;
     const bytes = ram_mib * mib;
+    if (capacity == 0 or capacity % region_bytes != 0 or capacity > bytes - 2 * region_bytes)
+        return error.InvalidInitrdCapacity;
     return .{
         .ram_bytes = bytes,
-        .dtb_offset = bytes - 2 * region_bytes,
-        .initrd_offset = bytes - region_bytes,
+        .dtb_offset = bytes - capacity - region_bytes,
+        .initrd_offset = bytes - capacity,
     };
 }
 

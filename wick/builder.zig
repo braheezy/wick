@@ -130,7 +130,7 @@ pub fn main(init: std.process.Init) !void {
             .heartbeat_ms = .init(now),
             .last_busy_ms = now,
         };
-        try boot(&control, kernel, file);
+        try boot(&control, kernel, file, args[2]);
         std.log.info("builder stopped, cache disk released by guest", .{});
     }
 }
@@ -141,23 +141,25 @@ fn private(fd: i32) !void {
     if (stat.uid != std.c.getuid() or stat.mode & 0o077 != 0) return error.PrivateStateRequired;
 }
 
-fn boot(control: *Control, kernel: []const u8, file: std.Io.File) !void {
+fn boot(control: *Control, kernel: []const u8, file: std.Io.File, path: []const u8) !void {
     const vm = try Vm.init(std.heap.page_allocator, .{
         .kernel = kernel,
         .cpu_count = config.cpus,
         .ram_mib = config.ram_mib,
         .dtb = dtb,
         .initramfs = @embedFile("initramfs"),
+        .initrd_capacity = config.initrd_capacity,
     });
     var disk: ?wisp.FileDisk = null;
-    const result = run(control, vm, file, &disk);
+    const result = run(control, vm, file, &disk, path);
     const stopped = vm.deinit();
     if (disk) |*d| try d.deinit();
     try stopped;
     try result;
 }
 
-fn run(control: *Control, vm: *Vm, file: std.Io.File, disk: *?wisp.FileDisk) !void {
+fn run(control: *Control, vm: *Vm, file: std.Io.File, disk: *?wisp.FileDisk, path: []const u8) !void {
+    try @import("builder/emulator.zig").load(control.io, path, vm.ram);
     const io = control.io;
     const nat = control.nat;
     nat.context = vm;

@@ -57,6 +57,11 @@ COPY --from=registry /store /
     image = root / ".gitlab/ci-image"
     image.mkdir(parents=True)
     (image / "Dockerfile").write_text("FROM scratch\nCOPY marker /marker\n")
+    (root / "Dockerfile.amd64").write_text("""FROM alpine:3.22 AS check
+RUN uname -m > /machine && grep -qx x86_64 /machine
+FROM scratch
+COPY --from=check /machine /machine
+""")
     (root / "marker").write_text("fixture")
     (root / ".dockerignore").write_text("*\n!marker\n")
     guest = "127.0.0.1:5019"
@@ -86,7 +91,8 @@ target "ci" {
             run("build", "--platform", "linux/arm64", "-f", ".gitlab/ci-image/Dockerfile",
                 "--cache-to", cache + ",mode=max", ".")
             for arch in ("arm64", "amd64"):
-                run("build", "--platform", "linux/" + arch, "-f", ".gitlab/ci-image/Dockerfile",
+                recipe = "Dockerfile.amd64" if arch == "amd64" else ".gitlab/ci-image/Dockerfile"
+                run("build", "--platform", "linux/" + arch, "-f", recipe,
                     "--cache-from", cache, "-t", repo + ":" + arch, "--push", ".")
             run("build", "--platform", "linux/amd64,linux/arm64", "-f",
                 ".gitlab/ci-image/Dockerfile", ".")

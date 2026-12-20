@@ -52,8 +52,10 @@ alone does not establish engine support.
    annotations. Verify managed builder selection with
    `python3 wick/harness/builder_profiles_test.py zig-out/bin/wick`.
    The docker-container spelling maps to a shared remote worker.
-   Separate per-builder workers and direct Docker plugin creation remain open. Matrix expansion alone does not execute amd64 RUN
-   instructions. Require an appropriate worker before claiming that support.
+   Separate per-builder workers and direct Docker plugin creation remain open. Verify
+   AMD64 RUN and multi-platform output with `wick/harness/amd64_test.py`
+   and authenticated pushes with `wick/harness/buildx_registry_test.py`.
+   Test actual browser dependencies separately from Alpine shell commands.
 
 ## Registry credentials
 

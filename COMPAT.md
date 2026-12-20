@@ -5,8 +5,7 @@ docker exec aops-php-redis-1 redis-cli PING|KEYS|GET
 
 Docker buildx
 docker buildx create --name ci --use --driver docker-container (isolated worker via Docker plugin)
-docker buildx build --platform linux/amd64 -f Dockerfile.playwright -t <image>:<tag> --push .
-docker buildx build --platform linux/amd64,linux/arm64 -f .gitlab/ci-image/Dockerfile
+docker buildx build --platform linux/amd64 -f Dockerfile.playwright -t <image>:<tag> --push . (verify browser dependencies)
 
 Docker bake
 docker buildx bake --builder "$(docker context show)" --set web.platform=linux/<arch> web

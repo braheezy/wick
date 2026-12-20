@@ -32,6 +32,7 @@ pub const Images = struct {
     kernel: []const u8,
     dtb: []const u8,
     initramfs: []const u8,
+    initrd_capacity: usize = boot.region_bytes,
 };
 
 pub const Devices = struct {
@@ -76,11 +77,11 @@ owner: std.Thread.Id,
 /// borrow interrupt and requestStop only while the vCPU is alive.
 pub fn init(allocator: std.mem.Allocator, images: Images) !*Vm {
     if (images.cpu_count == 0 or images.cpu_count > boot.max_cpus) return error.InvalidCpuCount;
-    const memory = try boot.calculate(images.ram_mib);
+    const memory = try boot.calculateWithInitrd(images.ram_mib, images.initrd_capacity);
     const layout = try linux.layout(images.kernel, memory.dtb_offset);
     if (images.dtb.len == 0 or images.dtb.len > boot.region_bytes)
         return error.InvalidDeviceTreeSize;
-    if (images.initramfs.len > boot.region_bytes) return error.InitramfsTooLarge;
+    if (images.initramfs.len > images.initrd_capacity) return error.InitramfsTooLarge;
     const self = try allocator.create(Vm);
     errdefer allocator.destroy(self);
     if (hvf.getpagesize() != host_page_bytes) return error.HostPageSize;
@@ -455,6 +456,12 @@ test "prepare copies images, rejects invalid transitions and releases unstarted 
 
 test "custom RAM moves both boot regions and bounds residency sampling" {
     const t = std.testing;
+    for ([_]usize{ 0, 1, 3 * boot.mib, 128 * boot.mib, std.math.maxInt(usize) }) |capacity| {
+        try t.expectError(error.InvalidInitrdCapacity, boot.calculateWithInitrd(128, capacity));
+    }
+    const expanded = try boot.calculateWithInitrd(128, 10 * boot.mib);
+    try t.expectEqual(116 * boot.mib, expanded.dtb_offset);
+    try t.expectEqual(118 * boot.mib, expanded.initrd_offset);
     for ([_]usize{ 0, 127, 129, 8194, std.math.maxInt(usize) }) |size| {
         try t.expectError(error.InvalidRamSize, boot.calculate(size));
     }

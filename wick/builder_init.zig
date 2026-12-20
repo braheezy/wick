@@ -14,12 +14,15 @@ fn mount(source: [*:0]const u8, path: [*:0]const u8, kind: [*:0]const u8) !void 
 }
 
 fn daemon() !noreturn {
+    // Keep the verified emulator on the initramfs, outside the mutable cache.
+    try mount("tmpfs", "/mnt/run", "tmpfs");
+    if (linux.mkdirat(linux.AT.FDCWD, "/mnt/run/tools", 0o755) != 0) return error.ToolDirectory;
+    if (linux.mount("/tools", "/mnt/run/tools", null, linux.MS.BIND, 0) != 0) return error.ToolMount;
     if (linux.chdir("/mnt") != 0 or linux.chroot(".") != 0) return error.Root;
     try mount("devtmpfs", "/dev", "devtmpfs");
     try mount("proc", "/proc", "proc");
     try mount("sysfs", "/sys", "sysfs");
     try mount("cgroup2", "/sys/fs/cgroup", "cgroup2");
-    try mount("tmpfs", "/run", "tmpfs");
     try mount("tmpfs", "/tmp", "tmpfs");
     for ([_][:0]const u8{ "/dev/pts", "/dev/shm" }) |path| {
         const rc = linux.mkdirat(linux.AT.FDCWD, path, 0o755);
@@ -30,11 +33,12 @@ fn daemon() !noreturn {
     // moby/buildkit v0.26.2 cmd/buildkitd/{main,main_oci_worker}.go.
     const path = "/bin/buildkitd";
     const argv = [_:null]?[*:0]const u8{
-        path,                                 "--addr=tcp://10.73.0.2:1234",            "--root=/var/lib/buildkit",
-        "--containerd-worker=false",          "--oci-worker=true",                      "--oci-worker-net=host",
-        "--oci-worker-snapshotter=overlayfs", "--oci-worker-binary=/bin/buildkit-runc",
+        path,                                     "--addr=tcp://10.73.0.2:1234",       "--root=/var/lib/buildkit",
+        "--oci-worker-platform=linux/arm64",      "--oci-worker-platform=linux/amd64", "--containerd-worker=false",
+        "--oci-worker=true",                      "--oci-worker-net=host",             "--oci-worker-snapshotter=overlayfs",
+        "--oci-worker-binary=/bin/buildkit-runc",
     };
-    const env = [_:null]?[*:0]const u8{ "PATH=/bin", "HOME=/root", "GODEBUG=netdns=go" };
+    const env = [_:null]?[*:0]const u8{ "PATH=/bin:/run/tools", "HOME=/root", "GODEBUG=netdns=go" };
     _ = linux.execve(path, &argv, &env);
     return error.ExecFailed;
 }
