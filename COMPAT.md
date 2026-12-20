@@ -1,13 +1,6 @@
 Docker CLI
-docker login registry.gitlab.com
-docker run --rm hello-world
-docker run -d --name <name> ...
 docker create -p 127.0.0.1::8080
 docker cp
-docker start
-docker stop -t
-docker rm
-docker rm -f <name>
 docker ps -a --filter (beyond status and label)
 docker logs --tail 30|50 <container>
 docker logs <container> --since=2m|5m

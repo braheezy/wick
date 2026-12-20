@@ -8,8 +8,8 @@ pub const Ref = struct {
     name: Str,
     tag: Str,
 
-    // distribution/reference v0.6.0, normalize.go and regexp.go. Only the
-    // Docker Hub namespace is routable. No client-controlled registry hosts.
+    // distribution/reference v0.6.0, normalize.go and regexp.go. Only Docker Hub
+    // and the explicit GitLab.com registry are routable.
     pub fn parseName(raw: Str) !Ref {
         if (std.mem.findScalar(u8, raw, '@')) |at| {
             const tag = raw[at + 1 ..];
@@ -28,6 +28,7 @@ pub const Ref = struct {
         for ([_]Str{ "docker.io/", "index.docker.io/" }) |hub| {
             if (std.mem.startsWith(u8, name, hub)) {
                 name = name[hub.len..];
+                if (std.mem.startsWith(u8, name, gitlab_prefix)) return error.InvalidReference;
                 break;
             }
         }
@@ -40,8 +41,19 @@ pub const Ref = struct {
         return ref;
     }
 
-    // Docker distribution/reference v0.6.0 regexp.go, restricted to Docker
-    // Hub with one optional namespace. A dotted first component is a host.
+    const gitlab_prefix = "registry.gitlab.com/";
+    pub fn gitlab(self: Ref) bool {
+        return std.mem.startsWith(u8, self.name, gitlab_prefix);
+    }
+
+    pub fn remoteName(self: Ref) Str {
+        return if (self.gitlab()) self.name[gitlab_prefix.len..] else self.name;
+    }
+
+    pub fn endpoint(self: Ref) Str {
+        return if (self.gitlab()) "https://registry.gitlab.com/v2/" else "https://registry-1.docker.io/v2/";
+    }
+
     pub fn validate(self: Ref) !void {
         if (self.name.len == 0 or self.name.len > 96) return error.InvalidReference;
         if (self.tag.len == 0 or self.tag.len > 96) return error.InvalidReference;
@@ -55,6 +67,13 @@ pub const Ref = struct {
                 if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.')
                     return error.InvalidReference;
             }
+        }
+        if (self.gitlab()) {
+            var parts = std.mem.splitScalar(u8, self.remoteName(), '/');
+            try component(parts.first());
+            try component(parts.next() orelse return error.InvalidReference);
+            while (parts.next()) |part| try component(part);
+            return;
         }
         if (std.mem.indexOfScalar(u8, self.name, '/')) |slash| {
             const namespace = self.name[0..slash];
@@ -133,4 +152,14 @@ pub fn key(raw: Str) !Digest {
         if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return error.InvalidDigest;
     }
     return raw[7..71].*;
+}
+
+test "GitLab paths stay distinct from Hub refs and reject authority tricks" {
+    const ref = try Ref.parseName("registry.gitlab.com/team/subgroup/project/app:dev");
+    try std.testing.expectEqualStrings("team/subgroup/project/app", ref.remoteName());
+    var label_buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("registry.gitlab.com/team/subgroup/project/app:dev", try ref.label(&label_buf));
+    for ([_]Str{ "registry.gitlab.com/team", "registry.gitlab.com/team//repo", "registry.gitlab.com/group/../app", "registry.gitlab.com.evil/team/app", "docker.io/registry.gitlab.com/team/app", "registry.gitlab.com/team/repo?x=1" }) |bad| {
+        try std.testing.expectError(error.InvalidReference, Ref.parseName(bad));
+    }
 }

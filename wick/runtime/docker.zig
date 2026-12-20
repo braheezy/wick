@@ -121,3 +121,32 @@ test "container arguments are not client help" {
     try std.testing.expect(!helpRequest(&.{ "run", "alpine", "--help" }));
     try std.testing.expect(helpRequest(&.{ "image", "inspect", "--help" }));
 }
+
+// Docker CLI 29.10.2 cli/command/registry/login.go, loginWithRegistry.
+// Force the CLI's client-side HTTPS fallback. Never submit credentials to
+// the daemon behind a user's unrelated active Docker context.
+pub fn login(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]const u8) !void {
+    const argv = try a.alloc(Str, args.len + 3);
+    argv[0] = "docker";
+    argv[1] = "--host";
+    argv[2] = "unix:///dev/null";
+    for (args, argv[3..]) |arg, *slot| slot.* = arg;
+    return invoke(a, env, argv);
+}
+
+// Let Docker resolve auths, credsStore and credHelpers in the invoking
+// user's environment. Never expose the secret in arguments or stdout.
+pub fn pull(path: Str, image: Str, env: std.process.Environ) !void {
+    var buffer: [256]u8 = undefined;
+    const host = try std.fmt.bufPrint(&buffer, "unix://{s}", .{path});
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = env });
+    defer threaded.deinit();
+    const io = threaded.io();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "docker", "--host", host, "pull", "--quiet", image },
+        .stdin = .ignore,
+        .stdout = .ignore,
+    });
+    defer child.kill(io);
+    if (!(try child.wait(io)).success()) return error.RegistryPullFailed;
+}

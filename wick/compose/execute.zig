@@ -51,7 +51,7 @@ pub fn run(
     try options.scales.apply(arena, services);
     const temporary = if (options.command == .run) options.commands.target else null;
     if (temporary != null) try options.commands.override(arena, services);
-    var engine = try Engine.init(options.host);
+    var engine = try Engine.init(options.host, options.environ);
     var storage: [wire.query_max]u8 = undefined;
     var query = std.Io.Writer.fixed(&storage);
     const startup = options.command == .up or options.command == .plan or options.command == .run;
@@ -205,7 +205,7 @@ pub fn verifyEngine(host: Str) !void {
 pub fn supportsSecrets(host: Str) !bool {
     var storage = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer storage.deinit();
-    var engine = try Engine.init(host);
+    var engine = try Engine.init(host, null);
     return (try engine.read(storage.allocator(), wire.route)).runtime_secrets;
 }
 
@@ -213,9 +213,10 @@ const Engine = struct {
     path: Str,
     response: client.Response = .{},
 
-    fn init(host: Str) !Engine {
+    env: ?std.process.Environ = null,
+    fn init(host: Str, env: ?std.process.Environ) !Engine {
         if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
-        return .{ .path = host["unix://".len..] };
+        return .{ .env = env, .path = host["unix://".len..] };
     }
 
     fn read(self: *Engine, arena: std.mem.Allocator, route: Str) !wire.Snapshot {
@@ -236,7 +237,7 @@ const Engine = struct {
     }
 
     fn pull(self: *Engine, image: Str) !void {
-        try client.pull(self.path, image, &self.response);
+        try client.pull(self.path, image, &self.response, self.env orelse return error.MissingPullEnvironment);
     }
 
     fn create(self: *Engine, req: plan.Request) ![64]u8 {

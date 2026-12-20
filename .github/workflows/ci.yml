@@ -49,3 +49,4 @@ jobs:
           zig-out/bin/wick engine status
           zig-out/bin/wisp-diagnostic
           python3 wick/harness/offline_cli_test.py zig-out/bin/wick
+          python3 wick/harness/registry_test.py zig-out/bin/wick

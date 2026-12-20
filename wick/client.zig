@@ -27,6 +27,7 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     if (try help.show(mode, a, env, args)) |bytes| return writeAll(1, bytes);
     const command = args[0];
     if (std.mem.eql(u8, command, "buildx")) return @import("builder/buildx.zig").cli(a, env, args[1..]);
+    if (std.mem.eql(u8, command, "login")) return docker.login(a, env, args);
     if (std.mem.eql(u8, command, "help") or docker.offline(command) or docker.helpRequest(args)) return docker.external(a, env, "docker", args);
     if (std.mem.eql(u8, command, "engine")) {
         const cmd = std.meta.stringToEnum(local.Command, args[1]) orelse return error.InvalidEngineCommand;
@@ -146,7 +147,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
     for (0..200) |_| {
         return createLocal(path, "/create", body.buffered(), response) catch |err| {
             if (err != error.MissingImage) return err;
-            pull(path, image, response) catch |failure| {
+            pull(path, image, response, environ) catch |failure| {
                 if (failure != error.ImageTransferBusy) return failure;
                 _ = c.poll(null, 0, 100);
                 continue;
@@ -193,11 +194,15 @@ fn parseId(id: Str) ![64]u8 {
     return id[0..64].*;
 }
 
-pub fn pull(path: Str, image: Str, response: *Response) !void {
+pub fn pull(path: Str, image: Str, response: *Response, env: std.process.Environ) !void {
     const ref = try @import("images/image.zig").Ref.parseName(image);
     var buf: [256]u8 = undefined;
     const route = try std.fmt.bufPrint(&buf, "/images/create?fromImage={s}&tag={s}", .{ ref.name, ref.tag });
-    const fd = try response.post(path, "", route, "", 200);
+    if (ref.gitlab()) return @import("runtime/docker.zig").pull(path, image, env);
+    const fd = response.post(path, "", route, "", 200) catch |err| {
+        if (err == error.RegistryLoginRequired) return @import("runtime/docker.zig").pull(path, image, env);
+        return err;
+    };
     defer _ = c.close(fd);
     try response.finish(fd);
 }
@@ -315,6 +320,7 @@ pub const Response = struct {
             const end = std.mem.indexOf(u8, self.data[0..self.len], "\r\n\r\n") orelse continue;
             const status = try parseStatus(self.data[0..end]);
             if (status == 404 and expected == 201) return error.MissingImage;
+            if (status == 401 and std.mem.startsWith(u8, route, "/images/create?")) return error.RegistryLoginRequired;
             if (status == 409 and std.mem.startsWith(u8, route, "/images/create?")) {
                 try self.finish(fd);
                 if (std.mem.eql(u8, self.data[end + 4 .. self.len], "{\"message\":\"image transfer busy\"}")) return error.ImageTransferBusy;

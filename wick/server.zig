@@ -249,6 +249,7 @@ pub const Request = struct {
     method: []const u8,
     path: []const u8,
     body: []const u8,
+    registry_auth: []const u8 = "",
     upload: bool = false,
     length: ?usize = null,
 
@@ -282,9 +283,15 @@ pub const Request = struct {
         var length: usize = 0;
         const upload = std.mem.eql(u8, method, "POST") and
             std.mem.eql(u8, std.mem.sliceTo(path, '?'), "/images/load");
+        var registry_auth: ?[]const u8 = null;
         var chunked = false;
         var has_length = false;
         while (lines.next()) |line| {
+            const key = "X-Registry-Auth:";
+            if (std.ascii.startsWithIgnoreCase(line, key)) {
+                if (registry_auth != null) return error.BadRequest;
+                registry_auth = std.mem.trim(u8, line[key.len..], " \t");
+            }
             if (std.ascii.startsWithIgnoreCase(line, "Transfer-Encoding:")) {
                 if (!upload or chunked or
                     !std.ascii.eqlIgnoreCase(line, "Transfer-Encoding: chunked"))
@@ -311,7 +318,7 @@ pub const Request = struct {
         if (length > buffer.len - end - 4) return error.RequestTooLarge;
         if (count - end - 4 < length) return null;
         if (count - end - 4 != length) return error.BadRequest;
-        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length] };
+        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "" };
     }
 };
 
@@ -649,7 +656,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             pool.preparing() != null)
             return respond(fd, "409 Conflict", "{\"message\":\"preparation in progress\"}");
         // Pulling updates the shared store independently of slot occupancy.
-        if (pull) return self.pullImage(fd, request.path);
+        if (pull) return self.pullImage(fd, request);
         if (create) {
             const candidate = try Detached.init(request.path, "");
             const record = pool.available(candidate.name[0..candidate.name_len]) catch |err| {
@@ -693,13 +700,24 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
     try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
-pub fn pullImage(self: *Server, fd: i32, path: []const u8) !void {
+pub fn pullImage(self: *Server, fd: i32, request: Request) !void {
     const store = self.image_store orelse
         return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
     var decoded: [512]u8 = undefined;
-    const ref = @import("pull.zig").fromQuery(path, &decoded) catch
+    const ref = @import("pull.zig").fromQuery(request.path, &decoded) catch
         return respond(fd, "400 Bad Request", "{\"message\":\"Unsupported image reference\"}");
-    const digest = self.registry.download(store, ref) catch |err| {
+    const auth = @import("images/auth.zig");
+    var secret: [auth.basic_max]u8 = undefined;
+    defer if (request.registry_auth.len != 0) @import("container/runtime_secrets.zig").wipe(&secret);
+    const basic = auth.basic(ref, request.registry_auth, &secret) catch
+        return respond(fd, "400 Bad Request", "{\"message\":\"Invalid or unsupported registry credentials\"}");
+    // Never reuse an authenticated token or validator across requests, even
+    // for the same repository. Only anonymous pulls share the warm cache.
+    var private = @import("pull.zig").Registry{ .basic = basic };
+    defer if (basic.len != 0) private.deinit();
+    const registry = if (basic.len == 0) &self.registry else &private;
+    const digest = registry.download(store, ref) catch |err| {
+        if (err == error.Unauthorized) return respond(fd, "401 Unauthorized", "{\"message\":\"Registry authentication failed. Run wick login for this registry.\"}");
         std.log.warn("Wick pull failed: {s}", .{@errorName(err)});
         return respond(fd, "502 Bad Gateway", "{\"message\":\"Image pull failed\"}");
     };
@@ -747,7 +765,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
     if ((self.serving() or self.detached.enabled) and self.state != .empty and post and
         (std.mem.eql(u8, path, "/containers/create") or std.mem.eql(u8, path, "/images/create")))
         return respond(fd, "409 Conflict", "{\"message\":\"remove the current container first\"}");
-    if (post and std.mem.eql(u8, path, "/images/create")) return self.pullImage(fd, request.path);
+    if (post and std.mem.eql(u8, path, "/images/create")) return self.pullImage(fd, request);
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
         return @import("engine/Create.zig").handle(self, fd, request);
     }
@@ -1921,4 +1939,13 @@ test "PID joins pin one running owner in the same project" {
     target.detached.pid_peer = null;
     target.state = .exited;
     try t.expectError(error.PidOwnerRequired, requester.pidPeer(caller, name));
+}
+
+test "image create accepts a single registry auth header" {
+    const head = "POST /v1.52/images/create?fromImage=alpine&tag=latest HTTP/1.1\r\nx-registry-auth: e30=\r\n";
+    const packet = head ++ "\r\n";
+    const parsed = (try Request.parse(packet, packet.len)).?;
+    try std.testing.expectEqualStrings("e30=", parsed.registry_auth);
+    const duplicate = head ++ "X-Registry-Auth: e30=\r\n\r\n";
+    try std.testing.expectError(error.BadRequest, Request.parse(duplicate, duplicate.len));
 }

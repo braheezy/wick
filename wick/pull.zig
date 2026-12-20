@@ -1,6 +1,8 @@
 // OCI Distribution v1.1.1 spec.md, Pulling Manifests and Pulling Blobs.
 // Docker Registry token authentication, docs.docker.com/reference/api/registry/auth/.
-// Anonymous pull scope only. No user-supplied registry, credentials or token endpoint.
+// GitLab.com /v2/ Bearer challenge, verified 2026-12-19. The two token
+// authorities are fixed and never taken from user input or redirects.
+const wipe = @import("container/runtime_secrets.zig").wipe;
 const std = @import("std");
 const image = @import("images/image.zig");
 const Str = []const u8;
@@ -86,11 +88,10 @@ const Hub = struct {
     // Stream at most the declared size, including on the CDN hop.
     pub fn streamLayer(self: *Hub, digest: Str, size: usize, out: *std.Io.Writer) !void {
         var path: [512]u8 = undefined;
-        const pattern = "https://registry-1.docker.io/v2/{s}{s}/blobs/{s}";
+        const pattern = "{s}{s}{s}/blobs/{s}";
         const url = try std.fmt.bufPrint(&path, pattern, .{
-            self.ref.prefix(),
-            self.ref.name,
-            digest,
+            self.ref.endpoint(),   self.ref.prefix(),
+            self.ref.remoteName(), digest,
         });
         const auth = [_]std.http.Header{.{ .name = "Authorization", .value = self.bearer }};
         const start = std.Io.Clock.boot.now(self.client.io);
@@ -135,8 +136,8 @@ const Hub = struct {
         var path: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(
             &path,
-            "https://registry-1.docker.io/v2/{s}{s}/{s}/{s}",
-            .{ self.ref.prefix(), self.ref.name, @tagName(route), selector },
+            "{s}{s}{s}/{s}/{s}",
+            .{ self.ref.endpoint(), self.ref.prefix(), self.ref.remoteName(), @tagName(route), selector },
         );
         const media = if (route == .manifests) accept else "application/octet-stream";
         const root = route == .manifests and std.mem.indexOfScalar(u8, selector, ':') == null;
@@ -222,11 +223,12 @@ pub const Registry = struct {
     auth: ["Bearer ".len + token_max]u8 = undefined,
     auth_len: usize = 0,
     expires_ns: i96 = 0,
+    basic: Str = "",
 
     pub fn deinit(self: *Registry) void {
         if (self.index) |index| self.client.?.allocator.destroy(index);
         if (self.client) |*client| client.deinit();
-        @memset(&self.auth, 0);
+        wipe(&self.auth);
         self.* = .{};
     }
 
@@ -255,7 +257,7 @@ pub const Registry = struct {
     }
 
     fn fetchImage(self: *Registry, store: image.Store, ref: image.Ref) anyerror![64]u8 {
-        const reused = self.client != null;
+        const reused = self.client != null and self.basic.len == 0;
         return self.attempt(store, ref) catch |err| {
             if (!reused) return err;
             // Retry a rejected token or closed idle connection once, inside
@@ -308,11 +310,13 @@ pub const Registry = struct {
         var path: [512]u8 = undefined;
         const url = try std.fmt.bufPrint(
             &path,
-            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:{s}{s}:pull",
-            .{ ref.prefix(), ref.name },
+            "{s}&scope=repository:{s}{s}:pull",
+            .{ if (ref.gitlab()) "https://gitlab.com/jwt/auth?service=container_registry" else "https://auth.docker.io/token?service=registry.docker.io", ref.prefix(), ref.remoteName() },
         );
         var body: [16384]u8 = undefined;
-        const n = try fetch(&self.client.?, url, &.{}, &body, false);
+        defer wipe(&body);
+        const auth = [_]std.http.Header{.{ .name = "Authorization", .value = self.basic }};
+        const n = try fetch(&self.client.?, url, if (self.basic.len == 0) &.{} else &auth, &body, false);
         const parsed = try std.json.parseFromSlice(
             struct { token: Str, expires_in: u32 = 60 },
             store.allocator,

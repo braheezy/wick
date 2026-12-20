@@ -264,7 +264,7 @@ const Transfer = struct {
         if (self.pruning) return self.prune.run(server.image_store.?, req);
         const path = std.mem.sliceTo(req.path, '?');
         const result = if (std.mem.eql(u8, path, "/images/create"))
-            server.pullImage(self.fd, req.path)
+            server.pullImage(self.fd, req)
         else
             @import("../images/archive.zig").handle(server.image_store.?, self.fd, req, &server.import_cache);
         result catch |err| {
@@ -283,6 +283,7 @@ const Transfer = struct {
         errdefer for (self.signal) |socket| Server.close(socket);
         @memcpy(self.buffer[0..data.len], data);
         self.count = data.len;
+        errdefer @import("../container/runtime_secrets.zig").wipe(self.buffer[0..self.count]);
         self.fd = fd;
         self.worker = try std.Thread.spawn(.{}, run, .{ self, server });
         self.watch.arm(loop, self.signal[0], &self.byte);
@@ -297,6 +298,7 @@ const Transfer = struct {
         if (self.pruning) self.prune.complete(if (cancel) -1 else self.fd) catch |err| {
             std.log.warn("prune response: {s}", .{@errorName(err)});
         };
+        @import("../container/runtime_secrets.zig").wipe(self.buffer[0..self.count]);
         self.pruning = false;
         self.uploading = false;
         Server.close(self.fd);

@@ -32,7 +32,14 @@ services:
 """)
     try:
         stack("config","-q")
+        assert "Hello from Docker!" in run("run", "--rm", "hello-world")
         run("pull","alpine")
+        run("run", "-d", "--name", "probe", "alpine", "sleep", "300")
+        run("stop", "-t", "1", "probe")
+        run("start", "probe")
+        run("rm", "-f", "probe")
+        run("create", "--name", "unused", "alpine", "true")
+        run("rm", "unused")
         assert run("version","--format","{{.Server.Version}}").strip()=="wick"
         run("info")
         run("image","inspect","alpine")

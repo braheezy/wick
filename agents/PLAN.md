@@ -25,6 +25,19 @@ alone does not establish engine support.
    support separately. Matrix expansion alone does not execute amd64 RUN
    instructions. Require an appropriate worker before claiming that support.
 
+## Registry credentials
+
+Use Docker CLI 29.10.2 for login, logout and credential lookup, including
+`DOCKER_CONFIG`, `auths`, `credsStore` and `credHelpers`. The engine accepts
+Docker Engine v1.52 ImageCreate username/password auth for Docker Hub and
+registry.gitlab.com. GitLab access tokens occupy the password field.
+Only fixed HTTPS authorities may receive credentials. See
+[Docker login](https://docs.docker.com/reference/cli/docker/login/) and
+[GitLab registry authentication](https://docs.gitlab.com/user/packages/container_registry/authenticate_with_container_registry/).
+The [fixture](../wick/harness/registry_test.py) exercises Docker configuration
+with a mock login endpoint. A live private project, pushes, identity tokens,
+and self-managed registries remain unverified or unsupported.
+
 ## Installed Wick runtime
 
 The first public bottle (v0.1.0) contains the client and diagnostic.
