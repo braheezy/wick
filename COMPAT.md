@@ -6,12 +6,7 @@ docker exec aops-php-redis-1 redis-cli PING|KEYS|GET
 Docker buildx
 docker buildx create --name ci --use --driver docker-container (isolated worker via Docker plugin)
 docker buildx build --platform linux/amd64 -f Dockerfile.playwright -t <image>:<tag> --push .
-docker buildx build --platform linux/arm64 -f .gitlab/ci-image/Dockerfile
 docker buildx build --platform linux/amd64,linux/arm64 -f .gitlab/ci-image/Dockerfile
-docker buildx imagetools create -t <dst> <src>
-docker buildx imagetools create <tags> <src-amd64> <src-arm64>
-docker buildx imagetools create --annotation "index:io.aops.short_sha=<ref>" ...
-docker buildx imagetools inspect <image>
 
 Docker bake
 docker buildx bake --builder "$(docker context show)" --set web.platform=linux/<arch> web
@@ -40,13 +35,3 @@ Compose file syntax
 restart: unless-stopped | "no" | on-failure:10
 secrets:
 build:
-
-Bake syntax (docker-bake.hcl)
-group "ci-amd64"|"ci-arm64" { targets = [...] }
-target "web-base" { context, dockerfile, target, args, secret, tags }
-target "web" { inherits = ["web-base"]; load = true; output = [...] }
-target "web-amd64"|"web-arm64" { inherits, platforms, push, cache-from, cache-to }
-target "deps" { name = "${stage}-${arch}"; matrix = {...}; output = ["type=cacheonly"] }
-target "ci-php" { context, dockerfile, target, args, tags }
-cache-from = ["type=registry,ref=..."]
-cache-to = ["type=registry,ref=...,mode=max|min"]

@@ -27,6 +27,22 @@ A bare context builds into cache. Explicit loading of untagged images
 remains unsupported. Verify with
 `python3 wick/harness/builder_profiles_test.py zig-out/bin/wick`.
 
+## Registry acceptance
+
+Run `python3 wick/harness/buildx_registry_test.py zig-out/bin/wick` with
+Go 1.23+ and the managed runtime. Go builds only the test registry, pinned
+in `wick/harness/registry/go.mod`. The test downloads the verified BuildKit
+release for a disposable home and uses synthetic Basic credentials.
+
+A scratch build runs the registry on guest loopback while other builds push
+ARM64 and AMD64 manifests and export and request a registry cache manifest.
+The local exporter returns the blobs and manifests to a second registry on
+Mac loopback. Buildx v0.39.1 imagetools verifies authentication, single-source
+copy, multiple tags, platform digests and index annotations with the VM stopped.
+No public registry receives test images. This checks HTTP loopback only.
+Cache retrieval does not establish a cold-worker cache hit. The AMD64 recipe
+uses COPY only. Foreign RUN instructions still require an appropriate worker.
+
 ## One-time setup
 
 Use the repository Zig toolchain, Homebrew libslirp (tested with 4.9.8),

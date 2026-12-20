@@ -58,6 +58,11 @@ pub const compose = [_]Row{
     .{ .name = "exec", .summary = "Run a command in a service", .syntax = "[-T] [-u USER[:GROUP]] [--index N] [-e KEY=VALUE] [-w DIR] SERVICE COMMAND..." },
     .{ .name = "run", .summary = "Run a one-off container", .syntax = "--rm [-T] [--no-deps] [-e KEY=VALUE] [-w DIR] SERVICE [COMMAND...]" },
 };
+pub const imagetools = [_]Row{
+    .{ .name = "Commands", .summary = "" },
+    .{ .name = "create", .summary = "Publish an image index from registry sources", .syntax = "[OPTIONS] -t IMAGE SOURCE..." },
+    .{ .name = "inspect", .summary = "Read an image manifest or index from a registry", .syntax = "[--raw | --format TEMPLATE] IMAGE" },
+};
 pub const buildx = [_]Row{
     .{ .name = "Commands", .summary = "" },
     .{ .name = "create", .summary = "Name a builder on Wick’s shared BuildKit VM", .syntax = "[--name] NAME [--driver remote|docker-container] [--use] [--bootstrap]" },

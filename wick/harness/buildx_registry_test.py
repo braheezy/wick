@@ -1,0 +1,131 @@
+"""Publish scratch images in a test VM, export its registry and assemble an index on macOS."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+
+wick = Path(sys.argv[1]).resolve()
+fixture = Path(__file__).resolve().parent / "registry"
+with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
+    root = Path(tmp)
+    env = dict(PATH=os.environ["PATH"], HOME=tmp, BUILDX_NO_DEFAULT_ATTESTATIONS="1")
+    config = root / ".docker/config.json"
+    config.parent.mkdir()
+
+    def login(endpoint):
+        token = base64.b64encode(b"fixture:temporary").decode()
+        config.write_text(json.dumps({"auths": {endpoint: {"auth": token}}}))
+
+    def ready(process, stream, marker):
+        # Bound startup even if BuildKit never gets as far as the RUN step.
+        timeout = threading.Timer(90, process.kill)
+        timeout.start()
+        try:
+            for line in stream:
+                if marker in line:
+                    return line.strip()
+                if "ERROR" in line:
+                    print(line.rstrip())
+            raise RuntimeError("registry did not start")
+        finally:
+            timeout.cancel()
+
+    def run(*args, fail=False):
+        result = subprocess.run([wick, "buildx", *args], cwd=root, env=env,
+                                capture_output=True, text=True, timeout=120)
+        if (result.returncode == 0) == fail:
+            raise RuntimeError((args, result.stdout, result.stderr))
+        return result.stdout
+
+    context = root / "server"
+    context.mkdir()
+    for system, target in (("linux", context), ("darwin", root)):
+        subprocess.run(["go", "build", "-mod=readonly", "-o", target / "registry", "."],
+                       cwd=fixture, check=True, timeout=120,
+                       env=dict(os.environ, GOOS=system, GOARCH="arm64", CGO_ENABLED="0"))
+    (context / "Dockerfile").write_text("""FROM scratch AS registry
+COPY registry /registry
+RUN ["/registry"]
+FROM scratch
+COPY --from=registry /store /
+""")
+    image = root / ".gitlab/ci-image"
+    image.mkdir(parents=True)
+    (image / "Dockerfile").write_text("FROM scratch\nCOPY marker /marker\n")
+    (root / "marker").write_text("fixture")
+    (root / ".dockerignore").write_text("*\n!marker\n")
+    guest = "127.0.0.1:5019"
+    repo = guest + "/test/image"
+    (root / "docker-bake.hcl").write_text("""
+target "web" {
+  context = "."
+  dockerfile = ".gitlab/ci-image/Dockerfile"
+}
+target "ci" {
+  inherits = ["web"]
+  name = "ci-${arch}"
+  matrix = { arch = ["arm64", "amd64"] }
+  platforms = ["linux/${arch}"]
+  tags = ["REPO:bake"]
+}
+""".replace("REPO", repo))
+    login(guest)
+    try:
+        run("create", "ci", "--use", "--bootstrap")
+        server = subprocess.Popen([wick, "buildx", "build", "--progress=plain", "--no-cache",
+                                   "--output=type=local,dest=store", "server"],
+                                  cwd=root, env=env, stderr=subprocess.PIPE, text=True)
+        try:
+            ready(server, server.stderr, guest)
+            cache = "type=registry,ref=" + repo + ":cache"
+            run("build", "--platform", "linux/arm64", "-f", ".gitlab/ci-image/Dockerfile",
+                "--cache-to", cache + ",mode=max", ".")
+            for arch in ("arm64", "amd64"):
+                run("build", "--platform", "linux/" + arch, "-f", ".gitlab/ci-image/Dockerfile",
+                    "--cache-from", cache, "-t", repo + ":" + arch, "--push", ".")
+            run("build", "--platform", "linux/amd64,linux/arm64", "-f",
+                ".gitlab/ci-image/Dockerfile", ".")
+            run("bake", "--builder", "ci", "--set", "web.platform=linux/arm64", "web")
+            run("bake", "-f", "docker-bake.hcl", "ci-amd64")
+            run("bake", "-f", "docker-bake.hcl", "--set", "ci-arm64.output=type=registry", "ci-arm64")
+            _, errors = server.communicate(timeout=30)
+            assert server.returncode == 0, errors
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait()
+    finally:
+        subprocess.run([wick, "engine", "stop"], env=env, check=True, timeout=45)
+
+    host = subprocess.Popen([root / "registry", root / "store"], stdout=subprocess.PIPE, text=True)
+    try:
+        endpoint = ready(host, host.stdout, "127.0.0.1:")
+        assert endpoint.startswith("127.0.0.1:")
+        repo = endpoint + "/test/image"
+        run("imagetools", "inspect", repo + ":arm64", fail=True)
+        login(endpoint)
+        run("imagetools", "create", "-t", repo + ":copy", repo + ":arm64")
+        run("imagetools", "create", "-t", repo + ":latest", "-t", repo + ":ci",
+            "--annotation", "index:io.example.short_sha=123abc", repo + ":amd64", repo + ":arm64")
+
+        def inspect(tag):
+            return json.loads(run("imagetools", "inspect", "--raw", repo + ":" + tag))
+
+        index = inspect("latest")
+        assert index == inspect("ci")
+        assert inspect("bake") == inspect("arm64")
+        for entry in index["manifests"]:
+            source = root / "store" / entry["platform"]["architecture"]
+            assert entry["digest"] == "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+        assert index["annotations"]["io.example.short_sha"] == "123abc"
+        assert {m["platform"]["architecture"] for m in index["manifests"]} == {"amd64", "arm64"}
+        assert inspect("copy")["manifests"][0]["platform"]["architecture"] == "arm64"
+        assert "linux/arm64" in run("imagetools", "inspect", repo + ":latest")
+    finally:
+        host.terminate()
+        host.wait()

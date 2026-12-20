@@ -43,7 +43,7 @@ const Page = struct {
         var item: Row = .{ .name = "wick", .summary = "Run Linux containers on Apple Silicon.", .syntax = "COMMAND [OPTIONS]" };
         for (path, 0..) |part, i| {
             item = lookup(rows orelse return error.UnknownCommand, part) orelse return error.UnknownCommand;
-            rows = if (i == 0) children(part) else null;
+            rows = if (i == 0) children(part) else if (i == 1 and eq(u8, path[0], "buildx") and eq(u8, part, "imagetools")) &catalog.imagetools else null;
         }
         try self.out.print("{s}\n\n{s}Usage:{s}\n  {s}wick", .{ item.summary, self.bold, self.reset, self.purple });
         for (path) |part| try self.out.print(" {s}", .{part});
@@ -68,6 +68,19 @@ const Page = struct {
     fn options(self: Page, path: Args, item: Row) !void {
         try self.heading("Options");
         try self.option("-h, --help", "Show help for this command");
+        if (path.len == 3 and eq(u8, path[1], "imagetools")) {
+            if (eq(u8, item.name, "inspect")) {
+                try self.option("    --raw", "Print the original registry JSON");
+                try self.option("    --format TEMPLATE", "Format the result with a Go template");
+            } else {
+                try self.option("-t, --tag IMAGE", "Publish under this name (repeatable)");
+                try self.option("    --annotation KEY=VALUE", "Set metadata such as index:io.example.revision=abc");
+                try self.option("    --dry-run", "Print the index without publishing");
+                try self.option("    --append", "Append to an existing index");
+                try self.option("-p, --platform PLATFORM", "Include only selected platforms");
+                try self.option("-f, --file FILE", "Read a source descriptor from a file");
+            }
+        }
         if (path.len == 2 and eq(u8, path[0], "buildx") and eq(u8, item.name, "create")) {
             try self.option("    --name NAME", "Name this builder (or supply NAME directly)");
             try self.option("    --driver DRIVER", "remote and docker-container share Wick’s VM and cache");
@@ -145,7 +158,8 @@ pub fn parseColor(args: *Args) !Color {
 pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {
     const explicit = args.len != 0 and eq(u8, args[0], "help");
     const path = if (explicit) args[1..] else if (args.len == 0 or (args.len == 1 and children(args[0]) != null)) args else blk: {
-        if (args.len > 3 or !flag(args[args.len - 1])) return null;
+        if (args.len > 4 or !flag(args[args.len - 1])) return null;
+        if (args.len == 4 and !(eq(u8, args[0], "buildx") and eq(u8, args[1], "imagetools"))) return null;
         if (args.len == 3 and children(args[0]) == null) return null;
         break :blk args[0 .. args.len - 1];
     };
