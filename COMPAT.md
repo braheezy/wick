@@ -4,10 +4,7 @@ docker exec aops-php-web-green-1 mysql -h db -u boppity -p
 docker exec aops-php-redis-1 redis-cli PING|KEYS|GET
 
 Docker buildx
-docker buildx create ci --use --driver docker-container
-docker buildx inspect --bootstrap
-docker buildx build .
-docker buildx build .gitlab/ci-image
+docker buildx create --name ci --use --driver docker-container (isolated worker via Docker plugin)
 docker buildx build --platform linux/amd64 -f Dockerfile.playwright -t <image>:<tag> --push .
 docker buildx build --platform linux/arm64 -f .gitlab/ci-image/Dockerfile
 docker buildx build --platform linux/amd64,linux/arm64 -f .gitlab/ci-image/Dockerfile
@@ -17,7 +14,6 @@ docker buildx imagetools create --annotation "index:io.aops.short_sha=<ref>" ...
 docker buildx imagetools inspect <image>
 
 Docker bake
-docker buildx bake web
 docker buildx bake --builder "$(docker context show)" --set web.platform=linux/<arch> web
 docker buildx bake -f docker-bake.hcl ci-<arch>
 docker buildx bake -f docker-bake.hcl --set "web-<arch>.output=type=registry" ci-<arch>

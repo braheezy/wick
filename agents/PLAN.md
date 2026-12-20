@@ -49,8 +49,10 @@ alone does not establish engine support.
    expressions and diagnostics from target inheritance, matrices and output
    policy. Compare resolved targets with Buildx before switching execution. Test local ARM64 image loading, then a disposable registry
    with authentication, cache import/export, secret mounts, push and manifest
-   annotations. Verify explicit builder selection and docker-container driver
-   support separately. Matrix expansion alone does not execute amd64 RUN
+   annotations. Verify managed builder selection with
+   `python3 wick/harness/builder_profiles_test.py zig-out/bin/wick`.
+   The docker-container spelling maps to a shared remote worker.
+   Separate per-builder workers and direct Docker plugin creation remain open. Matrix expansion alone does not execute amd64 RUN
    instructions. Require an appropriate worker before claiming that support.
 
 ## Registry credentials

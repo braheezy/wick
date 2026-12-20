@@ -68,6 +68,12 @@ const Page = struct {
     fn options(self: Page, path: Args, item: Row) !void {
         try self.heading("Options");
         try self.option("-h, --help", "Show help for this command");
+        if (path.len == 2 and eq(u8, path[0], "buildx") and eq(u8, item.name, "create")) {
+            try self.option("    --name NAME", "Name this builder (or supply NAME directly)");
+            try self.option("    --driver DRIVER", "remote and docker-container share Wick’s VM and cache");
+            try self.option("    --use", "Select this builder for future builds");
+            try self.option("    --bootstrap", "Start BuildKit and check the worker");
+        }
         if (path.len == 2 and eq(u8, path[0], "compose") and eq(u8, item.name, "up")) {
             try self.option("-d, --detach", "Run in the background");
             try self.option("    --wait", "Wait for running or healthy services (implies -d)");

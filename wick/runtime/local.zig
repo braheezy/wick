@@ -129,7 +129,7 @@ const State = struct {
         return error.EngineNotReady;
     }
 
-    fn builder(s: State) !void {
+    fn builder(s: State, home: Str) !void {
         const socket = try s.path("buildkit.sock");
         const disk = try s.path("cache.ext4");
         const image = try s.tool("share/wick/builder.Image");
@@ -151,6 +151,9 @@ const State = struct {
         try privateDir(config);
         if (c.access((try s.path("buildx/instances/wick-native")).ptr, c.F_OK) != 0) {
             try checked(s.io, &.{ "/usr/bin/env", try fmt(s.a, "DOCKER_HOST={s}", .{s.host}), try fmt(s.a, "BUILDX_CONFIG={s}", .{config}), "docker-buildx", "create", "--name", "wick-native", "--driver", "remote", "--driver-opt", "default-load=true", try fmt(s.a, "unix://{s}", .{socket}) });
+        }
+        if (!try @import("../builder/profiles.zig").selected(s.io, s.a, home, s.host)) {
+            try checked(s.io, &.{ "/usr/bin/env", try fmt(s.a, "DOCKER_HOST={s}", .{s.host}), try fmt(s.a, "BUILDX_CONFIG={s}", .{config}), "docker-buildx", "use", "wick-native" });
         }
     }
 
@@ -229,7 +232,7 @@ pub fn command(a: Allocator, env: std.process.Environ, cmd: Command, args: []con
         return host;
     }
     try s.engine();
-    if (cmd == .builder) try s.builder();
+    if (cmd == .builder) try s.builder(home);
     return host;
 }
 

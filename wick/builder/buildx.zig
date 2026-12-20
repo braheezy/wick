@@ -3,6 +3,7 @@
 // Only the exported Docker image is transferred through the Engine API.
 const std = @import("std");
 const Str = []const u8;
+const profiles = @import("profiles.zig");
 const Buildx = @This();
 
 host: Str,
@@ -21,29 +22,40 @@ pub fn build(self: Buildx, args: []const [:0]const u8) !void {
 
 pub fn run(
     self: Buildx,
-    command: enum { build, bake },
-    args: []const Str,
+    command: profiles.Command,
+    original: []const Str,
     input: ?Str,
 ) !void {
-    const builder = self.builder orelse
-        self.environ.getPosix("BUILDX_BUILDER") orelse "wick-native";
-    if (builder.len == 0 or builder[0] == '-') return error.InvalidBuilder;
+    var args = original;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const managed = self.environ.getPosix("DOCKER_HOST") == null and self.environ.getPosix("BUILDX_BUILDER") == null and self.builder == null;
+    const home = self.environ.getPosix("HOME") orelse return error.MissingHome;
+    const explicit = self.builder orelse self.environ.getPosix("BUILDX_BUILDER");
+    const builder = explicit orelse profiles.native;
+    if (builder.len == 0 or builder[0] == '-') return error.InvalidBuilder;
+    const local_host = try std.fmt.allocPrint(a, "unix://{s}/.wick/docker.sock", .{home});
+    const managed = std.mem.eql(u8, self.host, local_host) and
+        (explicit == null or std.mem.eql(u8, builder, profiles.native) or try profiles.exists(a, home, builder));
+    const control = command != .build and command != .bake;
+    if (control and !managed) return error.ExpectedManagedBuilder;
     const c = @import("c");
     var lease: i32 = -1;
     defer if (lease >= 0) {
         _ = c.close(lease);
     };
     const prefix: []const Str = if (managed) blk: {
-        const home = self.environ.getPosix("HOME") orelse return error.MissingHome;
         const lock = try std.fmt.allocPrintSentinel(a, "{s}/.wick/build.lock", .{home}, 0);
         lease = c.open(lock.ptr, c.O_CREAT | c.O_RDWR | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c_uint, 0o600));
-        if (lease < 0 or c.flock(lease, c.LOCK_SH | c.LOCK_NB) != 0) return error.BuilderLease;
+        const mutation = command == .create or command == .use or command == .rm;
+        const mode: c_int = if (mutation) c.LOCK_EX else c.LOCK_SH;
+        if (lease < 0 or c.flock(lease, mode | c.LOCK_NB) != 0) return error.BuilderLease;
+        if (command == .create) args = try (try profiles.Create.parse(original)).arguments(a, home);
         _ = try @import("../runtime/local.zig").manage(a, self.environ, .builder);
-        break :blk &.{ "/usr/bin/env", try std.fmt.allocPrint(a, "DOCKER_HOST={s}", .{self.host}), try std.fmt.allocPrint(a, "BUILDX_CONFIG={s}/.wick/buildx", .{home}), "docker-buildx", @tagName(command), "--builder", builder };
+        const env_host = try std.fmt.allocPrint(a, "DOCKER_HOST={s}", .{self.host});
+        const config = try std.fmt.allocPrint(a, "BUILDX_CONFIG={s}/.wick/buildx", .{home});
+        if (self.builder != null) break :blk &.{ "/usr/bin/env", env_host, config, "docker-buildx", @tagName(command), "--builder", builder };
+        break :blk &.{ "/usr/bin/env", env_host, config, "docker-buildx", @tagName(command) };
     } else &.{
         "docker", "--host", self.host, "buildx", @tagName(command), "--builder", builder,
     };
@@ -72,18 +84,22 @@ pub fn run(
 // Buildx owns Bake evaluation, including inheritance, HCL expressions and
 // secret providers. Forward argv intact and never inject --load here.
 pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]const u8) !void {
-    const op = std.meta.stringToEnum(enum { build, bake, version, imagetools }, args[0]) orelse return error.UnsupportedBuildxCommand;
     const docker = @import("../runtime/docker.zig");
-    switch (op) {
-        .version, .imagetools => return docker.external(a, env, "docker-buildx", args),
-        .build, .bake => {},
-    }
+    if (std.mem.eql(u8, args[0], "version") or std.mem.eql(u8, args[0], "imagetools"))
+        return docker.external(a, env, "docker-buildx", args);
+    const command = std.meta.stringToEnum(profiles.Command, args[0]) orelse return error.UnsupportedBuildxCommand;
     const options = try a.alloc(Str, args.len - 1);
     for (args[1..], options) |arg, *slot| slot.* = arg;
-    if (op == .bake and printOnly(options)) return docker.external(a, env, "docker-buildx", args);
+    if (command == .bake and printOnly(options)) return docker.external(a, env, "docker-buildx", args);
+    try profiles.validate(command, options);
     const host = env.getPosix("DOCKER_HOST") orelse try @import("../runtime/local.zig").manage(a, env, .start);
     const builder = Buildx{ .host = host, .environ = env };
-    try builder.run(if (op == .build) .build else .bake, options, null);
+    // The original wick-native instance has default-load=true. A bare
+    // context has no tag for the engine to import. Keep it in BuildKit.
+    if (command == .build and options.len == 1 and !std.mem.startsWith(u8, options[0], "-") and
+        env.getPosix("DOCKER_HOST") == null and env.getPosix("BUILDX_BUILDER") == null)
+        return builder.run(.build, &.{ "--output=type=cacheonly", options[0] }, null);
+    try builder.run(command, options, null);
 }
 
 fn printOnly(args: []const Str) bool {

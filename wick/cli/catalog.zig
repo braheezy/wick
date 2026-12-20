@@ -60,6 +60,11 @@ pub const compose = [_]Row{
 };
 pub const buildx = [_]Row{
     .{ .name = "Commands", .summary = "" },
+    .{ .name = "create", .summary = "Name a builder on Wick’s shared BuildKit VM", .syntax = "[--name] NAME [--driver remote|docker-container] [--use] [--bootstrap]" },
+    .{ .name = "inspect", .summary = "Inspect a builder and its worker", .syntax = "[NAME] [--bootstrap]" },
+    .{ .name = "ls", .summary = "List builders in Wick’s private Buildx store" },
+    .{ .name = "use", .summary = "Select a builder for subsequent builds", .syntax = "NAME" },
+    .{ .name = "rm", .summary = "Remove a builder name and retain the shared cache", .syntax = "NAME" },
     .{ .name = "build", .summary = "Build with explicit output options", .syntax = "[OPTIONS] PATH" },
     .{ .name = "bake", .summary = "Build targets from HCL, JSON or Compose", .syntax = "[-f FILE] [--set KEY=VALUE] [--print] [TARGET...]" },
     .{ .name = "version", .summary = "Show the Buildx version" },

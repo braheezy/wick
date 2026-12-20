@@ -8,6 +8,25 @@ BuildKit owns snapshots and build cache. Wick owns the images loaded into
 the [service pool](IMAGES.md#live-acceptance). Application VMs use their
 existing kernel and resource limits.
 
+## Managed profiles
+
+Run `wick buildx create ci --use --driver docker-container` or
+`wick buildx create --name ci --use`. Wick treats positional ci as a name.
+Both create a Buildx v0.39.1 remote instance in `~/.wick/buildx` on the
+shared private BuildKit socket. No privileged container is launched.
+Profiles share a worker and cache. Use `wick buildx inspect --bootstrap`
+to check the worker, `wick buildx ls` to list profiles and
+`wick buildx use wick-native` to return to the original default.
+Removing the selected profile with `wick buildx rm ci` also restores
+wick-native on the next managed command.
+
+Named profiles keep builds in cache unless given an output. Use
+`wick buildx build --load -t demo:dev .` to import a tagged ARM64 image.
+The original wick-native profile still loads tagged builds by default.
+A bare context builds into cache. Explicit loading of untagged images
+remains unsupported. Verify with
+`python3 wick/harness/builder_profiles_test.py zig-out/bin/wick`.
+
 ## One-time setup
 
 Use the repository Zig toolchain, Homebrew libslirp (tested with 4.9.8),
