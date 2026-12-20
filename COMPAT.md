@@ -20,14 +20,10 @@ docker compose build
 docker compose build node node_worker
 docker compose pull traefik
 docker compose up -d --remove-orphans
-docker compose exec web-blue bash
-docker compose exec -T web-<color> bash
-docker compose exec -T web-<color> curl -s http://localhost/health
-docker compose exec -T db bash -c
-docker compose exec searchd /entrypoint.sh
+docker compose exec web-blue bash (interactive TTY)
+docker compose exec -T web-<color> curl -s http://localhost/health (service bind on port 80 denied, verified on 8080)
 docker compose --profile search up -d searchd
 docker compose --profile server -f docker-compose.yml -f <override> up -d [--force-recreate]
-docker-compose ... (legacy fallback)
 
 Compose file syntax
 <<: *common-volumes

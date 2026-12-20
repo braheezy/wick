@@ -519,8 +519,8 @@ ExecInspect, ContainerAttach and ContainerWait.
   concurrently. Use `--index N`, `--tail N`, `-t` for timestamps or
   `--no-log-prefix`. The pool permits 32 simultaneous live log subscriptions.
   Interrupting the reader leaves the services running.
-- `exec` selects replica 1 unless given `--index N`. The existing guest
-  exec path limits output to 4 KiB. Disconnecting the client does not
+- `exec` selects replica 1 unless given `--index N`. The guest streams
+  non-TTY exec output. Disconnecting the client does not
   signal the guest exec process.
 - `run --rm` creates one temporary container on the service network with
   its own generated DNS alias. It inherits the service environment, mounts,
@@ -531,7 +531,10 @@ ExecInspect, ContainerAttach and ContainerWait.
   the temporary container ID.
 - Both command paths use non-TTY output with separate stdout and stderr
   and propagate guest exit status. They accept `-T`, `-w DIR` and repeated
-  `-e KEY=VALUE`. Interactive stdin and terminal allocation remain open.
+  `-e KEY=VALUE`. Exec accepts piped stdin. Terminal allocation remains open.
+  Run `python3 wick/harness/compose_exec_test.py zig-out/bin/wick` for
+  Bash stdin, quoted arguments, executable scripts and curl on port 8080.
+  The default Alpine fixture cannot bind port 80.
 
 The disposable three-slot stack test verifies exit 17 on both command paths,
 interrupted follow and foreground removal, stable service IDs, dependency
