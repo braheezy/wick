@@ -11,6 +11,7 @@ pub fn flag(arg: Str) bool {
 }
 
 fn children(name: Str) ?[]const Row {
+    if (eq(u8, name, "network")) return &catalog.network;
     if (eq(u8, name, "engine")) return &catalog.engine;
     if (eq(u8, name, "compose")) return &catalog.compose;
     if (eq(u8, name, "buildx")) return &catalog.buildx;
@@ -143,9 +144,16 @@ pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: A
         break :blk args[0 .. args.len - 1];
     };
     const client = @import("../runtime/docker.zig");
-    if (path.len > 0 and explicit and (client.supports(path[0]) or client.offline(path[0])) and !eq(u8, path[0], "run")) return null;
-    if (path.len > 0 and lookup(&root, path[0]) == null and !explicit) return null;
-    if (path.len == 1 and @import("../runtime/docker.zig").supports(path[0]) and !eq(u8, path[0], "run") and !explicit) return null;
+    if (path.len > 0) {
+        const command = path[0];
+        const group = children(command);
+        if (lookup(&root, command) == null and !explicit) return null;
+        if (client.supports(command) and !eq(u8, command, "run")) {
+            const rows = group orelse return null;
+            if (path.len > 1 and lookup(rows, path[1]) == null) return null;
+        }
+        if (explicit and client.offline(command)) return null;
+    }
     var output: std.Io.Writer.Allocating = .init(a);
     const color = mode == .always or mode == .auto and isatty(1) == 1 and env.getPosix("NO_COLOR") == null and !eq(u8, env.getPosix("TERM") orelse "", "dumb");
     const page = Page{ .out = &output.writer, .bold = if (color) "\x1b[1m" else "", .purple = if (color) "\x1b[38;5;141m" else "", .reset = if (color) "\x1b[0m" else "" };

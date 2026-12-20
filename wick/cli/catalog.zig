@@ -15,11 +15,19 @@ pub const root = [_]Row{
     .{ .name = "logout", .summary = "Remove registry credentials" },
     .{ .name = "buildx", .summary = "Build images and evaluate Bake files", .syntax = "COMMAND" },
     .{ .name = "Local environment", .summary = "" },
+    .{ .name = "network", .summary = "Manage the shared IPv4 bridge", .syntax = "COMMAND" },
     .{ .name = "engine", .summary = "Manage the local virtual machine", .syntax = "COMMAND" },
     .{ .name = "docker", .summary = "Connect Docker tools to Wick", .syntax = "setup" },
     .{ .name = "context", .summary = "Manage Docker contexts" },
     .{ .name = "info", .summary = "Show engine information" },
     .{ .name = "version", .summary = "Show client and engine versions" },
+};
+pub const network = [_]Row{
+    .{ .name = "Commands", .summary = "" },
+    .{ .name = "create", .summary = "Reserve the VM's shared bridge", .syntax = "[--label KEY=VALUE] NAME" },
+    .{ .name = "inspect", .summary = "Show the bridge and running members", .syntax = "[--format TEMPLATE] NETWORK" },
+    .{ .name = "ls", .summary = "List reserved networks", .syntax = "[--filter FILTER] [--format TEMPLATE]" },
+    .{ .name = "rm", .summary = "Remove an unused network", .syntax = "NETWORK" },
 };
 pub const engine = [_]Row{
     .{ .name = "Commands", .summary = "" },

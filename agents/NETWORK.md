@@ -5,13 +5,21 @@
 Run the [pair probe](DETACHED.md#two-detached-services) with the pinned
 kernel. The built-in `wick` network accepts named detached services with
 one DNS label each (1–63 ASCII letters, digits or interior hyphens,
-excluding localhost). Pair mode has no default route, external DNS, network
-creation endpoint or aliases. Private communication works without libslirp.
+excluding localhost). Pair mode has no default route or external DNS. Private communication works without libslirp.
 
 [Compose](COMPOSE.md#named-default-networks-and-extra-hosts) reserves this
 single bridge by effective network name. Sharing a name shares service DNS.
-The engine rejects competing names and mixing raw private containers with
-Compose projects. The bridge gateway belongs to the Linux guest.
+To mix standalone containers and projects, reserve the bridge first with
+`wick network create team-dev`. Join standalone containers with
+`--network team-dev`. The gateway belongs to the Linux guest.
+The user-created reservation, ID and labels survive engine restarts in
+the local store. The bridge supports one name per VM and one DNS label per
+endpoint. Remove all members, including stopped containers, before running
+`wick network rm team-dev`. The guest creates the data path on first use.
+
+Run `python3 wick/harness/network_test.py zig-out/bin/wick` with Docker
+Compose on PATH. It uses a disposable home and BusyBox to check formatted
+inspection, restart, cross-project HTTP and DNS, and teardown.
 
 PID 1 creates `wick0` at 10.74.0.1/22 on first use. A close-on-exec socket
 carries the name from the trusted launcher and the link setup result back.

@@ -25,16 +25,24 @@ pub fn name(self: *const Bridge) Str {
     return self.network[0..self.length];
 }
 
-fn matches(self: *const Bridge, key: Str) bool {
+pub fn shared(self: *const Bridge) bool {
+    return self.length != 0 and self.project_len == 0;
+}
+
+pub fn matches(self: *const Bridge, key: Str) bool {
     if (self.length == 0) return false;
-    return eql(u8, self.name(), key) or eql(u8, &self.id, key);
+    return eql(u8, self.name(), key) or (key.len >= 12 and std.mem.startsWith(u8, &self.id, key));
 }
 
 const Create = struct {
     Name: Str,
     Driver: Str = "",
     Scope: Str = "",
-    IPAM: ?std.json.Value = null,
+    IPAM: ?struct {
+        Driver: Str = "default",
+        Options: ?std.json.Value = null,
+        Config: ?[]const std.json.Value = null,
+    } = null,
     Internal: bool = false,
     Attachable: bool = false,
     Ingress: bool = false,
@@ -43,7 +51,7 @@ const Create = struct {
     Options: ?std.json.Value = null,
     EnableIPv6: ?bool = null,
     EnableIPv4: ?bool = null,
-    Labels: std.json.Value,
+    Labels: std.json.Value = .null,
 };
 
 fn label(map: std.json.ObjectMap, key: Str) !Str {
@@ -52,31 +60,45 @@ fn label(map: std.json.ObjectMap, key: Str) !Str {
     return value.string;
 }
 
+fn emptyOptions(value: ?std.json.Value) bool {
+    const options = value orelse return true;
+    return options == .object and options.object.count() == 0;
+}
+
 fn configure(request: Create, nonce: [32]u8) !Bridge {
     if ((request.Driver.len != 0 and !eql(u8, request.Driver, "bridge")) or
         (request.Scope.len != 0 and !eql(u8, request.Scope, "local")) or
-        request.IPAM != null or request.Internal or request.Attachable or request.Ingress or
-        request.ConfigOnly or request.ConfigFrom != null or request.Options != null or
+        request.Internal or request.Attachable or request.Ingress or
+        request.ConfigOnly or request.ConfigFrom != null or !emptyOptions(request.Options) or
         (request.EnableIPv6 orelse false) or !(request.EnableIPv4 orelse true))
         return error.UnsupportedNetwork;
+    if (request.IPAM) |ipam| {
+        if (!eql(u8, ipam.Driver, "default") or !emptyOptions(ipam.Options)) return error.UnsupportedNetwork;
+        if (ipam.Config) |config| if (config.len != 0) return error.UnsupportedNetwork;
+    }
     try wire.validateNetwork(request.Name);
     for ([_]Str{ "none", "host", "default", "bridge", "wick", "wick-local", "create" }) |reserved| {
         if (eql(u8, reserved, request.Name)) return error.InvalidNetworkName;
     }
-    if (request.Labels != .object) return error.InvalidNetworkLabel;
-    const map = request.Labels.object;
+    const map: std.json.ObjectMap = switch (request.Labels) {
+        .null => .empty,
+        .object => |obj| obj,
+        else => return error.InvalidNetworkLabel,
+    };
     if (map.count() > 128) return error.TooManyLabels;
     for (map.keys(), map.values()) |key, value| {
         if (key.len == 0 or std.mem.findAny(u8, key, "=\x00\r\n") != null or
             value != .string or std.mem.findScalar(u8, value.string, 0) != null)
             return error.InvalidNetworkLabel;
     }
-    const project = try label(map, prefix ++ "project");
-    if (project.len > 63 or !eql(u8, try label(map, prefix ++ "network"), "default"))
+    const project = if (map.contains(prefix ++ "project")) try label(map, prefix ++ "project") else "";
+    if (project.len == 0) {
+        try labels.validate(map);
+    } else if (project.len > 63 or !eql(u8, try label(map, prefix ++ "network"), "default"))
         return error.UnsupportedNetwork;
     var result = Bridge{ .id = std.fmt.bytesToHex(nonce, .lower) };
     var out = std.Io.Writer.fixed(&result.metadata);
-    try std.json.Stringify.value(request.Labels, .{}, &out);
+    try std.json.Stringify.value(std.json.Value{ .object = map }, .{}, &out);
     result.metadata_len = out.buffered().len;
     result.length = request.Name.len;
     @memcpy(result.network[0..result.length], request.Name);
@@ -91,7 +113,7 @@ pub fn service(self: *const Bridge, input: ?std.json.Value, config: ?std.json.Va
     const value = input orelse return error.MissingNetworkLabel;
     if (value != .object) return error.InvalidNetworkLabel;
     const project = try label(value.object, prefix ++ "project");
-    if (!eql(u8, project, self.project[0..self.project_len])) return error.ForeignNetwork;
+    if (!self.shared() and !eql(u8, project, self.project[0..self.project_len])) return error.ForeignNetwork;
     const alias = try label(value.object, prefix ++ "service");
     const settings = config orelse return error.MissingEndpoint;
     if (settings != .object or settings.object.count() != 1) return error.InvalidEndpoint;
@@ -116,6 +138,55 @@ pub fn service(self: *const Bridge, input: ?std.json.Value, config: ?std.json.Va
     return alias;
 }
 
+// Docker CLI 29.10.2 sends an empty EndpointsConfig for --network NAME.
+pub fn endpointAlias(self: *const Bridge, direct: bool, input: ?std.json.Value, config: ?std.json.Value, container: Str) !Str {
+    if (!direct) return self.service(input, config, container);
+    if (!self.shared() or !standalone(config)) return error.UnsupportedEndpoint;
+    return container;
+}
+
+fn standalone(config: ?std.json.Value) bool {
+    const value = config orelse return true;
+    if (value != .object or value.object.count() != 1) return false;
+    const endpoints = value.object.get("EndpointsConfig") orelse return false;
+    return endpoints == .object and endpoints.object.count() == 0;
+}
+
+// Only user-created bridges survive engine shutdown. Revalidate the original
+// bounded request on restore, before the first container can reserve a slot.
+const Store = @import("../images/image.zig").Store;
+const filename = "network-v1";
+const request_max = 16384;
+
+fn save(self: *const Bridge, store: Store, body: Str) !void {
+    var file = try store.dir.createFileAtomic(store.io, filename, .{
+        .replace = false,
+        .permissions = .fromMode(0o600),
+    });
+    defer file.deinit(store.io);
+    try file.file.writeStreamingAll(store.io, &self.id);
+    try file.file.writeStreamingAll(store.io, body);
+    try file.link(store.io);
+}
+
+pub fn restore(store: Store) !Bridge {
+    const file = store.dir.openFile(store.io, filename, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.FileNotFound) return .{};
+        return err;
+    };
+    defer file.close(store.io);
+    var bytes: [64 + request_max + 1]u8 = undefined;
+    const size = try file.readPositionalAll(store.io, &bytes, 0);
+    if (size <= 64 or size == bytes.len) return error.InvalidNetwork;
+    var nonce: [32]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&nonce, bytes[0..64]);
+    const parsed = try std.json.parseFromSlice(Create, store.allocator, bytes[64..size], .{});
+    defer parsed.deinit();
+    const bridge = try configure(parsed.value, nonce);
+    if (!bridge.shared()) return error.InvalidNetwork;
+    return bridge;
+}
+
 fn busy(pool: *const Pool) bool {
     if (pool.preparing() != null) return true;
     for (pool.all()) |slot| {
@@ -130,22 +201,27 @@ pub fn handle(self: *Bridge, server: *Server, request: Server.Request, fd: i32, 
     if (get and eql(u8, path, "/networks")) {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
-        const query = try labels.Query.parse(arena.allocator(), request.path);
+        const query = try labels.Query.parseFor(arena.allocator(), request.path, .networks);
         if (query.all) return error.UnsupportedListFilter;
         const stored = labels.Stored{ .json = self.metadata[0..self.metadata_len] };
-        if (self.length == 0 or !try query.matches(stored, .{}))
+        if (self.length == 0 or !query.extra.matchesNetwork(self.name(), &self.id) or !try query.matches(stored, .{}))
             return Server.respond(fd, "200 OK", "[]");
         return self.describe(pool, fd, true);
     }
     if (eql(u8, path, "/networks/create") and eql(u8, request.method, "POST")) {
         if (self.length != 0 or busy(pool))
             return Server.respond(fd, "409 Conflict", "{\"message\":\"Wick bridge already reserved\"}");
-        const parsed = try std.json.parseFromSlice(Create, std.heap.smp_allocator, request.body, .{});
+        if (request.body.len > request_max) return error.InvalidNetwork;
+        const parsed = std.json.parseFromSlice(Create, std.heap.smp_allocator, request.body, .{}) catch
+            return Server.respond(fd, "400 Bad Request", "{\"message\":\"invalid network request\"}");
         defer parsed.deinit();
         var nonce: [32]u8 = undefined;
         const store = server.image_store orelse return error.MissingStore;
         try store.io.randomSecure(&nonce);
-        self.* = try configure(parsed.value, nonce);
+        const candidate = configure(parsed.value, nonce) catch
+            return Server.respond(fd, "400 Bad Request", "{\"message\":\"unsupported network configuration\"}");
+        if (candidate.shared()) try candidate.save(store, request.body);
+        self.* = candidate;
         var buffer: [128]u8 = undefined;
         return Server.respond(fd, "201 Created", try std.fmt.bufPrint(&buffer, "{{\"Id\":\"{s}\",\"Warning\":\"\"}}", .{&self.id}));
     }
@@ -155,6 +231,10 @@ pub fn handle(self: *Bridge, server: *Server, request: Server.Request, fd: i32, 
     if (!eql(u8, request.method, "DELETE") or request.path.len != path.len)
         return error.UnsupportedNetwork;
     if (busy(pool)) return Server.respond(fd, "409 Conflict", "{\"message\":\"network in use\"}");
+    if (self.shared()) {
+        const store = server.image_store orelse return error.MissingStore;
+        try store.dir.deleteFile(store.io, filename);
+    }
     self.* = .{};
     return Server.respond(fd, "204 No Content", "");
 }
@@ -253,4 +333,46 @@ test "endpoints must match the project, service and single managed network" {
         \\{"EndpointsConfig":{"dev":{"Aliases":["trial-api-1","api"],"IPAddress":"10.74.0.2"}}}
     , .{});
     try t.expectError(error.UnsupportedEndpoint, bridge.service(tags, custom, "trial-api-1"));
+}
+
+test "shared bridge round trips through a bounded store and rejects invalid records" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    const body =
+        \\{"Name":"team","IPAM":{"Driver":"default","Options":{},"Config":[]},"Options":{}}
+    ;
+    const parsed = try std.json.parseFromSlice(Create, t.allocator, body, .{});
+    defer parsed.deinit();
+    const bridge = try configure(parsed.value, @splat(7));
+    try t.expect(bridge.shared());
+    try t.expect(!bridge.matches("team-dev"));
+    try t.expectEqualStrings("app", try bridge.endpointAlias(true, null, null, "app"));
+    try bridge.save(store, body);
+    const restored = try restore(store);
+    try t.expectEqualStrings("team", restored.name());
+    try t.expectEqualStrings(&bridge.id, &restored.id);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = filename, .data = "short" });
+    try t.expectError(error.InvalidNetwork, restore(store));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = filename, .data = &@as([request_max + 65]u8, @splat(0)) });
+    try t.expectError(error.InvalidNetwork, restore(store));
+    var invalid = parsed.value;
+    invalid.IPAM.?.Driver = "custom";
+    try t.expectError(error.UnsupportedNetwork, configure(invalid, @splat(0)));
+}
+
+test "network list filters combine labels, IDs and names without accepting container fields" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const query = try labels.Query.parseFor(arena.allocator(),
+        \\?filters={"name":["^team$"],"id":{"abc":true},"label":["env=test"]}
+    , .networks);
+    try t.expect(query.extra.matchesNetwork("team", "abcdef"));
+    try t.expect(!query.extra.matchesNetwork("team-dev", "abcdef"));
+    try t.expect(!query.extra.matchesNetwork("team", "123abc"));
+    try t.expectError(error.UnknownField, labels.Query.parseFor(arena.allocator(),
+        \\?filters={"status":["running"]}
+    , .networks));
 }

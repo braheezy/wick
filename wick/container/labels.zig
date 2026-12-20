@@ -77,10 +77,10 @@ pub const Query = struct {
     }
 
     pub fn parse(arena: std.mem.Allocator, path: Str) !Query {
-        return parseFor(arena, path, false);
+        return parseFor(arena, path, .volumes);
     }
     const Status = enum { created, running, paused, restarting, exited, removing, dead };
-    pub fn parseFor(arena: std.mem.Allocator, path: Str, containers: bool) !Query {
+    pub fn parseFor(arena: std.mem.Allocator, path: Str, resource: enum { containers, networks, volumes }) !Query {
         var result = Query{};
         const at = std.mem.indexOfScalar(u8, path, '?') orelse return result;
         var seen = false;
@@ -100,7 +100,11 @@ pub const Query = struct {
             if (filters != .object or filters.object.count() == 0) return error.UnsupportedListFilter;
             for (filters.object.keys(), filters.object.values()) |key, values| {
                 const kind = std.meta.stringToEnum(List.Kind, key) orelse return error.UnknownField;
-                if (!containers and kind != .label) return error.UnknownField;
+                if (kind != .label) switch (resource) {
+                    .containers => {},
+                    .networks => if (kind != .id and kind != .name) return error.UnknownField,
+                    .volumes => return error.UnknownField,
+                };
                 try result.collect(values, kind);
             }
         }
@@ -329,7 +333,7 @@ test "container filters accept arrays and sets without broadening other list rou
     defer arena.deinit();
     const a = arena.allocator();
     const path = "?filters={\"name\":[\"app\",\"job\"],\"id\":{\"abc\":true},\"status\":[\"exited\"]}";
-    const query = try Query.parseFor(a, path, true);
+    const query = try Query.parseFor(a, path, .containers);
     try t.expect(query.includes("exited", false));
     try t.expect(!query.includes("running", true));
     try t.expectEqual(3, query.extra.len);
@@ -341,5 +345,5 @@ test "container filters accept arrays and sets without broadening other list rou
         "?filters={\"health\":[\"broken\"]}",
         "?filters={\"since\":[\"a\",\"b\"]}",
         "?filters={\"volume\":[\"data\"]}&filters={\"name\":[\"app\"]}",
-    }) |invalid| try t.expectError(error.UnsupportedListFilter, Query.parseFor(a, invalid, true));
+    }) |invalid| try t.expectError(error.UnsupportedListFilter, Query.parseFor(a, invalid, .containers));
 }

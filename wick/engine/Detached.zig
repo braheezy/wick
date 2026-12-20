@@ -61,6 +61,8 @@ created_s: i64 = 0,
 created_ns: i96 = 0,
 started_ns: u64 = 0,
 private: bool = false,
+alias: [63]u8 = undefined,
+alias_len: usize = 0,
 name: [64]u8 = undefined,
 name_len: usize = 0,
 image: [256]u8 = undefined,
@@ -238,7 +240,7 @@ fn listState(self: *const Detached, server: *const Server) []const u8 {
 pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
-    var query = @import("../container/labels.zig").Query.parseFor(arena.allocator(), path, true) catch
+    var query = @import("../container/labels.zig").Query.parseFor(arena.allocator(), path, .containers) catch
         return Server.respond(fd, "400 Bad Request", "{\"message\":\"invalid container list filter\"}");
     const single = [_]*const Server{server};
     const slots: []const *const Server = if (server.pool) |pool| pool.all() else &single;

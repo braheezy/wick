@@ -435,11 +435,12 @@ fn containerAction(self: *const Server, path: []const u8) ?[]const u8 {
 }
 
 // Install shared backends before starting the worker and detach NAT after join.
-pub fn setImageStore(self: *Server, store: @import("images/image.zig").Store) void {
+pub fn setImageStore(self: *Server, store: @import("images/image.zig").Store) !void {
     std.debug.assert(self.index == 0);
     self.catalog.clear();
     self.image_store = store;
     if (self.pool) |pool| {
+        pool.bridge = try @import("network/ComposeNetwork.zig").restore(store);
         for (pool.extra) |*record| record.image_store = store;
     }
 }
@@ -547,6 +548,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
             .owner = d.identity.get(),
             .digest = if (slot.imageBase().digest) |*digest| digest else null,
             .private = d.private,
+            .alias = d.alias[0..d.alias_len],
             .published = slot.bindings.len != 0,
             .bindings = slot.bindings.slice(),
             .vip = slot.vip_port != 0,
@@ -571,6 +573,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .image_users = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
+        .shared_network = if (self.pool.?.bridge.shared()) self.pool.?.bridge.name() else null,
         .extra_hosts = true,
         .container_labels = true,
         .multiple_ports = true,

@@ -149,10 +149,16 @@ fn network(ctx: *Create) !Progress {
     const standard = std.mem.eql(u8, net, "none") or
         (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
     const managed = self.pool != null and self.pool.?.bridge.length != 0;
-    const external = managed and std.mem.eql(u8, net, self.pool.?.bridge.name());
-    if (external and (value.WickCompose != null or !image_run)) return error.InvalidNetworkName;
+    const external = managed and self.pool.?.bridge.matches(net);
+    if (external and !image_run) return error.InvalidNetworkName;
+    if (external and value.WickCompose != null) {
+        const bridge = &self.pool.?.bridge;
+        var buffer: [compose.network_max]u8 = undefined;
+        if (!bridge.shared() or !std.mem.eql(u8, bridge.name(), value.WickCompose.?.networkName(&buffer)))
+            return error.InvalidNetworkName;
+    }
     if (managed and std.mem.eql(u8, net, "wick"))
-        return reject(ctx.fd, "409 Conflict", "{\"message\":\"bridge reserved by Docker Compose\"}");
+        return reject(ctx.fd, "409 Conflict", "{\"message\":\"a named bridge is already reserved\"}");
     const private = external or (self.pool != null and image_run and std.mem.eql(u8, net, "wick"));
     if ((!standard and !ctx.connected and !private) or has_volumes or (value.Tty and !self.primary().streams) or
         (!image_run and args.len != 0 and ctx.fixture == null))
@@ -269,9 +275,15 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     if (value.WickCompose) |owner| {
         if (!private and owner.network.len != 0) return error.InvalidNetworkName;
     }
+    if (ctx.external and self.pool.?.bridge.shared() and container_name.len == 0) {
+        var nonce: [8]u8 = undefined;
+        try self.image_store.?.io.randomSecure(&nonce);
+        const name = try std.fmt.bufPrint(&detached.name, "wick-{x}", .{nonce});
+        detached.name_len = name.len;
+    }
     // A pool has one Linux bridge. Check membership on create even if
     // another client changed the pool since the planner's snapshot.
-    if (private) for (self.pool.?.all()) |sibling| {
+    if (private and !self.pool.?.bridge.shared()) for (self.pool.?.all()) |sibling| {
         if (sibling == self or sibling.state == .empty or !sibling.detached.private) continue;
         if (!compose.compatible(value.WickCompose, sibling.detached.identity.get())) {
             return reject(ctx.fd, "409 Conflict", "{\"message\":\"network in use or alias taken\"}");
@@ -314,12 +326,24 @@ fn endpoints(ctx: *Create) !Progress {
         old.detached.name[0..old.detached.name_len]
     else
         container_name;
-    const alias = if (ctx.external)
-        try self.pool.?.bridge.service(value.Labels, value.NetworkingConfig, canonical)
-    else if (value.WickCompose) |o| o.service else container_name;
+    const alias = if (value.WickCompose) |owner| owner.service else if (ctx.external)
+        try self.pool.?.bridge.endpointAlias(detached.labels.external == .none, value.Labels, value.NetworkingConfig, canonical)
+    else
+        container_name;
     const service_name = if (private) alias else "";
     if (private and !@import("../network/discovery.zig").valid(service_name))
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"wick requires a DNS label as container name\"}");
+    if (ctx.external and self.pool.?.bridge.shared()) {
+        for (self.pool.?.all()) |sibling| {
+            if (sibling == predecessor or sibling == self or sibling.state == .empty) continue;
+            const other = &sibling.detached;
+            if (!other.private or !std.ascii.eqlIgnoreCase(alias, other.alias[0..other.alias_len])) continue;
+            if (value.WickCompose != null and compose.compatible(value.WickCompose, other.identity.get())) continue;
+            return reject(ctx.fd, "409 Conflict", "{\"message\":\"network alias already in use\"}");
+        }
+    }
+    @memcpy(detached.alias[0..service_name.len], service_name);
+    detached.alias_len = service_name.len;
     detached.private = private;
     // Full IDs and the prefix printed by docker ps must never be
     // reinterpreted as a name belonging to a later container.

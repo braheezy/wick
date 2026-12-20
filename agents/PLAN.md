@@ -26,8 +26,7 @@ alone does not establish engine support.
    teardown. Close gaps in Compose version, pull and
    --remove-orphans. Check TTY behavior separately from -T.
 2. Extend Docker lifecycle tests for ephemeral loopback ports,
-   templates, shared networks,
-   and age-filtered prune. Use disposable resources.
+   templates and age-filtered prune. Use disposable resources.
    Run `python3 wick/harness/exec_user_test.py zig-out/bin/wick` for Docker
    and Compose exec identities and `python3 wick/harness/exec_stream_test.py zig-out/bin/wick`
    for bidirectional input, output and logs.

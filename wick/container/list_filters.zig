@@ -76,6 +76,21 @@ pub fn resolve(self: *Self, slots: []const *const Server) !void {
     }
 }
 
+// Engine v1.52 NetworkList. Docker Compose resolves external networks
+// by name and checks the exact result before attaching an endpoint.
+pub fn matchesNetwork(self: *const Self, name: Str, id: Str) bool {
+    var missing = self.required;
+    for (self.rules[0..self.len]) |rule| {
+        const accepted = switch (rule.kind) {
+            .id => std.mem.startsWith(u8, id, rule.value),
+            .name => pattern(rule.value, name, false),
+            else => return false,
+        };
+        if (accepted) missing.remove(rule.kind);
+    }
+    return missing.count() == 0;
+}
+
 pub fn matches(self: *const Self, slot: *const Server) bool {
     var missing = self.required;
     for (self.rules[0..self.len]) |*rule| {

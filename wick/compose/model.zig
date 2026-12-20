@@ -76,7 +76,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         } else try merge.apply(arena, &project, layer, &directives[i]);
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
-    var network_name: ?Str = null;
+    var declaration: @import("network.zig").Declaration = .{};
     for (project.keys()) |key| {
         if (std.mem.startsWith(u8, key, "x-")) continue;
         diagnostic.field = key;
@@ -84,7 +84,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
             return error.UnknownProjectField;
         switch (field) {
             .services, .name, .volumes, .secrets => {},
-            .networks => network_name = try @import("network.zig").declared(project.get(key).?),
+            .networks => declaration = try @import("network.zig").declared(project.get(key).?),
             .version => if (project.get(key).? != .string) return error.InvalidVersion,
             else => return error.UnsupportedProjectField,
         }
@@ -138,14 +138,20 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     if (selection.mode != .lifecycle) try @import("build_config.zig").validateGraph(selected);
     try @import("secrets.zig").normalize(arena, &project, options.directory);
     try @import("resources.zig").normalize(arena, &project, options.directory);
-    if (network) {
-        var config: Map = .empty;
-        const id = network_name orelse try std.fmt.allocPrint(arena, "{s}_default", .{name});
-        try config.put(arena, "name", .{ .string = id });
-        try config.put(arena, "ipam", .{ .object = .empty });
-        try project.put(arena, "networks", try defaultNetwork(arena, .{ .object = config }));
-    }
+    if (network) try normalizeNetwork(arena, &project, name, declaration);
     return .{ .object = project };
+}
+
+fn normalizeNetwork(arena: Allocator, project: *Map, name: Str, declaration: @import("network.zig").Declaration) !void {
+    var config: Map = .empty;
+    const id = declaration.name orelse if (declaration.external)
+        "default"
+    else
+        try std.fmt.allocPrint(arena, "{s}_default", .{name});
+    if (declaration.external) try config.put(arena, "external", .{ .bool = true });
+    try config.put(arena, "name", .{ .string = id });
+    if (!declaration.external) try config.put(arena, "ipam", .{ .object = .empty });
+    try project.put(arena, "networks", try defaultNetwork(arena, .{ .object = config }));
 }
 
 fn defaultNetwork(arena: Allocator, value: Value) !Value {

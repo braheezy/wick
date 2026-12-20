@@ -95,6 +95,10 @@ const Inventory = struct {
                     }
                     const alias = try std.ascii.allocLowerString(arena, owner.service);
                     try budget.aliases.put(arena, alias, {});
+                } else if (snapshot.shared_network != null and eq(u8, snapshot.shared_network.?, network_name)) {
+                    if (container.alias.len == 0) return error.InvalidSnapshot;
+                    const alias = try std.ascii.allocLowerString(arena, container.alias);
+                    try budget.aliases.put(arena, alias, {});
                 } else budget.foreign_network = true;
             }
             if (container.name.len != 0) {
@@ -524,6 +528,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
             return error.ExtraHostsMountConflict;
     }
     const network_name = if (private) network.projectName(in.project) else "";
+    const mode = try network.mode(in.project, in.snapshot, network_name);
     const custom = private and !(network_name.len == name.len + "_default".len and
         std.mem.startsWith(u8, network_name, name) and std.mem.endsWith(u8, network_name, "_default"));
     if (custom and !in.snapshot.named_networks) return error.NamedNetworkUnavailable;
@@ -551,7 +556,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
             .pid_mode = pid_mode,
             .policy = policy,
             .ExtraHosts = extra_hosts,
-            .NetworkMode = if (private) @as(Str, "wick") else "none",
+            .NetworkMode = mode,
             .PortBindings = bindings,
             .Mounts = volumes,
         },

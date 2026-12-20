@@ -870,7 +870,7 @@ fn bootGuest(
         if (trial.store) |dir| {
             server.guest_bytes = ram.len;
             server.guest_cpus = trial.cpus;
-            server.setImageStore(.{
+            try server.setImageStore(.{
                 .io = io,
                 .allocator = std.heap.page_allocator,
                 .dir = dir,

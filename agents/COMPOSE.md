@@ -302,6 +302,12 @@ and case sensitive, with up to 128 ASCII letters, digits, dots, underscores
 or hyphens and an alphanumeric first character. Services join by default or
 with `networks: [default]`. Use `network_mode: none` to opt out.
 
+To use a pre-created network, run `wick network create team.local` and
+set `external: true` alongside `name` under `networks.default`. Both Wick
+and Docker Compose can join it. Wick rejects a missing external network
+before starting containers. The project does not own the network, so
+`down` leaves it available to other projects.
+
 Projects using the same name can reach each other by service DNS. Wick
 rejects different network names and duplicate service aliases across projects
 before startup. Stopped containers retain their reservations until removal.
