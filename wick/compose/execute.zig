@@ -67,7 +67,7 @@ pub fn run(
     } else try query.writeAll(wire.route);
     var snapshot = try engine.read(arena, query.buffered());
     if (options.command == .ps or options.command == .logs or options.command == .exec) {
-        options.code.* = try options.commands.inspect(arena, options.command, project, snapshot, engine.path, &engine.response, out);
+        options.code.* = try options.commands.inspect(arena, options.environ, options.command, project, snapshot, engine.path, &engine.response, out);
         return;
     }
     // Preflight capacity, mounts and conflicts before touching any image.

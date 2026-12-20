@@ -24,6 +24,7 @@ pub const Options = struct {
     argv: []const Str = &.{},
     directory: Str = "",
     user: Str = "",
+    no_tty: bool = false,
     env: std.ArrayList(Str) = .empty,
     target: ?Str = null,
 
@@ -55,7 +56,7 @@ pub const Options = struct {
             } else if (op == .run and eq(arg, "--no-deps")) {
                 selection.dependencies = false;
             } else if (eq(arg, "-T") or eq(arg, "--no-TTY")) {
-                continue;
+                self.no_tty = true;
             } else if (op == .exec and try self.userFlag(args, &i)) {
                 continue;
             } else if (eq(arg, "-w") or eq(arg, "--workdir")) {
@@ -157,7 +158,7 @@ pub const Options = struct {
         }
     }
 
-    pub fn inspect(self: Options, arena: Allocator, op: plan.Command, project: Map, snapshot: wire.Snapshot, path: Str, response: *@import("../client.zig").Response, out: *std.Io.Writer) !u8 {
+    pub fn inspect(self: Options, arena: Allocator, environ: std.process.Environ, op: plan.Command, project: Map, snapshot: wire.Snapshot, path: Str, response: *@import("../client.zig").Response, out: *std.Io.Writer) !u8 {
         const services = project.get("services").?.object;
         const name = project.get("name").?.string;
         var seen: Map = .empty;
@@ -200,7 +201,7 @@ pub const Options = struct {
         }
         if (op == .exec) {
             if (matches.items.len != 1 or matches.items[0].state != .running or matches.items[0].restarting) return error.ServiceNotRunning;
-            return stream.exec(arena, path, response, matches.items[0].id, self);
+            return stream.exec(arena, environ, path, response, matches.items[0].id, self);
         }
         if (op == .logs) try stream.logs(arena, path, response, matches.items, self);
         return 0;

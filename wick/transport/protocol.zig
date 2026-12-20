@@ -220,14 +220,29 @@ pub const InlineExec = struct {
     // Pool v1 J/M suffix "+" selects staged JSON with a separate stdin pipe.
     // Inline argument lists always start with a space.
     stdin: bool = false,
+    // J/M T and I stage terminal argv and carry rows/columns in hex.
+    tty: bool = false,
+    size: u32 = 24 << 16 | 80,
+
+    pub fn setSize(self: *InlineExec, size: u32) void {
+        std.debug.assert(self.tty);
+        self.size = size;
+        _ = std.fmt.bufPrint(&self.bytes, "{c}{x:0>8}", .{ @as(u8, if (self.stdin) 'I' else 'T'), size }) catch unreachable;
+    }
 
     pub fn suffix(self: *const InlineExec) []const u8 {
+        if (self.tty) return self.bytes[0..9];
         if (self.stdin) return "+";
         return self.bytes[0..self.len];
     }
 
     // Called only after ExecConfig.validate. Fall back without truncation.
     pub fn pack(config: ExecConfig) InlineExec {
+        if (config.Tty) {
+            var tty_exec = InlineExec{ .tty = true, .stdin = config.AttachStdin };
+            tty_exec.setSize(tty_exec.size);
+            return tty_exec;
+        }
         if (config.AttachStdin) return .{ .stdin = true };
         if (config.User.len != 0) return .{};
         if (config.WorkingDir.len != 0 or (config.Env != null and config.Env.?.len != 0)) return .{};
@@ -244,6 +259,15 @@ pub const InlineExec = struct {
     }
 
     pub fn decode(data: []const u8) !InlineExec {
+        if (data.len == 9 and (data[0] == 'T' or data[0] == 'I')) {
+            var bytes: [4]u8 = undefined;
+            _ = std.fmt.hexToBytes(&bytes, data[1..]) catch return error.BadServiceCommand;
+            const size = std.mem.readInt(u32, &bytes, .big);
+            if (size >> 16 == 0 or size & 0xffff == 0) return error.BadServiceCommand;
+            var result_tty = InlineExec{ .tty = true, .stdin = data[0] == 'I' };
+            result_tty.setSize(size);
+            return result_tty;
+        }
         if (data.len == 0) return .{};
         if (std.mem.eql(u8, data, "+")) return .{ .stdin = true };
         if (data.len > capacity or data[0] != ' ') return error.BadServiceCommand;
@@ -333,7 +357,7 @@ pub const ExecConfig = struct {
 
     pub fn validate(self: ExecConfig) !void {
         if (self.Cmd.len == 0 or self.Cmd.len > 32 or self.Cmd[0].len == 0 or
-            self.Privileged or self.Tty or
+            self.Privileged or
             self.Detach or !self.AttachStdout or !self.AttachStderr) return error.UnsupportedExec;
         if (self.User.len != 0) _ = try @import("../container/identity.zig").execSpec(self.User);
         if (self.WorkingDir.len != 0 and self.WorkingDir[0] != '/') return error.InvalidDirectory;
@@ -520,3 +544,15 @@ pub const Lifecycle = struct {
         return error.UnsupportedSignal;
     }
 };
+
+test "terminal exec stages argv and preserves dimensions and stdin" {
+    for ([_]bool{ true, false }) |stdin| {
+        var request = InlineExec.pack(.{ .Cmd = &.{"sh"}, .Tty = true, .AttachStdin = stdin, .AttachStdout = true, .AttachStderr = true });
+        request.setSize(31 << 16 | 97);
+        const decoded = try InlineExec.decode(request.suffix());
+        try std.testing.expect(decoded.tty and decoded.stdin == stdin and decoded.len == 0);
+        try std.testing.expectEqual(request.size, decoded.size);
+    }
+    for ([_][]const u8{ "I00000061", "T001f0000", "I001f006g", "T001f006", "X001f0061" }) |bad|
+        try std.testing.expectError(error.BadServiceCommand, InlineExec.decode(bad));
+}

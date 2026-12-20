@@ -1,5 +1,5 @@
 // Docker Engine API v1.52 ExecCreate, ExecStart, ExecInspect and the
-// non-TTY multiplexed stream. The session worker owns the upgraded fd.
+// raw terminal and multiplexed streams. The session worker owns the upgraded fd.
 const Exec = @This();
 const std = @import("std");
 const Server = @import("../server.zig");
@@ -45,8 +45,8 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     }
     try parsed.value.validate();
 
-    if (parsed.value.AttachStdin and (!server.primary().streams or server.pool == null))
-        return Server.respond(fd, "400 Bad Request", "{\"message\":\"exec stdin requires managed streams\"}");
+    if ((parsed.value.AttachStdin or parsed.value.Tty) and (!server.primary().streams or server.pool == null))
+        return Server.respond(fd, "400 Bad Request", "{\"message\":\"interactive exec requires managed streams\"}");
     const io = server.image_store.?.io;
     // Abandon an unstarted request if its client never returned for start.
     if (self.state == .created) self.finish(server, 125);
@@ -110,6 +110,13 @@ pub fn handle(
         if (tag == self.sequence) self.awaiting_inspect = false;
         return;
     }
+    if (std.mem.eql(u8, request.method, "POST") and std.mem.eql(u8, action, "/resize")) {
+        if (tag != self.sequence or self.state != .running or !self.inline_exec.tty)
+            return Server.respond(fd, "409 Conflict", "{}");
+        self.stream.size = @import("Detached.zig").terminalSize(request.path) catch
+            return Server.respond(fd, "400 Bad Request", "{}");
+        return Server.respond(fd, "200 OK", "");
+    }
     if (!std.mem.eql(u8, request.method, "POST") or !std.mem.eql(u8, action, "/start"))
         return Server.respond(fd, "404 Not Found", "{}");
     if (tag != self.sequence or self.state != .created or
@@ -118,7 +125,7 @@ pub fn handle(
     if (server.preparation) |job| {
         if (job.fd != fd) return Server.respond(fd, "409 Conflict", "{}");
     }
-    const Start = struct { Detach: bool = false, Tty: bool = false };
+    const Start = struct { Detach: bool = false, Tty: bool = false, ConsoleSize: ?[2]u16 = null };
     errdefer self.finish(server, 125);
     const start = try std.json.parseFromSlice(
         Start,
@@ -127,10 +134,16 @@ pub fn handle(
         .{ .ignore_unknown_fields = true },
     );
     defer start.deinit();
-    if (start.value.Tty or start.value.Detach) return error.UnsupportedExec;
+    if (start.value.Tty != self.inline_exec.tty or start.value.Detach) return error.UnsupportedExec;
+    if (start.value.Tty) {
+        self.stream.mode = if (self.inline_exec.stdin) .interactive else .tty;
+        if (start.value.ConsoleSize) |size| {
+            if (size[0] != 0 and size[1] != 0) self.inline_exec.setSize(@as(u32, size[0]) << 16 | size[1]);
+        }
+    }
     if (try server.awaitWorkspace(fd)) return;
-    try Server.send(fd, "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n" ++
-        "Content-Type: application/vnd.docker.multiplexed-stream\r\n\r\n");
+    const headers = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.";
+    try Server.send(fd, if (start.value.Tty) headers ++ "raw-stream\r\n\r\n" else headers ++ "multiplexed-stream\r\n\r\n");
     self.last_started = self.serial;
     self.fd = fd;
     self.state = .running;
@@ -144,7 +157,7 @@ pub fn exchange(self: *Exec, transfer: *@import("Attach.zig").Transfer, stopping
         'J' => {
             if (!self.inline_exec.stdin) return error.BadExecFrame;
             if (stopping) return 0;
-            return @import("Attach.zig").readInput(self.fd, false, transfer);
+            return @import("Attach.zig").readInput(self.fd, self.inline_exec.tty, transfer);
         },
         'p' => return self.stream.retry(&self.fd, stopping),
         'o', 'e' => return self.stream.output(&self.fd, transfer, kind == 'o'),
@@ -189,6 +202,7 @@ pub fn finish(self: *Exec, server: *Server, code: u8) void {
         };
         self.staged = false;
     }
+    self.stream.size = null;
     self.stream.clear();
     if (self.fd >= 0) self.awaiting_inspect = true;
     Server.close(self.fd);
@@ -233,7 +247,7 @@ test "reject unsupported exec options and invalid arguments before staging" {
         .AttachStderr = true,
     };
     try valid.validate();
-    inline for (.{ "Tty", "Detach", "Privileged" }) |name| {
+    inline for (.{ "Detach", "Privileged" }) |name| {
         var invalid = valid;
         @field(invalid, name) = true;
         try std.testing.expectError(error.UnsupportedExec, invalid.validate());

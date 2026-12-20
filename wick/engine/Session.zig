@@ -1074,6 +1074,7 @@ const Commands = struct {
     next_id: [64]u8 = @splat(0),
     // Only the VM owner reads/writes this copy after taking a start.
     dispatched_id: [64]u8 = @splat(0),
+    exec_resize: std.atomic.Value(u64) = .init(0),
     resize: std.atomic.Value(u32) = .init(0),
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
@@ -1111,6 +1112,11 @@ const Commands = struct {
             self.secrets = record.secrets;
             record.secrets = null;
             self.start.store(publish_bit | timestamp, .release);
+            pending = true;
+        }
+        if (record.execution.stream.size) |size| {
+            record.execution.stream.size = null;
+            self.exec_resize.store(@as(u64, record.execution.serial) << 32 | size, .release);
             pending = true;
         }
         if (record.detached.attach.size) |size| {
@@ -1161,6 +1167,7 @@ const Commands = struct {
         self.lifecycle.store(0, .release);
         self.stats.store(0, .release);
         self.resize.store(0, .release);
+        self.exec_resize.store(0, .release);
     }
 
     fn take(self: *Commands, id: u8, output: *[32]u8) !?[]const u8 {
@@ -1222,6 +1229,10 @@ const Commands = struct {
                 @memcpy(pages[4..][0..self.upload.len], self.upload);
                 return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}{s}\n", .{ id, serial, self.inline_exec.suffix() });
             }
+        }
+        if (self.exec_resize.load(.acquire) != 0) {
+            const size = self.exec_resize.swap(0, .acquire);
+            if (size != 0) return try std.fmt.bufPrint(output, "1 W {c} {x:0>10}\n", .{ id, size });
         }
         if (controlling) {
             const code = self.lifecycle.swap(0, .acquire);
@@ -1634,4 +1645,12 @@ test "dispatch a banked PID owner first and reject stale slot reuse" {
     try t.expect(try session.publishSlot(&primary));
     const stale = (try session.pollControl(true)).?;
     try t.expectEqualStrings(" 5P 1\n", stale[24..]);
+}
+
+test "exec resize includes the serial and consumes the pending size once" {
+    var commands: Commands = .{};
+    var out: [32]u8 = undefined;
+    commands.exec_resize.store(0x07_001f_0061, .release);
+    try std.testing.expectEqualStrings("1 W 1 07001f0061\n", (try commands.take('1', &out)).?);
+    try std.testing.expect(try commands.take('1', &out) == null);
 }

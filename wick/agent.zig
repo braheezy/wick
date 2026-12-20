@@ -524,7 +524,6 @@ pub fn spawnSlot(
                 slot_index,
                 if (setup) |ends| ends[1] else null,
                 saved,
-                terminal,
             ) catch |err| {
                 std.debug.print("{s}\n", .{@errorName(err)});
                 std.process.exit(126);

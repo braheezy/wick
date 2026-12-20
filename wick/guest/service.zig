@@ -628,6 +628,28 @@ fn control(self: *Service, awaiting_ack: bool) !bool {
     return false;
 }
 
+fn resize(self: *Service, buf: []const u8) !void {
+    const n = buf.len;
+    // Extended W carries the exec serial followed by its packed winsize.
+    // Ignore a resize crossing the final exit acknowledgement.
+    if (n == 17) {
+        const serial = try std.fmt.parseInt(u8, buf[6..8], 16);
+        const size = try std.fmt.parseInt(u32, buf[8..16], 16);
+        if (serial == 0 or size >> 16 == 0 or size & 0xffff == 0) return error.BadServiceCommand;
+        if (self.execution) |*child| {
+            if (child.serial == serial and child.input.mode.terminal()) try child.input.resize(size);
+        } else if (self.pending == serial and self.inline_exec.tty) {
+            self.inline_exec.size = size;
+        }
+        return;
+    }
+    if (n <= 15) {
+        try self.channel.resize(try std.fmt.parseInt(u32, buf[6 .. n - 1], 16));
+        return;
+    }
+    return error.BadServiceCommand;
+}
+
 fn command(self: *Service, buf: []const u8) !void {
     const n = buf.len;
     if ((n == 8 or n == 9) and std.mem.eql(u8, buf[0..4], "1 L ") and buf[5] == ' ') {
@@ -636,10 +658,7 @@ fn command(self: *Service, buf: []const u8) !void {
         self.action = code;
         return;
     }
-    if (n >= 8 and n <= 15 and std.mem.eql(u8, buf[0..4], "1 W ") and buf[5] == ' ') {
-        try self.channel.resize(try std.fmt.parseInt(u32, buf[6 .. n - 1], 16));
-        return;
-    }
+    if (n >= 8 and std.mem.eql(u8, buf[0..4], "1 W ") and buf[5] == ' ') return self.resize(buf);
     if (n == 8 and std.mem.eql(u8, buf[0..4], "1 S ") and buf[5] == ' ') {
         if (self.pool == null or self.samples != 0 or (buf[6] != '1' and buf[6] != '2'))
             return error.BadServiceCommand;
@@ -686,7 +705,7 @@ fn queueExec(self: *Service, buf: []const u8, upload: bool) !void {
     if (tag[0] != protocol.nextSerial(self.last) or self.execution != null or self.pending != 0)
         return error.BadServiceCommand;
     self.inline_exec = try protocol.InlineExec.decode(buf[8 .. n - 1]);
-    if (self.inline_exec.stdin and (self.pool == null or self.pool.?.pages == null))
+    if ((self.inline_exec.stdin or self.inline_exec.tty) and (self.pool == null or self.pool.?.pages == null))
         return error.BadServiceCommand;
     self.upload = upload;
     self.pending = tag[0];
@@ -1072,9 +1091,9 @@ const Pool = struct {
         @memcpy(frame[0..line.len], line);
         frame[1] = limits.bank(index);
         if (linux.write(self.fd, &frame, line.len) != line.len) return error.Disconnected;
-        // Each slot admits at most one start, one exec, one refresh, one stats request, one resize, one lifecycle request and one stop before ACK.
+        // Each slot admits at most one start, one exec, one refresh, one stats request, two resizes, one lifecycle request and one stop before ACK.
         // One shared volume mutation may also cross the acknowledgement.
-        for (0..7 * self.slots.len + 2) |_| if (try self.receive(id, frame[1])) return;
+        for (0..8 * self.slots.len + 2) |_| if (try self.receive(id, frame[1])) return;
         return error.MissingAck;
     }
 

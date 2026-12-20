@@ -282,7 +282,7 @@ fn processes(io: Io, root: Io.Dir) !void {
 // Linux v6.12 Documentation/admin-guide/devices.txt, character major 1.
 // Leave NODEV on the image. Only this private tmpfs contains device nodes.
 // No image process runs between checking the mountpoint and mounting it.
-fn devices(io: Io, root: Io.Dir, terminal: bool) !void {
+fn devices(io: Io, root: Io.Dir) !void {
     root.createDir(io, "dev", .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
@@ -300,7 +300,7 @@ fn devices(io: Io, root: Io.Dir, terminal: bool) !void {
     const mask = linux.syscall1(.umask, 0);
     defer _ = linux.syscall1(.umask, mask);
     // Linux Documentation/admin-guide/devices.txt, major 5 minor 0.
-    if (terminal and linux.mknodat(linux.AT.FDCWD, "/dev/tty", linux.S.IFCHR | 0o666, 5 << 8) != 0)
+    if (linux.mknodat(linux.AT.FDCWD, "/dev/tty", linux.S.IFCHR | 0o666, 5 << 8) != 0)
         return error.DeviceNode;
     for (nodes) |node| {
         const dev = @as(linux.dev_t, 1 << 8) | node.minor;
@@ -576,7 +576,7 @@ fn serviceIds(io: Io, root: Io.Dir, saved: ?*LaunchRecord, user: Str) !identity.
     return slot.ids;
 }
 
-pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord, terminal: bool) !noreturn {
+pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
     if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
@@ -616,7 +616,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     const root = Io.Dir.cwd();
     file.close(io);
     const ids = try serviceIds(io, root, saved, settings.user);
-    try devices(io, root, terminal);
+    try devices(io, root);
     try processes(io, root);
     const private = settings.service_name.len != 0;
     if (!nat) try configureNetwork(settings, setup, slot_index);
@@ -764,6 +764,9 @@ pub fn execExisting(
         .{ .ignore_unknown_fields = true },
     );
     try config.validate();
+    if (inline_exec) |request| {
+        if (config.Tty != request.tty or config.AttachStdin != request.stdin) return error.InvalidExecStream;
+    }
     for (settings.mounts) |volume| {
         if (volume.source == .disk) try @import("../workspace/disk_guest.zig").refresh(io);
         if (volume.source == .replica) try @import("../workspace/replica_guest.zig").refresh(io);
@@ -777,6 +780,14 @@ pub fn execExisting(
         settings.env = try secretEnvironment(a, &secret_env, settings.env, try saved.secrets.parse(&entries));
     }
     settings.env = try mergeEnv(&env, settings.env, config.Env orelse &.{});
+    if (config.Tty and settings.env.len < env.len) {
+        for (settings.env) |pair| {
+            if (std.mem.startsWith(u8, pair, "TERM=")) break;
+        } else {
+            env[settings.env.len] = "TERM=xterm";
+            settings.env = env[0 .. settings.env.len + 1];
+        }
+    }
     try enter(if (saved.merged) "/mnt/merged" else "/mnt");
     const ids = if (config.User.len == 0)
         saved.ids

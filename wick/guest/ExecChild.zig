@@ -23,32 +23,40 @@ pub fn spawn(
     saved: *const @import("rootfs.zig").LaunchRecord,
 ) !ExecChild {
     var input = @import("stream_guest.zig"){ .mode = if (inline_exec.stdin) .duplex else .none };
+    if (inline_exec.tty) input.mode = if (inline_exec.stdin) .interactive else .tty;
     errdefer input.deinit(false);
     const reader = try input.prepare();
     defer if (reader) |fd| close(fd);
-    var out: [2]i32 = undefined;
-    var err: [2]i32 = undefined;
-    if (linux.pipe2(&out, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
-    defer close(out[1]);
-    errdefer close(out[0]);
-    if (linux.pipe2(&err, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
-    defer close(err[1]);
-    errdefer close(err[0]);
+    // In terminal mode Channel owns the master until successful fork.
+    // Both child streams share the slave. No diagnostic pipe is needed.
+    var out = [2]i32{ input.writer, -1 };
+    var err = [2]i32{ -1, -1 };
+    if (inline_exec.tty) {
+        try input.resize(inline_exec.size);
+    } else if (linux.pipe2(&out, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
+    defer if (out[1] >= 0) close(out[1]);
+    errdefer if (!inline_exec.tty) close(out[0]);
+    if (!inline_exec.tty and linux.pipe2(&err, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
+    defer if (err[1] >= 0) close(err[1]);
+    errdefer if (err[0] >= 0) close(err[0]);
     // CLONE_PIDFD reserves the tracking descriptor before either child runs.
     var pidfd: i32 = -1;
     const pid = try fork(&pidfd);
     if (pid == 0) {
         close(console);
         close(out[0]);
-        close(err[0]);
+        if (err[0] >= 0) close(err[0]);
         if (reader) |fd| {
-            close(input.writer);
+            if (!inline_exec.tty) close(input.writer);
             if (linux.dup3(fd, 0, 0) != 0) std.process.exit(125);
             close(fd);
         } else close(0);
-        if (linux.dup3(out[1], 1, 0) != 1 or linux.dup3(err[1], 2, 0) != 2) std.process.exit(125);
-        close(out[1]);
-        close(err[1]);
+        if (linux.dup3(if (inline_exec.tty) 0 else out[1], 1, 0) != 1 or
+            linux.dup3(if (inline_exec.tty) 0 else err[1], 2, 0) != 2) std.process.exit(125);
+        if (!inline_exec.tty) {
+            close(out[1]);
+            close(err[1]);
+        }
         const code = enter(target, run_id, serial, inline_exec, slot_index, saved) catch |failure| {
             std.debug.print("exec: {s}\n", .{@errorName(failure)});
             std.process.exit(126);
@@ -90,6 +98,10 @@ fn enter(
     if (linux.setns(target, flags) != 0) return error.JoinFailed;
     const pid = try @import("cgroup.zig").forkExec(slot_index);
     if (pid == 0) {
+        // Linux 6.12.121 drivers/tty/tty_jobctrl.c. Give the command,
+        // not its namespace launcher, the foreground process group.
+        if (inline_exec.tty and (linux.setsid() > std.math.maxInt(i32) or
+            linux.ioctl(0, linux.T.IOCSCTTY, 0) != 0)) return error.ExecTerminal;
         const io = std.Io.Threaded.global_single_threaded.io();
         try @import("rootfs.zig").execExisting(io, run_id, serial, inline_exec, saved, slot_index);
     }
@@ -102,6 +114,6 @@ pub fn deinit(self: *ExecChild) void {
     self.input.deinit(true);
     _ = self.job.abort();
     close(self.job.child.out);
-    close(self.job.child.err);
+    if (self.job.child.err >= 0) close(self.job.child.err);
     close(self.pidfd);
 }

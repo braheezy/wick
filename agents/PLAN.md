@@ -28,8 +28,9 @@ alone does not establish engine support.
    `python3 wick/harness/compose_images_test.py zig-out/bin/wick`.
    Verify profile selection, overrides, forced recreation and orphan cleanup
    with `python3 wick/harness/compose_orphans_test.py zig-out/bin/wick`.
-   Runtime follow-ups include interactive exec TTY allocation and port 80
-   binding for the default service user. The non-TTY curl fixture uses 8080.
+   Run `python3 wick/harness/exec_tty_test.py zig-out/bin/wick` for Docker and
+   Compose terminal exec, resize, interrupt and terminal restoration.
+   Port 80 binding for the default service user remains open. The curl fixture uses 8080.
 2. Extend Docker lifecycle tests for ephemeral loopback ports and
    templates. Use disposable resources. Verify age-filtered system pruning
    with `python3 wick/harness/system_prune_test.py zig-out/bin/wick`.

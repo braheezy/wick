@@ -151,7 +151,27 @@ fn duplex(fd: i32, decoder: *Decoder) !void {
     }
 }
 
-pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
+extern "c" fn isatty(fd: c_int) c_int;
+
+// Docker CLI 29.10.2 cli/command/container/exec.go owns raw mode,
+// SIGWINCH, detach keys and terminal restoration. Resolve the service
+// locally and replace this process so signals reach the terminal owner.
+fn terminal(arena: Allocator, environ: std.process.Environ, path: Str, id: Str, opts: Options) !u8 {
+    var args: std.ArrayList(Str) = .empty;
+    const host = try std.mem.concat(arena, u8, &.{ "unix://", path });
+    try args.appendSlice(arena, &.{ "docker", "--host", host, "exec", "-it" });
+    if (opts.user.len != 0) try args.appendSlice(arena, &.{ "--user", opts.user });
+    if (opts.directory.len != 0) try args.appendSlice(arena, &.{ "--workdir", opts.directory });
+    for (opts.env.items) |pair| try args.appendSlice(arena, &.{ "--env", pair });
+    try args.append(arena, id);
+    try args.appendSlice(arena, opts.argv);
+    var threaded = std.Io.Threaded.init(arena, .{ .environ = environ });
+    defer threaded.deinit();
+    return std.process.replace(threaded.io(), .{ .argv = args.items });
+}
+
+pub fn exec(arena: Allocator, environ: std.process.Environ, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
+    if (!opts.no_tty and isatty(0) == 1 and isatty(1) == 1) return terminal(arena, environ, path, id, opts);
     const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
         .User = opts.user,

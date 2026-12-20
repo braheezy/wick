@@ -641,7 +641,7 @@ test "pooled attach rejects unsupported streams and distinguishes log truncation
 }
 
 // Engine API v1.52 ContainerResize. Pack two Linux winsize fields.
-fn terminalSize(path: []const u8) !u32 {
+pub fn terminalSize(path: []const u8) !u32 {
     const at = std.mem.indexOfScalar(u8, path, '?') orelse return error.BadSize;
     var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');
     var width: u16 = 0;

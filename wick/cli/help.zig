@@ -68,6 +68,10 @@ const Page = struct {
     fn options(self: Page, path: Args, item: Row) !void {
         try self.heading("Options");
         try self.option("-h, --help", "Show help for this command");
+        if (path.len == 1 and eq(u8, item.name, "exec")) {
+            try self.option("-i, --interactive", "Keep standard input open");
+            try self.option("-t, --tty", "Allocate a pseudo-terminal");
+        }
         if (path.len == 3 and eq(u8, path[1], "imagetools")) {
             if (eq(u8, item.name, "inspect")) {
                 try self.option("    --raw", "Print the original registry JSON");
@@ -93,6 +97,8 @@ const Page = struct {
     }
 
     fn composeOptions(self: Page, item: Row) !void {
+        if (eq(u8, item.name, "exec"))
+            try self.option("-T, --no-TTY", "Disable automatic terminal allocation");
         if (eq(u8, item.name, "up") or eq(u8, item.name, "down") or eq(u8, item.name, "plan"))
             try self.option("    --remove-orphans", "Remove project containers for services absent from all files");
         if (eq(u8, item.name, "up")) {

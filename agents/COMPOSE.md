@@ -535,9 +535,11 @@ ExecInspect, ContainerAttach and ContainerWait.
   concurrently. Use `--index N`, `--tail N`, `-t` for timestamps or
   `--no-log-prefix`. The pool permits 32 simultaneous live log subscriptions.
   Interrupting the reader leaves the services running.
-- `exec` selects replica 1 unless given `--index N`. The guest streams
-  non-TTY exec output. Disconnecting the client does not
-  signal the guest exec process.
+- `exec` selects replica 1 unless given `--index N`. When stdin and stdout
+  are terminals, Wick resolves the container and invokes the installed Docker
+  CLI with `exec -it` on the same socket for raw mode, resize and restoration.
+  Use `-T` or `--no-TTY` to force native pipe streaming. Redirecting either
+  stream also selects pipes. Disconnecting does not signal the guest command.
 - `run --rm` creates one temporary container on the service network with
   its own generated DNS alias. It inherits the service environment, mounts,
   secrets and entrypoint. Arguments replace the command. Service port
@@ -545,9 +547,9 @@ ExecInspect, ContainerAttach and ContainerWait.
   start first unless given `--no-deps` and remain available after exit.
   SIGINT and SIGTERM during the attached run request forced removal using
   the temporary container ID.
-- Both command paths use non-TTY output with separate stdout and stderr
-  and propagate guest exit status. They accept `-T`, `-w DIR` and repeated
-  `-e KEY=VALUE`. Exec accepts piped stdin. Terminal allocation remains open.
+- Both commands propagate guest exit status and accept `-T`, `-w DIR` and
+  repeated `-e KEY=VALUE`. Exec accepts piped stdin. Compose run still
+  uses separate stdout and stderr without terminal allocation.
   Run `python3 wick/harness/compose_exec_test.py zig-out/bin/wick` for
   Bash stdin, quoted arguments, executable scripts and curl on port 8080.
   The default Alpine fixture cannot bind port 80.

@@ -4,7 +4,7 @@ pub const root = [_]Row{
     .{ .name = "Common commands", .summary = "" },
     .{ .name = "run", .summary = "Run a command in a new container", .syntax = "[OPTIONS] IMAGE [COMMAND...]" },
     .{ .name = "ps", .summary = "List containers" },
-    .{ .name = "exec", .summary = "Run a command in a running container", .syntax = "[-i] [-u USER[:GROUP]] [-e KEY=VALUE] [-w DIR] CONTAINER COMMAND..." },
+    .{ .name = "exec", .summary = "Run a command in a running container", .syntax = "[-it] [-u USER[:GROUP]] [-e KEY=VALUE] [-w DIR] CONTAINER COMMAND..." },
     .{ .name = "logs", .summary = "Read container output", .syntax = "[-f] [-t] [--tail N] [--since TIME] [--until TIME] CONTAINER" },
     .{ .name = "compose", .summary = "Manage a multi-service project", .syntax = "[OPTIONS] COMMAND" },
     .{ .name = "build", .summary = "Build and load a local image", .syntax = "[OPTIONS] PATH" },
