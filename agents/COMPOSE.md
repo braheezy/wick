@@ -5,6 +5,16 @@ protocol. Configuration runs locally
 without a Docker plugin, engine socket, VM or image pull. Docker Compose is the
 reference implementation for differential tests.
 
+`wick compose version` reports the Wick release offline. Use `--short`
+for the number or `--format json` for structured output. Development
+builds default to build.zig.zon and bottles use the formula version.
+
+`wick compose pull [SERVICE...]` fetches selected images sequentially,
+once per distinct image string. Use `--include-deps` for dependencies,
+`--ignore-buildable` to skip services with build definitions and
+`--policy missing` to skip local non-latest images. Dry runs list candidates
+without checking local image presence. Pull does not create containers.
+
 ```sh
 zig build wick-client
 zig-out/bin/wick compose -f - config --format json <<'YAML'

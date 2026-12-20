@@ -209,17 +209,17 @@ pub fn supportsSecrets(host: Str) !bool {
     return (try engine.read(storage.allocator(), wire.route)).runtime_secrets;
 }
 
-const Engine = struct {
+pub const Engine = struct {
     path: Str,
     response: client.Response = .{},
 
     env: ?std.process.Environ = null,
-    fn init(host: Str, env: ?std.process.Environ) !Engine {
+    pub fn init(host: Str, env: ?std.process.Environ) !Engine {
         if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
         return .{ .env = env, .path = host["unix://".len..] };
     }
 
-    fn read(self: *Engine, arena: std.mem.Allocator, route: Str) !wire.Snapshot {
+    pub fn read(self: *Engine, arena: std.mem.Allocator, route: Str) !wire.Snapshot {
         const data = try self.response.request(self.path, "GET", route, 200);
         const snapshot = try std.json.parseFromSliceLeaky(wire.Snapshot, arena, data, .{
             .allocate = .alloc_always,
@@ -236,7 +236,7 @@ const Engine = struct {
         return snapshot;
     }
 
-    fn pull(self: *Engine, image: Str) !void {
+    pub fn pull(self: *Engine, image: Str) !void {
         try client.pull(self.path, image, &self.response, self.env orelse return error.MissingPullEnvironment);
     }
 

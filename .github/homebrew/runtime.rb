@@ -24,7 +24,7 @@
     resource("zig").stage buildpath/"toolchain"
     resource("kernels").stage buildpath/"kernels"
     system buildpath/"toolchain/zig", "build", "wick-runtime", "--prefix", prefix,
-           "-Doptimize=ReleaseSafe", "-Dmanaged=true", "-Dkernel-dir=#{buildpath}/kernels"
+           "-Doptimize=ReleaseSafe", "-Dmanaged=true", "-Dwick-version=#{version}", "-Dkernel-dir=#{buildpath}/kernels"
   end
 
   test do

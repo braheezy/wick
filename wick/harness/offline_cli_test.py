@@ -41,7 +41,10 @@ with tempfile.TemporaryDirectory() as home:
     assert "\033[1mUsage:" in run("--color=always","--help")
     assert "\033[38;5;141mrun" in run("--color","always","--help")
     assert "\033" not in run("--color=never","--help")
-    for path in ("compose", "compose up", "buildx bake", "buildx imagetools create", "buildx imagetools inspect", "run", "engine config", "engine autostart", "network", "network inspect"):
+    version = run("compose", "version", "--short").strip()
+    assert json.loads(run("compose", "version", "-f", "json")) == {"version": version}
+    assert not (Path(home) / ".wick").exists()
+    for path in ("compose", "compose version", "compose pull", "compose up", "buildx bake", "buildx imagetools create", "buildx imagetools inspect", "run", "engine config", "engine autostart", "network", "network inspect"):
         page = run("help", *path.split())
         assert page == run(*path.split(), "--help")
         assert "wick " + path in page and "\033" not in page

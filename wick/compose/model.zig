@@ -135,7 +135,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         if (service.object.contains("networks")) network = true;
     }
     _ = try order(selected);
-    if (selection.mode != .lifecycle) try @import("build_config.zig").validateGraph(selected);
+    if (selection.needsBuildGraph()) try @import("build_config.zig").validateGraph(selected);
     try @import("secrets.zig").normalize(arena, &project, options.directory);
     try @import("resources.zig").normalize(arena, &project, options.directory);
     if (network) try normalizeNetwork(arena, &project, name, declaration);

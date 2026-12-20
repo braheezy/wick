@@ -11,8 +11,12 @@ pub const Selection = struct {
     declared: Map = .empty,
     targets: Map = .empty,
     runtime: Map = .empty,
-    mode: enum { config, startup, build, lifecycle } = .config,
+    mode: enum { config, startup, build, pull, lifecycle } = .config,
     dependencies: bool = true,
+
+    pub fn needsBuildGraph(self: *const Selection) bool {
+        return self.mode != .lifecycle and self.mode != .pull;
+    }
 
     pub fn environment(self: *Selection, arena: Allocator, raw: Str) !void {
         if (self.enabled.count() != 0) return;
@@ -81,7 +85,7 @@ pub const Selection = struct {
             if (self.active(service.object)) try included.put(arena, key, .null);
         }
         if (self.mode == .startup and included.count() == 0) return error.NoServiceSelected;
-        if (self.mode == .startup) try self.expand(arena, all, &included, false);
+        if (self.mode == .startup or self.mode == .pull) try self.expand(arena, all, &included, false);
         for (included.keys()) |key| try self.runtime.put(arena, key, .null);
         if (self.mode == .startup or self.mode == .build) try self.expand(arena, all, &included, true);
 

@@ -12,13 +12,8 @@ docker buildx bake --builder "$(docker context show)" --set web.platform=linux/<
 docker buildx bake -f docker-bake.hcl ci-<arch>
 docker buildx bake -f docker-bake.hcl --set "web-<arch>.output=type=registry" ci-<arch>
 docker buildx bake -f docker-bake.hcl ci-php
-BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker buildx bake ...
 
 Docker compose
-docker compose version
-docker compose build
-docker compose build node node_worker
-docker compose pull traefik
 docker compose up -d --remove-orphans
 docker compose exec web-blue bash (interactive TTY)
 docker compose exec -T web-<color> curl -s http://localhost/health (service bind on port 80 denied, verified on 8080)

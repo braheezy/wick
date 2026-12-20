@@ -87,7 +87,13 @@ const Page = struct {
             try self.option("    --use", "Select this builder for future builds");
             try self.option("    --bootstrap", "Start BuildKit and check the worker");
         }
-        if (path.len == 2 and eq(u8, path[0], "compose") and eq(u8, item.name, "up")) {
+        if (path.len > 0 and eq(u8, path[0], "compose")) try self.composeOptions(item);
+        try self.heading("Global options");
+        try self.option("    --color WHEN", "Color Wick help (auto, always, never)");
+    }
+
+    fn composeOptions(self: Page, item: Row) !void {
+        if (eq(u8, item.name, "up")) {
             try self.option("-d, --detach", "Run in the background");
             try self.option("    --wait", "Wait for running or healthy services (implies -d)");
             try self.option("    --force-recreate", "Replace selected containers");
@@ -98,17 +104,23 @@ const Page = struct {
             try self.option("    --scale SERVICE=N", "Set the replica count");
             try self.option("-t, --timeout SECONDS", "Override the stop grace period");
         }
-        if (path.len > 0 and eq(u8, path[0], "compose")) {
-            try self.heading("Project options before the command");
-            try self.option("-f, --file FILE", "Read a Compose file (repeatable)");
-            try self.option("-p, --project-name NAME", "Set the project name");
-            try self.option("    --env-file FILE", "Load variables from a file");
-            try self.option("    --profile NAME", "Enable a service profile");
-            try self.option("    --parallel N", "Limit concurrent preparations");
-            try self.option("    --dry-run", "Preview the plan");
+        if (eq(u8, item.name, "version")) {
+            try self.option("    --short", "Print only the version number");
+            try self.option("-f, --format FORMAT", "Select pretty or json output");
+        } else if (eq(u8, item.name, "pull")) {
+            try self.option("    --include-deps", "Pull dependencies of selected services");
+            try self.option("    --ignore-buildable", "Skip services with build definitions");
+            try self.option("    --ignore-pull-failures", "Report failed pulls and continue");
+            try self.option("    --policy POLICY", "Override service policy with missing or always");
+            try self.option("-q, --quiet", "Suppress successful pull messages");
         }
-        try self.heading("Global options");
-        try self.option("    --color WHEN", "Color Wick help (auto, always, never)");
+        try self.heading("Project options before the command");
+        try self.option("-f, --file FILE", "Read a Compose file (repeatable)");
+        try self.option("-p, --project-name NAME", "Set the project name");
+        try self.option("    --env-file FILE", "Load variables from a file");
+        try self.option("    --profile NAME", "Enable a service profile");
+        try self.option("    --parallel N", "Limit concurrent preparations");
+        try self.option("    --dry-run", "Preview the plan");
     }
 
     fn heading(self: Page, title: Str) !void {

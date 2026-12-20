@@ -37,6 +37,8 @@ const Invocation = struct {
     env_files: std.ArrayList(Str) = .empty,
     project: ?Str = null,
     selection: @import("profiles.zig").Selection = .{},
+    version: ?@import("version.zig").Format = null,
+    pull: ?@import("pull.zig").Options = null,
     command: ?plan.Command = null,
     commands: @import("commands.zig").Options = .{},
     builds: @import("bake.zig").Options = .{},
@@ -58,6 +60,15 @@ const Invocation = struct {
         if (index == args.len) return error.Usage;
         const name = args[index];
         const flags = args[index + 1 ..];
+        if (eq(u8, name, "version")) {
+            self.version = try @import("version.zig").parse(flags);
+            return;
+        }
+        if (eq(u8, name, "pull")) {
+            self.resolve_files = false;
+            self.pull = .{ .dry = self.dry };
+            return self.pull.?.parse(arena, flags, &self.selection);
+        }
         if (eq(u8, name, "config")) return self.config(flags);
         const op = std.meta.stringToEnum(plan.Command, name) orelse return error.Usage;
         self.command = op;
@@ -208,6 +219,7 @@ pub fn run(
 ) !void {
     var options: Invocation = .{};
     try options.parse(arena, args);
+    if (options.version) |format| return @import("version.zig").write(out, format);
     const files = &options.files;
     const selection = &options.selection;
     const builds = &options.builds;
@@ -226,7 +238,7 @@ pub fn run(
     var result = model.normalizeFiles(arena, inputs, .{
         .selection = selection,
         .variables = &vars,
-        .resolve_labels = command == null or selection.mode == .startup,
+        .resolve_labels = (command == null and options.pull == null) or selection.mode == .startup,
         .resolve_files = options.resolve_files,
         .fallback = fallback,
         .directory = std.mem.span(absolute),
@@ -237,6 +249,7 @@ pub fn run(
         if (diagnostic.field) |key| std.debug.print("{f}: ", .{std.zig.fmtString(key)});
         return err;
     };
+    if (options.pull) |pull| return pull.run(arena, result.object.get("services").?.object, environ, out);
     if (command) |op| {
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
         builds.directory = std.mem.span(absolute);

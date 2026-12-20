@@ -183,6 +183,9 @@ pub fn build(b: *std.Build) void {
     });
     const libyaml = b.dependency("libyaml", .{});
     const libxev = b.dependency("libxev", .{});
+    const release = b.addOptions();
+    release.addOption([]const u8, "version", b.option([]const u8, "wick-version", "Wick release version") orelse @import("build.zig.zon").version);
+    client.root_module.addOptions("release", release);
     addCompose(b, client, libyaml);
     const install_client = b.step("wick-client", "Install the native Wick client");
     install_client.dependOn(&b.addInstallArtifact(client, .{}).step);

@@ -23,8 +23,9 @@ alone does not establish engine support.
 1. Exercise the development stack with multiple files, YAML merges, nested
    defaults, profiles, env files, secrets, health and completion dependencies.
    Start with existing config, build, detached up, ps, logs, exec, run and
-   teardown. Close gaps in Compose version, pull and
-   --remove-orphans. Check TTY behavior separately from -T.
+   teardown. Verify version, builds and pulls with
+   `python3 wick/harness/compose_images_test.py zig-out/bin/wick`.
+   Close gaps in --remove-orphans. Check TTY behavior separately from -T.
 2. Extend Docker lifecycle tests for ephemeral loopback ports and
    templates. Use disposable resources. Verify age-filtered system pruning
    with `python3 wick/harness/system_prune_test.py zig-out/bin/wick`.
