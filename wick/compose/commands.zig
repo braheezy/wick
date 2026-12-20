@@ -23,6 +23,7 @@ pub const Options = struct {
     index: ?u16 = null,
     argv: []const Str = &.{},
     directory: Str = "",
+    user: Str = "",
     env: std.ArrayList(Str) = .empty,
     target: ?Str = null,
 
@@ -55,6 +56,8 @@ pub const Options = struct {
                 selection.dependencies = false;
             } else if (eq(arg, "-T") or eq(arg, "--no-TTY")) {
                 continue;
+            } else if (op == .exec and try self.userFlag(args, &i)) {
+                continue;
             } else if (eq(arg, "-w") or eq(arg, "--workdir")) {
                 self.directory = try next(args, &i);
                 if (!std.fs.path.isAbsolute(self.directory)) return error.InvalidDirectory;
@@ -67,6 +70,21 @@ pub const Options = struct {
         if (process and self.target == null) return error.Usage;
         if (op == .run and !remove) return error.Usage;
         if (op == .exec and self.argv.len == 0) return error.Usage;
+    }
+
+    fn userFlag(self: *Options, args: []const [:0]const u8, i: *usize) !bool {
+        const arg = args[i.*];
+        const user = if (eq(arg, "-u") or eq(arg, "--user"))
+            try next(args, i)
+        else if (std.mem.cutPrefix(u8, arg, "--user=")) |value|
+            value
+        else if (std.mem.cutPrefix(u8, arg, "-u")) |value|
+            std.mem.cutPrefix(u8, value, "=") orelse value
+        else
+            return false;
+        _ = try @import("../container/identity.zig").execSpec(user);
+        self.user = user;
+        return true;
     }
 
     fn psFlag(self: *Options, args: []const [:0]const u8, i: *usize) !void {
@@ -207,5 +225,22 @@ test "compose command validation stops at the guest command" {
     }) |case| {
         var invalid: Options = .{};
         try std.testing.expectError(error.Usage, invalid.parse(arena, case[0], case[1], &selection));
+    }
+}
+
+test "compose exec user flags stop at the service name" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    for ([_][]const [:0]const u8{
+        &.{ "-T", "-u", "root", "web", "sh", "-u" },
+        &.{ "--user", "root", "web", "sh", "-u" },
+        &.{ "--user=root", "web", "sh", "-u" },
+        &.{ "-uroot", "web", "sh", "-u" },
+    }) |args| {
+        var selection: @import("profiles.zig").Selection = .{};
+        var opts: Options = .{};
+        try opts.parse(storage.allocator(), .exec, args, &selection);
+        try std.testing.expectEqualStrings("root", opts.user);
+        try std.testing.expectEqualStrings("-u", opts.argv[1]);
     }
 }

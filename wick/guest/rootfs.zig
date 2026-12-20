@@ -227,7 +227,7 @@ fn terminated(a: std.mem.Allocator, s: Str) ![:0]const u8 {
 
 const identity = @import("../container/identity.zig");
 
-fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, saved: ?*LaunchRecord) !noreturn {
+fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, saved: ?*LaunchRecord, override: bool) !noreturn {
     var argv: [32:null]?[*:0]const u8 = @splat(null);
     var env: [64:null]?[*:0]const u8 = @splat(null);
     if (settings.argv.len == 0 or settings.argv.len > argv.len or settings.env.len > env.len)
@@ -238,7 +238,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, s
         env[i] = try terminated(a, entry);
         if (std.mem.startsWith(u8, entry, "PATH=")) path = entry[5..];
     }
-    try @import("isolation.zig").restrict(ids);
+    try @import("isolation.zig").restrict(ids, override);
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     if (saved) |slot| {
         slot.timing = if (settings.probe) |cfg| try @import("../container/health.zig").Timing.init(cfg) else null;
@@ -520,6 +520,7 @@ pub const LaunchRecord = struct {
     monitored: bool,
     policy: @import("../container/restart.zig"),
     ids: identity.Ids,
+    accounts: identity.Accounts,
     bindings: @import("../network/publish.zig").Set,
     vip_port: u16,
     timing: ?@import("../container/health.zig").Timing,
@@ -566,6 +567,15 @@ fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !vo
     try bridge.join(setup orelse return error.NoBridge, name, slot_index);
 }
 
+fn serviceIds(io: Io, root: Io.Dir, saved: ?*LaunchRecord, user: Str) !identity.Ids {
+    const slot = saved orelse return identity.resolve(io, root, user);
+    if (slot.root_fd < 0) {
+        slot.accounts.capture(io, root);
+        slot.ids = try slot.accounts.service(user);
+    }
+    return slot.ids;
+}
+
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord, terminal: bool) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
@@ -605,11 +615,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     } else try mountRoot(io, settings, file, &offset);
     const root = Io.Dir.cwd();
     file.close(io);
-    const ids = if (saved != null and saved.?.root_fd >= 0)
-        saved.?.ids
-    else
-        try identity.resolve(io, root, settings.user);
-    if (saved) |slot| slot.ids = ids;
+    const ids = try serviceIds(io, root, saved, settings.user);
     try devices(io, root, terminal);
     try processes(io, root);
     const private = settings.service_name.len != 0;
@@ -701,7 +707,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
                 linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.RestartRoot;
         }
     }
-    return execute(a, settings, ids, saved);
+    return execute(a, settings, ids, saved, false);
 }
 
 test "reject traversal and whiteouts targeting parent directories" {
@@ -772,7 +778,11 @@ pub fn execExisting(
     }
     settings.env = try mergeEnv(&env, settings.env, config.Env orelse &.{});
     try enter(if (saved.merged) "/mnt/merged" else "/mnt");
-    return execute(a, settings, saved.ids, null);
+    const ids = if (config.User.len == 0)
+        saved.ids
+    else
+        try saved.accounts.exec(config.User, saved.sharesPid());
+    return execute(a, settings, ids, null, config.User.len != 0);
 }
 
 const mergeEnv = @import("../container/launch.zig").mergeEnv;

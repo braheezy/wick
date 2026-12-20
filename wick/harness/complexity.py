@@ -26,7 +26,7 @@ EXCEPTIONS = {
     "engine/Session.zig:exchange": (60, 120),
     "engine/Session.zig:process": (57, 120),
     "fixture.zig:main": (66, 120),
-    "guest/rootfs.zig:run": (84, 124),
+    "guest/rootfs.zig:run": (81, 120),
     "guest/service.zig:receive": (81, 120),
     "replay/Bulk.zig:advance": (59, 120),
     "server.zig:exchange": (76, 125),

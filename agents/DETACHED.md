@@ -447,10 +447,12 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 Docker Engine API v1.52 ExecCreate, ExecStart and ExecInspect support one
 attached non-TTY command at a time inside a detached service. Both output
 streams must be attached. Managed pools support stdin with `exec -i` and
-Compose non-TTY exec. Privileged execution, user selection and
+Compose non-TTY exec. Privileged execution and
 detached exec are unsupported. The command inherits the image environment
 and working directory. Use `-e NAME=value` and `-w /absolute/path` to override
-them. Exec inherits the resolved service UID and GID with no new privileges.
+them. Exec inherits the resolved service UID and GID by default.
+Use `-u USER[:GROUP]` to override them for a single command. See
+[service users](COMPOSE.md#service-users) for account resolution and restrictions.
 
 Wick stages up to 8 KiB of request JSON in a private file with mode 0600.
 A run digit and a serial identify the file. Only dispatched commands advance
@@ -540,7 +542,7 @@ without an external interface.
 
 The [guest launcher](../wick/guest/isolation.zig) applies the same restrictions
 before each image command and each exec. It clears the capability bounding
-and ambient sets, drops supplementary groups, switches to the [resolved non-root IDs](COMPOSE.md#service-users), clears effective, permitted and inheritable capabilities, and sets
+and ambient sets, drops supplementary groups, switches to the [resolved IDs](COMPOSE.md#service-users), clears effective, permitted and inheritable capabilities, and sets
 `no_new_privs`. It installs the filter before executing the image program.
 A setup error prevents execution. PID 1 and privileged setup helpers remain
 outside the filter.
@@ -560,7 +562,7 @@ setting. The [create policy](../wick/container/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
 It rejects privileged mode, added capabilities, host IPC/UTS sharing,
 custom seccomp profiles, devices and additional groups. Exec rejects
-privileged mode and user overrides.
+privileged mode and zero IDs for host PID mode and PID namespace joiners.
 
 Run the offline checks on the pinned kernel with the stock Docker CLI.
 

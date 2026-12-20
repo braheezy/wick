@@ -105,8 +105,10 @@ comptime {
     std.debug.assert(allowed.len <= std.math.maxInt(u8));
 }
 
-pub fn restrict(ids: @import("../container/identity.zig").Ids) !void {
-    if (ids.uid == 0 or ids.gid == 0) return error.RootIdentity;
+pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool) !void {
+    // Only explicit exec overrides can select zero. The capability bounding
+    // set and no-new-privileges restrictions also apply to UID zero.
+    if (!exec_override and (ids.uid == 0 or ids.gid == 0)) return error.RootIdentity;
     const pr = linux.PR;
     // Drop the bounding set while CAP_SETPCAP is still effective. Refuse a
     // kernel with additional capabilities until its ABI has been reviewed.

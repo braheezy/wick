@@ -154,6 +154,7 @@ fn duplex(fd: i32, decoder: *Decoder) !void {
 pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
     const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
+        .User = opts.user,
         .AttachStdin = true,
         .WorkingDir = opts.directory,
         .Env = opts.env.items,

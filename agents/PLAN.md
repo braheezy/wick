@@ -23,11 +23,14 @@ alone does not establish engine support.
 1. Exercise the development stack with multiple files, YAML merges, nested
    defaults, profiles, env files, secrets, health and completion dependencies.
    Start with existing config, build, detached up, ps, logs, exec, run and
-   teardown. Close gaps in Compose version, pull,
-   --remove-orphans and exec -u. Check TTY behavior separately from -T.
+   teardown. Close gaps in Compose version, pull and
+   --remove-orphans. Check TTY behavior separately from -T.
 2. Extend Docker lifecycle tests for ephemeral loopback ports,
-   exec user overrides, time-filtered logs, templates, shared networks,
+   templates, shared networks,
    and age-filtered prune. Use disposable resources.
+   Run `python3 wick/harness/exec_user_test.py zig-out/bin/wick` for Docker
+   and Compose exec identities and `python3 wick/harness/exec_stream_test.py zig-out/bin/wick`
+   for bidirectional input, output and logs.
    Run `python3 wick/harness/copy_test.py zig-out/bin/wick`
    with a signed runtime to verify Docker cp for regular files and nested
    directories, stopped roots, restart persistence and rejected uploads.

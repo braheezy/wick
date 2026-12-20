@@ -35,6 +35,14 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
         .{ .ignore_unknown_fields = true },
     );
     defer parsed.deinit();
+    if (parsed.value.User.len != 0) {
+        const identity = @import("../container/identity.zig");
+        const spec = identity.execSpec(parsed.value.User) catch
+            return Server.respond(fd, "400 Bad Request", "{\"message\":\"invalid exec user\"}");
+        const shared = server.detached.host_pid or server.detached.pid_peer != null;
+        if (shared and identity.requiresPrivatePid(spec))
+            return Server.respond(fd, "403 Forbidden", "{\"message\":\"root exec requires a private PID namespace\"}");
+    }
     try parsed.value.validate();
 
     if (parsed.value.AttachStdin and (!server.primary().streams or server.pool == null))

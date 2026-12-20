@@ -216,10 +216,18 @@ as the GID to avoid inheriting group zero. Specify both IDs for portability.
 
 The [guest launcher](../wick/container/identity.zig) reads regular `/etc/passwd` and
 `/etc/group` files from the image before mounting project files. Each file
-is limited to 64 KiB. The user specification is limited to 127 bytes. Root,
-GID zero, unknown names and supplementary groups are unsupported. Unknown
-accounts fail during guest setup with exit 126. Exec, probes and restarts
-reuse the resolved IDs. Per-exec user overrides are unsupported.
+is limited to 64 KiB. The user specification is limited to 127 bytes. Service startup
+rejects root and GID zero. Unknown accounts fail during guest setup with
+exit 126. Probes and restarts reuse the resolved service IDs.
+
+Docker and Compose exec accept `-u USER[:GROUP]` or `--user`. Named accounts
+resolve against a snapshot taken before the first service command. Changes
+to account files during the service lifetime do not affect exec resolution.
+Explicit `root` or `0` selects UID and GID zero for that command only.
+Wick denies zero IDs for containers joining another service's PID namespace
+or the guest host PID namespace. Exec still clears all capabilities and
+supplementary groups and applies no-new-privileges and seccomp. UID zero
+can modify root-owned files where owner permissions allow it.
 
 Wick exposes live project files and new volume roots as owned by 65534.
 Selecting a user does not change their ownership or map a Mac account.

@@ -229,6 +229,7 @@ pub const InlineExec = struct {
     // Called only after ExecConfig.validate. Fall back without truncation.
     pub fn pack(config: ExecConfig) InlineExec {
         if (config.AttachStdin) return .{ .stdin = true };
+        if (config.User.len != 0) return .{};
         if (config.WorkingDir.len != 0 or (config.Env != null and config.Env.?.len != 0)) return .{};
         var result: InlineExec = .{};
         for (config.Cmd) |arg| {
@@ -332,8 +333,9 @@ pub const ExecConfig = struct {
 
     pub fn validate(self: ExecConfig) !void {
         if (self.Cmd.len == 0 or self.Cmd.len > 32 or self.Cmd[0].len == 0 or
-            self.Privileged or self.User.len != 0 or self.Tty or
+            self.Privileged or self.Tty or
             self.Detach or !self.AttachStdout or !self.AttachStderr) return error.UnsupportedExec;
+        if (self.User.len != 0) _ = try @import("../container/identity.zig").execSpec(self.User);
         if (self.WorkingDir.len != 0 and self.WorkingDir[0] != '/') return error.InvalidDirectory;
         if (std.mem.indexOfScalar(u8, self.WorkingDir, 0) != null) return error.InvalidDirectory;
         for (self.Cmd) |arg| {

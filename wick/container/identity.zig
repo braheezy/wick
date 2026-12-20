@@ -1,5 +1,5 @@
 // Docker Engine API v1.52 Config.User and OCI image-spec v1.1.0
-// config.md User. Wick requires nonzero IDs and clears supplementary groups.
+// config.md User. Service launch requires nonzero IDs and clears supplementary groups.
 const std = @import("std");
 const Str = []const u8;
 const Io = std.Io;
@@ -66,27 +66,9 @@ pub const Spec = struct {
 // no account database. Never consult a service-controlled file on exec.
 pub fn resolve(io: Io, root: Io.Dir, text: Str) !Ids {
     if (text.len == 0) return .{ .uid = 65534, .gid = 65534 };
-    const spec = try Spec.parse(text);
-    var storage: [65537]u8 = undefined;
-    const user = spec.user;
-    var uid = user.id;
-    var gid: ?u32 = null;
-    if (uid == null or spec.group == null) {
-        const passwd = try read(io, root, "passwd", &storage);
-        if (try lookup(passwd, user, spec.group == null)) |entry| {
-            uid = entry.uid;
-            gid = entry.gid;
-        } else if (uid == null) return error.UnknownImageUser;
-    }
-    if (spec.group) |group| {
-        gid = group.id orelse blk: {
-            const groups = try read(io, root, "group", &storage);
-            const entry = try lookup(groups, group, false) orelse return error.UnknownImageGroup;
-            break :blk entry.uid;
-        };
-    }
-    // An unlisted numeric UID must not silently inherit the launcher's GID 0.
-    return .{ .uid = uid.?, .gid = gid orelse uid.? };
+    var accounts: Accounts = undefined;
+    accounts.capture(io, root);
+    return accounts.service(text);
 }
 
 fn read(io: Io, root: Io.Dir, name: Str, storage: []u8) !Str {
@@ -95,6 +77,12 @@ fn read(io: Io, root: Io.Dir, name: Str, storage: []u8) !Str {
         return err;
     };
     defer etc.close(io);
+    // No image process has run yet. Reject special files before opening a FIFO.
+    const stat = etc.statFile(io, name, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.FileNotFound) return "";
+        return err;
+    };
+    if (stat.kind != .file) return error.InvalidAccountFile;
     const file = etc.openFile(io, name, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return "";
         return err;
@@ -128,6 +116,90 @@ fn lookup(data: Str, key: Key, primary: bool) !?Record {
     return null;
 }
 
+// Docker Engine v1.52 ExecConfig.User. Zero must be requested explicitly.
+// Image aliases cannot confer uid or gid zero through account lookup.
+pub fn execSpec(text: Str) !Spec {
+    if (text.len > max) return error.InvalidUser;
+    var parts = std.mem.splitScalar(u8, text, ':');
+    const user = try execKey(parts.first());
+    const group = if (parts.next()) |part| try execKey(part) else null;
+    if (parts.next() != null) return error.InvalidUser;
+    return .{ .user = user, .group = group };
+}
+
+fn execKey(text: Str) !Key {
+    if (std.mem.eql(u8, text, "root") or std.mem.eql(u8, text, "0"))
+        return .{ .text = text, .id = 0 };
+    return Key.parse(text);
+}
+
+pub fn requiresPrivatePid(spec: Spec) bool {
+    if (spec.user.id == 0) return true;
+    return if (spec.group) |group| group.id == 0 else false;
+}
+
+// Anonymous launch-record pages are shared with the supervisor. Only the
+// actual bytes read are touched. Never reopen a service-controlled database.
+const Database = struct {
+    bytes: [65537]u8,
+    len: ?usize,
+
+    fn capture(self: *Database, io: Io, root: Io.Dir, name: Str) void {
+        const data = read(io, root, name, &self.bytes) catch {
+            self.len = null;
+            return;
+        };
+        self.len = data.len;
+    }
+
+    fn dataSlice(self: *const Database) !Str {
+        return self.bytes[0 .. self.len orelse return error.InvalidAccountFile];
+    }
+};
+
+pub const Accounts = struct {
+    passwd: Database,
+    groups: Database,
+
+    pub fn capture(self: *Accounts, io: Io, root: Io.Dir) void {
+        self.passwd.capture(io, root, "passwd");
+        self.groups.capture(io, root, "group");
+    }
+
+    pub fn service(self: *const Accounts, text: Str) !Ids {
+        if (text.len == 0) return .{ .uid = 65534, .gid = 65534 };
+        return self.lookupIds(try Spec.parse(text));
+    }
+
+    pub fn exec(self: *const Accounts, text: Str, shared_pid: bool) !Ids {
+        const spec = try execSpec(text);
+        if (shared_pid and requiresPrivatePid(spec)) return error.SharedPidIdentity;
+        return self.lookupIds(spec);
+    }
+
+    fn lookupIds(self: *const Accounts, spec: Spec) !Ids {
+        var uid = spec.user.id;
+        var gid: ?u32 = null;
+        if (uid == 0) {
+            gid = 0;
+        } else if (uid == null or spec.group == null) {
+            const data = try self.passwd.dataSlice();
+            if (try lookup(data, spec.user, spec.group == null)) |entry| {
+                uid = entry.uid;
+                gid = entry.gid;
+            } else if (uid == null) return error.UnknownImageUser;
+        }
+        if (spec.group) |group| {
+            gid = group.id orelse blk: {
+                const entry = try lookup(try self.groups.dataSlice(), group, false) orelse
+                    return error.UnknownImageGroup;
+                break :blk entry.uid;
+            };
+        }
+        return .{ .uid = uid.?, .gid = gid orelse uid.? };
+    }
+};
+
 test "image users resolve nonzero credentials with optional group override" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -145,4 +217,29 @@ test "image users resolve nonzero credentials with optional group override" {
         try t.expectError(error.RootIdentity, resolve(t.io, tmp.dir, bad));
     for ([_]Str{ "-1", "4294967295", ":", "1:", "1:2:3", "a/b", "a\x00b" }) |bad|
         try t.expectError(error.InvalidUser, Spec.parse(bad));
+}
+
+test "only explicit private exec requests may select zero identities" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "etc", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/passwd", .data = "alias:x:0:1::/:\napp:x:123:456::/:\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/group", .data = "team:x:789:\nadmin:x:0:\n" });
+    var accounts: Accounts = undefined;
+    accounts.capture(t.io, tmp.dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/passwd", .data = "app:x:1:1::/:\n" });
+    try t.expectEqual(Ids{ .uid = 123, .gid = 456 }, try accounts.exec("app", true));
+    try t.expectEqual(Ids{ .uid = 0, .gid = 789 }, try accounts.exec("root:team", false));
+    try t.expectEqual(Ids{ .uid = 123, .gid = 0 }, try accounts.exec("app:0", false));
+    for ([_]Str{ "root", "root:root", "0", "0:0" }) |text| {
+        try t.expectEqual(Ids{ .uid = 0, .gid = 0 }, try accounts.exec(text, false));
+        try t.expectError(error.RootIdentity, accounts.service(text));
+    }
+    for ([_]Str{ "root", "0:123", "app:root", "1:0" }) |text|
+        try t.expectError(error.SharedPidIdentity, accounts.exec(text, true));
+    for ([_]Str{ "alias", "123:admin" }) |text|
+        try t.expectError(error.RootIdentity, accounts.exec(text, false));
+    for ([_]Str{ "", ":1", "root:", "1:2:3", "root\x00", "-1" }) |bad|
+        try t.expectError(error.InvalidUser, execSpec(bad));
 }
