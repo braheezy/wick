@@ -1063,15 +1063,28 @@ const Pool = struct {
         return "1 V +\n";
     }
 
+    fn mutate(self: *Pool, frame: []const u8) ![]const u8 {
+        if (std.mem.startsWith(u8, frame, "1 V W ")) return self.checkpoint(frame);
+        if (std.mem.startsWith(u8, frame, "1 V A ")) {
+            @import("../copy/guest.zig").run(self, frame) catch return "1 V !\n";
+            return "1 V +\n";
+        }
+        return if (try @import("../volumes/volume_guest.zig").change(frame)) "1 V +\n" else "1 V !\n";
+    }
+
+    fn mutationReady(self: *Pool) bool {
+        if (self.mutation_len == 0) return false;
+        const frame = self.mutation[0..self.mutation_len];
+        if (!std.mem.startsWith(u8, frame, "1 V A ")) return true;
+        const slot = std.fmt.parseInt(u16, frame[6 .. frame.len - 1], 10) catch return true;
+        if (slot >= self.slots.len) return true;
+        const live = if (self.slots[slot]) |*l| l else return true;
+        return live.polls[4].fd < 0;
+    }
+
     fn cycle(self: *Pool) !bool {
-        if (self.mutation_len != 0) {
-            const frame = self.mutation[0..self.mutation_len];
-            const reply: []const u8 = if (std.mem.startsWith(u8, frame, "1 V W "))
-                self.checkpoint(frame)
-            else if (try @import("../volumes/volume_guest.zig").change(frame))
-                "1 V +\n"
-            else
-                "1 V !\n";
+        if (self.mutationReady()) {
+            const reply = try self.mutate(self.mutation[0..self.mutation_len]);
             self.mutation_len = 0;
             try self.send('V', 0, reply);
             return self.done;

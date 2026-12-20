@@ -42,8 +42,8 @@ pub const Frame = struct {
         if (payload.len < 2) return error.BadStreamFrame;
         const n = try length(payload[1..]);
         switch (payload[0]) {
-            'O', 'E' => if (n == 0) return error.BadStreamFrame,
-            'I', 'P' => if (n != 0) return error.BadStreamFrame,
+            'O', 'E', 'T' => if (n == 0) return error.BadStreamFrame,
+            'I', 'P', 'C' => if (n != 0) return error.BadStreamFrame,
             else => return error.BadStreamFrame,
         }
         return .{ .kind = payload[0], .size = n };

@@ -241,7 +241,7 @@ pub fn save(store: Store, arena: Allocator, name: Str, out: *std.Io.Writer) !voi
 }
 
 // RFC 9112 §§6–7. A single absolute deadline covers all socket progress.
-const Transfer = struct {
+pub const Transfer = struct {
     fd: i32,
     io: std.Io,
     deadline: i96,
@@ -282,7 +282,7 @@ const Transfer = struct {
         if (!std.mem.eql(u8, &pair, "\r\n")) return error.InvalidChunk;
     }
 
-    fn upload(self: *Transfer, bytes: []u8, length: ?usize) !Str {
+    pub fn upload(self: *Transfer, bytes: []u8, length: ?usize) !Str {
         if (length) |n| {
             if (n > bytes.len) return error.InvalidSize;
             try self.read(bytes[0..n]);
@@ -310,7 +310,7 @@ const Transfer = struct {
         return error.TooManyChunks;
     }
 
-    fn send(self: *Transfer, bytes: Str) !void {
+    pub fn send(self: *Transfer, bytes: Str) !void {
         var rest = bytes;
         while (rest.len != 0) {
             try self.ready(std.c.POLL.OUT);

@@ -8,7 +8,7 @@ const pages = @import("../images/pages.zig");
 const Str = []const u8;
 const runtime = @import("../container/runtime_secrets.zig");
 
-fn safe(name: Str) !void {
+pub fn safe(name: Str) !void {
     var parts = std.mem.splitScalar(u8, name, '/');
     var depth: usize = 0;
     while (parts.next()) |part| {
@@ -24,7 +24,7 @@ fn parent(io: Io, root: Io.Dir, path: Str) !Io.Dir {
     return walkParent(io, root, path, true);
 }
 
-fn walkParent(io: Io, root: Io.Dir, path: Str, create: bool) !Io.Dir {
+pub fn walkParent(io: Io, root: Io.Dir, path: Str, create: bool) !Io.Dir {
     var dir = try root.openDir(io, ".", .{});
     errdefer dir.close(io);
     var parts = std.mem.splitScalar(u8, path, '/');

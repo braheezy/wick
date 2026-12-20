@@ -287,6 +287,21 @@ fn takeJoin(self: *Session, i: usize, peer: @import("Detached.zig").PidPeer) !?[
     return self.signal_frame[0 .. end + 4];
 }
 
+fn exchangePage(self: *Session, server: *Server, slot: u16) !usize {
+    const kind = self.transfer.frame.kind;
+    const result = if (kind == 'C' or kind == 'T') blk: {
+        const store = &self.server.volume_store;
+        if (store.op != .archive or store.slot_index != slot or !self.volume_pending) return error.BadCopyFrame;
+        break :blk try store.copy.exchange(&self.transfer);
+    } else try server.detached.attach.exchange(server, &self.transfer);
+    const reply = if (result) |n|
+        try std.fmt.bufPrint(&self.response, "1 b {c} {d}\n", .{ Server.slots.id(slot), n })
+    else
+        try std.fmt.bufPrint(&self.response, "1 b {c} -\n", .{server.number});
+    self.response[1] = Server.slots.bank(slot);
+    return reply.len;
+}
+
 fn process(self: *Session) !usize {
     if (self.build) |*build| return build.exchange(self.frames[0][0..self.lengths[0]], &self.response);
     if (self.probe) |id| {
@@ -357,15 +372,7 @@ fn process(self: *Session) !usize {
             const slot = try Server.slots.resolve(line[1], line[4], pool.all().len);
             server = pool.all()[slot];
             line[1] = ' ';
-            if (line[2] == 'B') {
-                const result = try server.detached.attach.exchange(server, &self.transfer);
-                const reply = if (result) |n|
-                    try std.fmt.bufPrint(&self.response, "1 b {c} {d}\n", .{ server.number, n })
-                else
-                    try std.fmt.bufPrint(&self.response, "1 b {c} -\n", .{server.number});
-                self.response[1] = Server.slots.bank(slot);
-                return reply.len;
-            }
+            if (line[2] == 'B') return self.exchangePage(server, slot);
             if (line[2] == 'l' and self.commands[slot].lifecycle.load(.acquire) != 0)
                 return error.BadGuestFrame;
             if (line[2] == 's' and self.commands[slot].stats.load(.acquire) != 0)

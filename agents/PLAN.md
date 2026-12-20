@@ -11,9 +11,15 @@ alone does not establish engine support.
    Start with existing config, build, detached up, ps, logs, exec, run and
    teardown. Close gaps in Compose version, pull,
    --remove-orphans and exec -u. Check TTY behavior separately from -T.
-2. Extend Docker lifecycle tests for ephemeral loopback ports, cp both ways,
+2. Extend Docker lifecycle tests for ephemeral loopback ports,
    exec user overrides, time-filtered logs, templates, shared networks,
    and age-filtered prune. Use disposable resources.
+   Run `python3 wick/harness/copy_test.py zig-out/wick-local/bin/wick`
+   with a signed runtime to verify Docker cp for regular files and nested
+   directories, stopped roots, restart persistence and rejected uploads.
+   The pool handles one archive at a time with a 16 MiB budget including
+   framing. Remaining gaps include links, ownership preservation (-a),
+   larger transfers and containers before first start.
    Context and login use Docker's configuration. Context selection does
    not change Wick's managed engine routing.
 3. Run the offline Bake fixture before live build tests. Buildx currently evaluates HCL.

@@ -1,5 +1,4 @@
 Docker CLI
-docker cp
 docker ps -a --filter (beyond status and label)
 docker logs --tail 30|50 <container>
 docker logs <container> --since=2m|5m

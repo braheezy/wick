@@ -134,7 +134,7 @@ comptime {
     std.debug.assert(ring.address % @alignOf(Block) == 0);
 }
 
-fn blocks(pages: *ring.Region) *volatile [wire.capacity / width]Block {
+pub fn blocks(pages: *ring.Region) *volatile [wire.capacity / width]Block {
     return @ptrCast(@alignCast(pages));
 }
 

@@ -69,6 +69,7 @@ lose_exit: bool = false,
 replacement: bool = false,
 catalog: @import("images/catalog.zig").Cache = .{},
 import_cache: @import("images/archive.zig").DiffCache = .{},
+archive_socket: ?*@import("copy/Socket.zig") = null,
 registry: @import("pull.zig").Registry = .{},
 image_store: ?@import("images/image.zig").Store = null,
 scheduled: bool = false,
@@ -284,6 +285,7 @@ pub const Request = struct {
         var length: usize = 0;
         const upload = std.mem.eql(u8, method, "POST") and
             std.mem.eql(u8, std.mem.sliceTo(path, '?'), "/images/load");
+        const copy = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/containers/") and std.mem.endsWith(u8, std.mem.sliceTo(path, '?'), "/archive");
         var registry_auth: ?[]const u8 = null;
         var chunked = false;
         var has_length = false;
@@ -294,7 +296,7 @@ pub const Request = struct {
                 registry_auth = std.mem.trim(u8, line[key.len..], " \t");
             }
             if (std.ascii.startsWithIgnoreCase(line, "Transfer-Encoding:")) {
-                if (!upload or chunked or
+                if ((!upload and !copy) or chunked or
                     !std.ascii.eqlIgnoreCase(line, "Transfer-Encoding: chunked"))
                     return error.BadRequest;
                 chunked = true;
@@ -305,14 +307,14 @@ pub const Request = struct {
                 length = try std.fmt.parseInt(usize, std.mem.trim(u8, line[15..], " "), 10);
             }
         }
-        if (upload) {
+        if (upload or copy) {
             if (chunked == has_length or length > @import("images/archive.zig").max_bytes)
                 return error.BadRequest;
             return .{
                 .method = method,
                 .path = path,
                 .body = buffer[end + 4 .. count],
-                .upload = true,
+                .upload = upload,
                 .length = if (chunked) null else length,
             };
         }
@@ -786,6 +788,7 @@ fn waitReady(self: *Server, fd: i32, allow_unprobed: bool) !void {
 
 fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8, post: bool) !void {
     std.debug.assert(self.state != .empty);
+    if (std.mem.eql(u8, action, "/archive")) return @import("copy/Transaction.zig").start(self, fd, request);
     if (post and (std.mem.eql(u8, action, "/wick-ready") or std.mem.eql(u8, action, "/wick-health")))
         return self.waitReady(fd, std.mem.eql(u8, action, "/wick-ready"));
     if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))
@@ -1044,6 +1047,7 @@ pub fn acceptRequest(self: *Server) !void {
 
 pub fn releaseClient(self: *Server, fd: i32) void {
     if (self.retains(fd)) return;
+    if (self.archive_socket) |socket| if (socket.fd == fd) return;
     if (self.pool) |pool| {
         if (pool.events.retains(fd)) return;
         if (pool.target) |record| if (record.retains(fd)) return;

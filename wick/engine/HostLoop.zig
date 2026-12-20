@@ -23,6 +23,10 @@ occupied: Readers = .empty,
 preparations: [@import("../compose/wire.zig").parallel_max]Preparation = @splat(.{}),
 follow: Follow = .{},
 transfer: Transfer = .{},
+archive: @import("../copy/Socket.zig") = .{},
+archive_watch: Watch = .{},
+archive_byte: [1]u8 = undefined,
+owner: ?*Server = null,
 upload_ticket: u64 = 0,
 timer: xev.Completion = .{},
 timer_armed: bool = false,
@@ -449,6 +453,8 @@ pub fn create(server: *Server, notify: i32) !*HostLoop {
     self.guest.arm(&self.loop, notify, &.{});
     self.shutdown.arm(&self.loop, server.shutdown_fd, &.{});
     self.listener.arm(&self.loop, server.listener, &.{});
+    self.owner = server;
+    server.archive_socket = &self.archive;
     return self;
 }
 
@@ -456,6 +462,8 @@ pub fn destroy(self: *HostLoop) void {
     // No pool or in-flight callbacks after the session worker joins.
     self.loop.deinit();
     self.transfer.finish(true);
+    self.archive.finish(null);
+    if (self.owner) |server| server.archive_socket = null;
     if (self.follow.worker != null) self.follow.join();
     if (self.follow.scans != 0) std.log.info("workspace scans={d}", .{self.follow.scans});
     for (&self.preparations) |*job| job.finish(self, true);
@@ -564,7 +572,7 @@ fn idleExpired(ctx: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result
 // can disappear automatically. Timer callbacks never perform teardown.
 fn idle(self: *HostLoop, server: *Server) bool {
     if (server.idle_seconds == 0) return false;
-    if (self.occupied.count() != 0 or self.transfer.worker != null or
+    if (self.occupied.count() != 0 or self.transfer.worker != null or self.archive.thread != null or
         server.volume_store.op != .idle or server.pool.?.preparing() != null)
     {
         self.idle_since = null;
@@ -612,6 +620,15 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
             if (self.shutdown.ready) {
                 server.stopping = true;
                 return .client;
+            }
+            if (self.archive.thread != null) {
+                if (!self.archive.armed) {
+                    self.archive_watch.arm(&self.loop, self.archive.signal[0], &self.archive_byte);
+                    self.archive.armed = true;
+                } else if (self.archive_watch.ready) {
+                    self.archive.finish(server);
+                    return .client;
+                }
             }
             if (self.transfer.watch.ready) {
                 self.transfer.finish(false);

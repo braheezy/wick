@@ -45,7 +45,8 @@ const View = struct {
 names: [mounts.volumes_max]Name = undefined,
 count: usize = 0,
 slot_index: u16 = 0,
-op: enum { idle, scan, create, mount, remove, initialize, snapshot, apply } = .idle,
+op: enum { idle, scan, create, mount, remove, initialize, snapshot, apply, archive } = .idle,
+copy: @import("../copy/Transaction.zig") = .{},
 fd: i32 = -1,
 pending: Name = .{},
 inventory: wire.Packet = .{},
@@ -71,6 +72,7 @@ pub fn clear(self: *Volumes) void {
     for (self.names[0..self.count]) |*item| item.tags.clear();
     self.count = 0;
     self.pending.tags.clear();
+    self.copy.clear();
 }
 
 pub fn begin(self: *Volumes) void {
@@ -203,6 +205,7 @@ fn busy(fd: i32) !void {
 
 pub fn command(self: *const Volumes, output: []u8) !usize {
     std.debug.assert(self.op != .idle);
+    if (self.op == .archive) return (try std.fmt.bufPrint(output, "1 V A {d}\n", .{self.slot_index})).len;
     if (self.op == .scan) {
         @memcpy(output[0..6], "1 V L\n");
         return 6;
@@ -236,6 +239,15 @@ fn finishCheckpoint(wb: *Server.Writeback, applying: bool) !void {
 
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     if (self.op == .idle) return error.UnexpectedVolumeReply;
+    if (self.op == .archive) {
+        const moved = self.copy.finish(server, self.fd, std.mem.eql(u8, data, "+")) catch false;
+        self.copy.clear();
+        if (!moved) Server.close(self.fd);
+        self.fd = -1;
+        self.slot_index = 0;
+        self.op = .idle;
+        return;
+    }
     if (self.op == .scan) {
         if (std.mem.cutPrefix(u8, data, "T ")) |text| return self.inventory.append(text);
         if (std.mem.eql(u8, data, "-")) {
