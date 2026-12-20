@@ -2,76 +2,19 @@ const std = @import("std");
 const Str = []const u8;
 const Args = []const [:0]const u8;
 const eq = std.mem.eql;
-const Row = struct { name: Str, summary: Str, syntax: Str = "" };
-
-const root = [_]Row{
-    .{ .name = "Common commands", .summary = "" },
-    .{ .name = "run", .summary = "Run a command in a new container", .syntax = "[OPTIONS] IMAGE [COMMAND...]" },
-    .{ .name = "ps", .summary = "List containers" },
-    .{ .name = "exec", .summary = "Run a command in a running container" },
-    .{ .name = "logs", .summary = "Read container output" },
-    .{ .name = "compose", .summary = "Manage a multi-service project", .syntax = "[OPTIONS] COMMAND" },
-    .{ .name = "build", .summary = "Build and load a local image", .syntax = "[OPTIONS] PATH" },
-    .{ .name = "Images and builds", .summary = "" },
-    .{ .name = "images", .summary = "List local images" },
-    .{ .name = "pull", .summary = "Download an image" },
-    .{ .name = "login", .summary = "Sign in to a registry" },
-    .{ .name = "logout", .summary = "Remove registry credentials" },
-    .{ .name = "buildx", .summary = "Build images and evaluate Bake files", .syntax = "COMMAND" },
-    .{ .name = "Local environment", .summary = "" },
-    .{ .name = "engine", .summary = "Manage the local virtual machine", .syntax = "COMMAND" },
-    .{ .name = "docker", .summary = "Connect Docker tools to Wick", .syntax = "setup" },
-    .{ .name = "context", .summary = "Manage Docker contexts" },
-    .{ .name = "info", .summary = "Show engine information" },
-    .{ .name = "version", .summary = "Show client and engine versions" },
-};
-const engine = [_]Row{
-    .{ .name = "Commands", .summary = "" },
-    .{ .name = "start", .summary = "Start the local engine", .syntax = "[--project-ro DIR | --project-rw DIR]" },
-    .{ .name = "restart", .summary = "Restart the engine", .syntax = "[--project-ro DIR | --project-rw DIR]" },
-    .{ .name = "stop", .summary = "Shut down the engine" },
-    .{ .name = "status", .summary = "Check whether the engine is running" },
-    .{ .name = "logs", .summary = "Read engine logs" },
-    .{ .name = "doctor", .summary = "Check the installation" },
-    .{ .name = "socket", .summary = "Print the Docker socket address" },
-    .{ .name = "config", .summary = "View or change VM defaults", .syntax = "[--cpus 1..4] [--memory 2G|4G|8G] [--idle-seconds N]" },
-    .{ .name = "login", .summary = "Control startup at macOS login", .syntax = "on|off" },
-};
-const compose = [_]Row{
-    .{ .name = "Project", .summary = "" },
-    .{ .name = "config", .summary = "Validate or render the project", .syntax = "[--no-env-resolution] [--format json | --services | --images | --profiles | -q]" },
-    .{ .name = "plan", .summary = "Preview startup", .syntax = "[SERVICE...]" },
-    .{ .name = "build", .summary = "Build service images", .syntax = "[--builder NAME] [--with-dependencies] [--print] [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]" },
-    .{ .name = "Lifecycle", .summary = "" },
-    .{ .name = "up", .summary = "Create and start services", .syntax = "-d [--scale SERVICE=N] [-t SECONDS] [--build | --no-build] [--force-recreate] [--no-deps] [SERVICE...]" },
-    .{ .name = "start", .summary = "Start existing containers", .syntax = "[SERVICE...]" },
-    .{ .name = "stop", .summary = "Stop services", .syntax = "[-t SECONDS] [SERVICE...]" },
-    .{ .name = "restart", .summary = "Restart services", .syntax = "[-t SECONDS] [SERVICE...]" },
-    .{ .name = "down", .summary = "Stop and remove services", .syntax = "[-t SECONDS] [SERVICE...]" },
-    .{ .name = "Inspect and run", .summary = "" },
-    .{ .name = "ps", .summary = "List service containers", .syntax = "[-a] [-q | --services | --format json] [--status STATE] [SERVICE...]" },
-    .{ .name = "logs", .summary = "Read service output", .syntax = "[-f] [-t] [--tail N] [--index N] [--no-log-prefix] [SERVICE...]" },
-    .{ .name = "exec", .summary = "Run a command in a service", .syntax = "[-T] [--index N] [-e KEY=VALUE] [-w DIR] SERVICE COMMAND..." },
-    .{ .name = "run", .summary = "Run a one-off container", .syntax = "--rm [-T] [--no-deps] [-e KEY=VALUE] [-w DIR] SERVICE [COMMAND...]" },
-};
-const buildx = [_]Row{
-    .{ .name = "Commands", .summary = "" },
-    .{ .name = "build", .summary = "Build with explicit output options", .syntax = "[OPTIONS] PATH" },
-    .{ .name = "bake", .summary = "Build targets from HCL, JSON or Compose", .syntax = "[-f FILE] [--set KEY=VALUE] [--print] [TARGET...]" },
-    .{ .name = "version", .summary = "Show the Buildx version" },
-    .{ .name = "imagetools", .summary = "Inspect or create registry manifests", .syntax = "inspect|create [OPTIONS] IMAGE..." },
-};
-const docker = [_]Row{ .{ .name = "Commands", .summary = "" }, .{ .name = "setup", .summary = "Create the Wick Docker context" } };
+const catalog = @import("catalog.zig");
+const Row = catalog.Row;
+const root = catalog.root;
 
 pub fn flag(arg: Str) bool {
     return eq(u8, arg, "-h") or eq(u8, arg, "--help");
 }
 
 fn children(name: Str) ?[]const Row {
-    if (eq(u8, name, "engine")) return &engine;
-    if (eq(u8, name, "compose")) return &compose;
-    if (eq(u8, name, "buildx")) return &buildx;
-    if (eq(u8, name, "docker")) return &docker;
+    if (eq(u8, name, "engine")) return &catalog.engine;
+    if (eq(u8, name, "compose")) return &catalog.compose;
+    if (eq(u8, name, "buildx")) return &catalog.buildx;
+    if (eq(u8, name, "docker")) return &catalog.docker;
     return null;
 }
 
@@ -83,13 +26,14 @@ fn lookup(rows: []const Row, name: Str) ?Row {
 const Page = struct {
     out: *std.Io.Writer,
     purple: Str,
+    bold: Str,
     reset: Str,
 
     fn list(self: Page, rows: []const Row) !void {
         for (rows) |row| {
             if (row.summary.len == 0) {
-                try self.out.print("\n{s}{s}{s}\n", .{ self.purple, row.name, self.reset });
-            } else try self.out.print("  {s:<14}{s}\n", .{ row.name, row.summary });
+                try self.out.print("\n{s}{s}:{s}\n", .{ self.bold, row.name, self.reset });
+            } else try self.out.print("  {s}{s:<14}{s}{s}\n", .{ self.purple, row.name, self.reset, row.summary });
         }
     }
 
@@ -100,12 +44,13 @@ const Page = struct {
             item = lookup(rows orelse return error.UnknownCommand, part) orelse return error.UnknownCommand;
             rows = if (i == 0) children(part) else null;
         }
-        try self.out.print("{s}\n\n{s}Usage{s}\n  wick", .{ item.summary, self.purple, self.reset });
+        try self.out.print("{s}\n\n{s}Usage:{s}\n  {s}wick", .{ item.summary, self.bold, self.reset, self.purple });
         for (path) |part| try self.out.print(" {s}", .{part});
+        try self.out.writeAll(self.reset);
         var width_used: usize = 6;
         for (path) |part| width_used += part.len + 1;
-        var options = std.mem.tokenizeScalar(u8, item.syntax, ' ');
-        while (options.next()) |word| {
+        var words = std.mem.tokenizeScalar(u8, item.syntax, ' ');
+        while (words.next()) |word| {
             if (width_used + word.len + 1 > 76) {
                 try self.out.writeAll("\n     ");
                 width_used = 5;
@@ -116,11 +61,47 @@ const Page = struct {
         try self.out.writeByte('\n');
         if (rows) |commands| try self.list(commands);
         try self.footer(path, item);
+        try self.options(path, item);
+    }
+
+    fn options(self: Page, path: Args, item: Row) !void {
+        try self.heading("Options");
+        try self.option("-h, --help", "Show help for this command");
+        if (path.len == 2 and eq(u8, path[0], "compose") and eq(u8, item.name, "up")) {
+            try self.option("-d, --detach", "Run in the background");
+            try self.option("    --wait", "Wait for running or healthy services (implies -d)");
+            try self.option("    --force-recreate", "Replace selected containers");
+            try self.option("    --no-recreate", "Keep existing containers despite changes");
+            try self.option("    --build", "Build images before starting");
+            try self.option("    --no-build", "Skip image builds");
+            try self.option("    --no-deps", "Skip dependencies");
+            try self.option("    --scale SERVICE=N", "Set the replica count");
+            try self.option("-t, --timeout SECONDS", "Override the stop grace period");
+        }
+        if (path.len > 0 and eq(u8, path[0], "compose")) {
+            try self.heading("Project options before the command");
+            try self.option("-f, --file FILE", "Read a Compose file (repeatable)");
+            try self.option("-p, --project-name NAME", "Set the project name");
+            try self.option("    --env-file FILE", "Load variables from a file");
+            try self.option("    --profile NAME", "Enable a service profile");
+            try self.option("    --parallel N", "Limit concurrent preparations");
+            try self.option("    --dry-run", "Preview the plan");
+        }
+        try self.heading("Global options");
+        try self.option("    --color WHEN", "Color Wick help (auto, always, never)");
+    }
+
+    fn heading(self: Page, title: Str) !void {
+        try self.out.print("\n{s}{s}:{s}\n", .{ self.bold, title, self.reset });
+    }
+
+    fn option(self: Page, key: Str, description: Str) !void {
+        try self.out.print("  {s:<28}{s}\n", .{ key, description });
     }
 
     fn footer(self: Page, path: Args, item: Row) !void {
         if (path.len == 0) {
-            try self.out.print("\n{s}More Docker commands{s}\n ", .{ self.purple, self.reset });
+            try self.out.print("\n{s}More Docker commands:{s}\n ", .{ self.bold, self.reset });
             var width: usize = 1;
             for (std.meta.fieldNames(@import("../runtime/docker.zig").Command)) |name| {
                 if (lookup(&root, name) != null) continue;
@@ -128,12 +109,10 @@ const Page = struct {
                     try self.out.writeAll("\n ");
                     width = 1;
                 }
-                try self.out.print(" {s}", .{name});
+                try self.out.print(" {s}{s}{s}", .{ self.purple, name, self.reset });
                 width += name.len + 1;
             }
             try self.out.writeAll("\n\nTry wick run --rm alpine uname -m or wick help COMMAND.\n");
-        } else if (eq(u8, path[0], "compose")) {
-            try self.out.writeAll("\nProject options before COMMAND\n  -f FILE  -p PROJECT  --profile NAME  --env-file FILE\n  --dry-run  --parallel N\n");
         } else if (eq(u8, item.name, "bake")) {
             try self.out.writeAll("\n  wick buildx bake -f docker-bake.hcl --print web\n");
         } else if (eq(u8, item.name, "run")) {
@@ -142,7 +121,21 @@ const Page = struct {
     }
 };
 
-pub fn show(a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {
+pub const Color = enum { auto, always, never };
+
+pub fn parseColor(args: *Args) !Color {
+    if (args.len == 0) return .auto;
+    const key = args.*[0];
+    const raw = if (eq(u8, key, "--color")) blk: {
+        if (args.len < 2) return error.MissingColor;
+        args.* = args.*[1..];
+        break :blk args.*[0];
+    } else std.mem.cutPrefix(u8, key, "--color=") orelse return .auto;
+    args.* = args.*[1..];
+    return std.meta.stringToEnum(Color, raw) orelse error.InvalidColor;
+}
+
+pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {
     const explicit = args.len != 0 and eq(u8, args[0], "help");
     const path = if (explicit) args[1..] else if (args.len == 0 or (args.len == 1 and children(args[0]) != null)) args else blk: {
         if (args.len > 3 or !flag(args[args.len - 1])) return null;
@@ -154,8 +147,8 @@ pub fn show(a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {
     if (path.len > 0 and lookup(&root, path[0]) == null and !explicit) return null;
     if (path.len == 1 and @import("../runtime/docker.zig").supports(path[0]) and !eq(u8, path[0], "run") and !explicit) return null;
     var output: std.Io.Writer.Allocating = .init(a);
-    const color = isatty(1) == 1 and env.getPosix("NO_COLOR") == null and !eq(u8, env.getPosix("TERM") orelse "", "dumb");
-    const page = Page{ .out = &output.writer, .purple = if (color) "\x1b[1;38;5;141m" else "", .reset = if (color) "\x1b[0m" else "" };
+    const color = mode == .always or mode == .auto and isatty(1) == 1 and env.getPosix("NO_COLOR") == null and !eq(u8, env.getPosix("TERM") orelse "", "dumb");
+    const page = Page{ .out = &output.writer, .bold = if (color) "\x1b[1m" else "", .purple = if (color) "\x1b[38;5;141m" else "", .reset = if (color) "\x1b[0m" else "" };
     try page.render(path);
     return output.written();
 }

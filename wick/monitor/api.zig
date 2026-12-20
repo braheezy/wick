@@ -34,9 +34,7 @@ pub fn handle(line: Str, rows: []const Row, out: []u8, comptime sample: anytype)
     if ((get or std.mem.eql(u8, method, "HEAD")) and std.mem.eql(u8, path, "/_ping"))
         return .{ .body = "OK" };
     if (!get) return denied;
-    if (std.mem.eql(u8, path, "/version")) return .{ .body =
-    \\{"Version":"wick","ApiVersion":"1.52","Os":"linux","Arch":"arm64"}
-    };
+    if (std.mem.eql(u8, path, "/version")) return .{ .body = engine_version };
     if (std.mem.eql(u8, path, "/info")) return .{ .body =
     \\{"Name":"wick","OSType":"linux","Architecture":"aarch64","CgroupVersion":"2"}
     };
@@ -107,3 +105,7 @@ test "observer allows read routes only and rejects arbitrary paths and versions"
 fn unavailable(_: Row) !u8 {
     return error.Unavailable;
 }
+
+pub const engine_version =
+    \\{"Version":"wick","ApiVersion":"1.52","Os":"linux","Arch":"arm64"}
+;

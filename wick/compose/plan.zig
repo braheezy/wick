@@ -184,7 +184,7 @@ pub fn build(
     snapshot: wire.Snapshot,
     command: Command,
 ) ![]Step {
-    return reconcile(arena, project, snapshot, command, null, null);
+    return reconcile(arena, project, snapshot, command, .{}, null);
 }
 
 // A live init is essential, even with --no-deps. Resolve before
@@ -210,7 +210,9 @@ fn validatePid(services: Map, service: Map, supported: bool, host_allowed: bool)
         return error.PidOwnerMustRun;
 }
 
-pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, force: ?Map, temporary: ?Str) ![]Step {
+pub const Recreate = struct { force: ?Map = null, preserve: bool = false };
+
+pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, policy: Recreate, temporary: ?Str) ![]Step {
     try validate(arena, snapshot);
     const name = project.get("name").?.string;
     const services = project.get("services").?.object;
@@ -281,7 +283,8 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                 .desired = desired,
                 .digest = local,
                 // An empty target set means the entire active project.
-                .force = replace_peer or (if (force) |targets| targets.count() == 0 or targets.contains(key) else false),
+                .preserve = policy.preserve,
+                .force = replace_peer or (if (policy.force) |targets| targets.count() == 0 or targets.contains(key) else false),
                 .grace_s = grace_s,
             });
             for (startup.items[first..]) |step| {
@@ -422,6 +425,7 @@ const Template = struct {
         digest: ?Str,
         temporary_alias: ?Str,
         force: bool,
+        preserve: bool = false,
         grace_s: u8,
     };
 
@@ -442,12 +446,15 @@ const Template = struct {
                     eq(u8, local.?, old.digest.?);
                 const unchanged = eq(u8, old.owner.?.hash, self.request.owner.hash);
                 const resume_old = old.state == .exited and old.resumable;
-                if (!target.force and same and unchanged and (old.state == .running or resume_old)) {
+                if (target.preserve and target.force) return error.PidPeerRequiresRecreate;
+                const reusable = old.state == .running or resume_old or old.state == .created;
+                if (target.preserve and !reusable) return error.ContainerNotResumable;
+                if (target.preserve or (!target.force and same and unchanged and (old.state == .running or resume_old))) {
                     try startup.append(arena, .{
                         .service = key,
                         .number = number,
-                        .action = if (resume_old) .start else .keep,
-                        .request = if (resume_old) self.request else null,
+                        .action = if (old.state == .running) .keep else .start,
+                        .request = if (resume_old and !target.preserve) self.request else null,
                         .grace_s = target.grace_s,
                         .id = old.id,
                     });
@@ -1084,7 +1091,7 @@ test "service labels require capable engines and enter regular and one-off reque
     snapshot.container_labels = true;
     for ([_]Command{ .up, .run }) |command| {
         const temporary: ?Str = if (command == .run) "app" else null;
-        const steps = try reconcile(arena, project.object, snapshot, command, null, temporary);
+        const steps = try reconcile(arena, project.object, snapshot, command, .{}, temporary);
         const req = steps[1].request.?;
         const decoded = try std.json.parseFromSliceLeaky(Value, arena, req.body, .{});
         const labels = decoded.object.get("Labels").?.object;
@@ -1114,7 +1121,7 @@ test "shared PID requests cannot silently start private workloads" {
         for ([_]Command{ .plan, .up, .run }) |command| {
             const temporary: ?Str = if (command == .run) "app" else null;
             const failure = if (eq(u8, mode, "host")) error.HostPidNotGranted else error.SharedPidNamespaceUnavailable;
-            try std.testing.expectError(failure, reconcile(arena, project.object, snapshot, command, null, temporary));
+            try std.testing.expectError(failure, reconcile(arena, project.object, snapshot, command, .{}, temporary));
         }
     }
 }

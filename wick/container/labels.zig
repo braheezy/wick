@@ -64,10 +64,21 @@ fn validateExternal(map: Map, name: Str) !External {
 // 5.8.1 sends label predicates as a set. Docker CLI also uses arrays.
 pub const Query = struct {
     all: bool = false,
+    statuses: std.EnumSet(Status) = .empty,
+
     predicates: [32]Str = undefined,
     count: usize = 0,
 
+    pub fn includes(self: *const Query, state: Str, running: bool) bool {
+        if (self.statuses.count() == 0) return self.all or running;
+        return self.statuses.contains(std.meta.stringToEnum(Status, state) orelse return false);
+    }
+
     pub fn parse(arena: std.mem.Allocator, path: Str) !Query {
+        return parseFor(arena, path, false);
+    }
+    const Status = enum { created, running, paused, restarting, exited, removing, dead };
+    pub fn parseFor(arena: std.mem.Allocator, path: Str, containers: bool) !Query {
         var result = Query{};
         const at = std.mem.indexOfScalar(u8, path, '?') orelse return result;
         var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');
@@ -77,26 +88,45 @@ pub const Query = struct {
                 continue;
             }
             const raw = std.mem.cutPrefix(u8, field, "filters=") orelse return error.UnsupportedListFilter;
-            if (result.count != 0 or raw.len > bytes_max) return error.UnsupportedListFilter;
+            if (result.count != 0 or result.statuses.count() != 0 or raw.len > bytes_max) return error.UnsupportedListFilter;
             const buffer = try arena.dupe(u8, raw);
             std.mem.replaceScalar(u8, buffer, '+', ' ');
             const data = std.Uri.percentDecodeInPlace(buffer);
-            const Filters = struct { label: std.json.Value };
+            const Filters = struct { label: std.json.Value = .null, status: std.json.Value = .null };
             const filters = try std.json.parseFromSliceLeaky(Filters, arena, data, .{});
-            switch (filters.label) {
-                .object => |set| for (set.keys(), set.values()) |key, value| {
-                    if (value != .bool or !value.bool) return error.UnsupportedListFilter;
-                    try result.add(key);
-                },
-                .array => |items| for (items.items) |item| {
-                    if (item != .string) return error.UnsupportedListFilter;
-                    try result.add(item.string);
-                },
-                else => return error.UnsupportedListFilter,
+            if (filters.label != .null) try result.collect(filters.label, false);
+            if (filters.status != .null) {
+                if (!containers) return error.UnknownField;
+                try result.collect(filters.status, true);
             }
-            if (result.count == 0) return error.UnsupportedListFilter;
+            if (result.count == 0 and result.statuses.count() == 0) return error.UnsupportedListFilter;
         }
         return result;
+    }
+
+    fn collect(self: *Query, values: std.json.Value, status: bool) !void {
+        switch (values) {
+            .object => |set| {
+                if (set.count() == 0) return error.UnsupportedListFilter;
+                for (set.keys(), set.values()) |key, value| {
+                    if (value != .bool or !value.bool) return error.UnsupportedListFilter;
+                    try self.addFilter(key, status);
+                }
+            },
+            .array => |items| {
+                if (items.items.len == 0) return error.UnsupportedListFilter;
+                for (items.items) |item| {
+                    if (item != .string) return error.UnsupportedListFilter;
+                    try self.addFilter(item.string, status);
+                }
+            },
+            else => return error.UnsupportedListFilter,
+        }
+    }
+
+    fn addFilter(self: *Query, key: Str, status: bool) !void {
+        if (!status) return self.add(key);
+        self.statuses.insert(std.meta.stringToEnum(Status, key) orelse return error.UnsupportedListFilter);
     }
 
     fn add(self: *Query, predicate: Str) !void {

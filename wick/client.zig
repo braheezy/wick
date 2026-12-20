@@ -15,54 +15,56 @@ pub fn main(init: std.process.Init.Minimal) !void {
     };
 }
 
-fn dispatch(env: std.process.Environ, args: []const [:0]const u8) !void {
+fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     const local = @import("runtime/local.zig");
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const help = @import("cli/help.zig");
     const docker = @import("runtime/docker.zig");
-    if (try help.show(a, env, args[1..])) |bytes| return writeAll(1, bytes);
-    const command = args[1];
-    if (std.mem.eql(u8, command, "buildx")) return @import("builder/buildx.zig").cli(a, env, args[2..]);
-    if (std.mem.eql(u8, command, "help") or docker.offline(command) or docker.helpRequest(args[1..])) return docker.external(a, env, "docker", args[1..]);
+    var args = original[1..];
+    const mode = try help.parseColor(&args);
+    if (try help.show(mode, a, env, args)) |bytes| return writeAll(1, bytes);
+    const command = args[0];
+    if (std.mem.eql(u8, command, "buildx")) return @import("builder/buildx.zig").cli(a, env, args[1..]);
+    if (std.mem.eql(u8, command, "help") or docker.offline(command) or docker.helpRequest(args)) return docker.external(a, env, "docker", args);
     if (std.mem.eql(u8, command, "engine")) {
-        const cmd = std.meta.stringToEnum(local.Command, args[2]) orelse return error.InvalidEngineCommand;
+        const cmd = std.meta.stringToEnum(local.Command, args[1]) orelse return error.InvalidEngineCommand;
         if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
-        if (cmd != .start and cmd != .restart and cmd != .config and cmd != .login and args.len != 3) return error.InvalidArguments;
-        _ = try local.command(a, env, cmd, args[3..]);
+        if (cmd != .start and cmd != .restart and cmd != .config and cmd != .login and args.len != 2) return error.InvalidArguments;
+        _ = try local.command(a, env, cmd, args[2..]);
         return;
     }
-    if (args.len == 3 and std.mem.eql(u8, args[1], "docker") and std.mem.eql(u8, args[2], "setup")) {
+    if (args.len == 2 and std.mem.eql(u8, args[0], "docker") and std.mem.eql(u8, args[1], "setup")) {
         _ = try local.manage(a, env, .setup);
         return;
     }
-    if (docker.supports(args[1]) and (!std.mem.eql(u8, args[1], "run") or !docker.nativeRun(args[2..]))) {
-        return docker.run(a, env, args[1..]);
+    if (docker.supports(args[0]) and (!std.mem.eql(u8, args[0], "run") or !docker.nativeRun(args[1..]))) {
+        return docker.run(a, env, args);
     }
-    const host = env.getPosix("DOCKER_HOST") orelse if (args.len >= 3 and (std.mem.eql(u8, args[1], "run") or std.mem.eql(u8, args[1], "build"))) try local.manage(a, env, .start) else "";
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "build")) {
-        buildCommand(args[2..], host, env) catch |err| {
+    const host = env.getPosix("DOCKER_HOST") orelse if (args.len >= 2 and (std.mem.eql(u8, args[0], "run") or std.mem.eql(u8, args[0], "build"))) try local.manage(a, env, .start) else "";
+    if (std.mem.eql(u8, args[0], "build")) {
+        buildCommand(args[1..], host, env) catch |err| {
             std.debug.print("wick build: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
         return;
     }
-    if (args.len >= 2 and std.mem.eql(u8, args[1], "compose")) {
-        const code = composeCommand(args[2..], host, env) catch |err| {
+    if (std.mem.eql(u8, args[0], "compose")) {
+        const code = composeCommand(args[1..], host, env) catch |err| {
             std.debug.print("wick compose: {s}\n", .{@errorName(err)});
             if (err == error.Usage) std.debug.print("Try wick help compose.\n", .{});
             std.process.exit(1);
         };
         std.process.exit(code);
     }
-    if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 4 or args.len > 70 or
-        !std.mem.eql(u8, args[1], "run"))
+    if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 3 or args.len > 69 or
+        !std.mem.eql(u8, args[0], "run"))
     {
         std.debug.print("usage: wick run --rm [--network none] [--secret id=NAME,src=FILE|env=VAR[,type=env,target=NAME]] IMAGE [COMMAND...]\n", .{});
         std.process.exit(125);
     }
-    const code = run(host, args[2..], env) catch |err| {
+    const code = run(host, args[1..], env) catch |err| {
         std.debug.print("wick run: {s}\n", .{@errorName(err)});
         std.process.exit(125);
     };

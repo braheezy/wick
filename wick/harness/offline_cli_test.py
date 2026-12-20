@@ -2,6 +2,7 @@
 import json
 import os
 import pty
+import threading
 from pathlib import Path
 import subprocess
 import sys
@@ -37,19 +38,37 @@ with tempfile.TemporaryDirectory() as home:
         return subprocess.check_output([wick, *args], cwd=home, env=env, text=True)
 
     assert "Common commands" in run()
+    assert "\033[1mUsage:" in run("--color=always","--help")
+    assert "\033[38;5;141mrun" in run("--color","always","--help")
+    assert "\033" not in run("--color=never","--help")
     for path in ("compose", "compose up", "buildx bake", "run", "engine config"):
         page = run("help", *path.split())
         assert page == run(*path.split(), "--help")
         assert "wick " + path in page and "\033" not in page
     for extra, colored in (({}, True), ({"NO_COLOR": "1"}, False), ({"TERM": "dumb"}, False)):
         master, slave = pty.openpty()
+        page = bytearray()
+        def drain():
+            while True:
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                page.extend(chunk)
+
+        reader = threading.Thread(target=drain)
+        reader.start()
         try:
-            subprocess.run([wick, "compose", "up", "--help"], env=env | extra, stdout=slave, check=True, timeout=5)
-            page = os.read(master, 4096)
-            assert (b"\033[1;38;5;141m" in page) == colored
+            subprocess.run([wick, "compose", "up", "--help"], env=env | extra,
+                           stdout=slave, check=True, timeout=5)
         finally:
             os.close(slave)
+            reader.join()
             os.close(master)
+        assert b"Global options:" in page
+        assert (b"\033[38;5;141m" in page) == colored
     assert "Usage" in run("help", "network", "inspect")
     assert run("context", "show").strip() == "default"
     assert "buildx" in run("buildx", "version")
@@ -63,3 +82,40 @@ with tempfile.TemporaryDirectory() as home:
     for arch in ("amd64", "arm64"):
         assert targets["deps-" + arch]["platforms"] == ["linux/" + arch]
     assert not Path(home, ".wick").exists()
+    run("context", "create", "ci")
+    Path(home, "test.env").write_text("VALUE=test\n")
+    Path(home, "docker-compose.yaml").write_text("""
+x-env-files: &env-files
+  - test.env
+x-web-common: &web-common
+  image: alpine
+  env_file: *env-files
+  entrypoint: ["sh", "-c"]
+  command: ["echo hello"]
+  extra_hosts: ["test.local:127.0.0.1"]
+services:
+  db:
+    image: alpine
+  init:
+    image: alpine
+  web:
+    <<: *web-common
+    profiles: [db, cron, search, ld]
+    depends_on:
+      db:
+        condition: service_started
+      init:
+        condition: service_completed_successfully
+    environment:
+      SIMPLE: ${ONE:-default}
+      NESTED: ${ONE:-${TWO:-default}}
+""")
+    for name in ("docker-compose.efs.yml", "docker-compose.efs.qa.yml",
+                 "docker-compose.platform-override.yml"):
+        Path(home, name).write_text("services:\n  web:\n    image: alpine:edge\n")
+        data = json.loads(run("compose", "--profile", "db", "-p", "example",
+                              "-f", "docker-compose.yaml", "-f", name, "config"))
+        web = data["services"]["web"]
+        assert web["image"] == "alpine:edge"
+        assert web["environment"]["SIMPLE"] == web["environment"]["NESTED"] == "default"
+        assert web["environment"]["VALUE"] == "test"

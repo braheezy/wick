@@ -738,6 +738,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         self.stopping = true;
         return respond(fd, "202 Accepted", "");
     }
+    if (std.mem.eql(u8, path, "/version") and std.mem.eql(u8, request.method, "GET")) return respond(fd, "200 OK", @import("monitor/api.zig").engine_version);
     if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
     if (self.volumes and (std.mem.eql(u8, path, "/volumes") or
         std.mem.startsWith(u8, path, "/volumes/")))
@@ -757,13 +758,17 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
     return self.handleContainer(fd, request, action, post);
 }
 
+fn waitReady(self: *Server, fd: i32, allow_unprobed: bool) !void {
+    if (self.state != .running) return respond(fd, "409 Conflict", "{}");
+    if (self.detached.probe.len != 0) return self.detached.waitHealthy(fd);
+    if (allow_unprobed) return respond(fd, "204 No Content", "");
+    return respond(fd, "409 Conflict", "{}");
+}
+
 fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8, post: bool) !void {
     std.debug.assert(self.state != .empty);
-    if (post and std.mem.eql(u8, action, "/wick-health")) {
-        if (self.state != .running or self.detached.probe.len == 0)
-            return respond(fd, "409 Conflict", "{}");
-        return self.detached.waitHealthy(fd);
-    }
+    if (post and (std.mem.eql(u8, action, "/wick-ready") or std.mem.eql(u8, action, "/wick-health")))
+        return self.waitReady(fd, std.mem.eql(u8, action, "/wick-ready"));
     if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))
         return self.execution.create(self, fd, request.body);
     if (post and std.mem.eql(u8, action, "/rename"))

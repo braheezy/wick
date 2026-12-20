@@ -45,6 +45,8 @@ const Invocation = struct {
     timeout_s: ?u8 = null,
     dry: bool = false,
     force: bool = false,
+    preserve: bool = false,
+    wait_ready: bool = false,
     resolve_files: bool = true,
     output: Output = .json,
 
@@ -169,7 +171,13 @@ const Invocation = struct {
             } else if (std.mem.cutPrefix(u8, arg, "--scale=")) |scale| {
                 try self.scales.add(arena, scale);
             } else if (eq(u8, arg, "--force-recreate")) {
+                if (self.preserve) return error.Usage;
                 self.force = true;
+            } else if (eq(u8, arg, "--no-recreate")) {
+                if (self.force) return error.Usage;
+                self.preserve = true;
+            } else if (op == .up and eq(u8, arg, "--wait")) {
+                self.wait_ready = true;
             } else if (eq(u8, arg, "--no-deps")) {
                 self.selection.dependencies = false;
             } else if (self.builds.mode != .auto) {
@@ -180,7 +188,7 @@ const Invocation = struct {
                 self.builds.mode = .never;
             } else return error.Usage;
         }
-        if (startup and !detached) return error.Usage;
+        if (startup and !detached and !self.wait_ready) return error.Usage;
     }
 
     fn next(args: Args, index: *usize) ![:0]const u8 {
@@ -238,7 +246,8 @@ pub fn run(
             .host = if (environ.getPosix("DOCKER_HOST") == null and !(op == .build and (options.dry or builds.print))) try @import("../runtime/local.zig").manage(arena, environ, .start) else host,
             .environ = environ,
             .builds = builds.*,
-            .force = if (options.force) selection.targets else null,
+            .policy = .{ .force = if (options.force) selection.targets else null, .preserve = options.preserve },
+            .wait_ready = options.wait_ready,
             .timeout_s = options.timeout_s,
             .selection = selection,
             .scales = options.scales,

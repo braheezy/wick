@@ -9,15 +9,17 @@ alone does not establish engine support.
 1. Exercise the development stack with multiple files, YAML merges, nested
    defaults, profiles, env files, secrets, health and completion dependencies.
    Start with existing config, build, detached up, ps, logs, exec, run and
-   teardown. Close gaps in Compose version, pull, up --wait, --no-recreate,
+   teardown. Close gaps in Compose version, pull,
    --remove-orphans and exec -u. Check TTY behavior separately from -T.
 2. Extend Docker lifecycle tests for ephemeral loopback ports, cp both ways,
    exec user overrides, time-filtered logs, templates, shared networks,
-   volume inspection and age-filtered prune. Use disposable resources.
+   and age-filtered prune. Use disposable resources.
    Context and login use Docker's configuration. Context selection does
    not change Wick's managed engine routing.
-3. Run the offline Bake fixture before live build tests. Buildx owns HCL
-   evaluation. Test local ARM64 image loading, then a disposable registry
+3. Run the offline Bake fixture before live build tests. Buildx currently evaluates HCL.
+   Keep a native Zig HCL parser independent of Bake. Separate source spans,
+   expressions and diagnostics from target inheritance, matrices and output
+   policy. Compare resolved targets with Buildx before switching execution. Test local ARM64 image loading, then a disposable registry
    with authentication, cache import/export, secret mounts, push and manifest
    annotations. Verify explicit builder selection and docker-container driver
    support separately. Matrix expansion alone does not execute amd64 RUN

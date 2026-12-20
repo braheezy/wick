@@ -17,7 +17,8 @@ const Options = struct {
     parallel: u8,
     command: plan.Command,
     dry: bool,
-    force: ?std.json.ObjectMap = null,
+    policy: plan.Recreate = .{},
+    wait_ready: bool = false,
     timeout_s: ?u8 = null,
     selection: *const @import("profiles.zig").Selection,
     scales: @import("replicas.zig").Overrides,
@@ -70,7 +71,7 @@ pub fn run(
         return;
     }
     // Preflight capacity, mounts and conflicts before touching any image.
-    var steps = try plan.reconcile(arena, project, snapshot, options.command, options.force, temporary);
+    var steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
     if (startup) {
         const selection = try bake.Selection.startupFor(build_services, services, snapshot.images, options.builds);
         if (selection.any()) {
@@ -83,7 +84,7 @@ pub fn run(
             }
             try solve.run(arena, build_project, selection, bytes);
             snapshot = try engine.read(arena, query.buffered());
-            steps = try plan.reconcile(arena, project, snapshot, options.command, options.force, temporary);
+            steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
             for (services.values(), snapshot.images) |service, image| {
                 if (@import("replicas.zig").count(service.object) == 0) continue;
                 if ((service.object.contains("build") or model.neverPull(service.object)) and
@@ -129,9 +130,9 @@ pub fn run(
             const target = steps[last];
             if (target.action != .create or !std.mem.eql(u8, key, target.service) or
                 steps[last + 1].action != .start) return error.InvalidRunPlan;
-            try apply(steps[0..last], &engine, limit);
+            try apply(steps[0..last], &engine, limit, false);
             options.code.* = try @import("stream.zig").run(arena, engine.path, &engine.response, target.request.?);
-        } else try apply(steps, &engine, limit);
+        } else try apply(steps, &engine, limit, options.wait_ready);
     }
 }
 
@@ -261,9 +262,9 @@ const Engine = struct {
         }
     }
 
-    fn healthy(self: *Engine, id: Str) !void {
+    fn healthy(self: *Engine, id: Str, allow_unprobed: bool) !void {
         var buffer: [128]u8 = undefined;
-        const route = try std.fmt.bufPrint(&buffer, "/containers/{s}/wick-health", .{id});
+        const route = try std.fmt.bufPrint(&buffer, "/containers/{s}/{s}", .{ id, if (allow_unprobed) "wick-ready" else "wick-health" });
         const previous = self.response.receive_timeout_s;
         defer self.response.receive_timeout_s = previous;
         self.response.receive_timeout_s = 300;
@@ -336,8 +337,8 @@ const Launch = struct {
 
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a created, running or exited container, so still attempt removal after stop.
-fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
-    const Entry = struct { id: [64]u8, service: Str, number: u16, rollback_grace_s: ?u8, created: bool = true };
+fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bool) !void {
+    const Entry = struct { id: [64]u8, service: Str, number: u16, rollback_grace_s: ?u8, created: bool = true, completed: bool = false };
     var started: [wire.slots]Entry = undefined;
     var count: usize = 0;
     errdefer {
@@ -380,9 +381,10 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
                         if (!std.mem.eql(u8, step.service, entry.service)) continue;
                         errdefer std.debug.print("replica {d}: ", .{entry.number});
                         if (step.action == .healthy) {
-                            try engine.healthy(&entry.id);
+                            try engine.healthy(&entry.id, false);
                         } else {
                             try engine.wait(&entry.id, step.service);
+                            entry.completed = true;
                         }
                         matched = true;
                     }
@@ -430,6 +432,11 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize) !void {
         }
         index += n * 2;
     }
+    if (wait_ready) for (started[0..count]) |*entry| {
+        if (entry.completed) continue;
+        errdefer std.debug.print("{s}[{d}] not ready\n", .{ entry.service, entry.number });
+        try engine.healthy(&entry.id, true);
+    };
 }
 
 test "startup batches respect dependencies, mount barriers, images and host capacity" {

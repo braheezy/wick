@@ -230,10 +230,14 @@ pub fn entryExtra(self: *const Detached) usize {
 }
 
 // Engine v1.52 ContainerList. Emit a single snapshot of all occupied slots.
+fn listState(self: *const Detached, server: *const Server) []const u8 {
+    return if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state);
+}
+
 pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
-    const query = try @import("../container/labels.zig").Query.parse(arena.allocator(), path);
+    const query = try @import("../container/labels.zig").Query.parseFor(arena.allocator(), path, true);
     const count = if (server.pool) |pool| pool.all().len else 1;
     // An extra ContainerList port object fits in 80 bytes. VIP replicas
     // still carry at most one entry each in the original 1 KiB budget.
@@ -245,11 +249,11 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     defer std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');
-    if (server.state != .empty and (query.all or server.state == .running) and
+    if (server.state != .empty and query.includes(self.listState(server), server.state == .running) and
         try query.matches(self.labels, self.identity))
         try self.writeEntry(server, &result);
     if (server.pool) |pool| for (pool.extra) |*peer| {
-        if (peer.state != .empty and (query.all or peer.state == .running) and
+        if (peer.state != .empty and query.includes(peer.detached.listState(peer), peer.state == .running) and
             try query.matches(peer.detached.labels, peer.detached.identity))
         {
             if (result.buffered().len > 1) try result.writeByte(',');
@@ -288,7 +292,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Created = self.created_s,
         .Labels = self.labels.view(self.identity),
         .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
-        .State = if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state),
+        .State = self.listState(server),
         .Status = switch (server.state) {
             .running => self.runningStatus(),
             .exited => try std.fmt.bufPrint(&status, "Exited ({d})", .{server.exit_code}),
@@ -414,7 +418,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         } },
         .State = .{
             .Pid = self.guest_pid,
-            .Status = if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state),
+            .Status = self.listState(server),
             .Health = if (self.probe.len != 0) self.health_state else null,
             .StartedAt = if (self.started_ns == 0) "0001-01-01T00:00:00Z" else @import("Logs.zig").stamp(self.started_ns, &timestamp)[0..30],
             .Restarting = self.restarting,
