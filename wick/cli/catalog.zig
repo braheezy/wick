@@ -31,7 +31,7 @@ pub const engine = [_]Row{
     .{ .name = "doctor", .summary = "Check the installation" },
     .{ .name = "socket", .summary = "Print the Docker socket address" },
     .{ .name = "config", .summary = "View or change VM defaults", .syntax = "[--cpus 1..4] [--memory 2G|4G|8G] [--idle-seconds N]" },
-    .{ .name = "login", .summary = "Control startup at macOS login", .syntax = "on|off" },
+    .{ .name = "autostart", .summary = "Control startup at macOS login", .syntax = "on|off" },
 };
 pub const compose = [_]Row{
     .{ .name = "Project", .summary = "" },

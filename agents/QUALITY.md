@@ -87,8 +87,8 @@ client subset. Engine API support still determines which requests work.
   live container state. Images and named volumes survive.
 - `wick engine restart --project-ro "$PWD"` grants a single project root
   for that session. Use `--project-rw` only for intentional writable access.
-- `wick engine login on` opts in to startup at the next login for Homebrew
-  installs. Use `wick engine login off` to remove Wick's LaunchAgent.
+- `wick engine autostart on` opts in to startup at the next login for Homebrew
+  installs. Use `wick engine autostart off` to remove Wick's LaunchAgent.
 - First build downloads the checksum-pinned BuildKit payload and creates
   a private sparse 16 GiB cache disk. Buildx connects to the local builder
   VM, which powers down independently after idle. Explicit builder choices

@@ -24,9 +24,9 @@ def exercise(binary, home):
     assert run("engine", "status") == "stopped\n"
     assert not (home / ".wick").exists()
     agent = home / "Library/LaunchAgents/com.github.braheezy.wick.plist"
-    run("engine", "login", "on")
+    run("engine", "autostart", "on")
     subprocess.run(["/usr/bin/plutil", "-lint", agent], check=True)
-    run("engine", "login", "off")
+    run("engine", "autostart", "off")
     assert not agent.exists()
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

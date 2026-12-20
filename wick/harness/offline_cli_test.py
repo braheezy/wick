@@ -41,10 +41,15 @@ with tempfile.TemporaryDirectory() as home:
     assert "\033[1mUsage:" in run("--color=always","--help")
     assert "\033[38;5;141mrun" in run("--color","always","--help")
     assert "\033" not in run("--color=never","--help")
-    for path in ("compose", "compose up", "buildx bake", "run", "engine config"):
+    for path in ("compose", "compose up", "buildx bake", "run", "engine config", "engine autostart"):
         page = run("help", *path.split())
         assert page == run(*path.split(), "--help")
         assert "wick " + path in page and "\033" not in page
+    agent = Path(home) / "Library/LaunchAgents/com.github.braheezy.wick.plist"
+    run("engine", "autostart", "on")
+    assert b"<string>engine</string><string>start</string>" in agent.read_bytes()
+    run("engine", "autostart", "off")
+    assert not agent.exists()
     for extra, colored in (({}, True), ({"NO_COLOR": "1"}, False), ({"TERM": "dumb"}, False)):
         master, slave = pty.openpty()
         page = bytearray()

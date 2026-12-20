@@ -11,7 +11,7 @@ extern "c" fn proc_pidpath(pid: c_int, buf: [*]u8, size: u32) c_int;
 extern "c" fn mkdir(path: [*:0]const u8, mode: u16) c_int;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 
-pub const Command = enum { login, config, start, stop, restart, status, logs, doctor, socket, setup, builder };
+pub const Command = enum { autostart, config, start, stop, restart, status, logs, doctor, socket, setup, builder };
 fn fmt(a: Allocator, comptime format: Str, args: anytype) !Z {
     return std.fmt.allocPrintSentinel(a, format, args, 0);
 }
@@ -185,8 +185,8 @@ pub fn command(a: Allocator, env: std.process.Environ, cmd: Command, args: []con
     const io = threaded.io();
     const home = env.getPosix("HOME") orelse return error.MissingHome;
     if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
-    if (cmd == .login) {
-        try @import("login.zig").configure(io, a, home, args);
+    if (cmd == .autostart) {
+        try @import("autostart.zig").configure(io, a, home, args);
         return "";
     }
     const root = try fmt(a, "{s}/.wick", .{home});

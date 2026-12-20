@@ -32,7 +32,7 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     if (std.mem.eql(u8, command, "engine")) {
         const cmd = std.meta.stringToEnum(local.Command, args[1]) orelse return error.InvalidEngineCommand;
         if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
-        if (cmd != .start and cmd != .restart and cmd != .config and cmd != .login and args.len != 2) return error.InvalidArguments;
+        if (cmd != .start and cmd != .restart and cmd != .config and cmd != .autostart and args.len != 2) return error.InvalidArguments;
         _ = try local.command(a, env, cmd, args[2..]);
         return;
     }
