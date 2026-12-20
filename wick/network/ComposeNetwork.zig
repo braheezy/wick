@@ -13,6 +13,7 @@ const Str = []const u8;
 const eql = std.mem.eql;
 const prefix = "com.docker.compose.";
 
+created_ns: i96 = 0,
 id: [64]u8 = undefined,
 network: [wire.network_max]u8 = undefined,
 length: usize = 0,
@@ -182,7 +183,8 @@ pub fn restore(store: Store) !Bridge {
     _ = try std.fmt.hexToBytes(&nonce, bytes[0..64]);
     const parsed = try std.json.parseFromSlice(Create, store.allocator, bytes[64..size], .{});
     defer parsed.deinit();
-    const bridge = try configure(parsed.value, nonce);
+    var bridge = try configure(parsed.value, nonce);
+    bridge.created_ns = (try file.stat(store.io)).mtime.nanoseconds;
     if (!bridge.shared()) return error.InvalidNetwork;
     return bridge;
 }
@@ -218,8 +220,9 @@ pub fn handle(self: *Bridge, server: *Server, request: Server.Request, fd: i32, 
         var nonce: [32]u8 = undefined;
         const store = server.image_store orelse return error.MissingStore;
         try store.io.randomSecure(&nonce);
-        const candidate = configure(parsed.value, nonce) catch
+        var candidate = configure(parsed.value, nonce) catch
             return Server.respond(fd, "400 Bad Request", "{\"message\":\"unsupported network configuration\"}");
+        candidate.created_ns = std.Io.Clock.real.now(store.io).nanoseconds;
         if (candidate.shared()) try candidate.save(store, request.body);
         self.* = candidate;
         var buffer: [128]u8 = undefined;
@@ -231,12 +234,23 @@ pub fn handle(self: *Bridge, server: *Server, request: Server.Request, fd: i32, 
     if (!eql(u8, request.method, "DELETE") or request.path.len != path.len)
         return error.UnsupportedNetwork;
     if (busy(pool)) return Server.respond(fd, "409 Conflict", "{\"message\":\"network in use\"}");
-    if (self.shared()) {
-        const store = server.image_store orelse return error.MissingStore;
-        try store.dir.deleteFile(store.io, filename);
-    }
-    self.* = .{};
+    try self.remove(server.image_store orelse return error.MissingStore);
     return Server.respond(fd, "204 No Content", "");
+}
+
+fn remove(self: *Bridge, store: Store) !void {
+    if (self.shared()) try store.dir.deleteFile(store.io, filename);
+    self.* = .{};
+}
+
+pub fn prune(self: *Bridge, pool: *const Pool, store: Store, fd: i32, filter: @import("../engine/prune.zig").Filter) !void {
+    if (self.length == 0 or busy(pool) or !filter.accepts(self.created_ns))
+        return Server.respond(fd, "200 OK", "{\"NetworksDeleted\":[]}");
+    var bytes: [256]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    try std.json.Stringify.value(.{ .NetworksDeleted = [_]Str{self.name()} }, .{}, &out);
+    try self.remove(store);
+    return Server.respond(fd, "200 OK", out.buffered());
 }
 
 const Members = struct {

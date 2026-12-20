@@ -400,6 +400,16 @@ pub fn created(self: *const Server, fd: i32) !void {
     try respond(fd, "201 Created", body);
 }
 
+pub fn removeStopped(self: *Server) !void {
+    std.debug.assert(self.state == .created or self.state == .exited);
+    if (self.state == .created) {
+        self.markExited(125);
+        try self.finishClients();
+    }
+    self.detached.logs.clear();
+    self.releaseSlot();
+}
+
 fn releaseSlot(self: *Server) void {
     if (self.root_saved) {
         self.drop_root = true;
@@ -587,6 +597,27 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     try respond(fd, "200 OK", out.buffered());
 }
 
+fn handlePoolRequest(self: *Server, fd: i32, request: Request, path: []const u8, post: bool) !bool {
+    const pool = self.pool.?;
+    if (std.mem.eql(u8, path, compose.route) and std.mem.eql(u8, request.method, "GET")) {
+        try self.snapshot(fd, request.path);
+        return true;
+    }
+    if (post and try @import("engine/prune.zig").handle(self, fd, request, path)) return true;
+    if (std.mem.eql(u8, path, "/networks") or std.mem.startsWith(u8, path, "/networks/")) {
+        try pool.bridge.handle(self, request, fd, path);
+        return true;
+    }
+    // A diskless pool has no volumes for Compose discovery.
+    if (!self.volumes and std.mem.eql(u8, request.method, "GET") and
+        std.mem.eql(u8, path, "/volumes"))
+    {
+        try respond(fd, "200 OK", "{\"Volumes\":[],\"Warnings\":[]}");
+        return true;
+    }
+    return false;
+}
+
 pub fn handle(self: *Server, fd: i32, request: Request) !void {
     const path = std.mem.sliceTo(request.path, '?');
     const post = std.mem.eql(u8, request.method, "POST");
@@ -636,15 +667,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         std.mem.eql(u8, path, "/containers/json"))
         return self.detached.list(self, fd, request.path);
     if (self.pool) |pool| {
-        if (std.mem.eql(u8, path, compose.route) and std.mem.eql(u8, request.method, "GET")) {
-            return self.snapshot(fd, request.path);
-        }
-        if (std.mem.eql(u8, path, "/networks") or std.mem.startsWith(u8, path, "/networks/"))
-            return pool.bridge.handle(self, request, fd, path);
-        // A diskless pool has no volumes for Compose discovery.
-        if (!self.volumes and std.mem.eql(u8, request.method, "GET") and
-            std.mem.eql(u8, path, "/volumes"))
-            return respond(fd, "200 OK", "{\"Volumes\":[],\"Warnings\":[]}");
+        if (try self.handlePoolRequest(fd, request, path, post)) return;
         if (self.volume_store.op != .idle and !std.mem.eql(u8, path, "/_ping"))
             return respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
         if (post and std.mem.eql(u8, request.path, "/wick/workspace/sync")) {
@@ -814,9 +837,7 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
     if (self.serving() and self.state == .created and action.len == 0 and
         std.mem.eql(u8, request.method, "DELETE"))
     {
-        self.markExited(125);
-        try self.finishClients();
-        self.releaseSlot();
+        try self.removeStopped();
         return respond(fd, "204 No Content", "");
     }
     if (post and std.mem.eql(u8, action, "/attach") and
@@ -831,8 +852,7 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
     if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
         self.state == .exited)
     {
-        self.detached.logs.clear();
-        self.releaseSlot();
+        try self.removeStopped();
         return respond(fd, "204 No Content", "");
     }
     return unknownEndpoint(fd);

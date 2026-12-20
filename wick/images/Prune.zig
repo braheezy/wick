@@ -39,6 +39,7 @@ const Base = struct {
     removed: bool = false,
 };
 
+filter: @import("../engine/prune.zig").Filter = .{},
 bases: [slots.base_max]Base = undefined,
 count: usize = 0,
 reply: ?[]u8 = null,
@@ -85,23 +86,19 @@ pub fn finish(self: *Prune) void {
     }
 }
 
-fn mode(req: Server.Request, arena: Allocator) !Mode {
+fn mode(self: *Prune, req: Server.Request, now: i96) !Mode {
     if (req.body.len != 0) return error.UnsupportedFilter;
     if (std.mem.eql(u8, req.path, usage_path)) return .usage;
-    if (std.mem.eql(u8, req.path, "/images/prune")) return .dangling;
-    const prefix = "/images/prune?filters=";
-    if (!std.mem.startsWith(u8, req.path, prefix)) return error.UnsupportedFilter;
-    var buffer: [1024]u8 = undefined;
-    const data = try @import("../pull.zig").decode(req.path[prefix.len..], &buffer);
-    // Reject unknown, repeated and contradictory filters before scanning.
-    const Filters = struct {
-        dangling: ?struct { true: ?bool = null, false: ?bool = null } = null,
-    };
-    const filters = try std.json.parseFromSliceLeaky(Filters, arena, data, .{});
-    const d = filters.dangling orelse return .dangling;
-    if (d.true == true and d.false == null) return .dangling;
-    if (d.false == true and d.true == null) return .all;
-    return error.UnsupportedFilter;
+    self.filter = try @import("../engine/prune.zig").parse(req, .images, now);
+    return if (self.filter.all) .all else .dangling;
+}
+
+fn recent(self: *const Prune, store: Store, arena: Allocator, config: Digest) !bool {
+    if (self.filter.until_ns == null) return false;
+    const raw = try catalog.metadata(store, arena, config);
+    const info = try std.json.parseFromSliceLeaky(struct { created: ?Str = null }, arena, raw, .{ .ignore_unknown_fields = true });
+    const seconds: i96 = catalog.created(info.created);
+    return seconds == 0 or seconds >= @divFloor(self.filter.until_ns.?, std.time.ns_per_s);
 }
 
 const Usage = struct {
@@ -121,6 +118,7 @@ const Reach = enum(u8) { orphan, named, pinned };
 const Marks = std.AutoHashMapUnmanaged(Digest, Reach);
 const Removed = struct { Untagged: Str };
 const Plan = struct {
+    reclaimed: u64 = 0,
     usage: Usage = .{},
     tags: []Removed,
     blobs: []Digest,
@@ -134,13 +132,13 @@ fn mark(marks: *Marks, digest: Digest, reach: Reach) void {
 
 // Visit pinned manifests first. Deduplicate aliases independently of content
 // marks because a blob in one image can itself be another image's manifest.
-fn visit(store: Store, scratch: []u8, marks: *Marks, root: Digest, reach: Reach) !void {
+fn visit(self: *const Prune, store: Store, scratch: []u8, marks: *Marks, root: Digest, reach: Reach) !void {
     var fixed = std.heap.FixedBufferAllocator.init(scratch);
     const m = try catalog.manifest(store, fixed.allocator(), root);
     const config = try image.key(m.config.digest);
     // Docker IDs are config digests. A different encoding of an active
     // image (for example a raw Docker load) must retain its aliases too.
-    const keep: Reach = if (marks.get(config) == .pinned) .pinned else reach;
+    const keep: Reach = if (reach == .pinned or marks.get(config) == .pinned or try self.recent(store, fixed.allocator(), config)) .pinned else reach;
     mark(marks, root, keep);
     mark(marks, config, keep);
     for (m.layers) |layer| mark(marks, try image.key(layer.digest), keep);
@@ -191,14 +189,14 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
     for (self.bases[0..self.count]) |base| {
         if (!base.pinned or seen.contains(base.digest)) continue;
         try self.check();
-        try visit(store, scratch, &marks, base.digest, .pinned);
+        try self.visit(store, scratch, &marks, base.digest, .pinned);
         seen.putAssumeCapacity(base.digest, {});
     }
     var tags: usize = 0;
     for (refs) |ref| {
         try self.check();
         if (!seen.contains(ref.digest)) {
-            try visit(store, scratch, &marks, ref.digest, .named);
+            try self.visit(store, scratch, &marks, ref.digest, .named);
             seen.putAssumeCapacity(ref.digest, {});
         }
         if (marks.get(ref.digest) == .pinned) continue;
@@ -222,13 +220,14 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
         if (stat.kind != .file or stat.nlink != 1 or stat.size == 0 or stat.size > image.image_max)
             continue;
         const reach = marks.get(digest) orelse .orphan;
-        const candidate = reach == .orphan or (reach == .named and action == .all);
+        const candidate = (reach == .orphan and self.filter.accepts(stat.mtime.nanoseconds)) or (reach == .named and action == .all);
         if (candidate and !try self.owned(store, digest, stat.size)) continue;
         result.usage.StoreBytes += stat.size;
         result.usage.add(stat.size, reach);
         if (candidate and action != .usage) {
             if (blobs == result.blobs.len) return error.OutOfMemory;
             result.blobs[blobs] = digest;
+            result.reclaimed += stat.size;
             blobs += 1;
         }
     } else return error.TooManyImages;
@@ -240,7 +239,8 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
         const reach = marks.get(base.digest) orelse .orphan;
         result.usage.ArchiveBytes += stat.size;
         result.usage.add(stat.size, reach);
-        result.archive[i] = reach == .orphan or (reach == .named and action == .all);
+        result.archive[i] = (reach == .orphan and self.filter.accepts(stat.mtime.nanoseconds)) or (reach == .named and action == .all);
+        if (result.archive[i]) result.reclaimed += stat.size;
     };
     return result;
 }
@@ -285,7 +285,7 @@ fn execute(self: *Prune, store: Store, req: Server.Request) !void {
     defer store.allocator.free(memory);
     var fixed = std.heap.FixedBufferAllocator.init(memory);
     const arena = fixed.allocator();
-    const action = mode(req, arena) catch {
+    const action = self.mode(req, std.Io.Clock.real.now(store.io).nanoseconds) catch {
         self.status = "400 Bad Request";
         self.message = "{\"message\":\"unsupported prune filters\"}";
         return;
@@ -305,10 +305,9 @@ fn execute(self: *Prune, store: Store, req: Server.Request) !void {
     if (action == .usage) {
         try std.json.Stringify.value(work.usage, .{}, &out);
     } else {
-        const bytes = if (action == .all) work.usage.UnusedBytes else work.usage.DanglingBytes;
         try std.json.Stringify.value(.{
             .ImagesDeleted = work.tags,
-            .SpaceReclaimed = bytes,
+            .SpaceReclaimed = work.reclaimed,
         }, .{}, &out);
         try self.sweep(store, work);
     }
@@ -431,16 +430,14 @@ test "a pending preparation blocks pruning and unknown filters cannot widen scop
     var job = Prune{};
     try t.expectError(error.PreparationBusy, job.capture(&server));
     var req = Server.Request{ .method = "POST", .path = "/images/prune", .body = "" };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    try t.expectEqual(Mode.dangling, try mode(req, arena.allocator()));
+    try t.expectEqual(Mode.dangling, try job.mode(req, 0));
     const prefix = "/images/prune?filters=";
     req.path = prefix ++ "{\"dangling\":{\"false\":true}}";
-    try t.expectEqual(Mode.all, try mode(req, arena.allocator()));
+    try t.expectEqual(Mode.all, try job.mode(req, 0));
     req.path = prefix ++ "{\"dangling\":{\"false\":true},\"until\":{}}";
-    try t.expectError(error.UnknownField, mode(req, arena.allocator()));
+    try t.expectError(error.UnsupportedFilter, job.mode(req, 0));
     req.path = prefix ++ "{\"dangling\":{\"true\":true,\"false\":true}}";
-    try t.expectError(error.UnsupportedFilter, mode(req, arena.allocator()));
+    try t.expectError(error.UnsupportedFilter, job.mode(req, 0));
 }
 
 // Force a metadata retry, then prove the probe made no changes and a
@@ -489,4 +486,24 @@ test "pruning captures pins from slots beyond the prepared base table" {
     try snapshot.capture(&root);
     try t.expectEqual(1, snapshot.count);
     try t.expect(snapshot.bases[0].pinned);
+}
+
+test "filtered prune preserves shared layers and unknown or recent image dates" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const store = Store{ .dir = dir.dir, .io = t.io, .allocator = t.allocator };
+    try store.bind(try image.Ref.parseName("team/test:old"), try fixture(store, "{\"created\":\"2000-01-01T00:00:00Z\"}"));
+    try store.bind(try image.Ref.parseName("team/test:new"), try fixture(store, "{\"created\":\"2025-01-01T00:00:00Z\"}"));
+    try store.bind(try image.Ref.parseName("team/test:unknown"), try fixture(store, "{}"));
+    try store.bind(try image.Ref.parseName("team/test:bad"), try fixture(store, "{\"created\":\"2001-02-29T00:00:00Z\"}"));
+    try store.put("recent orphan");
+    var job = Prune{ .filter = .{ .until_ns = 1700000000 * std.time.ns_per_s } };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const work = try job.plan(store, arena.allocator(), .all, Budget.small);
+    try t.expectEqual(1, work.tags.len);
+    try t.expect(std.mem.endsWith(u8, work.tags[0].Untagged, ":old"));
+    try t.expectEqual(2, work.blobs.len);
+    try t.expectEqual(work.reclaimed + "recent orphan".len, work.usage.UnusedBytes);
 }

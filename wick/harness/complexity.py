@@ -30,7 +30,6 @@ EXCEPTIONS = {
     "guest/service.zig:receive": (81, 120),
     "replay/Bulk.zig:advance": (59, 120),
     "server.zig:exchange": (76, 125),
-    "server.zig:handle": (54, 120),
     "workspace/disk_guest.zig:reconcile": (52, 120),
 }
 

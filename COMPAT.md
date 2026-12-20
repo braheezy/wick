@@ -2,7 +2,6 @@ Docker CLI
 docker exec aops-php-web-blue-1 php -r
 docker exec aops-php-web-green-1 mysql -h db -u boppity -p
 docker exec aops-php-redis-1 redis-cli PING|KEYS|GET
-docker system prune -af --filter "until=120h"
 
 Docker buildx
 docker buildx create ci --use --driver docker-container

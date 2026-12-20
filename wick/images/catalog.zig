@@ -218,6 +218,17 @@ fn filter(query: Str, arena: Allocator) !?Str {
 pub fn created(raw: ?Str) i64 {
     const date = raw orelse return 0;
     if (date.len < 20 or date[date.len - 1] != 'Z') return 0;
+    if (date.len > 30 or (date.len != 20 and (date.len < 22 or date[19] != '.'))) return 0;
+    for (date[0 .. date.len - 1], 0..) |ch, i| {
+        const valid = switch (i) {
+            4, 7 => ch == '-',
+            10 => ch == 'T',
+            13, 16 => ch == ':',
+            19 => ch == '.',
+            else => std.ascii.isDigit(ch),
+        };
+        if (!valid) return 0;
+    }
     const year = std.fmt.parseInt(u16, date[0..4], 10) catch return 0;
     const month = std.fmt.parseInt(u8, date[5..7], 10) catch return 0;
     const day = std.fmt.parseInt(u8, date[8..10], 10) catch return 0;
@@ -225,7 +236,8 @@ pub fn created(raw: ?Str) i64 {
     const minute = std.fmt.parseInt(u8, date[14..16], 10) catch return 0;
     const second = std.fmt.parseInt(u8, date[17..19], 10) catch return 0;
     if (year < 1970 or year > 9999 or month < 1 or month > 12 or day < 1 or day > 31 or
-        hour > 23 or minute > 59 or second > 60) return 0;
+        hour > 23 or minute > 59 or second > 59) return 0;
+    if (day > std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(month)))) return 0;
     const prior: i64 = year - 1;
     const leaps = @divFloor(prior, 4) - @divFloor(prior, 100) + @divFloor(prior, 400);
     var days: i64 = (prior - 1969) * 365 + leaps - 477;

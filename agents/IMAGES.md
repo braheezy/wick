@@ -131,14 +131,24 @@ with the same config ID and shared blobs stay protected. Neither mode
 touches volumes, binds, guest writable layers or the build cache.
 
 The [collector](../wick/images/Prune.zig) implements Engine API v1.52
-`POST /images/prune` with the CLI's dangling filter. Unsupported filters
-such as label and until return 400 before deletion. It validates the
+`POST /images/prune` with the CLI's dangling and until filters. Unsupported
+filters such as label return 400 before deletion. It validates the
 reference graph, then unlinks eligible names, idle prepared archives and
 unreachable blobs in that order. Other files, symlinks and multiply linked
 blobs are skipped. Candidates must hash to their filenames. The preview
 trusts descriptors for named images and can overestimate if those files
 are corrupt. A malformed reference or unreadable manifest aborts planning.
 After an interrupted sweep, run prune again. Removed names stay removed.
+
+Docker CLI 29.10.2 sends separate container, network, image and build
+requests for `docker system prune -af --filter "until=120h"`. Each request
+evaluates its own cutoff. Wick accepts whole Unix seconds and integer
+duration components (h, m, s, ms, us, ns). It removes eligible created and
+exited containers first, then unused bridges and unused images. Image age
+comes from UTC config creation time at whole-second precision. Unknown dates
+and images in the cutoff second survive. Orphan files use modification time.
+The engine reports zero container bytes and no engine-owned build cache.
+Volumes and the separate BuildKit cache remain intact.
 
 SpaceReclaimed counts logical blob and archive lengths. It excludes small
 reference files, filesystem metadata and guest RAM. APFS snapshots, file
