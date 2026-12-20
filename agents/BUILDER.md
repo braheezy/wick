@@ -53,7 +53,7 @@ images. Loading and running AMD64 containers in Wick remains unsupported.
 The managed launcher downloads the verified release once when the helper
 is missing, including upgrades from ARM64-only disks. Restart an already
 running launcher after upgrading. For standalone disks run
-`python3 wick/harness/builder_disk.py /absolute/path/cache.ext4 --emulator-only`.
+`zig-out/libexec/wick-builder provision /absolute/path/cache.ext4 --emulator-only`.
 The helper lives beside the disk as cache.ext4.qemu-x86_64. The launcher
 checks its size and digest while loading directly into the builder's
 10 MiB initramfs region. The default Wisp region stays at 2 MiB.
@@ -66,7 +66,7 @@ their own acceptance tests.
 ## One-time setup
 
 Use the repository Zig toolchain, Homebrew libslirp (tested with 4.9.8),
-Python 3, curl, e2fsprogs and buildctl v0.26.2. Building the pinned
+e2fsprogs and buildctl v0.26.2. Building the pinned
 Linux 6.12.121 kernel from source uses an existing ARM64 BuildKit
 worker. Skip that step if the verified builder Image is already available.
 The running builder needs no external Docker daemon.
@@ -75,10 +75,10 @@ The running builder needs no external Docker daemon.
 zig build kernel-builder -Dkernel-builder="$BUILDKIT_HOST"
 zig build wick-builder -Doptimize=ReleaseSafe
 state="$HOME/.wick/builder"
-python3 -B wick/harness/builder_disk.py "$state/cache.ext4"
+zig-out/libexec/wick-builder provision "$state/cache.ext4"
 ```
 
-The [provisioner](../wick/harness/builder_disk.py) creates a private directory,
+The [provisioner](../wick/builder/provision.zig) creates a private directory,
 checks the ARM64 release SHA-256 and installs buildkitd and buildkit-runc
 on the disk and the AMD64 helper beside it. It seeds the CA bundle from /etc/ssl/cert.pem. Use
 `--archive /absolute/path/to/buildkit-v0.26.2.linux-arm64.tar.gz` for

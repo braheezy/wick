@@ -186,7 +186,7 @@ pub fn build(b: *std.Build) void {
     const release = b.addOptions();
     release.addOption([]const u8, "version", b.option([]const u8, "wick-version", "Wick release version") orelse @import("build.zig.zon").version);
     client.root_module.addOptions("release", release);
-    addCompose(b, client, libyaml);
+    addCompose(b, client, libyaml, check);
     const install_client = b.step("wick-client", "Install the native Wick client");
     for ([_][]const u8{ "registry", "resources", "solve", "bake" }) |name| {
         const file = b.fmt("{s}.py", .{name});
@@ -559,7 +559,6 @@ pub fn build(b: *std.Build) void {
     const helpers = b.step("wick-components", "Install Wick and signed helpers without Linux images");
     helpers.dependOn(install_client);
     helpers.dependOn(builder);
-    helpers.dependOn(&b.addInstallFile(b.path("wick/harness/builder_disk.py"), "libexec/builder_disk.py").step);
     if (managed and root != null) {
         helpers.dependOn(&b.addInstallFile(signed_linux, "libexec/wick-engine").step);
     } else helpers.dependOn(&b.addFail("Use -Dmanaged for Wick runtime builds").step);
@@ -1137,7 +1136,12 @@ fn boardTree(
     return dtb;
 }
 
-fn addCompose(b: *std.Build, client: *std.Build.Step.Compile, yaml: *std.Build.Dependency) void {
+fn addCompose(
+    b: *std.Build,
+    client: *std.Build.Step.Compile,
+    yaml: *std.Build.Dependency,
+    check: *std.Build.Step,
+) void {
     const generator = b.addExecutable(.{
         .name = "compose-fields",
         .root_module = b.createModule(.{
@@ -1168,8 +1172,15 @@ fn addCompose(b: *std.Build, client: *std.Build.Step.Compile, yaml: *std.Build.D
         },
     });
 
-    const drift = b.addSystemCommand(&.{"python3"});
-    drift.addFileArg(b.path("wick/compose/drift.py"));
+    const schema = b.createModule(.{
+        .root_source_file = wickRoot(b, .compose_drift),
+        .target = b.graph.host,
+    });
+    const checker = b.addExecutable(.{ .name = "compose-drift", .root_module = schema });
+    check.dependOn(&checker.step);
+    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = schema })).step);
+    const drift = b.addRunArtifact(checker);
+    drift.has_side_effects = true;
     b.step("wick-compose-drift", "Check upstream Compose schema").dependOn(&drift.step);
 
     const compare = b.addSystemCommand(&.{"python3"});
@@ -1263,6 +1274,7 @@ const WickRoot = enum {
     cache,
     client,
     command_test,
+    compose_drift,
     fixture,
     pull,
     server,

@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         return result.stdout + result.stderr
 
     if len(sys.argv) > 2:
-        subprocess.run([sys.executable, wick.parent.parent / "libexec/builder_disk.py",
+        subprocess.run([wick.parent.parent / "libexec/wick-builder", "provision",
                         root / ".wick/cache.ext4", "--archive", Path(sys.argv[2]).resolve(),
                         "--gib", "2"], check=True)
     (root / "Dockerfile").write_text("""FROM alpine:3.22 AS build

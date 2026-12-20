@@ -1005,9 +1005,10 @@ python3 -B wick/compose/env_test.py "${DOCKER_HOST#unix://}"
    syntax. Docker Compose 5.8.1 matched seventeen projects
    and eighteen invalid inputs. Keep checking the same release when changing Wick
    to distinguish regressions from reference changes.
-3. Periodically run `zig build wick-compose-drift` with network access. It
-   resolves upstream HEAD, prints the immutable schema URL and digest and
-   fails on any byte change. Review the JSON diff and prose changes, including
+3. Periodically run `zig build wick-compose-drift` with network access. The
+   [Zig checker](../wick/compose_drift.zig) resolves upstream HEAD through
+   GitHub, prints the immutable schema URL and digest and fails on any byte
+   change. Review the changed JSON properties and prose changes, including
    [service semantics](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/05-services.md).
    Replace compose-spec.json from that URL, review LICENSE, update the pin
    and revision references and rerun both suites. The check never writes

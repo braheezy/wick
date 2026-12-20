@@ -83,6 +83,8 @@ binary in zig-out/libexec or on PATH. The Docker CLI is optional for
 interoperability tests. Engine API support still determines which requests work.
 
 - `wick engine status` is passive. Use `doctor`, `logs` or `socket` for diagnosis.
+  `wick engine logs` reads the last 100 lines of `~/.wick/wick-engine.log`
+  directly, including any unfinished final line.
 - `wick engine config --cpus 4 --memory 4G --idle-seconds 600` saves settings.
   Apply with `wick engine restart` after stopping workloads. Defaults are
   two CPUs, 8 GiB, 32 slots and ten minutes idle. Zero disables the timer.

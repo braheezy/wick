@@ -9,18 +9,15 @@ import tempfile
 import time
 
 import buildkit_test
-import builder_disk
 
 
 def invalid_inputs(args, root):
     bad = root / "bogus"
     bad.write_bytes(b"invalid")
-    try:
-        builder_disk.unpack(bad, root)
-    except ValueError as err:
-        assert "digest" in str(err)
-    else:
-        raise AssertionError("accepted invalid release")
+    result = subprocess.run([args.launcher, "provision", root / "disk", "--archive", bad],
+                            capture_output=True, timeout=5)
+    assert result.returncode and b"InvalidReleaseDigest" in result.stderr, result.stderr
+    assert not (root / "disk").exists() and not (root / "disk.qemu-x86_64").exists()
     public = root / "public"
     public.mkdir()
     public.chmod(0o755)

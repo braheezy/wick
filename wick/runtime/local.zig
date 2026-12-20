@@ -135,16 +135,17 @@ const State = struct {
         const image = try s.tool("share/wick/builder.Image");
         const config = try s.path("buildx");
         if (try s.pid("wick-builder") == null) {
+            const exe = try s.tool("libexec/wick-builder");
             if (c.access(image.ptr, c.R_OK) != 0) return error.MissingBuilderKernel;
             if (c.access(disk.ptr, c.F_OK) != 0) {
                 try client.writeAll(2, "Preparing the local BuildKit cache...\n");
-                try checked(s.io, &.{ "/opt/homebrew/bin/python3", "-I", try s.tool("libexec/builder_disk.py"), disk });
+                try checked(s.io, &.{ exe, "provision", disk });
             } else if (c.access((try s.path("cache.ext4.qemu-x86_64")).ptr, c.F_OK) != 0) {
                 try client.writeAll(2, "Preparing AMD64 build support...\n");
-                try checked(s.io, &.{ "/opt/homebrew/bin/python3", "-I", try s.tool("libexec/builder_disk.py"), disk, "--emulator-only" });
+                try checked(s.io, &.{ exe, "provision", disk, "--emulator-only" });
             }
             try s.clearSocket("buildkit.sock");
-            try s.spawn("wick-builder", &.{ try s.tool("libexec/wick-builder"), image, disk, socket });
+            try s.spawn("wick-builder", &.{ exe, image, disk, socket });
         }
         for (0..200) |_| {
             if (c.access(socket.ptr, c.F_OK) == 0) break;
@@ -202,7 +203,7 @@ pub fn command(a: Allocator, env: std.process.Environ, cmd: Command, args: []con
         return host;
     }
     if (cmd == .logs) {
-        try checkedOutput(io, &.{ "/usr/bin/tail", "-n", "100", try s.path("wick-engine.log") });
+        try @import("engine_log.zig").show(io, try s.path("wick-engine.log"));
         return host;
     }
     try privateDir(root);
@@ -233,12 +234,6 @@ pub fn command(a: Allocator, env: std.process.Environ, cmd: Command, args: []con
     return host;
 }
 
-fn checkedOutput(io: std.Io, args: []const Str) !void {
-    var child = try std.process.spawn(io, .{ .argv = args, .stdin = .ignore });
-    defer child.kill(io);
-    if (!(try child.wait(io)).success()) return error.CommandFailed;
-}
-
 fn grant(a: Allocator, root: Str, args: []const Z) !Z {
     if (args.len != 2 or (!eq(u8, args[0], "--project-ro") and !eq(u8, args[0], "--project-rw"))) return error.ExpectedProjectDirectory;
     const real = c.realpath(args[1].ptr, null) orelse return error.InvalidProject;
@@ -263,7 +258,12 @@ fn status(s: State, cmd: Command) !Str {
     try client.writeAll(1, if (active) "running\n" else "stopped\n");
     if (cmd == .doctor) {
         try client.writeAll(1, try fmt(a, "runtime {s}\nsocket {s}\n", .{ prefix, host }));
-        for ([_]Str{ "libexec/wick-engine", "share/wick/Image", "libexec/wick-builder", "share/wick/builder.Image", "libexec/builder_disk.py" }) |file| {
+        for ([_]Str{
+            "libexec/wick-engine",
+            "share/wick/Image",
+            "libexec/wick-builder",
+            "share/wick/builder.Image",
+        }) |file| {
             if (c.access((try s.tool(file)).ptr, c.R_OK) != 0) return error.RuntimeNotInstalled;
         }
     }
