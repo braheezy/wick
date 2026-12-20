@@ -68,3 +68,45 @@ pub fn run(
     }
     if (!(try child.wait(io)).success()) return error.BuildFailed;
 }
+
+// Buildx owns Bake evaluation, including inheritance, HCL expressions and
+// secret providers. Forward argv intact and never inject --load here.
+pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]const u8) !void {
+    const op = std.meta.stringToEnum(enum { build, bake, version, imagetools }, args[0]) orelse return error.UnsupportedBuildxCommand;
+    const docker = @import("../runtime/docker.zig");
+    switch (op) {
+        .version, .imagetools => return docker.external(a, env, "docker-buildx", args),
+        .build, .bake => {},
+    }
+    const options = try a.alloc(Str, args.len - 1);
+    for (args[1..], options) |arg, *slot| slot.* = arg;
+    if (op == .bake and printOnly(options)) return docker.external(a, env, "docker-buildx", args);
+    const host = env.getPosix("DOCKER_HOST") orelse try @import("../runtime/local.zig").manage(a, env, .start);
+    const builder = Buildx{ .host = host, .environ = env };
+    try builder.run(if (op == .build) .build else .bake, options, null);
+}
+
+fn printOnly(args: []const Str) bool {
+    // Only bypass engine startup for unambiguous local preview syntax.
+    var preview = false;
+    var value = false;
+    for (args) |arg| {
+        if (value) {
+            value = false;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--print")) {
+            preview = true;
+        } else if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--file") or std.mem.eql(u8, arg, "--set") or std.mem.eql(u8, arg, "--builder")) {
+            value = true;
+        } else if (std.mem.startsWith(u8, arg, "-")) return false;
+    }
+    return preview and !value;
+}
+
+test "Bake preview respects option boundaries" {
+    try std.testing.expect(printOnly(&.{ "-f", "file.hcl", "--print", "target" }));
+    try std.testing.expect(!printOnly(&.{ "-f", "--print" }));
+    try std.testing.expect(!printOnly(&.{ "--print", "--print=false" }));
+    try std.testing.expect(!printOnly(&.{ "--", "--print" }));
+}

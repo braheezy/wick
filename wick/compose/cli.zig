@@ -6,21 +6,6 @@ const model = @import("model.zig");
 const Str = []const u8;
 const eq = std.mem.eql;
 
-pub const usage =
-    \\wick compose [-f FILE...] [-p PROJECT] [--env-file FILE...] [--profile NAME...] [--dry-run] [--parallel N] plan | ps | down [-t SECONDS] [SERVICE...]
-    \\wick compose [OPTIONS] start [SERVICE...]
-    \\wick compose [OPTIONS] stop | restart [-t SECONDS] [SERVICE...]
-    \\wick compose [OPTIONS] up -d [--scale SERVICE=N...] [-t SECONDS] [--build | --no-build] [--force-recreate] [--no-deps] [SERVICE...]
-    \\wick compose [OPTIONS] ps [-a] [-q | --services | --format json] [--status STATE] [SERVICE...]
-    \\wick compose [OPTIONS] logs [-f] [-t] [--tail N] [--index N] [--no-log-prefix] [SERVICE...]
-    \\wick compose [OPTIONS] exec [-T] [--index N] [-e KEY=VALUE] [-w DIR] SERVICE COMMAND...
-    \\wick compose [OPTIONS] run --rm [-T] [--no-deps] [-e KEY=VALUE] [-w DIR] SERVICE [COMMAND...]
-    \\wick compose [OPTIONS] build [--builder NAME] [--with-dependencies] [--print]
-    \\                   [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]
-    \\wick compose [-f FILE...] [-p PROJECT] config [--no-env-resolution] [--format json | --services | --images | --profiles | -q]
-    \\
-;
-
 // Docker Compose 5.8.1 --help. -1 removes the client limit. The engine
 // always imposes its own bound on the number of outstanding preparations.
 fn parallelLimit(value: Str) !u8 {
@@ -213,7 +198,6 @@ pub fn run(
     out: *std.Io.Writer,
     code: *u8,
 ) !void {
-    if (args.len == 1 and eq(u8, args[0], "--help")) return out.writeAll(usage);
     var options: Invocation = .{};
     try options.parse(arena, args);
     const files = &options.files;

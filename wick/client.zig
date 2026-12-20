@@ -20,10 +20,13 @@ fn dispatch(env: std.process.Environ, args: []const [:0]const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    if (args.len < 2 or std.mem.eql(u8, args[1], "--help")) return writeAll(1, local.help);
-    if (args.len == 3 and std.mem.eql(u8, args[2], "--help") and (std.mem.eql(u8, args[1], "build") or std.mem.eql(u8, args[1], "run"))) return writeAll(1, local.help);
-    if (std.mem.eql(u8, args[1], "engine")) {
-        if (args.len == 2 or std.mem.eql(u8, args[2], "--help")) return writeAll(1, local.help);
+    const help = @import("cli/help.zig");
+    const docker = @import("runtime/docker.zig");
+    if (try help.show(a, env, args[1..])) |bytes| return writeAll(1, bytes);
+    const command = args[1];
+    if (std.mem.eql(u8, command, "buildx")) return @import("builder/buildx.zig").cli(a, env, args[2..]);
+    if (std.mem.eql(u8, command, "help") or docker.offline(command) or docker.helpRequest(args[1..])) return docker.external(a, env, "docker", args[1..]);
+    if (std.mem.eql(u8, command, "engine")) {
         const cmd = std.meta.stringToEnum(local.Command, args[2]) orelse return error.InvalidEngineCommand;
         if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
         if (cmd != .start and cmd != .restart and cmd != .config and cmd != .login and args.len != 3) return error.InvalidArguments;
@@ -34,7 +37,6 @@ fn dispatch(env: std.process.Environ, args: []const [:0]const u8) !void {
         _ = try local.manage(a, env, .setup);
         return;
     }
-    const docker = @import("runtime/docker.zig");
     if (docker.supports(args[1]) and (!std.mem.eql(u8, args[1], "run") or !docker.nativeRun(args[2..]))) {
         return docker.run(a, env, args[1..]);
     }
@@ -49,7 +51,7 @@ fn dispatch(env: std.process.Environ, args: []const [:0]const u8) !void {
     if (args.len >= 2 and std.mem.eql(u8, args[1], "compose")) {
         const code = composeCommand(args[2..], host, env) catch |err| {
             std.debug.print("wick compose: {s}\n", .{@errorName(err)});
-            if (err == error.Usage) std.debug.print("{s}", .{@import("compose/cli.zig").usage});
+            if (err == error.Usage) std.debug.print("Try wick help compose.\n", .{});
             std.process.exit(1);
         };
         std.process.exit(code);

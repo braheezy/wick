@@ -1,5 +1,28 @@
 # Wisp and Wick product roadmap
 
+## Project compatibility priorities
+
+Use the project command inventory in COMPAT.md as acceptance cases. Keep
+project names and registry credentials out of public fixtures. A CLI route
+alone does not establish engine support.
+
+1. Exercise the development stack with multiple files, YAML merges, nested
+   defaults, profiles, env files, secrets, health and completion dependencies.
+   Start with existing config, build, detached up, ps, logs, exec, run and
+   teardown. Close gaps in Compose version, pull, up --wait, --no-recreate,
+   --remove-orphans and exec -u. Check TTY behavior separately from -T.
+2. Extend Docker lifecycle tests for ephemeral loopback ports, cp both ways,
+   exec user overrides, time-filtered logs, templates, shared networks,
+   volume inspection and age-filtered prune. Use disposable resources.
+   Context and login use Docker's configuration. Context selection does
+   not change Wick's managed engine routing.
+3. Run the offline Bake fixture before live build tests. Buildx owns HCL
+   evaluation. Test local ARM64 image loading, then a disposable registry
+   with authentication, cache import/export, secret mounts, push and manifest
+   annotations. Verify explicit builder selection and docker-container driver
+   support separately. Matrix expansion alone does not execute amd64 RUN
+   instructions. Require an appropriate worker before claiming that support.
+
 ## Installed Wick runtime
 
 The first public bottle (v0.1.0) contains the client and diagnostic.

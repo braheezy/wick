@@ -12,19 +12,6 @@ extern "c" fn mkdir(path: [*:0]const u8, mode: u16) c_int;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 
 pub const Command = enum { login, config, start, stop, restart, status, logs, doctor, socket, setup, builder };
-pub const help =
-    \\wick run --rm [--network none] IMAGE [COMMAND...]
-    \\wick compose --help
-    \\wick build [OPTIONS] PATH
-    \\wick engine start|restart [--project-ro DIR | --project-rw DIR]
-    \\wick engine stop|status|logs|doctor|socket
-    \\wick ps|images|pull|logs|exec|stop|rm|volume ...
-    \\wick engine config [--cpus 1..4] [--memory 2G|4G|8G] [--idle-seconds N]
-    \\wick engine login on|off
-    \\wick docker setup
-    \\
-;
-
 fn fmt(a: Allocator, comptime format: Str, args: anytype) !Z {
     return std.fmt.allocPrintSentinel(a, format, args, 0);
 }

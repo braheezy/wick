@@ -2,7 +2,7 @@
 // client. Only explicit engine commands can reach this path.
 const std = @import("std");
 const Str = []const u8;
-const Command = enum {
+pub const Command = enum {
     attach,
     container,
     cp,
@@ -76,6 +76,21 @@ pub fn run(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]con
     argv[1] = "--host";
     argv[2] = host;
     for (args, argv[3..]) |arg, *slot| slot.* = arg;
+    return invoke(a, env, argv);
+}
+
+pub fn offline(name: Str) bool {
+    return std.meta.stringToEnum(enum { context, login, logout }, name) != null;
+}
+
+pub fn external(a: std.mem.Allocator, env: std.process.Environ, binary: Str, args: []const [:0]const u8) !void {
+    const argv = try a.alloc(Str, args.len + 1);
+    argv[0] = binary;
+    for (args, argv[1..]) |arg, *slot| slot.* = arg;
+    return invoke(a, env, argv);
+}
+
+fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const Str) !void {
     var threaded = std.Io.Threaded.init(a, .{ .environ = env });
     defer threaded.deinit();
     const io = threaded.io();
@@ -93,4 +108,16 @@ test "native foreground run preserves option-like command arguments" {
     try std.testing.expect(!nativeRun(&.{ "--rm", "-d", "alpine" }));
     try std.testing.expect(!nativeRun(&.{"alpine"}));
     try std.testing.expect(!supports("context"));
+}
+
+pub fn helpRequest(args: []const [:0]const u8) bool {
+    if (!supports(args[0])) return false;
+    if (args.len == 2) return @import("../cli/help.zig").flag(args[1]);
+    if (args.len != 3 or !@import("../cli/help.zig").flag(args[2])) return false;
+    return std.meta.stringToEnum(enum { container, image, network, system, volume }, args[0]) != null;
+}
+
+test "container arguments are not client help" {
+    try std.testing.expect(!helpRequest(&.{ "run", "alpine", "--help" }));
+    try std.testing.expect(helpRequest(&.{ "image", "inspect", "--help" }));
 }
