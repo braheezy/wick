@@ -6,3 +6,6 @@ Wick includes code generated from the Compose Specification schema
 and links libyaml 0.2.5. The Wick engine uses libxev.
 The installed share/wick directory includes LICENSE.libyaml and LICENSE.libxev
 from the dependencies pinned in build.zig.zon.
+
+The Homebrew bottle includes buildctl from Moby BuildKit v0.26.2
+(https://github.com/moby/buildkit, Apache License 2.0).

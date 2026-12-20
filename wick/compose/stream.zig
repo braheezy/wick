@@ -10,14 +10,17 @@ const Allocator = std.mem.Allocator;
 
 // A read may split the header or body anywhere. Never allocate from the
 // declared frame size. Prefix each logical log line, even across packets.
-const Decoder = struct {
+const Terminal = @import("../runtime/terminal.zig");
+pub const Decoder = struct {
+    raw: bool = false,
     header: [8]u8 = undefined,
     used: usize = 0,
     remaining: u32 = 0,
     prefix: Str = "",
     line_start: [2]bool = .{ true, true },
 
-    fn feed(self: *Decoder, bytes: Str) !void {
+    pub fn feed(self: *Decoder, bytes: Str) !void {
+        if (self.raw) return client.writeAll(1, bytes);
         var rest = bytes;
         while (rest.len != 0) {
             if (self.remaining == 0) {
@@ -51,7 +54,7 @@ const Decoder = struct {
         }
     }
 
-    fn finish(self: *const Decoder) !void {
+    pub fn finish(self: *const Decoder) !void {
         if (self.remaining != 0 or self.used != 0) return error.TruncatedFrame;
     }
 };
@@ -99,30 +102,32 @@ pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []
 
 // Keep a single outstanding stdin chunk. A command can write more than the
 // socket capacity before consuming input, so service both directions together.
-fn duplex(fd: i32, decoder: *Decoder) !void {
+pub fn duplex(fd: i32, decoder: *Decoder, tty: ?Terminal, stdin: bool, response: *client.Response) !void {
     // Darwin can block a large AF_UNIX send after POLLOUT even with
     // MSG_DONTWAIT. Set O_NONBLOCK on this dedicated upgraded descriptor.
     const flags = c.fcntl(fd, c.F_GETFL);
     if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
         return error.Nonblocking;
     const yes: c_int = 1;
-    if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &yes, @sizeOf(c_int)) != 0)
+    if (stdin and c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &yes, @sizeOf(c_int)) != 0)
         return error.SocketFailed;
     var input: [32768]u8 = undefined;
     var output: [32768]u8 = undefined;
     var pending: Str = "";
-    var eof = false;
+    var eof = !stdin;
     while (true) {
         var polls = [_]std.c.pollfd{
             .{ .fd = fd, .events = std.c.POLL.IN },
             .{ .fd = if (eof or pending.len != 0) -1 else 0, .events = std.c.POLL.IN },
+            .{ .fd = if (tty) |t| t.pipe[0] else -1, .events = std.c.POLL.IN },
         };
         if (pending.len != 0) polls[0].events |= std.c.POLL.OUT;
-        const ready = std.c.poll(&polls, 2, -1);
+        const ready = std.c.poll(&polls, polls.len, -1);
         if (ready < 0) {
             if (std.c.errno(-1) == .INTR) continue;
             return error.PollFailed;
         }
+        if (polls[2].revents != 0) try tty.?.resize(response);
         if (polls[0].revents & ~@as(i16, std.c.POLL.OUT) != 0) {
             const n = c.read(fd, &output, output.len);
             if (n < 0 and (std.c._errno().* == c.EAGAIN or std.c._errno().* == c.EINTR)) continue;
@@ -153,29 +158,16 @@ fn duplex(fd: i32, decoder: *Decoder) !void {
 
 extern "c" fn isatty(fd: c_int) c_int;
 
-// Docker CLI 29.10.2 cli/command/container/exec.go owns raw mode,
-// SIGWINCH, detach keys and terminal restoration. Resolve the service
-// locally and replace this process so signals reach the terminal owner.
-fn terminal(arena: Allocator, environ: std.process.Environ, path: Str, id: Str, opts: Options) !u8 {
-    var args: std.ArrayList(Str) = .empty;
-    const host = try std.mem.concat(arena, u8, &.{ "unix://", path });
-    try args.appendSlice(arena, &.{ "docker", "--host", host, "exec", "-it" });
-    if (opts.user.len != 0) try args.appendSlice(arena, &.{ "--user", opts.user });
-    if (opts.directory.len != 0) try args.appendSlice(arena, &.{ "--workdir", opts.directory });
-    for (opts.env.items) |pair| try args.appendSlice(arena, &.{ "--env", pair });
-    try args.append(arena, id);
-    try args.appendSlice(arena, opts.argv);
-    var threaded = std.Io.Threaded.init(arena, .{ .environ = environ });
-    defer threaded.deinit();
-    return std.process.replace(threaded.io(), .{ .argv = args.items });
+pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
+    return execute(arena, path, response, id, opts, true, !opts.no_tty and isatty(0) == 1 and isatty(1) == 1);
 }
 
-pub fn exec(arena: Allocator, environ: std.process.Environ, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
-    if (!opts.no_tty and isatty(0) == 1 and isatty(1) == 1) return terminal(arena, environ, path, id, opts);
+pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options, stdin: bool, tty: bool) !u8 {
     const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
         .User = opts.user,
-        .AttachStdin = true,
+        .AttachStdin = stdin,
+        .Tty = tty,
         .WorkingDir = opts.directory,
         .Env = opts.env.items,
         .AttachStdout = true,
@@ -186,11 +178,15 @@ pub fn exec(arena: Allocator, environ: std.process.Environ, path: Str, response:
     const create = try std.fmt.allocPrint(arena, "/{s}/exec", .{id});
     const key = try client.createLocal(path, create, body, response);
     const start = try std.fmt.allocPrint(arena, "/exec/{s}/start", .{&key});
-    const fd = try response.open(path, "POST", start, "{}", 101);
+    const route_prefix = try std.fmt.allocPrint(arena, "/exec/{s}", .{&key});
+    const term = if (tty) try Terminal.init(path, route_prefix, stdin) else null;
+    defer if (term) |t| t.deinit();
+    const payload = if (tty) try std.json.Stringify.valueAlloc(arena, .{ .Tty = true, .ConsoleSize = Terminal.size() }, .{}) else "{}";
+    const fd = try response.open(path, "POST", start, payload, 101);
     defer _ = c.close(fd);
-    var decoder = Decoder{};
+    var decoder = Decoder{ .raw = tty };
     try decoder.feed(response.data[0..response.len]);
-    try duplex(fd, &decoder);
+    try duplex(fd, &decoder, term, stdin, response);
     const route = try std.fmt.allocPrint(arena, "/exec/{s}/json", .{&key});
     const status = try response.request(path, "GET", route, 200);
     const result = try std.json.parseFromSliceLeaky(struct { Running: bool, ExitCode: u8 }, arena, status, .{ .ignore_unknown_fields = true });

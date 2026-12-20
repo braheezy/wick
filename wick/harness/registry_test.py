@@ -3,13 +3,12 @@ import base64
 import json
 import os
 from pathlib import Path
-import shutil
 import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 registry = "registry.gitlab.com"
@@ -31,20 +30,14 @@ class Engine(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def do_HEAD(self):
-        self.reply(200, b"")
+    def do_GET(self):
+        expected = "Basic " + base64.b64encode(b"fixture:dummy-pass").decode()
+        ok = self.path == "/v2/" and self.headers.get("Authorization") == expected
+        self.reply(200 if ok else 401, b"{}")
 
     def do_POST(self):
         url = urlsplit(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-        if url.path.endswith("/auth"):
-            login = json.loads(body)
-            if (login.get("username"), login.get("password"), login.get("serveraddress")) == (
-                    "fixture", "dummy-pass", registry):
-                self.reply(200, b'{"Status":"Login Succeeded"}')
-            else:
-                self.reply(401, b'{"message":"denied"}')
-            return
         if url.path.endswith("/images/create"):
             ref = parse_qs(url.query)["fromImage"][0]
             auth = json.loads(base64.urlsafe_b64decode(self.headers["X-Registry-Auth"]))
@@ -83,20 +76,16 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
 
         config = home / ".docker/config.json"
         config.parent.mkdir()
-        # Route the real Docker CLI login to the fixture instead of letting
-        # its client-side fallback contact GitLab. Never use host credentials.
         config.write_text(json.dumps({"auths": {"other": {}}}))
-        env["TEST_DOCKER"] = shutil.which("docker")
-        shim = home / "docker"
-        shim.write_text("""#!/bin/sh
-test "$1:$2:$3" = "--host:unix:///dev/null:login" || exit 1
-shift 2
-exec "$TEST_DOCKER" --host "$DOCKER_HOST" "$@"
-""")
-        shim.chmod(0o700)
-        subprocess.run([binary, "login", "-u", "fixture", "--password-stdin", registry],
-                       input="dummy-pass\n", text=True, env=env, check=True, timeout=10)
-        shim.unlink()
+        with HTTPServer(("127.0.0.1", 0), Engine) as mock:
+            threading.Thread(target=mock.serve_forever, daemon=True).start()
+            endpoint = "127.0.0.1:" + str(mock.server_port)
+            subprocess.run([binary, "login", "-u", "fixture", "--password-stdin", endpoint],
+                           input="dummy-pass\n", text=True, env=env, check=True, timeout=10)
+            mock.shutdown()
+        saved = json.loads(config.read_text())
+        saved["auths"][registry] = saved["auths"].pop(endpoint)
+        config.write_text(json.dumps(saved))
         assert "other" in json.loads(config.read_text())["auths"]
         pull("dummy-pass")
         pull("dummy-pass", native=True)

@@ -12,7 +12,7 @@ existing kernel and resource limits.
 
 Run `wick buildx create ci --use --driver docker-container` or
 `wick buildx create --name ci --use`. Wick treats positional ci as a name.
-Both create a Buildx v0.39.1 remote instance in `~/.wick/buildx` on the
+Both create a Wick profile in `~/.wick/buildx` on the
 shared private BuildKit socket. No privileged container is launched.
 Profiles share a worker and cache. Use `wick buildx inspect --bootstrap`
 to check the worker, `wick buildx ls` to list profiles and
@@ -37,7 +37,7 @@ release for a disposable home and uses synthetic Basic credentials.
 A scratch build runs the registry on guest loopback while other builds push
 ARM64 and AMD64 manifests and export and request a registry cache manifest.
 The local exporter returns the blobs and manifests to a second registry on
-Mac loopback. Buildx v0.39.1 imagetools verifies authentication, single-source
+Mac loopback. Wick imagetools verifies authentication, single-source
 copy, multiple tags, platform digests and index annotations with the VM stopped.
 No public registry receives test images. This checks HTTP loopback only.
 Cache retrieval does not establish a cold-worker cache hit. The AMD64 recipe
@@ -66,13 +66,13 @@ their own acceptance tests.
 ## One-time setup
 
 Use the repository Zig toolchain, Homebrew libslirp (tested with 4.9.8),
-Python 3, curl, e2fsprogs and Docker CLI with Buildx. Building the pinned
-Linux 6.12.121 kernel from source uses an existing ARM64-capable Docker
-context. Skip that step if the verified builder Image is already available.
+Python 3, curl, e2fsprogs and buildctl v0.26.2. Building the pinned
+Linux 6.12.121 kernel from source uses an existing ARM64 BuildKit
+worker. Skip that step if the verified builder Image is already available.
 The running builder needs no external Docker daemon.
 
 ```sh
-zig build kernel-builder -Dkernel-context="$BUILDER_CONTEXT"
+zig build kernel-builder -Dkernel-builder="$BUILDKIT_HOST"
 zig build wick-builder -Doptimize=ReleaseSafe
 state="$HOME/.wick/builder"
 python3 -B wick/harness/builder_disk.py "$state/cache.ext4"
@@ -125,7 +125,7 @@ by the sparse disk. Deleting cache does not guarantee host file compaction.
 
 Build the Wick client with `zig build wick-client -Doptimize=ReleaseSafe`.
 With the pool and builder above, `wick build` checks the Wick endpoint and
-runs the Buildx build client with Docker loading enabled. It uses
+runs buildctl with the Docker exporter and imports the result directly. It uses
 BUILDX_BUILDER or defaults to wick-native. Stock `docker build` also works
 with BUILDX_BUILDER set. Supply the name of an exported variable or a file
 path. Keep the actual value out of command arguments.
@@ -145,7 +145,7 @@ RUN --mount=type=secret,id=access,env=TOKEN,required=true \
 ```
 
 [BuildKit secret mounts](https://docs.docker.com/build/building/secrets/)
-use the Buildx session between client and builder. The Engine receives the
+use the BuildKit session between client and builder. The Engine receives the
 exported image via /images/load. No Engine /build implementation, daemon
 secret database or runtime secret mounts are involved. Direct builds follow
 Buildx source resolution. Check for a nonempty value inside the step when

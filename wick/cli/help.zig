@@ -183,16 +183,12 @@ pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: A
         if (args.len == 3 and children(args[0]) == null) return null;
         break :blk args[0 .. args.len - 1];
     };
-    const client = @import("../runtime/docker.zig");
     if (path.len > 0) {
-        const command = path[0];
-        const group = children(command);
-        if (lookup(&root, command) == null and !explicit) return null;
-        if (client.supports(command) and !eq(u8, command, "run")) {
-            const rows = group orelse return null;
-            if (path.len > 1 and lookup(rows, path[1]) == null) return null;
+        if (lookup(&root, path[0]) == null) return null;
+        if (path.len > 1) {
+            const group = children(path[0]) orelse return null;
+            if (lookup(group, path[1]) == null) return null;
         }
-        if (explicit and client.offline(command)) return null;
     }
     var output: std.Io.Writer.Allocating = .init(a);
     const color = mode == .always or mode == .auto and isatty(1) == 1 and env.getPosix("NO_COLOR") == null and !eq(u8, env.getPosix("TERM") orelse "", "dumb");

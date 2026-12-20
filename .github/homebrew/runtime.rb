@@ -2,13 +2,16 @@
   depends_on arch: :arm64
   depends_on macos: :tahoe
   depends_on "dtc" => :build
-  depends_on "docker"
-  depends_on "docker-buildx"
   depends_on "e2fsprogs"
   depends_on "libslirp"
   depends_on "python"
 
   allow_network_access! :build
+
+  resource "buildctl" do
+    url "https://github.com/moby/buildkit/releases/download/v0.26.2/buildkit-v0.26.2.darwin-arm64.tar.gz"
+    sha256 "953ef5239e7404ee7d88430f8801e18127bb1fe38e29c3c2d45b1cf9b7460e69"
+  end
 
   resource "zig" do
     url "https://ziglang.org/download/0.17.0/zig-aarch64-macos-0.17.0.tar.xz"
@@ -21,6 +24,10 @@
   end
 
   def install
+    pkgshare.install "LICENSE"
+    resource("buildctl").stage do
+      libexec.install Dir["**/buildctl"].fetch(0)
+    end
     resource("zig").stage buildpath/"toolchain"
     resource("kernels").stage buildpath/"kernels"
     system buildpath/"toolchain/zig", "build", "wick-runtime", "--prefix", prefix,
@@ -28,7 +35,8 @@
   end
 
   test do
-    %w[NOTICE LICENSE.libxev LICENSE.libyaml Image builder.Image].each do |name|
+    assert_match "v0.26.2", shell_output("#{libexec}/buildctl --version")
+    %w[LICENSE NOTICE LICENSE.libxev LICENSE.libyaml Image builder.Image].each do |name|
       assert_predicate pkgshare/name, :file?
     end
     %w[wick-engine wick-builder].each do |name|

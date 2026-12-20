@@ -158,7 +158,7 @@ pub const Options = struct {
         }
     }
 
-    pub fn inspect(self: Options, arena: Allocator, environ: std.process.Environ, op: plan.Command, project: Map, snapshot: wire.Snapshot, path: Str, response: *@import("../client.zig").Response, out: *std.Io.Writer) !u8 {
+    pub fn inspect(self: Options, arena: Allocator, op: plan.Command, project: Map, snapshot: wire.Snapshot, path: Str, response: *@import("../client.zig").Response, out: *std.Io.Writer) !u8 {
         const services = project.get("services").?.object;
         const name = project.get("name").?.string;
         var seen: Map = .empty;
@@ -201,7 +201,7 @@ pub const Options = struct {
         }
         if (op == .exec) {
             if (matches.items.len != 1 or matches.items[0].state != .running or matches.items[0].restarting) return error.ServiceNotRunning;
-            return stream.exec(arena, environ, path, response, matches.items[0].id, self);
+            return stream.exec(arena, path, response, matches.items[0].id, self);
         }
         if (op == .logs) try stream.logs(arena, path, response, matches.items, self);
         return 0;

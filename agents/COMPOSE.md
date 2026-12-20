@@ -536,8 +536,8 @@ ExecInspect, ContainerAttach and ContainerWait.
   `--no-log-prefix`. The pool permits 32 simultaneous live log subscriptions.
   Interrupting the reader leaves the services running.
 - `exec` selects replica 1 unless given `--index N`. When stdin and stdout
-  are terminals, Wick resolves the container and invokes the installed Docker
-  CLI with `exec -it` on the same socket for raw mode, resize and restoration.
+  are terminals, Wick resolves the container and shares the Zig terminal path
+  with `wick exec -it` for raw mode, resize and restoration.
   Use `-T` or `--no-TTY` to force native pipe streaming. Redirecting either
   stream also selects pipes. Disconnecting does not signal the guest command.
 - `run --rm` creates one temporary container on the service network with

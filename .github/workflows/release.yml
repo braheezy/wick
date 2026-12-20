@@ -40,7 +40,23 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
-      - run: bash .github/homebrew/kernels.sh
+      - name: Build pinned kernels with standalone BuildKit
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          curl -fsSL --retry 3 -o "$work/buildkit.tar.gz" https://github.com/moby/buildkit/releases/download/v0.26.2/buildkit-v0.26.2.linux-arm64.tar.gz
+          echo "9911bf7081398155ca67edbf9620702b815ba9d8b8c58b4f860f5ed01602bb6d  $work/buildkit.tar.gz" | sha256sum -c -
+          tar -C "$work" -xzf "$work/buildkit.tar.gz"
+          export PATH="$work/bin:$PATH"
+          export BUILDKIT_HOST="unix://$work/buildkit.sock"
+          sudo env PATH="$PATH" "$work/bin/buildkitd" --addr "$BUILDKIT_HOST" --group "$(id -gn)" --root "$work/state" &
+          daemon=$!
+          trap 'sudo kill "$daemon" || true' EXIT
+          for attempt in {1..30}; do
+            if buildctl debug workers; then break; fi
+            sleep 1
+          done
+          bash .github/homebrew/kernels.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: kernels

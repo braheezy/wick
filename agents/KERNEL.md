@@ -1,7 +1,7 @@
 # Building Wisp's ARM64 kernel
 
-Run `zig build kernel` on Apple Silicon with Zig 0.17.0 and an ARM64 Docker
-BuildKit builder. This opt-in step produces `zig-out/kernel/Image` and
+Run `zig build kernel` on Apple Silicon with Zig 0.17.0 and an ARM64
+BuildKit worker and buildctl v0.26.2. This opt-in step produces `zig-out/kernel/Image` and
 `zig-out/kernel/config`. It checks SHA-256 for both files before installation.
 A first build needs network access and enough space for the Linux source tree,
 object files and builder layers. The compile uses six jobs. Wisp itself only
@@ -14,25 +14,24 @@ and `CONFIG_UIO_PDRV_GENIRQ=y`. It verifies [both hashes](../guest/kernel/stream
 before installing `zig-out/kernel-stream/{Image,config}`. The stock kernel
 and its lock remain unchanged.
 
-To select a named builder without changing the active Docker context, use
-`-Dkernel-context=NAME`. For example, on a Mac with Colima and Docker Buildx,
-the following commands create and stop an isolated Linux builder.
+Use `BUILDKIT_HOST` or `-Dkernel-builder=unix:///path/to/buildkit.sock`
+to select a worker. For a machine with Wick already installed, start its
+builder and expose the bundled client for this build.
 
 ```sh
-colima start wisp-kernel --cpus 6 --memory 5 --disk 20 --mount none --activate=false
-zig build kernel -Dkernel-context=colima-wisp-kernel
-zig build kernel -Dkernel-context=colima-wisp-kernel -Dkernel-rebuild=true
-colima stop wisp-kernel
+wick buildx inspect --bootstrap
+export PATH="$(brew --prefix wick)/libexec:$PATH"
+export BUILDKIT_HOST="unix://$HOME/.wick/buildkit.sock"
+zig build kernel
+zig build kernel -Dkernel-rebuild=true
 ```
 
-The rebuild flag bypasses Zig's compile cache and the BuildKit `build` stage
-cache. It can reuse verified tools and the extracted source. Each build must
-match [both locked outputs](../guest/kernel/artifacts.sha256). Stopping Colima
-keeps its disk cache available for future builds.
+The rebuild flag bypasses the Zig and BuildKit caches. Each build must
+match [both locked outputs](../guest/kernel/artifacts.sha256).
 
 ## Change time experiment
 
-`zig build kernel-ctime -Dkernel-context=colima-wisp-kernel` installs
+`zig build kernel-ctime` installs
 a separate image and config under `zig-out/kernel-ctime/`. The
 [BuildKit target](../guest/kernel/Dockerfile) checks the input and
 output hashes of the [Linux 6.12.121 edit](../guest/kernel/ctime.sed)
@@ -54,7 +53,7 @@ requires nonblocking random bytes before any registry work.
 
 ## Shared generation experiment
 
-Build with `zig build kernel-generation -Dkernel-context=colima-wisp-kernel`.
+Build with `zig build kernel-generation`.
 This target inherits the change-time edit and adds a private read path
 to Linux 6.12.121. BuildKit verifies the source hashes of `fs/fuse/file.c`
 and `fs/fuse/fuse_i.h` before applying [the hooks](../guest/kernel/generation.sed)
@@ -78,7 +77,7 @@ The stock and change-time image hashes are unchanged.
 
 ## Paired direct read experiment
 
-Run `zig build kernel-pipeline -Dkernel-context=colima-wisp-kernel`.
+Run `zig build kernel-pipeline`.
 This target starts from the stock Linux 6.12.121 build, verifies
 `fs/fuse/file.c` before and after [the edit](../guest/kernel/pipeline.sed),
 and includes [the paired reader](../guest/kernel/pipeline.h).

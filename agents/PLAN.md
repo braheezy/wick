@@ -3,7 +3,7 @@
 ## Local runtime
 
 Build the pinned kernels once with `zig build kernel-stream kernel-builder`
-using a working ARM64 Docker builder, or extract the matching release kernel
+using an ARM64 BuildKit worker and buildctl, or extract the matching release kernel
 bundle and pass `-Dkernel-dir=/absolute/path`. Run
 `zig build wick-runtime -Dmanaged -Doptimize=ReleaseSafe` and
 `zig-out/bin/wick engine doctor`. The CLI finds helpers in `zig-out/libexec`
@@ -50,7 +50,7 @@ alone does not establish engine support.
    remain open.
    Context and login use Docker's configuration. Context selection does
    not change Wick's managed engine routing.
-3. Run the offline Bake fixture before live build tests. Buildx currently evaluates HCL.
+3. Run the offline Bake fixture before live build tests. Wick evaluates a local HCL subset in runtime/bake.py.
    Keep a native Zig HCL parser independent of Bake. Separate source spans,
    expressions and diagnostics from target inheritance, matrices and output
    policy. Compare resolved targets with Buildx before switching execution. Test local ARM64 image loading, then a disposable registry
@@ -65,7 +65,7 @@ alone does not establish engine support.
 
 ## Registry credentials
 
-Use Docker CLI 29.10.2 for login, logout and credential lookup, including
+Wick reads and updates Docker CLI 29.10.2 configuration for login, logout and credential lookup, including
 `DOCKER_CONFIG`, `auths`, `credsStore` and `credHelpers`. The engine accepts
 Docker Engine v1.52 ImageCreate username/password auth for Docker Hub and
 registry.gitlab.com. GitLab access tokens occupy the password field.
@@ -93,7 +93,7 @@ socket and readiness. The engine still shares its boot implementation
 with the signed Linux probe. Separate the remaining trial parsing from
 the production entry point as the boot interface evolves. Keep project
 grants explicit. Future work includes project-scoped automatic discovery
-and replacing the remaining Docker CLI dispatch with native commands.
+and extending the native flag and output-format coverage.
 See [release and runtime checks](QUALITY.md#ci-and-homebrew-releases).
 
 **Storage A–E implemented.** [Transport measurements](WORKSPACES.md#workspace-transport) favor staging small batches with the manifest. Shared pages remain experimental. [Parallel scans and session readiness](WORKSPACES.md#parallel-scans-and-session-readiness) reduced command latency. Full host discovery still dominates large command barriers. The [recent-file probe](WORKSPACES.md#recent-file-latency) met the 1 ms median and 5 ms p95 targets at 4,608 files. First edits and the 100,000-file tree remain slow. Track [native Compose support](COMPOSE.md) in parallel.

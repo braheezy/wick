@@ -1,0 +1,192 @@
+// Docker Engine API v1.52 ContainerCreate, ContainerAttach, ContainerWait and ExecCreate.
+const std = @import("std");
+const c = @import("c");
+const client = @import("../client.zig");
+const stream = @import("../compose/stream.zig");
+const Terminal = @import("terminal.zig");
+const Str = []const u8;
+const A = std.mem.Allocator;
+const fmt = std.fmt.allocPrint;
+const Options = @This();
+const eq = std.mem.eql;
+opts: @import("../compose/commands.zig").Options = .{},
+tty: bool = false,
+stdin: bool = false,
+detach: bool = false,
+remove: bool = false,
+name: Str = "",
+network: Str = "default",
+entry: ?[]const Str = null,
+binds: std.ArrayList(Str) = .empty,
+ports: std.json.ObjectMap = .empty,
+labels: std.json.ObjectMap = .empty,
+pid: Str = "",
+privileged: bool = false,
+
+fn publish(o: *Options, a: A, value: Str) !void {
+    var parts = std.mem.splitBackwardsScalar(u8, value, ':');
+    const port = parts.first();
+    const host = parts.next() orelse "";
+    const ip = parts.next() orelse "";
+    if (parts.next() != null) return error.InvalidPort;
+    const key = if (std.mem.findScalar(u8, port, '/') == null) try fmt(a, "{s}/tcp", .{port}) else port;
+    const bytes = try std.json.Stringify.valueAlloc(a, .{.{ .HostIp = ip, .HostPort = host }}, .{});
+    try o.ports.put(a, key, try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}));
+}
+
+fn flag(o: *Options, key: Str, exec: bool) bool {
+    if (eq(u8, key, "--tty")) {
+        o.tty = true;
+    } else if (eq(u8, key, "--interactive")) {
+        o.stdin = true;
+    } else if (!exec and eq(u8, key, "--detach")) {
+        o.detach = true;
+    } else if (!exec and eq(u8, key, "--rm")) {
+        o.remove = true;
+    } else if (!exec and eq(u8, key, "--privileged")) {
+        o.privileged = true;
+    } else {
+        if (key.len < 2 or std.mem.indexOfNone(u8, key[1..], if (exec) "it" else "itd") != null) return false;
+        for (key[1..]) |ch| switch (ch) {
+            't' => o.tty = true,
+            'i' => o.stdin = true,
+            'd' => o.detach = true,
+            else => unreachable,
+        };
+    }
+    return true;
+}
+
+fn option(o: *Options, a: A, key: Str, value: Str, exec: bool, env: std.process.Environ) !void {
+    if (eq(u8, key, "-u") or eq(u8, key, "--user")) {
+        o.opts.user = value;
+    } else if (eq(u8, key, "-w") or eq(u8, key, "--workdir")) {
+        o.opts.directory = value;
+    } else if (eq(u8, key, "-e") or eq(u8, key, "--env")) {
+        var pair = value;
+        if (std.mem.findScalar(u8, value, '=') == null) {
+            if (env.getPosix(value)) |x| pair = try fmt(a, "{s}={s}", .{ value, x });
+        }
+        try o.opts.env.append(a, pair);
+    } else if (exec) {
+        return error.InvalidExecOption;
+    } else try o.createOption(a, key, value);
+}
+
+fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
+    if (eq(u8, key, "--name")) {
+        o.name = value;
+    } else if (eq(u8, key, "--network") or eq(u8, key, "--net")) {
+        o.network = value;
+    } else if (eq(u8, key, "--entrypoint")) {
+        o.entry = try a.dupe(Str, &.{value});
+    } else if (eq(u8, key, "-v") or eq(u8, key, "--volume")) {
+        try o.binds.append(a, value);
+    } else if (eq(u8, key, "-p") or eq(u8, key, "--publish")) {
+        try o.publish(a, value);
+    } else if (eq(u8, key, "--pid")) {
+        o.pid = value;
+    } else if (eq(u8, key, "--label") or eq(u8, key, "-l")) {
+        const k = std.mem.sliceTo(value, '=');
+        try o.labels.put(a, k, .{ .string = if (k.len == value.len) "" else value[k.len + 1 ..] });
+    } else if (!eq(u8, key, "--platform") or !eq(u8, value, "linux/arm64")) return error.InvalidRunOption;
+}
+
+pub fn attach(a: A, path: Str, args: []const Str, r: *client.Response) !u8 {
+    const no_input = args.len == 2 and eq(u8, args[0], "--no-stdin");
+    if (!no_input and args.len != 1) return error.ExpectedContainer;
+    const id = args[args.len - 1];
+    try @import("docker.zig").validateName(id);
+    const route = try fmt(a, "/containers/{s}/json", .{id});
+    const Config = struct { Tty: bool, OpenStdin: bool };
+    const data = try r.request(path, "GET", route, 200);
+    const obj = try std.json.parseFromSliceLeaky(struct { Config: Config }, a, data, .{ .ignore_unknown_fields = true });
+    const options = Options{ .tty = obj.Config.Tty, .stdin = obj.Config.OpenStdin and !no_input };
+    return options.foreground(a, path, id, r, false);
+}
+
+pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response) !u8 {
+    var o = Options{};
+    const exec = eq(u8, args[0], "exec");
+    const create = eq(u8, args[0], "create");
+    var i: usize = 1;
+    while (i < args.len and std.mem.startsWith(u8, args[i], "-")) : (i += 1) {
+        const arg = args[i];
+        if (eq(u8, arg, "--")) {
+            i += 1;
+            break;
+        }
+        if (o.flag(arg, exec)) continue;
+        const key = std.mem.sliceTo(arg, '=');
+        const value = if (key.len < arg.len) arg[key.len + 1 ..] else blk: {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            break :blk args[i];
+        };
+        try o.option(a, key, value, exec, env);
+    }
+    if (i >= args.len) return error.MissingTarget;
+    const target = args[i];
+    o.opts.argv = args[i + 1 ..];
+    if (exec) {
+        try @import("docker.zig").validateName(target);
+        return stream.execute(a, path, r, target, o.opts, o.stdin, o.tty);
+    }
+    if (o.name.len != 0) try @import("docker.zig").validateName(o.name);
+    if (o.tty) {
+        for (o.opts.env.items) |entry| {
+            if (eq(u8, std.mem.sliceTo(entry, '='), "TERM")) break;
+        } else try o.opts.env.append(a, "TERM=xterm");
+    }
+    const route = if (o.name.len == 0) "/create" else try fmt(a, "/create?name={s}", .{o.name});
+    const body = try std.json.Stringify.valueAlloc(a, .{
+        .Image = target,
+        .Cmd = o.opts.argv,
+        .User = o.opts.user,
+        .WorkingDir = o.opts.directory,
+        .Env = o.opts.env.items,
+        .Entrypoint = o.entry,
+        .Labels = std.json.Value{ .object = o.labels },
+        .AttachStdin = o.stdin and !o.detach,
+        .OpenStdin = o.stdin,
+        .Tty = o.tty,
+        .AttachStdout = !o.detach,
+        .AttachStderr = !o.detach,
+        .HostConfig = .{
+            .NetworkMode = o.network,
+            .AutoRemove = o.remove,
+            .Binds = o.binds.items,
+            .PortBindings = std.json.Value{ .object = o.ports },
+            .PidMode = o.pid,
+            .Privileged = o.privileged,
+        },
+    }, .{});
+    const id = client.createLocal(path, route, body, r) catch |err| blk: {
+        if (err != error.MissingImage) return err;
+        try client.pull(path, target, r, env);
+        break :blk try client.createLocal(path, route, body, r);
+    };
+    if (!create and !o.detach) return o.foreground(a, path, &id, r, true);
+    if (!create) _ = c.close(try r.post(path, &id, "/start", "", 204));
+    try client.writeAll(1, try fmt(a, "{s}\n", .{&id}));
+    return 0;
+}
+
+pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, start: bool) !u8 {
+    const prefix = try fmt(a, "/containers/{s}", .{id});
+    const term = if (o.tty) try Terminal.init(path, prefix, o.stdin) else null;
+    defer if (term) |t| t.deinit();
+    const fd = try r.post(path, id, if (o.stdin) "/attach?stream=1&stdin=1&stdout=1&stderr=1" else "/attach?stream=1&stdout=1&stderr=1", "", 101);
+    defer _ = c.close(fd);
+    var decoder = stream.Decoder{ .raw = o.tty };
+    try decoder.feed(r.data[0..r.len]);
+    const wait = try a.create(client.Response);
+    wait.* = .{};
+    const waiter = try wait.post(path, id, if (o.remove) "/wait?condition=removed" else "/wait?condition=not-running", "", 200);
+    defer _ = c.close(waiter);
+    if (start) _ = c.close(try r.post(path, id, "/start", "", 204));
+    if (term) |t| try t.resize(r);
+    try stream.duplex(fd, &decoder, term, o.stdin, r);
+    try wait.finish(waiter);
+    return (try std.json.parseFromSliceLeaky(struct { StatusCode: u8 }, a, wait.data[0..wait.len], .{ .ignore_unknown_fields = true })).StatusCode;
+}

@@ -188,6 +188,10 @@ pub fn build(b: *std.Build) void {
     client.root_module.addOptions("release", release);
     addCompose(b, client, libyaml);
     const install_client = b.step("wick-client", "Install the native Wick client");
+    for ([_][]const u8{ "registry", "resources", "solve", "bake" }) |name| {
+        const file = b.fmt("{s}.py", .{name});
+        install_client.dependOn(&b.addInstallFile(b.path(b.pathJoin(&.{ "wick/runtime", file })), b.pathJoin(&.{ "libexec", file })).step);
+    }
     install_client.dependOn(&b.addInstallArtifact(client, .{}).step);
     install_client.dependOn(&b.addInstallFile(b.path("NOTICE"), "share/wick/NOTICE").step);
     install_client.dependOn(&b.addInstallFile(libyaml.path("License"), "share/wick/LICENSE.libyaml").step);
@@ -962,10 +966,10 @@ fn addEmbedExample(
     step.dependOn(&run.step);
 }
 
-// Keep Docker optional and send only the pinned build inputs to the builder.
+// BuildKit v0.26.2 cmd/buildctl/build.go. Limit both local sources to pinned inputs.
 fn addKernel(b: *std.Build) void {
     const rebuild = b.option(bool, "kernel-rebuild", "Recompile Linux from source") orelse false;
-    const context = b.option([]const u8, "kernel-context", "Docker context for the Linux builder");
+    const context = b.option([]const u8, "kernel-builder", "BuildKit address for the Linux builder (defaults to BUILDKIT_HOST)");
     for (std.enums.values(Kernel)) |kind| addKernelTarget(b, context, rebuild, kind);
 }
 
@@ -1009,22 +1013,25 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
                 "\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n");
         } else _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
     }
-    const compile = b.addSystemCommand(&.{"docker"});
-    if (context) |builder| compile.addArgs(&.{ "--context", builder });
-    compile.addArgs(&.{ "buildx", "build", "--platform", "linux/arm64", "--quiet" });
+    const compile = b.addSystemCommand(&.{"buildctl"});
+    if (context) |builder| compile.addArgs(&.{ "--addr", builder });
+    compile.addArgs(&.{ "build", "--frontend", "dockerfile.v0", "--opt", "platform=linux/arm64" });
     switch (kind) {
         .stock, .stream, .builder => {},
-        .ctime => compile.addArgs(&.{ "--target", "cache-test" }),
-        .generation => compile.addArgs(&.{ "--target", "generation-test" }),
-        .pipeline => compile.addArgs(&.{ "--target", "pipeline-test" }),
+        .ctime => compile.addArgs(&.{ "--opt", "target=cache-test" }),
+        .generation => compile.addArgs(&.{ "--opt", "target=generation-test" }),
+        .pipeline => compile.addArgs(&.{ "--opt", "target=pipeline-test" }),
     }
     if (rebuild) {
         compile.has_side_effects = true;
-        compile.addArgs(&.{ "--no-cache-filter", "build" });
+        compile.addArg("--no-cache");
     }
     compile.addArg("--output");
     const output = compile.addOutputDirectoryArg2("kernel", .{ .prefix = "type=local,dest=" });
-    compile.addDirectoryArg2(inputs.getDirectory(), .{});
+    compile.addArg("--local");
+    compile.addDirectoryArg2(inputs.getDirectory(), .{ .prefix = "context=" });
+    compile.addArg("--local");
+    compile.addDirectoryArg2(inputs.getDirectory(), .{ .prefix = "dockerfile=" });
 
     const verify = b.addSystemCommand(&.{ "/usr/bin/shasum", "-a", "256", "-c" });
     verify.setCwd(output);

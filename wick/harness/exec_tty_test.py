@@ -67,7 +67,7 @@ services:
             expect(b"alive-ok\r\n")
             os.write(master, b"exit 17\n")
             assert child.wait(timeout=8) == 17, data
-            assert termios.tcgetattr(slave) == saved
+            assert termios.tcgetattr(slave) == saved, (termios.tcgetattr(slave), saved)
         finally:
             if child.poll() is None:
                 os.killpg(child.pid, signal.SIGKILL)
@@ -81,7 +81,9 @@ services:
         args = ("-u", "123:456", "-e", "MARKER=ok", "-w", "/tmp")
         socket = run(wick, "engine", "socket").decode().strip()
         session("docker", "--host", socket, "exec", "-it", *args, "terminal-web-1", "sh", "-c", script)
+        session(wick, "exec", "-it", *args, "terminal-web-1", "sh", "-c", script)
         session(*stack, "exec", *args, "web", "sh", "-c", script)
+        session(wick, "run", "--rm", "-it", *args, "busybox:1.37", "sh", "-c", script)
         assert run(wick, "exec", "-t", "terminal-web-1", "sh", "-c", "test -t 1 && echo tty") == b"tty\r\n"
         assert run(*stack, "exec", "-T", "web", "sh", "-c", "test ! -t 1 && echo pipe") == b"pipe\n"
         run(*stack, "down")

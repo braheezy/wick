@@ -26,71 +26,37 @@ pub fn run(
     original: []const Str,
     input: ?Str,
 ) !void {
-    var args = original;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const home = self.environ.getPosix("HOME") orelse return error.MissingHome;
-    const explicit = self.builder orelse self.environ.getPosix("BUILDX_BUILDER");
-    const builder = explicit orelse profiles.native;
-    if (builder.len == 0 or builder[0] == '-') return error.InvalidBuilder;
-    const local_host = try std.fmt.allocPrint(a, "unix://{s}/.wick/docker.sock", .{home});
-    const managed = std.mem.eql(u8, self.host, local_host) and
-        (explicit == null or std.mem.eql(u8, builder, profiles.native) or try profiles.exists(a, home, builder));
-    const control = command != .build and command != .bake;
-    if (control and !managed) return error.ExpectedManagedBuilder;
-    const c = @import("c");
-    var lease: i32 = -1;
-    defer if (lease >= 0) {
-        _ = c.close(lease);
-    };
-    const prefix: []const Str = if (managed) blk: {
-        const lock = try std.fmt.allocPrintSentinel(a, "{s}/.wick/build.lock", .{home}, 0);
-        lease = c.open(lock.ptr, c.O_CREAT | c.O_RDWR | c.O_CLOEXEC | c.O_NOFOLLOW, @as(c_uint, 0o600));
-        const mutation = command == .create or command == .use or command == .rm;
-        const mode: c_int = if (mutation) c.LOCK_EX else c.LOCK_SH;
-        if (lease < 0 or c.flock(lease, mode | c.LOCK_NB) != 0) return error.BuilderLease;
-        if (command == .create) args = try (try profiles.Create.parse(original)).arguments(a, home);
-        _ = try @import("../runtime/local.zig").manage(a, self.environ, .builder);
-        const env_host = try std.fmt.allocPrint(a, "DOCKER_HOST={s}", .{self.host});
-        const config = try std.fmt.allocPrint(a, "BUILDX_CONFIG={s}/.wick/buildx", .{home});
-        if (self.builder != null) break :blk &.{ "/usr/bin/env", env_host, config, "docker-buildx", @tagName(command), "--builder", builder };
-        break :blk &.{ "/usr/bin/env", env_host, config, "docker-buildx", @tagName(command) };
-    } else &.{
-        "docker", "--host", self.host, "buildx", @tagName(command), "--builder", builder,
-    };
-    var argv: [7 + 258]Str = undefined;
-    if (args.len > argv.len - prefix.len) return error.TooManyArguments;
-    @memcpy(argv[0..prefix.len], prefix);
-    @memcpy(argv[prefix.len..][0..args.len], args);
-
-    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = self.environ });
-    defer threaded.deinit();
-    const io = threaded.io();
-    var child = try std.process.spawn(io, .{
-        .cwd = if (self.directory) |path| .{ .path = path } else .inherit,
-        .argv = argv[0 .. prefix.len + args.len],
-        .stdin = if (input == null) .inherit else .pipe,
-    });
-    defer child.kill(io);
-    if (input) |bytes| {
-        try child.stdin.?.writeStreamingAll(io, bytes);
-        child.stdin.?.close(io);
-        child.stdin = null;
-    }
-    if (!(try child.wait(io)).success()) return error.BuildFailed;
+    const env = self.environ;
+    const home = env.getPosix("HOME") orelse return error.MissingHome;
+    const host = try std.fmt.allocPrint(a, "unix://{s}/.wick/docker.sock", .{home});
+    if (!std.mem.eql(u8, self.host, host) and env.getPosix("BUILDKIT_HOST") == null) return error.ExpectedManagedBuilder;
+    const preview = command == .bake and printOnly(original);
+    if (!preview and env.getPosix("BUILDKIT_HOST") == null) _ = try @import("../runtime/local.zig").manage(a, env, .builder);
+    const argv = try a.alloc(Str, original.len + 2);
+    argv[0] = @tagName(command);
+    argv[1] = self.builder orelse env.getPosix("BUILDX_BUILDER") orelse "";
+    @memcpy(argv[2..], original);
+    try @import("../runtime/helper.zig").run(a, env, "solve", self.host, argv, self.directory, input);
 }
 
-// Buildx owns Bake evaluation, including inheritance, HCL expressions and
-// secret providers. Forward argv intact and never inject --load here.
 pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]const u8) !void {
-    const docker = @import("../runtime/docker.zig");
-    if (std.mem.eql(u8, args[0], "version") or std.mem.eql(u8, args[0], "imagetools"))
-        return docker.external(a, env, "docker-buildx", args);
+    if (args.len == 0) return error.MissingCommand;
+    if (std.mem.eql(u8, args[0], "version")) return @import("../client.zig").writeAll(1, "wick buildx " ++ @import("release").version ++ "\n");
+    if (std.mem.eql(u8, args[0], "imagetools")) {
+        const argv = try a.alloc(Str, args.len);
+        for (args, argv) |v, *dest| dest.* = v;
+        return @import("../runtime/helper.zig").run(a, env, "registry", "", argv, null, null);
+    }
     const command = std.meta.stringToEnum(profiles.Command, args[0]) orelse return error.UnsupportedBuildxCommand;
     const options = try a.alloc(Str, args.len - 1);
     for (args[1..], options) |arg, *slot| slot.* = arg;
-    if (command == .bake and printOnly(options)) return docker.external(a, env, "docker-buildx", args);
+    if (command == .bake and printOnly(options)) {
+        const host = try std.fmt.allocPrint(a, "unix://{s}/.wick/docker.sock", .{env.getPosix("HOME") orelse return error.MissingHome});
+        return (Buildx{ .host = host, .environ = env }).run(.bake, options, null);
+    }
     try profiles.validate(command, options);
     const host = env.getPosix("DOCKER_HOST") orelse try @import("../runtime/local.zig").manage(a, env, .start);
     const builder = Buildx{ .host = host, .environ = env };

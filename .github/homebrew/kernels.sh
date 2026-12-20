@@ -10,7 +10,8 @@ for kind in stream builder; do
   else
     cat guest/kernel/builder.config >> "$work/wisp.config"
   fi
-  docker buildx build --platform linux/arm64 --output "type=local,dest=$work/out" "$work"
+  buildctl build --frontend dockerfile.v0 --opt platform=linux/arm64 \
+    --local "context=$work" --local "dockerfile=$work" --output "type=local,dest=$work/out"
   (cd "$work/out" && sha256sum -c "$OLDPWD/guest/kernel/$kind.sha256")
   cp "$work/out/Image" "$inputs/wick-linux-$kind"
   cp "$work/out/config" "$inputs/$kind.config"

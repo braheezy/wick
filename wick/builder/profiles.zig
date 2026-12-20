@@ -1,5 +1,5 @@
 // Buildx v0.39.1 commands/{create,use,rm,inspect}.go and store/store.go.
-// A profile is a remote Buildx instance pointing at Wick's shared worker.
+// Each profile selects Wick's shared BuildKit worker.
 const std = @import("std");
 const Str = []const u8;
 const eq = std.mem.eql;
@@ -12,27 +12,6 @@ fn valid(name: Str) bool {
         if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return false;
     }
     return !eq(u8, name, "default");
-}
-
-pub fn exists(a: std.mem.Allocator, home: Str, name: Str) !bool {
-    if (!valid(name)) return false;
-    const c = @import("c");
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/.wick/buildx/instances/{s}", .{ home, name }, 0);
-    return c.access(path.ptr, c.F_OK) == 0;
-}
-
-// Buildx leaves current pointing at the old name after rm. Restore the
-// native selection on the next invocation, including pre-profile installs.
-pub fn selected(io: std.Io, a: std.mem.Allocator, home: Str, host: Str) !bool {
-    var buf: [4096]u8 = undefined;
-    const path = try std.fmt.allocPrint(a, "{s}/.wick/buildx/current", .{home});
-    const raw = std.Io.Dir.cwd().readFile(io, path, &buf) catch |err| switch (err) {
-        error.FileNotFound => return false,
-        else => return err,
-    };
-    const current = try std.json.parseFromSliceLeaky(struct { Key: Str, Name: Str }, a, raw, .{ .ignore_unknown_fields = true });
-    if (!eq(u8, current.Key, host)) return false;
-    return exists(a, home, current.Name);
 }
 
 pub const Create = struct {
@@ -73,25 +52,6 @@ pub const Create = struct {
             if (!result.container and !eq(u8, d, "remote")) return error.UnsupportedBuilderDriver;
         }
         return result;
-    }
-
-    pub fn arguments(self: Create, a: std.mem.Allocator, home: Str) ![]const Str {
-        if (try exists(a, home, self.name)) return error.BuilderAlreadyExists;
-        if (self.container) try @import("../client.zig").writeAll(2, "wick: docker-container uses the shared Wick BuildKit VM (remote driver, shared cache)\n");
-        const args = try a.alloc(Str, 7);
-        const prefix = [_]Str{ "--name", self.name, "--driver", "remote" };
-        @memcpy(args[0..prefix.len], &prefix);
-        var n: usize = prefix.len;
-        if (self.use) {
-            args[n] = "--use";
-            n += 1;
-        }
-        if (self.bootstrap) {
-            args[n] = "--bootstrap";
-            n += 1;
-        }
-        args[n] = try std.fmt.allocPrint(a, "unix://{s}/.wick/buildkit.sock", .{home});
-        return args[0 .. n + 1];
     }
 };
 

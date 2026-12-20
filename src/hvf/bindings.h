@@ -1,5 +1,7 @@
 #include <sys/clonefile.h>
 #include <sys/socket.h>
+#include <termios.h>
+#include <sys/ioctl.h>
 #include <sys/un.h>
 #include <stdlib.h>
 #include <dlfcn.h>

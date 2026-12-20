@@ -27,8 +27,8 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     if (try help.show(mode, a, env, args)) |bytes| return writeAll(1, bytes);
     const command = args[0];
     if (std.mem.eql(u8, command, "buildx")) return @import("builder/buildx.zig").cli(a, env, args[1..]);
-    if (std.mem.eql(u8, command, "login")) return docker.login(a, env, args);
-    if (std.mem.eql(u8, command, "help") or docker.offline(command) or docker.helpRequest(args)) return docker.external(a, env, "docker", args);
+    if (docker.offline(command)) return docker.config(a, env, args);
+    if (std.mem.eql(u8, command, "help") or docker.helpRequest(args)) return docker.help(a, args);
     if (std.mem.eql(u8, command, "engine")) {
         const cmd = std.meta.stringToEnum(local.Command, args[1]) orelse return error.InvalidEngineCommand;
         if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
@@ -40,7 +40,7 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
         _ = try local.manage(a, env, .setup);
         return;
     }
-    if (docker.supports(args[0]) and (!std.mem.eql(u8, args[0], "run") or !docker.nativeRun(args[1..]))) {
+    if (docker.supports(args[0]) and (!std.mem.eql(u8, args[0], "run") or !docker.fastRun(args[1..]))) {
         return docker.run(a, env, args);
     }
     const host = env.getPosix("DOCKER_HOST") orelse if (args.len >= 2 and (std.mem.eql(u8, args[0], "run") or std.mem.eql(u8, args[0], "build"))) try local.manage(a, env, .start) else "";
@@ -255,6 +255,8 @@ test "reject malformed status lines, path injection and truncated attach frames"
 }
 
 pub const Response = struct {
+    status: u16 = 0,
+    raw: bool = false,
     receive_timeout_s: u16 = 20,
     data: [@import("compose/wire.zig").snapshot_max + 1024]u8 = undefined,
     len: usize = 0,
@@ -291,6 +293,8 @@ pub const Response = struct {
     }
 
     pub fn open(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16) !i32 {
+        self.status = 0;
+        for (route) |byte| if (byte <= 32 or byte == 127) return error.InvalidRoute;
         var address = std.mem.zeroes(c.struct_sockaddr_un);
         if (path.len >= address.sun_path.len) return error.PathTooLong;
         address.sun_family = c.AF_UNIX;
@@ -319,6 +323,8 @@ pub const Response = struct {
         while (try self.read(fd)) {
             const end = std.mem.indexOf(u8, self.data[0..self.len], "\r\n\r\n") orelse continue;
             const status = try parseStatus(self.data[0..end]);
+            self.status = status;
+            self.raw = std.mem.indexOf(u8, self.data[0..end], "application/vnd.docker.raw-stream") != null;
             if (status == 404 and expected == 201) return error.MissingImage;
             if (status == 401 and std.mem.startsWith(u8, route, "/images/create?")) return error.RegistryLoginRequired;
             if (status == 409 and std.mem.startsWith(u8, route, "/images/create?")) {
