@@ -1,0 +1,232 @@
+// Docker CLI 29.10.2 cli/config, cli/context/store, credential helper protocol.
+const std = @import("std");
+const c = @import("c");
+const u = @import("util.zig");
+const Str = u.Str;
+const A = u.A;
+const V = u.V;
+const eq = u.eq;
+const fmt = u.fmt;
+const client = @import("../client.zig");
+const Config = @This();
+pub const hub = "https://index.docker.io/v1/";
+const hub_names = [_]Str{ hub, "docker.io", "index.docker.io", "registry-1.docker.io" };
+const limit = 4 << 20;
+a: A,
+io: std.Io,
+root: Str,
+file: Str,
+doc: V,
+
+pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str) !void {
+    var threaded = std.Io.Threaded.init(a, .{ .environ = env });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const root = env.getPosix("DOCKER_CONFIG") orelse try fmt(a, "{s}/.docker", .{env.getPosix("HOME") orelse return error.MissingHome});
+    const file = try fmt(a, "{s}/config.json", .{root});
+    const raw = u.read(a, io, file, limit) catch |err| switch (err) {
+        error.FileNotFound => "{}",
+        else => return err,
+    };
+    var cfg = Config{ .a = a, .io = io, .root = root, .file = file, .doc = try u.parse(a, raw) };
+    if (cfg.doc != .object) return error.InvalidConfig;
+    const cmd = args[0];
+    if (eq(u8, cmd, "context")) return cfg.context(env, args[1..]);
+    if (eq(u8, cmd, "imagetools")) return @import("manifests.zig").run(cfg, args[1..]);
+    if (eq(u8, cmd, "pull")) return cfg.pull(path, args[1]);
+    return cfg.login(args[1..], eq(u8, cmd, "logout"));
+}
+fn save(cfg: Config) !void {
+    _ = try u.cwd.createDirPathStatus(cfg.io, cfg.root, .fromMode(0o700));
+    try u.write(cfg.io, cfg.file, try u.json(cfg.a, cfg.doc), true);
+}
+fn listContexts(cfg: Config, base: Str, current: Str) !void {
+    const a = cfg.a;
+    try u.line(a, if (eq(u8, current, "default")) "default *" else "default");
+    const dir = u.cwd.openDir(cfg.io, base, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(cfg.io);
+    var it = dir.iterate();
+    for (0..1024) |_| {
+        const entry = try it.next(cfg.io) orelse return;
+        if (entry.kind != .directory or entry.name.len != 64) continue;
+        const data = u.read(a, cfg.io, try fmt(a, "{s}/{s}/meta.json", .{ base, entry.name }), limit) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        const label = try u.field(try u.parse(a, data), "Name");
+        try u.line(a, if (eq(u8, current, label)) try fmt(a, "{s} *", .{label}) else label);
+    }
+    return error.TooManyContexts;
+}
+fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
+    const a = cfg.a;
+    var args = u.Args{ .list = argv };
+    const action = args.next() catch "ls";
+    const base = try fmt(a, "{s}/contexts/meta", .{cfg.root});
+    const active = env.getPosix("DOCKER_CONTEXT") orelse (u.field(cfg.doc, "currentContext") catch "default");
+    const current = if (active.len == 0) "default" else active;
+    if (eq(u8, action, "show")) return u.line(a, current);
+    if (u.is(action, "ls", "list")) return cfg.listContexts(base, current);
+    var host: Str = "host=unix:///var/run/docker.sock";
+    var description: Str = "";
+    var selected: ?Str = null;
+    while (args.list.len != 0) {
+        const arg = try args.next();
+        if (eq(u8, u.key(arg), "--docker")) host = try args.value(arg) else if (eq(u8, u.key(arg), "--description")) description = try args.value(arg) else if (selected == null) selected = arg else return error.InvalidContext;
+    }
+    const name = selected orelse current;
+    try @import("docker.zig").validateName(name);
+    const folder = try fmt(a, "{s}/{s}", .{ base, &u.hash(name) });
+    const meta = try fmt(a, "{s}/meta.json", .{folder});
+    const default = eq(u8, name, "default");
+    if (eq(u8, action, "create") and !default) {
+        const endpoint = std.mem.cutPrefix(u8, host, "host=") orelse return error.InvalidHost;
+        _ = try u.cwd.createDirPathStatus(cfg.io, folder, .fromMode(0o700));
+        try u.write(cfg.io, meta, try u.json(a, .{ .Name = name, .Metadata = .{ .Description = description }, .Endpoints = .{ .docker = .{ .Host = endpoint, .SkipTLSVerify = false } } }), false);
+    } else if (eq(u8, action, "use")) {
+        if (!default) try u.cwd.access(cfg.io, meta, .{});
+        try u.put(a, &cfg.doc, "currentContext", .{ .string = name });
+        try cfg.save();
+    } else if (eq(u8, action, "inspect")) {
+        const data = if (default) try u.json(a, .{ .Name = name, .Endpoints = .{ .docker = .{ .Host = "unix:///var/run/docker.sock" } } }) else try u.read(a, cfg.io, meta, limit);
+        return u.line(a, try fmt(a, "[{s}]", .{data}));
+    } else if (eq(u8, action, "rm") and !default and !eq(u8, current, name)) {
+        try u.cwd.deleteFile(cfg.io, meta);
+        u.cwd.deleteDir(cfg.io, folder) catch |err| switch (err) {
+            error.DirNotEmpty, error.FileNotFound => {},
+            else => return err,
+        };
+    } else return error.InvalidContext;
+    try u.line(a, name);
+}
+
+fn helper(cfg: Config, server: Str, action: Str, input: Str) !?Str {
+    const helpers = u.get(cfg.doc, "credHelpers") orelse V.null;
+    const name = u.field(helpers, server) catch (u.field(cfg.doc, "credsStore") catch return null);
+    if (name.len == 0) return null;
+    try @import("docker.zig").validateName(name);
+    const program = try fmt(cfg.a, "docker-credential-{s}", .{name});
+    var child = try std.process.spawn(cfg.io, .{ .argv = &.{ program, action }, .stdin = .pipe, .stdout = .pipe, .stderr = .ignore });
+    defer child.kill(cfg.io);
+    try child.stdin.?.writeStreamingAll(cfg.io, input);
+    child.stdin.?.close(cfg.io);
+    child.stdin = null;
+    var buf: [4096]u8 = undefined;
+    var reader = child.stdout.?.readerStreaming(cfg.io, &buf);
+    const result = try reader.interface.allocRemaining(cfg.a, .limited(32768));
+    if (!(try child.wait(cfg.io)).success()) {
+        if (eq(u8, action, "get") and std.mem.indexOf(u8, result, "credentials not found") != null) return null;
+        return error.CredentialHelperFailed;
+    }
+    return result;
+}
+pub const Credentials = struct { username: Str = "", password: Str = "" };
+pub fn credentials(cfg: Config, server: Str) !Credentials {
+    if (try cfg.helper(server, "get", server)) |raw| {
+        const value = try u.parse(cfg.a, raw);
+        return .{ .username = try u.field(value, "Username"), .password = try u.field(value, "Secret") };
+    }
+    const auths = u.get(cfg.doc, "auths") orelse return .{};
+    const names: []const Str = if (eq(u8, server, hub)) &hub_names else &.{server};
+    for (names) |key| {
+        const entry = u.get(auths, key) orelse continue;
+        const auth = u.field(entry, "auth") catch continue;
+        if (auth.len == 0) continue;
+        if (auth.len > 16384) return error.InvalidAuth;
+        const dec = std.base64.standard.Decoder;
+        const raw = try cfg.a.alloc(u8, try dec.calcSizeForSlice(auth));
+        try dec.decode(raw, auth);
+        const pos = std.mem.findScalar(u8, raw, ':') orelse return error.InvalidAuth;
+        return .{ .username = raw[0..pos], .password = raw[pos + 1 ..] };
+    }
+    return .{};
+}
+pub fn encode(a: A, creds: Credentials) !Str {
+    const data = try fmt(a, "{s}:{s}", .{ creds.username, creds.password });
+    const enc = std.base64.standard.Encoder;
+    return enc.encode(try a.alloc(u8, enc.calcSize(data.len)), data);
+}
+fn pull(cfg: Config, path: Str, image: Str) !void {
+    const ref = try @import("../images/reference.zig").Ref.parseName(image);
+    const server: Str = if (ref.gitlab()) "registry.gitlab.com" else hub;
+    const creds = try cfg.credentials(server);
+    const data = try u.json(cfg.a, .{ .username = creds.username, .password = creds.password, .serveraddress = server });
+    const enc = std.base64.url_safe.Encoder;
+    const header = enc.encode(try cfg.a.alloc(u8, enc.calcSize(data.len)), data);
+    var r = client.Response{ .receive_timeout_s = 300 };
+    const route = try fmt(cfg.a, "/images/create?fromImage={s}&tag={s}", .{ ref.name, ref.tag });
+    const fd = try r.openWith(path, "POST", route, "", 200, .{ .auth = header });
+    defer _ = c.close(fd);
+    try r.finish(fd);
+    if (std.mem.indexOf(u8, r.data[0..r.len], "\"error\"") != null) return error.PullFailed;
+}
+fn prompt(a: A, secret: bool) !Str {
+    var attr = std.mem.zeroes(c.struct_termios);
+    const tty = c.tcgetattr(0, &attr) == 0;
+    if (secret and !tty) return error.UsePasswordStdin;
+    if (tty) try client.writeAll(2, if (secret) "Password: " else "Username: ");
+    if (secret) {
+        var hidden = attr;
+        hidden.c_lflag &= ~@as(@TypeOf(hidden.c_lflag), c.ECHO);
+        if (c.tcsetattr(0, c.TCSANOW, &hidden) != 0) return error.TerminalMode;
+    }
+    defer if (secret) {
+        if (c.tcsetattr(0, c.TCSANOW, &attr) != 0) std.log.warn("could not restore terminal echo", .{});
+        _ = c.write(2, "\n", 1);
+    };
+    const data = try a.alloc(u8, 8193);
+    for (data, 0..) |*ch, i| {
+        const n = c.read(0, ch, 1);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0 or ch.* == '\n') return std.mem.trimEnd(u8, data[0..i], "\r");
+    }
+    return error.ValueTooLong;
+}
+fn login(cfg: *Config, argv: []const Str, logout: bool) !void {
+    var args = u.Args{ .list = argv };
+    var user: ?Str = null;
+    var pass: ?Str = null;
+    var stdin = false;
+    var endpoint: ?Str = null;
+    while (args.list.len != 0) {
+        const arg = try args.next();
+        if (u.is(u.key(arg), "-u", "--username")) {
+            user = try args.value(arg);
+        } else if (u.is(u.key(arg), "-p", "--password")) {
+            pass = try args.value(arg);
+        } else if (eq(u8, arg, "--password-stdin")) {
+            stdin = true;
+        } else if (endpoint == null and !std.mem.startsWith(u8, arg, "-")) {
+            endpoint = arg;
+        } else return error.InvalidArguments;
+    }
+    var server = endpoint orelse hub;
+    for (hub_names) |alias| if (eq(u8, alias, server)) {
+        server = hub;
+        break;
+    };
+    const auths = try cfg.doc.object.getOrPut(cfg.a, "auths");
+    if (!auths.found_existing) auths.value_ptr.* = .{ .object = .empty };
+    if (auths.value_ptr.* != .object) return error.InvalidConfig;
+    if (logout) {
+        _ = try cfg.helper(server, "erase", server);
+        _ = auths.value_ptr.object.orderedRemove(server);
+    } else {
+        if (stdin and (pass != null or user == null)) return error.ExpectedUsername;
+        const creds = Credentials{ .username = user orelse try prompt(cfg.a, false), .password = pass orelse try prompt(cfg.a, !stdin) };
+        if (creds.username.len == 0 or creds.password.len == 0 or std.mem.findScalar(u8, creds.username, ':') != null) return error.InvalidCredentials;
+        _ = try @import("manifests.zig").request(cfg.*, server, "/v2/", creds, null);
+        const record = try u.json(cfg.a, .{ .ServerURL = server, .Username = creds.username, .Secret = creds.password });
+        var entry = V{ .object = .empty };
+        if (try cfg.helper(server, "store", record) == null) {
+            try client.writeAll(2, "Warning: storing credentials unencrypted in config.json\n");
+            try u.put(cfg.a, &entry, "auth", .{ .string = try encode(cfg.a, creds) });
+        }
+        try u.put(cfg.a, auths.value_ptr, server, entry);
+    }
+    try cfg.save();
+    try u.line(cfg.a, if (logout) "Credentials removed" else "Login Succeeded");
+}

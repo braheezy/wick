@@ -35,11 +35,7 @@ pub fn run(
     if (!std.mem.eql(u8, self.host, host) and env.getPosix("BUILDKIT_HOST") == null) return error.ExpectedManagedBuilder;
     const preview = command == .bake and printOnly(original);
     if (!preview and env.getPosix("BUILDKIT_HOST") == null) _ = try @import("../runtime/local.zig").manage(a, env, .builder);
-    const argv = try a.alloc(Str, original.len + 2);
-    argv[0] = @tagName(command);
-    argv[1] = self.builder orelse env.getPosix("BUILDX_BUILDER") orelse "";
-    @memcpy(argv[2..], original);
-    try @import("../runtime/helper.zig").run(a, env, "solve", self.host, argv, self.directory, input);
+    try @import("solve.zig").run(a, self, command, original, input);
 }
 
 pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]const u8) !void {
@@ -48,7 +44,7 @@ pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]con
     if (std.mem.eql(u8, args[0], "imagetools")) {
         const argv = try a.alloc(Str, args.len);
         for (args, argv) |v, *dest| dest.* = v;
-        return @import("../runtime/helper.zig").run(a, env, "registry", "", argv, null, null);
+        return @import("../runtime/registry.zig").run(a, env, "", argv);
     }
     const command = std.meta.stringToEnum(profiles.Command, args[0]) orelse return error.UnsupportedBuildxCommand;
     const options = try a.alloc(Str, args.len - 1);

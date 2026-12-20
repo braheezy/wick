@@ -6,7 +6,7 @@ const eq = std.mem.eql;
 pub const Command = enum { create, inspect, use, ls, rm, build, bake };
 pub const native = "wick-native";
 
-fn valid(name: Str) bool {
+pub fn valid(name: Str) bool {
     if (name.len == 0 or name.len > 128 or !std.ascii.isAlphanumeric(name[0])) return false;
     for (name) |ch| {
         if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return false;

@@ -30,6 +30,7 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     if (docker.offline(command)) return docker.config(a, env, args);
     if (std.mem.eql(u8, command, "help") or docker.helpRequest(args)) return docker.help(a, args);
     if (std.mem.eql(u8, command, "engine")) {
+        if (args.len >= 2 and std.mem.eql(u8, args[1], "provision")) return @import("builder/provision.zig").cli(a, env, args[2..]);
         const cmd = std.meta.stringToEnum(local.Command, args[1]) orelse return error.InvalidEngineCommand;
         if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
         if (cmd != .start and cmd != .restart and cmd != .config and cmd != .autostart and args.len != 2) return error.InvalidArguments;
@@ -256,6 +257,7 @@ test "reject malformed status lines, path injection and truncated attach frames"
 
 pub const Response = struct {
     status: u16 = 0,
+    archive_directory: bool = false,
     raw: bool = false,
     receive_timeout_s: u16 = 20,
     data: [@import("compose/wire.zig").snapshot_max + 1024]u8 = undefined,
@@ -293,6 +295,9 @@ pub const Response = struct {
     }
 
     pub fn open(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16) !i32 {
+        return self.openWith(path, method, route, body, expected, .{});
+    }
+    pub fn openWith(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16, options: struct { tar: bool = false, auth: Str = "" }) !i32 {
         self.status = 0;
         for (route) |byte| if (byte <= 32 or byte == 127) return error.InvalidRoute;
         var address = std.mem.zeroes(c.struct_sockaddr_un);
@@ -310,12 +315,14 @@ pub const Response = struct {
         }
         if (c.connect(fd, @ptrCast(&address), address.sun_len) != 0) return error.ConnectionFailed;
         const connection: Str = if (expected == 101) "Upgrade\r\nUpgrade: tcp" else "close";
-        var header: [@import("compose/wire.zig").query_max + 512]u8 = undefined;
+        var header: [@import("compose/wire.zig").query_max + 8704]u8 = undefined;
+        const auth = options.auth;
+        if (std.mem.indexOfAny(u8, auth, "\r\n") != null) return error.InvalidAuth;
         const message = try std.fmt.bufPrint(
             &header,
             "{s} /v1.52{s} HTTP/1.1\r\nHost: localhost\r\nConnection: {s}\r\n" ++
-                "Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n",
-            .{ method, route, connection, body.len },
+                "{s}{s}{s}Content-Type: application/{s}\r\nContent-Length: {d}\r\n\r\n",
+            .{ method, route, connection, if (auth.len == 0) "" else "X-Registry-Auth: ", auth, if (auth.len == 0) "" else "\r\n", if (options.tar) "x-tar" else "json", body.len },
         );
         try writeAll(fd, message);
         try writeAll(fd, body);
@@ -331,7 +338,8 @@ pub const Response = struct {
                 try self.finish(fd);
                 if (std.mem.eql(u8, self.data[end + 4 .. self.len], "{\"message\":\"image transfer busy\"}")) return error.ImageTransferBusy;
             }
-            if (status != expected) return error.RequestRejected;
+            if (if (expected == 0) status < 200 or status >= 300 else status != expected) return error.RequestRejected;
+            if (std.mem.eql(u8, method, "HEAD")) self.archive_directory = try @import("runtime/archive.zig").directory(self.data[0..end]);
             self.len -= end + 4;
             std.mem.copyForwards(u8, self.data[0..self.len], self.data[end + 4 ..][0..self.len]);
             return fd;
@@ -341,6 +349,10 @@ pub const Response = struct {
 };
 
 test {
+    _ = @import("builder/hcl.zig");
+    _ = @import("builder/plan.zig");
+    _ = @import("builder/options.zig");
+    _ = @import("runtime/manifests.zig");
     _ = @import("monitor/api.zig");
     _ = @import("monitor/metadata.zig");
     _ = @import("container/secret_source.zig");

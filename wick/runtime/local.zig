@@ -16,7 +16,7 @@ fn fmt(a: Allocator, comptime format: Str, args: anytype) !Z {
     return std.fmt.allocPrintSentinel(a, format, args, 0);
 }
 
-fn privateDir(path: Z) !void {
+pub fn privateDir(path: Z) !void {
     if (mkdir(path, 0o700) != 0 and std.c._errno().* != c.EEXIST) return error.CreateState;
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC);
     if (fd < 0) return error.OpenState;
@@ -25,12 +25,6 @@ fn privateDir(path: Z) !void {
     var st: std.c.Stat = undefined;
     if (std.c.fstat(fd, &st) != 0 or st.uid != c.getuid() or st.mode & 0o077 != 0)
         return error.ExpectedPrivateWickDirectory;
-}
-
-fn checked(io: std.Io, args: []const Str) !void {
-    var child = try std.process.spawn(io, .{ .argv = args, .stdin = .ignore, .stdout = .ignore });
-    defer child.kill(io);
-    if (!(try child.wait(io)).success()) return error.SetupFailed;
 }
 
 const State = struct {
@@ -138,10 +132,10 @@ const State = struct {
             if (c.access(image.ptr, c.R_OK) != 0) return error.MissingBuilderKernel;
             if (c.access(disk.ptr, c.F_OK) != 0) {
                 try client.writeAll(2, "Preparing the local BuildKit cache...\n");
-                try checked(s.io, &.{ "/opt/homebrew/bin/python3", "-I", try s.tool("libexec/builder_disk.py"), disk });
+                try @import("../builder/provision.zig").create(.{}, s.a, s.io, disk);
             } else if (c.access((try s.path("cache.ext4.qemu-x86_64")).ptr, c.F_OK) != 0) {
                 try client.writeAll(2, "Preparing AMD64 build support...\n");
-                try checked(s.io, &.{ "/opt/homebrew/bin/python3", "-I", try s.tool("libexec/builder_disk.py"), disk, "--emulator-only" });
+                try @import("../builder/provision.zig").create(.{ .emulator_only = true }, s.a, s.io, disk);
             }
             try s.clearSocket("buildkit.sock");
             try s.spawn("wick-builder", &.{ try s.tool("libexec/wick-builder"), image, disk, socket });
@@ -225,7 +219,7 @@ pub fn command(a: Allocator, env: std.process.Environ, cmd: Command, args: []con
     }
     if (cmd == .setup) {
         try s.engine();
-        try @import("helper.zig").run(a, env, "registry", host, &.{ "context", "create", "wick", "--docker", try fmt(a, "host={s}", .{host}) }, null, null);
+        try @import("registry.zig").run(a, env, host, &.{ "context", "create", "wick", "--docker", try fmt(a, "host={s}", .{host}) });
         return host;
     }
     try s.engine();
@@ -263,7 +257,7 @@ fn status(s: State, cmd: Command) !Str {
     try client.writeAll(1, if (active) "running\n" else "stopped\n");
     if (cmd == .doctor) {
         try client.writeAll(1, try fmt(a, "runtime {s}\nsocket {s}\n", .{ prefix, host }));
-        for ([_]Str{ "libexec/wick-engine", "share/wick/Image", "libexec/wick-builder", "share/wick/builder.Image", "libexec/builder_disk.py" }) |file| {
+        for ([_]Str{ "libexec/wick-engine", "share/wick/Image", "libexec/wick-builder", "share/wick/builder.Image" }) |file| {
             if (c.access((try s.tool(file)).ptr, c.R_OK) != 0) return error.RuntimeNotInstalled;
         }
     }

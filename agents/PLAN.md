@@ -50,7 +50,7 @@ alone does not establish engine support.
    remain open.
    Context and login use Docker's configuration. Context selection does
    not change Wick's managed engine routing.
-3. Run the offline Bake fixture before live build tests. Wick evaluates a local HCL subset in runtime/bake.py.
+3. Run the offline Bake fixture before live build tests. Wick evaluates a local HCL subset in `wick/builder/hcl.zig` and `wick/builder/plan.zig`.
    Keep a native Zig HCL parser independent of Bake. Separate source spans,
    expressions and diagnostics from target inheritance, matrices and output
    policy. Compare resolved targets with Buildx before switching execution. Test local ARM64 image loading, then a disposable registry

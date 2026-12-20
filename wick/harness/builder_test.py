@@ -9,18 +9,9 @@ import tempfile
 import time
 
 import buildkit_test
-import builder_disk
 
 
 def invalid_inputs(args, root):
-    bad = root / "bogus"
-    bad.write_bytes(b"invalid")
-    try:
-        builder_disk.unpack(bad, root)
-    except ValueError as err:
-        assert "digest" in str(err)
-    else:
-        raise AssertionError("accepted invalid release")
     public = root / "public"
     public.mkdir()
     public.chmod(0o755)

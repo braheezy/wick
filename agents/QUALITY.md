@@ -76,8 +76,8 @@ volume disk. No login agent or environment export is required. Native
 Compose uses the same engine. An explicit DOCKER_HOST selects a separate
 endpoint. `wick docker setup` creates a context without switching to it.
 Use `docker --context wick ps` with the engine running. External clients
-cannot cold-start Wick. Wick uses its own socket client for containers and ships
-Python modules in libexec for resource, registry and build operations.
+cannot cold-start Wick. Wick handles containers, resources, registry operations
+and build orchestration in Zig. Python is only used by development tools.
 The bottle includes BuildKit v0.26.2 buildctl. For source builds, put that
 binary in zig-out/libexec or on PATH. The Docker CLI is optional for
 interoperability tests. Engine API support still determines which requests work.

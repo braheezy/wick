@@ -47,7 +47,7 @@ fn expression(out: *std.Io.Writer, value: Value, field: Str) !void {
     return std.json.Stringify.value(result, .{}, out);
 }
 
-fn render(out: *std.Io.Writer, value: Value, template: Str) !void {
+pub fn render(out: *std.Io.Writer, value: Value, template: Str) !void {
     if (eq(u8, template, "json")) return std.json.Stringify.value(value, .{}, out);
     var rest = template;
     while (std.mem.indexOf(u8, rest, "{{")) |i| {

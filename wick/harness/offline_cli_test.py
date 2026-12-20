@@ -32,7 +32,7 @@ target "deps" {
 
 wick = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as home:
-    env = dict(HOME=home, PATH=os.environ["PATH"], TAG="ci", TERM="xterm")
+    env = dict(HOME=home, PATH=home, TAG="ci", TERM="xterm")
 
     def run(*args):
         return subprocess.check_output([wick, *args], cwd=home, env=env, text=True)
@@ -90,7 +90,17 @@ with tempfile.TemporaryDirectory() as home:
     for arch in ("amd64", "arm64"):
         assert targets["deps-" + arch]["platforms"] == ["linux/" + arch]
     assert not Path(home, ".wick").exists()
+    bad = Path(home, "invalid.tgz")
+    bad.write_bytes(b"invalid")
+    disk = Path(home, "cache.ext4")
+    result = subprocess.run([wick, "engine", "provision", disk, "--archive", bad],
+                            env=env, capture_output=True, timeout=5)
+    assert result.returncode and b"InvalidBuildKitDigest" in result.stderr, result.stderr
+    assert not disk.exists() and not Path(home, "cache.ext4.qemu-x86_64").exists()
     run("context", "create", "ci")
+    assert "ci" in run("context", "ls").splitlines()
+    run("context", "rm", "ci")
+    assert "ci" not in run("context", "ls").splitlines()
     Path(home, "test.env").write_text("VALUE=test\n")
     Path(home, "docker-compose.yaml").write_text("""
 x-env-files: &env-files

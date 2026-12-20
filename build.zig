@@ -188,10 +188,6 @@ pub fn build(b: *std.Build) void {
     client.root_module.addOptions("release", release);
     addCompose(b, client, libyaml);
     const install_client = b.step("wick-client", "Install the native Wick client");
-    for ([_][]const u8{ "registry", "resources", "solve", "bake" }) |name| {
-        const file = b.fmt("{s}.py", .{name});
-        install_client.dependOn(&b.addInstallFile(b.path(b.pathJoin(&.{ "wick/runtime", file })), b.pathJoin(&.{ "libexec", file })).step);
-    }
     install_client.dependOn(&b.addInstallArtifact(client, .{}).step);
     install_client.dependOn(&b.addInstallFile(b.path("NOTICE"), "share/wick/NOTICE").step);
     install_client.dependOn(&b.addInstallFile(libyaml.path("License"), "share/wick/LICENSE.libyaml").step);
@@ -559,7 +555,6 @@ pub fn build(b: *std.Build) void {
     const helpers = b.step("wick-components", "Install Wick and signed helpers without Linux images");
     helpers.dependOn(install_client);
     helpers.dependOn(builder);
-    helpers.dependOn(&b.addInstallFile(b.path("wick/harness/builder_disk.py"), "libexec/builder_disk.py").step);
     if (managed and root != null) {
         helpers.dependOn(&b.addInstallFile(signed_linux, "libexec/wick-engine").step);
     } else helpers.dependOn(&b.addFail("Use -Dmanaged for Wick runtime builds").step);

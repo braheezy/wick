@@ -90,7 +90,7 @@ test "container arguments are not client help" {
     try std.testing.expect(helpRequest(&.{ "image", "inspect", "--help" }));
 }
 
-const helper = @import("helper.zig");
+const registry = @import("registry.zig");
 const client = @import("../client.zig");
 const fmt = std.fmt.allocPrint;
 const eq = std.mem.eql;
@@ -102,7 +102,7 @@ fn convert(a: A, args: []const [:0]const u8) ![]const Str {
     return list;
 }
 pub fn config(a: A, env: std.process.Environ, args: []const [:0]const u8) !void {
-    return helper.run(a, env, "registry", "", try convert(a, args), null, null);
+    return registry.run(a, env, "", try convert(a, args));
 }
 pub fn help(a: A, args: []const [:0]const u8) !void {
     const path = if (eq(u8, args[0], "help")) args[1..] else args[0 .. args.len - 1];
@@ -112,7 +112,7 @@ pub fn help(a: A, args: []const [:0]const u8) !void {
 pub fn pull(path: Str, image: Str, env: std.process.Environ) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    return helper.run(arena.allocator(), env, "registry", path, &.{ "pull", image }, null, null);
+    return registry.run(arena.allocator(), env, path, &.{ "pull", image });
 }
 pub fn validateName(name: Str) !void {
     if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidName;
@@ -154,7 +154,7 @@ pub fn run(a: A, env: std.process.Environ, args: []const [:0]const u8) !void {
         .ps, .images => try status(a, path, list),
         .logs => try logs(a, path, list[1..], r),
         .start, .stop, .restart, .pause, .unpause, .kill, .rm => try lifecycle(a, path, list, r),
-        else => try helper.run(a, env, "resources", path, list, null, null),
+        else => try @import("resources.zig").run(a, env, path, list, r),
     }
 }
 

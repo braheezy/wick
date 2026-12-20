@@ -49,10 +49,10 @@ pub fn perform(io: Io, bytes: []u8, n: usize) !usize {
     return out.buffered().len;
 }
 
-const Archive = struct {
+pub const Archive = struct {
     writer: std.tar.Writer,
     count: usize = 0,
-    fn add(self: *Archive, io: Io, parent: Io.Dir, name: Str, path: Str, depth: usize) anyerror!void {
+    pub fn add(self: *Archive, io: Io, parent: Io.Dir, name: Str, path: Str, depth: usize) anyerror!void {
         if (depth >= 32 or self.count >= wire.entries_max) return error.TooManyEntries;
         self.count += 1;
         const stat = try parent.statFile(io, name, .{ .follow_symlinks = false });
@@ -82,7 +82,7 @@ const Archive = struct {
     }
 };
 
-fn extract(io: Io, dest: Io.Dir, input: Str, write: bool) !void {
+pub fn extract(io: Io, dest: Io.Dir, input: Str, write: bool) !void {
     if (input.len < 1024 or input.len % 512 != 0) return error.InvalidTar;
     var reader = Io.Reader.fixed(input);
     var names: [1024]u8 = undefined;

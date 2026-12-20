@@ -4,7 +4,6 @@
   depends_on "dtc" => :build
   depends_on "e2fsprogs"
   depends_on "libslirp"
-  depends_on "python"
 
   allow_network_access! :build
 

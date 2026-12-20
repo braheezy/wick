@@ -1,0 +1,88 @@
+// Buildx v0.39.1 commands/{build,bake}.go local solve flags.
+const std = @import("std");
+const u = @import("../runtime/util.zig");
+const Str = u.Str;
+const List = std.ArrayList(Str);
+const Options = @This();
+load: bool = false,
+push: bool = false,
+print: bool = false,
+@"no-cache": bool = false,
+pull: bool = false,
+quiet: bool = false,
+platform: ?Str = null,
+builder: ?Str = null,
+@"metadata-file": ?Str = null,
+target: ?Str = null,
+progress: ?Str = null,
+jobs: ?Str = null,
+network: ?Str = null,
+file: ?Str = null,
+set: List = .empty,
+secret: List = .empty,
+@"cache-from": List = .empty,
+@"cache-to": List = .empty,
+@"build-arg": List = .empty,
+label: List = .empty,
+@"build-context": List = .empty,
+ssh: List = .empty,
+tag: List = .empty,
+output: List = .empty,
+names: List = .empty,
+
+pub fn parse(a: u.A, argv: []const Str) !Options {
+    var opts = Options{};
+    var args = u.Args{ .list = argv };
+    while (args.list.len > 0) {
+        const arg = try args.next();
+        if (!std.mem.startsWith(u8, arg, "-")) {
+            try opts.names.append(a, arg);
+            continue;
+        }
+        const key = u.key(arg);
+        const name = std.mem.cutPrefix(u8, key, "--") orelse alias(key) orelse return error.InvalidBuildOption;
+        matched: {
+            inline for (@typeInfo(Options).@"struct".field_names) |field| {
+                if (!comptime std.mem.eql(u8, field, "names")) {
+                    if (std.mem.eql(u8, name, field)) {
+                        const dest = &@field(opts, field);
+                        switch (@TypeOf(dest.*)) {
+                            bool => {
+                                if (arg.len != key.len) return error.InvalidBuildOption;
+                                dest.* = true;
+                            },
+                            ?Str => dest.* = try args.value(arg),
+                            List => try dest.append(a, try args.value(arg)),
+                            else => unreachable,
+                        }
+                        break :matched;
+                    }
+                }
+            }
+            return error.InvalidBuildOption;
+        }
+    }
+    return opts;
+}
+fn alias(key: Str) ?Str {
+    if (key.len != 2) return null;
+    return switch (key[1]) {
+        'f' => "file",
+        't' => "tag",
+        'o' => "output",
+        'q' => "quiet",
+        else => null,
+    };
+}
+
+test "build arguments retain repeated options and embedded equals signs" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = try parse(a, &.{ "-t", "first", "--tag=second", "--build-arg=KEY=a=b", "." });
+    try std.testing.expectEqual(2, opts.tag.items.len);
+    try std.testing.expectEqualStrings("second", opts.tag.items[1]);
+    try std.testing.expectEqualStrings("KEY=a=b", opts.@"build-arg".items[0]);
+    try std.testing.expectError(error.MissingValue, parse(a, &.{"--file"}));
+    try std.testing.expectError(error.InvalidBuildOption, parse(a, &.{"--names=x"}));
+}
