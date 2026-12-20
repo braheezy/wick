@@ -16,6 +16,10 @@ Use the project command inventory in COMPAT.md as acceptance cases. Keep
 project names and registry credentials out of public fixtures. A CLI route
 alone does not establish engine support.
 
+- Fix Docker Engine GET /info reporting for the managed VM. Include the
+  server version and configured guest memory in bytes. Verify docker info
+  against both default and custom VM sizes through context and explicit socket.
+
 1. Exercise the development stack with multiple files, YAML merges, nested
    defaults, profiles, env files, secrets, health and completion dependencies.
    Start with existing config, build, detached up, ps, logs, exec, run and

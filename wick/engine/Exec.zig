@@ -5,6 +5,7 @@ const std = @import("std");
 const Server = @import("../server.zig");
 const protocol = @import("../transport/protocol.zig");
 
+stream: @import("Attach.zig") = .{},
 state: enum { empty, created, running, exited } = .empty,
 serial: u8 = 0,
 last_started: u8 = 0,
@@ -36,6 +37,8 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     defer parsed.deinit();
     try parsed.value.validate();
 
+    if (parsed.value.AttachStdin and (!server.primary().streams or server.pool == null))
+        return Server.respond(fd, "400 Bad Request", "{\"message\":\"exec stdin requires managed streams\"}");
     const io = server.image_store.?.io;
     // Abandon an unstarted request if its client never returned for start.
     if (self.state == .created) self.finish(server, 125);
@@ -44,6 +47,7 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     self.codes[self.sequence % self.codes.len] = 0;
     self.awaiting_inspect = false;
     self.sent = 0;
+    self.stream = .{};
     self.state = .created;
     errdefer self.finish(server, 125);
     self.inline_exec = protocol.InlineExec.pack(parsed.value);
@@ -125,6 +129,21 @@ pub fn handle(
     self.pending = true;
 }
 
+pub fn exchange(self: *Exec, transfer: *@import("Attach.zig").Transfer, stopping: bool) !?usize {
+    if (self.state != .running) return error.BadExecFrame;
+    const kind = transfer.frame.kind;
+    switch (kind) {
+        'J' => {
+            if (!self.inline_exec.stdin) return error.BadExecFrame;
+            if (stopping) return 0;
+            return @import("Attach.zig").readInput(self.fd, false, transfer);
+        },
+        'p' => return self.stream.retry(&self.fd, stopping),
+        'o', 'e' => return self.stream.output(&self.fd, transfer, kind == 'o'),
+        else => return error.BadExecFrame,
+    }
+}
+
 pub fn frame(self: *Exec, server: *Server, kind: u8, data: []const u8) !void {
     if (self.state != .running or data.len < 4 or data[2] != ' ') return error.BadExecFrame;
     var tag: [1]u8 = undefined;
@@ -162,11 +181,12 @@ pub fn finish(self: *Exec, server: *Server, code: u8) void {
         };
         self.staged = false;
     }
+    self.stream.clear();
     if (self.fd >= 0) self.awaiting_inspect = true;
     Server.close(self.fd);
     self.fd = -1;
     self.pending = false;
-    if (self.state != .exited) self.codes[self.sequence % self.codes.len] = code;
+    if (self.state != .exited) self.codes[self.sequence % self.codes.len] = if (self.stream.truncated) 125 else code;
     self.state = .exited;
 }
 
@@ -205,7 +225,7 @@ test "reject unsupported exec options and invalid arguments before staging" {
         .AttachStderr = true,
     };
     try valid.validate();
-    inline for (.{ "Tty", "AttachStdin", "Detach", "Privileged" }) |name| {
+    inline for (.{ "Tty", "Detach", "Privileged" }) |name| {
         var invalid = valid;
         @field(invalid, name) = true;
         try std.testing.expectError(error.UnsupportedExec, invalid.validate());

@@ -446,7 +446,8 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 
 Docker Engine API v1.52 ExecCreate, ExecStart and ExecInspect support one
 attached non-TTY command at a time inside a detached service. Both output
-streams must be attached. Stdin, privileged execution, user selection and
+streams must be attached. Managed pools support stdin with `exec -i` and
+Compose non-TTY exec. Privileged execution, user selection and
 detached exec are unsupported. The command inherits the image environment
 and working directory. Use `-e NAME=value` and `-w /absolute/path` to override
 them. Exec inherits the resolved service UID and GID with no new privileges.
@@ -466,8 +467,12 @@ namespace membership. The child reads settings from the private export
 before entering the running container's merged root. The launcher reaps the command
 and the guest agent reaps the launcher.
 
-Exec has an independent 4096-byte combined output limit. Extra output is
-drained and overflow reports 125. Missing programs return 127. Closing
+Managed pools exchange exec data through the 128 KiB shared window. The
+host retains at most one unsent output packet per exec and the guest polls
+the input pipe independently of service attach. EOF closes only stdin.
+Run `python3 wick/harness/exec_stream_test.py zig-out/bin/wick` for shared
+stream, backpressure and log tests. The console-only probe still has a
+4096-byte combined output limit and reports 125 on overflow. Missing programs return 127. Closing
 Docker leaves the command running without replay. Stop can interrupt the
 command. The client sees the observed command status or 125 if the service
 exits before the command status arrives. The live check covers these cases.

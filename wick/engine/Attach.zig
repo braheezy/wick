@@ -28,12 +28,12 @@ pub const Transfer = struct {
     frame: wire.Frame = undefined,
 };
 
-fn write(server: *Server, bytes: []const u8) usize {
-    if (server.attached < 0) return bytes.len;
+fn write(fd: *i32, bytes: []const u8) usize {
+    if (fd.* < 0) return bytes.len;
     var sent: usize = 0;
     for (0..8) |_| {
         const rest = bytes[sent..];
-        const n = c.send(server.attached, rest.ptr, rest.len, c.MSG_DONTWAIT);
+        const n = c.send(fd.*, rest.ptr, rest.len, c.MSG_DONTWAIT);
         if (n > 0) {
             sent += @intCast(n);
             if (sent == bytes.len) return sent;
@@ -42,13 +42,13 @@ fn write(server: *Server, bytes: []const u8) usize {
         if (n < 0 and std.c._errno().* == c.EAGAIN) return sent;
         if (n >= 0 or std.c._errno().* != c.EINTR) break;
     } else return sent;
-    Server.close(server.attached);
-    server.attached = -1;
+    Server.close(fd.*);
+    fd.* = -1;
     return bytes.len;
 }
 
-fn read(server: *Server, transfer: *Transfer) ?usize {
-    if (server.attached < 0) return 0;
+pub fn readInput(fd: i32, tty: bool, transfer: *Transfer) ?usize {
+    if (fd < 0) return 0;
     std.debug.assert(transfer.input_len == 0);
     // Darwin AF_UNIX peers can publish just 8 KiB per wake. Coalesce
     // active bursts, but never spin waiting for an idle or terminal peer.
@@ -59,13 +59,13 @@ fn read(server: *Server, transfer: *Transfer) ?usize {
     var misses: usize = 0;
     for (0..calls_max) |_| {
         const rest = transfer.packet[8 + transfer.input_len ..];
-        const n = c.recv(server.attached, rest.ptr, rest.len, c.MSG_DONTWAIT);
+        const n = c.recv(fd, rest.ptr, rest.len, c.MSG_DONTWAIT);
         if (n == 0) break;
         if (n < 0) {
             const err = std.c._errno().*;
             if (err != c.EAGAIN and err != c.EINTR) break;
             if (transfer.input_len == 0) return null;
-            if (transfer.input_len < 8192 or server.detached.tty or misses == misses_max) break;
+            if (transfer.input_len < 8192 or tty or misses == misses_max) break;
             misses += 1;
             continue;
         }
@@ -86,25 +86,14 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
     if (frame.kind == 'I') {
         if (!self.mode.input()) return error.BadStreamFrame;
         if (stopping) return 0;
-        const n = read(server, transfer) orelse {
+        const n = readInput(server.attached, server.detached.tty, transfer) orelse {
             self.retries +|= 1;
             return null;
         };
         self.total +|= n;
         return n;
     }
-    if (frame.kind == 'P') {
-        if (self.pending.len == 0) return error.BadStreamFrame;
-        self.sent += write(server, self.pending[self.sent..]);
-        if (self.sent < self.pending.len) {
-            if (!stopping) return null;
-            // A stalled reader must not veto shutdown. Keep draining the
-            // guest and report incomplete delivery even on a clean exit.
-            self.truncated = true;
-        }
-        self.clear();
-        return 1;
-    }
+    if (frame.kind == 'P') return self.retry(&server.attached, stopping);
     if (self.pending.len != 0) return error.BadStreamFrame;
     const d = &server.detached;
     const data = transfer.packet[8..][0..frame.size];
@@ -115,12 +104,32 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
         if (frame.kind == 'O' and !d.attach_stdout) return 1;
         if (frame.kind == 'E' and !d.attach_stderr) return 1;
     }
+    return self.output(&server.attached, transfer, frame.kind == 'O');
+}
+
+pub fn retry(self: *Attach, fd: *i32, stopping: bool) !?usize {
+    if (self.pending.len == 0) return error.BadStreamFrame;
+    self.sent += write(fd, self.pending[self.sent..]);
+    if (self.sent < self.pending.len) {
+        if (!stopping) return null;
+        // A stalled reader must not veto shutdown. Keep draining the
+        // guest and report incomplete delivery even on a clean exit.
+        self.truncated = true;
+    }
+    self.clear();
+    return 1;
+}
+
+pub fn output(self: *Attach, fd: *i32, transfer: *Transfer, stdout: bool) !?usize {
+    if (self.pending.len != 0) return error.BadStreamFrame;
+    if (self.truncated) return 1;
+    const data = transfer.packet[8..][0..transfer.frame.size];
     const header = transfer.packet[0..8];
     header.* = @splat(0);
-    header[0] = if (frame.kind == 'O') 1 else 2;
+    header[0] = if (stdout) 1 else 2;
     std.mem.writeInt(u32, header[4..8], @intCast(data.len), .big);
     const packet = if (self.mode.terminal()) data else transfer.packet[0 .. 8 + data.len];
-    const n = write(server, packet);
+    const n = write(fd, packet);
     if (n == packet.len) return 1;
     self.pending = try std.heap.page_allocator.dupe(u8, packet[n..]);
     return null;

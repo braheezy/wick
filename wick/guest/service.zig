@@ -72,7 +72,7 @@ const Live = struct {
     joiner_exited: bool = false,
     service: Service,
     job: Job,
-    polls: [11]linux.pollfd,
+    polls: [12]linux.pollfd,
     probe: @import("Probe.zig") = .{},
     ready: i32,
     published: bool,
@@ -209,7 +209,7 @@ const Live = struct {
         const raw = linux.pidfd_open(child.pid, 0);
         if (raw > std.math.maxInt(i32)) return error.PidfdFailed;
         const pidfd: i32 = @intCast(raw);
-        var polls: [11]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
+        var polls: [12]linux.pollfd = @splat(.{ .fd = -1, .events = linux.POLL.IN, .revents = 0 });
         if (pool == null) polls[0].fd = fd;
         polls[1].fd = child.out;
         polls[2].fd = child.err;
@@ -429,6 +429,10 @@ const Live = struct {
         if (polls[4].fd < 0 and self.pending != 0) try self.launch(polls[5..8]);
         if (polls[4].fd < 0 and self.refresh_pending) try live.refresh();
         var stop_ms = Channel.minimum(try self.timeout(), self.channel.preparePoll(&polls[9]));
+        polls[11].fd = -1;
+        if (self.execution) |*exec| {
+            stop_ms = Channel.minimum(stop_ms, exec.input.preparePoll(&polls[11]));
+        }
         if (polls[4].fd < 0 and (self.action != 0 or self.relaunch))
             return Channel.minimum(stop_ms, if (self.freezing == null) 0 else 1);
         if (live.probing()) {
@@ -511,8 +515,8 @@ const Live = struct {
             try self.reportSample();
         if (self.channel.mode != .none) {
             const pool = self.pool.?;
-            try self.channel.inputStep(pool, self.slot_index, polls[9].revents != 0);
-            try self.channel.retry(pool, self.slot_index);
+            try self.channel.inputStep(pool, self.slot_index, polls[9].revents != 0, 'I');
+            try self.channel.retry(pool, self.slot_index, 'P');
         }
         for (polls[1..3], "OE") |*pipe, kind| {
             if (pipe.revents == 0 or self.channel.blocked) continue;
@@ -520,22 +524,41 @@ const Live = struct {
                 try self.drain(pipe, kind, null);
             } else try self.channel.drain(self.pool.?, self.slot_index, pipe, kind);
         }
-        if (self.execution) |*execution| {
-            for (polls[5..7], "oe") |*pipe, kind| {
-                if (pipe.revents != 0) try self.drain(pipe, kind, execution);
-            }
-            if (polls[5].fd < 0 and polls[6].fd < 0) polls[7].fd = execution.pidfd;
-            if (polls[7].revents != 0) {
-                const code = try execution.job.reap();
-                const status = if (execution.overflow) @as(u8, 125) else code;
-                execution.deinit();
-                self.execution = null;
-                polls[7].fd = -1;
-                try self.report(status);
-            }
-        }
-
+        if (self.execution) |*execution| try live.execStep(execution);
         return false;
+    }
+
+    fn outputBlocked(live: *const Live, index: usize) bool {
+        return switch (index) {
+            1, 2 => live.service.channel.blocked,
+            5, 6 => live.service.execution.?.input.blocked,
+            else => false,
+        };
+    }
+
+    fn execStep(live: *Live, execution: *ExecChild) !void {
+        const self = &live.service;
+        const polls = &live.polls;
+        const channel = &execution.input;
+        if (self.pool) |pool| {
+            try channel.inputStep(pool, self.slot_index, polls[11].revents != 0, 'J');
+            try channel.retry(pool, self.slot_index, 'p');
+        }
+        for (polls[5..7], "oe") |*pipe, kind| {
+            if (pipe.revents == 0 or channel.blocked) continue;
+            if (self.pool != null and self.pool.?.pages != null) {
+                try channel.drain(self.pool.?, self.slot_index, pipe, kind);
+            } else try self.drain(pipe, kind, execution);
+        }
+        if (polls[5].fd < 0 and polls[6].fd < 0) polls[7].fd = execution.pidfd;
+        if (polls[7].revents != 0) {
+            const code = try execution.job.reap();
+            const status = if (execution.overflow) @as(u8, 125) else code;
+            execution.deinit();
+            self.execution = null;
+            polls[7].fd = -1;
+            try self.report(status);
+        }
     }
 };
 
@@ -631,14 +654,7 @@ fn command(self: *Service, buf: []const u8) !void {
     }
     const upload = n >= 9 and std.mem.eql(u8, buf[0..4], "1 M ");
     if (n >= 9 and (upload or std.mem.eql(u8, buf[0..4], "1 J ")) and buf[5] == ' ') {
-        var tag: [1]u8 = undefined;
-        _ = try std.fmt.hexToBytes(&tag, buf[6..8]);
-        if (tag[0] != protocol.nextSerial(self.last) or self.execution != null or self.pending != 0)
-            return error.BadServiceCommand;
-        self.inline_exec = try protocol.InlineExec.decode(buf[8 .. n - 1]);
-        self.upload = upload;
-        self.pending = tag[0];
-        return;
+        return self.queueExec(buf, upload);
     }
     if (n < 8 or !std.mem.eql(u8, buf[0..4], "1 K ") or buf[5] != ' ')
         return error.BadServiceCommand;
@@ -661,6 +677,19 @@ fn command(self: *Service, buf: []const u8) !void {
         self.frozen = false;
     }
     try self.stop(seconds);
+}
+
+fn queueExec(self: *Service, buf: []const u8, upload: bool) !void {
+    const n = buf.len;
+    var tag: [1]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&tag, buf[6..8]);
+    if (tag[0] != protocol.nextSerial(self.last) or self.execution != null or self.pending != 0)
+        return error.BadServiceCommand;
+    self.inline_exec = try protocol.InlineExec.decode(buf[8 .. n - 1]);
+    if (self.inline_exec.stdin and (self.pool == null or self.pool.?.pages == null))
+        return error.BadServiceCommand;
+    self.upload = upload;
+    self.pending = tag[0];
 }
 
 fn hasFlows(self: *const Service) bool {
@@ -1119,7 +1148,7 @@ const Pool = struct {
             for (&live.polls, 0..) |*item, j| {
                 item.revents = 0;
                 if (item.fd < 0) continue;
-                if ((j == 1 or j == 2) and live.service.channel.blocked) continue;
+                if (live.outputBlocked(j)) continue;
                 sources[used - 3] = item;
                 storage[used] = item.*;
                 used += 1;

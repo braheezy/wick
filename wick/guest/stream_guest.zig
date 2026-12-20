@@ -138,11 +138,11 @@ pub fn blocks(pages: *ring.Region) *volatile [wire.capacity / width]Block {
     return @ptrCast(@alignCast(pages));
 }
 
-pub fn inputStep(self: *Channel, pool: anytype, id: u16, writable: bool) !void {
+pub fn inputStep(self: *Channel, pool: anytype, id: u16, writable: bool, comptime kind: u8) !void {
     const buffer = self.buffer orelse return;
     if (self.pos == self.end) {
         if (delay(self.last_read, backoff(self.read_misses)) > 0) return;
-        const n = try pool.transfer(id, 'I', 0) orelse {
+        const n = try pool.transfer(id, kind, 0) orelse {
             self.last_read = now();
             self.read_misses +|= 1;
             return;
@@ -173,9 +173,9 @@ pub fn inputStep(self: *Channel, pool: anytype, id: u16, writable: bool) !void {
     if (self.pos == self.end and self.input_eof) self.eof();
 }
 
-pub fn retry(self: *Channel, pool: anytype, id: u16) !void {
+pub fn retry(self: *Channel, pool: anytype, id: u16, comptime kind: u8) !void {
     if (!self.blocked or delay(self.last_write, backoff(self.write_misses)) > 0) return;
-    self.blocked = (try pool.transfer(id, 'P', 0)) == null;
+    self.blocked = (try pool.transfer(id, kind, 0)) == null;
     if (self.blocked) {
         self.write_misses +|= 1;
         self.last_write = now();

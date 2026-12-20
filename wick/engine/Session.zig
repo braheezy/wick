@@ -293,6 +293,9 @@ fn exchangePage(self: *Session, server: *Server, slot: u16) !usize {
         const store = &self.server.volume_store;
         if (store.op != .archive or store.slot_index != slot or !self.volume_pending) return error.BadCopyFrame;
         break :blk try store.copy.exchange(&self.transfer);
+    } else if (kind == 'J' or kind == 'o' or kind == 'e' or kind == 'p') blk: {
+        const stopping = self.server.stopping or server.detached.stop_fd >= 0;
+        break :blk try server.execution.exchange(&self.transfer, stopping);
     } else try server.detached.attach.exchange(server, &self.transfer);
     const reply = if (result) |n|
         try std.fmt.bufPrint(&self.response, "1 b {c} {d}\n", .{ Server.slots.id(slot), n })

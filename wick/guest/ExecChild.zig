@@ -7,6 +7,7 @@ const linux = std.os.linux;
 const Job = @import("supervisor.zig").Job;
 
 job: Job,
+input: @import("stream_guest.zig"),
 pidfd: i32,
 serial: u8,
 sent: usize = 0,
@@ -21,6 +22,10 @@ pub fn spawn(
     slot_index: u16,
     saved: *const @import("rootfs.zig").LaunchRecord,
 ) !ExecChild {
+    var input = @import("stream_guest.zig"){ .mode = if (inline_exec.stdin) .duplex else .none };
+    errdefer input.deinit(false);
+    const reader = try input.prepare();
+    defer if (reader) |fd| close(fd);
     var out: [2]i32 = undefined;
     var err: [2]i32 = undefined;
     if (linux.pipe2(&out, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
@@ -36,7 +41,11 @@ pub fn spawn(
         close(console);
         close(out[0]);
         close(err[0]);
-        close(0);
+        if (reader) |fd| {
+            close(input.writer);
+            if (linux.dup3(fd, 0, 0) != 0) std.process.exit(125);
+            close(fd);
+        } else close(0);
         if (linux.dup3(out[1], 1, 0) != 1 or linux.dup3(err[1], 2, 0) != 2) std.process.exit(125);
         close(out[1]);
         close(err[1]);
@@ -54,7 +63,7 @@ pub fn spawn(
         .started = std.Io.Clock.awake.now(io),
     } };
     std.debug.assert(pidfd >= 0);
-    return .{ .job = job, .pidfd = pidfd, .serial = serial };
+    return .{ .input = input, .job = job, .pidfd = pidfd, .serial = serial };
 }
 
 fn close(fd: i32) void {
@@ -90,6 +99,7 @@ fn enter(
 }
 
 pub fn deinit(self: *ExecChild) void {
+    self.input.deinit(true);
     _ = self.job.abort();
     close(self.job.child.out);
     close(self.job.child.err);

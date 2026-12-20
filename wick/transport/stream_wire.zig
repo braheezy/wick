@@ -1,5 +1,7 @@
 // Wick pool v1 PIPE. One console transaction grants PID 1 exclusive use of
 // the first 128 KiB until it publishes B, then the VM owner until reply b.
+// J requests exec stdin, o/e publish exec stdout/stderr and p retries
+// pending exec output. I/O/E/P retain their container attach semantics.
 // No guest addresses. Only a bounded length and slot ID cross the console.
 const std = @import("std");
 
@@ -42,8 +44,8 @@ pub const Frame = struct {
         if (payload.len < 2) return error.BadStreamFrame;
         const n = try length(payload[1..]);
         switch (payload[0]) {
-            'O', 'E', 'T' => if (n == 0) return error.BadStreamFrame,
-            'I', 'P', 'C' => if (n != 0) return error.BadStreamFrame,
+            'O', 'E', 'o', 'e', 'T' => if (n == 0) return error.BadStreamFrame,
+            'I', 'J', 'P', 'p', 'C' => if (n != 0) return error.BadStreamFrame,
             else => return error.BadStreamFrame,
         }
         return .{ .kind = payload[0], .size = n };
@@ -54,6 +56,6 @@ test "pool stream sizes are validated before touching shared pages" {
     try std.testing.expectEqual(capacity, (try Frame.decode("O131072")).size);
     try std.testing.expectError(error.BadStreamLength, Frame.decode("E131073"));
     try std.testing.expectError(error.BadStreamLength, Frame.decode("E1_2"));
-    for ([_][]const u8{ "", "I1", "P3", "O0", "X0" }) |bad|
+    for ([_][]const u8{ "", "I1", "J1", "p3", "o0", "e0", "P3", "O0", "X0" }) |bad|
         try std.testing.expectError(error.BadStreamFrame, Frame.decode(bad));
 }

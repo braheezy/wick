@@ -217,12 +217,18 @@ pub const InlineExec = struct {
     bytes: [capacity]u8 = @splat(0),
     len: u8 = 0,
 
+    // Pool v1 J/M suffix "+" selects staged JSON with a separate stdin pipe.
+    // Inline argument lists always start with a space.
+    stdin: bool = false,
+
     pub fn suffix(self: *const InlineExec) []const u8 {
+        if (self.stdin) return "+";
         return self.bytes[0..self.len];
     }
 
     // Called only after ExecConfig.validate. Fall back without truncation.
     pub fn pack(config: ExecConfig) InlineExec {
+        if (config.AttachStdin) return .{ .stdin = true };
         if (config.WorkingDir.len != 0 or (config.Env != null and config.Env.?.len != 0)) return .{};
         var result: InlineExec = .{};
         for (config.Cmd) |arg| {
@@ -238,6 +244,7 @@ pub const InlineExec = struct {
 
     pub fn decode(data: []const u8) !InlineExec {
         if (data.len == 0) return .{};
+        if (std.mem.eql(u8, data, "+")) return .{ .stdin = true };
         if (data.len > capacity or data[0] != ' ') return error.BadServiceCommand;
         var space = false;
         for (data) |c| {
@@ -278,6 +285,11 @@ test "inline exec preserves argument boundaries or stages the entire request" {
     config.Env = &.{"K=v"};
     try t.expectEqual(0, InlineExec.pack(config).len);
     config.Env = null;
+    config.AttachStdin = true;
+    const interactive = InlineExec.pack(config);
+    try t.expectEqual(0, interactive.len);
+    try t.expect((try InlineExec.decode(interactive.suffix())).stdin);
+    config.AttachStdin = false;
     for ([_][]const u8{ "", "a b", "a\n", "1234567890" }) |arg| {
         config.Cmd = &.{ "echo", arg };
         try t.expectEqual(0, InlineExec.pack(config).len);
@@ -320,7 +332,7 @@ pub const ExecConfig = struct {
 
     pub fn validate(self: ExecConfig) !void {
         if (self.Cmd.len == 0 or self.Cmd.len > 32 or self.Cmd[0].len == 0 or
-            self.Privileged or self.User.len != 0 or self.AttachStdin or self.Tty or
+            self.Privileged or self.User.len != 0 or self.Tty or
             self.Detach or !self.AttachStdout or !self.AttachStderr) return error.UnsupportedExec;
         if (self.WorkingDir.len != 0 and self.WorkingDir[0] != '/') return error.InvalidDirectory;
         if (std.mem.indexOfScalar(u8, self.WorkingDir, 0) != null) return error.InvalidDirectory;

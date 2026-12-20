@@ -1,12 +1,8 @@
 Docker CLI
-docker logs --tail 30|50 <container>
-docker logs <container> --since=2m|5m
-docker exec -i <container> ...
 docker exec -u root <container> ...
 docker exec aops-php-web-blue-1 php -r
 docker exec aops-php-web-green-1 mysql -h db -u boppity -p
 docker exec aops-php-redis-1 redis-cli PING|KEYS|GET
-docker exec aops-php-cron-1 ps aux
 docker network create $SHARED_NETWORK
 docker network inspect <network> --format=
 docker system prune -af --filter "until=120h"
@@ -38,7 +34,6 @@ docker compose build
 docker compose build node node_worker
 docker compose pull traefik
 docker compose up -d --remove-orphans
-docker compose logs -f data-init
 docker compose exec web-blue bash
 docker compose exec -T web-<color> bash
 docker compose exec -T web-<color> curl -s http://localhost/health

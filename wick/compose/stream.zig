@@ -97,9 +97,64 @@ pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []
     try drain(fds, decoders);
 }
 
+// Keep a single outstanding stdin chunk. A command can write more than the
+// socket capacity before consuming input, so service both directions together.
+fn duplex(fd: i32, decoder: *Decoder) !void {
+    // Darwin can block a large AF_UNIX send after POLLOUT even with
+    // MSG_DONTWAIT. Set O_NONBLOCK on this dedicated upgraded descriptor.
+    const flags = c.fcntl(fd, c.F_GETFL);
+    if (flags < 0 or c.fcntl(fd, c.F_SETFL, flags | c.O_NONBLOCK) < 0)
+        return error.Nonblocking;
+    const yes: c_int = 1;
+    if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &yes, @sizeOf(c_int)) != 0)
+        return error.SocketFailed;
+    var input: [32768]u8 = undefined;
+    var output: [32768]u8 = undefined;
+    var pending: Str = "";
+    var eof = false;
+    while (true) {
+        var polls = [_]std.c.pollfd{
+            .{ .fd = fd, .events = std.c.POLL.IN },
+            .{ .fd = if (eof or pending.len != 0) -1 else 0, .events = std.c.POLL.IN },
+        };
+        if (pending.len != 0) polls[0].events |= std.c.POLL.OUT;
+        const ready = std.c.poll(&polls, 2, -1);
+        if (ready < 0) {
+            if (std.c.errno(-1) == .INTR) continue;
+            return error.PollFailed;
+        }
+        if (polls[0].revents & ~@as(i16, std.c.POLL.OUT) != 0) {
+            const n = c.read(fd, &output, output.len);
+            if (n < 0 and (std.c._errno().* == c.EAGAIN or std.c._errno().* == c.EINTR)) continue;
+            if (n < 0) return error.ReadFailed;
+            if (n == 0) return decoder.finish();
+            try decoder.feed(output[0..@intCast(n)]);
+        }
+        if (polls[1].revents != 0) {
+            const n = c.read(0, &input, input.len);
+            if (n < 0) return error.ReadFailed;
+            if (n == 0) {
+                eof = true;
+                if (c.shutdown(fd, c.SHUT_WR) != 0 and std.c._errno().* != c.ENOTCONN)
+                    return error.Shutdown;
+            } else pending = input[0..@intCast(n)];
+        }
+        if (pending.len != 0 and polls[0].revents & std.c.POLL.OUT != 0) {
+            const n = c.send(fd, pending.ptr, pending.len, c.MSG_DONTWAIT);
+            if (n < 0) {
+                if (std.c._errno().* == c.EAGAIN or std.c._errno().* == c.EINTR) continue;
+                if (std.c._errno().* != c.EPIPE) return error.WriteFailed;
+                eof = true;
+                pending = "";
+            } else pending = pending[@intCast(n)..];
+        }
+    }
+}
+
 pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
     const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
+        .AttachStdin = true,
         .WorkingDir = opts.directory,
         .Env = opts.env.items,
         .AttachStdout = true,
@@ -110,13 +165,11 @@ pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, op
     const create = try std.fmt.allocPrint(arena, "/{s}/exec", .{id});
     const key = try client.createLocal(path, create, body, response);
     const start = try std.fmt.allocPrint(arena, "/exec/{s}/start", .{&key});
-    var fds = [_]std.c.pollfd{.{ .fd = try response.open(path, "POST", start, "{}", 101), .events = std.c.POLL.IN }};
-    defer if (fds[0].fd >= 0) {
-        _ = c.close(fds[0].fd);
-    };
-    var decoders = [_]Decoder{.{}};
-    try decoders[0].feed(response.data[0..response.len]);
-    try drain(&fds, &decoders);
+    const fd = try response.open(path, "POST", start, "{}", 101);
+    defer _ = c.close(fd);
+    var decoder = Decoder{};
+    try decoder.feed(response.data[0..response.len]);
+    try duplex(fd, &decoder);
     const route = try std.fmt.allocPrint(arena, "/exec/{s}/json", .{&key});
     const status = try response.request(path, "GET", route, 200);
     const result = try std.json.parseFromSliceLeaky(struct { Running: bool, ExitCode: u8 }, arena, status, .{ .ignore_unknown_fields = true });
