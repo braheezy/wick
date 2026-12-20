@@ -1,5 +1,4 @@
 Docker CLI
-docker create -p 127.0.0.1::8080
 docker cp
 docker ps -a --filter (beyond status and label)
 docker logs --tail 30|50 <container>

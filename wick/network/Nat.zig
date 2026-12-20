@@ -104,14 +104,52 @@ fn ip(bytes: [4]u8) c.struct_in_addr {
     return .{ .s_addr = @bitCast(bytes) };
 }
 
-pub fn acquire(self: *Nat, bindings: publish.Set, pool: bool) !void {
-    if (self.users == 0) {
-        try self.startStack(bindings, pool, null);
-    } else {
-        std.debug.assert(pool and bindings.len > 0);
-        try self.update(bindings, .insert);
+// Darwin sys/socket.h and netinet/in.h. Ask the kernel for a loopback
+// candidate. libslirp 4.9.8 only accepts a port, not an open TCP listener.
+// Its successful bind is authoritative. Retry a lost race as a whole set.
+fn candidate() !u16 {
+    const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (fd < 0) return error.PortProbe;
+    defer _ = c.close(fd);
+    var addr = std.mem.zeroes(c.struct_sockaddr_in);
+    addr.sin_len = @sizeOf(@TypeOf(addr));
+    addr.sin_family = c.AF_INET;
+    addr.sin_addr = ip(link.local);
+    if (c.bind(fd, @ptrCast(&addr), addr.sin_len) != 0) return error.PortProbe;
+    var len: c.socklen_t = addr.sin_len;
+    if (c.getsockname(fd, @ptrCast(&addr), &len) != 0 or len != addr.sin_len or addr.sin_port == 0) return error.PortProbe;
+    return std.mem.bigToNative(u16, addr.sin_port);
+}
+
+pub fn acquire(self: *Nat, requested: publish.Set, slot: ?u16, vip: bool) !publish.Set {
+    const dynamic = requested.contains(0);
+    attempts: for (0..4) |_| {
+        var resolved = requested;
+        for (requested.slice(), 0..) |b, i| {
+            if (b.host != 0) continue;
+            const port = try candidate();
+            if (resolved.contains(port)) continue :attempts;
+            resolved.entries[i].host = port;
+        }
+        var forwards = resolved;
+        if (slot) |index| {
+            const routes = requested.relays(index, vip);
+            for (routes.slice(), 0..) |route, i| forwards.entries[i].guest = route.host;
+        }
+        self.install(forwards) catch |err| {
+            if (err == error.PortUnavailable and dynamic) continue;
+            return err;
+        };
+        self.users += 1;
+        return resolved;
     }
-    self.users += 1;
+    return error.PortUnavailable;
+}
+
+fn install(self: *Nat, forwards: publish.Set) !void {
+    if (self.users == 0) return self.startStack(forwards, null);
+    std.debug.assert(forwards.len > 0);
+    try self.update(forwards, .insert);
 }
 
 pub fn release(self: *Nat, bindings: publish.Set) void {
@@ -142,16 +180,14 @@ fn complete(self: *Nat, state: Change) void {
     std.Io.Threaded.global_single_threaded.io().futexWake(Change, &self.change.raw, 1);
 }
 
-// libslirp 4.9.8 libslirp.h slirp_{add,remove}_hostfwd. Pool listeners
-// use the host port as a unique guest relay key even for equal targets.
-fn changeForwards(stack: *c.Slirp, bindings: publish.Set, pool: bool, op: Change) Change {
+// libslirp 4.9.8 libslirp.h slirp_{add,remove}_hostfwd.
+fn changeForwards(stack: *c.Slirp, bindings: publish.Set, op: Change) Change {
     for (bindings.slice(), 0..) |b, i| {
         if (op == .remove) {
             if (c.slirp_remove_hostfwd(stack, 0, ip(link.local), b.host) != 0) return .failed;
             continue;
         }
-        const target = if (pool) b.host else b.guest;
-        if (c.slirp_add_hostfwd(stack, 0, ip(link.local), b.host, ip(link.guest), target) == 0) continue;
+        if (c.slirp_add_hostfwd(stack, 0, ip(link.local), b.host, ip(link.guest), b.guest) == 0) continue;
         for (bindings.slice()[0..i]) |previous| {
             if (c.slirp_remove_hostfwd(stack, 0, ip(link.local), previous.host) != 0) return .failed;
         }
@@ -165,7 +201,7 @@ fn changeForwards(stack: *c.Slirp, bindings: publish.Set, pool: bool, op: Change
 pub fn prepareBuilder(self: *Nat, path: []const u8) !void {
     self.binding_builder = true;
     defer self.binding_builder = false;
-    try self.startStack(.{}, false, path);
+    try self.startStack(.{}, path);
     if (self.listener < 0) return error.MissingListener;
 }
 
@@ -175,7 +211,7 @@ pub fn activateBuilder(self: *Nat) !void {
     self.pending = null;
 }
 
-fn startStack(self: *Nat, bindings: publish.Set, pool: bool, path: ?[]const u8) !void {
+fn startStack(self: *Nat, bindings: publish.Set, path: ?[]const u8) !void {
     std.debug.assert(self.thread == null);
     // Both slots reuse the same rings. Never reuse a frame generation.
     const id = try std.math.add(u64, self.generation, 1);
@@ -194,7 +230,7 @@ fn startStack(self: *Nat, bindings: publish.Set, pool: bool, path: ?[]const u8) 
     };
     const stack = c.slirp_new(&config, &callbacks, self) orelse return error.NatFailed;
     errdefer c.slirp_cleanup(stack);
-    if (changeForwards(stack, bindings, pool, .insert) != .idle) return error.PortUnavailable;
+    if (changeForwards(stack, bindings, .insert) != .idle) return error.PortUnavailable;
     if (path) |name| {
         var host = std.mem.zeroes(c.struct_sockaddr_un);
         if (name.len == 0 or name.len >= host.sun_path.len) return error.InvalidSocketPath;
@@ -428,7 +464,7 @@ fn run(self: *Nat, stack: *c.Slirp, id: u64) void {
         }
         const op = self.change.load(.acquire);
         if (op == .insert or op == .remove) {
-            const result = changeForwards(stack, self.requested, true, op);
+            const result = changeForwards(stack, self.requested, op);
             if (result == .failed) break;
             self.complete(result);
         }

@@ -556,6 +556,16 @@ pub const LaunchRecord = struct {
     }
 };
 
+// IMG owns a fresh CLONE_NEWNET namespace. Only published or named
+// services need a veth. Others still need loopback for local IPC.
+fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !void {
+    const bridge = @import("../network/bridge.zig");
+    if (settings.service_name.len == 0 and settings.bindings.len == 0)
+        return @import("../network/network.zig").configure(.LOC);
+    const name = if (settings.service_name.len == 0) bridge.standalone else settings.service_name;
+    try bridge.join(setup orelse return error.NoBridge, name, slot_index);
+}
+
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord, terminal: bool) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
@@ -603,14 +613,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     try devices(io, root, terminal);
     try processes(io, root);
     const private = settings.service_name.len != 0;
-    // IMG owns a fresh CLONE_NEWNET namespace. NAT and bridge setup
-    // already bring up lo. Isolated services also need local IPC over TCP.
-    if (!nat and !private) try @import("../network/network.zig").configure(.LOC);
-    if (private) try @import("../network/bridge.zig").join(
-        setup orelse return error.NoBridge,
-        settings.service_name,
-        slot_index,
-    );
+    if (!nat) try configureNetwork(settings, setup, slot_index);
     if (nat or private or settings.extra_hosts.len != 0) {
         root.createDir(io, "etc", .default_dir) catch |err| {
             if (err != error.PathAlreadyExists) return err;

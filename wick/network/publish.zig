@@ -20,16 +20,43 @@ pub const Set = struct {
     }
 
     pub fn append(self: *Set, b: Binding) !void {
+        if (b.host == 0) return error.InvalidPort;
+        return self.request(b);
+    }
+
+    // Only a host request may have an unassigned port. Guest settings
+    // always contain concrete relay listeners.
+    fn request(self: *Set, b: Binding) !void {
         if (self.len == per_service) return error.TooManyPorts;
-        if (b.host == 0 or b.guest == 0) return error.InvalidPort;
-        for (self.slice()) |prev| if (prev.host == b.host) return error.DuplicatePort;
+        if (b.guest == 0) return error.InvalidPort;
+        if (b.host != 0 and self.contains(b.host)) return error.DuplicatePort;
         self.entries[self.len] = b;
         self.len += 1;
     }
 
+    pub fn contains(self: *const Set, host: u16) bool {
+        for (self.slice()) |b| if (b.host == host) return true;
+        return false;
+    }
+
+    // Pool routes belong to the slot until its root is discarded. Reserve
+    // one separate listener for the pool's shared replica endpoint.
+    pub fn relays(self: Set, slot: u16, vip: bool) Set {
+        const slots = @import("../transport/slots.zig");
+        const base = 20000;
+        comptime std.debug.assert(base + slots.max * per_service < 32768);
+        std.debug.assert(slot < slots.max);
+        std.debug.assert(!vip or self.len <= 1);
+        var routes = self;
+        for (routes.entries[0..routes.len], 0..) |*b, i| {
+            b.host = if (vip) base else @intCast(base + 1 + @as(usize, slot) * per_service + i);
+        }
+        return routes;
+    }
+
     pub fn conflicts(self: *const Set, other: *const Set) bool {
         for (self.slice()) |a| {
-            for (other.slice()) |b| if (a.host == b.host) return true;
+            if (a.host != 0 and other.contains(a.host)) return true;
         }
         return false;
     }
@@ -52,7 +79,8 @@ pub fn parse(host: HostConfig, allowed: bool) !Set {
             const number = entry.object.get("HostPort") orelse return error.MissingPort;
             if (ip != .string or !std.mem.eql(u8, ip.string, "127.0.0.1")) return error.NotLoopback;
             if (number != .string) return error.InvalidPort;
-            try result.append(.{ .guest = target, .host = try port(number.string) });
+            const dynamic = number.string.len == 0 or std.mem.eql(u8, number.string, "0");
+            try result.request(.{ .guest = target, .host = if (dynamic) 0 else try port(number.string) });
         }
     }
     return result;
@@ -81,7 +109,7 @@ pub const Ports = struct {
                 try writer.beginArray();
                 for (self.bindings[i..]) |other| {
                     if (other.guest != b.guest) continue;
-                    const number = std.fmt.bufPrint(&port_text, "{d}", .{other.host}) catch unreachable;
+                    const number: []const u8 = if (other.host == 0) "" else std.fmt.bufPrint(&port_text, "{d}", .{other.host}) catch unreachable;
                     try writer.write(.{ .HostIp = "127.0.0.1", .HostPort = number });
                 }
                 try writer.endArray();
@@ -142,4 +170,31 @@ test "group aliases by target and bound total host listeners" {
     try other.append(.{ .host = 8000, .guest = 81 });
     try t.expect(other.conflicts(&bindings));
     try t.expectError(error.DuplicatePort, other.append(.{ .host = 8000, .guest = 82 }));
+}
+
+test "dynamic loopback requests stay unresolved until start and relays are disjoint" {
+    const t = std.testing;
+    const config = try std.json.parseFromSlice(HostConfig, t.allocator,
+        \\{"NetworkMode":"default","PortBindings":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":""},{"HostIp":"127.0.0.1","HostPort":"0"}]}}
+    , .{});
+    defer config.deinit();
+    const requests = try parse(config.value, true);
+    try t.expectEqual(2, requests.len);
+    try t.expect(!requests.conflicts(&requests));
+    try t.expectError(error.UnsupportedPublish, parse(config.value, false));
+    var seen = std.StaticBitSet(65536).empty;
+    var full = Set{};
+    for (0..per_service) |_| try full.request(.{ .guest = 8080, .host = 0 });
+    for (0..@import("../transport/slots.zig").max) |index| {
+        const routes = full.relays(@intCast(index), false);
+        for (routes.slice()) |route| {
+            try t.expect(route.host != 0 and !seen.isSet(route.host));
+            seen.set(route.host);
+        }
+    }
+    var vip = Set{};
+    try vip.append(.{ .host = 9000, .guest = 8080 });
+    try t.expect(!seen.isSet(vip.relays(0, true).entries[0].host));
+    try t.expectEqual(vip.relays(0, true), vip.relays(1, true));
+    try t.expectError(error.InvalidPort, vip.append(.{ .host = 0, .guest = 80 }));
 }

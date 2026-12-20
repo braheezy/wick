@@ -32,9 +32,16 @@ occupant of that slot. The live test exercises both directions on port
 
 ### Publish local services
 
-With `-Dwick-nat=true`, services on `--network wick` can each publish up
+With `-Dwick-nat=true`, default and `--network wick` services can publish up
 to eight TCP mappings, with 32 host ports per pool. Stock Docker CLI
-requests must use `-p 127.0.0.1:HOST:TARGET`. [Native Compose](COMPOSE.md#local-tcp-ports)
+requests use `-p 127.0.0.1:HOST:TARGET` or `-p 127.0.0.1::TARGET`.
+For an omitted or zero host port, Wick asks macOS for a loopback candidate
+at start. libslirp binds the port after the probe closes. Retry a lost
+bind race up to four total attempts. Inspect reports the active mapping
+until stop. A subsequent start may pick a different port. Default-network
+publishers use a separate bridge at 10.75.0.0/22 without Compose DNS.
+Run `python3 wick/harness/ephemeral_test.py /path/to/wick` with an installed
+runtime to check concurrent HTTP listeners and restart. [Native Compose](COMPOSE.md#local-tcp-ports)
 also accepts `HOST:TARGET`. Only one service may own a given host port.
 
 The first publisher starts libslirp. A single session worker submits bounded
@@ -45,8 +52,8 @@ listeners on failure and wakes the waiter on worker failure. The last
 publisher stops the stack. Removing an intermediate publisher preserves
 the frame generation and unrelated connections.
 
-Guest PID 1 keeps eth0. Each host port forwards to the same port on
-10.73.0.2, where a nonblocking relay connects to the destination slot's
+Guest PID 1 keeps eth0. Each host port forwards to a stable slot-specific relay port on
+10.73.0.2 (20001–28000, with 20000 reserved for the service VIP), where a nonblocking relay connects to the destination slot's
 private address and target port. Multiple services can use the same
 target. The guest closes the slot's listeners and flows before reusing
 its private address. Applications must listen on svc0 or all interfaces.

@@ -16,7 +16,7 @@ const link = @import("link.zig");
 // One additional listener for private VIP traffic.
 const capacity = publish.per_pool + 1;
 pub const descriptors = capacity + 2 * max_flows;
-const Route = struct { fd: i32, target: u16, slot: ?u16 };
+const Route = struct { fd: i32, target: u16, slot: ?u16, isolated: bool = false };
 const Mask = std.StaticBitSet(max_flows);
 const flags = linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
 
@@ -79,7 +79,10 @@ pub fn attach(self: *Balancer, index: u16, name: []const u8, port: u16, bindings
         self.count = start;
     }
     if (port == 0) {
-        for (bindings.slice()) |b| try self.add(link.guest, b.host, b.guest, index);
+        for (bindings.slice()) |b| {
+            try self.add(link.guest, b.host, b.guest, index);
+            self.routes[self.count - 1].isolated = std.mem.eql(u8, name, @import("bridge.zig").standalone);
+        }
         return;
     }
     const host = if (bindings.len == 0) 0 else bindings.entries[0].host;
@@ -250,7 +253,7 @@ fn accept(self: *Balancer, route: Route, backend_slot: ?u16, now: Timestamp) !vo
     const index = unused.next() orelse return error.Full;
     const backend = try socket();
     errdefer close(backend);
-    const addr = net.address(dns.addresses[slot], route.target);
+    const addr = net.address(@import("bridge.zig").address(slot, route.isolated), route.target);
     const result = linux.connect(backend, &addr, @sizeOf(@TypeOf(addr)));
     if (result != 0 and linux.errno(result) != .INPROGRESS) return error.Connect;
     self.flows[index] = .{

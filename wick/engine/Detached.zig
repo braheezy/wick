@@ -400,7 +400,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .HostConfig = .{
             .RestartPolicy = self.policy.wire(),
             .AutoRemove = server.automatic,
-            .PortBindings = @import("../network/publish.zig").Ports{ .bindings = server.bindings.slice() },
+            .PortBindings = @import("../network/publish.zig").Ports{ .bindings = server.requested_bindings.slice() },
             .ExtraHosts = self.extra_hosts,
             .NetworkMode = if (self.private) endpoints.name else if (server.online) "default" else "none",
             .PidMode = pid_mode,

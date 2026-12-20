@@ -41,6 +41,7 @@ execution: @import("engine/Exec.zig") = .{},
 nat: ?*Nat = null,
 online: bool = false,
 bindings: publish.Set = .{},
+requested_bindings: publish.Set = .{},
 vip_port: u16 = 0,
 volumes: bool = false,
 project: ?mounts.Project = null,
@@ -916,7 +917,7 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool) !void {
     const start_network = Nat != void and self.online and !self.lose_exit and
         !self.hasPublisher();
     if (Nat != void and start_network) {
-        self.nat.?.acquire(self.bindings, self.pool != null) catch {
+        self.bindings = self.nat.?.acquire(self.bindings, if (self.pool != null) self.index else null, self.vip_port != 0) catch {
             if (resume_root)
                 return respond(fd, "409 Conflict", "{\"message\":\"network start failed\"}");
             self.markExited(125);
@@ -926,7 +927,10 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool) !void {
             return respond(fd, "500 Internal Server Error", body);
         };
     }
-    errdefer if (Nat != void and start_network) self.nat.?.release(self.bindings);
+    errdefer if (Nat != void and start_network) {
+        self.nat.?.release(self.bindings);
+        self.bindings = self.requested_bindings;
+    };
     try respond(fd, "204 No Content", "");
     if (self.detached.project) {
         self.primary().project_users.update(self.project.?, self.detached.read_only, true);
@@ -1554,6 +1558,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.execution.finish(self, 125);
     if (Nat != void and self.online and !self.lose_exit and self.state == .running and !self.hasPublisher()) {
         if (self.nat) |nat| nat.release(self.bindings);
+        self.bindings = self.requested_bindings;
     }
     if (!self.root_saved) self.clearStage();
     self.exit_code = code;

@@ -159,7 +159,8 @@ fn network(ctx: *Create) !Progress {
     {
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported fixture config\"}");
     }
-    const publishable = if (self.pool != null) private else !std.mem.eql(u8, net, "none");
+    const default_network = net.len == 0 or std.mem.eql(u8, net, "default");
+    const publishable = if (self.pool != null) private or default_network else !std.mem.eql(u8, net, "none");
     const can_publish = self.nat != null and image_run and publishable;
     const limits = @import("../container/Limits.zig").parse(value.HostConfig) catch {
         const message = "{\"message\":\"invalid or unsupported limits\"}";
@@ -170,7 +171,7 @@ fn network(ctx: *Create) !Progress {
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
     const online = can_publish and (self.pool == null or bindings.len != 0);
     if (value.WickVIP != 0) {
-        if (!private or value.WickCompose == null) return error.InvalidServiceVIP;
+        if (!private or value.WickCompose == null or bindings.contains(0)) return error.InvalidServiceVIP;
         if (bindings.len > 1 or (bindings.len == 1 and bindings.entries[0].guest != value.WickVIP)) return error.InvalidServiceVIP;
     }
     ctx.external = external;
@@ -396,6 +397,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
         .pids = limits.pids orelse 0,
         .cpus = primary_server.guest_cpus,
     } else null;
+    const routes = if (self.pool != null) ctx.bindings.relays(self.index, value.WickVIP != 0) else ctx.bindings;
     store.stageMounted(
         dir,
         value.Image,
@@ -412,7 +414,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .stored_command = &detached.command,
             .extra_hosts = host.ExtraHosts orelse &.{},
             .vip_port = value.WickVIP,
-            .bindings = ctx.bindings.slice(),
+            .bindings = routes.slice(),
             .probe = value.Healthcheck,
             .resolved = if (self.pool != null) &detached.probe else null,
             .env = value.Env orelse &.{},
@@ -457,6 +459,7 @@ fn commit(ctx: *Create, next: u8) !void {
     detached.command = "";
     self.online = ctx.online;
     self.bindings = ctx.bindings;
+    self.requested_bindings = ctx.bindings;
     self.vip_port = value.WickVIP;
     if (ctx.image_run)
         self.detached.created_s = std.Io.Clock.real.now(self.image_store.?.io).toSeconds();

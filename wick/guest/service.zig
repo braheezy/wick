@@ -79,6 +79,11 @@ const Live = struct {
     name: [63]u8 = undefined,
     name_len: usize = 0,
 
+    fn dnsName(live: *const Live) []const u8 {
+        const name = live.name[0..live.name_len];
+        return if (std.mem.eql(u8, name, @import("../network/bridge.zig").standalone)) "" else name;
+    }
+
     fn setup(live: *Live, pool: *Pool) !void {
         var message: [63]u8 = undefined;
         const count = linux.recvfrom(live.ready, &message, message.len, linux.MSG.TRUNC, null, null);
@@ -119,7 +124,9 @@ const Live = struct {
             _ = linux.sendto(live.ready, "+", 1, linux.MSG.NOSIGNAL, null, 0);
             return;
         }
-        if (count > live.name.len or live.name_len != 0 or !@import("../network/discovery.zig").valid(message[0..count])) return error.BadSetup;
+        if (count > live.name.len or live.name_len != 0) return error.BadSetup;
+        const isolated = std.mem.eql(u8, message[0..count], @import("../network/bridge.zig").standalone);
+        if (!isolated and !@import("../network/discovery.zig").valid(message[0..count])) return error.BadSetup;
         @memcpy(live.name[0..count], message[0..count]);
         pool.attach(live, live.name[0..count]) catch |err| {
             std.debug.print("bridge {s}\n", .{@errorName(err)});
@@ -802,6 +809,7 @@ const Pool = struct {
     mutation_len: usize = 0,
     writeback: bool = false,
     bridge: @import("../network/bridge.zig") = .{},
+    standalone_bridge: @import("../network/bridge.zig") = .{},
     relay: ?*Balancer = null,
     vip_configured: bool = false,
     uplink_configured: bool = false,
@@ -822,7 +830,10 @@ const Pool = struct {
 
     fn attach(self: *Pool, live: *Live, name: []const u8) !void {
         const service = &live.service;
-        try self.bridge.attach(service.pid, service.slot_index);
+        const isolated = std.mem.eql(u8, name, @import("../network/bridge.zig").standalone);
+        if (isolated and (!live.published or service.saved.vip_port != 0)) return error.InvalidPublication;
+        const bridge = if (isolated) &self.standalone_bridge else &self.bridge;
+        try bridge.attach(service.pid, service.slot_index, isolated);
         const port = service.saved.vip_port;
         const bindings = service.saved.bindings;
         if (live.published != (bindings.len != 0)) return error.InvalidPublication;
@@ -1127,7 +1138,7 @@ const Pool = struct {
                 const live = if (slot.*) |*live| live else continue;
                 if (live.polls[4].fd >= 0 or !live.service.saved.prepared) continue;
                 if (live.service.grace_ms >= 0 or live.polls[3].revents != 0) continue;
-                names[i] = live.name[0..live.name_len];
+                names[i] = live.dnsName();
             }
             const label = if (self.relay) |relay| relay.label() else "";
             self.bridge.respond(names[0..self.slots.len], label);

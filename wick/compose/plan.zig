@@ -52,7 +52,7 @@ const Budget = struct {
     aliases: Names = .{},
 
     fn reserve(self: *Budget, host: u16) !void {
-        for (self.hosts[0..self.host_count]) |used| if (host == used) return error.PublisherInUse;
+        for (self.hosts[0..self.host_count]) |used| if (host != 0 and host == used) return error.PublisherInUse;
         if (self.host_count == publish.per_pool) return error.TooManyPorts;
         self.hosts[self.host_count] = host;
         self.host_count += 1;
@@ -138,7 +138,7 @@ pub fn validate(arena: Allocator, snapshot: wire.Snapshot) !void {
     for (snapshot.containers) |container| {
         if (container.bindings.len > publish.per_service) return error.InvalidSnapshot;
         for (container.bindings) |b| {
-            if (b.host == 0 or b.guest == 0) return error.InvalidSnapshot;
+            if ((b.host == 0 and container.state == .running) or b.guest == 0) return error.InvalidSnapshot;
         }
         if (container.id.len != 64) return error.InvalidId;
         for (container.id) |byte| if (!std.ascii.isHex(byte)) return error.InvalidId;

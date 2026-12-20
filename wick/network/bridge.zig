@@ -12,23 +12,34 @@ fd: i32 = -1,
 rotation: dns.Rotation = .{},
 index: i32 = 0,
 
+// Default published services use a separate /22 with no Compose DNS.
+// The setup marker cannot be a valid service label.
+pub const standalone = "*";
+
+pub fn address(index: usize, default_network: bool) [4]u8 {
+    var ip = dns.addresses[index];
+    if (default_network) ip[1] = 75;
+    return ip;
+}
+
 pub fn join(fd: i32, name: []const u8, slot_index: u16) !void {
-    if (!dns.valid(name)) return error.InvalidName;
+    const isolated = std.mem.eql(u8, name, standalone);
+    if (!isolated and !dns.valid(name)) return error.InvalidName;
     if (linux.sendto(fd, name.ptr, name.len, linux.MSG.NOSIGNAL, null, 0) != name.len) return error.SetupFailed;
     var reply: [1]u8 = undefined;
     if (linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.NoLink;
     try net.configure(.LOC);
-    try net.configureSubnet("svc0", dns.addresses[slot_index], dns.mask);
+    try net.configureSubnet("svc0", address(slot_index, isolated), dns.mask);
 }
 
-fn init(self: *Bridge) !void {
+fn init(self: *Bridge, isolated: bool) !void {
     const raw = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (raw > std.math.maxInt(i32)) return error.Socket;
     const fd: i32 = @intCast(raw);
     errdefer _ = linux.close(fd);
-    const name = "wick0";
-    if (linux.ioctl(fd, linux.SIOCBRADDBR, @intFromPtr(name)) != 0) return error.CreateBridge;
-    errdefer _ = linux.ioctl(fd, linux.SIOCBRDELBR, @intFromPtr(name));
+    const name: [:0]const u8 = if (isolated) "wick1" else "wick0";
+    if (linux.ioctl(fd, linux.SIOCBRADDBR, @intFromPtr(name.ptr)) != 0) return error.CreateBridge;
+    errdefer _ = linux.ioctl(fd, linux.SIOCBRDELBR, @intFromPtr(name.ptr));
     var req = net.interface(name);
     // A bridge otherwise inherits a port MAC. Replacing that port
     // invalidates the surviving service's cached DNS neighbor.
@@ -36,7 +47,14 @@ fn init(self: *Bridge) !void {
     @memcpy(req.ifru.hwaddr.data[0..6], &[_]u8{ 2, 0, 0, 0, 1, 1 });
     if (linux.ioctl(fd, linux.SIOCSIFHWADDR, @intFromPtr(&req)) != 0) return error.BridgeAddress;
     if (linux.ioctl(fd, linux.SIOCGIFINDEX, @intFromPtr(&req)) != 0) return error.BridgeIndex;
-    try net.configureSubnet(name, dns.gateway, dns.mask);
+    var gateway = dns.gateway;
+    if (isolated) gateway[1] = 75;
+    try net.configureSubnet(name, gateway, dns.mask);
+    if (isolated) {
+        self.* = .{ .index = req.ifru.ivalue };
+        _ = linux.close(fd);
+        return;
+    }
     // A bridge must be down before SIOCBRDELBR can roll back a failed bind.
     errdefer {
         var down = net.interface(name);
@@ -100,8 +118,8 @@ comptime {
     std.debug.assert(@offsetOf(Request, "info") == 44 and @sizeOf(Request) == 112);
 }
 
-pub fn attach(self: *Bridge, pid: i32, slot_index: u16) !void {
-    if (self.fd < 0) try self.init();
+pub fn attach(self: *Bridge, pid: i32, slot_index: u16, isolated: bool) !void {
+    if (self.index == 0) try self.init(isolated);
     // Preserve neighbors' ARP entries across slot reuse.
     const peer = Peer{ .pid = pid, .mac = .{ 2, 0, 0, dns.addresses[slot_index][2], 1, dns.addresses[slot_index][3], 0, 0 } };
     const request = Request{ .index = self.index, .info = .{ .data = .{ .peer = peer } } };
