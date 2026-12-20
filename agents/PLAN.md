@@ -1,5 +1,15 @@
 # Wisp and Wick product roadmap
 
+## Local runtime
+
+Build the pinned kernels once with `zig build kernel-stream kernel-builder`
+using a working ARM64 Docker builder, or extract the matching release kernel
+bundle and pass `-Dkernel-dir=/absolute/path`. Run
+`zig build wick-runtime -Dmanaged -Doptimize=ReleaseSafe` and
+`zig-out/bin/wick engine doctor`. The CLI finds helpers in `zig-out/libexec`
+and both verified images in `zig-out/share/wick`. Use `wick-components`
+only for compilation checks without kernels.
+
 ## Project compatibility priorities
 
 Use the project command inventory in COMPAT.md as acceptance cases. Keep
@@ -14,13 +24,13 @@ alone does not establish engine support.
 2. Extend Docker lifecycle tests for ephemeral loopback ports,
    exec user overrides, time-filtered logs, templates, shared networks,
    and age-filtered prune. Use disposable resources.
-   Run `python3 wick/harness/copy_test.py zig-out/wick-local/bin/wick`
+   Run `python3 wick/harness/copy_test.py zig-out/bin/wick`
    with a signed runtime to verify Docker cp for regular files and nested
    directories, stopped roots, restart persistence and rejected uploads.
    The pool handles one archive at a time with a 16 MiB budget including
    framing. Remaining gaps include links, ownership preservation (-a),
    larger transfers and containers before first start.
-   Run `python3 wick/harness/list_filters_test.py zig-out/wick-local/bin/wick`
+   Run `python3 wick/harness/list_filters_test.py zig-out/bin/wick`
    for Docker ps filters across running and exited slots. Name and ID patterns
    handle substrings, anchors and `.*`. Full regex syntax, image ancestry
    beyond the recorded image and exposed ports without published bindings

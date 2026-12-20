@@ -44,8 +44,7 @@ jobs:
       - name: Build release binaries
         run: |
           brew install dtc libslirp docker docker-buildx
-          zig build install wick-runtime wick-builder -Doptimize=ReleaseSafe \
-            -Dwick=true -Dtree=true -Dfs-root=/ -Dwick-parity=true -Dwick-volumes=true -Dwick-nat=true
+          zig build install wick-components -Dmanaged -Doptimize=ReleaseSafe
           zig-out/bin/wick engine status
           zig-out/bin/wisp-diagnostic
           python3 wick/harness/offline_cli_test.py zig-out/bin/wick

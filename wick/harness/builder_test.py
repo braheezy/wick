@@ -120,7 +120,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("socket", help="disposable Wick Engine socket path")
     parser.add_argument("disk", help="disposable builder disk path")
-    parser.add_argument("--launcher", default="zig-out/bin/wick-builder")
+    parser.add_argument("--launcher", default="zig-out/libexec/wick-builder")
     parser.add_argument("--kernel", default="zig-out/kernel-builder/Image")
     parser.add_argument("--registry", action="store_true", help="also test Alpine and a long RUN")
     parser.add_argument("--prune", action="store_true", help="remove all unused cache on this disk")

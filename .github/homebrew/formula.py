@@ -47,9 +47,8 @@ def render(source, tag, revision, asset=None, digest=None):
     # The tagged source owns the matching runtime layout and kernel pins.
     here = Path(__file__).resolve().parent
     runtime = (here / "runtime.rb").read_text()
-    for name in ("stream", "builder"):
-        pin = here.parents[1] / "guest/kernel" / (name + ".sha256")
-        runtime = runtime.replace(f"@{name.upper()}@", pin.read_text().split()[0])
+    pin = here.parents[1] / "guest/kernel/bundle.sha256"
+    runtime = runtime.replace("@KERNELS@", pin.read_text().split()[0])
     runtime = runtime.replace("@ASSETS@", f"{url}/releases/download/{tag}")
     return before + replacement + "\n" + head + "\n" + runtime
 

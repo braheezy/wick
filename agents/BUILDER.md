@@ -40,7 +40,7 @@ The optional last argument sets idle seconds (2 through 86400, default 120).
 
 ```sh
 state="$HOME/.wick/builder"
-zig-out/bin/wick-builder zig-out/kernel-builder/Image "$state/cache.ext4" "$state/buildkit.sock"
+zig-out/libexec/wick-builder zig-out/kernel-builder/Image "$state/cache.ext4" "$state/buildkit.sock"
 ```
 
 In the project shell, set DOCKER_HOST to the Wick pool's printed Unix URL.

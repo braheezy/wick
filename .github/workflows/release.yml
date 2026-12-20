@@ -87,7 +87,7 @@ jobs:
         run: |
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags+=(--prerelease); fi
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$GITHUB_REF_NAME" dist/wick-*.bottle.tar.gz dist/wick-kernels-arm64.tar dist/wick-linux-source.tar \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "Wick $GITHUB_REF_NAME" "${flags[@]}"
 

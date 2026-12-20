@@ -27,8 +27,8 @@ end
         build = render(first, "v0.2.0", self.revision)
         self.assertNotIn("bottle do", build)
         self.assertNotIn("0.1.0", build)
-        self.assertIn("releases/download/v0.2.0/wick-linux-builder", build)
-        self.assertNotIn("@STREAM@", build)
+        self.assertIn("releases/download/v0.2.0/wick-kernels-arm64.tar", build)
+        self.assertNotIn("@KERNELS@", build)
         with self.assertRaises(ValueError):
             render(first, "v0.0.1", self.revision)
 

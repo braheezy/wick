@@ -154,7 +154,8 @@ pub fn build(b: *std.Build) void {
     }
 
     addKernel(b);
-    const nat = b.option(bool, "wick-nat", "Enable Wick IPv4 through libslirp") orelse false;
+    const managed_profile = b.option(bool, "managed", "Enable the complete Wick runtime profile") orelse false;
+    const nat = b.option(bool, "wick-nat", "Enable Wick IPv4 through libslirp") orelse managed_profile;
     const generated_bindings = hostBindings(b, .hvf);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
     const wick_bindings = if (nat)
@@ -283,7 +284,7 @@ pub fn build(b: *std.Build) void {
     smoke.dependOn(&signedRun(b, signProbe(b, probe)).step);
 
     const replay = b.option(bool, "wick-replay", "Replay Wick lifecycle") orelse false;
-    const wick = b.option(bool, "wick", "Run the Wick Docker CLI fixture") orelse false;
+    const wick = b.option(bool, "wick", "Run the Wick Docker CLI fixture") orelse managed_profile;
     const options = b.addOptions();
     if (wick and replay) linux_smoke.dependOn(&b.addFail("Choose wick or wick-replay").step);
     const idle = b.option(bool, "idle-sample", "Measure 250 ms of guest idle after readiness") orelse false;
@@ -300,12 +301,13 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "balloon", balloon);
     options.addOption(bool, "network", network);
     options.addOption(bool, "nat", nat);
-    const volumes = b.option(bool, "wick-volumes", "Attach a persistent Wick ext4 disk") orelse false;
+    const volumes = b.option(bool, "wick-volumes", "Attach a persistent Wick ext4 disk") orelse managed_profile;
     options.addOption(bool, "volumes", volumes);
     const block = volumes or (b.option(bool, "block", "Check Virtio block across two boots") orelse false) or seed != null;
     options.addOption(bool, "cache", seed != null);
     options.addOption(bool, "block", block);
-    const root = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory");
+    const root: ?[]const u8 = b.option([]const u8, "fs-root", "Absolute read-only VirtioFS smoke directory") orelse
+        if (managed_profile) @as(?[]const u8, "/") else null;
     const scale = b.option(bool, "scale", "Measure native host discovery at three sizes") orelse false;
     options.addOption(bool, "scale", scale);
     const discovery = b.option(bool, "discovery", "Measure independent host edits") orelse false;
@@ -315,7 +317,7 @@ pub fn build(b: *std.Build) void {
     options.addOption(bool, "incremental", incremental);
     const mount_fs = b.option(bool, "fs", "Mount the VirtioFS fixture") orelse false;
     const fs = incremental or mount_fs or root != null or seed != null;
-    const walk_tree = b.option(bool, "tree", "Run the developer tree workload") orelse false;
+    const walk_tree = b.option(bool, "tree", "Run the developer tree workload") orelse managed_profile;
     const tree = incremental or walk_tree;
     if (tree and root == null and !incremental) {
         linux_smoke.dependOn(&b.addFail("Pass -Dfs-root pointing to a tree-host fixture").step);
@@ -419,7 +421,7 @@ pub fn build(b: *std.Build) void {
     const agent = b.createModule(.{ .root_source_file = wickRoot(b, .agent) });
     const lifecycle = b.option(bool, "wick-lifecycle", "Trace guest image completion at shutdown") orelse false;
     const diagnostics = b.addOptions();
-    const parity = b.option(bool, "wick-parity", "Use two CPUs and 8 GiB for Wick benchmarks") orelse false;
+    const parity = b.option(bool, "wick-parity", "Use two CPUs and 8 GiB for Wick benchmarks") orelse managed_profile;
     const Fill = enum { sparse, host, guest, both };
     const fill = b.option(Fill, "wick-fill", "2 GiB first-touch control for the Wick cache probe");
     if (fill != null and (!parity or !volumes)) {
@@ -449,7 +451,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     addEmbedExample(b, wisp, target, optimize, archive, recovery);
-    addBuilder(b, wisp, target, optimize, archive);
+    const builder = addBuilder(b, wisp, target, optimize, archive);
     const pack = b.addRunArtifact(archive);
     pack.addArtifactArg(init);
     if (wick or replay or scale) {
@@ -545,11 +547,16 @@ pub fn build(b: *std.Build) void {
         }
     };
     const signed_linux = signProbe(b, linux_probe);
-    const installed = b.step("wick-runtime", "Install Wick and its signed engine");
-    installed.dependOn(install_client);
+    const helpers = b.step("wick-components", "Install Wick and signed helpers without Linux images");
+    helpers.dependOn(install_client);
+    helpers.dependOn(builder);
+    helpers.dependOn(&b.addInstallFile(b.path("wick/harness/builder_disk.py"), "libexec/builder_disk.py").step);
     if (managed and root != null) {
-        installed.dependOn(&b.addInstallFile(signed_linux, "libexec/wick-engine").step);
-    } else installed.dependOn(&b.addFail("Use -Dwick -Dwick-parity -Dwick-volumes -Dwick-nat -Dtree -Dfs-root=/").step);
+        helpers.dependOn(&b.addInstallFile(signed_linux, "libexec/wick-engine").step);
+    } else helpers.dependOn(&b.addFail("Use -Dmanaged for Wick runtime builds").step);
+    const installed = b.step("wick-runtime", "Install Wick, signed helpers and kernels (-Dmanaged)");
+    installed.dependOn(helpers);
+    installKernels(b, installed);
     const monitor = b.step("wick-monitor-test", "Exercise the ARM64 Datadog checks on a disposable pool");
     if (wick and parity and tree and root != null and !volumes and !nat) {
         const test_agent = b.addSystemCommand(&.{ "python3", "-B" });
@@ -1159,13 +1166,31 @@ fn addCompose(b: *std.Build, client: *std.Build.Step.Compile, yaml: *std.Build.D
     b.step("wick-compose-test", "Compare Wick config with Docker Compose").dependOn(&compare.step);
 }
 
+fn installKernels(b: *std.Build, step: *std.Build.Step) void {
+    const dir = b.option([]const u8, "kernel-dir", "Directory with Image and builder.Image");
+    const pins = .{ @embedFile("guest/kernel/stream.sha256"), @embedFile("guest/kernel/builder.sha256") };
+    inline for (.{ "Image", "builder.Image" }, .{ "kernel-stream", "kernel-builder" }, pins) |name, folder, pin| {
+        const source: std.Build.LazyPath = if (dir) |path|
+            .{ .cwd_relative = b.pathJoin(&.{ path, name }) }
+        else
+            b.path("zig-out/" ++ folder ++ "/Image");
+        const check = b.addSystemCommand(&.{ "/usr/bin/shasum", "-a", "256" });
+        check.addFileArg(source);
+        const verify = b.addSystemCommand(&.{ "/usr/bin/grep", "-q", "^" ++ pin[0..64] ++ " " });
+        verify.addFileArg(check.captureStdOut(.{ .basename = "kernel.sha256" }));
+        const install = b.addInstallFile(source, "share/wick/" ++ name);
+        install.step.dependOn(&verify.step);
+        step.dependOn(&install.step);
+    }
+}
+
 fn addBuilder(
     b: *std.Build,
     wisp: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     archive: *std.Build.Step.Compile,
-) void {
+) *std.Build.Step {
     const step = b.step("wick-builder", "Install the standalone Wick BuildKit VM");
     const guest = b.addExecutable(.{
         .name = "builder-init",
@@ -1191,7 +1216,7 @@ fn addBuilder(
     const boot = @import("src/boot_layout.zig");
     if (cpus == 0 or cpus > boot.max_cpus or ram < 512 or ram > boot.max_mib or ram % 2 != 0) {
         step.dependOn(&b.addFail("builder needs 1–4 CPUs and even RAM in 512–8192 MiB").step);
-        return;
+        return step;
     }
     const options = b.addOptions();
     options.addOption(u8, "cpus", cpus);
@@ -1210,7 +1235,8 @@ fn addBuilder(
     host.root_module.addAnonymousImport("initramfs", .{
         .root_source_file = pack.captureStdOut(.{ .basename = "builder.cpio" }),
     });
-    step.dependOn(&b.addInstallFile(signProbe(b, host), "bin/wick-builder").step);
+    step.dependOn(&b.addInstallFile(signProbe(b, host), "libexec/wick-builder").step);
+    return step;
 }
 
 // Zig module roots stay above the subsystems they import. Use the same

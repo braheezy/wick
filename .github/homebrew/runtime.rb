@@ -15,24 +15,16 @@
     sha256 "b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a"
   end
 
-  resource "stream" do
-    url "@ASSETS@/wick-linux-stream", using: :nounzip
-    sha256 "@STREAM@"
-  end
-
-  resource "builder" do
-    url "@ASSETS@/wick-linux-builder", using: :nounzip
-    sha256 "@BUILDER@"
+  resource "kernels" do
+    url "@ASSETS@/wick-kernels-arm64.tar"
+    sha256 "@KERNELS@"
   end
 
   def install
     resource("zig").stage buildpath/"toolchain"
-    system buildpath/"toolchain/zig", "build", "wick-runtime", "wick-builder",
-           "--prefix", prefix, "-Doptimize=ReleaseSafe", "-Dwick=true", "-Dtree=true",
-           "-Dfs-root=/", "-Dwick-parity=true", "-Dwick-volumes=true", "-Dwick-nat=true"
-    resource("stream").stage { pkgshare.install "wick-linux-stream" => "Image" }
-    resource("builder").stage { pkgshare.install "wick-linux-builder" => "builder.Image" }
-    libexec.install bin/"wick-builder", "wick/harness/builder_disk.py"
+    resource("kernels").stage buildpath/"kernels"
+    system buildpath/"toolchain/zig", "build", "wick-runtime", "--prefix", prefix,
+           "-Doptimize=ReleaseSafe", "-Dmanaged=true", "-Dkernel-dir=#{buildpath}/kernels"
   end
 
   test do

@@ -1092,7 +1092,7 @@ zig build wick-builder -Doptimize=ReleaseSafe
 zig build wick-compose-stack -Dwick=true -Dtree=true -Dwick-volumes=true \
   -Dwick-nat=true -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
   --application zig-out/kernel-stream/Image "$work/empty.ext4" \
-  zig-out/bin/wick-builder zig-out/kernel-builder/Image
+  zig-out/libexec/wick-builder zig-out/kernel-builder/Image
 ```
 
 The [harness](../wick/compose/application_test.py) creates a 2 GiB sparse
