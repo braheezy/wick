@@ -62,8 +62,10 @@ fn validateExternal(map: Map, name: Str) !External {
 
 // Engine v1.52 ContainerList, NetworkList and VolumeList. Docker Compose
 // 5.8.1 sends label predicates as a set. Docker CLI also uses arrays.
+const List = @import("list_filters.zig");
 pub const Query = struct {
     all: bool = false,
+    extra: List = .{},
     statuses: std.EnumSet(Status) = .empty,
 
     predicates: [32]Str = undefined,
@@ -81,6 +83,7 @@ pub const Query = struct {
     pub fn parseFor(arena: std.mem.Allocator, path: Str, containers: bool) !Query {
         var result = Query{};
         const at = std.mem.indexOfScalar(u8, path, '?') orelse return result;
+        var seen = false;
         var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');
         while (fields.next()) |field| {
             if (!result.all and std.mem.eql(u8, field, "all=1")) {
@@ -88,44 +91,45 @@ pub const Query = struct {
                 continue;
             }
             const raw = std.mem.cutPrefix(u8, field, "filters=") orelse return error.UnsupportedListFilter;
-            if (result.count != 0 or result.statuses.count() != 0 or raw.len > bytes_max) return error.UnsupportedListFilter;
+            if (seen or raw.len > bytes_max) return error.UnsupportedListFilter;
             const buffer = try arena.dupe(u8, raw);
             std.mem.replaceScalar(u8, buffer, '+', ' ');
             const data = std.Uri.percentDecodeInPlace(buffer);
-            const Filters = struct { label: std.json.Value = .null, status: std.json.Value = .null };
-            const filters = try std.json.parseFromSliceLeaky(Filters, arena, data, .{});
-            if (filters.label != .null) try result.collect(filters.label, false);
-            if (filters.status != .null) {
-                if (!containers) return error.UnknownField;
-                try result.collect(filters.status, true);
+            seen = true;
+            const filters = try std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{});
+            if (filters != .object or filters.object.count() == 0) return error.UnsupportedListFilter;
+            for (filters.object.keys(), filters.object.values()) |key, values| {
+                const kind = std.meta.stringToEnum(List.Kind, key) orelse return error.UnknownField;
+                if (!containers and kind != .label) return error.UnknownField;
+                try result.collect(values, kind);
             }
-            if (result.count == 0 and result.statuses.count() == 0) return error.UnsupportedListFilter;
         }
         return result;
     }
 
-    fn collect(self: *Query, values: std.json.Value, status: bool) !void {
+    fn collect(self: *Query, values: std.json.Value, kind: List.Kind) !void {
         switch (values) {
             .object => |set| {
                 if (set.count() == 0) return error.UnsupportedListFilter;
                 for (set.keys(), set.values()) |key, value| {
                     if (value != .bool or !value.bool) return error.UnsupportedListFilter;
-                    try self.addFilter(key, status);
+                    try self.addFilter(key, kind);
                 }
             },
             .array => |items| {
                 if (items.items.len == 0) return error.UnsupportedListFilter;
                 for (items.items) |item| {
                     if (item != .string) return error.UnsupportedListFilter;
-                    try self.addFilter(item.string, status);
+                    try self.addFilter(item.string, kind);
                 }
             },
             else => return error.UnsupportedListFilter,
         }
     }
 
-    fn addFilter(self: *Query, key: Str, status: bool) !void {
-        if (!status) return self.add(key);
+    fn addFilter(self: *Query, key: Str, kind: List.Kind) !void {
+        if (kind == .label) return self.add(key);
+        if (kind != .status) return self.extra.add(kind, key);
         self.statuses.insert(std.meta.stringToEnum(Status, key) orelse return error.UnsupportedListFilter);
     }
 
@@ -317,4 +321,25 @@ test "container label filters require every predicate and preserve exact values"
     var full = Query{};
     for (0..full.predicates.len) |_| try full.add("x");
     try t.expectError(error.UnsupportedListFilter, full.add("x"));
+}
+
+test "container filters accept arrays and sets without broadening other list routes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const path = "?filters={\"name\":[\"app\",\"job\"],\"id\":{\"abc\":true},\"status\":[\"exited\"]}";
+    const query = try Query.parseFor(a, path, true);
+    try t.expect(query.includes("exited", false));
+    try t.expect(!query.includes("running", true));
+    try t.expectEqual(3, query.extra.len);
+    try t.expectEqual(2, query.extra.required.count());
+    try t.expectError(error.UnknownField, Query.parse(a, path));
+    for ([_]Str{
+        "?filters={\"id\":[\"\"]}",
+        "?filters={\"name\":{\"app\":false}}",
+        "?filters={\"health\":[\"broken\"]}",
+        "?filters={\"since\":[\"a\",\"b\"]}",
+        "?filters={\"volume\":[\"data\"]}&filters={\"name\":[\"app\"]}",
+    }) |invalid| try t.expectError(error.UnsupportedListFilter, Query.parseFor(a, invalid, true));
 }

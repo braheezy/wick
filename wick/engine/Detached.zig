@@ -58,6 +58,7 @@ explicit_private_pid: bool = false,
 pid_peer: ?PidPeer = null,
 project: bool = false,
 created_s: i64 = 0,
+created_ns: i96 = 0,
 started_ns: u64 = 0,
 private: bool = false,
 name: [64]u8 = undefined,
@@ -237,7 +238,12 @@ fn listState(self: *const Detached, server: *const Server) []const u8 {
 pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
-    const query = try @import("../container/labels.zig").Query.parseFor(arena.allocator(), path, true);
+    var query = @import("../container/labels.zig").Query.parseFor(arena.allocator(), path, true) catch
+        return Server.respond(fd, "400 Bad Request", "{\"message\":\"invalid container list filter\"}");
+    const single = [_]*const Server{server};
+    const slots: []const *const Server = if (server.pool) |pool| pool.all() else &single;
+    query.extra.resolve(slots) catch
+        return Server.respond(fd, "400 Bad Request", "{\"message\":\"unknown or ambiguous filter container\"}");
     const count = if (server.pool) |pool| pool.all().len else 1;
     // An extra ContainerList port object fits in 80 bytes. VIP replicas
     // still carry at most one entry each in the original 1 KiB budget.
@@ -249,17 +255,15 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     defer std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');
-    if (server.state != .empty and query.includes(self.listState(server), server.state == .running) and
-        try query.matches(self.labels, self.identity))
-        try self.writeEntry(server, &result);
-    if (server.pool) |pool| for (pool.extra) |*peer| {
-        if (peer.state != .empty and query.includes(peer.detached.listState(peer), peer.state == .running) and
-            try query.matches(peer.detached.labels, peer.detached.identity))
-        {
-            if (result.buffered().len > 1) try result.writeByte(',');
-            try peer.detached.writeEntry(peer, &result);
-        }
-    };
+    for (slots) |slot| {
+        if (slot.state == .empty) continue;
+        const d = &slot.detached;
+        if (!query.includes(d.listState(slot), slot.state == .running)) continue;
+        if (!query.extra.matches(slot)) continue;
+        if (!try query.matches(d.labels, d.identity)) continue;
+        if (result.buffered().len > 1) try result.writeByte(',');
+        try d.writeEntry(slot, &result);
+    }
     try result.writeByte(']');
     try Server.respond(fd, "200 OK", result.buffered());
 }
@@ -315,7 +319,7 @@ fn runningStatus(self: *const Detached) []const u8 {
 
 const network_max = @import("../compose/wire.zig").network_max;
 
-fn networks(self: *const Detached, server: *const Server, buffer: *[network_max]u8) Networks {
+pub fn networks(self: *const Detached, server: *const Server, buffer: *[network_max]u8) Networks {
     if (!self.private) return .{};
     const bridge = &server.pool.?.bridge;
     const active = server.state == .running;

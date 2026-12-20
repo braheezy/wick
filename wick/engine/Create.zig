@@ -461,8 +461,11 @@ fn commit(ctx: *Create, next: u8) !void {
     self.bindings = ctx.bindings;
     self.requested_bindings = ctx.bindings;
     self.vip_port = value.WickVIP;
-    if (ctx.image_run)
-        self.detached.created_s = std.Io.Clock.real.now(self.image_store.?.io).toSeconds();
+    if (ctx.image_run) {
+        const now = std.Io.Clock.real.now(self.image_store.?.io);
+        self.detached.created_s = now.toSeconds();
+        self.detached.created_ns = now.nanoseconds;
+    }
     self.exit_code = 0;
     self.fixture = ctx.fixture;
     self.plan = ctx.plan;

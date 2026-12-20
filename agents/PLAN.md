@@ -20,6 +20,11 @@ alone does not establish engine support.
    The pool handles one archive at a time with a 16 MiB budget including
    framing. Remaining gaps include links, ownership preservation (-a),
    larger transfers and containers before first start.
+   Run `python3 wick/harness/list_filters_test.py zig-out/wick-local/bin/wick`
+   for Docker ps filters across running and exited slots. Name and ID patterns
+   handle substrings, anchors and `.*`. Full regex syntax, image ancestry
+   beyond the recorded image and exposed ports without published bindings
+   remain open.
    Context and login use Docker's configuration. Context selection does
    not change Wick's managed engine routing.
 3. Run the offline Bake fixture before live build tests. Buildx currently evaluates HCL.
