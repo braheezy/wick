@@ -630,20 +630,8 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         if (post and std.mem.startsWith(u8, path, "/images/")) self.catalog.clear();
         if (std.mem.eql(u8, path, "/system/df") and std.mem.eql(u8, request.method, "GET"))
             return @import("images/disk_usage.zig").handle(self, store, fd, request.path);
-        // Engine v1.52 SystemInfo. Buildx v0.39.1 util/dockerutil/features.go
-        // selects the Docker exporter when DriverStatus has no OCI snapshotter.
-        if (std.mem.eql(u8, path, "/info") and std.mem.eql(u8, request.method, "GET")) {
-            var bytes: [256]u8 = undefined;
-            var out = std.Io.Writer.fixed(&bytes);
-            try std.json.Stringify.value(.{
-                .Driver = "wick",
-                .DriverStatus = &[_][2][]const u8{},
-                .OSType = "linux",
-                .Architecture = "aarch64",
-                .NCPU = self.guest_cpus,
-            }, .{}, &out);
-            return respond(fd, "200 OK", out.buffered());
-        }
+        if (std.mem.eql(u8, path, "/info") and std.mem.eql(u8, request.method, "GET"))
+            return @import("engine/system.zig").info(self, store, fd);
         const Prune = @import("images/Prune.zig");
         if (Prune.matches(request)) {
             if (self.catalog.suspended) return respond(fd, "409 Conflict", "{}");
@@ -785,7 +773,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
         self.stopping = true;
         return respond(fd, "202 Accepted", "");
     }
-    if (std.mem.eql(u8, path, "/version") and std.mem.eql(u8, request.method, "GET")) return respond(fd, "200 OK", @import("monitor/api.zig").engine_version);
+    if (std.mem.eql(u8, path, "/version") and std.mem.eql(u8, request.method, "GET")) return @import("engine/system.zig").version(fd);
     if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
     if (self.volumes and (std.mem.eql(u8, path, "/volumes") or
         std.mem.startsWith(u8, path, "/volumes/")))

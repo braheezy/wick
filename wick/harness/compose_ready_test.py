@@ -40,7 +40,7 @@ services:
         run("rm", "-f", "probe")
         run("create", "--name", "unused", "alpine", "true")
         run("rm", "unused")
-        assert run("version","--format","{{.Server.Version}}").strip()=="wick"
+        assert run("version","--format","{{.Server.Version}}").strip() == run("compose", "version", "--short").strip()
         run("info")
         run("image","inspect","alpine")
         run("volume","create","data")

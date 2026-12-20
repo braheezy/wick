@@ -240,6 +240,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "c", .module = bindings }},
     }) });
+    server_tests.root_module.addOptions("release", release);
     server_tests.root_module.addImport("xev", xev);
     server_tests.root_module.addImport("zlib", zlib);
     check.dependOn(&b.addRunArtifact(server_tests).step);
@@ -527,6 +528,7 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addImport("wick", b.createModule(.{
         .root_source_file = wickRoot(b, .server),
         .imports = &.{
+            .{ .name = "release", .module = release.createModule() },
             .{ .name = "c", .module = wick_bindings },
             .{ .name = "zlib", .module = zlib },
             .{ .name = "xev", .module = xev },

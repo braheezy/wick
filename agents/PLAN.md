@@ -16,9 +16,10 @@ Use the project command inventory in COMPAT.md as acceptance cases. Keep
 project names and registry credentials out of public fixtures. A CLI route
 alone does not establish engine support.
 
-- Fix Docker Engine GET /info reporting for the managed VM. Include the
-  server version and configured guest memory in bytes. Verify docker info
-  against both default and custom VM sizes through context and explicit socket.
+- Verify Docker Engine /info and /version with
+  `python3 wick/harness/engine_info_test.py zig-out/bin/wick`. Check the
+  running VM through Docker context, explicit socket and Wick, including
+  pending configuration changes, paused containers and shared image tags.
 
 1. Exercise the development stack with multiple files, YAML merges, nested
    defaults, profiles, env files, secrets, health and completion dependencies.
