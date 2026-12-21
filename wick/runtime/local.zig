@@ -107,7 +107,7 @@ const State = struct {
             try privateDir(store);
             const disk = try s.path("volumes.ext4");
             if (c.access(disk.ptr, c.F_OK) != 0) {
-                try @import("disk.zig").create(s.a, s.io, disk);
+                try @import("disk.zig").create(s.io, .cwd(), disk, .{});
             }
             try s.clearSocket("docker.sock");
             const volume = try fmt(s.a, "volumes={s}", .{disk});

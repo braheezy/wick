@@ -65,8 +65,8 @@ their own acceptance tests.
 
 ## One-time setup
 
-Use the repository Zig toolchain, Homebrew libslirp (tested with 4.9.8),
-e2fsprogs and buildctl v0.26.2. Building the pinned
+Use the repository Zig toolchain, Homebrew libslirp (tested with 4.9.8)
+and buildctl v0.26.2. Building the pinned
 Linux 6.12.121 kernel from source uses an existing ARM64 BuildKit
 worker. Skip that step if the verified builder Image is already available.
 The running builder needs no external Docker daemon.
@@ -82,7 +82,8 @@ The [provisioner](../wick/builder/provision.zig) creates a private directory,
 checks the ARM64 release SHA-256 and installs buildkitd and buildkit-runc
 on the disk and the AMD64 helper beside it. It seeds the CA bundle from /etc/ssl/cert.pem. Use
 `--archive /absolute/path/to/buildkit-v0.26.2.linux-arm64.tar.gz` for
-offline provisioning and `--mkfs` for an alternate mke2fs path. The sparse
+offline provisioning. Wick's [Zig formatter](../wick/runtime/ext4.zig)
+writes the binaries, directories and configuration into the image. The sparse
 ext4 disk defaults to 16 GiB. Choose `--gib 1` through `--gib 128` at
 creation. Existing disks are never overwritten. An upgrade requires a new
 disk. Keep this file private and outside any build context.

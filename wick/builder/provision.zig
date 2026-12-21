@@ -2,6 +2,7 @@
 // Only verified bytes can reach the gzip and tar decoders.
 const std = @import("std");
 const https = @import("../transport/https.zig");
+const disk_image = @import("../runtime/disk.zig");
 const Io = std.Io;
 const Str = []const u8;
 const eql = std.mem.eql;
@@ -15,7 +16,6 @@ const tools = [_]Str{ emulator, "bin/buildkitd", "bin/buildkit-runc" };
 const Options = struct {
     disk: Str,
     archive: ?Str = null,
-    mkfs: Str = @import("../runtime/disk.zig").mkfs,
     gib: u8 = 16,
     emulator_only: bool = false,
 
@@ -34,8 +34,6 @@ const Options = struct {
             const value = args[index];
             if (eql(u8, flag, "--archive")) {
                 options.archive = value;
-            } else if (eql(u8, flag, "--mkfs")) {
-                options.mkfs = value;
             } else if (eql(u8, flag, "--gib")) {
                 options.gib = try std.fmt.parseInt(u8, value, 10);
                 if (options.gib == 0 or options.gib > 128) return error.InvalidDiskSize;
@@ -148,46 +146,34 @@ fn extract(io: Io, root: Io.Dir, input: *Io.Reader, selected: []const Str) !void
 }
 
 fn formatDisk(io: Io, work: Io.Dir, root: Io.Dir, options: Options) !void {
-    for ([_]Str{ "etc/ssl/certs", "sys", "proc", "dev", "var/lib", "run", "tmp", "root" }) |dir| {
-        try root.createDirPath(io, dir);
-    }
-    const certificates = "etc/ssl/certs/ca-certificates.crt";
-    try Io.Dir.cwd().copyFile("/etc/ssl/cert.pem", root, certificates, io, .{});
-    try root.writeFile(io, .{ .sub_path = "etc/resolv.conf", .data = "nameserver 10.73.0.3\n" });
-    try root.writeFile(io, .{ .sub_path = "etc/hosts", .data = "127.0.0.1 localhost\n" });
-    const disk = try work.createFile(io, "disk", .{
-        .exclusive = true,
-        .permissions = .fromMode(0o600),
-    });
-    disk.close(io);
-    var size: [4]u8 = undefined;
-    const gib = try std.fmt.bufPrint(&size, "{d}G", .{options.gib});
-    const allocator = std.heap.page_allocator;
-    // Resolve explicit relative paths before switching to the staging directory.
-    var executable: [std.fs.max_path_bytes]u8 = undefined;
-    const mkfs = if (!std.fs.path.isAbsolute(options.mkfs) and
-        std.mem.indexOfScalar(u8, options.mkfs, '/') != null)
-        executable[0..try Io.Dir.cwd().realPathFile(io, options.mkfs, &executable)]
-    else
-        options.mkfs;
-    const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(180), .clock = .awake } };
-    const result = try std.process.run(allocator, io, .{
-        .argv = &.{
-            mkfs, "-q",   "-t", "ext4", "-b", "4096", "-m", "0",
-            "-d", "root", "-F", "disk", gib,
+    const daemon = try root.openFile(io, tools[1], .{ .follow_symlinks = false });
+    defer daemon.close(io);
+    const runtime = try root.openFile(io, tools[2], .{ .follow_symlinks = false });
+    defer runtime.close(io);
+    const certificates = try Io.Dir.openFileAbsolute(io, "/etc/ssl/cert.pem", .{});
+    defer certificates.close(io);
+    try disk_image.create(io, work, "disk", .{
+        .size_mib = @as(u32, options.gib) * 1024,
+        .entries = &.{
+            .{ .path = "bin" },
+            .{ .path = tools[1], .source = .{ .executable = daemon } },
+            .{ .path = tools[2], .source = .{ .executable = runtime } },
+            .{ .path = "etc" },
+            .{ .path = "etc/ssl" },
+            .{ .path = "etc/ssl/certs" },
+            .{ .path = "etc/ssl/certs/ca-certificates.crt", .source = .{ .file = certificates } },
+            .{ .path = "etc/resolv.conf", .source = .{ .text = "nameserver 10.73.0.3\n" } },
+            .{ .path = "etc/hosts", .source = .{ .text = "127.0.0.1 localhost\n" } },
+            .{ .path = "sys" },
+            .{ .path = "proc" },
+            .{ .path = "dev" },
+            .{ .path = "var" },
+            .{ .path = "var/lib" },
+            .{ .path = "run" },
+            .{ .path = "tmp" },
+            .{ .path = "root" },
         },
-        .cwd = .{ .dir = work },
-        .timeout = timeout.toDeadline(io),
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(64 * 1024),
     });
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
-    if (result.stderr.len > 0) try Io.File.stderr().writeStreamingAll(io, result.stderr);
-    if (!result.term.success()) return error.FormatBuilderDisk;
-    const stat = try work.statFile(io, "disk", .{ .follow_symlinks = false });
-    if (stat.kind != .file or stat.size != @as(u64, options.gib) << 30)
-        return error.InvalidDisk;
 }
 
 test "reject invalid disk sizes and paths before touching the filesystem" {

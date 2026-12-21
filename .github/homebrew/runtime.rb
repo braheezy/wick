@@ -2,7 +2,6 @@
   depends_on arch: :arm64
   depends_on macos: :tahoe
   depends_on "dtc" => :build
-  depends_on "e2fsprogs"
   depends_on "libslirp"
   depends_on "python"
 

@@ -357,12 +357,12 @@ Wisp reads an explicit 16 MiB empty ext4 seed directly into a new, unlinked disk
 
 **Workload.** The fixture parses the generated u32 constant in `pkg0/mod0.zig` and builds a 256 KiB multiplication table. A BLAKE3 source key selects reuse and a separate digest checks the output. The fixture preallocates the staging file, writes and syncs it, renames it into place and syncs the directory. The full-disk trial reserves space until ENOSPC, requires another publication to fail and verifies the previous artifact. These are synthetic artifact timings, not compiler timings.
 
-**Reproduce** with an empty 16 MiB ext4 image, a guest kernel with ext4 and Virtio block support, and its VirtioFS module. For example, on a machine with e2fsprogs use a fresh temporary directory and a new filename.
+**Reproduce** with an empty 16 MiB ext4 image, a guest kernel with ext4 and Virtio block support, and its VirtioFS module. Use a fresh temporary directory and a new filename.
 
 ```sh
 seed_dir=$(mktemp -d) || exit 1
 SEED="$seed_dir/empty.ext4"
-mke2fs -t ext4 -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$SEED" 4096
+zig run wick/runtime/disk.zig -- "$SEED" 16
 zig build cache-bench -Doptimize=ReleaseSafe -Dwick-replay=true \
   -Dwick-cache="$SEED" -Dtree=true -Dtree-watch=true -Dtree-attrs=true \
   -Dtree-plus=true -Dtree-entries=true -Dfs-module="$MODULE" -- "$IMAGE"

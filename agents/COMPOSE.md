@@ -1119,9 +1119,8 @@ guest kernel and an [empty ext4 seed](VOLUMES.md). Install Docker CLI and
 Buildx with `docker-buildx` on PATH or in a system plugin directory.
 The harness isolates HOME and DOCKER_CONFIG, including builder registration.
 It downloads the pinned ARM64 BuildKit release and Alpine into disposable
-storage. To reuse a downloaded release or select another e2fsprogs install,
-append `--archive /absolute/path/to/release.tar.gz` or
-`--mkfs /absolute/path/to/mke2fs`.
+storage. To reuse a downloaded release, append
+`--archive /absolute/path/to/release.tar.gz`.
 
 ```sh
 zig build wick-builder -Doptimize=ReleaseSafe
@@ -1333,7 +1332,7 @@ stores persist when the same paths are reused.
 
 Use a disposable ext4 seed prepared as in [VOLUMES.md](VOLUMES.md).
 The test copies the seed, authorizes a fresh source directory and creates
-its own store. It requires Docker CLI, e2fsprogs for the seed, libslirp,
+its own store. It requires Docker CLI, libslirp,
 a network connection for Alpine and the pinned ARM64 guest kernel.
 
 ```sh

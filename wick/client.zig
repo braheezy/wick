@@ -341,6 +341,7 @@ pub const Response = struct {
 };
 
 test {
+    _ = @import("runtime/disk.zig");
     _ = @import("runtime/engine_log.zig");
     _ = @import("builder/provision.zig");
     _ = @import("monitor/api.zig");

@@ -359,14 +359,13 @@ The disk retains source data. Protect it like the host checkout.
 ### Run the disk probes
 
 The [test driver](../wick/harness/disk_test.py) needs the ARM64 kernel, Docker CLI,
-registry access, Git, npm, Python and e2fsprogs. These commands create a
+registry access, Git, npm and Python. These commands create a
 fresh seed, then run each probe on its own disposable copy.
 
 ```sh
 work=$(mktemp -d /private/tmp/wick-disk.XXXXXXXX)
 mkdir "$work/stage" "$work/src" "$work/store"
-mke2fs -t ext4 -b 4096 -N 145000 -E lazy_itable_init=0,lazy_journal_init=0 \
-  "$work/seed.ext4" 196608
+zig run wick/runtime/disk.zig -- "$work/seed.ext4" 768
 for mode in --workspace-disk --workspace-disk-large; do
   zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
     -Dwick-volumes=true -Doptimize=ReleaseSafe -- \
