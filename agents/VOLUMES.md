@@ -32,17 +32,31 @@ inventory grants. Unlabeled volumes retain the original wire format.
 The host validates guest JSON before serving list and inspect results.
 Only metadata uses these frames. Container data stays on guest ext4.
 
+## Creating disks
+
+Wick uses a [Zig formatter](../wick/runtime/ext4.zig) for the managed 1 GiB
+volume disk, preloaded builder disks and disposable test seeds. It writes
+4 KiB blocks, 256-byte inodes, extents, metadata checksums, sparse backup
+superblocks and an internal JBD2 journal. Linux owns the filesystem once
+mounted. The [publisher](../wick/runtime/disk.zig) syncs a private, sparse
+file and installs it without replacing existing paths.
+
+The standalone command takes an absolute output path and a size in MiB.
+It accepts 16 MiB for replay and multiples of 128 MiB through 128 GiB.
+The 768 MiB workspace fixture reserves 147,456 inodes. The engine's volume
+attachment limit is still 8 GiB. Builder disks have their own limits.
+
 ## Run the stock CLI checks
 
-Use an Apple Silicon Mac with the Wisp kernel, Docker CLI, Python 3 and
-e2fsprogs. The service case also needs [the NAT backend](NETWORK.md) and
+Use an Apple Silicon Mac with the Wisp kernel, Docker CLI and Python 3.
+The service case also needs [the NAT backend](NETWORK.md) and
 registry access. Create an empty seed once in a new private directory.
 The test copies the seed and discards its working disk on exit.
 
 ```sh
 work=$(mktemp -d /private/tmp/wick-volumes.XXXXXXXX)
 mkdir "$work/stage" "$work/store"
-mke2fs -t ext4 -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$work/empty.ext4" 4096
+zig run wick/runtime/disk.zig -- "$work/empty.ext4" 16
 zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
   -Dwick-volumes=true -Dwick-nat=true -Doptimize=ReleaseSafe -- \
   zig-out/kernel/Image --volumes-service "$work/empty.ext4"

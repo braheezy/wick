@@ -30,7 +30,11 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     if (docker.offline(command)) return docker.config(a, env, args);
     if (std.mem.eql(u8, command, "help") or docker.helpRequest(args)) return docker.help(a, args);
     if (std.mem.eql(u8, command, "engine")) {
-        if (args.len >= 2 and std.mem.eql(u8, args[1], "provision")) return @import("builder/provision.zig").cli(a, env, args[2..]);
+        if (args.len >= 2 and std.mem.eql(u8, args[1], "provision")) {
+            var threaded = std.Io.Threaded.init(a, .{ .environ = env });
+            defer threaded.deinit();
+            return @import("builder/provision.zig").run(threaded.io(), args[2..]);
+        }
         const cmd = std.meta.stringToEnum(local.Command, args[1]) orelse return error.InvalidEngineCommand;
         if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
         if (cmd != .start and cmd != .restart and cmd != .config and cmd != .autostart and args.len != 2) return error.InvalidArguments;
@@ -360,6 +364,9 @@ test {
     _ = @import("builder/plan.zig");
     _ = @import("builder/options.zig");
     _ = @import("runtime/manifests.zig");
+    _ = @import("runtime/disk.zig");
+    _ = @import("runtime/engine_log.zig");
+    _ = @import("builder/provision.zig");
     _ = @import("monitor/api.zig");
     _ = @import("monitor/metadata.zig");
     _ = @import("container/secret_source.zig");

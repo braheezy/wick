@@ -8,9 +8,8 @@ import tempfile
 binary = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     root = Path(tmp)
-    # Provisioning still downloads the pinned daemon with system curl.
-    # Subsequent builds use an empty executable search path.
-    env = dict(PATH="/usr/bin:/bin", HOME=tmp)
+    # Provisioning and builds must both work without external command-line tools.
+    env = dict(PATH=tmp, HOME=tmp)
 
     def run(*args, fail=False, **extra):
         p = subprocess.run([binary, *args], cwd=tmp, env=dict(env, **extra),
@@ -30,7 +29,6 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     try:
         run("buildx", "create", "ci", "--use", "--driver", "docker-container")
         inspect("ci")
-        env["PATH"] = tmp
         run("buildx", "create", "--name", "ci", fail=True)
         run("buildx", "create", "--name=other", "--bootstrap")
         inspect("ci")

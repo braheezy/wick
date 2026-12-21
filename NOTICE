@@ -11,3 +11,7 @@ from the dependencies pinned in build.zig.zon.
 Wick generates protocol bindings from declarations in Moby BuildKit v0.26.2,
 tonistiigi/fsutil 586307ad452f and containerd/api v1.10.0 (Apache License 2.0).
 The pinned declarations and upstream paths are in wick/buildkit/wire.schema.
+
+The network-enabled Wick engine and Wick builder dynamically link libslirp
+(https://gitlab.freedesktop.org/slirp/libslirp, BSD-3-Clause).
+Homebrew provides it as a separate runtime dependency.

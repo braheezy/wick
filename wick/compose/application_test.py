@@ -17,7 +17,6 @@ def run(boot, probe, wick, staging, argv):
     parser.add_argument("builder")
     parser.add_argument("builder_kernel")
     parser.add_argument("--archive")
-    parser.add_argument("--mkfs")
     args = parser.parse_args(argv)
     with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         root = Path(tmp)
@@ -36,8 +35,6 @@ def run(boot, probe, wick, staging, argv):
         cmd = [wick, "engine", "provision", cache, "--gib", "2"]
         if args.archive:
             cmd.extend(["--archive", args.archive])
-        if args.mkfs:
-            cmd.extend(["--mkfs", args.mkfs])
         subprocess.run(cmd, check=True, timeout=510)
 
         def pool(phase):

@@ -90,7 +90,7 @@ pub fn parse(host: HostConfig, allowed: bool) !Set {
 pub const ListPort = struct {
     IP: []const u8 = "127.0.0.1",
     Type: []const u8 = "tcp",
-    PublicPort: u16,
+    PublicPort: u16 = 0,
     PrivatePort: u16,
 };
 

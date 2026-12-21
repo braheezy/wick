@@ -249,9 +249,9 @@ fallbacks including the overflow case. Project reads totaled 4,798,464
 bytes for initial population, the edits and 48 renamed files. These
 numbers exclude manifest traffic. The 5 ms p95 goal remains open.
 
-A separate host probe used the existing [FSEvents bridge](../src/hvf/feed.c)
-on a disposable directory. In three trials a create, write and close
-followed immediately by `feed_flush` yielded zero path callbacks. The
+A separate host probe used the original FSEvents implementation on a
+disposable directory. In three trials a create, write and close
+followed immediately by a synchronous flush yielded zero path callbacks. The
 next flush after a 10 ms sleep saw two callbacks each time. These are
 sampling points, not a bound on event latency. An empty flush cannot
 justify skipping reconciliation. Wick does not require a live stream.
@@ -359,14 +359,13 @@ The disk retains source data. Protect it like the host checkout.
 ### Run the disk probes
 
 The [test driver](../wick/harness/disk_test.py) needs the ARM64 kernel, Docker CLI,
-registry access, Git, npm, Python and e2fsprogs. These commands create a
+registry access, Git, npm and Python. These commands create a
 fresh seed, then run each probe on its own disposable copy.
 
 ```sh
 work=$(mktemp -d /private/tmp/wick-disk.XXXXXXXX)
 mkdir "$work/stage" "$work/src" "$work/store"
-mke2fs -t ext4 -b 4096 -N 145000 -E lazy_itable_init=0,lazy_journal_init=0 \
-  "$work/seed.ext4" 196608
+zig run wick/runtime/disk.zig -- "$work/seed.ext4" 768
 for mode in --workspace-disk --workspace-disk-large; do
   zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
     -Dwick-volumes=true -Doptimize=ReleaseSafe -- \
@@ -639,8 +638,11 @@ existing contracts.
 
 ### Delivery and recovery
 
-- [FSEvents](../src/hvf/feed.c) subscribes before the initial scan. The
-  callback copies up to 64 validated names and signals one socket byte.
+- The [Zig event feed](../src/hvf/Feed.zig) subscribes to macOS FSEvents
+  before the initial scan. Batches over 256 events and dropped events
+  trigger a rescan. The workspace copies up to 64 validated names and
+  signals one socket byte. Shutdown stops and invalidates the stream and
+  drains its serial queue before the workspace closes the socket.
   [libxev](../wick/engine/HostLoop.zig) schedules one background worker. It can
   prepare the next atomic publication during guest apply. Dispatch still
   waits for the preceding acknowledgement. Events during a scan accumulate

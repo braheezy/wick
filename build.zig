@@ -167,10 +167,7 @@ pub fn build(b: *std.Build) void {
     const nat = b.option(bool, "wick-nat", "Enable Wick IPv4 through libslirp") orelse managed_profile;
     const generated_bindings = hostBindings(b, .hvf);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
-    const wick_bindings = if (nat)
-        b.createModule(.{ .root_source_file = hostBindings(b, .wick_nat) })
-    else
-        bindings;
+    const slirp = wickSlirp(b, target, optimize);
     const generate_hvf = b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK");
     generated_bindings.addStepDependencies(generate_hvf);
     wisp.addImport("hvf", bindings);
@@ -196,7 +193,7 @@ pub fn build(b: *std.Build) void {
     release.addOption([]const u8, "version", b.option([]const u8, "wick-version", "Wick release version") orelse @import("build.zig.zon").version);
     client.root_module.addOptions("release", release);
     client.root_module.addImport("yaml", yaml.module("yaml"));
-    addCompose(b, client);
+    addCompose(b, client, check);
     client.root_module.addImport("buildkit", protocol_module);
     const install_client = b.step("wick-client", "Install the native Wick client");
     install_client.dependOn(&b.addInstallArtifact(client, .{}).step);
@@ -466,7 +463,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     addEmbedExample(b, wisp, target, optimize, archive, recovery);
-    const builder = addBuilder(b, wisp, target, optimize, archive);
+    const builder = addBuilder(b, wisp, slirp, target, optimize, archive);
     const pack = b.addRunArtifact(archive);
     pack.addArtifactArg(init);
     if (wick or replay or scale) {
@@ -529,8 +526,6 @@ pub fn build(b: *std.Build) void {
             const fail = b.addFail("wick-nat requires -Dwick=true -Dtree=true without replay");
             linux_probe.step.dependOn(&fail.step);
         }
-        linux_probe.root_module.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
-        linux_probe.root_module.linkSystemLibrary("slirp", .{ .use_pkg_config = .no });
     }
     linux_probe.root_module.addOptions("options", options);
     const tree_module = b.createModule(.{ .root_source_file = b.path("guest/tree.zig") });
@@ -540,7 +535,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = wickRoot(b, .server),
         .imports = &.{
             .{ .name = "release", .module = release.createModule() },
-            .{ .name = "c", .module = wick_bindings },
+            .{ .name = "c", .module = if (nat) slirp else bindings },
             .{ .name = "zlib", .module = zlib },
             .{ .name = "xev", .module = xev },
         },
@@ -764,18 +759,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "hvf", .module = bindings }},
     });
-    const bridge = b.addSystemCommand(&.{ "/usr/bin/xcrun", "clang", "-arch", "arm64", "-O2", "-c" });
-    bridge.addFileArg(b.path("src/hvf/feed.c"));
-    bridge.addArg("-o");
-    const feed_object = bridge.addOutputFileArg("feed.o");
-    detector_module.addObjectFile(feed_object);
-    if (wick and volumes) {
-        linux_probe.root_module.addObjectFile(feed_object);
-        linux_probe.root_module.linkFramework("CoreServices", .{});
-        linux_probe.root_module.linkFramework("CoreFoundation", .{});
-    }
-    detector_module.linkFramework("CoreServices", .{});
-    detector_module.linkFramework("CoreFoundation", .{});
+    const events = b.createModule(.{ .root_source_file = hostBindings(b, .events) });
+    events.linkFramework("CoreServices", .{});
+    events.linkFramework("CoreFoundation", .{});
+    detector_module.addImport("events", events);
+    if (wick and volumes) linux_probe.root_module.addImport("events", events);
     const detector = b.addExecutable(.{ .name = "tree-detector", .root_module = detector_module });
     check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = detector_module })).step);
     const repository = b.step("repository-bench", "Compare native, guest-local and exported Git operations");
@@ -1061,7 +1049,46 @@ fn addKernelTarget(b: *std.Build, driver: *std.Build.Step.Compile, context: ?[]c
     }
 }
 
-fn hostBindings(b: *std.Build, kind: enum { hvf, wick_nat, wick_zlib }) std.Build.LazyPath {
+// Use one installation for both the translated ABI and the dylib. Only
+// the builder, NAT-enabled engine and network tests depend on this module.
+fn wickSlirp(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const prefix = b.option(
+        []const u8,
+        "libslirp-prefix",
+        "libslirp installation with include/ and lib/ (default /opt/homebrew/opt/libslirp)",
+    ) orelse "/opt/homebrew/opt/libslirp";
+    const paths: SlirpPaths = .{
+        .include = b.pathJoin(&.{ prefix, "include" }),
+        .library = b.pathJoin(&.{ prefix, "lib/libslirp.dylib" }),
+    };
+    const slirp = b.createModule(.{
+        .root_source_file = hostBindings(b, .{ .wick_nat = paths }),
+        .target = target,
+    });
+    slirp.addObjectFile(.{ .cwd_relative = paths.library });
+
+    const tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = wickRoot(b, .nat_test),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "c", .module = slirp }},
+    }) });
+    const run = b.addRunArtifact(tests);
+    // Exercise the currently installed dylib even if the test binary is cached.
+    run.has_side_effects = true;
+    b.step("wick-nat-test", "Exercise libslirp forwarding without a VM").dependOn(&run.step);
+    return slirp;
+}
+
+const SlirpPaths = struct { include: []const u8, library: []const u8 };
+const HostAbi = union(enum) { hvf, events, wick_nat: SlirpPaths, wick_zlib };
+
+fn hostBindings(b: *std.Build, kind: HostAbi) std.Build.LazyPath {
     const translate = b.addSystemCommand(&.{
         "/bin/sh",           "-eu",           "-c",
         \\sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
@@ -1076,11 +1103,26 @@ fn hostBindings(b: *std.Build, kind: enum { hvf, wick_nat, wick_zlib }) std.Buil
     });
     translate.addFileArg(b.path(switch (kind) {
         .hvf => "src/hvf/bindings.h",
+        .events => "src/hvf/events.h",
         .wick_nat => "wick/abi/nat.h",
         .wick_zlib => "wick/abi/zlib.h",
     }));
     const output = translate.addOutputFileArg(b.fmt("{s}.zig", .{@tagName(kind)}));
-    if (kind == .wick_nat) translate.addArg("/opt/homebrew/include");
+    if (kind == .wick_nat) {
+        const paths = kind.wick_nat;
+        translate.addArg(paths.include);
+        const header = b.pathJoin(&.{ paths.include, "slirp/libslirp.h" });
+        for ([_][]const u8{ header, paths.library }) |path| {
+            std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch |err| {
+                const msg = b.fmt(
+                    "Cannot access {s} ({t}). Run 'brew install libslirp' or set -Dlibslirp-prefix.",
+                    .{ path, err },
+                );
+                translate.step.dependOn(&b.addFail(msg).step);
+                break;
+            };
+        }
+    }
     // SDK headers can change independently of the repository inputs.
     translate.has_side_effects = true;
     return output;
@@ -1146,7 +1188,11 @@ fn boardTree(
     return dtb;
 }
 
-fn addCompose(b: *std.Build, client: *std.Build.Step.Compile) void {
+fn addCompose(
+    b: *std.Build,
+    client: *std.Build.Step.Compile,
+    check: *std.Build.Step,
+) void {
     const generator = b.addExecutable(.{
         .name = "compose-fields",
         .root_module = b.createModule(.{
@@ -1158,8 +1204,15 @@ fn addCompose(b: *std.Build, client: *std.Build.Step.Compile) void {
     const fields = generate.captureStdOut(.{ .basename = "fields.zig" });
     client.root_module.addImport("compose_fields", b.createModule(.{ .root_source_file = fields }));
 
-    const drift = b.addSystemCommand(&.{"python3"});
-    drift.addFileArg(b.path("wick/compose/drift.py"));
+    const schema = b.createModule(.{
+        .root_source_file = wickRoot(b, .compose_drift),
+        .target = b.graph.host,
+    });
+    const checker = b.addExecutable(.{ .name = "compose-drift", .root_module = schema });
+    check.dependOn(&checker.step);
+    check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = schema })).step);
+    const drift = b.addRunArtifact(checker);
+    drift.has_side_effects = true;
     b.step("wick-compose-drift", "Check upstream Compose schema").dependOn(&drift.step);
 
     const compare = b.addSystemCommand(&.{"python3"});
@@ -1189,6 +1242,7 @@ fn installKernels(b: *std.Build, step: *std.Build.Step) void {
 fn addBuilder(
     b: *std.Build,
     wisp: *std.Build.Module,
+    slirp: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     archive: *std.Build.Step.Compile,
@@ -1231,9 +1285,7 @@ fn addBuilder(
     host.root_module.addImport("shutdown", b.createModule(.{
         .root_source_file = b.path("src/hvf/Shutdown.zig"),
     }));
-    host.root_module.addImport("c", b.createModule(.{ .root_source_file = hostBindings(b, .wick_nat) }));
-    host.root_module.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
-    host.root_module.linkSystemLibrary("slirp", .{ .use_pkg_config = .no });
+    host.root_module.addImport("c", slirp);
     host.root_module.addAnonymousImport("dtb", .{
         .root_source_file = boardTree(b, cpus, boot.calculateWithInitrd(ram, initrd_capacity) catch unreachable, .embed),
     });
@@ -1254,7 +1306,9 @@ const WickRoot = enum {
     client,
     command_test,
     kernel_client,
+    compose_drift,
     fixture,
+    nat_test,
     pull,
     server,
     workspace_bench,

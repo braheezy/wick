@@ -1010,9 +1010,10 @@ python3 -B wick/compose/env_test.py "${DOCKER_HOST#unix://}"
    syntax. Docker Compose 5.8.1 matched 33 projects
    and 28 invalid inputs. Keep checking the same release when changing Wick
    to distinguish regressions from reference changes.
-3. Periodically run `zig build wick-compose-drift` with network access. It
-   resolves upstream HEAD, prints the immutable schema URL and digest and
-   fails on any byte change. Review the JSON diff and prose changes, including
+3. Periodically run `zig build wick-compose-drift` with network access. The
+   [Zig checker](../wick/compose_drift.zig) resolves upstream HEAD through
+   GitHub, prints the immutable schema URL and digest and fails on any byte
+   change. Review the changed JSON properties and prose changes, including
    [service semantics](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/05-services.md).
    Replace compose-spec.json from that URL, review LICENSE, update the pin
    and revision references and rerun both suites. The check never writes
@@ -1123,9 +1124,8 @@ guest kernel and an [empty ext4 seed](VOLUMES.md). Install Docker CLI and
 Buildx with `docker-buildx` on PATH or in a system plugin directory.
 The harness isolates HOME and DOCKER_CONFIG, including builder registration.
 It downloads the pinned ARM64 BuildKit release and Alpine into disposable
-storage. To reuse a downloaded release or select another e2fsprogs install,
-append `--archive /absolute/path/to/release.tar.gz` or
-`--mkfs /absolute/path/to/mke2fs`.
+storage. To reuse a downloaded release, append
+`--archive /absolute/path/to/release.tar.gz`.
 
 ```sh
 zig build wick-builder -Doptimize=ReleaseSafe
@@ -1337,7 +1337,7 @@ stores persist when the same paths are reused.
 
 Use a disposable ext4 seed prepared as in [VOLUMES.md](VOLUMES.md).
 The test copies the seed, authorizes a fresh source directory and creates
-its own store. It requires Docker CLI, e2fsprogs for the seed, libslirp,
+its own store. It requires Docker CLI, libslirp,
 a network connection for Alpine and the pinned ARM64 guest kernel.
 
 ```sh

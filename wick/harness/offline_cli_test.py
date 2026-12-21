@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory() as home:
     disk = Path(home, "cache.ext4")
     result = subprocess.run([wick, "engine", "provision", disk, "--archive", bad],
                             env=env, capture_output=True, timeout=5)
-    assert result.returncode and b"InvalidBuildKitDigest" in result.stderr, result.stderr
+    assert result.returncode and b"InvalidReleaseDigest" in result.stderr, result.stderr
     assert not disk.exists() and not Path(home, "cache.ext4.qemu-x86_64").exists()
     run("context", "create", "ci")
     assert "ci" in run("context", "ls").splitlines()

@@ -1,6 +1,7 @@
 // Dedicated Wick BuildKit VM. The host exposes only an owner-private Unix
 // socket and the cache disk. No host directories are mapped into the VM.
 const std = @import("std");
+const provision = @import("builder/provision.zig");
 const wisp = @import("wisp");
 const Vm = wisp.Vm;
 const config = @import("config");
@@ -77,6 +78,9 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "provision")) {
+        return provision.run(io, args[2..]);
+    }
     if (args.len != 4 and args.len != 5) return error.ExpectedKernelDiskSocket;
     const idle = if (args.len == 5) try std.fmt.parseInt(u32, args[4], 10) else 120;
     if (idle < 2 or idle > 86400) return error.InvalidIdleSeconds;
@@ -85,7 +89,8 @@ pub fn main(init: std.process.Init) !void {
     const parent = try std.Io.Dir.openDirAbsolute(io, std.fs.path.dirname(socket) orelse
         return error.InvalidSocketPath, .{ .follow_symlinks = false });
     defer parent.close(io);
-    try private(parent.handle);
+    try provision.requirePrivate(parent.handle);
+    // SAFETY: open initializes the shutdown descriptor before the first poll.
     var shutdown: Shutdown = undefined;
     try shutdown.open();
     defer shutdown.close();
@@ -97,7 +102,7 @@ pub fn main(init: std.process.Init) !void {
         .follow_symlinks = false,
     });
     defer file.close(io);
-    try private(file.handle);
+    try provision.requirePrivate(file.handle);
     const stat = try file.stat(io);
     if (stat.kind != .file or stat.nlink != 1) return error.InvalidDisk;
     const kernel = try dir.readFileAlloc(io, args[1], arena, .limited(128 * 1024 * 1024));
@@ -133,12 +138,6 @@ pub fn main(init: std.process.Init) !void {
         try boot(&control, kernel, file, args[2]);
         std.log.info("builder stopped, cache disk released by guest", .{});
     }
-}
-
-fn private(fd: i32) !void {
-    var stat: std.c.Stat = undefined;
-    if (std.c.fstat(fd, &stat) != 0) return error.StatFailed;
-    if (stat.uid != std.c.getuid() or stat.mode & 0o077 != 0) return error.PrivateStateRequired;
 }
 
 fn boot(control: *Control, kernel: []const u8, file: std.Io.File, path: []const u8) !void {

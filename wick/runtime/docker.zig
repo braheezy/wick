@@ -238,8 +238,39 @@ fn status(a: A, path: Str, args: []const Str) !void {
     return renderRows(a, data, images, quiet, full, template);
 }
 
+const ListPort = @import("../network/publish.zig").ListPort;
+
+// Engine v1.52 ContainerList.Ports. Only published ports have a host endpoint.
+fn formatPorts(out: *std.Io.Writer, ports: []const ListPort) !void {
+    for (ports, 0..) |port, index| {
+        if (index != 0) try out.writeAll(", ");
+        if (port.PublicPort != 0) try out.print("{s}:{d}->", .{ port.IP, port.PublicPort });
+        try out.print("{d}/{s}", .{ port.PrivatePort, port.Type });
+    }
+}
+
+test "ps ports distinguish published and exposed ports" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try formatPorts(&out.writer, &.{});
+    try std.testing.expectEqualStrings("", out.written());
+    try formatPorts(&out.writer, &.{
+        .{ .PublicPort = 51001, .PrivatePort = 8080 },
+        .{ .PrivatePort = 53, .Type = "udp" },
+    });
+    try std.testing.expectEqualStrings("127.0.0.1:51001->8080/tcp, 53/udp", out.written());
+}
+
 fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: ?Str) !void {
-    const Row = struct { Id: Str, Names: []const Str = &.{}, Image: Str = "", Status: Str = "", State: Str = "", RepoTags: ?[]const Str = null };
+    const Row = struct {
+        Id: Str,
+        Names: []const Str = &.{},
+        Image: Str = "",
+        Status: Str = "",
+        State: Str = "",
+        RepoTags: ?[]const Str = null,
+        Ports: ?[]const ListPort = null,
+    };
     const rows = try std.json.parseFromSliceLeaky([]Row, a, data, .{ .ignore_unknown_fields = true });
     var out: std.Io.Writer.Allocating = .init(a);
     if (!quiet and template == null) try out.writer.writeAll(if (images) "IMAGE ID      REPOSITORY:TAG\n" else "CONTAINER ID  IMAGE  STATUS  NAMES\n");
@@ -252,6 +283,12 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
             var text = pattern;
             for (fields, [_]Str{ short, name, row.Image, row.State, row.Status }) |token, value| {
                 text = try std.mem.replaceOwned(u8, a, text, token, value);
+            }
+            if (!images and std.mem.indexOf(u8, pattern, "{{.Ports}}") != null) {
+                var ports: std.Io.Writer.Allocating = .init(a);
+                defer ports.deinit();
+                try formatPorts(&ports.writer, row.Ports orelse &.{});
+                text = try std.mem.replaceOwned(u8, a, text, "{{.Ports}}", ports.written());
             }
             if (std.mem.indexOf(u8, text, "{{") != null) return error.UnsupportedFormat;
             try out.writer.print("{s}\n", .{text});

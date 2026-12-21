@@ -4,6 +4,7 @@ const Self = @This();
 const std = @import("std");
 const c = std.c;
 const sdk = @import("hvf");
+const Feed = @import("Feed.zig");
 const max_groups = 384;
 const parts = 12;
 const max_files = max_groups * parts;
@@ -45,8 +46,8 @@ directories: [max_groups]c_int = @splat(-1),
 slots: [max_files]Slot = @splat(.{}),
 retained: usize = 0,
 ready: bool = false,
-feed: ?*Feed = null,
-sink: Sink = undefined,
+feed: ?Feed = null,
+sink: Sink = .{ .root = "", .groups = 0 },
 
 comptime {
     std.debug.assert(@sizeOf(sdk.attribute_set_t) == 20);
@@ -113,7 +114,7 @@ pub fn close(fd: c_int) void {
 }
 
 fn clear(self: *Self) void {
-    if (self.feed) |feed| feed_close(feed);
+    if (self.feed) |feed| feed.close();
     self.feed = null;
     close(self.queue);
     self.queue = -1;
@@ -139,7 +140,7 @@ const Dirty = std.bit_set.Static(max_groups);
 fn drain(self: *Self, dirty: *Dirty) !bool {
     if (self.feed) |feed| {
         var snapshot = Snapshot{ .sink = &self.sink };
-        feed_flush(feed, &snapshot, take);
+        feed.flush(&snapshot);
         dirty.* = snapshot.pending.dirty;
         return snapshot.pending.lost;
     }
@@ -166,8 +167,10 @@ fn drain(self: *Self, dirty: *Dirty) !bool {
 fn initialize(self: *Self) !void {
     if (self.mode == .scan) return;
     if (self.mode == .recursive) {
+        std.debug.assert(self.feed == null);
         self.sink = .{ .root = self.path, .groups = self.groups };
-        self.feed = feed_open(self.path.ptr, &self.sink);
+        // A missing subscription falls back to scanning all packages on every edit.
+        self.feed = Feed.open(self.path, &self.sink) catch null;
         return;
     }
     self.queue = c.kqueue();
@@ -436,16 +439,19 @@ test "failed watch setup and symlink escape cannot publish a baseline" {
     try std.testing.expect(!tree.ready);
 }
 
-const Feed = opaque {};
-extern fn feed_open(path: [*:0]const u8, sink: *Sink) ?*Feed;
-extern fn feed_close(feed: *Feed) void;
-extern fn feed_flush(feed: *Feed, snapshot: *Snapshot, callback: *const fn (*Snapshot) callconv(.c) void) void;
-
 const Pending = struct { dirty: Dirty = .empty, lost: bool = false };
 const Sink = struct {
     root: []const u8,
     groups: usize,
     pending: Pending = .{},
+
+    pub fn hint(self: *Sink, path: ?[]const u8) void {
+        if (path) |name| {
+            self.record(name) catch {
+                self.pending.lost = true;
+            };
+        } else self.pending.lost = true;
+    }
 
     fn record(self: *Sink, path: []const u8) !void {
         if (!std.mem.startsWith(u8, path, self.root)) return error.Outside;
@@ -463,55 +469,35 @@ const Sink = struct {
         self.pending.dirty.set(group);
     }
 };
-const Snapshot = struct { sink: *Sink, pending: Pending = undefined };
+const Snapshot = struct {
+    sink: *Sink,
+    pending: Pending = .{},
 
-// Both operations run exclusively on the stream's serial queue. Only a
-// copied bitset crosses back to the owner after dispatch_sync_f returns.
-export fn tree_event(sink: *Sink, path: ?[*]const u8, len: usize) void {
-    if (path == null or len >= 1024) {
-        sink.pending.lost = true;
-        return;
+    // Only a copied bitset crosses back to the owner after flush returns.
+    pub fn take(self: *Snapshot) void {
+        self.pending = self.sink.pending;
+        self.sink.pending = .{};
     }
-    sink.record(path.?[0..len]) catch {
-        sink.pending.lost = true;
-    };
-}
-
-fn take(snapshot: *Snapshot) callconv(.c) void {
-    snapshot.pending = snapshot.sink.pending;
-    snapshot.sink.pending = .{};
-}
+};
 
 test "recursive delivery coalesces packages and preserves loss until drain" {
     var sink = Sink{ .root = "/tmp/tree", .groups = 384 };
     var snapshot = Snapshot{ .sink = &sink };
     for ([_][]const u8{ "/tmp/tree/pkg383/part1", "/tmp/tree/pkg383", "/tmp/tree/.step" }) |path|
-        tree_event(&sink, path.ptr, path.len);
-    take(&snapshot);
+        sink.hint(path);
+    snapshot.take();
     try std.testing.expectEqual(1, snapshot.pending.dirty.count());
     try std.testing.expect(snapshot.pending.dirty.isSet(383));
     for ([_][]const u8{ "/tmp/trees/pkg0", "/tmp/tree/pkg384", "/tmp/tree/pkg00", "/tmp/tree" }) |path| {
-        tree_event(&sink, path.ptr, path.len);
-        take(&snapshot);
+        sink.hint(path);
+        snapshot.take();
         try std.testing.expect(snapshot.pending.lost);
     }
-    tree_event(&sink, null, 0);
+    sink.hint(null);
     try sink.record("/tmp/tree/pkg1/x");
-    take(&snapshot);
+    snapshot.take();
     try std.testing.expect(snapshot.pending.lost);
     try std.testing.expect(!sink.pending.lost);
-}
-
-extern fn feed_test_cancel(sink: *Sink) bool;
-
-test "closing a serial feed joins pending delivery before the sink expires" {
-    for (0..8) |_| {
-        var sink = Sink{ .root = "/tree", .groups = 2 };
-        try std.testing.expect(feed_test_cancel(&sink));
-        try std.testing.expect(sink.pending.lost);
-        try std.testing.expectEqual(1, sink.pending.dirty.count());
-        try std.testing.expect(sink.pending.dirty.isSet(1));
-    }
 }
 
 test "one recursive package hint limits hashing to twelve inputs at maximum scale" {

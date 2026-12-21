@@ -88,6 +88,33 @@ or no replica is ready. Backend exit closes associated sockets
 before slot reuse. The relay terminates TCP, so backends see the relay's
 source address. There is no replay, TLS termination or HTTP routing.
 
+## Building with libslirp
+
+The managed engine and the standalone builder share one Zig translation
+of [libslirp v4.9.8's public header](https://gitlab.freedesktop.org/slirp/libslirp/-/blob/v4.9.8/src/libslirp.h).
+Wick uses SlirpConfig v6 and the socket poll callbacks. The builder needs
+the library for its private BuildKit socket even when the engine is built
+without NAT. Wisp, the Wick client and the default `zig build check` have
+no libslirp dependency.
+
+```sh
+brew install libslirp
+zig build wick-nat-test
+```
+
+The test uses real loopback TCP and private Unix sockets. It checks
+port contention, rebinding, stack restart and builder cleanup before and
+after activation. It needs no kernel image, VM entitlement or internet
+access. CI runs it after installing the Homebrew dependencies.
+
+The default prefix is `/opt/homebrew/opt/libslirp`. Pass
+`-Dlibslirp-prefix="$(brew --prefix libslirp)"` for another installation.
+The prefix must contain `include/slirp/libslirp.h` and `lib/libslirp.dylib`.
+The Homebrew formula supplies its own dependency prefix. Dynamic linking
+lets both helpers use compatible Homebrew updates. Homebrew's static
+archive still depends on GLib, so embedding it alone would leave a
+runtime dependency and require rebuilding both helpers for libslirp fixes.
+
 ## Single-service checks
 
 Use Apple Silicon, the [pinned kernel](KERNEL.md), Docker CLI 29.10.2 and

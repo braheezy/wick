@@ -44,7 +44,7 @@ jobs:
       - name: Build release binaries
         run: |
           brew install dtc libslirp
-          zig build install wick-components -Dmanaged -Doptimize=ReleaseSafe
+          zig build install wick-components wick-nat-test -Dmanaged -Doptimize=ReleaseSafe
           zig-out/bin/wick engine status
           zig-out/bin/wisp-diagnostic
           python3 wick/harness/offline_cli_test.py zig-out/bin/wick

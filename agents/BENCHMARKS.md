@@ -804,8 +804,8 @@ repeat both engines together before claiming parity.
   obscure much of the API difference.
 ### Reproduce
 
-Use a disposable, idle Kiri engine. Install Docker CLI, buildx, iperf3
-and e2fsprogs. Prepare the stock, generation and streaming images
+Use a disposable, idle Kiri engine. Install Docker CLI, buildx and iperf3.
+Prepare the stock, generation and streaming images
 with `zig build kernel kernel-generation kernel-stream`. Use the generation
 image for serial live binds. Substitute the stock image for the historical
 direct comparison and label the result separately. The stock pool skips the two bulk I/O rows.
@@ -814,7 +814,7 @@ BuildKit state and pulled images can remain cached. Use fresh output paths.
 ```sh
 work=$(mktemp -d /private/tmp/wick-parity.XXXXXXXX)
 mkdir "$work/stage"
-mke2fs -t ext4 -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 "$work/seed.ext4" 524288
+zig run wick/runtime/disk.zig -- "$work/seed.ext4" 2048
 kiri engine start
 python3 -B wick/harness/parity_bench.py kiri "$HOME/.kiri/run/docker.sock" "$work/kiri.jsonl"
 kiri engine stop

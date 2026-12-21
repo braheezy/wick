@@ -561,19 +561,6 @@ fn volumeSession(
     try result;
 }
 
-const Feed = opaque {};
-extern fn feed_open(path: [*:0]const u8, sink: *anyopaque) ?*Feed;
-extern fn feed_close(feed: *Feed) void;
-
-comptime {
-    if (wick_enabled and volumes_enabled) @export(&workspaceEvent, .{ .name = "tree_event" });
-}
-
-fn workspaceEvent(context: *anyopaque, path: ?[*]const u8, len: usize) callconv(.c) void {
-    const workspace: *@import("wick").Workspace = @ptrCast(@alignCast(context));
-    workspace.hint(if (path) |bytes| bytes[0..len] else null);
-}
-
 // Keep client admission and the staging directory alive across one
 // replacement. Each boot owns a fresh worker, control channel and VM.
 fn imageSession(
@@ -615,10 +602,11 @@ fn imageSession(
         if (trial.slot_count == null) return error.RequiresPair;
         try workspace.subscribe(trial.project.?);
         workspace.enableRecent();
-        break :blk feed_open(trial.project.?.ptr, &workspace) orelse return error.WorkspaceFeed;
+        break :blk @import("Feed.zig").open(trial.project.?, &workspace) catch
+            return error.WorkspaceFeed;
     } else null;
     defer if (wick_enabled and volumes_enabled) {
-        if (feed) |stream| feed_close(stream);
+        if (feed) |stream| stream.close();
     };
     server.writeback = trial.writeback;
     if (trial.project) |path| {
