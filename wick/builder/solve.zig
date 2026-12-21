@@ -38,16 +38,21 @@ pub fn run(a: A, config: Buildx, cmd: profiles.Command, argv: []const Str, input
     var scratch = std.heap.FixedBufferAllocator.init(storage);
     if (cmd == .bake) {
         const text = input orelse try u.read(a, io, opts.file orelse "docker-bake.hcl", 1 << 20);
-        const plan = try @import("plan.zig").evaluate(scratch.allocator(), config.environ, text, opts.set.items, opts.names.items);
+        const plan = try @import("plan.zig").evaluate(scratch.allocator(), config.environ, text, opts);
         if (opts.print) return u.line(a, try u.json(a, plan));
         targets = u.get(plan, "target") orelse return error.NoTargets;
+        // Each Bake target now owns its resolved exporters, including linked inputs.
         opts.file = null;
+        opts.push = false;
+        opts.load = false;
+        opts.output = .empty;
     } else if (cmd == .build) {
         if (opts.names.items.len != 1) return error.ExpectedBuildContext;
         var target = empty;
         try u.put(a, &target, "context", .{ .string = opts.names.items[0] });
         try u.put(a, &targets, "build", target);
     }
+    try config.start(a, cmd);
     const worker = try Worker.init(a, io, config.environ, cmd);
     defer worker.deinit();
     const preferred = opts.builder orelse config.builder orelse config.environ.getPosix("BUILDX_BUILDER");
@@ -71,29 +76,24 @@ fn execute(s: *Solve, targets: V) !void {
         const contexts = try u.map(u.get(item, "contexts") orelse empty);
         for (contexts.values()) |v| if (std.mem.cutPrefix(u8, try u.str(v), "target:")) |dep| try u.put(s.a, &needed, dep, .null);
     }
-    for (0..entries.count()) |_| {
-        const before = s.results.object.count();
-        for (entries.keys(), entries.values()) |name, item| {
-            if (s.results.object.contains(name)) continue;
-            const contexts = try u.map(u.get(item, "contexts") orelse empty);
-            var ready = true;
-            for (contexts.values()) |v| {
-                const dep = std.mem.cutPrefix(u8, try u.str(v), "target:") orelse continue;
-                if (!s.layouts.object.contains(dep)) ready = false;
-            }
-            if (!ready) continue;
-            const stage = try fmt(s.a, "{s}/{d}", .{ tmp, s.results.object.count() });
-            try u.cwd.createDir(io, stage, .default_dir);
-            const layout = try fmt(s.a, "{s}/layout", .{stage});
-            var job = Job{ .req = Request.init(s.a, io, s.env, s.dir), .s = s, .target = item, .stage = stage };
-            const data = try job.build(if (needed.object.contains(name)) layout else null);
-            try u.put(s.a, &s.results, name, data);
-            try u.put(s.a, &s.layouts, name, .{ .string = layout });
-        }
-        if (s.results.object.count() == entries.count()) return;
-        if (before == s.results.object.count()) return error.UnresolvedContext;
+    // The planner visits linked inputs first and rejects cycles before any solve.
+    for (entries.keys(), entries.values(), 0..) |name, item, i| {
+        const stage = try fmt(s.a, "{s}/{d}", .{ tmp, i });
+        try u.cwd.createDir(io, stage, .default_dir);
+        const layout = if (needed.object.contains(name))
+            try fmt(s.a, "{s}/layout", .{stage})
+        else
+            null;
+        var job = Job{
+            .req = Request.init(s.a, io, s.env, s.dir),
+            .s = s,
+            .target = item,
+            .stage = stage,
+        };
+        const data = try job.build(layout);
+        try u.put(s.a, &s.results, name, data);
+        if (layout) |path| try u.put(s.a, &s.layouts, name, .{ .string = path });
     }
-    return error.NoTargets;
 }
 
 const Job = struct {
@@ -176,19 +176,15 @@ const Job = struct {
         } else {
             for (try u.list(j.target, "output")) |v| try outputs_list.append(a, try spec(a, v));
         }
-        if (outputs_list.items.len == 0 and (opts.load or (eq(u8, j.s.builder, profiles.native) and names.len != 0))) try outputs_list.append(a, "type=docker");
+        const platform = opts.platform orelse try joined(a, try u.list(j.target, "platforms"));
+        const local = platform.len == 0 or u.is(platform, "linux/arm64", "linux/arm64/v8");
+        const auto = eq(u8, j.s.builder, profiles.native) and names.len != 0 and local;
+        if (outputs_list.items.len == 0 and (opts.load or auto)) {
+            try outputs_list.append(a, "type=docker");
+        }
         var load = false;
         for (outputs_list.items) |output| {
-            var value = output;
-            if (eq(u8, value, "type=cacheonly")) continue;
-            if (std.mem.cutPrefix(u8, value, "type=registry")) |suffix| value = try fmt(a, "type=image,push=true{s}", .{suffix});
-            const docker = std.mem.startsWith(u8, value, "type=docker");
-            if ((docker or std.mem.startsWith(u8, value, "type=image")) and names.len != 0) value = try fmt(a, "{s},\"name={s}\"", .{ value, names });
-            if (docker and std.mem.indexOf(u8, value, "dest=") == null) {
-                value = try fmt(a, "{s},dest={s}", .{ value, tar });
-                load = true;
-            }
-            try j.req.output(value);
+            if (try j.req.imageOutput(output, names, tar)) load = true;
         }
         return load;
     }
@@ -234,6 +230,11 @@ fn spec(a: A, value: V) !Str {
     if (value == .string) return value.string;
     const fields = try u.map(value);
     var parts: std.ArrayList(Str) = .empty;
-    for (fields.keys(), fields.values()) |k, v| try parts.append(a, try fmt(a, "{s}={s}", .{ k, if (v == .string) v.string else try u.json(a, v) }));
+    for (fields.keys(), fields.values()) |k, v| {
+        const raw = if (v == .string) v.string else try u.json(a, v);
+        if (std.mem.findAny(u8, k, "=,\"") != null) return error.InvalidBuildAttribute;
+        if (std.mem.findScalar(u8, raw, '"') != null) return error.InvalidBuildAttribute;
+        try parts.append(a, try fmt(a, "\"{s}={s}\"", .{ k, raw }));
+    }
     return std.mem.join(a, ",", parts.items);
 }

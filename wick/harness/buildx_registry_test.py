@@ -67,16 +67,30 @@ COPY --from=check /machine /machine
     guest = "127.0.0.1:5019"
     repo = guest + "/test/image"
     (root / "docker-bake.hcl").write_text("""
+group "ci-arm64" { targets = ["checks", "web-arm64"] }
+group "ci-amd64" { targets = ["checks", "web-amd64"] }
+group "ci-php" { targets = ["checks"] }
 target "web" {
   context = "."
   dockerfile = ".gitlab/ci-image/Dockerfile"
 }
-target "ci" {
+target "release" {
   inherits = ["web"]
-  name = "ci-${arch}"
+  name = "web-${arch}"
   matrix = { arch = ["arm64", "amd64"] }
   platforms = ["linux/${arch}"]
   tags = ["REPO:bake"]
+  output = ["type=cacheonly"]
+}
+target "source" {
+  inherits = ["web"]
+  tags = ["127.0.0.1:1/unreachable:must-not-push"]
+  output = ["type=registry"]
+}
+target "checks" {
+  dockerfile-inline = "FROM scratch\\nCOPY --from=source /marker /checked\\n"
+  contexts = { source = "target:source" }
+  output = [{ dest = "checked", type = "local" }]
 }
 """.replace("REPO", repo))
     login(guest)
@@ -96,9 +110,13 @@ target "ci" {
                     "--cache-from", cache, "-t", repo + ":" + arch, "--push", ".")
             run("build", "--platform", "linux/amd64,linux/arm64", "-f",
                 ".gitlab/ci-image/Dockerfile", ".")
-            run("bake", "--builder", "ci", "--set", "web.platform=linux/arm64", "web")
+            current = subprocess.check_output([wick, "context", "show"], cwd=root,
+                                              env=env, text=True).strip()
+            run("bake", "--builder", current, "--set", "web.platform=linux/arm64", "web")
+            run("bake", "-f", "docker-bake.hcl", "ci-php")
+            assert (root / "checked/checked").read_text() == "fixture"
             run("bake", "-f", "docker-bake.hcl", "ci-amd64")
-            run("bake", "-f", "docker-bake.hcl", "--set", "ci-arm64.output=type=registry", "ci-arm64")
+            run("bake", "-f", "docker-bake.hcl", "--set", "web-arm64.output=type=registry", "ci-arm64")
             _, errors = server.communicate(timeout=30)
             assert server.returncode == 0, errors
         finally:

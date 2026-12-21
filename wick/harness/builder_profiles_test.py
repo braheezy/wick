@@ -55,6 +55,23 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         run("buildx", "bake", "--load", "--builder", "ci", "--metadata-file", "meta.json", "web")
         assert json.loads((root / "meta.json").read_text())["web"]["buildx.build.ref"].startswith("ci/")
         run("image", "inspect", "profile:web")
+        # Context aliases must work with a different profile selected and leave it intact.
+        run("context", "create", "local", "--docker", "host=" + run("engine", "socket").strip())
+        run("context", "create", "remote", "--docker", "host=tcp://remote.invalid:2376")
+        run("buildx", "bake", "--builder", "remote", "web", fail=True)
+        for name in ("default", "local"):
+            run("context", "use", name)
+            current = run("context", "show").strip()
+            assert current == name
+            tag = "profile:" + name
+            run("buildx", "bake", "--builder", current, "--set", "web.platform=linux/arm64",
+                "--set", "web.tags=" + tag, "web")
+            run("image", "inspect", tag)
+            inspect("other")
+        run("buildx", "create", "local")
+        run("buildx", "bake", "--builder", "local", "--metadata-file", "meta.json", "web")
+        assert json.loads((root / "meta.json").read_text())["web"]["buildx.build.ref"].startswith("local/")
+        run("buildx", "rm", "local")
         context = root / "transfer"
         context.mkdir()
         (context / "Dockerfile").write_text("FROM scratch\nCOPY . /\n")

@@ -85,6 +85,14 @@ const Page = struct {
                 try self.option("-f, --file FILE", "Read a source descriptor from a file");
             }
         }
+        if (path.len == 2 and eq(u8, path[0], "buildx") and eq(u8, item.name, "bake")) {
+            try self.option("-f, --file FILE", "Read HCL or JSON (default docker-bake.hcl)");
+            try self.option("    --builder NAME", "Use a builder profile or a Wick context");
+            try self.option("    --set TARGET.KEY=VALUE", "Override a target field (repeatable)");
+            try self.option("    --print", "Show the resolved plan without starting a VM");
+            try self.option("    --load", "Load tagged ARM64 results into Wick");
+            try self.option("    --push", "Publish image results to their registry");
+        }
         if (path.len == 2 and eq(u8, path[0], "buildx") and eq(u8, item.name, "create")) {
             try self.option("    --name NAME", "Name this builder (or supply NAME directly)");
             try self.option("    --driver DRIVER", "remote and docker-container share Wick’s VM and cache");

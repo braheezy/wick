@@ -29,13 +29,26 @@ pub fn run(
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const env = self.environ;
-    const home = env.getPosix("HOME") orelse return error.MissingHome;
-    const host = try std.fmt.allocPrint(a, "unix://{s}/.wick/docker.sock", .{home});
-    if (!std.mem.eql(u8, self.host, host) and env.getPosix("BUILDKIT_HOST") == null) return error.ExpectedManagedBuilder;
-    const preview = command == .bake and printOnly(original);
-    if (!preview and env.getPosix("BUILDKIT_HOST") == null) _ = try @import("../runtime/local.zig").manage(a, env, .builder);
     try @import("solve.zig").run(a, self, command, original, input);
+}
+
+fn managedHost(a: std.mem.Allocator, env: std.process.Environ) !Str {
+    const home = env.getPosix("HOME") orelse return error.MissingHome;
+    return std.fmt.allocPrint(a, "unix://{s}/.wick/docker.sock", .{home});
+}
+
+// Start the worker only after local planning and preview have finished.
+pub fn start(self: Buildx, a: std.mem.Allocator, command: profiles.Command) !void {
+    const env = self.environ;
+    const local = @import("../runtime/local.zig");
+    if (env.getPosix("BUILDKIT_HOST") != null) {
+        if (command == .bake and env.getPosix("DOCKER_HOST") == null) {
+            _ = try local.manage(a, env, .start);
+        }
+        return;
+    }
+    if (!std.mem.eql(u8, self.host, try managedHost(a, env))) return error.ExpectedManagedBuilder;
+    _ = try local.manage(a, env, .builder);
 }
 
 pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]const u8) !void {
@@ -49,12 +62,11 @@ pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]con
     const command = std.meta.stringToEnum(profiles.Command, args[0]) orelse return error.UnsupportedBuildxCommand;
     const options = try a.alloc(Str, args.len - 1);
     for (args[1..], options) |arg, *slot| slot.* = arg;
-    if (command == .bake and printOnly(options)) {
-        const host = try std.fmt.allocPrint(a, "unix://{s}/.wick/docker.sock", .{env.getPosix("HOME") orelse return error.MissingHome});
-        return (Buildx{ .host = host, .environ = env }).run(.bake, options, null);
-    }
     try profiles.validate(command, options);
-    const host = env.getPosix("DOCKER_HOST") orelse try @import("../runtime/local.zig").manage(a, env, .start);
+    const host = env.getPosix("DOCKER_HOST") orelse if (command == .bake)
+        try managedHost(a, env)
+    else
+        try @import("../runtime/local.zig").manage(a, env, .start);
     const builder = Buildx{ .host = host, .environ = env };
     // The original wick-native instance has default-load=true. A bare
     // context has no tag for the engine to import. Keep it in BuildKit.
@@ -62,29 +74,4 @@ pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]con
         env.getPosix("DOCKER_HOST") == null and env.getPosix("BUILDX_BUILDER") == null)
         return builder.run(.build, &.{ "--output=type=cacheonly", options[0] }, null);
     try builder.run(command, options, null);
-}
-
-fn printOnly(args: []const Str) bool {
-    // Only bypass engine startup for unambiguous local preview syntax.
-    var preview = false;
-    var value = false;
-    for (args) |arg| {
-        if (value) {
-            value = false;
-            continue;
-        }
-        if (std.mem.eql(u8, arg, "--print")) {
-            preview = true;
-        } else if (std.mem.eql(u8, arg, "-f") or std.mem.eql(u8, arg, "--file") or std.mem.eql(u8, arg, "--set") or std.mem.eql(u8, arg, "--builder")) {
-            value = true;
-        } else if (std.mem.startsWith(u8, arg, "-")) return false;
-    }
-    return preview and !value;
-}
-
-test "Bake preview respects option boundaries" {
-    try std.testing.expect(printOnly(&.{ "-f", "file.hcl", "--print", "target" }));
-    try std.testing.expect(!printOnly(&.{ "-f", "--print" }));
-    try std.testing.expect(!printOnly(&.{ "--print", "--print=false" }));
-    try std.testing.expect(!printOnly(&.{ "--", "--print" }));
 }

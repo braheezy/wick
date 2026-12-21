@@ -86,3 +86,13 @@ test "build arguments retain repeated options and embedded equals signs" {
     try std.testing.expectError(error.MissingValue, parse(a, &.{"--file"}));
     try std.testing.expectError(error.InvalidBuildOption, parse(a, &.{"--names=x"}));
 }
+
+test "Bake preview respects option boundaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = try parse(a, &.{ "--file=test.hcl", "--push", "--print" });
+    try std.testing.expect(opts.print and opts.push);
+    try std.testing.expect(!(try parse(a, &.{ "-f", "--print" })).print);
+    try std.testing.expectError(error.InvalidBuildOption, parse(a, &.{"--print=false"}));
+}

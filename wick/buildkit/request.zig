@@ -43,9 +43,9 @@ pub fn opt(r: *Request, key: Str, value: Str) !void {
 pub fn layout(r: *Request, key: Str, value: Str) !void {
     try r.stores.put(r.a, try u.fmt(r.a, "oci:{s}", .{key}), try r.path(value));
 }
-const Fields = struct {
+pub const Fields = struct {
     values: Map = .empty,
-    fn parse(a: A, input: Str) !Fields {
+    pub fn parse(a: A, input: Str) !Fields {
         var fields = Fields{};
         var s = input;
         while (s.len > 0) {
@@ -96,7 +96,31 @@ pub fn ssh(r: *Request, s: Str) !void {
     try r.agents.put(r.a, id, socket);
 }
 pub fn output(r: *Request, s: Str) !void {
-    var f = try Fields.parse(r.a, s);
+    try r.exportFields(try Fields.parse(r.a, s));
+}
+
+// Resolve the exporter by exact field name. A destination or a tag may
+// contain a comma, and the type need not be the first key in a Bake map.
+pub fn imageOutput(r: *Request, s: Str, names: Str, tar: Str) !bool {
+    var fields = try Fields.parse(r.a, s);
+    const kind = fields.values.get("type") orelse return error.ExpectedExporter;
+    if (eq(u8, kind, "cacheonly")) return false;
+    if (eq(u8, kind, "registry")) {
+        try fields.values.put(r.a, "type", "image");
+        try fields.values.put(r.a, "push", "true");
+    }
+    const docker = eq(u8, kind, "docker");
+    if (docker or u.is(kind, "registry", "image")) {
+        if (names.len != 0) try fields.values.put(r.a, "name", names);
+    }
+    const load = docker and !fields.values.contains("dest");
+    if (load) try fields.values.put(r.a, "dest", tar);
+    try r.exportFields(fields);
+    return load;
+}
+
+fn exportFields(r: *Request, fields: Fields) !void {
+    var f = fields;
     const kind = f.pop("type") orelse return error.ExpectedExporter;
     const dest = f.pop("dest");
     var target: ?Destination = null;

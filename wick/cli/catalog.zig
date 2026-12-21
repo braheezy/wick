@@ -73,7 +73,7 @@ pub const buildx = [_]Row{
     .{ .name = "use", .summary = "Select a builder for subsequent builds", .syntax = "NAME" },
     .{ .name = "rm", .summary = "Remove a builder name and retain the shared cache", .syntax = "NAME" },
     .{ .name = "build", .summary = "Build with explicit output options", .syntax = "[OPTIONS] PATH" },
-    .{ .name = "bake", .summary = "Build targets from HCL, JSON or Compose", .syntax = "[-f FILE] [--set KEY=VALUE] [--print] [TARGET...]" },
+    .{ .name = "bake", .summary = "Build targets or groups from HCL or JSON", .syntax = "[-f FILE] [--builder NAME] [--set TARGET.KEY=VALUE] [--load] [--push] [--print] [TARGET...]" },
     .{ .name = "version", .summary = "Show the Buildx version" },
     .{ .name = "imagetools", .summary = "Inspect or create registry manifests", .syntax = "inspect|create [OPTIONS] IMAGE..." },
 };

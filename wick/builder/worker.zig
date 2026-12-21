@@ -11,6 +11,7 @@ a: u.A,
 io: std.Io,
 dir: Str,
 current: Str,
+environ: std.process.Environ,
 
 endpoint: Str,
 lock: i32,
@@ -29,7 +30,7 @@ pub fn init(a: u.A, io: std.Io, env: std.process.Environ, cmd: profiles.Command)
         else => c.LOCK_SH,
     };
     if (c.flock(lock, mode | c.LOCK_NB) != 0) return error.BuilderLease;
-    return .{ .a = a, .io = io, .lock = lock, .dir = dir, .current = try u.fmt(a, "{s}/buildx/selected", .{root}), .endpoint = env.getPosix("BUILDKIT_HOST") orelse try u.fmt(a, "unix://{s}/buildkit.sock", .{root}) };
+    return .{ .a = a, .io = io, .lock = lock, .dir = dir, .environ = env, .current = try u.fmt(a, "{s}/buildx/selected", .{root}), .endpoint = env.getPosix("BUILDKIT_HOST") orelse try u.fmt(a, "unix://{s}/buildkit.sock", .{root}) };
 }
 pub fn deinit(w: Worker) void {
     _ = c.close(w.lock);
@@ -59,6 +60,18 @@ fn selected(w: Worker) !Str {
     const name = std.mem.trim(u8, data, " \r\n");
     return if (try w.exists(name)) name else native;
 }
+// Buildx v0.39.1 builder/builder.go resolves stored instances before contexts.
+// Context aliases are read-only and never change the persistent selection.
+fn forBuild(w: Worker, name: Str) !Str {
+    if (eq(u8, name, "default")) return native;
+    if (try w.exists(name)) return name;
+    const cfg = try @import("../runtime/registry.zig").load(w.a, w.io, w.environ);
+    const home = w.environ.getPosix("HOME") orelse return error.MissingHome;
+    const host = try u.fmt(w.a, "unix://{s}/.wick/docker.sock", .{home});
+    if (try cfg.matchesEngine(name, host)) return native;
+    return error.UnknownBuilder;
+}
+
 pub fn select(w: Worker, cmd: profiles.Command, preferred: ?Str, args: []const Str) !Str {
     const active = try w.selected();
     if (cmd == .create) {
@@ -69,6 +82,7 @@ pub fn select(w: Worker, cmd: profiles.Command, preferred: ?Str, args: []const S
         return opts.name;
     }
     var name = preferred orelse active;
+    if (cmd == .build or cmd == .bake) return w.forBuild(name);
     if (cmd == .use or cmd == .rm) name = args[0];
     if (cmd == .inspect) for (args) |arg| {
         if (!eq(u8, arg, "--bootstrap")) name = arg;

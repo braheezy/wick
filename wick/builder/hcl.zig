@@ -68,7 +68,14 @@ fn value(p: *Parser, depth: u8) anyerror!V {
         while (!try p.take(']')) try list.append(try p.value(depth + 1));
         return .{ .array = list };
     }
-    return u.parse(p.a, try p.token());
+    const raw = try p.token();
+    // A bare traversal and a single interpolation refer to the same value.
+    if (std.ascii.isAlphabetic(raw[0]) or raw[0] == '_') {
+        if (!u.is(raw, "true", "false") and !u.eq(u8, raw, "null")) {
+            return .{ .string = try std.mem.concat(p.a, u8, &.{ "${", raw, "}" }) };
+        }
+    }
+    return u.parse(p.a, raw);
 }
 pub fn parse(a: u.A, text: Str) !V {
     var p = Parser{ .a = a, .rest = text };

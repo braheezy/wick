@@ -45,6 +45,38 @@ A bare context builds into cache. Explicit loading of untagged images
 remains unsupported. Verify with
 `python3 wick/harness/builder_profiles_test.py zig-out/bin/wick`.
 
+## Local Bake
+
+`wick buildx bake` reads a local docker-bake.hcl by default. Use `-f` for
+another HCL or JSON file. The native parser handles literals, bare references,
+simple interpolation, groups, inheritance and matrix targets. Full HCL
+expressions and functions remain open. Run the following from the repo root.
+
+```sh
+python3 wick/harness/bake_plan_test.py zig-out/bin/wick
+python3 wick/harness/builder_profiles_test.py zig-out/bin/wick
+python3 wick/harness/buildx_registry_test.py zig-out/bin/wick
+```
+
+The first test compares offline `--print` plans with Buildx v0.39.1. The
+others use isolated homes and disposable VMs. They cover the project command
+forms using synthetic groups and scratch images, including the ci-php group.
+
+```sh
+wick buildx bake --builder "$(wick context show)" --set web.platform=linux/arm64 web
+wick buildx bake -f docker-bake.hcl ci-amd64
+wick buildx bake -f docker-bake.hcl --set web-arm64.output=type=registry ci-arm64
+wick buildx bake -f docker-bake.hcl ci-php
+```
+
+For build and bake, an explicit builder name selects a saved profile first.
+The default context and names whose Docker endpoint matches Wick's managed
+socket select wick-native without changing the saved profile. Other context
+endpoints are unsupported. Automatic loading applies only to tagged native
+results. To publish an image, select its export explicitly. Inputs referenced
+only through `target:` use cache-only output and a temporary OCI layout.
+Selecting the same input directly or through a group enables its own exports.
+
 ## Registry acceptance
 
 Run `python3 wick/harness/buildx_registry_test.py zig-out/bin/wick` with

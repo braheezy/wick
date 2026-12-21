@@ -65,6 +65,21 @@ fn listContexts(cfg: Config, base: Str, current: Str) !void {
     }
     return error.TooManyContexts;
 }
+// Docker CLI v29.10.2 cli/context/store stores endpoints under the hashed name.
+// Never redirect a named context for another daemon to the managed worker.
+pub fn matchesEngine(cfg: Config, name: Str, host: Str) !bool {
+    const path = try fmt(cfg.a, "{s}/contexts/meta/{s}/meta.json", .{ cfg.root, &u.hash(name) });
+    const data = u.read(cfg.a, cfg.io, path, limit) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    const doc = try u.parse(cfg.a, data);
+    if (!eq(u8, try u.field(doc, "Name"), name)) return error.InvalidContext;
+    const endpoints = u.get(doc, "Endpoints") orelse return error.InvalidContext;
+    const docker = u.get(endpoints, "docker") orelse return error.InvalidContext;
+    return eq(u8, try u.field(docker, "Host"), host);
+}
+
 fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
     const a = cfg.a;
     var args = u.Args{ .list = argv };
