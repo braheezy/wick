@@ -8,7 +8,7 @@ const plan = @import("plan.zig");
 const wire = @import("wire.zig");
 const Str = []const u8;
 
-const Options = struct {
+pub const Options = struct {
     commands: @import("commands.zig").Options,
     code: *u8,
     host: Str,
@@ -275,7 +275,7 @@ pub const Engine = struct {
         };
     }
 
-    fn mutate(self: *Engine, action: plan.Action, id: Str, grace_s: u8) !void {
+    pub fn mutate(self: *Engine, action: plan.Action, id: Str, grace_s: u8) !void {
         const previous = self.response.receive_timeout_s;
         defer self.response.receive_timeout_s = previous;
         self.response.receive_timeout_s += grace_s;

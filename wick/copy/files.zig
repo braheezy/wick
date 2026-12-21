@@ -20,6 +20,16 @@ pub fn perform(io: Io, bytes: []u8, n: usize) !usize {
     const parent = try root.walkParent(io, .cwd(), path, false);
     defer parent.close(io);
     const leaf = if (std.mem.indexOfScalar(u8, path, '/') != null) std.fs.path.basename(path) else path;
+    if (verb == 'D') {
+        // Watch only unlinks known files. Never remove a directory or follow a link.
+        if (std.mem.eql(u8, path, ".") or n != end + 2) return error.BadPath;
+        if ((try parent.statFile(io, leaf, .{ .follow_symlinks = false })).kind != .file) {
+            return error.UnsupportedType;
+        }
+        try parent.deleteFile(io, leaf);
+        bytes[0] = '+';
+        return 1;
+    }
     if (verb == 'P') {
         const dir = try parent.openDir(io, leaf, .{ .follow_symlinks = false });
         defer dir.close(io);

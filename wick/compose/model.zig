@@ -165,6 +165,16 @@ fn string(v: Value) !Str {
     return v.string;
 }
 
+fn pullPolicy(service: *const Map, value: Value) !void {
+    const policy = try string(value);
+    if (!std.mem.eql(u8, policy, "missing") and
+        !std.mem.eql(u8, policy, "never") and
+        !std.mem.eql(u8, policy, "build")) return error.UnsupportedPullPolicy;
+    if (std.mem.eql(u8, policy, "build") and !service.contains("build")) {
+        return error.MissingBuild;
+    }
+}
+
 fn normalizeService(
     arena: Allocator,
     service: *Map,
@@ -191,15 +201,7 @@ fn normalizeService(
             .secrets => try @import("secrets.zig").serviceGrants(arena, v.*),
             .build => v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars),
             .platform => try @import("build_config.zig").platform(v.*),
-            .pull_policy => {
-                const policy = try string(v.*);
-                if (!std.mem.eql(u8, policy, "missing") and
-                    !std.mem.eql(u8, policy, "never") and
-                    !std.mem.eql(u8, policy, "build")) return error.UnsupportedPullPolicy;
-                if (std.mem.eql(u8, policy, "build") and !service.contains("build")) {
-                    return error.MissingBuild;
-                }
-            },
+            .pull_policy => try pullPolicy(service, v.*),
             .image => {
                 const image = try string(v.*);
                 if (image.len == 0 or std.mem.findAny(u8, image, " \r\n\t") != null) {
@@ -231,6 +233,7 @@ fn normalizeService(
             },
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},
+            .develop => try @import("develop.zig").normalize(arena, directory, v, vars),
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),

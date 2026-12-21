@@ -20,28 +20,37 @@ pub fn init(a: u.A, h: @import("hpack.zig").Headers) !Filter {
             std.mem.replaceScalar(u8, bytes, '+', ' ');
             value = std.Uri.percentDecodeInPlace(bytes);
         }
-        const negative = std.mem.startsWith(u8, value, "!");
-        if (negative) value = value[1..];
-        value = std.mem.trim(u8, value, "/");
-        if (u.is(value, ".", "")) {
-            if (exclude) continue;
-            value = "**";
-        }
-        if (value.len > 1024 or std.mem.findScalar(u8, value, 0) != null) return error.InvalidPattern;
-        const list = if (exclude) &result.exclude else &result.include;
-        if (list.items.len >= 1024) return error.TooManyPatterns;
-        try list.append(a, .{ .value = value, .negated = negative });
-        if (exclude and negative) result.reincluded = true;
+        try result.add(a, value, exclude);
     }
     return result;
 }
+pub fn add(self: *Filter, a: u.A, raw: Str, exclude: bool) !void {
+    var value = raw;
+    const negative = std.mem.startsWith(u8, value, "!");
+    if (negative) value = value[1..];
+    value = std.mem.trim(u8, value, "/");
+    if (u.is(value, ".", "")) {
+        if (exclude) return;
+        value = "**";
+    }
+    if (value.len > 1024 or std.mem.findScalar(u8, value, 0) != null) return error.InvalidPattern;
+    const list = if (exclude) &self.exclude else &self.include;
+    if (list.items.len >= 1024) return error.TooManyPatterns;
+    try list.append(a, .{ .value = value, .negated = negative });
+    if (exclude and negative) self.reincluded = true;
+}
+
 pub fn allowed(f: Filter, path: Str, dir: bool) !bool {
+    return f.allowedFrom(path, dir, false);
+}
+
+pub fn allowedFrom(f: Filter, path: Str, dir: bool, inherited_exclusion: bool) !bool {
     var included = f.include.items.len == 0;
     for (f.include.items) |rule| {
         if (try matches(rule.value, path)) included = !rule.negated else if (dir and !rule.negated and (std.mem.startsWith(u8, rule.value, path) or std.mem.indexOfAny(u8, rule.value, "*?[") != null)) included = true;
     }
     if (!included) return false;
-    var excluded = false;
+    var excluded = inherited_exclusion;
     for (f.exclude.items) |rule| if (try matches(rule.value, path)) {
         excluded = !rule.negated;
     };

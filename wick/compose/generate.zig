@@ -31,6 +31,20 @@ pub fn main(init: std.process.Init) !void {
         try properties(out, base);
     }
     try properties(out, service);
+    const develop = defs.get("development").?.object;
+    try out.writeAll("};\npub const Develop = enum {\n");
+    try properties(out, develop);
+    const rules = develop.get("properties").?.object.get("watch").?.object;
+    const rule = rules.get("items").?.object;
+    try out.writeAll("};\npub const Watch = enum {\n");
+    try properties(out, rule);
+    try out.writeAll("};\npub const Hook = enum {\n");
+    try properties(out, defs.get("service_hook").?.object);
+    try out.writeAll("};\npub const WatchAction = enum {\n");
+    const action = rule.get("properties").?.object.get("action").?.object;
+    for (action.get("enum").?.array.items) |item| {
+        try out.print("    @\"{f}\",\n", .{std.zig.fmtString(item.string)});
+    }
     const extends = service.get("properties").?.object.get("extends").?.object;
     try out.writeAll("};\npub const Extends = enum {\n");
     try properties(out, extends.get("oneOf").?.array.items[1].object);

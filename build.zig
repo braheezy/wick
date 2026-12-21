@@ -194,6 +194,12 @@ pub fn build(b: *std.Build) void {
     release.addOption([]const u8, "version", b.option([]const u8, "wick-version", "Wick release version") orelse @import("build.zig.zon").version);
     client.root_module.addOptions("release", release);
     client.root_module.addImport("yaml", yaml.module("yaml"));
+    const watch_events = b.createModule(.{ .root_source_file = hostBindings(b, .events) });
+    watch_events.linkFramework("CoreServices", .{});
+    watch_events.linkFramework("CoreFoundation", .{});
+    const feed = b.createModule(.{ .root_source_file = b.path("src/hvf/Feed.zig") });
+    feed.addImport("events", watch_events);
+    client.root_module.addImport("watch_feed", feed);
     addCompose(b, client, check);
     client.root_module.addImport("buildkit", protocol_module);
     const install_client = b.step("wick-client", "Install the native Wick client");

@@ -117,6 +117,9 @@ fn load(self: *Resolver, directory: Str, file: Str) !Document {
 // Absolute paths from deeper ancestors survive further inheritance unchanged.
 pub fn rebase(arena: Allocator, directory: Str, service: Map) !void {
     const local = @import("build_config.zig").local;
+    if (service.get("develop")) |develop| {
+        try @import("develop.zig").rebase(arena, directory, develop);
+    }
     if (service.getPtr("build")) |build| {
         if (build.* == .string) {
             build.* = try local(arena, directory, build.*);

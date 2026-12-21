@@ -49,6 +49,7 @@ pub const compose = [_]Row{
     .{ .name = "plan", .summary = "Preview startup", .syntax = "[--remove-orphans] [SERVICE...]" },
     .{ .name = "build", .summary = "Build service images", .syntax = "[--builder NAME] [--with-dependencies] [--print] [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]" },
     .{ .name = "Lifecycle", .summary = "" },
+    .{ .name = "watch", .summary = "Watch local files and update running services", .syntax = "[--no-up] [--quiet] [--prune] [SERVICE...]" },
     .{ .name = "up", .summary = "Create and start services", .syntax = "[OPTIONS] [SERVICE...]" },
     .{ .name = "start", .summary = "Start existing containers", .syntax = "[SERVICE...]" },
     .{ .name = "stop", .summary = "Stop services", .syntax = "[-t SECONDS] [SERVICE...]" },

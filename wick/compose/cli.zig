@@ -50,6 +50,7 @@ const Invocation = struct {
     preserve: bool = false,
     remove_orphans: bool = false,
     wait_ready: bool = false,
+    watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
     output: Output = .json,
 
@@ -71,7 +72,12 @@ const Invocation = struct {
             return self.pull.?.parse(arena, flags, &self.selection);
         }
         if (eq(u8, name, "config")) return self.config(flags);
-        const op = std.meta.stringToEnum(plan.Command, name) orelse return error.Usage;
+        self.watch.standalone = eq(u8, name, "watch");
+        self.watch.enabled = self.watch.standalone;
+        const op = if (self.watch.standalone)
+            plan.Command.up
+        else
+            std.meta.stringToEnum(plan.Command, name) orelse return error.Usage;
         self.command = op;
         self.resolve_files = switch (op) {
             .up, .plan, .run => true,
@@ -163,7 +169,9 @@ const Invocation = struct {
         var i: usize = 0;
         while (i < flags.len) : (i += 1) {
             const arg = flags[i];
-            if (eq(u8, arg, "--dry-run")) {
+            if (op == .up and self.watch.parse(arg)) {
+                continue;
+            } else if (eq(u8, arg, "--dry-run")) {
                 self.dry = true;
             } else if (eq(u8, arg, "-t") or eq(u8, arg, "--timeout") or
                 std.mem.startsWith(u8, arg, "--timeout="))
@@ -203,7 +211,10 @@ const Invocation = struct {
                 self.builds.mode = .never;
             } else return error.Usage;
         }
-        if (startup and !detached and !self.wait_ready) return error.Usage;
+        if (self.watch.enabled) {
+            if (detached or self.wait_ready or self.preserve) return error.Usage;
+            if (self.watch.standalone and self.builds.mode == .auto) self.builds.mode = .force;
+        } else if (startup and !detached and !self.wait_ready) return error.Usage;
     }
 
     fn next(args: Args, index: *usize) ![:0]const u8 {
@@ -257,10 +268,15 @@ pub fn run(
     if (command) |op| {
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
         builds.directory = std.mem.span(absolute);
-        return @import("execute.zig").run(arena, result.object, .{
+        const execute = @import("execute.zig");
+        const offline = options.watch.enabled or (op == .build and (options.dry or builds.print));
+        const execution = execute.Options{
             .commands = options.commands,
             .code = code,
-            .host = if (environ.getPosix("DOCKER_HOST") == null and !(op == .build and (options.dry or builds.print))) try @import("../runtime/local.zig").manage(arena, environ, .start) else host,
+            .host = if (environ.getPosix("DOCKER_HOST") == null and !offline)
+                try @import("../runtime/local.zig").manage(arena, environ, .start)
+            else
+                host,
             .environ = environ,
             .builds = builds.*,
             .policy = .{
@@ -275,7 +291,11 @@ pub fn run(
             .parallel = options.parallel orelse wire.parallel_default,
             .command = op,
             .dry = options.dry or op == .plan,
-        }, out);
+        };
+        if (options.watch.enabled) {
+            return @import("watch.zig").run(arena, result.object, execution, options.watch);
+        }
+        return execute.run(arena, result.object, execution, out);
     }
     switch (options.output) {
         .profiles => for (selection.declared.keys()) |key| try out.print("{s}\n", .{key}),

@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as home:
     version = run("compose", "version", "--short").strip()
     assert json.loads(run("compose", "version", "-f", "json")) == {"version": version}
     assert not (Path(home) / ".wick").exists()
-    for path in ("compose", "compose version", "compose pull", "compose up", "buildx bake", "buildx imagetools create", "buildx imagetools inspect", "run", "engine config", "engine autostart", "network", "network inspect"):
+    for path in ("compose", "compose watch", "compose version", "compose pull", "compose up", "buildx bake", "buildx imagetools create", "buildx imagetools inspect", "run", "engine config", "engine autostart", "network", "network inspect"):
         page = run("help", *path.split())
         assert page == run(*path.split(), "--help")
         assert "wick " + path in page and "\033" not in page
@@ -78,6 +78,27 @@ with tempfile.TemporaryDirectory() as home:
         assert b"Global options:" in page
         assert (b"\033[38;5;141m" in page) == colored
     assert "Usage" in run("help", "network", "inspect")
+    Path(home, "watch.yml").write_text("""
+name: offline
+services:
+  app:
+    image: alpine
+    develop:
+      watch: [{action: sync, path: ., target: /srv}]
+  other:
+    image: alpine
+    profiles: [dev]
+    develop:
+      watch: [{action: restart, path: missing}]
+""")
+    args = ("compose", "-f", "watch.yml")
+    assert run(*args, "watch", "--dry-run").startswith("app sync ")
+    assert "app sync" in run(*args, "up", "-w", "--dry-run")
+    for flags in (("up", "-w", "-d"), ("watch", "--dry-run", "other")):
+        failed = subprocess.run([wick, *args, *flags], cwd=home, env=env, capture_output=True,
+                                timeout=5)
+        assert failed.returncode != 0, flags
+    assert not Path(home, ".wick").exists()
     assert run("context", "show").strip() == "default"
     assert "buildx" in run("buildx", "version")
     Path(home, "docker-bake.hcl").write_text(BAKE)

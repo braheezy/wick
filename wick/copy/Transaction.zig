@@ -36,6 +36,11 @@ fn pathOf(route: Str, buf: []u8) !Str {
     return raw;
 }
 
+pub fn matches(action: Str, method: Str) bool {
+    return std.mem.eql(u8, action, "/archive") or
+        (std.mem.eql(u8, action, "/wick-watch-file") and std.mem.eql(u8, method, "DELETE"));
+}
+
 pub fn start(slot: *Server, fd: i32, req: Server.Request) !void {
     const primary = slot.primary();
     const catalog = &primary.volume_store;
@@ -44,7 +49,17 @@ pub fn start(slot: *Server, fd: i32, req: Server.Request) !void {
     if (primary.pool == null or !primary.streams or !primary.volumes or catalog.op != .idle or
         (slot.state != .running and !slot.root_saved))
         return Server.respond(fd, "409 Conflict", "{\"message\":\"copy requires a running or retained container\"}");
-    const verb: u8 = if (std.mem.eql(u8, req.method, "HEAD")) 'H' else if (std.mem.eql(u8, req.method, "GET")) 'G' else if (std.mem.eql(u8, req.method, "PUT")) 'P' else return error.BadMethod;
+    const verb: u8 = if (std.mem.eql(u8, req.method, "HEAD"))
+        'H'
+    else if (std.mem.eql(u8, req.method, "GET"))
+        'G'
+    else if (std.mem.eql(u8, req.method, "PUT"))
+        'P'
+    else if (std.mem.eql(u8, req.method, "DELETE") and
+        std.mem.endsWith(u8, std.mem.sliceTo(req.path, '?'), "/wick-watch-file"))
+        'D'
+    else
+        return error.BadMethod;
     var path_buf: [wire.path_max * 3]u8 = undefined;
     const path = try pathOf(req.path, &path_buf);
     const self = &catalog.copy;
@@ -96,7 +111,7 @@ fn reply(self: *Self, fd: i32, ok: bool, socket: ?*Transfer) !void {
     if (!ok or data.len == 0) return Server.respond(fd, "400 Bad Request", "{\"message\":\"archive operation failed\"}");
     if (data[0] == 'N') return Server.respond(fd, "404 Not Found", "{\"message\":\"no such container path\"}");
     if (data[0] != '+') return Server.respond(fd, "400 Bad Request", "{\"message\":\"unsupported path or archive\"}");
-    if (self.verb == 'P') return Server.respond(fd, "200 OK", "");
+    if (self.verb == 'P' or self.verb == 'D') return Server.respond(fd, "200 OK", "");
     const end = std.mem.findScalar(u8, data, '\n') orelse return error.InvalidMetadata;
     if (end > 4096) return error.InvalidMetadata;
     var encoded: [5500]u8 = undefined;

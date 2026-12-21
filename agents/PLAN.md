@@ -30,6 +30,10 @@ alone does not establish engine support.
    with `python3 wick/harness/compose_orphans_test.py zig-out/bin/wick`.
    Run `python3 wick/harness/exec_tty_test.py zig-out/bin/wick` for Docker and
    Compose terminal exec, resize, interrupt and terminal restoration.
+   Verify [Develop watch](COMPOSE.md#develop-and-watch) with
+   `python3 -B wick/harness/compose_watch_test.py zig-out/bin/wick`.
+   Remaining watch work includes large-file streaming, directory metadata,
+   service log multiplexing and scoped dangling-image cleanup.
    Port 80 binding for the default service user remains open. The curl fixture uses 8080.
 2. Extend Docker lifecycle tests for ephemeral loopback ports and
    templates. Use disposable resources. Verify age-filtered system pruning

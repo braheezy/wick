@@ -372,6 +372,9 @@ test {
     _ = @import("container/secret_source.zig");
     _ = @import("container/runtime_secrets.zig");
     _ = @import("compose/model.zig");
+    _ = @import("compose/develop.zig");
+    _ = @import("compose/watch_tree.zig");
+    _ = @import("compose/watch_sync.zig");
     _ = @import("compose/plan.zig");
     _ = @import("compose/execute.zig");
     _ = @import("compose/cli.zig");

@@ -802,7 +802,9 @@ fn waitReady(self: *Server, fd: i32, allow_unprobed: bool) !void {
 
 fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8, post: bool) !void {
     std.debug.assert(self.state != .empty);
-    if (std.mem.eql(u8, action, "/archive")) return @import("copy/Transaction.zig").start(self, fd, request);
+    if (@import("copy/Transaction.zig").matches(action, request.method)) {
+        return @import("copy/Transaction.zig").start(self, fd, request);
+    }
     if (post and (std.mem.eql(u8, action, "/wick-ready") or std.mem.eql(u8, action, "/wick-health")))
         return self.waitReady(fd, std.mem.eql(u8, action, "/wick-ready"));
     if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))

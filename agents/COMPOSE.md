@@ -35,6 +35,68 @@ services:
 YAML
 ```
 
+## Develop and watch
+
+Use `wick compose watch [SERVICE...]` to build and start a development
+project, or `wick compose watch --no-up` to attach to existing containers.
+The standalone command leaves services running on exit. Use
+`wick compose up --watch` (or `-w`) for a foreground session that stops
+the selected project on SIGINT or SIGTERM. It prints watch actions. A second terminal can run `wick compose logs -f`.
+Preview selected rules offline with `wick compose watch --dry-run`.
+Source paths must already exist. Restart watch after editing rules or ignore files.
+
+```yaml
+services:
+  web:
+    build: .
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /app/src
+          initial_sync: true
+          include: ["**/*.zig"]
+          ignore: ["generated/"]
+        - action: sync+exec
+          path: ./settings.json
+          target: /app/settings.json
+          exec:
+            command: ["/app/reload"]
+            working_dir: /app
+            environment: {MODE: dev}
+        - action: rebuild
+          path: ./build.zig.zon
+```
+
+The [Develop specification](https://docs.docker.com/reference/compose-file/develop/)
+and the pinned Compose schema supply the rule model. `restart` and
+`sync+restart` honor the service stop grace period. Wick batches saves for
+75 ms, builds changed services before recreation, then copies data to all
+running replicas before restart or exec. A rebuild takes priority over
+restart and exec for the same service. Initial sync uploads matching files at
+startup and after replacement without running hooks or deleting unknown files.
+Hook command, user, working directory and environment use Wick's regular
+noninteractive exec restrictions. Privileged hooks fail before startup.
+
+The macOS FSEvents callback wakes the CLI through a pipe. The CLI rescans
+affected rules, comparing inode, size, mtime and ctime. It applies build
+context .dockerignore patterns before rule filters. Directories named .git
+and symlinks are skipped. The CLI sends regular files through the bounded
+archive API. A private DELETE /containers/{id}/wick-watch-file?path=...
+unlinks a single regular file without traversing links. Renames appear as
+deletion and creation. Empty directories and symlinks are not mirrored.
+Limits are 128 rules, 65,536 directory entries and 8 MiB of file names per
+rule, 40 levels of source directories and just under 16 MiB per file.
+Watch scans and transfers run serially. Changes during work trigger another
+batch. A failed batch is reported and the session stays available for edits.
+Use `--quiet` to hide build output. Wick only prunes dangling images when
+`--prune` is explicit because its prune endpoint is engine-wide.
+
+Run `zig build wick-compose-test` to compare normalized projects and invalid
+rules, then `python3 -B wick/harness/compose_watch_test.py zig-out/bin/wick`
+with the signed runtime for all five actions, excludes, atomic saves,
+deletions, hook environment, scaled services, rebuild and interruption.
+
 ## Verified scope
 
 Use one YAML or JSON document per [Compose file](#project-overrides).

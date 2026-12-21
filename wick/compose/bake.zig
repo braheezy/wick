@@ -17,6 +17,7 @@ pub const Options = struct {
     builder: ?Str = null,
     directory: Str = ".",
     print: bool = false,
+    quiet: bool = false,
     dry: bool = false,
     dependencies: bool = false,
     pull: bool = false,
@@ -315,9 +316,13 @@ pub const Solve = struct {
         };
         var buf: [4]u8 = undefined;
         const base = [_]Str{ "--load", "--file", "-" };
-        var argv: [base.len + 2 + model.services_max]Str = undefined;
+        var argv: [base.len + 3 + model.services_max]Str = undefined;
         @memcpy(argv[0..base.len], &base);
         var count: usize = base.len;
+        if (self.opts.quiet) {
+            argv[count] = "--quiet";
+            count += 1;
+        }
         if (jobs_flag) {
             argv[count] = "--jobs";
             argv[count + 1] = try std.fmt.bufPrint(&buf, "{d}", .{self.limit});

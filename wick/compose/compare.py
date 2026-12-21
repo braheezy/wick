@@ -17,6 +17,31 @@ services:
 """
 
 CASES = {
+    "develop": """
+name: sample
+services:
+  web:
+    image: alpine
+    develop:
+      watch:
+        - action: sync+exec
+          path: ./src
+          target: /srv
+          initial_sync: true
+          ignore: '*.go'
+          include: ['a', 'b']
+          exec:
+            command: echo "two words"
+            user: app
+            working_dir: /foo
+            environment: [A=one, UNSET_WICK_HOOK]
+            privileged: false
+        - {action: restart, path: .}
+        - {action: sync, path: ./foo, target: /foo, initial_sync: false}
+
+        - {action: sync+restart, path: config, target: /settings}
+        - {action: rebuild, path: Dockerfile}
+""",
     "yaml-scalars": r"""---
 name: demo
 x-user: &uid "1001"
@@ -370,6 +395,11 @@ services:
 }
 
 INVALID = {
+    "watch-action": "services: {app: {image: alpine, develop: {watch: [{path: ., action: run}]}}}",
+    "watch-target": "services: {app: {image: alpine, develop: {watch: [{path: ., action: sync}]}}}",
+    "watch-path": "services: {app: {image: alpine, develop: {watch: [{action: restart}]}}}",
+    "watch-extra": "services: {app: {image: alpine, develop: {watch: [{action: restart, path: ., typo: bad}]}}}",
+    "watch-hook": "services: {app: {image: alpine, develop: {watch: [{path: ., action: sync+exec, target: /app, exec: {user: app}}]}}}",
     "numeric-user": "name: demo\nservices: {app: {image: alpine, user: 1234}}",
     "both-networks": "name: demo\nservices: {app: {image: alpine, networks: [default], network_mode: none}}",
     "unknown-network": "name: demo\nservices: {app: {image: alpine, networks: [missing]}}",

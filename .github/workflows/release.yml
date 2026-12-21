@@ -125,17 +125,11 @@ jobs:
         with:
           ref: ${{ needs.verify.outputs.revision }}
           persist-credentials: false
-      - name: Prepare formula from published bottle metadata
-        id: formula
+      - name: Read published bottle metadata
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > release.json
-          curl -fsSL "https://api.github.com/repos/braheezy/homebrew-tap/contents/Formula/wick.rb?ref=main" > tap.json
-          python3 -I .github/homebrew/formula.py publish "$GITHUB_REF_NAME" "$(git rev-parse HEAD)"
-          if test -f update.json; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
+        run: gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" > release.json
       - name: Mint tap-only token
-        if: steps.formula.outputs.changed == 'true'
         id: app
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
@@ -144,6 +138,15 @@ jobs:
           owner: braheezy
           repositories: homebrew-tap
           permission-contents: write
+      - name: Read current tap formula
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh api "repos/braheezy/homebrew-tap/contents/Formula/wick.rb?ref=main" > tap.json
+      - name: Prepare formula from published bottle metadata
+        id: formula
+        run: |
+          python3 -I .github/homebrew/formula.py publish "$GITHUB_REF_NAME" "$(git rev-parse HEAD)"
+          if test -f update.json; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
       - name: Update only Formula/wick.rb
         if: steps.formula.outputs.changed == 'true'
         env:
