@@ -167,7 +167,8 @@ pub fn build(b: *std.Build) void {
     const nat = b.option(bool, "wick-nat", "Enable Wick IPv4 through libslirp") orelse managed_profile;
     const generated_bindings = hostBindings(b, .hvf);
     const bindings = b.createModule(.{ .root_source_file = generated_bindings });
-    const slirp = wickSlirp(b, target, optimize);
+    const libslirp = @import("wick/network/slirp/library.zig").build(b, target, optimize);
+    const slirp = wickSlirp(b, target, optimize, libslirp);
     const generate_hvf = b.step("hvf-bindings", "Generate Zig bindings from the selected macOS SDK");
     generated_bindings.addStepDependencies(generate_hvf);
     wisp.addImport("hvf", bindings);
@@ -464,6 +465,7 @@ pub fn build(b: *std.Build) void {
     });
     addEmbedExample(b, wisp, target, optimize, archive, recovery);
     const builder = addBuilder(b, wisp, slirp, target, optimize, archive);
+    builder.dependOn(&b.addInstallFile(libslirp.license, "share/wick/LICENSE.libslirp").step);
     const pack = b.addRunArtifact(archive);
     pack.addArtifactArg(init);
     if (wick or replay or scale) {
@@ -1049,27 +1051,19 @@ fn addKernelTarget(b: *std.Build, driver: *std.Build.Step.Compile, context: ?[]c
     }
 }
 
-// Use one installation for both the translated ABI and the dylib. Only
-// the builder, NAT-enabled engine and network tests depend on this module.
+// Only the builder, NAT-enabled engine and network tests link libslirp.
 fn wickSlirp(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    network: @import("wick/network/slirp/library.zig").Network,
 ) *std.Build.Module {
-    const prefix = b.option(
-        []const u8,
-        "libslirp-prefix",
-        "libslirp installation with include/ and lib/ (default /opt/homebrew/opt/libslirp)",
-    ) orelse "/opt/homebrew/opt/libslirp";
-    const paths: SlirpPaths = .{
-        .include = b.pathJoin(&.{ prefix, "include" }),
-        .library = b.pathJoin(&.{ prefix, "lib/libslirp.dylib" }),
-    };
     const slirp = b.createModule(.{
-        .root_source_file = hostBindings(b, .{ .wick_nat = paths }),
+        .root_source_file = hostBindings(b, .{ .wick_nat = network.include }),
         .target = target,
     });
-    slirp.addObjectFile(.{ .cwd_relative = paths.library });
+    slirp.linkLibrary(network.library);
+    slirp.linkSystemLibrary("resolv", .{ .use_pkg_config = .no });
 
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = wickRoot(b, .nat_test),
@@ -1079,14 +1073,13 @@ fn wickSlirp(
         .imports = &.{.{ .name = "c", .module = slirp }},
     }) });
     const run = b.addRunArtifact(tests);
-    // Exercise the currently installed dylib even if the test binary is cached.
+    // Port binding and listener cleanup need to run on every invocation.
     run.has_side_effects = true;
     b.step("wick-nat-test", "Exercise libslirp forwarding without a VM").dependOn(&run.step);
     return slirp;
 }
 
-const SlirpPaths = struct { include: []const u8, library: []const u8 };
-const HostAbi = union(enum) { hvf, events, wick_nat: SlirpPaths, wick_zlib };
+const HostAbi = union(enum) { hvf, events, wick_nat: std.Build.LazyPath, wick_zlib };
 
 fn hostBindings(b: *std.Build, kind: HostAbi) std.Build.LazyPath {
     const translate = b.addSystemCommand(&.{
@@ -1108,21 +1101,7 @@ fn hostBindings(b: *std.Build, kind: HostAbi) std.Build.LazyPath {
         .wick_zlib => "wick/abi/zlib.h",
     }));
     const output = translate.addOutputFileArg(b.fmt("{s}.zig", .{@tagName(kind)}));
-    if (kind == .wick_nat) {
-        const paths = kind.wick_nat;
-        translate.addArg(paths.include);
-        const header = b.pathJoin(&.{ paths.include, "slirp/libslirp.h" });
-        for ([_][]const u8{ header, paths.library }) |path| {
-            std.Io.Dir.cwd().access(b.graph.io, path, .{}) catch |err| {
-                const msg = b.fmt(
-                    "Cannot access {s} ({t}). Run 'brew install libslirp' or set -Dlibslirp-prefix.",
-                    .{ path, err },
-                );
-                translate.step.dependOn(&b.addFail(msg).step);
-                break;
-            };
-        }
-    }
+    if (kind == .wick_nat) translate.addDirectoryArg2(kind.wick_nat, .{});
     // SDK headers can change independently of the repository inputs.
     translate.has_side_effects = true;
     return output;

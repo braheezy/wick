@@ -641,7 +641,7 @@ the Mac. A different process can acquire a port between preflight and start.
 The engine rolls back any listeners it added for the failed start. A
 previous container already removed for replacement cannot be restored.
 
-Run the BusyBox regression with libslirp, Docker Hub access and the pinned
+Run the BusyBox regression with Docker Hub access and the pinned
 kernel. It publishes five ports across three services, holds a request
 through a sibling restart and replacement, and tests rollback and reuse.
 
@@ -741,7 +741,7 @@ The original kill deadline still applies. Zero timeout skips draining.
 [Relay limits](NETWORK.md#service-vip) apply across both listeners.
 
 Run the five-slot BusyBox regression using the same staging directory as
-the replica check above and a host with libslirp installed.
+the replica check above.
 
 ```sh
 zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true -Dwick-nat=true \
@@ -1337,8 +1337,8 @@ stores persist when the same paths are reused.
 
 Use a disposable ext4 seed prepared as in [VOLUMES.md](VOLUMES.md).
 The test copies the seed, authorizes a fresh source directory and creates
-its own store. It requires Docker CLI, libslirp,
-a network connection for Alpine and the pinned ARM64 guest kernel.
+its own store. It requires Docker CLI, a network connection for Alpine and
+the pinned ARM64 guest kernel.
 
 ```sh
 zig build wick-compose-stack -Dwick=true -Dtree=true -Dwick-volumes=true \

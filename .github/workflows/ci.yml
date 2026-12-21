@@ -43,8 +43,11 @@ jobs:
 
       - name: Build release binaries
         run: |
-          brew install dtc libslirp
+          brew install dtc
           zig build install wick-components wick-nat-test -Dmanaged -Doptimize=ReleaseSafe
+          for exe in zig-out/bin/wick zig-out/libexec/{wick-engine,wick-builder}; do
+            otool -L "$exe" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print; exit 1 }'
+          done
           zig-out/bin/wick engine status
           zig-out/bin/wisp-diagnostic
           python3 wick/harness/offline_cli_test.py zig-out/bin/wick

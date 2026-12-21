@@ -90,35 +90,41 @@ source address. There is no replay, TLS termination or HTTP routing.
 
 ## Building with libslirp
 
-The managed engine and the standalone builder share one Zig translation
-of [libslirp v4.9.8's public header](https://gitlab.freedesktop.org/slirp/libslirp/-/blob/v4.9.8/src/libslirp.h).
-Wick uses SlirpConfig v6 and the socket poll callbacks. The builder needs
-the library for its private BuildKit socket even when the engine is built
-without NAT. Wisp, the Wick client and the default `zig build check` have
-no libslirp dependency.
+The managed engine and standalone builder statically link the same private
+build of [libslirp v4.9.8](https://gitlab.freedesktop.org/slirp/libslirp/-/tree/73e7e5f592966de8cda3479869328c3dd7a13ef8).
+Zig fetches the source pinned in build.zig.zon. The
+[wrapper](../wick/network/slirp/library.zig) uses the same release for the
+translated SlirpConfig v6 bindings and the library. Wisp and the Wick CLI
+do not link libslirp. The builder uses it for its private BuildKit socket.
 
-```sh
-brew install libslirp
-zig build wick-nat-test
-```
+The Darwin adapter provides the GLib operations needed by the network path.
+It uses macOS libc and libresolv. The build omits migration, guest command
+execution and diagnostic string reports. The source tree stays unmodified.
+The [generator](../wick/network/slirp/prepare.zig) checks the version
+and function boundaries in src/misc.c and collects upstream file notices
+in share/wick/LICENSE.libslirp.
 
-The test uses real loopback TCP and private Unix sockets. It checks
-port contention, rebinding, stack restart and builder cleanup before and
-after activation. It needs no kernel image, VM entitlement or internet
-access. CI runs it after installing the Homebrew dependencies.
+Two alignment fixes apply to the cached C sources. Ethernet frames in
+slirp.c and ncsi.c need aligned backing arrays. The IPv4 TCP pseudoheader
+in tcpip.h needs four additional zero bytes so the preceding queue links
+are pointer-aligned on ARM64. This preserves the wire layout. Revisit
+the queue alignment before enabling guest IPv6.
 
-The default prefix is `/opt/homebrew/opt/libslirp`. Pass
-`-Dlibslirp-prefix="$(brew --prefix libslirp)"` for another installation.
-The prefix must contain `include/slirp/libslirp.h` and `lib/libslirp.dylib`.
-The Homebrew formula supplies its own dependency prefix. Dynamic linking
-lets both helpers use compatible Homebrew updates. Homebrew's static
-archive still depends on GLib, so embedding it alone would leave a
-runtime dependency and require rebuilding both helpers for libslirp fixes.
+Rebuild and redistribute both helpers for libslirp updates. Review the
+upstream Meson source list, changes to GLib calls and each generated
+source edit on every update. Run `zig build wick-nat-test` in Debug and
+ReleaseSafe for port contention, rebinding, ARP, a complete TCP handshake,
+stack restart and builder cleanup before and after activation.
+It uses real loopback and Unix sockets without a VM. CI also checks that
+the three installed binaries load only system libraries.
 
 ## Single-service checks
 
-Use Apple Silicon, the [pinned kernel](KERNEL.md), Docker CLI 29.10.2 and
-Homebrew libslirp (tested with 4.9.8 under `/opt/homebrew`). Each run uses
+These exercise the single-service VM. In the managed pool, an unpublished
+default-network container currently lacks a default route and resolver.
+This was reproduced with both Homebrew and embedded libslirp.
+
+Use Apple Silicon, the [pinned kernel](KERNEL.md) and Docker CLI 29.10.2. Each run uses
 a private socket and pulls ARM64 Alpine from Docker Hub. Only the egress
 check additionally contacts example.com from the guest.
 
@@ -154,7 +160,7 @@ or all guest addresses. Wildcard host addresses, automatic ports and UDP publish
 still apply. The tests establish functionality. No throughput comparison or
 concurrent container isolation claim follows from them.
 
-Wick translates the installed libslirp header for its opt-in host build.
+Wick translates the pinned libslirp header for its opt-in host build.
 The session worker creates a stack and binds the listener before reporting
 start success. One network thread owns libslirp polling and cleanup. Stop
 revokes the active ID, wakes and joins that thread before reporting exit.

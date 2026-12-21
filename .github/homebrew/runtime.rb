@@ -2,7 +2,6 @@
   depends_on arch: :arm64
   depends_on macos: :tahoe
   depends_on "dtc" => :build
-  depends_on "libslirp"
 
   allow_network_access! :build
 
@@ -22,20 +21,23 @@
     resource("kernels").stage buildpath/"kernels"
     system buildpath/"toolchain/zig", "build", "wick-runtime", "--prefix", prefix,
            "-Doptimize=ReleaseSafe", "-Dmanaged=true", "-Dwick-version=#{version}",
-           "-Dlibslirp-prefix=#{Formula["libslirp"].opt_prefix}", "-Dkernel-dir=#{buildpath}/kernels"
+           "-Dkernel-dir=#{buildpath}/kernels"
   end
 
   test do
     assert_equal %w[wick-builder wick-engine], libexec.children.map { |path| path.basename.to_s }.sort
-    %w[LICENSE NOTICE LICENSE.libxev LICENSE.zig-yaml Image builder.Image].each do |name|
+    %w[LICENSE NOTICE LICENSE.libslirp LICENSE.libxev LICENSE.zig-yaml Image builder.Image].each do |name|
       assert_predicate pkgshare/name, :file?
     end
     %w[wick-engine wick-builder].each do |name|
       system "/usr/bin/codesign", "--verify", "--strict", libexec/name
       assert_match "com.apple.security.hypervisor", shell_output("/usr/bin/codesign -d --entitlements - --xml #{libexec/name}")
-      assert_match "#{Formula["libslirp"].opt_lib}/libslirp.", shell_output("/usr/bin/otool -L #{libexec/name}")
     end
-    refute_match "libslirp.", shell_output("/usr/bin/otool -L #{bin}/wick")
+    [bin/"wick", libexec/"wick-engine", libexec/"wick-builder"].each do |exe|
+      shell_output("/usr/bin/otool -L #{exe}").lines.drop(1).each do |line|
+        assert_match %r{^\s*/(?:usr/lib|System/Library)/}, line
+      end
+    end
     assert_equal "stopped", shell_output("#{bin}/wick engine status").strip
     (testpath/"compose.yaml").write <<~YAML
       services:
