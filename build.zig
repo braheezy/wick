@@ -190,17 +190,18 @@ pub fn build(b: *std.Build) void {
             .imports = &.{.{ .name = "c", .module = bindings }},
         }),
     });
-    const libyaml = b.dependency("libyaml", .{});
+    const yaml = b.dependency("zig_yaml", .{ .target = target, .optimize = optimize });
     const libxev = b.dependency("libxev", .{});
     const release = b.addOptions();
     release.addOption([]const u8, "version", b.option([]const u8, "wick-version", "Wick release version") orelse @import("build.zig.zon").version);
     client.root_module.addOptions("release", release);
-    addCompose(b, client, libyaml);
+    client.root_module.addImport("yaml", yaml.module("yaml"));
+    addCompose(b, client);
     client.root_module.addImport("buildkit", protocol_module);
     const install_client = b.step("wick-client", "Install the native Wick client");
     install_client.dependOn(&b.addInstallArtifact(client, .{}).step);
     install_client.dependOn(&b.addInstallFile(b.path("NOTICE"), "share/wick/NOTICE").step);
-    install_client.dependOn(&b.addInstallFile(libyaml.path("License"), "share/wick/LICENSE.libyaml").step);
+    install_client.dependOn(&b.addInstallFile(yaml.path("LICENSES/MIT.txt"), "share/wick/LICENSE.zig-yaml").step);
     install_client.dependOn(&b.addInstallFile(libxev.path("LICENSE"), "share/wick/LICENSE.libxev").step);
     check.dependOn(&client.step);
     const client_tests = b.addTest(.{ .root_module = client.root_module });
@@ -1145,7 +1146,7 @@ fn boardTree(
     return dtb;
 }
 
-fn addCompose(b: *std.Build, client: *std.Build.Step.Compile, yaml: *std.Build.Dependency) void {
+fn addCompose(b: *std.Build, client: *std.Build.Step.Compile) void {
     const generator = b.addExecutable(.{
         .name = "compose-fields",
         .root_module = b.createModule(.{
@@ -1156,25 +1157,6 @@ fn addCompose(b: *std.Build, client: *std.Build.Step.Compile, yaml: *std.Build.D
     const generate = b.addRunArtifact(generator);
     const fields = generate.captureStdOut(.{ .basename = "fields.zig" });
     client.root_module.addImport("compose_fields", b.createModule(.{ .root_source_file = fields }));
-
-    const header = b.addTranslateC(.{
-        .root_source_file = yaml.path("include/yaml.h"),
-        .target = client.root_module.resolved_target.?,
-        .optimize = client.root_module.optimize.?,
-        .link_libc = true,
-    });
-    client.root_module.addImport("yaml", b.createModule(.{ .root_source_file = header.getOutput() }));
-    client.root_module.addIncludePath(yaml.path("include"));
-    client.root_module.addCSourceFiles(.{
-        .root = yaml.path("src"),
-        .files = &.{ "api.c", "reader.c", "scanner.c", "parser.c" },
-        .flags = &.{
-            "-DYAML_VERSION_STRING=\"0.2.5\"",
-            "-DYAML_VERSION_MAJOR=0",
-            "-DYAML_VERSION_MINOR=2",
-            "-DYAML_VERSION_PATCH=5",
-        },
-    });
 
     const drift = b.addSystemCommand(&.{"python3"});
     drift.addFileArg(b.path("wick/compose/drift.py"));

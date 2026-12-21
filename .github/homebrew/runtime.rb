@@ -27,7 +27,7 @@
 
   test do
     assert_equal %w[wick-builder wick-engine], libexec.children.map { |path| path.basename.to_s }.sort
-    %w[LICENSE NOTICE LICENSE.libxev LICENSE.libyaml Image builder.Image].each do |name|
+    %w[LICENSE NOTICE LICENSE.libxev LICENSE.zig-yaml Image builder.Image].each do |name|
       assert_predicate pkgshare/name, :file?
     end
     %w[wick-engine wick-builder].each do |name|

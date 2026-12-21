@@ -3,8 +3,9 @@ Copyright 2026 braheezy
 
 Wick includes code generated from the Compose Specification schema
 (https://github.com/compose-spec/compose-spec, Apache License 2.0)
-and links libyaml 0.2.5. The Wick engine uses libxev.
-The installed share/wick directory includes LICENSE.libyaml and LICENSE.libxev
+and uses zig-yaml (https://git.jcollie.dev/jeff/zig-yaml, MIT).
+The Wick engine uses libxev.
+The installed share/wick directory includes LICENSE.zig-yaml and LICENSE.libxev
 from the dependencies pinned in build.zig.zon.
 
 Wick generates protocol bindings from declarations in Moby BuildKit v0.26.2,

@@ -54,6 +54,8 @@ text. Use quoted strings for values subject to YAML type conversion. The parser
 rejects multiple documents per file and unsupported fields.
 Limits across the project are 16 files, 256 KiB and 8,192 parser events.
 Nesting is limited to 16 levels and the merged project to 128 services.
+The YAML scanner reads a whole file before emitting events. It has a separate
+32 MiB scratch limit per file, released before parsing the next file.
 
 Wick splits scalar `command` and `entrypoint` into arguments. Use lists for
 exact argument boundaries. Empty strings and empty lists clear image defaults.
@@ -996,14 +998,17 @@ python3 -B wick/compose/env_test.py "${DOCKER_HOST#unix://}"
    and emits project, service, mount, dependency, environment file, build and secret enums into Zig's build cache. It follows
    service allOf references. New fields default to unsupported. The generator
    covers field names only. Value validation, normalization and dependency
-   checks stay explicit in model.zig. The client links the parser sources from
-   [libyaml 0.2.5](https://github.com/yaml/libyaml/tree/0.2.5) pinned in build.zig.zon.
+   checks stay explicit in model.zig. The client uses the pure Zig
+   [zig-yaml scanner](https://git.jcollie.dev/jeff/zig-yaml/src/commit/c0c8822975b709f2eb1193c6206d8787b6a37ffd/src/Scanner.zig)
+   pinned in build.zig.zon. Wick reads unexpanded YAML 1.2.2 events so
+   parse.zig can budget alias expansion and distinguish plain scalars from
+   quoted strings before applying Compose merges.
 2. Run `zig build wick-compose-test` on each feature and Docker Compose
    upgrade. It prints the installed version, compares complete parsed JSON,
    compares service and image lines as multisets, checks quiet output and
    requires both CLIs to reject negative cases. Add fixtures for each supported
-   syntax. Docker Compose 5.8.1 matched seventeen projects
-   and eighteen invalid inputs. Keep checking the same release when changing Wick
+   syntax. Docker Compose 5.8.1 matched 33 projects
+   and 28 invalid inputs. Keep checking the same release when changing Wick
    to distinguish regressions from reference changes.
 3. Periodically run `zig build wick-compose-drift` with network access. It
    resolves upstream HEAD, prints the immutable schema URL and digest and

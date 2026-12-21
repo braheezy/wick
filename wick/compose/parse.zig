@@ -1,14 +1,15 @@
-// libyaml 0.2.5 include/yaml.h, parser event API. Copy scalar bytes before
-// deleting each event. Compose spec 2109aa20513b6aa60c40c994b7b1496911734187,
+// zig-yaml c0c8822975b709f2eb1193c6206d8787b6a37ffd, src/Scanner.zig and
+// src/event.zig (YAML 1.2.2 §3.1.2). Compose spec 2109aa20513b6aa60c40c994b7b1496911734187,
 // 10-fragments.md. Resolve YAML merges before interpolation and file overrides.
 const std = @import("std");
 const yaml = @import("yaml");
+const pages = @import("../images/pages.zig");
 const Value = std.json.Value;
 const Parser = @This();
 
 arena: std.mem.Allocator,
-parser: yaml.yaml_parser_t = undefined,
-event: yaml.yaml_event_t = .{},
+scanner: yaml.Scanner,
+event: yaml.Event = .stream_start,
 budget: *Budget,
 plain_ids: std.AutoHashMapUnmanaged([*]const u8, void) = .empty,
 anchors: std.StringHashMapUnmanaged(?Value) = .empty,
@@ -31,6 +32,10 @@ pub const Budget = struct {
 };
 
 pub const bytes_max = 256 * 1024;
+const depth_max = 16;
+// The scanner parses the entire document before yielding the first event.
+// Cap its temporary grammar tables independently of the model and alias budgets.
+const scanner_bytes_max = 32 * 1024 * 1024;
 
 pub fn parse(
     arena: std.mem.Allocator,
@@ -39,17 +44,25 @@ pub fn parse(
     tags: ?*Tags,
 ) !Value {
     if (input.len > bytes_max) return error.ProjectTooLarge;
-    var self = Parser{ .arena = arena, .budget = budget, .tags = tags };
-    if (yaml.yaml_parser_initialize(&self.parser) == 0) return error.OutOfMemory;
-    defer yaml.yaml_parser_delete(&self.parser);
-    defer yaml.yaml_event_delete(&self.event);
-    yaml.yaml_parser_set_input_string(&self.parser, input.ptr, input.len);
-    if (try self.next() != yaml.YAML_STREAM_START_EVENT) return error.InvalidYaml;
-    if (try self.next() != yaml.YAML_DOCUMENT_START_EVENT) return error.MissingDocument;
+    const scratch = try pages.allocPages(scanner_bytes_max);
+    defer pages.freePages(scratch);
+    var workspace = std.heap.FixedBufferAllocator.init(scratch);
+    var self = Parser{
+        .arena = arena,
+        .budget = budget,
+        .tags = tags,
+        .scanner = yaml.Scanner.initCompleteInput(workspace.allocator(), input),
+    };
+    defer self.scanner.deinit();
+    // Keep aliases as references until Wick charges their expanded nodes and bytes.
+    self.scanner.resolve_aliases = false;
+    self.scanner.max_depth = depth_max;
+    if (try self.next() != .stream_start) return error.InvalidYaml;
+    if (try self.next() != .document_start) return error.MissingDocument;
     _ = try self.next();
     const result = try self.value(0, null);
-    if (try self.next() != yaml.YAML_DOCUMENT_END_EVENT) return error.InvalidYaml;
-    if (try self.next() != yaml.YAML_STREAM_END_EVENT) return error.MultipleDocuments;
+    if (try self.next() != .document_end) return error.InvalidYaml;
+    if (try self.next() != .stream_end) return error.MultipleDocuments;
     // Docker Compose 5.8.1 requires a string for service.user. Preserve
     // scalar provenance across YAML aliases without changing numeric
     // environment entries or treating interpolated strings as numbers.
@@ -66,30 +79,34 @@ pub fn parse(
     return result;
 }
 
-fn next(self: *Parser) !u32 {
+fn next(self: *Parser) !yaml.EventType {
     if (self.budget.events == 0) return error.TooManyEvents;
     self.budget.events -= 1;
-    yaml.yaml_event_delete(&self.event);
-    if (yaml.yaml_parser_parse(&self.parser, &self.event) == 0) return error.InvalidYaml;
-    return self.event.type;
+    self.event = self.scanner.next() catch |err| return switch (err) {
+        error.OutOfMemory => error.YamlWorkspaceLimit,
+        error.NestingTooDeep => error.TooDeep,
+        error.UndefinedAlias => error.UnknownAlias,
+        error.RecursiveAlias => error.RecursiveAlias,
+        else => error.InvalidYaml,
+    };
+    return std.meta.activeTag(self.event);
 }
 
 fn value(self: *Parser, depth: u8, key: ?[]const u8) anyerror!Value {
-    if (depth >= 16) return error.TooDeep;
+    if (depth >= depth_max) return error.TooDeep;
     const arena = self.arena;
-    const anchor = switch (self.event.type) {
-        yaml.YAML_MAPPING_START_EVENT => self.event.data.mapping_start.anchor,
-        yaml.YAML_SEQUENCE_START_EVENT => self.event.data.sequence_start.anchor,
-        yaml.YAML_SCALAR_EVENT => self.event.data.scalar.anchor,
-        yaml.YAML_ALIAS_EVENT => {
-            const name = std.mem.span(self.event.data.alias.anchor);
-            const target = self.anchors.get(name) orelse return error.UnknownAlias;
-            return self.copy(target orelse return error.RecursiveAlias, depth);
+    const anchor = switch (self.event) {
+        .mapping_start, .sequence_start => |collection| collection.anchor,
+        .scalar => |data| data.anchor,
+        .alias => |alias| {
+            const target = self.anchors.get(alias.name) orelse return error.UnknownAlias;
+            const source = target orelse return error.RecursiveAlias;
+            return copy(arena, self.budget, self.tags, source, depth);
         },
         else => return error.InvalidYaml,
     };
-    if (anchor == null) return self.node(depth, key);
-    const name = try arena.dupe(u8, std.mem.span(anchor));
+    // Anchors are local to this scanner. Only model strings outlive it.
+    const name = anchor orelse return self.node(depth, key);
     if (self.anchors.contains(name)) return error.DuplicateAnchor;
     try self.anchors.putNoClobber(arena, name, null);
     const result = try self.node(depth, key);
@@ -100,38 +117,36 @@ fn value(self: *Parser, depth: u8, key: ?[]const u8) anyerror!Value {
 
 fn node(self: *Parser, depth: u8, key: ?[]const u8) anyerror!Value {
     const arena = self.arena;
-    const tag = switch (self.event.type) {
-        yaml.YAML_MAPPING_START_EVENT => self.event.data.mapping_start.tag,
-        yaml.YAML_SEQUENCE_START_EVENT => self.event.data.sequence_start.tag,
-        yaml.YAML_SCALAR_EVENT => self.event.data.scalar.tag,
-        else => null,
+    const tag = switch (self.event) {
+        .mapping_start, .sequence_start => |collection| collection.tag,
+        .scalar => |data| data.tag,
+        else => unreachable,
     };
-    if (tag != null) {
+    if (tag) |text| {
         const tags = self.tags orelse return error.UnsupportedTag;
         const field = key orelse return error.UnsupportedTag;
         if (field.len == 0) return error.EmptyKey;
-        const text = std.mem.span(tag);
         if (std.mem.eql(u8, text, "!reset")) {
             try tags.put(arena, field.ptr, .reset);
         } else if (std.mem.eql(u8, text, "!override")) {
             try tags.put(arena, field.ptr, .override);
         } else return error.UnsupportedTag;
     }
-    switch (self.event.type) {
-        yaml.YAML_MAPPING_START_EVENT => return self.mapping(depth),
-        yaml.YAML_SEQUENCE_START_EVENT => {
+    switch (self.event) {
+        .mapping_start => return self.mapping(depth),
+        .sequence_start => {
             var list = std.json.Array.init(arena);
-            while (try self.next() != yaml.YAML_SEQUENCE_END_EVENT) {
+            while (try self.next() != .sequence_end) {
                 try list.append(try self.value(depth + 1, null));
             }
             return .{ .array = list };
         },
-        yaml.YAML_SCALAR_EVENT => {
+        .scalar => {
             const text = try self.scalar();
-            if (self.event.data.scalar.style == yaml.YAML_PLAIN_SCALAR_STYLE) {
+            if (self.event.scalar.style == .plain) {
                 if (text.len == 0 or std.mem.eql(u8, text, "~") or
                     std.ascii.eqlIgnoreCase(text, "null")) return .null;
-                if (self.event.data.scalar.anchor != null or std.mem.eql(u8, key orelse "", "user")) {
+                if (self.event.scalar.anchor != null or std.mem.eql(u8, key orelse "", "user")) {
                     if (std.fmt.parseInt(i64, text, 0)) |_| {
                         try self.plain_ids.put(arena, text.ptr, {});
                     } else |_| {}
@@ -144,8 +159,7 @@ fn node(self: *Parser, depth: u8, key: ?[]const u8) anyerror!Value {
 }
 
 fn scalar(self: *Parser) ![]const u8 {
-    const data = self.event.data.scalar;
-    const text = data.value[0..data.length];
+    const text = self.event.scalar.value;
     if (std.mem.findScalar(u8, text, 0) != null) return error.InvalidScalar;
     return self.arena.dupe(u8, text);
 }
@@ -155,13 +169,12 @@ fn scalar(self: *Parser) ![]const u8 {
 fn mapping(self: *Parser, depth: u8) !Value {
     var map: std.json.ObjectMap = .empty;
     var merge: ?Value = null;
-    while (try self.next() != yaml.YAML_MAPPING_END_EVENT) {
-        if (self.event.type != yaml.YAML_SCALAR_EVENT) return error.ExpectedKey;
-        const data = self.event.data.scalar;
+    while (try self.next() != .mapping_end) {
+        if (self.event != .scalar) return error.ExpectedKey;
+        const data = self.event.scalar;
         if (data.tag != null or data.anchor != null) return error.UnsupportedKey;
         const field = try self.scalar();
-        const inherit = data.style == yaml.YAML_PLAIN_SCALAR_STYLE and
-            std.mem.eql(u8, field, "<<");
+        const inherit = data.style == .plain and std.mem.eql(u8, field, "<<");
         _ = try self.next();
         if (inherit) {
             if (merge != null) return error.DuplicateKey;
@@ -187,37 +200,42 @@ fn mapping(self: *Parser, depth: u8) !Value {
 // Normalization mutates maps and arrays in place. Sharing those objects
 // would interpolate a literal dollar twice or leak overrides into siblings.
 pub fn duplicate(arena: std.mem.Allocator, budget: *Budget, source: Value) !Value {
-    var copier = Parser{ .arena = arena, .budget = budget, .tags = null };
-    return copier.copy(source, 2);
+    return copy(arena, budget, null, source, 2);
 }
 
-fn copy(self: *Parser, source: Value, depth: u8) anyerror!Value {
-    if (depth >= 16) return error.TooDeep;
-    if (self.budget.copies == 0) return error.AliasExpansionLimit;
-    self.budget.copies -= 1;
+fn copy(
+    arena: std.mem.Allocator,
+    budget: *Budget,
+    directives: ?*Tags,
+    source: Value,
+    depth: u8,
+) anyerror!Value {
+    if (depth >= depth_max) return error.TooDeep;
+    if (budget.copies == 0) return error.AliasExpansionLimit;
+    budget.copies -= 1;
     switch (source) {
         .object => |object| {
             var result: std.json.ObjectMap = .empty;
             for (object.keys(), object.values()) |field, entry| {
-                try self.budget.charge(field.len);
+                try budget.charge(field.len);
                 var key = field;
-                if (self.tags) |tags| {
+                if (directives) |tags| {
                     if (tags.get(field.ptr)) |tag| {
-                        key = try self.arena.dupe(u8, field);
-                        try tags.put(self.arena, key.ptr, tag);
+                        key = try arena.dupe(u8, field);
+                        try tags.put(arena, key.ptr, tag);
                     }
                 }
-                const item = try self.copy(entry, depth + 1);
-                try result.putNoClobber(self.arena, key, item);
+                const item = try copy(arena, budget, directives, entry, depth + 1);
+                try result.putNoClobber(arena, key, item);
             }
             return .{ .object = result };
         },
         .array => |array| {
-            var result = std.json.Array.init(self.arena);
-            for (array.items) |entry| try result.append(try self.copy(entry, depth + 1));
+            var result = std.json.Array.init(arena);
+            for (array.items) |entry| try result.append(try copy(arena, budget, directives, entry, depth + 1));
             return .{ .array = result };
         },
-        .string => |text| try self.budget.charge(text.len),
+        .string => |text| try budget.charge(text.len),
         .null => {},
         else => unreachable,
     }
@@ -256,4 +274,42 @@ test "anchors are local to a document and merge keys must be plain scalars" {
     }) |case| {
         try std.testing.expectError(case[1], parse(arena, case[0], &budget, null));
     }
+}
+
+test "Compose owns decoded scalars and retains plain style through aliases" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var budget = Budget{};
+    const input = try arena.dupe(u8, "\xef\xbb\xbf---\r\nuid: &id '1001'\r\n" ++
+        "services: {app: {user: *id}}\r\n" ++
+        "literal: |-\r\n  a\r\n  b\r\nfolded: >-\r\n  a\r\n  b\r\n" ++
+        "quoted: 'null'\r\nempty: ~\r\nunicode: \"\\u2603\"\r\n");
+    const doc = (try parse(arena, input, &budget, null)).object;
+    @memset(input, 0);
+    const app = doc.get("services").?.object.get("app").?.object;
+    try t.expectEqualStrings("1001", app.get("user").?.string);
+    try t.expectEqualStrings("a\nb", doc.get("literal").?.string);
+    try t.expectEqualStrings("a b", doc.get("folded").?.string);
+    try t.expectEqualStrings("null", doc.get("quoted").?.string);
+    try t.expect(doc.get("empty").? == .null);
+    try t.expectEqualStrings("☃", doc.get("unicode").?.string);
+    const numeric = "uid: &id 1001\nservices: {app: {user: *id}}";
+    try t.expectError(error.ExpectedString, parse(arena, numeric, &budget, null));
+}
+
+test "invalid streams and excessive nesting fail before model expansion" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var budget = Budget{};
+    try t.expectError(error.MissingDocument, parse(arena, "# empty\n", &budget, null));
+    try t.expectError(error.InvalidYaml, parse(arena, "key: \xff", &budget, null));
+    try t.expectError(error.InvalidScalar, parse(arena, "key: \"\\0\"", &budget, null));
+    const deep = try arena.alloc(u8, bytes_max);
+    @memset(deep, '[');
+    try t.expectError(error.TooDeep, parse(arena, deep, &budget, null));
+    try t.expectEqual((Budget{}).copies, budget.copies);
 }

@@ -17,6 +17,34 @@ services:
 """
 
 CASES = {
+    "yaml-scalars": r"""---
+name: demo
+x-user: &uid "1001"
+x-env: &env
+  MESSAGE: >-
+    first
+    second
+
+    last
+  SCRIPT: |
+    echo "hello"
+    # preserved
+  SLASH: 'it''s a URL: https://example.com/#fragment'
+  ESCAPES: "tab\tquote\"snow\u2603"
+services:
+  worker:
+    image: alpine
+    user: *uid
+    environment:
+      <<: *env
+      QUOTED: 'null'
+      EMPTY: ""
+    command:
+    - echo
+    - "$$HOME"
+...
+""",
+    "json-document": '{"name":"demo","services":{"web":{"image":"alpine","command":["echo","ok"]}}}',
     "pid-modes": """name: demo
 services:
   db: {image: alpine, pid: private}

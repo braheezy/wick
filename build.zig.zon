@@ -8,9 +8,9 @@
             .url = "https://github.com/mitchellh/libxev/archive/451a2bc03644c2b70fb28a808313d12989bfa8e3.tar.gz",
             .hash = "libxev-0.0.0-86vtc8QQFACz0sVc7U-VDiDIgH-XfBuEY5JpABLjHNpn",
         },
-        .libyaml = .{
-            .url = "https://github.com/yaml/libyaml/archive/refs/tags/0.2.5.tar.gz",
-            .hash = "N-V-__8AAFisCAAMQCHLFuzfjTcHCY_2lOFAyfksvXa7HzDL",
+        .zig_yaml = .{
+            .url = "git+https://git.jcollie.dev/jeff/zig-yaml.git#c0c8822975b709f2eb1193c6206d8787b6a37ffd",
+            .hash = "zig_yaml-0.2.0-NyDak6xdBACmMkIpGFkEULXmsD3kPDMP6JAZt9hDFLiP",
         },
     },
     .paths = .{
