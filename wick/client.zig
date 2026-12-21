@@ -228,7 +228,7 @@ fn streams(bytes: Str) !void {
 pub fn writeAll(fd: i32, bytes: Str) !void {
     var rest = bytes;
     while (rest.len != 0) {
-        const n = c.write(fd, rest.ptr, rest.len);
+        const n = std.c.write(fd, rest.ptr, rest.len);
         if (n <= 0) return error.WriteFailed;
         rest = rest[@intCast(n)..];
     }
@@ -349,6 +349,13 @@ pub const Response = struct {
 };
 
 test {
+    _ = @import("buildkit/filter.zig");
+    _ = @import("buildkit/request.zig");
+    _ = @import("buildkit/session.zig");
+    _ = @import("buildkit/content.zig");
+    _ = @import("buildkit/proto.zig");
+    _ = @import("buildkit/http2.zig");
+    _ = @import("buildkit/hpack.zig");
     _ = @import("builder/hcl.zig");
     _ = @import("builder/plan.zig");
     _ = @import("builder/options.zig");

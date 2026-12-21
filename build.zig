@@ -146,6 +146,16 @@ pub fn build(b: *std.Build) void {
 
     const smoke = b.step("hvf-smoke", "Sign and run the Hypervisor.framework lifecycle probe");
     const linux_smoke = b.step("linux-smoke", "Boot an uncompressed ARM64 Linux Image");
+    const protocol = b.addExecutable(.{
+        .name = "buildkit-protocol",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("wick/buildkit/generate.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const wire = b.addRunArtifact(protocol).captureStdOut(.{ .basename = "buildkit.zig" });
+    const protocol_module = b.createModule(.{ .root_source_file = wire });
+    addKernel(b, protocol_module, target);
     if (target.result.os.tag != .macos or target.result.cpu.arch != .aarch64) {
         const unsupported = b.addFail("hvf-smoke requires an Apple Silicon macOS target");
         smoke.dependOn(&unsupported.step);
@@ -153,7 +163,6 @@ pub fn build(b: *std.Build) void {
         return;
     }
 
-    addKernel(b);
     const managed_profile = b.option(bool, "managed", "Enable the complete Wick runtime profile") orelse false;
     const nat = b.option(bool, "wick-nat", "Enable Wick IPv4 through libslirp") orelse managed_profile;
     const generated_bindings = hostBindings(b, .hvf);
@@ -187,6 +196,7 @@ pub fn build(b: *std.Build) void {
     release.addOption([]const u8, "version", b.option([]const u8, "wick-version", "Wick release version") orelse @import("build.zig.zon").version);
     client.root_module.addOptions("release", release);
     addCompose(b, client, libyaml);
+    client.root_module.addImport("buildkit", protocol_module);
     const install_client = b.step("wick-client", "Install the native Wick client");
     install_client.dependOn(&b.addInstallArtifact(client, .{}).step);
     install_client.dependOn(&b.addInstallFile(b.path("NOTICE"), "share/wick/NOTICE").step);
@@ -961,16 +971,27 @@ fn addEmbedExample(
     step.dependOn(&run.step);
 }
 
-// BuildKit v0.26.2 cmd/buildctl/build.go. Limit both local sources to pinned inputs.
-fn addKernel(b: *std.Build) void {
+// Compile the bootstrap client independently of the VM and kernel images.
+fn addKernel(b: *std.Build, protocol: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    const driver = b.addExecutable(.{
+        .name = "kernel-client",
+        .root_module = b.createModule(.{
+            .root_source_file = wickRoot(b, .kernel_client),
+            .target = target,
+            .optimize = .safe,
+            .link_libc = true,
+            .imports = &.{.{ .name = "buildkit", .module = protocol }},
+        }),
+    });
+    b.step("kernel-client", "Compile the BuildKit kernel bootstrap client").dependOn(&driver.step);
     const rebuild = b.option(bool, "kernel-rebuild", "Recompile Linux from source") orelse false;
     const context = b.option([]const u8, "kernel-builder", "BuildKit address for the Linux builder (defaults to BUILDKIT_HOST)");
-    for (std.enums.values(Kernel)) |kind| addKernelTarget(b, context, rebuild, kind);
+    for (std.enums.values(Kernel)) |kind| addKernelTarget(b, driver, context, rebuild, kind);
 }
 
 const Kernel = enum { stock, stream, builder, ctime, generation, pipeline };
 
-fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Kernel) void {
+fn addKernelTarget(b: *std.Build, driver: *std.Build.Step.Compile, context: ?[]const u8, rebuild: bool, kind: Kernel) void {
     const name = switch (kind) {
         .stock => "kernel",
         .stream => "kernel-stream",
@@ -1008,27 +1029,19 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
                 "\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n");
         } else _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
     }
-    const compile = b.addSystemCommand(&.{"buildctl"});
-    if (context) |builder| compile.addArgs(&.{ "--addr", builder });
-    compile.addArgs(&.{ "build", "--frontend", "dockerfile.v0", "--opt", "platform=linux/arm64" });
-    switch (kind) {
-        .stock, .stream, .builder => {},
-        .ctime => compile.addArgs(&.{ "--opt", "target=cache-test" }),
-        .generation => compile.addArgs(&.{ "--opt", "target=generation-test" }),
-        .pipeline => compile.addArgs(&.{ "--opt", "target=pipeline-test" }),
-    }
-    if (rebuild) {
-        compile.has_side_effects = true;
-        compile.addArg("--no-cache");
-    }
-    compile.addArg("--output");
-    const output = compile.addOutputDirectoryArg2("kernel", .{ .prefix = "type=local,dest=" });
-    compile.addArg("--local");
-    compile.addDirectoryArg2(inputs.getDirectory(), .{ .prefix = "context=" });
-    compile.addArg("--local");
-    compile.addDirectoryArg2(inputs.getDirectory(), .{ .prefix = "dockerfile=" });
-
-    const verify = b.addSystemCommand(&.{ "/usr/bin/shasum", "-a", "256", "-c" });
+    const compile = b.addRunArtifact(driver);
+    compile.addArg(context orelse "");
+    compile.addDirectoryArg(inputs.getDirectory());
+    const output = compile.addOutputDirectoryArg("kernel");
+    compile.addArg(switch (kind) {
+        .stock, .stream, .builder => "",
+        .ctime => "cache-test",
+        .generation => "generation-test",
+        .pipeline => "pipeline-test",
+    });
+    compile.addArg(if (rebuild) "rebuild" else "cached");
+    compile.has_side_effects = rebuild;
+    const verify = if (b.graph.host.result.os.tag == .linux) b.addSystemCommand(&.{ "sha256sum", "-c" }) else b.addSystemCommand(&.{ "/usr/bin/shasum", "-a", "256", "-c" });
     verify.setCwd(output);
     const hashes = switch (kind) {
         .stock => "guest/kernel/artifacts.sha256",
@@ -1258,6 +1271,7 @@ const WickRoot = enum {
     cache,
     client,
     command_test,
+    kernel_client,
     fixture,
     pull,
     server,

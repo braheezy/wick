@@ -1,0 +1,262 @@
+// Protobuf wire projection. Original field types, numbers and RPC names.
+// Apache-2.0, upstream declarations only. BuildKit be1f38efe73c6a93cc429a0488ad6e1db663398c.
+
+// moby/buildkit@v0.26.2/api/services/control/control.proto
+package moby.buildkit.v1;
+service Control {
+    rpc DiskUsage(DiskUsageRequest) returns (DiskUsageResponse);
+    rpc Prune(PruneRequest) returns (stream UsageRecord);
+    rpc Solve(SolveRequest) returns (SolveResponse);
+    rpc Status(StatusRequest) returns (stream StatusResponse);
+    rpc Session(stream BytesMessage) returns (stream BytesMessage);
+    rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+    rpc Info(InfoRequest) returns (InfoResponse);
+    rpc ListenBuildHistory(BuildHistoryRequest) returns (stream BuildHistoryEvent);
+    rpc UpdateBuildHistory(UpdateBuildHistoryRequest) returns (UpdateBuildHistoryResponse);
+}
+message SolveRequest {
+    string Ref = 1;
+    pb.Definition Definition = 2;
+    string ExporterDeprecated = 3;
+    map<string, string> ExporterAttrsDeprecated = 4;
+    string Session = 5;
+    string Frontend = 6;
+    map<string, string> FrontendAttrs = 7;
+    CacheOptions Cache = 8;
+    repeated string Entitlements = 9;
+    map<string, pb.Definition> FrontendInputs = 10;
+    bool Internal = 11;
+    moby.buildkit.v1.sourcepolicy.Policy SourcePolicy = 12;
+    repeated Exporter Exporters = 13;
+    bool EnableSessionExporter = 14;
+    string SourcePolicySession = 15;
+}
+message CacheOptions {
+    string ExportRefDeprecated = 1;
+    repeated string ImportRefsDeprecated = 2;
+    map<string, string> ExportAttrsDeprecated = 3;
+    repeated CacheOptionsEntry Exports = 4;
+    repeated CacheOptionsEntry Imports = 5;
+}
+message CacheOptionsEntry {
+    string Type = 1;
+    map<string, string> Attrs = 2;
+}
+message SolveResponse {
+    map<string, string> ExporterResponse = 1;
+}
+message StatusRequest {
+    string Ref = 1;
+}
+message StatusResponse {
+    repeated Vertex vertexes = 1;
+    repeated VertexStatus statuses = 2;
+    repeated VertexLog logs = 3;
+    repeated VertexWarning warnings = 4;
+}
+message Vertex {
+    string digest = 1;
+    repeated string inputs = 2;
+    string name = 3;
+    bool cached = 4;
+    google.protobuf.Timestamp started = 5;
+    google.protobuf.Timestamp completed = 6;
+    string error = 7;
+    pb.ProgressGroup progressGroup = 8;
+}
+message VertexLog {
+    string vertex = 1;
+    google.protobuf.Timestamp timestamp = 2;
+    int64 stream = 3;
+    bytes msg = 4;
+}
+message VertexWarning {
+    string vertex = 1;
+    int64 level = 2;
+    bytes short = 3;
+    repeated bytes detail = 4;
+    string url = 5;
+    pb.SourceInfo info = 6;
+    repeated pb.Range ranges = 7;
+}
+message BytesMessage {
+    bytes data = 1;
+}
+message ListWorkersResponse {
+    repeated moby.buildkit.v1.types.WorkerRecord record = 1;
+}
+message Exporter {
+    string Type = 1;
+    map<string, string> Attrs = 2;
+}
+
+// moby/buildkit@v0.26.2/api/types/worker.proto
+package moby.buildkit.v1.types;
+message WorkerRecord {
+    string ID = 1;
+    map<string, string> Labels = 2;
+    repeated pb.Platform platforms = 3;
+    repeated GCPolicy GCPolicy = 4;
+    BuildkitVersion BuildkitVersion = 5;
+    repeated CDIDevice CDIDevices = 6;
+}
+
+// moby/buildkit@v0.26.2/solver/pb/ops.proto
+package pb;
+message Platform {
+    string Architecture = 1;
+    string OS = 2;
+    string Variant = 3;
+    string OSVersion = 4;
+    repeated string OSFeatures = 5;
+}
+
+// moby/buildkit@v0.26.2/session/filesync/filesync.proto
+package moby.filesync.v1;
+service FileSend {
+    rpc DiffCopy(stream BytesMessage) returns (stream BytesMessage);
+}
+service FileSync {
+    rpc DiffCopy(stream fsutil.types.Packet) returns (stream fsutil.types.Packet);
+    rpc TarStream(stream fsutil.types.Packet) returns (stream fsutil.types.Packet);
+}
+
+// moby/buildkit@v0.26.2/session/auth/auth.proto
+package moby.filesync.v1;
+service Auth {
+    rpc Credentials(CredentialsRequest) returns (CredentialsResponse);
+    rpc FetchToken(FetchTokenRequest) returns (FetchTokenResponse);
+    rpc GetTokenAuthority(GetTokenAuthorityRequest) returns (GetTokenAuthorityResponse);
+    rpc VerifyTokenAuthority(VerifyTokenAuthorityRequest) returns (VerifyTokenAuthorityResponse);
+}
+message CredentialsRequest {
+    string Host = 1;
+}
+message CredentialsResponse {
+    string Username = 1;
+    string Secret = 2;
+}
+message FetchTokenRequest {
+    string ClientID = 1;
+    string Host = 2;
+    string Realm = 3;
+    string Service = 4;
+    repeated string Scopes = 5;
+}
+message FetchTokenResponse {
+    string Token = 1;
+    int64 ExpiresIn = 2;
+    int64 IssuedAt = 3;
+}
+
+// moby/buildkit@v0.26.2/session/secrets/secrets.proto
+package moby.buildkit.secrets.v1;
+service Secrets {
+    rpc GetSecret(GetSecretRequest) returns (GetSecretResponse);
+}
+message GetSecretRequest {
+    string ID = 1;
+    map<string, string> annotations = 2;
+}
+message GetSecretResponse {
+    bytes data = 1;
+}
+
+// moby/buildkit@v0.26.2/session/sshforward/ssh.proto
+package moby.sshforward.v1;
+service SSH {
+    rpc CheckAgent(CheckAgentRequest) returns (CheckAgentResponse);
+    rpc ForwardAgent(stream BytesMessage) returns (stream BytesMessage);
+}
+message CheckAgentRequest {
+    string ID = 1;
+}
+
+// tonistiigi/fsutil@v0.0.0-20250605211040-586307ad452f/types/wire.proto
+package fsutil.types;
+message Packet {
+    PacketType type = 1;
+    Stat stat = 2;
+    uint32 ID = 3;
+    bytes data = 4;
+}
+enum PacketType {
+    PACKET_STAT = 0;
+    PACKET_REQ = 1;
+    PACKET_DATA = 2;
+    PACKET_FIN = 3;
+    PACKET_ERR = 4;
+}
+
+// tonistiigi/fsutil@v0.0.0-20250605211040-586307ad452f/types/stat.proto
+package fsutil.types;
+message Stat {
+    string path = 1;
+    uint32 mode = 2;
+    uint32 uid = 3;
+    uint32 gid = 4;
+    int64 size = 5;
+    int64 modTime = 6;
+    string linkname = 7;
+    int64 devmajor = 8;
+    int64 devminor = 9;
+    map<string, bytes> xattrs = 10;
+}
+
+// containerd/containerd/api@v1.10.0/services/content/v1/content.proto
+package containerd.services.content.v1;
+service Content {
+    rpc Info(InfoRequest) returns (InfoResponse);
+    rpc Update(UpdateRequest) returns (UpdateResponse);
+    rpc List(ListContentRequest) returns (stream ListContentResponse);
+    rpc Delete(DeleteContentRequest) returns (google.protobuf.Empty);
+    rpc Read(ReadContentRequest) returns (stream ReadContentResponse);
+    rpc Status(StatusRequest) returns (StatusResponse);
+    rpc ListStatuses(ListStatusesRequest) returns (ListStatusesResponse);
+    rpc Write(stream WriteContentRequest) returns (stream WriteContentResponse);
+    rpc Abort(AbortRequest) returns (google.protobuf.Empty);
+}
+message Info {
+    string digest = 1;
+    int64 size = 2;
+    google.protobuf.Timestamp created_at = 3;
+    google.protobuf.Timestamp updated_at = 4;
+    map<string, string> labels  = 5;
+}
+message InfoRequest {
+    string digest = 1;
+}
+message InfoResponse {
+    Info info = 1;
+}
+message ReadContentRequest {
+    string digest = 1;
+    int64 offset = 2;
+    int64 size = 3;
+}
+message ReadContentResponse {
+    int64 offset = 1;
+    bytes data = 2;
+}
+message WriteContentRequest {
+    WriteAction action = 1;
+    string ref = 2;
+    int64 total = 3;
+    string expected = 4;
+    int64 offset = 5;
+    bytes data = 6;
+    map<string, string> labels  = 7;
+}
+message WriteContentResponse {
+    WriteAction action = 1;
+    google.protobuf.Timestamp started_at = 2;
+    google.protobuf.Timestamp updated_at = 3;
+    int64 offset = 4;
+    int64 total = 5;
+    string digest = 6;
+}
+enum WriteAction {
+    STAT = 0;
+    WRITE = 1;
+    COMMIT = 2;
+}

@@ -8,6 +8,24 @@ BuildKit owns snapshots and build cache. Wick owns the images loaded into
 the [service pool](IMAGES.md#live-acceptance). Application VMs use their
 existing kernel and resource limits.
 
+## Native protocol
+
+Wick and the kernel bootstrap tool use [the same client](../wick/buildkit/control.zig)
+over a Unix socket. The [generator](../wick/buildkit/generate.zig) checks the digest
+of the [local protobuf projection](../wick/buildkit/wire.schema) and emits RPC
+paths, enum values and wire keys into the Zig build cache. When updating the
+protocol, refresh the declarations from the upstream paths in the projection,
+review field and method changes, then update the digest and wire fixtures.
+
+Each solve owns one HTTP/2 connection with Session, Solve and Status RPCs.
+BuildKit opens its reverse gRPC connection inside Session. The session owns
+stream resources and closes them before the staging directory is removed.
+Files are served from explicit build contexts. The exporter ID selects a
+caller-supplied destination. OCI contexts and local caches use content stores.
+The supported transport is a local Unix socket. SSH grants accept an agent
+socket, including SSH_AUTH_SOCK, and forward identity and signing requests.
+Raw private key files are unsupported. Load them into an agent before building.
+
 ## Managed profiles
 
 Run `wick buildx create ci --use --driver docker-container` or
@@ -66,7 +84,7 @@ their own acceptance tests.
 ## One-time setup
 
 Use the repository Zig toolchain, Homebrew libslirp (tested with 4.9.8),
-curl, e2fsprogs and buildctl v0.26.2. Building the pinned
+curl and e2fsprogs. Building the pinned
 Linux 6.12.121 kernel from source uses an existing ARM64 BuildKit
 worker. Skip that step if the verified builder Image is already available.
 The running builder needs no external Docker daemon.
@@ -125,7 +143,7 @@ by the sparse disk. Deleting cache does not guarantee host file compaction.
 
 Build the Wick client with `zig build wick-client -Doptimize=ReleaseSafe`.
 With the pool and builder above, `wick build` checks the Wick endpoint and
-runs buildctl with the Docker exporter and imports the result directly. It uses
+requests the Docker exporter and imports the result directly. It uses
 BUILDX_BUILDER or defaults to wick-native. Stock `docker build` also works
 with BUILDX_BUILDER set. Supply the name of an exported variable or a file
 path. Keep the actual value out of command arguments.

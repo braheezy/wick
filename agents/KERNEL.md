@@ -1,7 +1,7 @@
 # Building Wisp's ARM64 kernel
 
 Run `zig build kernel` on Apple Silicon with Zig 0.17.0 and an ARM64
-BuildKit worker and buildctl v0.26.2. This opt-in step produces `zig-out/kernel/Image` and
+BuildKit v0.26.2 worker. This opt-in step produces `zig-out/kernel/Image` and
 `zig-out/kernel/config`. It checks SHA-256 for both files before installation.
 A first build needs network access and enough space for the Linux source tree,
 object files and builder layers. The compile uses six jobs. Wisp itself only
@@ -16,11 +16,10 @@ and its lock remain unchanged.
 
 Use `BUILDKIT_HOST` or `-Dkernel-builder=unix:///path/to/buildkit.sock`
 to select a worker. For a machine with Wick already installed, start its
-builder and expose the bundled client for this build.
+builder. Zig compiles the bootstrap client from the same source as Wick.
 
 ```sh
 wick buildx inspect --bootstrap
-export PATH="$(brew --prefix wick)/libexec:$PATH"
 export BUILDKIT_HOST="unix://$HOME/.wick/buildkit.sock"
 zig build kernel
 zig build kernel -Dkernel-rebuild=true

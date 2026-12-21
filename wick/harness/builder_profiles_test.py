@@ -1,6 +1,5 @@
 """Buildx v0.39.1 managed profiles with a disposable engine and cache."""
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -9,7 +8,9 @@ import tempfile
 binary = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     root = Path(tmp)
-    env = dict(PATH=os.environ["PATH"], HOME=tmp)
+    # Provisioning still downloads the pinned daemon with system curl.
+    # Subsequent builds use an empty executable search path.
+    env = dict(PATH="/usr/bin:/bin", HOME=tmp)
 
     def run(*args, fail=False, **extra):
         p = subprocess.run([binary, *args], cwd=tmp, env=dict(env, **extra),
@@ -29,6 +30,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     try:
         run("buildx", "create", "ci", "--use", "--driver", "docker-container")
         inspect("ci")
+        env["PATH"] = tmp
         run("buildx", "create", "--name", "ci", fail=True)
         run("buildx", "create", "--name=other", "--bootstrap")
         inspect("ci")
@@ -55,6 +57,25 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         run("buildx", "bake", "--load", "--builder", "ci", "--metadata-file", "meta.json", "web")
         assert json.loads((root / "meta.json").read_text())["web"]["buildx.build.ref"].startswith("ci/")
         run("image", "inspect", "profile:web")
+        context = root / "transfer"
+        context.mkdir()
+        (context / "Dockerfile").write_text("FROM scratch\nCOPY . /\n")
+        (context / ".dockerignore").write_text("**/*.pem\nignored\n!ignored/keep\n")
+        (context / "ignored").mkdir()
+        (context / "ignored/drop").write_bytes(b"exclude")
+        (context / "ignored/keep").write_bytes(b"keep")
+        (context / "key.pem").write_bytes(b"exclude")
+        # Cross the initial HTTP/2 window and gRPC message size in both directions.
+        payload = bytes(range(256)) * 17001
+        (context / "payload").write_bytes(payload)
+        run("buildx", "build", "--cache-to", "type=local,dest=cache",
+            "--output", "type=local,dest=export", "transfer")
+        assert (root / "export/payload").read_bytes() == payload
+        assert (root / "export/ignored/keep").read_bytes() == b"keep"
+        assert not (root / "export/ignored/drop").exists()
+        assert not (root / "export/key.pem").exists()
+        assert json.loads((root / "cache/index.json").read_bytes())["manifests"]
+        run("buildx", "build", "--cache-from", "type=local,src=cache", "transfer")
         run("buildx", "rm", "other")
         inspect("wick-native")
         run("buildx", "build", ".")

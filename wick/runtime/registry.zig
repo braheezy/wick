@@ -22,19 +22,23 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str) !void {
     var threaded = std.Io.Threaded.init(a, .{ .environ = env });
     defer threaded.deinit();
     const io = threaded.io();
+    var cfg = try load(a, io, env);
+    const cmd = args[0];
+    if (eq(u8, cmd, "context")) return cfg.context(env, args[1..]);
+    if (eq(u8, cmd, "imagetools")) return @import("manifests.zig").run(cfg, args[1..]);
+    if (eq(u8, cmd, "pull")) return cfg.pull(path, args[1]);
+    return cfg.login(args[1..], eq(u8, cmd, "logout"));
+}
+pub fn load(a: A, io: std.Io, env: std.process.Environ) !Config {
     const root = env.getPosix("DOCKER_CONFIG") orelse try fmt(a, "{s}/.docker", .{env.getPosix("HOME") orelse return error.MissingHome});
     const file = try fmt(a, "{s}/config.json", .{root});
     const raw = u.read(a, io, file, limit) catch |err| switch (err) {
         error.FileNotFound => "{}",
         else => return err,
     };
-    var cfg = Config{ .a = a, .io = io, .root = root, .file = file, .doc = try u.parse(a, raw) };
+    const cfg = Config{ .a = a, .io = io, .root = root, .file = file, .doc = try u.parse(a, raw) };
     if (cfg.doc != .object) return error.InvalidConfig;
-    const cmd = args[0];
-    if (eq(u8, cmd, "context")) return cfg.context(env, args[1..]);
-    if (eq(u8, cmd, "imagetools")) return @import("manifests.zig").run(cfg, args[1..]);
-    if (eq(u8, cmd, "pull")) return cfg.pull(path, args[1]);
-    return cfg.login(args[1..], eq(u8, cmd, "logout"));
+    return cfg;
 }
 fn save(cfg: Config) !void {
     _ = try u.cwd.createDirPathStatus(cfg.io, cfg.root, .fromMode(0o700));

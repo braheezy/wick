@@ -11,7 +11,7 @@ a: u.A,
 io: std.Io,
 dir: Str,
 current: Str,
-ctl: Str,
+
 endpoint: Str,
 lock: i32,
 
@@ -29,10 +29,7 @@ pub fn init(a: u.A, io: std.Io, env: std.process.Environ, cmd: profiles.Command)
         else => c.LOCK_SH,
     };
     if (c.flock(lock, mode | c.LOCK_NB) != 0) return error.BuilderLease;
-    const exe = try std.process.executablePathAlloc(io, a);
-    const bundled = try u.fmt(a, "{s}/../libexec/buildctl", .{std.fs.path.dirname(exe) orelse return error.InvalidPrefix});
-    const ctl = if (u.cwd.access(io, bundled, .{})) |_| bundled else |_| "buildctl";
-    return .{ .a = a, .io = io, .lock = lock, .dir = dir, .ctl = ctl, .current = try u.fmt(a, "{s}/buildx/selected", .{root}), .endpoint = env.getPosix("BUILDKIT_HOST") orelse try u.fmt(a, "unix://{s}/buildkit.sock", .{root}) };
+    return .{ .a = a, .io = io, .lock = lock, .dir = dir, .current = try u.fmt(a, "{s}/buildx/selected", .{root}), .endpoint = env.getPosix("BUILDKIT_HOST") orelse try u.fmt(a, "unix://{s}/buildkit.sock", .{root}) };
 }
 pub fn deinit(w: Worker) void {
     _ = c.close(w.lock);
@@ -86,7 +83,7 @@ pub fn select(w: Worker, cmd: profiles.Command, preferred: ?Str, args: []const S
         },
         .inspect => {
             try u.line(w.a, try u.fmt(w.a, "Name: {s}\nDriver: remote\nEndpoint: {s}", .{ name, w.endpoint }));
-            try u.run(w.io, &.{ w.ctl, "--addr", w.endpoint, "debug", "workers" }, null);
+            try @import("../buildkit/control.zig").inspect(w.a, w.endpoint);
         },
         .ls => {
             const dir = try u.cwd.openDir(w.io, w.dir, .{ .iterate = true });

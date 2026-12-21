@@ -78,8 +78,8 @@ endpoint. `wick docker setup` creates a context without switching to it.
 Use `docker --context wick ps` with the engine running. External clients
 cannot cold-start Wick. Wick handles containers, resources, registry operations
 and build orchestration in Zig. Python is only used by development tools.
-The bottle includes BuildKit v0.26.2 buildctl. For source builds, put that
-binary in zig-out/libexec or on PATH. The Docker CLI is optional for
+The native BuildKit client is part of Wick. The only libexec binaries are
+wick-engine and wick-builder. The Docker CLI is optional for
 interoperability tests. Engine API support still determines which requests work.
 
 - `wick engine status` is passive. Use `doctor`, `logs` or `socket` for diagnosis.

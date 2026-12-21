@@ -1,7 +1,8 @@
-// BuildKit v0.26.2 cmd/buildctl/build.go. Each solve owns its staging
+// BuildKit v0.26.2 client/solve.go. Each solve owns its staging
 // directory until every dependent target has consumed its OCI layout.
 const std = @import("std");
 const u = @import("../runtime/util.zig");
+const Request = @import("../buildkit/request.zig");
 const Worker = @import("worker.zig");
 const Options = @import("options.zig");
 const profiles = @import("profiles.zig");
@@ -84,7 +85,7 @@ fn execute(s: *Solve, targets: V) !void {
             const stage = try fmt(s.a, "{s}/{d}", .{ tmp, s.results.object.count() });
             try u.cwd.createDir(io, stage, .default_dir);
             const layout = try fmt(s.a, "{s}/layout", .{stage});
-            var job = Job{ .s = s, .target = item, .stage = stage };
+            var job = Job{ .req = Request.init(s.a, io, s.env, s.dir), .s = s, .target = item, .stage = stage };
             const data = try job.build(if (needed.object.contains(name)) layout else null);
             try u.put(s.a, &s.results, name, data);
             try u.put(s.a, &s.layouts, name, .{ .string = layout });
@@ -99,13 +100,9 @@ const Job = struct {
     s: *Solve,
     target: V,
     stage: Str,
-    args: std.ArrayList(Str) = .empty,
-    fn add(j: *Job, key: Str, value: Str) !void {
-        if (j.args.items.len >= 8192) return error.TooManyArguments;
-        try j.args.appendSlice(j.s.a, &.{ key, value });
-    }
+    req: Request,
     fn opt(j: *Job, key: Str, value: Str) !void {
-        if (value.len != 0) try j.add("--opt", try fmt(j.s.a, "{s}={s}", .{ key, value }));
+        if (value.len != 0) try j.req.opt(key, value);
     }
     fn recipe(j: *Job) !void {
         const s = j.s;
@@ -120,8 +117,8 @@ const Job = struct {
         } else if (!std.fs.path.isAbsolute(file) and s.opts.file == null) {
             file = try std.fs.path.join(a, &.{ context, file });
         }
-        try j.add("--local", try fmt(a, "context={s}", .{context}));
-        try j.add("--local", try fmt(a, "dockerfile={s}", .{std.fs.path.dirname(file) orelse "."}));
+        try j.req.local("context", context);
+        try j.req.local("dockerfile", std.fs.path.dirname(file) orelse ".");
         try j.opt("filename", std.fs.path.basename(file));
     }
     fn contextArg(j: *Job, key: Str, raw: Str) !void {
@@ -132,10 +129,10 @@ const Job = struct {
             const data = try u.read(a, j.s.worker.io, try fmt(a, "{s}/index.json", .{layout}), 1 << 20);
             const entries = try u.list(try u.parse(a, data), "manifests");
             if (entries.len == 0) return error.MissingManifest;
-            try j.add("--oci-layout", try fmt(a, "{s}={s}", .{ key, layout }));
+            try j.req.layout(key, layout);
             path = try fmt(a, "oci-layout://{s}@{s}", .{ key, try u.field(entries[0], "digest") });
         } else if (!std.mem.startsWith(u8, raw, "docker-image://") and !std.mem.startsWith(u8, raw, "oci-layout://")) {
-            try j.add("--local", try fmt(a, "{s}={s}", .{ key, raw }));
+            try j.req.local(key, raw);
             path = try fmt(a, "local:{s}", .{key});
         }
         try j.opt(try fmt(a, "context:{s}", .{key}), path);
@@ -144,8 +141,8 @@ const Job = struct {
         const s = j.s;
         const opts = s.opts;
         const a = s.a;
-        if (opts.progress) |value| try j.add("--progress", value);
-        if (opts.@"no-cache" or enabled(j.target, "no-cache")) try j.args.append(a, "--no-cache");
+        j.req.quiet = opts.quiet or eq(u8, opts.progress orelse "", "quiet");
+        if (opts.@"no-cache" or enabled(j.target, "no-cache")) try j.req.opt("no-cache", "");
         if (opts.pull or enabled(j.target, "pull")) try j.opt("image-resolve-mode", "pull");
         try j.opt("platform", opts.platform orelse try joined(a, try u.list(j.target, "platforms")));
         try j.opt("target", opts.target orelse (u.field(j.target, "target") catch ""));
@@ -155,7 +152,8 @@ const Job = struct {
             for (fields.keys(), fields.values()) |name, v| try j.opt(try fmt(a, "{s}:{s}", .{ flag, name }), if (v == .string) v.string else try u.json(a, v));
             for (extra) |pair| {
                 const value = if (u.key(pair).len == pair.len) try fmt(a, "{s}={s}", .{ pair, s.env.getPosix(pair) orelse return error.MissingEnvironment }) else pair;
-                try j.add("--opt", try fmt(a, "{s}:{s}", .{ flag, value }));
+                const k = u.key(value);
+                try j.req.opt(try fmt(a, "{s}:{s}", .{ flag, k }), value[k.len + 1 ..]);
             }
         }
         const contexts = try u.map(u.get(j.target, "contexts") orelse empty);
@@ -190,7 +188,7 @@ const Job = struct {
                 value = try fmt(a, "{s},dest={s}", .{ value, tar });
                 load = true;
             }
-            try j.add("--output", value);
+            try j.req.output(value);
         }
         return load;
     }
@@ -199,33 +197,28 @@ const Job = struct {
         const a = s.a;
         const io = s.worker.io;
         const opts = s.opts;
-        try j.args.appendSlice(a, &.{ s.worker.ctl, "--addr", s.worker.endpoint, "build", "--frontend", "dockerfile.v0" });
         try j.recipe();
-        const meta = try fmt(a, "{s}/meta", .{j.stage});
-        const ref = try fmt(a, "{s}/ref", .{j.stage});
-        try j.add("--metadata-file", meta);
-        try j.add("--ref-file", ref);
         try j.frontend();
-        for ([_]Str{ "--secret", "--import-cache", "--export-cache", "--ssh" }, [_]Str{ "secret", "cache-from", "cache-to", "ssh" }, [_][]const Str{ opts.secret.items, opts.@"cache-from".items, opts.@"cache-to".items, opts.ssh.items }) |flag, key, extra| {
-            for (try u.list(j.target, key)) |v| try j.add(flag, try spec(a, v));
-            for (extra) |v| try j.add(flag, v);
+        inline for (std.enums.values(Provider)) |provider_kind| {
+            const key = @tagName(provider_kind);
+            const extra = @field(opts, key).items;
+            for (try u.list(j.target, key)) |v| try j.provider(provider_kind, try spec(a, v));
+            for (extra) |v| try j.provider(provider_kind, v);
         }
         const tar = try fmt(a, "{s}/image.tar", .{j.stage});
         const load = try j.outputs(tar);
-        if (layout) |path| try j.add("--output", try fmt(a, "type=oci,tar=false,dest={s}", .{path}));
-        try u.run(io, j.args.items, s.dir);
+        if (layout) |path| try j.req.output(try fmt(a, "type=oci,tar=false,dest={s}", .{path}));
+        const data = try @import("../buildkit/control.zig").solve(&j.req, s.worker.endpoint, s.builder);
         if (load) try @import("../runtime/archive.zig").load(io, s.engine, tar);
-        const bytes = u.read(a, io, meta, 4 << 20) catch |err| switch (err) {
-            error.FileNotFound => "{}",
-            else => return err,
-        };
-        var data = try u.parse(a, bytes);
-        const id = u.read(a, io, ref, 4096) catch |err| switch (err) {
-            error.FileNotFound => return data,
-            else => return err,
-        };
-        try u.put(a, &data, "buildx.build.ref", .{ .string = try fmt(a, "{s}/{s}", .{ s.builder, std.mem.trim(u8, id, " \r\n") }) });
         return data;
+    }
+    const Provider = enum { secret, @"cache-from", @"cache-to", ssh };
+    fn provider(j: *Job, kind: Provider, value: Str) !void {
+        switch (kind) {
+            .secret => try j.req.secret(value),
+            .@"cache-from", .@"cache-to" => try j.req.cacheOption(kind == .@"cache-from", value),
+            .ssh => try j.req.ssh(value),
+        }
     }
 };
 fn enabled(target: V, key: Str) bool {

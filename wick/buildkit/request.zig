@@ -1,0 +1,173 @@
+// BuildKit v0.26.2 client/solve.go and cmd/buildctl/build/{output,secret}.go.
+// Only user-selected paths are added to the session's capability maps.
+const std = @import("std");
+const u = @import("../runtime/util.zig");
+const A = u.A;
+const Str = u.Str;
+const eq = u.eq;
+const p = @import("proto.zig");
+const t = p.tags;
+const Request = @This();
+const Map = std.StringHashMapUnmanaged(Str);
+pub const Destination = struct { path: Str, local: bool };
+a: A,
+io: std.Io,
+env: std.process.Environ,
+directory: ?Str,
+attrs: Map = .empty,
+locals: Map = .empty,
+secrets: Map = .empty,
+agents: Map = .empty,
+stores: Map = .empty,
+writable: Map = .empty,
+outputs: std.ArrayList(?Destination) = .empty,
+exporters: std.ArrayList(Str) = .empty,
+cache: std.ArrayList(struct { import: bool, data: Str }) = .empty,
+imports: std.json.Array,
+quiet: bool = false,
+
+pub fn init(a: A, io: std.Io, env: std.process.Environ, directory: ?Str) Request {
+    return .{ .a = a, .io = io, .env = env, .directory = directory, .imports = std.json.Array.init(a) };
+}
+pub fn path(r: Request, value: Str) !Str {
+    if (value.len == 0 or std.mem.findScalar(u8, value, 0) != null) return error.InvalidBuildPath;
+    if (std.fs.path.isAbsolute(value)) return value;
+    return std.fs.path.join(r.a, &.{ r.directory orelse ".", value });
+}
+pub fn local(r: *Request, key: Str, value: Str) !void {
+    try r.locals.put(r.a, key, try r.path(value));
+}
+pub fn opt(r: *Request, key: Str, value: Str) !void {
+    try r.attrs.put(r.a, key, value);
+}
+pub fn layout(r: *Request, key: Str, value: Str) !void {
+    try r.stores.put(r.a, try u.fmt(r.a, "oci:{s}", .{key}), try r.path(value));
+}
+const Fields = struct {
+    values: Map = .empty,
+    fn parse(a: A, input: Str) !Fields {
+        var fields = Fields{};
+        var s = input;
+        while (s.len > 0) {
+            const quoted = s[0] == '"';
+            const part = if (quoted) std.mem.sliceTo(s[1..], '"') else std.mem.sliceTo(s, ',');
+            const len = part.len + @as(usize, if (quoted) 2 else 0);
+            if (len > s.len or (len < s.len and s[len] != ',')) return error.InvalidBuildAttribute;
+            s = if (len == s.len) "" else s[len + 1 ..];
+            const key = u.key(part);
+            if (key.len == 0 or key.len == part.len or fields.values.contains(key)) return error.InvalidBuildAttribute;
+            try fields.values.put(a, key, part[key.len + 1 ..]);
+        }
+        return fields;
+    }
+    fn pop(f: *Fields, key: Str) ?Str {
+        return (f.values.fetchRemove(key) orelse return null).value;
+    }
+    fn encode(f: Fields, a: A, kind: Str) !Str {
+        comptime {
+            std.debug.assert(t.Exporter.Type == t.CacheOptionsEntry.Type);
+            std.debug.assert(t.Exporter.Attrs == t.CacheOptionsEntry.Attrs);
+        }
+        var out = p.Encode{ .a = a };
+        try out.put(t.Exporter.Type, kind);
+        var it = f.values.iterator();
+        while (it.next()) |v| try out.pair(t.Exporter.Attrs, v.key_ptr.*, v.value_ptr.*);
+        return out.data();
+    }
+};
+pub fn secret(r: *Request, s: Str) !void {
+    var f = try Fields.parse(r.a, s);
+    const id = f.pop("id") orelse return error.MissingSecretId;
+    const kind = f.pop("type") orelse "";
+    const src = f.pop("src") orelse f.pop("source");
+    var env = f.pop("env");
+    if (eq(u8, kind, "env")) env = env orelse src orelse id else if (!u.is(kind, "", "file")) return error.UnsupportedSecret;
+    if (f.values.count() != 0 or id.len == 0 or r.secrets.contains(id)) return error.InvalidSecret;
+    const bytes = if (env) |name| r.env.getPosix(name) orelse return error.MissingSecretEnvironment else if (src == null and r.env.getPosix(id) != null) r.env.getPosix(id).? else try u.read(r.a, r.io, try r.path(src orelse id), 500 * 1024);
+    if (bytes.len > 500 * 1024) return error.SecretTooLarge;
+    try r.secrets.put(r.a, id, bytes);
+}
+pub fn ssh(r: *Request, s: Str) !void {
+    const id = u.key(s);
+    const source = if (s.len == id.len) r.env.getPosix("SSH_AUTH_SOCK") orelse return error.MissingSshAgent else s[id.len + 1 ..];
+    if (id.len == 0 or r.agents.contains(id)) return error.InvalidAgent;
+    const socket = try std.fs.path.resolve(r.a, &.{ try std.process.currentPathAlloc(r.io, r.a), try r.path(source) });
+    if ((try u.cwd.statFile(r.io, socket, .{})).kind != .unix_domain_socket) return error.ExpectedSshAgentSocket;
+    try r.agents.put(r.a, id, socket);
+}
+pub fn output(r: *Request, s: Str) !void {
+    var f = try Fields.parse(r.a, s);
+    const kind = f.pop("type") orelse return error.ExpectedExporter;
+    const dest = f.pop("dest");
+    var target: ?Destination = null;
+    if (u.is(kind, "docker", "oci") or u.is(kind, "local", "tar")) {
+        const directory = eq(u8, kind, "local");
+        const file = dest orelse if (directory) return error.MissingDestination else "-";
+        if (eq(u8, f.values.get("tar") orelse "true", "false")) {
+            if (eq(u8, file, "-") or r.stores.contains("export")) return error.InvalidLayout;
+            try r.stores.put(r.a, "export", try r.path(file));
+            try r.writable.put(r.a, "export", try r.path(file));
+        } else target = .{ .path = if (eq(u8, file, "-")) file else try r.path(file), .local = directory };
+    } else if (dest != null) return error.InvalidDestination;
+    try r.outputs.append(r.a, target);
+    try r.exporters.append(r.a, try f.encode(r.a, kind));
+}
+pub fn cacheOption(r: *Request, import: bool, s: Str) !void {
+    var f = try Fields.parse(r.a, s);
+    const kind = f.pop("type") orelse return error.UnknownCacheType;
+    if (eq(u8, kind, "local")) {
+        const key = if (import) "src" else "dest";
+        const dir = f.values.get(key) orelse return error.MissingCacheDirectory;
+        const root = try r.path(dir);
+        try r.stores.put(r.a, try u.fmt(r.a, "local:{s}", .{dir}), root);
+        if (!import) try r.writable.put(r.a, try u.fmt(r.a, "local:{s}", .{dir}), root);
+        if (import and !f.values.contains("digest")) {
+            const index = u.read(r.a, r.io, try u.fmt(r.a, "{s}/index.json", .{root}), 1 << 20) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return err,
+            };
+            const entries = try u.list(try u.parse(r.a, index), "manifests");
+            if (entries.len == 0) return error.MissingCacheManifest;
+            try f.values.put(r.a, "digest", try u.field(entries[0], "digest"));
+        }
+    }
+    if (import) {
+        var attrs = u.V{ .object = .empty };
+        var it = f.values.iterator();
+        while (it.next()) |v| try u.put(r.a, &attrs, v.key_ptr.*, .{ .string = v.value_ptr.* });
+        try r.imports.append(try u.parse(r.a, try u.json(r.a, .{ .Type = kind, .Attrs = attrs })));
+    }
+    try r.cache.append(r.a, .{ .import = import, .data = try f.encode(r.a, kind) });
+}
+pub fn encode(r: *Request, ref: Str, session: Str) !Str {
+    var out = p.Encode{ .a = r.a };
+    try out.put(t.SolveRequest.Ref, ref);
+    try out.put(t.SolveRequest.Session, session);
+    try out.put(t.SolveRequest.Frontend, "dockerfile.v0");
+    if (r.imports.items.len != 0) try r.opt("cache-imports", try u.json(r.a, r.imports.items));
+    var it = r.attrs.iterator();
+    while (it.next()) |v| try out.pair(t.SolveRequest.FrontendAttrs, v.key_ptr.*, v.value_ptr.*);
+    for (r.exporters.items) |exp| try out.put(t.SolveRequest.Exporters, exp);
+    var cache = p.Encode{ .a = r.a };
+    for (r.cache.items) |entry| try cache.put(if (entry.import) t.CacheOptions.Imports else t.CacheOptions.Exports, entry.data);
+    try out.put(t.SolveRequest.Cache, cache.data());
+    return out.data();
+}
+
+test "SolveRequest references its session without encoding local paths or secrets" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r = Request.init(a, std.testing.io, .empty, null);
+    try r.local("context", "/private/path");
+    try r.secrets.put(a, "test", "sensitive-value");
+    try r.output("type=docker,dest=/tmp/result,\"name=first,second\"");
+    try r.opt("target", "app");
+    const data = try r.encode("ref", "id");
+    try std.testing.expectEqualStrings("id", try p.get(data, t.SolveRequest.Session));
+    try std.testing.expectEqualStrings("dockerfile.v0", try p.get(data, t.SolveRequest.Frontend));
+    for ([_]Str{ "/private/path", "sensitive-value", "/tmp/result" }) |hidden| try std.testing.expect(std.mem.indexOf(u8, data, hidden) == null);
+    const exporter = try p.get(data, t.SolveRequest.Exporters);
+    try std.testing.expectEqualStrings("docker", try p.get(exporter, t.Exporter.Type));
+    try std.testing.expectEqualStrings("first,second", try p.get(try p.get(exporter, t.Exporter.Attrs), 18));
+}

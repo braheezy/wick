@@ -7,11 +7,6 @@
 
   allow_network_access! :build
 
-  resource "buildctl" do
-    url "https://github.com/moby/buildkit/releases/download/v0.26.2/buildkit-v0.26.2.darwin-arm64.tar.gz"
-    sha256 "953ef5239e7404ee7d88430f8801e18127bb1fe38e29c3c2d45b1cf9b7460e69"
-  end
-
   resource "zig" do
     url "https://ziglang.org/download/0.17.0/zig-aarch64-macos-0.17.0.tar.xz"
     sha256 "b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a"
@@ -24,9 +19,6 @@
 
   def install
     pkgshare.install "LICENSE"
-    resource("buildctl").stage do
-      libexec.install Dir["**/buildctl"].fetch(0)
-    end
     resource("zig").stage buildpath/"toolchain"
     resource("kernels").stage buildpath/"kernels"
     system buildpath/"toolchain/zig", "build", "wick-runtime", "--prefix", prefix,
@@ -34,7 +26,7 @@
   end
 
   test do
-    assert_match "v0.26.2", shell_output("#{libexec}/buildctl --version")
+    assert_equal %w[wick-builder wick-engine], libexec.children.map { |path| path.basename.to_s }.sort
     %w[LICENSE NOTICE LICENSE.libxev LICENSE.libyaml Image builder.Image].each do |name|
       assert_predicate pkgshare/name, :file?
     end

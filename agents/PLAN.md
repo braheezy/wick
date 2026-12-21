@@ -3,7 +3,7 @@
 ## Local runtime
 
 Build the pinned kernels once with `zig build kernel-stream kernel-builder`
-using an ARM64 BuildKit worker and buildctl, or extract the matching release kernel
+using an ARM64 BuildKit worker and the Zig bootstrap client, or extract the matching release kernel
 bundle and pass `-Dkernel-dir=/absolute/path`. Run
 `zig build wick-runtime -Dmanaged -Doptimize=ReleaseSafe` and
 `zig-out/bin/wick engine doctor`. The CLI finds helpers in `zig-out/libexec`

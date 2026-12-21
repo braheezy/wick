@@ -44,6 +44,10 @@ jobs:
         run: |
           set -euo pipefail
           work=$(mktemp -d)
+          curl -fsSL --retry 3 -o "$work/zig.tar.xz" https://ziglang.org/download/0.17.0/zig-aarch64-linux-0.17.0.tar.xz
+          echo "9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8  $work/zig.tar.xz" | sha256sum -c -
+          tar -C "$work" -xf "$work/zig.tar.xz"
+          export PATH="$work/zig-aarch64-linux-0.17.0:$PATH"
           curl -fsSL --retry 3 -o "$work/buildkit.tar.gz" https://github.com/moby/buildkit/releases/download/v0.26.2/buildkit-v0.26.2.linux-arm64.tar.gz
           echo "9911bf7081398155ca67edbf9620702b815ba9d8b8c58b4f860f5ed01602bb6d  $work/buildkit.tar.gz" | sha256sum -c -
           tar -C "$work" -xzf "$work/buildkit.tar.gz"
@@ -53,7 +57,7 @@ jobs:
           daemon=$!
           trap 'sudo kill "$daemon" || true' EXIT
           for attempt in {1..30}; do
-            if buildctl debug workers; then break; fi
+            if [[ -S "$work/buildkit.sock" ]]; then break; fi
             sleep 1
           done
           bash .github/homebrew/kernels.sh
