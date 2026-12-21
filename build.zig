@@ -757,18 +757,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{.{ .name = "hvf", .module = bindings }},
     });
-    const bridge = b.addSystemCommand(&.{ "/usr/bin/xcrun", "clang", "-arch", "arm64", "-O2", "-c" });
-    bridge.addFileArg(b.path("src/hvf/feed.c"));
-    bridge.addArg("-o");
-    const feed_object = bridge.addOutputFileArg("feed.o");
-    detector_module.addObjectFile(feed_object);
-    if (wick and volumes) {
-        linux_probe.root_module.addObjectFile(feed_object);
-        linux_probe.root_module.linkFramework("CoreServices", .{});
-        linux_probe.root_module.linkFramework("CoreFoundation", .{});
-    }
-    detector_module.linkFramework("CoreServices", .{});
-    detector_module.linkFramework("CoreFoundation", .{});
+    const events = b.createModule(.{ .root_source_file = hostBindings(b, .events) });
+    events.linkFramework("CoreServices", .{});
+    events.linkFramework("CoreFoundation", .{});
+    detector_module.addImport("events", events);
+    if (wick and volumes) linux_probe.root_module.addImport("events", events);
     const detector = b.addExecutable(.{ .name = "tree-detector", .root_module = detector_module });
     check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = detector_module })).step);
     const repository = b.step("repository-bench", "Compare native, guest-local and exported Git operations");
@@ -1051,7 +1044,7 @@ fn addKernelTarget(b: *std.Build, context: ?[]const u8, rebuild: bool, kind: Ker
     }
 }
 
-fn hostBindings(b: *std.Build, kind: enum { hvf, wick_nat, wick_zlib }) std.Build.LazyPath {
+fn hostBindings(b: *std.Build, kind: enum { hvf, events, wick_nat, wick_zlib }) std.Build.LazyPath {
     const translate = b.addSystemCommand(&.{
         "/bin/sh",           "-eu",           "-c",
         \\sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
@@ -1066,6 +1059,7 @@ fn hostBindings(b: *std.Build, kind: enum { hvf, wick_nat, wick_zlib }) std.Buil
     });
     translate.addFileArg(b.path(switch (kind) {
         .hvf => "src/hvf/bindings.h",
+        .events => "src/hvf/events.h",
         .wick_nat => "wick/abi/nat.h",
         .wick_zlib => "wick/abi/zlib.h",
     }));
