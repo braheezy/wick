@@ -30,7 +30,8 @@
     resource("zig").stage buildpath/"toolchain"
     resource("kernels").stage buildpath/"kernels"
     system buildpath/"toolchain/zig", "build", "wick-runtime", "--prefix", prefix,
-           "-Doptimize=ReleaseSafe", "-Dmanaged=true", "-Dwick-version=#{version}", "-Dkernel-dir=#{buildpath}/kernels"
+           "-Doptimize=ReleaseSafe", "-Dmanaged=true", "-Dwick-version=#{version}",
+           "-Dlibslirp-prefix=#{Formula["libslirp"].opt_prefix}", "-Dkernel-dir=#{buildpath}/kernels"
   end
 
   test do
@@ -41,7 +42,9 @@
     %w[wick-engine wick-builder].each do |name|
       system "/usr/bin/codesign", "--verify", "--strict", libexec/name
       assert_match "com.apple.security.hypervisor", shell_output("/usr/bin/codesign -d --entitlements - --xml #{libexec/name}")
+      assert_match "#{Formula["libslirp"].opt_lib}/libslirp.", shell_output("/usr/bin/otool -L #{libexec/name}")
     end
+    refute_match "libslirp.", shell_output("/usr/bin/otool -L #{bin}/wick")
     assert_equal "stopped", shell_output("#{bin}/wick engine status").strip
     (testpath/"compose.yaml").write <<~YAML
       services:

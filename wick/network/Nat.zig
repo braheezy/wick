@@ -73,7 +73,9 @@ pub fn init(self: *Nat) !void {
 pub fn deinit(self: *Nat) void {
     self.stop();
     if (self.pending) |stack| c.slirp_cleanup(stack);
-    for (self.pair) |fd| @import("../server.zig").close(fd);
+    for (self.pair) |fd| {
+        if (c.close(fd) != 0) std.log.warn("NAT wake socket close failed", .{});
+    }
 }
 
 fn notify(self: *Nat) void {
@@ -216,9 +218,14 @@ fn startStack(self: *Nat, bindings: publish.Set, path: ?[]const u8) !void {
     // Both slots reuse the same rings. Never reuse a frame generation.
     const id = try std.math.add(u64, self.generation, 1);
     self.generation = id;
-    comptime std.debug.assert(c.SLIRP_MAJOR_VERSION == 4 and c.SLIRP_CONFIG_VERSION_MAX >= 6);
+    const version = 6;
+    comptime {
+        if (c.SLIRP_MAJOR_VERSION != 4 or c.SLIRP_CONFIG_VERSION_MIN > version or
+            c.SLIRP_CONFIG_VERSION_MAX < version)
+            @compileError("Wick requires libslirp 4 with SlirpConfig v6 support");
+    }
     const config = c.SlirpConfig{
-        .version = 6,
+        .version = version,
         .in_enabled = true,
         .vnetwork = ip(.{ 10, 73, 0, 0 }),
         .vnetmask = ip(.{ 255, 255, 255, 0 }),

@@ -7,5 +7,9 @@ and links libyaml 0.2.5. The Wick engine uses libxev.
 The installed share/wick directory includes LICENSE.libyaml and LICENSE.libxev
 from the dependencies pinned in build.zig.zon.
 
+The network-enabled Wick engine and Wick builder dynamically link libslirp
+(https://gitlab.freedesktop.org/slirp/libslirp, BSD-3-Clause).
+Homebrew provides it as a separate runtime dependency.
+
 The Homebrew bottle includes buildctl from Moby BuildKit v0.26.2
 (https://github.com/moby/buildkit, Apache License 2.0).
