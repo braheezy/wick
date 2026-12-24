@@ -109,9 +109,9 @@ const Usage = struct {
     References: usize = 0,
     UnusedReferences: usize = 0,
 
-    fn add(self: *Usage, size: u64, reach: Reach) void {
-        if (reach == .orphan) self.DanglingBytes += size;
-        if (reach != .pinned) self.UnusedBytes += size;
+    fn add(self: *Usage, size: u64, reach: Reach) !void {
+        if (reach == .orphan) self.DanglingBytes = try std.math.add(u64, self.DanglingBytes, size);
+        if (reach != .pinned) self.UnusedBytes = try std.math.add(u64, self.UnusedBytes, size);
     }
 };
 const Reach = enum(u8) { orphan, named, pinned };
@@ -222,27 +222,31 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
         const reach = marks.get(digest) orelse .orphan;
         const candidate = (reach == .orphan and self.filter.accepts(stat.mtime.nanoseconds)) or (reach == .named and action == .all);
         if (candidate and !try self.owned(store, digest, stat.size)) continue;
-        result.usage.StoreBytes += stat.size;
-        result.usage.add(stat.size, reach);
+        result.usage.StoreBytes = try std.math.add(u64, result.usage.StoreBytes, stat.size);
+        try result.usage.add(stat.size, reach);
         if (candidate and action != .usage) {
             if (blobs == result.blobs.len) return error.OutOfMemory;
             result.blobs[blobs] = digest;
-            result.reclaimed += stat.size;
+            result.reclaimed = try std.math.add(u64, result.reclaimed, stat.size);
             blobs += 1;
         }
     } else return error.TooManyImages;
     result.blobs = result.blobs[0..blobs];
+    try self.planArchives(store, &marks, action, &result);
+    return result;
+}
+
+fn planArchives(self: *Prune, store: Store, marks: *const Marks, action: Mode, result: *Plan) !void {
     if (self.stage) |stage| for (self.bases[0..self.count], 0..) |base, i| {
         const path = @import("../container/launch.zig").archives[base.index];
         const stat = try stage.statFile(store.io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file or stat.nlink != 1) return error.InvalidArchive;
         const reach = marks.get(base.digest) orelse .orphan;
-        result.usage.ArchiveBytes += stat.size;
-        result.usage.add(stat.size, reach);
+        result.usage.ArchiveBytes = try std.math.add(u64, result.usage.ArchiveBytes, stat.size);
+        try result.usage.add(stat.size, reach);
         result.archive[i] = (reach == .orphan and self.filter.accepts(stat.mtime.nanoseconds)) or (reach == .named and action == .all);
-        if (result.archive[i]) result.reclaimed += stat.size;
+        if (result.archive[i]) result.reclaimed = try std.math.add(u64, result.reclaimed, stat.size);
     };
-    return result;
 }
 
 fn sweep(self: *Prune, store: Store, work: Plan) !void {

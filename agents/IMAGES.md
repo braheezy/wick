@@ -75,8 +75,8 @@ The second run included the metadata cache and revised layer preparation.
   invalidates cached responses. During pooled transfers caching is suspended.
   Lookups for IDs and cold inventories scan a bounded directory.
 - Registry pulls validate all layer sizes before fetching the first layer.
-  The registry path has no separate total byte limit. Each of the 32
-  supported layers must fit the zlib decoder’s unsigned 32-bit input length.
+  The registry path supports up to 32 layers with signed 64-bit OCI sizes
+  and no separate total byte limit. Zlib receives up to 128 KiB at a time.
   The engine reports the image reference and failure reason through the
   Docker API. The [unpacked limits](DETACHED.md#image-base-lifetime) follow
   the root disk capacity for managed engines and guest RAM for tmpfs probes.

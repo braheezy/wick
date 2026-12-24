@@ -56,7 +56,7 @@ const Graph = struct {
         const edge = try self.edges.getOrPut(self.arena, .{ .owner = owner, .digest = digest });
         if (edge.found_existing) return;
         const row = &self.rows[owner];
-        row.Size += blob.size;
+        row.Size = try std.math.add(u64, row.Size, blob.size);
         if (entry.found_existing) {
             if (!blob.shared) self.rows[blob.first].SharedSize += blob.size;
             blob.shared = true;
@@ -98,7 +98,7 @@ const Graph = struct {
         Items: []const Row,
     };
 
-    fn usage(self: *Graph) Usage {
+    fn usage(self: *Graph) !Usage {
         const rows = self.rows[0..self.configs.count()];
         var active: usize = 0;
         for (rows) |row| {
@@ -112,7 +112,7 @@ const Graph = struct {
         var unused: u64 = 0;
         var blobs = self.blobs.valueIterator();
         while (blobs.next()) |blob| {
-            total += blob.size;
+            total = try std.math.add(u64, total, blob.size);
             if (!blob.pinned) unused += blob.size;
         }
         return .{
@@ -166,7 +166,7 @@ fn images(server: *Server, store: image.Store, records: []const *Server, verbose
     const start = out.end;
     // Prime both formats on the same metadata walk. Use the response
     // buffer as scratch for the other format before writing this one.
-    var result = graph.usage();
+    var result = try graph.usage();
     const rows = result.Items;
     for ([_]bool{ !verbose, verbose }) |details| {
         if (details != verbose and server.catalog.suspended) continue;
@@ -246,7 +246,7 @@ test "disk usage counts repeated and shared layers once and protects active cont
     try graph.add(0, shared);
     try graph.add(0, unique);
     try graph.add(1, shared);
-    const report = graph.usage();
+    const report = try graph.usage();
     try t.expectEqual(49, report.TotalSize);
     try t.expectEqual(7, report.Reclaimable);
     try t.expectEqual(1, report.ActiveCount);

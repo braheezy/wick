@@ -1,22 +1,22 @@
 """Exercise disk-backed roots with an image larger than the disposable VM.
 
 Requires Apple Silicon, HVF, Docker CLI, registry access and 6 GiB free space.
+Use --wide with 16 GiB free to cross 4 GiB on both sides of the gzip decoder.
 """
+import argparse
 import gzip
 import hashlib
 import json
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 
 MIB = 1024 * 1024
-SIZE = 2112 * MIB
 
 
-def seed(store):
+def seed(store, size, wide):
     """Append one large, compressible USTAR layer without allocating its payload."""
     def read(digest):
         return json.loads((store / digest.split(":")[1]).read_bytes())
@@ -31,19 +31,26 @@ def seed(store):
     config = read(manifest["config"]["digest"])
     diff = hashlib.sha256()
     header = tarfile.TarInfo("large")
-    header.size = SIZE
+    header.size = size
     header.mode = 0o777
     tmp = store / "payload.gz"
-    with gzip.open(tmp, "wb", compresslevel=1) as out:
+    with gzip.open(tmp, "wb", compresslevel=0 if wide else 1) as out:
         def emit(data):
             diff.update(data)
             out.write(data)
         emit(header.tobuf(format=tarfile.USTAR_FORMAT))
         chunk = bytes(MIB)
-        for _ in range(SIZE // MIB):
+        for _ in range(size // MIB):
             emit(chunk)
         emit(bytes(1024))
-    key = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    compressed = hashlib.sha256()
+    with tmp.open("rb") as src:
+        for block in iter(lambda: src.read(MIB), b""):
+            compressed.update(block)
+    key = compressed.hexdigest()
+    if wide:
+        assert tmp.stat().st_size > 2**32
+        print("compressed layer bytes", tmp.stat().st_size, flush=True)
     manifest["layers"].append(dict(mediaType="application/vnd.oci.image.layer.v1.tar+gzip",
                                    digest="sha256:" + key, size=tmp.stat().st_size))
     tmp.rename(store / key)
@@ -53,9 +60,11 @@ def seed(store):
     (store / "ref-large@latest").write_text(ref["digest"])
 
 
-def exercise(binary, home):
-    if shutil.disk_usage(home).free < 6 * 1024 * MIB:
-        raise RuntimeError("need 6 GiB free")
+def exercise(binary, home, wide):
+    size = (4160 if wide else 2112) * MIB
+    required = 16 if wide else 6
+    if shutil.disk_usage(home).free < required * 1024 * MIB:
+        raise RuntimeError(f"need {required} GiB free")
     env = {"HOME": str(home), "PATH": "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
 
     def run(*args):
@@ -74,10 +83,10 @@ def exercise(binary, home):
         wick("engine", "config", "--memory", "2G", "--root-disk", "8G")
         wick("run", "--rm", "alpine", "true")
         wick("engine", "stop")
-        seed(home / ".wick/store")
+        seed(home / ".wick/store", size, wide)
         wick("docker", "setup")
         print("starting large image", flush=True)
-        check = f'test "$(stat -c %s /large)" = {SIZE}'
+        check = f'test "$(stat -c %s /large)" = {size}'
         assert guest(check + '; echo changed > /large; cat /large') == "changed\n"
         assert guest(check + '; echo clean') == "clean\n"
         assert 7 * 1024 ** 3 < int(guest("stat -f -c %b /")) * 4096 <= 8 * 1024 ** 3
@@ -101,5 +110,9 @@ def exercise(binary, home):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--wide", action="store_true")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="/private/tmp") as directory:
-        exercise(Path(sys.argv[1]).resolve(), Path(directory))
+        exercise(args.binary.resolve(), Path(directory), args.wide)

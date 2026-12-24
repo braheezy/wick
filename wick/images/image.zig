@@ -8,8 +8,8 @@ pub const metadata_max = 512 * 1024;
 const scratch_max = 8 * 1024 * 1024;
 const small_manifest_max = 16 * 1024;
 const small_scratch_bytes = 64 * 1024;
-// The launch decoder passes a single layer to zlib through avail_in (uInt).
-pub const layer_max = std.math.maxInt(c_uint);
+// OCI v1.1.1 descriptor.md defines size as int64. File offsets use off_t.
+pub const layer_max = std.math.maxInt(i64);
 pub const layers_max = 32;
 pub const Digest = @import("reference.zig").Digest;
 
@@ -686,7 +686,26 @@ test "layer inflation enforces the exact output budget and validates the gzip tr
     try t.expectEqual(0, (try file.stat(t.io)).size);
     try builder.append(Sample.layer, digest);
     try t.expectEqual(0, builder.remaining);
-    try t.expectEqual(1028, (try file.stat(t.io)).size);
+    try t.expectEqual(1032, (try file.stat(t.io)).size);
+}
+
+test "gzip input can consume a full window without output and must end at the last byte" {
+    const t = std.testing;
+    const digest = "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
+    const window = 128 * 1024;
+    var data: [window + Sample.layer.len]u8 = @splat('x');
+    // RFC 1952 §2.3.1 FCOMMENT. Keep the deflate payload and trailer intact.
+    @memcpy(data[0..10], Sample.layer[0..10]);
+    data[3] = 0x10;
+    const body = Sample.layer[10..];
+    for ([_]usize{ data.len, window }) |end| {
+        const start = end - body.len;
+        data[start - 1] = 0;
+        @memcpy(data[start..end], body);
+        try t.expectEqual(1024, try launch.inflateLayer(data[0..end], digest, 1024, null));
+        try t.expectError(error.InvalidGzip, launch.inflateLayer(data[0 .. end - 1], digest, 1024, null));
+    }
+    try t.expectError(error.InvalidGzip, launch.inflateLayer(data[0 .. window + 1], digest, 1024, null));
 }
 
 test "large manifests retry before launch publication and still require a valid digest" {
@@ -740,10 +759,10 @@ test "a small manifest with a large parsed config retries before writing setting
     try store.publish(&digest, manifest);
     try store.publish("ref-example@latest", &("sha256:".* ++ digest));
     try store.stage(tmp.dir, "example", &.{"true"});
-    var buf: [launch.settings_max + 12]u8 = undefined;
+    var buf: [launch.settings_max + 16]u8 = undefined;
     const data = try tmp.dir.readFile(t.io, launch.path, &buf);
     try t.expectEqualStrings(launch.magic, data[0..8]);
-    try t.expectEqual(data.len - 12, std.mem.readInt(u32, data[8..12], .little));
+    try t.expectEqual(data.len - 16, std.mem.readInt(u64, data[8..16], .little));
 }
 
 test "failed base replacements preserve a verified archive" {
@@ -756,9 +775,9 @@ test "failed base replacements preserve a verified archive" {
     var cache = Prepared{};
     try store.prepare(tmp.dir, digest, &cache);
     try t.expect(cache.matches(digest));
-    var header: [4]u8 = undefined;
+    var header: [8]u8 = undefined;
     _ = try tmp.dir.readFile(t.io, launch.archive, &header);
-    try t.expectEqual(1024, std.mem.readInt(u32, &header, .little));
+    try t.expectEqual(1024, std.mem.readInt(u64, &header, .little));
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.archives[1], &header));
 
     const other = Sample.manifest ++ " ";
@@ -885,9 +904,9 @@ test "existing namespace keys survive catalog lookup and refresh" {
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "ref-team+app@dev", .{}));
 }
 
-test "registry images can exceed one GiB across or within layers" {
+test "stored layers can exceed four GiB" {
     const t = std.testing;
-    var layers: [3]Descriptor = @splat(.{ .mediaType = "", .digest = "", .size = layer_max });
+    var layers: [3]Descriptor = @splat(.{ .mediaType = "", .digest = "", .size = 0x1_0000_0200 });
     try checkLayers(&layers);
     layers[0].size = std.math.maxInt(usize);
     try t.expectError(error.StoredLayerTooLarge, checkLayers(&layers));

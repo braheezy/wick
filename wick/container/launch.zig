@@ -1,7 +1,7 @@
-// Wick launch v1: one atomic file per occupied slot in the private stage.
+// Wick launch v2: one atomic file per occupied slot in the private stage.
 // Magic and bounded JSON settings. A prepared launch references a separate
 // pool layer archive. Other launches inline one tar per layer. Each
-// variable record is prefixed by a little-endian u32 length.
+// variable record is prefixed by a little-endian u64 length.
 const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
@@ -10,7 +10,15 @@ const Str = []const u8;
 pub const root_disk_magic = "WICKROOT1";
 // The following byte records capacity in GiB. See runtime/ext4.zig.
 pub const root_disk_max_gib = 128;
-pub const magic = "WICKIMG1";
+pub const magic = "WICKIMG2";
+pub const Length = [@sizeOf(u64)]u8;
+
+fn recordLength(n: usize) Length {
+    var bytes: Length = @splat(0);
+    std.mem.writeInt(u64, &bytes, n, .little);
+    return bytes;
+}
+
 pub const archive = "wick-base";
 pub const archives = @import("../transport/slots.zig").paths(archive, false, "");
 pub const Base = struct {
@@ -34,11 +42,11 @@ pub const Budget = struct {
         return forGuest(false);
     }
 
-    // Disk-backed roots share the sparse device. The record length is u32.
+    // Disk-backed roots share the sparse device.
     pub fn disk(gib: u8) Budget {
         std.debug.assert(gib > 0 and gib <= root_disk_max_gib);
         const bytes = @as(usize, gib) << 30;
-        return .{ .layer = @min(bytes, std.math.maxInt(u32)), .archive = bytes };
+        return .{ .layer = bytes, .archive = bytes };
     }
 
     pub const compact: Budget = .{ .layer = 112 * 1024 * 1024, .archive = 128 * 1024 * 1024 };
@@ -114,8 +122,7 @@ pub const Builder = struct {
     layer_max: usize = Budget.forGuest(false).layer,
 
     fn record(self: *Builder, data: Str) !void {
-        var size: [4]u8 = undefined;
-        std.mem.writeInt(u32, &size, @intCast(data.len), .little);
+        const size = recordLength(data.len);
         try self.file.writeStreamingAll(self.io, &size);
         try self.file.writeStreamingAll(self.io, data);
     }
@@ -188,15 +195,14 @@ pub const Builder = struct {
         const n = try inflateLayer(compressed, expected, @min(self.remaining, self.layer_max), .{
             .io = self.io,
             .file = self.file,
-            .offset = offset + 4,
+            .offset = offset + @sizeOf(Length),
         });
         try self.finishLayer(offset, n);
     }
 
     fn finishLayer(self: *Builder, offset: u64, n: usize) !void {
         std.debug.assert(n <= @min(self.remaining, self.layer_max));
-        var size: [4]u8 = undefined;
-        std.mem.writeInt(u32, &size, @intCast(n), .little);
+        const size = recordLength(n);
         try self.file.writePositionalAll(self.io, &size, offset);
         self.remaining -= n;
     }
@@ -207,7 +213,7 @@ pub const Builder = struct {
         if (tar.len > @min(self.remaining, self.layer_max)) return error.LayerTooLarge;
         if (!std.mem.eql(u8, verified, expected)) return error.DiffMismatch;
         const offset = try self.file.length(self.io);
-        try self.file.writePositionalAll(self.io, tar, offset + 4);
+        try self.file.writePositionalAll(self.io, tar, offset + @sizeOf(Length));
         try self.finishLayer(offset, tar.len);
     }
 };
@@ -220,19 +226,27 @@ const Destination = struct { io: Io, file: Io.File, offset: u64 };
 pub fn inflateLayer(compressed: Str, expected: Str, limit: usize, output: ?Destination) !usize {
     const z = @import("zlib");
     if (compressed.len < 18) return error.InvalidGzip;
-    if (compressed.len > std.math.maxInt(c_uint)) return error.LayerTooLarge;
+
     var stream: z.z_stream = .{};
     const gzip_window_bits = 15 + 16;
     const status = z.inflateInit2_(&stream, gzip_window_bits, z.ZLIB_VERSION, @sizeOf(z.z_stream));
     if (status == z.Z_MEM_ERROR) return error.OutOfMemory;
     if (status != z.Z_OK) return error.InflateInitFailed;
     defer std.debug.assert(z.inflateEnd(&stream) == z.Z_OK);
-    stream.next_in = @constCast(compressed.ptr);
-    stream.avail_in = @intCast(compressed.len);
+    // zlib's avail_in counts one window. Keep the full cursor in usize
+    // and never use total_in, total_out or gzip ISIZE for framing.
+    var pending = compressed;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [128 * 1024]u8 = undefined;
     var total: usize = 0;
     while (true) {
+        if (stream.avail_in == 0 and pending.len != 0) {
+            const count = @min(pending.len, buffer.len);
+            stream.next_in = @constCast(pending.ptr);
+            stream.avail_in = @intCast(count);
+            pending = pending[count..];
+        }
+        const before = stream.avail_in;
         stream.next_out = &buffer;
         stream.avail_out = buffer.len;
         const result = z.inflate(&stream, z.Z_NO_FLUSH);
@@ -244,9 +258,9 @@ pub fn inflateLayer(compressed: Str, expected: Str, limit: usize, output: ?Desti
         if (output) |dest| try dest.file.writePositionalAll(dest.io, buffer[0..n], dest.offset + total);
         total += n;
         if (result == z.Z_STREAM_END) break;
-        if (n == 0) return error.InvalidGzip;
+        if (n == 0 and stream.avail_in == before) return error.InvalidGzip;
     }
-    if (stream.avail_in != 0 or total == 0) return error.InvalidGzip;
+    if (pending.len != 0 or stream.avail_in != 0 or total == 0) return error.InvalidGzip;
     if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), expected)) return error.DiffMismatch;
     return total;
 }
@@ -320,4 +334,11 @@ test "bare overrides unset image defaults and empty assignments preserve the key
     try std.testing.expectEqual(2, merged.len);
     try std.testing.expectEqualStrings("OTHER=", merged[0]);
     try std.testing.expectEqualStrings("APP2=keep", merged[1]);
+}
+
+test "WICKIMG2 length is little endian above four GiB" {
+    const t = std.testing;
+    try t.expectEqualStrings("WICKIMG2", magic);
+    try t.expectEqualSlices(u8, &.{ 0, 2, 0, 0, 1, 0, 0, 0 }, &recordLength(0x1_0000_0200));
+    try t.expectEqual(8 << 30, Budget.disk(8).layer);
 }

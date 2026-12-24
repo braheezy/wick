@@ -106,7 +106,8 @@ Run `python3 -B wick/harness/disk_roots_test.py zig-out/bin/wick` with
 a complete managed runtime, Docker CLI, hypervisor access, registry access
 and 6 GiB free. It seeds a synthetic 2,112 MiB layer over Alpine in a
 temporary home, exercises a 2 GiB guest and checks volume persistence
-across engine restart.
+across engine restart. Add `--wide` with 16 GiB free to exercise a
+4,160 MiB file in a gzip layer that exceeds 4 GiB even before decoding.
 
 The native BuildKit client is part of Wick. The only libexec binaries are
 wick-engine and wick-builder. The Docker CLI is optional for

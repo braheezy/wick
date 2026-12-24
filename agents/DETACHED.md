@@ -59,9 +59,10 @@ The bearer, registry URL and conditional index lookup all use the same
 repository identity. Other registries, private credentials, arbitrary
 nested names remain unsupported.
 
-Registry pulls stream up to 32 layers independently. Each stored layer
-must fit the decoder’s unsigned 32-bit input length. Gzip ISIZE only bounds the initial allocation.
-Check stream termination, trailer and diff ID before writing a record.
+Registry pulls stream up to 32 layers independently. Feed zlib at most
+128 KiB per input window and count output bytes independently. Gzip ISIZE
+wraps modulo 2^32 (RFC 1952 §2.3.1). Check stream termination, trailer
+and diff ID before publishing the archive.
 The guest accepts ordinary zero-size USTAR hard links to existing regular
 files. Both paths must remain inside the extraction root. Reject symlink
 targets, traversal, forward links and extended hard-link headers.
@@ -94,8 +95,11 @@ capacity in GiB as u8). Duplicate or missing identifiers on a two-device
 boot fail before mounting either disk. The named-volume disk stays separate.
 
 The managed [archive budget](../wick/container/launch.zig) tracks disk
-capacity. Each layer still needs to fit the launch v1 little-endian u32
-record length. The small non-managed probes retain their tmpfs budgets.
+capacity. Launch files begin with `WICKIMG2` and a settings record.
+Each settings or tar record starts with a little-endian u64 payload length
+in bytes, excluding the prefix. Prepared archives use the same tar records.
+Only staging changes format. Stored OCI blobs remain unchanged.
+The small non-managed probes retain their tmpfs budgets.
 The launch record carries a separate
 zero-based base index. Created, running and exited containers pin the
 referenced entry until removal. The lifecycle worker derives pins from

@@ -262,7 +262,7 @@ fn list(store: Store, arena: Allocator, response: Response, query: Str) !void {
         if (seen[i]) continue;
         const m = try manifest(store, arena, entry.digest);
         var size: u64 = m.config.size;
-        for (m.layers) |layer| size += layer.size;
+        for (m.layers) |layer| size = try std.math.add(u64, size, layer.size);
         var tags: std.ArrayList(Str) = .empty;
         var digests: std.ArrayList(Str) = .empty;
         for (refs[i..], i..) |other, j| {
@@ -314,7 +314,7 @@ fn inspect(store: Store, arena: Allocator, response: Response, digest: image.Dig
         } else try digests.append(arena, repo);
     }
     var size: u64 = m.config.size;
-    for (m.layers) |layer| size += layer.size;
+    for (m.layers) |layer| size = try std.math.add(u64, size, layer.size);
     try response.json(.{
         .Id = m.config.digest,
         .RepoTags = tags.items,

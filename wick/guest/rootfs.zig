@@ -232,11 +232,13 @@ fn apply(io: Io, root: Io.Dir, layer: *Layer, whiteouts: bool) !void {
 }
 
 fn recordSize(io: Io, file: Io.File, offset: *u64, limit: usize) !usize {
-    var header: [4]u8 = undefined;
-    if (try file.readPositionalAll(io, &header, offset.*) != 4) return error.ShortRecord;
-    const size = std.mem.readInt(u32, &header, .little);
+    var header: launch.Length = @splat(0);
+    if (try file.readPositionalAll(io, &header, offset.*) != header.len) return error.ShortRecord;
+    const size = std.mem.readInt(u64, &header, .little);
     if (size == 0 or size > limit) return error.InvalidLength;
-    offset.* = try std.math.add(u64, offset.*, 4);
+    const data = try std.math.add(u64, offset.*, header.len);
+    if (size > std.math.maxInt(u64) - data) return error.InvalidLength;
+    offset.* = data;
     return size;
 }
 
@@ -1018,4 +1020,23 @@ test "layer reader hashes skipped bytes without crossing into the next record" {
     try t.expectError(error.ReadFailed, truncated.verify(&digest));
     try file.writePositionalAll(t.io, "!", 1024);
     try t.expectError(error.DiffMismatch, corrupt.verify(&digest));
+}
+
+test "guest validates v2 record sizes before advancing the cursor" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "record", .{ .read = true });
+    defer file.close(t.io);
+    var offset: u64 = 0;
+    try file.writePositionalAll(t.io, &.{ 0, 2, 0, 0 }, 0);
+    try t.expectError(error.ShortRecord, recordSize(t.io, file, &offset, 8 << 30));
+    try file.writePositionalAll(t.io, &.{ 1, 0, 0, 0 }, 4);
+    try t.expectError(error.InvalidLength, recordSize(t.io, file, &offset, 4 << 30));
+    try t.expectEqual(0, offset);
+    try t.expectEqual(0x1_0000_0200, try recordSize(t.io, file, &offset, 8 << 30));
+    try t.expectEqual(8, offset);
+    try file.writePositionalAll(t.io, &@as([8]u8, @splat(255)), offset);
+    try t.expectError(error.InvalidLength, recordSize(t.io, file, &offset, std.math.maxInt(usize)));
+    try t.expectEqual(8, offset);
 }

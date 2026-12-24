@@ -1,4 +1,4 @@
-// Docker Engine v1.52 HostConfig.ExtraHosts. Wick launch v1 forwards the
+// Docker Engine v1.52 HostConfig.ExtraHosts. Wick launch v2 forwards the
 // same entries. Validate on both sides before writing hosts(5) records.
 const std = @import("std");
 const Str = []const u8;

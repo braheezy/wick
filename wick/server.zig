@@ -723,7 +723,7 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
 fn pullFailure(buffer: []u8, name: []const u8, err: anyerror) ![]const u8 {
     const image = @import("images/image.zig");
     const reason: []const u8 = switch (err) {
-        error.StoredLayerTooLarge => std.fmt.comptimePrint("a layer exceeds the decoder input range of {d} bytes", .{image.layer_max}),
+        error.StoredLayerTooLarge => std.fmt.comptimePrint("a layer exceeds the signed file size range of {d} bytes", .{image.layer_max}),
         error.TooManyLayers => std.fmt.comptimePrint("image exceeds Wick's limit of {d} layers", .{image.layers_max}),
         error.PullTimeout => std.fmt.comptimePrint("no registry progress for {d} seconds", .{@import("pull.zig").idle_seconds}),
         error.Unauthorized => "registry authentication failed. Run wick login for this registry",
@@ -748,7 +748,7 @@ test "Docker pull errors identify the image and precise limit" {
     try t.expectEqualStrings(
         \\{"message":"Cannot pull wordpress:latest: no registry progress for 120 seconds"}
     , try pullFailure(&buf, "wordpress:latest", error.PullTimeout));
-    try t.expect(std.mem.indexOf(u8, try pullFailure(&buf, "app:dev", error.StoredLayerTooLarge), "decoder input range") != null);
+    try t.expect(std.mem.indexOf(u8, try pullFailure(&buf, "app:dev", error.StoredLayerTooLarge), "signed file size range") != null);
     try t.expect(std.mem.indexOf(u8, try pullFailure(&buf, "app:dev", error.ImageNotFound), "image or tag") != null);
 }
 
