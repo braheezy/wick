@@ -13,8 +13,10 @@ pub fn verify(io: std.Io, images: Vm.Images) !void {
             .base = Vm.ram_base,
             .disk = &disk,
         });
+        var second_disk: [512]u8 = @splat(0);
+        var second = wisp.block.Device.init(.{ .ram = vm.ram, .base = Vm.ram_base, .disk = &second_disk });
         var fs = wisp.fs.Device.init(vm.ram, if (fail) Vm.ram_base + 4096 else Vm.ram_base);
-        const result = exercise(vm, io, .{ .block = &block, .fs = &fs }, fail);
+        const result = exercise(vm, io, .{ .block = &block, .second_block = &second, .fs = &fs }, fail);
         try vm.deinit();
         try result;
         if (disk[0] != (if (fail) @as(u8, 0) else 43)) return error.WriteNotDrained;
@@ -28,7 +30,7 @@ fn exercise(vm: *Vm, io: std.Io, devices: Vm.Devices, fail: bool) !void {
         if (vm.start(io, devices)) |_| return error.ExpectedStartFailure else |err| {
             if (err != error.DeviceRamMismatch) return err;
         }
-        if (vm.block != null or vm.fs != null or vm.created or vm.onlineCpuCount() != 0)
+        if (vm.block != null or vm.second_block != null or vm.fs != null or vm.created or vm.onlineCpuCount() != 0)
             return error.PartialRollback;
         return;
     }

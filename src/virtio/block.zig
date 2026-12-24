@@ -43,12 +43,30 @@ pub const Dirty = struct {
 pub const Device = struct {
     transport: mmio.Transport,
     disk: []u8,
+    // Borrowed until worker shutdown. Positional I/O lets a sparse file
+    // report ENOSPC as VIRTIO_BLK_S_IOERR instead of faulting a mapping.
+    backing: ?struct { io: std.Io, file: std.Io.File, bytes: usize } = null,
+
     sync: ?*const fn ([]u8) anyerror!void = null,
     flush_count: u64 = 0,
     sync_granularity: usize = 0,
     dirty: Dirty = .{},
 
+    pub fn initFile(ram: []u8, base: u64, io: std.Io, file: std.Io.File) !Device {
+        const stat = try file.stat(io);
+        if (stat.kind != .file or stat.size == 0 or stat.size % sector_bytes != 0)
+            return error.InvalidBlockFile;
+        var device = init(.{ .ram = ram, .base = base, .disk = &.{} });
+        device.backing = .{ .io = io, .file = file, .bytes = std.math.cast(usize, stat.size) orelse return error.InvalidBlockFile };
+        return device;
+    }
+
+    pub fn capacityBytes(self: *const Device) usize {
+        return if (self.backing) |b| b.bytes else self.disk.len;
+    }
+
     fn flush(self: *Device) !void {
+        if (self.backing) |b| return b.file.sync(b.io);
         const sync = self.sync orelse return;
         if (self.sync_granularity == 0 or self.dirty.whole) {
             try sync(self.disk);
@@ -87,7 +105,7 @@ pub const Device = struct {
     }
 
     pub fn read(self: *const Device, offset: u32) u32 {
-        const capacity = self.disk.len / sector_bytes;
+        const capacity = self.capacityBytes() / sector_bytes;
         return switch (offset) {
             0x100 => @truncate(capacity),
             0x104 => @truncate(capacity >> 32),
@@ -128,28 +146,31 @@ pub const Device = struct {
         }
         if (operation > 1) return error.UnsupportedRequest;
         const reading = operation == 0;
-        if (sector >= self.disk.len / sector_bytes) return error.InvalidSector;
+        if (sector >= self.capacityBytes() / sector_bytes) return error.InvalidSector;
         const start = sector * sector_bytes;
         var size: usize = 0;
         // Validate the entire scatter/gather request before mutating disk or guest buffers.
         for (buffers) |buffer| {
             if (buffer.writable != reading) return error.InvalidDirection;
-            if (buffer.bytes.len > self.disk.len - start - size) return error.InvalidSector;
+            if (buffer.bytes.len > self.capacityBytes() - start - size) return error.InvalidSector;
             size += buffer.bytes.len;
         }
         if (size % sector_bytes != 0 or size >= std.math.maxInt(u32)) return error.InvalidLength;
         var offset = start;
         for (buffers) |buffer| {
-            const data = self.disk[offset..][0..buffer.bytes.len];
-            if (reading) {
-                @memcpy(buffer.bytes, data);
+            if (self.backing) |b| {
+                if (reading) {
+                    if (try b.file.readPositionalAll(b.io, buffer.bytes, offset) != buffer.bytes.len)
+                        return error.ShortBlockRead;
+                } else try b.file.writePositionalAll(b.io, buffer.bytes, offset);
             } else {
-                @memcpy(data, buffer.bytes);
+                const data = self.disk[offset..][0..buffer.bytes.len];
+                if (reading) @memcpy(buffer.bytes, data) else @memcpy(data, buffer.bytes);
             }
             offset += buffer.bytes.len;
         }
         if (!reading) {
-            self.wrote(start, offset);
+            if (self.backing == null) self.wrote(start, offset);
             if (features & feature_flush == 0) try self.flush();
         }
         return if (reading) @intCast(size) else 0;
@@ -215,4 +236,38 @@ test "fragmented writes overflow to a whole disk flush" {
     var dirty = Dirty{ .whole = false };
     for (0..dirty.ranges.len + 1) |i| dirty.add(i * 2, i * 2 + 1);
     try std.testing.expect(dirty.whole);
+}
+
+test "file backing reads the last sector and rejects a crossing write before I/O" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "disk", .{ .read = true });
+    defer file.close(t.io);
+    try file.setLength(t.io, 1025);
+    try t.expectError(error.InvalidBlockFile, Device.initFile(&.{}, 0, t.io, file));
+    try file.setLength(t.io, 1024);
+    var device = try Device.initFile(&.{}, 0, t.io, file);
+    try t.expectEqual(2, device.read(0x100));
+    var header: [16]u8 = @splat(0);
+    header[0] = 1;
+    header[8] = 1;
+    var data: [1024]u8 = @splat(42);
+    var status: [1]u8 = .{255};
+    var chain = [_]split.Buffer{
+        .{ .bytes = &header, .writable = false },
+        .{ .bytes = data[0..512], .writable = false },
+        .{ .bytes = &status, .writable = true },
+    };
+    try t.expectEqual(1, try device.process(&chain, 0));
+    try t.expectEqual(0, status[0]);
+    @memset(&data, 0);
+    chain[1].bytes = &data;
+    try t.expectEqual(1, try device.process(&chain, 0));
+    try t.expectEqual(1, status[0]);
+    header[0] = 0;
+    chain[1] = .{ .bytes = data[0..512], .writable = true };
+    try t.expectEqual(513, try device.process(&chain, 0));
+    try t.expectEqual(0, status[0]);
+    try t.expectEqualSlices(u8, &@as([512]u8, @splat(42)), data[0..512]);
 }

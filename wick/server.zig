@@ -2,6 +2,7 @@
 // One client at a time. Attach and wait keep separate connections until the child exits.
 const std = @import("std");
 const c = @import("c");
+pub const createRootDisk = @import("runtime/disk.zig").roots;
 pub const Settings = @import("runtime/Settings.zig");
 pub const ring = @import("transport/ring.zig");
 pub const Scheduler = @import("replay/Scheduler.zig");
@@ -673,7 +674,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             pool.preparing() != null)
             return respond(fd, "409 Conflict", "{\"message\":\"preparation in progress\"}");
         // Pulling updates the shared store independently of slot occupancy.
-        if (pull) return self.pullImage(fd, request, &self.registry);
+        if (pull) return self.pullImage(fd, request, &self.registry, null);
         if (create) {
             const candidate = try Detached.init(request.path, "");
             const record = pool.available(candidate.name[0..candidate.name_len]) catch |err| {
@@ -717,7 +718,41 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
     try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
-pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("pull.zig").Registry) !void {
+// Docker Engine v1.52 ImageCreate ErrorResponse. Only include a validated
+// image label and local diagnostics, never registry bodies or auth headers.
+fn pullFailure(buffer: []u8, name: []const u8, err: anyerror) ![]const u8 {
+    const image = @import("images/image.zig");
+    const reason: []const u8 = switch (err) {
+        error.StoredLayerTooLarge => std.fmt.comptimePrint("a layer exceeds the decoder input range of {d} bytes", .{image.layer_max}),
+        error.TooManyLayers => std.fmt.comptimePrint("image exceeds Wick's limit of {d} layers", .{image.layers_max}),
+        error.PullTimeout => std.fmt.comptimePrint("no registry progress for {d} seconds", .{@import("pull.zig").idle_seconds}),
+        error.Unauthorized => "registry authentication failed. Run wick login for this registry",
+        error.RateLimited => "registry rate limit reached. Sign in or try again later",
+        error.NoArm64Image => "registry has no Linux ARM64 image for this reference",
+        error.ImageNotFound => "registry could not find this image or tag",
+        error.NoSpaceLeft => "insufficient disk space in the Wick image store",
+        error.DigestMismatch => "downloaded content failed digest verification",
+        error.CorruptCache => "cached image data failed verification",
+        else => @errorName(err),
+    };
+    var message: [384]u8 = undefined;
+    const text = try std.fmt.bufPrint(&message, "Cannot pull {s}: {s}", .{ name, reason });
+    var writer = std.Io.Writer.fixed(buffer);
+    try std.json.Stringify.value(.{ .message = text }, .{}, &writer);
+    return writer.buffered();
+}
+
+test "Docker pull errors identify the image and precise limit" {
+    var buf: [512]u8 = undefined;
+    const t = std.testing;
+    try t.expectEqualStrings(
+        \\{"message":"Cannot pull wordpress:latest: no registry progress for 120 seconds"}
+    , try pullFailure(&buf, "wordpress:latest", error.PullTimeout));
+    try t.expect(std.mem.indexOf(u8, try pullFailure(&buf, "app:dev", error.StoredLayerTooLarge), "decoder input range") != null);
+    try t.expect(std.mem.indexOf(u8, try pullFailure(&buf, "app:dev", error.ImageNotFound), "image or tag") != null);
+}
+
+pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("pull.zig").Registry, cancelled: ?*const std.atomic.Value(bool)) !void {
     const store = self.image_store orelse
         return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
     var decoded: [512]u8 = undefined;
@@ -733,10 +768,19 @@ pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("
     var private = @import("pull.zig").Registry{ .basic = basic };
     defer if (basic.len != 0) private.deinit();
     const registry = if (basic.len == 0) anonymous else &private;
-    const digest = registry.download(store, ref) catch |err| {
-        if (err == error.Unauthorized) return respond(fd, "401 Unauthorized", "{\"message\":\"Registry authentication failed. Run wick login for this registry.\"}");
-        std.log.warn("Wick pull failed: {s}", .{@errorName(err)});
-        return respond(fd, "502 Bad Gateway", "{\"message\":\"Image pull failed\"}");
+    const digest = registry.download(store, ref, cancelled) catch |err| {
+        var label: [194]u8 = undefined;
+        const name = try ref.label(&label);
+        std.log.warn("Wick pull failed for {s}: {s}", .{ name, @errorName(err) });
+        const status = switch (err) {
+            error.Unauthorized => "401 Unauthorized",
+            error.ImageNotFound => "404 Not Found",
+            error.RateLimited => "429 Too Many Requests",
+            error.PullTimeout => "504 Gateway Timeout",
+            else => "502 Bad Gateway",
+        };
+        var body: [512]u8 = undefined;
+        return respond(fd, status, try pullFailure(&body, name, err));
     };
     var progress: [128]u8 = undefined;
     const message = "{{\"status\":\"Digest: sha256:{s}\"}}\n";
@@ -782,7 +826,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
     if ((self.serving() or self.detached.enabled) and self.state != .empty and post and
         (std.mem.eql(u8, path, "/containers/create") or std.mem.eql(u8, path, "/images/create")))
         return respond(fd, "409 Conflict", "{\"message\":\"remove the current container first\"}");
-    if (post and std.mem.eql(u8, path, "/images/create")) return self.pullImage(fd, request, &self.registry);
+    if (post and std.mem.eql(u8, path, "/images/create")) return self.pullImage(fd, request, &self.registry, null);
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
         return @import("engine/Create.zig").handle(self, fd, request);
     }

@@ -26,8 +26,8 @@ pub fn record(self: *Self, access: Access) void {
 pub fn report(self: *const Self, total: usize) void {
     var sum = self.progress + self.overflow;
     for (self.bins[0..self.used]) |bin| {
-        const names = [_][]const u8{ "block", "control", "fs", "net_or_data", "balloon" };
-        const device = if (bin.address >= 0x0a000000 and bin.address < 0x0a005000)
+        const names = [_][]const u8{ "block", "control", "fs", "net_or_data", "balloon", "second_block" };
+        const device = if (bin.address >= 0x0a000000 and bin.address < 0x0a006000)
             names[(bin.address - 0x0a000000) / 4096]
         else
             "other";

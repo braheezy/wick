@@ -59,14 +59,13 @@ The second run included the metadata cache and revised layer preparation.
   files by digest, size check, inode, mtime and ctime. A cold preparation
   independently hashes the mapped blob and checks the uncompressed diff ID.
   For a raw layer the descriptor and diff ID cover identical bytes. A
-  single hash verifies both. For gzip output of at least 4 MiB the host
-  overlaps diff ID hashing with writing the unpublished archive. It joins
-  the worker before freeing the buffer or publishing the file. Thread
-  creation failure falls back to synchronous hashing.
-  The guest verifies the archive before extraction. It reuses a directory
-  descriptor for consecutive siblings, drops it on parent changes or hard
-  links and only removes conflicting names after exclusive creation fails.
-  Page-backed scratch avoids refaulting discarded tar pages during teardown.
+  single hash verifies both. The host inflates gzip into 128 KiB chunks,
+  hashes and writes them directly to the unpublished archive, then fills
+  each length field after checking the trailer and diff ID. The guest
+  makes two bounded passes per layer for whiteouts and file extraction.
+  Both passes verify the diff ID through the final padding byte before the
+  launcher can publish a ready marker. The managed engine keeps extracted
+  trees and writable overlays on a [separate disk](DETACHED.md#image-base-lifetime).
 - Updating a reference is the commit point. Failed uploads can leave
   unreferenced content, never a partially written tag. Existing lowercase
   reference paths remain compatible. Uppercase tags include a case mask.
@@ -75,11 +74,18 @@ The second run included the metadata cache and revised layer preparation.
   successful responses up to 64 KiB each (256 KiB for disk reports). A directory change or mutation
   invalidates cached responses. During pooled transfers caching is suspended.
   Lookups for IDs and cold inventories scan a bounded directory.
-- The pool admits one pull, save or load worker. Overlapping loads queue
-  behind an active load. Other competing transfers and mutations return 409. A create rechecks its digest after preparation.
-  Shutdown interrupts the client socket and joins the worker before closing
-  the store. Registry work has its own 15 second deadline. Serial serve
-  still processes transfers synchronously.
+- Registry pulls validate all layer sizes before fetching the first layer.
+  The registry path has no separate total byte limit. Each of the 32
+  supported layers must fit the zlib decoder’s unsigned 32-bit input length.
+  The engine reports the image reference and failure reason through the
+  Docker API. The [unpacked limits](DETACHED.md#image-base-lifetime) follow
+  the root disk capacity for managed engines and guest RAM for tmpfs probes.
+- The pool admits eight concurrent pulls or one exclusive archive worker.
+  Pulls and loads share a bounded FIFO. A create rechecks its digest after
+  preparation. Shutdown interrupts client sockets and joins workers before
+  closing the store. Registry pulls time out after 120 seconds without
+  progress. Authentication, metadata and layer bytes refresh the timer.
+  Queued pulls start the timer after admission. Serial serve still processes transfers synchronously.
 
 ## Disk usage and pruning
 
@@ -264,8 +270,8 @@ result from Wick by tag and manifest digest.
 Overlapping imports wait in arrival order using the existing 32 KiB
 client buffers and socket backpressure. A two-slot pool admits one active
 and six waiting uploads. Two client slots stay available for other work.
-Waiting uploads have a 15 second deadline. The active transfer retains
-its 30 second socket deadline. A full queue returns 409. Each target
+Queued uploads have a 120 second deadline. The active transfer retains
+its 30 second socket deadline. A full queue returns 503. Each target
 publishes separately. Within one archive Wick checks all aliases and
 capacity before renaming staged reference files. Each rename is atomic.
 Readers can observe intermediate names, and a crash can interrupt the

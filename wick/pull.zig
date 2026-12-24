@@ -6,6 +6,30 @@ const wipe = @import("container/runtime_secrets.zig").wipe;
 const std = @import("std");
 const image = @import("images/image.zig");
 const Str = []const u8;
+pub const idle_seconds = 120;
+
+// The download and watchdog borrow this value until Select.cancelDiscard
+// joins both tasks. Only the timestamp crosses threads.
+const Progress = struct {
+    last_ms: std.atomic.Value(i64),
+
+    fn mark(self: *Progress, io: std.Io) void {
+        self.last_ms.store(std.Io.Clock.awake.now(io).toMilliseconds(), .monotonic);
+    }
+
+    fn stalled(self: *const Progress, now_ms: i64) bool {
+        return now_ms -| self.last_ms.load(.monotonic) >= idle_seconds * std.time.ms_per_s;
+    }
+
+    fn watch(self: *const Progress, io: std.Io, cancelled: ?*const std.atomic.Value(bool)) std.Io.Cancelable!void {
+        while (true) {
+            if (cancelled) |flag| if (flag.load(.monotonic)) return error.Canceled;
+            try std.Io.sleep(io, .fromSeconds(1), .awake);
+            if (self.stalled(std.Io.Clock.awake.now(io).toMilliseconds())) return;
+        }
+    }
+};
+
 const token_max = 8 * 1024;
 const accept = "application/vnd.oci.image.index.v1+json, " ++
     "application/vnd.docker.distribution.manifest.list.v2+json, " ++
@@ -84,6 +108,7 @@ const Hub = struct {
     unchanged: bool = false,
     registry_ns: i96 = 0,
     verified: *Verified,
+    progress: *Progress,
 
     // Stream at most the declared size, including on the CDN hop.
     pub fn streamLayer(self: *Hub, digest: Str, size: usize, out: *std.Io.Writer) !void {
@@ -96,7 +121,7 @@ const Hub = struct {
         const auth = [_]std.http.Header{.{ .name = "Authorization", .value = self.bearer }};
         const start = std.Io.Clock.boot.now(self.client.io);
         defer self.registry_ns += start.durationTo(std.Io.Clock.boot.now(self.client.io)).toNanoseconds();
-        try stream(self.client, url, &auth, size, out);
+        try stream(self.client, url, &auth, size, out, self.progress);
     }
 
     fn stream(
@@ -105,6 +130,7 @@ const Hub = struct {
         headers: []const std.http.Header,
         size: usize,
         out: *std.Io.Writer,
+        progress: *Progress,
     ) anyerror!void {
         var req = try client.request(.GET, try std.Uri.parse(url), .{
             .redirect_behavior = .unhandled,
@@ -120,14 +146,19 @@ const Hub = struct {
                 const location = response.head.location orelse return error.MissingLocation;
                 if (headers.len == 0 or !std.mem.startsWith(u8, location, "https://"))
                     return error.UnexpectedRedirect;
-                return stream(client, location, &.{}, size, out);
+                return stream(client, location, &.{}, size, out, progress);
             },
             .unauthorized => return error.Unauthorized,
             else => return error.LayerDownloadFailed,
         }
         if (response.head.content_length) |n| if (n != size) return error.SizeMismatch;
         const reader = response.reader(&.{});
-        try reader.streamExact(out, size);
+        var remaining = size;
+        while (remaining != 0) {
+            const n = try reader.stream(out, .limited(remaining));
+            if (n != 0) progress.mark(client.io);
+            remaining -= n;
+        }
         var extra: [1]u8 = undefined;
         if (try reader.readSliceShort(&extra) != 0) return error.SizeMismatch;
     }
@@ -160,6 +191,7 @@ const Hub = struct {
             self.unchanged = true;
             return self.index.len;
         };
+        self.progress.mark(self.client.io);
         if (root) self.index.save(self.ref.name, selector, buf[0..n]);
         return n;
     }
@@ -212,7 +244,7 @@ fn fetch(
     }
 }
 
-// One owner per serial Docker endpoint. The pull task borrows this state
+// One owner per pull worker or serial Docker endpoint. The pull task borrows this state
 // only until cancelDiscard joins it, including on timeout. No global tokens.
 pub const Registry = struct {
     client: ?std.http.Client = null,
@@ -237,16 +269,17 @@ pub const Registry = struct {
             std.mem.eql(u8, name, self.repository[0..self.repository_len]);
     }
 
-    pub fn download(self: *Registry, store: image.Store, ref: image.Ref) ![64]u8 {
+    pub fn download(self: *Registry, store: image.Store, ref: image.Ref, cancelled: ?*const std.atomic.Value(bool)) ![64]u8 {
         try ref.validate();
         const Io = std.Io;
         const Result = union(enum) { pull: anyerror![64]u8, timer: Io.Cancelable!void };
+        var progress = Progress{ .last_ms = .init(Io.Clock.awake.now(store.io).toMilliseconds()) };
         var results: [2]Result = undefined;
         var pending = Io.Select(Result).init(store.io, &results);
         errdefer self.deinit();
         defer pending.cancelDiscard();
-        try pending.concurrent(.timer, Io.sleep, .{ store.io, .fromSeconds(15), .awake });
-        try pending.concurrent(.pull, fetchImage, .{ self, store, ref });
+        try pending.concurrent(.timer, Progress.watch, .{ &progress, store.io, cancelled });
+        try pending.concurrent(.pull, fetchImage, .{ self, store, ref, &progress });
         switch (try pending.await()) {
             .pull => |result| return result,
             .timer => |result| {
@@ -256,22 +289,22 @@ pub const Registry = struct {
         }
     }
 
-    fn fetchImage(self: *Registry, store: image.Store, ref: image.Ref) anyerror![64]u8 {
+    fn fetchImage(self: *Registry, store: image.Store, ref: image.Ref, progress: *Progress) anyerror![64]u8 {
         const reused = self.client != null and self.basic.len == 0;
-        return self.attempt(store, ref) catch |err| {
+        return self.attempt(store, ref, progress) catch |err| {
             if (!reused) return err;
-            // Retry a rejected token or closed idle connection once, inside
-            // the original deadline. Never bypass verification or rate limits.
+            // Retry a rejected token or closed idle connection once. Preserve
+            // the stall timer and never bypass verification or rate limits.
             switch (err) {
                 error.Unauthorized, error.HttpConnectionClosing, error.ReadFailed, error.WriteFailed, error.HttpRequestTruncated, error.ConnectionResetByPeer => {},
                 else => return err,
             }
             self.deinit();
-            return self.attempt(store, ref);
+            return self.attempt(store, ref, progress);
         };
     }
 
-    fn attempt(self: *Registry, store: image.Store, ref: image.Ref) ![64]u8 {
+    fn attempt(self: *Registry, store: image.Store, ref: image.Ref, progress: *Progress) ![64]u8 {
         if (self.client == null) self.client = .{
             .io = store.io,
             .allocator = store.allocator,
@@ -282,6 +315,7 @@ pub const Registry = struct {
         };
         const start = std.Io.Clock.boot.now(store.io);
         if (!self.valid(ref.name, start.nanoseconds)) try self.authenticate(store, ref, start.nanoseconds);
+        progress.mark(store.io);
         const authenticated = std.Io.Clock.boot.now(store.io);
         if (self.index == null) {
             self.index = try store.allocator.create(Index);
@@ -290,6 +324,7 @@ pub const Registry = struct {
         var source = Hub{
             .index = self.index.?,
             .verified = &self.verified,
+            .progress = progress,
             .client = &self.client.?,
             .ref = ref,
             .bearer = self.auth[0..self.auth_len],
@@ -391,6 +426,7 @@ pub fn main(init: std.process.Init) !void {
     const digest = try registry.download(
         .{ .io = init.io, .allocator = init.gpa, .dir = dir },
         ref,
+        null,
     );
     std.debug.print("docker.io/{s}{s}:{s} linux/arm64 sha256:{s}\n", .{
         ref.prefix(), ref.name, ref.tag, &digest,
@@ -445,4 +481,20 @@ test "Docker Hub pull query cannot select a different registry or inject paramet
         const query = try std.fmt.bufPrint(&buf, prefix ++ "{s}", .{suffix});
         try t.expectError(error.InvalidReference, fromQuery(query, &decoded));
     }
+}
+
+test "progress keeps a long pull alive until the last byte stalls" {
+    var progress = Progress{ .last_ms = .init(0) };
+    for (1..61) |minute| {
+        const now: i64 = @intCast(minute * std.time.ms_per_min);
+        try std.testing.expect(!progress.stalled(now));
+        progress.last_ms.store(now, .monotonic);
+    }
+    try std.testing.expect(progress.stalled(std.time.ms_per_hour + idle_seconds * std.time.ms_per_s));
+}
+
+test "engine shutdown interrupts the registry watchdog without waiting for a stall" {
+    const cancelled = std.atomic.Value(bool).init(true);
+    const progress = Progress{ .last_ms = .init(0) };
+    try std.testing.expectError(error.Canceled, progress.watch(std.testing.io, &cancelled));
 }

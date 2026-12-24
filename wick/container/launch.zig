@@ -5,6 +5,11 @@
 const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
+// Wick root disk v1. A fresh, unlinked ext4 volume for each managed VM.
+// Offset zero lies in ext4's reserved 1024-byte boot area.
+pub const root_disk_magic = "WICKROOT1";
+// The following byte records capacity in GiB. See runtime/ext4.zig.
+pub const root_disk_max_gib = 128;
 pub const magic = "WICKIMG1";
 pub const archive = "wick-base";
 pub const archives = @import("../transport/slots.zig").paths(archive, false, "");
@@ -27,6 +32,13 @@ pub const Budget = struct {
         if (ram_mib >= 8192 and count <= 8) return forGuest(true);
         if (ram_mib >= 256 and count <= 2) return compact;
         return forGuest(false);
+    }
+
+    // Disk-backed roots share the sparse device. The record length is u32.
+    pub fn disk(gib: u8) Budget {
+        std.debug.assert(gib > 0 and gib <= root_disk_max_gib);
+        const bytes = @as(usize, gib) << 30;
+        return .{ .layer = @min(bytes, std.math.maxInt(u32)), .archive = bytes };
     }
 
     pub const compact: Budget = .{ .layer = 112 * 1024 * 1024, .archive = 128 * 1024 * 1024 };
@@ -87,8 +99,6 @@ pub const Overrides = struct {
     entrypoint: ?[]const Str = null,
     clear_cmd: bool = false,
 };
-
-const pages = @import("../images/pages.zig");
 
 pub const Builder = struct {
     overrides: Overrides = .{ .cmd = &.{} },
@@ -169,42 +179,26 @@ pub const Builder = struct {
     }
 
     pub fn append(self: *Builder, compressed: Str, expected: Str) !void {
-        // RFC 1952 §2.3.1 ISIZE is a hint only. Bound it before allocation
-        // and still verify the complete single member, trailer and diff ID.
-        if (compressed.len < 18) return error.InvalidGzip;
-        const size = std.mem.readInt(u32, compressed[compressed.len - 4 ..][0..4], .little);
-        const limit = @min(self.remaining, self.layer_max);
-        const buffer = try pages.allocPages(@min(size, limit) + 1);
-        defer pages.freePages(buffer);
-        const tar = inflateLayer(compressed, buffer) catch |err| {
-            if (err == error.LayerTooLarge and size < limit) return error.InvalidGzip;
-            return err;
+        // Only an unpublished stage file is writable. Fill the length prefix
+        // after verifying the complete gzip member and its uncompressed diff ID.
+        const offset = try self.file.length(self.io);
+        errdefer self.file.setLength(self.io, offset) catch |err| {
+            std.log.warn("archive rollback: {s}", .{@errorName(err)});
         };
-        if (tar.len > limit) return error.LayerTooLarge;
-        try self.appendInflated(tar, expected);
+        const n = try inflateLayer(compressed, expected, @min(self.remaining, self.layer_max), .{
+            .io = self.io,
+            .file = self.file,
+            .offset = offset + 4,
+        });
+        try self.finishLayer(offset, n);
     }
 
-    fn appendInflated(self: *Builder, tar: Str, expected: Str) !void {
-        std.debug.assert(tar.len <= @min(self.remaining, self.layer_max));
-        var digest: [32]u8 = undefined;
-        // Store.prepare owns an unpublished atomic file. Overlap hashing
-        // with its write, joining before any return or buffer release.
-        const worker = if (self.archive_only and tar.len >= 4 * 1024 * 1024)
-            std.Thread.spawn(.{ .stack_size = 128 * 1024 }, checksum, .{ tar, &digest }) catch null
-        else
-            null;
-        if (worker) |thread| {
-            const result = self.record(tar);
-            thread.join();
-            try result;
-        } else checksum(tar, &digest);
-        if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), expected)) return error.DiffMismatch;
-        if (worker == null) try self.record(tar);
-        self.remaining -= tar.len;
-    }
-
-    fn checksum(bytes: Str, out: *[32]u8) void {
-        std.crypto.hash.sha2.Sha256.hash(bytes, out, .{});
+    fn finishLayer(self: *Builder, offset: u64, n: usize) !void {
+        std.debug.assert(n <= @min(self.remaining, self.layer_max));
+        var size: [4]u8 = undefined;
+        std.mem.writeInt(u32, &size, @intCast(n), .little);
+        try self.file.writePositionalAll(self.io, &size, offset);
+        self.remaining -= n;
     }
 
     // OCI v1.1.1 config.md DiffID. For an uncompressed layer mapLayer
@@ -212,24 +206,20 @@ pub const Builder = struct {
     pub fn appendVerifiedRaw(self: *Builder, tar: Str, verified: Str, expected: Str) !void {
         if (tar.len > @min(self.remaining, self.layer_max)) return error.LayerTooLarge;
         if (!std.mem.eql(u8, verified, expected)) return error.DiffMismatch;
-        try self.record(tar);
-        self.remaining -= tar.len;
+        const offset = try self.file.length(self.io);
+        try self.file.writePositionalAll(self.io, tar, offset + 4);
+        try self.finishLayer(offset, tar.len);
     }
 };
 
-// RFC 1952 §2.3.1 ISIZE is a sizing hint. The independent output limit
-// and zlib trailer check still apply to every member.
-pub fn inflateCapacity(data: Str, limit: usize) usize {
-    if (data.len < 18) return limit + 1;
-    const hint = std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little);
-    return @min(hint, limit) + 1;
-}
+const Destination = struct { io: Io, file: Io.File, offset: u64 };
 
-// macOS SDK zlib 1.2.12, inflateInit2 and inflate. Require a single gzip
-// member with a valid trailer. An extra byte detects oversized output.
-pub fn inflateLayer(compressed: Str, buffer: []u8) !Str {
+// RFC 1952 §2.3.1 and macOS SDK zlib 1.2.12 inflate(3). Ignore ISIZE as
+// an allocation hint. Stream one gzip member, checking its trailer and
+// hashing even when the archive importer only needs a verified byte count.
+pub fn inflateLayer(compressed: Str, expected: Str, limit: usize, output: ?Destination) !usize {
     const z = @import("zlib");
-    std.debug.assert(buffer.len > 0 and buffer.len <= Budget.forGuest(true).layer + 1);
+    if (compressed.len < 18) return error.InvalidGzip;
     if (compressed.len > std.math.maxInt(c_uint)) return error.LayerTooLarge;
     var stream: z.z_stream = .{};
     const gzip_window_bits = 15 + 16;
@@ -239,13 +229,26 @@ pub fn inflateLayer(compressed: Str, buffer: []u8) !Str {
     defer std.debug.assert(z.inflateEnd(&stream) == z.Z_OK);
     stream.next_in = @constCast(compressed.ptr);
     stream.avail_in = @intCast(compressed.len);
-    stream.next_out = buffer.ptr;
-    stream.avail_out = @intCast(buffer.len);
-    const result = z.inflate(&stream, z.Z_FINISH);
-    if (result == z.Z_MEM_ERROR) return error.OutOfMemory;
-    if (stream.avail_out == 0) return error.LayerTooLarge;
-    if (result != z.Z_STREAM_END or stream.avail_in != 0) return error.InvalidGzip;
-    return buffer[0 .. buffer.len - stream.avail_out];
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    var buffer: [128 * 1024]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        stream.next_out = &buffer;
+        stream.avail_out = buffer.len;
+        const result = z.inflate(&stream, z.Z_NO_FLUSH);
+        if (result == z.Z_MEM_ERROR) return error.OutOfMemory;
+        if (result != z.Z_OK and result != z.Z_STREAM_END) return error.InvalidGzip;
+        const n = buffer.len - stream.avail_out;
+        if (n > limit - total) return error.LayerTooLarge;
+        hash.update(buffer[0..n]);
+        if (output) |dest| try dest.file.writePositionalAll(dest.io, buffer[0..n], dest.offset + total);
+        total += n;
+        if (result == z.Z_STREAM_END) break;
+        if (n == 0) return error.InvalidGzip;
+    }
+    if (stream.avail_in != 0 or total == 0) return error.InvalidGzip;
+    if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), expected)) return error.DiffMismatch;
+    return total;
 }
 
 pub fn mergeEnv(buffer: *[64]Str, base: []const Str, overrides: []const Str) ![]const Str {
@@ -305,7 +308,6 @@ test "a large diff mismatch keeps the previously published archive intact" {
         var builder = Builder{ .io = t.io, .file = output.file, .archive_only = true, .remaining = tar.len };
         const wrong = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
         try t.expectError(error.DiffMismatch, builder.appendVerifiedRaw(tar, "verified", &wrong));
-        try t.expectError(error.DiffMismatch, builder.appendInflated(tar, &wrong));
         try t.expectEqual(tar.len, builder.remaining);
     }
     var buf: [8]u8 = undefined;

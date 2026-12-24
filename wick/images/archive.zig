@@ -12,7 +12,9 @@ const catalog = @import("catalog.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const Record = struct { Config: Str, RepoTags: []const Str, Layers: []const Str };
-pub const max_bytes = image.image_max + 4 * 1024 * 1024;
+// Docker save/load buffers the entire tar, unlike streaming registry pulls.
+const payload_max = 128 * 1024 * 1024;
+pub const max_bytes = payload_max + 4 * 1024 * 1024;
 const blob_prefix = "blobs/sha256/";
 const media = "application/vnd.oci.image.";
 const Store = image.Store;
@@ -130,14 +132,11 @@ pub const DiffCache = struct {
             if (!std.mem.eql(u8, &entry.diff, &expected)) return error.DiffMismatch;
             return entry.bytes;
         }
-        const buffer = try pages.allocPages(launch.inflateCapacity(data, limit));
-        defer pages.freePages(buffer);
-        const tar = try launch.inflateLayer(data, buffer);
-        if (tar.len > limit or tar.len == 0 or tar.len % 512 != 0) return error.InvalidSize;
-        if (!std.mem.eql(u8, &image.hash(tar), &expected)) return error.DiffMismatch;
-        self.entries[self.next] = .{ .compressed = digest, .diff = expected, .bytes = tar.len };
+        const size = try launch.inflateLayer(data, &expected, limit, null);
+        if (size % 512 != 0) return error.InvalidSize;
+        self.entries[self.next] = .{ .compressed = digest, .diff = expected, .bytes = size };
         self.next = (self.next + 1) % self.entries.len;
-        return tar.len;
+        return size;
     }
 };
 
@@ -175,7 +174,7 @@ fn loadCached(store: Store, arena: Allocator, bytes: Str, cache: *DiffCache) ![]
         cfg.rootfs.diff_ids.len != record.Layers.len) return error.InvalidConfig;
     const layers = try arena.alloc(image.Descriptor, record.Layers.len);
     var remaining: usize = store.budget.archive;
-    var payload: usize = image.image_max;
+    var payload: usize = payload_max;
     for (record.Layers, cfg.rootfs.diff_ids, layers) |path, diff, *layer| {
         const expected = try image.key(diff);
         const data = try lookup(files, path, @min(payload, image.layer_max));

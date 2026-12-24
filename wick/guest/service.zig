@@ -341,6 +341,7 @@ const Live = struct {
         slot.* = null;
         if (root_fd < 0) {
             saved.destroy();
+            @import("rootfs.zig").discardUpper(index);
             return cgroup.cleanup(index);
         }
         {
@@ -1016,6 +1017,7 @@ const Pool = struct {
             if (self.slots[i] != null) return error.DuplicateStart;
             self.stopped[i] = null;
             old.discard();
+            @import("rootfs.zig").discardUpper(i);
             return false;
         }
         if (n == 10 and std.mem.startsWith(u8, line, "1 U ")) {

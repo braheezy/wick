@@ -20,6 +20,23 @@ pub fn create(io: Io, dir: Io.Dir, name: []const u8, options: Options) !void {
     try pending.link(io);
 }
 
+// Only format a newly created, unlinked file. The VM borrows the handle
+// through worker shutdown. Crashes leave no stage or volume to recover.
+pub fn roots(io: Io, dir: Io.Dir, gib: u8) !Io.File {
+    const launch = @import("../container/launch.zig");
+    if (gib == 0 or gib > launch.root_disk_max_gib) return error.InvalidDiskSize;
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const name = ".roots-".* ++ std.fmt.bytesToHex(nonce, .lower);
+    const file = try dir.createFile(io, &name, .{ .read = true, .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer file.close(io);
+    try dir.deleteFile(io, &name);
+    try ext4.format(io, file, @as(u32, gib) * 1024, &.{});
+    const header = launch.root_disk_magic.* ++ [_]u8{gib};
+    try file.writePositionalAll(io, &header, 0);
+    return file;
+}
+
 // Standalone seed creation for the disposable guest and benchmark fixtures.
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -117,4 +134,20 @@ test "invalid layouts clean up and repeated initialization preserves existing di
     try t.expectError(error.PathAlreadyExists, create(io, tmp.dir, "disk", .{}));
     var bytes: [16]u8 = undefined;
     try t.expectEqualStrings("original", try tmp.dir.readFile(io, "disk", &bytes));
+}
+
+test "image disk is unlinked before format and leaves named volumes alone" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "volumes.ext4", .data = "original" });
+    const disk = try roots(t.io, tmp.dir, 2);
+    defer disk.close(t.io);
+    const stat = try disk.stat(t.io);
+    try t.expectEqual(0, stat.nlink);
+    try t.expectEqual(2 << 30, stat.size);
+    var buf: [10]u8 = undefined;
+    try t.expectEqual(buf.len, try disk.readPositionalAll(t.io, &buf, 0));
+    try t.expectEqualStrings("WICKROOT1\x02", &buf);
+    try t.expectEqualStrings("original", try tmp.dir.readFile(t.io, "volumes.ext4", &buf));
 }

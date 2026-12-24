@@ -102,6 +102,12 @@ endpoint. `wick docker setup` creates a context without switching to it.
 Use `docker --context wick ps` with the engine running. External clients
 cannot cold-start Wick. Wick handles containers, resources, registry operations
 and build orchestration in Zig. Python is only used by development tools.
+Run `python3 -B wick/harness/disk_roots_test.py zig-out/bin/wick` with
+a complete managed runtime, Docker CLI, hypervisor access, registry access
+and 6 GiB free. It seeds a synthetic 2,112 MiB layer over Alpine in a
+temporary home, exercises a 2 GiB guest and checks volume persistence
+across engine restart.
+
 The native BuildKit client is part of Wick. The only libexec binaries are
 wick-engine and wick-builder. The Docker CLI is optional for
 interoperability tests. Engine API support still determines which requests work.

@@ -59,9 +59,8 @@ The bearer, registry URL and conditional index lookup all use the same
 repository identity. Other registries, private credentials, arbitrary
 nested names remain unsupported.
 
-Keep the 128 MiB compressed total across at most 32 layers. The old
-16 MiB per-layer ceiling rejected nginx. Each layer may now use the
-remaining compressed budget. Gzip ISIZE only bounds the initial allocation.
+Registry pulls stream up to 32 layers independently. Each stored layer
+must fit the decoder’s unsigned 32-bit input length. Gzip ISIZE only bounds the initial allocation.
 Check stream termination, trailer and diff ID before writing a record.
 The guest accepts ordinary zero-size USTAR hard links to existing regular
 files. Both paths must remain inside the extraction root. Reject symlink
@@ -76,11 +75,28 @@ The host resolves the tag on each create. It checks the manifest and
 config digests and sends new arguments, limits, mounts and service name
 in each launch file. A miss verifies compressed layers and uncompressed
 diff IDs before committing a read-only archive in the private stage.
-The shared [budget](../wick/container/launch.zig) permits 320 MiB per unpacked
-layer and 352 MiB per archive on 8 GiB guests with up to eight slots.
-Other guests with at least 256 MiB and up to two slots allow
-112 MiB per layer and 128 MiB per archive with guest page reclamation.
-Remaining configurations retain 32 MiB per layer and 64 MiB per archive. Length prefixes are separate. The launch record carries a separate
+
+Managed Wick creates a sparse ext4 root disk at each engine start. Its
+default capacity is 32 GiB. Use `wick engine config --root-disk 64G` to
+change the next boot (1–128 GiB). This disk holds the extracted lower
+directories and each container's writable upper and work directories.
+Linux can reclaim cached file pages under pressure. The compressed store,
+unpacked host stage and sparse guest disk all consume host disk space.
+Allow room for all three. Capacity is shared across images, writable
+roots and filesystem metadata. There is no per-container disk quota.
+
+The [formatter](../wick/runtime/disk.zig) unlinks a new private file
+before formatting it. Its descriptor outlives both block workers and
+closes after VM stop. A crash releases the file. The guest distinguishes
+the new device from the persistent named-volume disk using the Wick root
+disk v1 header in ext4's reserved boot area (ASCII `WICKROOT1` followed by
+capacity in GiB as u8). Duplicate or missing identifiers on a two-device
+boot fail before mounting either disk. The named-volume disk stays separate.
+
+The managed [archive budget](../wick/container/launch.zig) tracks disk
+capacity. Each layer still needs to fit the launch v1 little-endian u32
+record length. The small non-managed probes retain their tmpfs budgets.
+The launch record carries a separate
 zero-based base index. Created, running and exited containers pin the
 referenced entry until removal. The lifecycle worker derives pins from
 the occupied slots, fills unused entries first and evicts idle entries
@@ -111,17 +127,17 @@ Pending pulls and uploads share a bounded FIFO with two reader slots reserved
 for lifecycle requests. Archive transfers and pruning retain exclusive access.
 Serial `serve` preparation still runs synchronously.
 
-PID 1 owns a bounded tmpfs lower per cache entry. Launchers take an exclusive
+PID 1 sets up a lower directory per cache entry. Launchers take an exclusive
 flock on the entry's directory through marker inspection and publication.
 The extractor inherits the lock so another launcher cannot rebuild the tree
 while extraction is in flight. On a manifest change the launcher
 invalidates the old marker, verifies the archive's diff IDs and applies
 whiteouts in a child chroot. Only a complete extraction gets a ready marker.
-A fresh tmpfs upper and work directory belong to each mount namespace.
-The upper receives the remaining space and inode budget after the lower
-is charged against 72, 136 or 384 MiB depending on the archive budget and 32,768 inodes per slot. Exec joins the live
-merged mount. No writable state is reused. Base pages are outside container
-cgroups. Named volumes and project grants remain separate mounts.
+A fresh slot gets a private upper and work directory on the root disk.
+Retained roots survive stop and restart via detached mounts. Removal drops
+the last mount and deletes the writable directory. Slot reuse retries
+cleanup before exposing the new upper. Cached lowers remain until slot
+replacement or VM shutdown. Named volumes and project grants stay separate.
 
 For a comparison, pass `root=tmpfs` immediately after `serve` or `pair`
 before any disk, project or store arguments. This rechecks and extracts
@@ -695,8 +711,8 @@ when needed to cover 64 plus 16 descriptors per slot. These startup checks
 estimate overhead for shared-image sleepers. They do not reserve resources
 or account for arbitrary application memory and simultaneous attachments.
 The pool keeps at most 128 distinct image bases. A new digest returns
-HTTP 409 when all bases are pinned. Existing digests remain reusable. Each
-cached manifest uses a guest tmpfs lower capped at 72 MiB for dense pools. With 32 distinct
+HTTP 409 when all bases are pinned. Existing digests remain reusable. In the
+non-managed dense pool probe each cached manifest uses a guest tmpfs lower capped at 72 MiB. With 32 distinct
 images those lowers alone could use 2.25 GiB.
 The [capacity check](BENCHMARKS.md#idle-service-capacity) uses one shared image.
 The 256 MiB profile can exhaust guest RAM well before the slot limit.

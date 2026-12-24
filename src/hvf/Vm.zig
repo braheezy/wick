@@ -39,6 +39,7 @@ pub const Devices = struct {
     // Borrowed through stop. See LocalRead for concurrency constraints.
     local_read: ?vcpu.LocalRead = null,
     block: ?*@import("../virtio/block.zig").Device = null,
+    second_block: ?*@import("../virtio/block.zig").Device = null,
     fs: ?*@import("../virtio/fs.zig").Device = null,
     handoff: ?*FsWorker.Handoff = null,
     spin_limit: u12 = 0,
@@ -57,6 +58,7 @@ local_read: ?vcpu.LocalRead = null,
 entry: u64,
 dtb_address: u64,
 block: ?*BlockWorker = null,
+second_block: ?*BlockWorker = null,
 fs: ?*FsWorker = null,
 state: enum { prepared, running, mmio, halted, stopped } = .prepared,
 created: bool = false,
@@ -138,16 +140,19 @@ fn setup(self: *Vm, io: std.Io, devices: Devices) !void {
         self.secondary_count += 1;
         try cpu.create();
     }
-    if (devices.block) |device| {
+    if (devices.block != null and devices.block == devices.second_block) return error.DuplicateBlockDevice;
+    for ([_]?*@import("../virtio/block.zig").Device{ devices.block, devices.second_block }, [_]*?*BlockWorker{ &self.block, &self.second_block }) |maybe, slot| {
+        const device = maybe orelse continue;
         try self.validateRam(device.transport.ram, device.transport.ram_base);
         const worker = try self.allocator.create(BlockWorker);
         errdefer self.allocator.destroy(worker);
-        const size = try std.math.add(usize, device.disk.len, 17);
+        // File capacity is independent of the bounded worker staging area.
+        const size = if (device.backing != null) 8 * 1024 * 1024 + 17 else try std.math.add(usize, device.disk.len, 17);
         const staging = try self.allocator.alloc(u8, size);
         errdefer self.allocator.free(staging);
         worker.* = .{ .io = io, .device = device, .staging = staging, .wake = wake, .wake_id = id };
         try worker.start();
-        self.block = worker;
+        slot.* = worker;
     }
     if (devices.fs) |device| {
         try self.validateRam(device.transport.ram, device.transport.ram_base);
@@ -224,13 +229,14 @@ pub fn stop(self: *Vm) !void {
         self.allocator.destroy(worker);
         self.fs = null;
     }
-    if (self.block) |worker| {
+    for ([_]*?*BlockWorker{ &self.second_block, &self.block }) |slot| {
+        const worker = slot.* orelse continue;
         worker.shutdown() catch |err| {
             failure = err;
         };
         self.allocator.free(worker.staging);
         self.allocator.destroy(worker);
-        self.block = null;
+        slot.* = null;
     }
     if (self.cpu) |id| {
         try check("hv_vcpu_destroy", hvf.hv_vcpu_destroy(id));
@@ -278,6 +284,7 @@ pub fn onlineCpuCount(self: *const Vm) u8 {
 
 pub fn busy(self: *const Vm) bool {
     if (self.block) |worker| if (worker.busy) return true;
+    if (self.second_block) |worker| if (worker.busy) return true;
     if (self.fs) |worker| if (worker.busy) return true;
     return false;
 }
@@ -341,6 +348,7 @@ pub fn next(self: *Vm) !Exit {
     const pending = self.busy();
     if (self.fs) |worker| try self.poll(worker, 36);
     if (self.block) |worker| try self.poll(worker, 34);
+    if (self.second_block) |worker| try self.poll(worker, 39);
     // Give the owner a chance to reclaim memory once the last borrow
     // retires, even when the driver suppresses completion interrupts.
     if (pending and !self.busy()) return .progress;

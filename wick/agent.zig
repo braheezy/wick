@@ -232,6 +232,8 @@ fn close(fd: i32) void {
 
 // Only the agent owns the parent of the cache directory. Never follow a
 // supplied seed's symlink or expose the ext4 root to a fixture.
+pub const mountRoots = @import("guest/rootfs.zig").mountRoots;
+pub const unmountRoots = @import("guest/rootfs.zig").unmountRoots;
 pub const initVolumes = @import("volumes/volume_guest.zig").init;
 
 fn prepareCache() !void {

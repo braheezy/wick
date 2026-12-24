@@ -135,30 +135,55 @@ const Parent = struct {
     }
 };
 
-fn apply(io: Io, root: Io.Dir, tar: []u8, whiteouts: bool) !void {
+// A separate positional reader per pass. Only bytes inside this record
+// enter the hash, including data skipped by the whiteout pass and tar padding.
+const Layer = struct {
+    io: Io,
+    file: Io.File,
+    offset: u64,
+    left: usize,
+    hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
+    reader: Io.Reader,
+
+    fn stream(reader: *Io.Reader, out: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const self: *Layer = @alignCast(@fieldParentPtr("reader", reader));
+        if (self.left == 0) return error.EndOfStream;
+        var buffer: [64 * 1024]u8 = undefined;
+        const bytes = limit.slice(buffer[0..@min(buffer.len, self.left)]);
+        const n = self.file.readPositionalAll(self.io, bytes, self.offset) catch return error.ReadFailed;
+        if (n != bytes.len) return error.ReadFailed;
+        self.hash.update(bytes);
+        try out.writeAll(bytes);
+        self.offset += n;
+        self.left -= n;
+        return n;
+    }
+
+    fn remaining(self: *const Layer) usize {
+        return self.left + self.reader.bufferedLen();
+    }
+
+    fn verify(self: *Layer, expected: Str) !void {
+        _ = try self.reader.discardRemaining();
+        if (self.remaining() != 0) return error.ShortRecord;
+        const hex = std.fmt.bytesToHex(self.hash.finalResult(), .lower);
+        if (!std.mem.startsWith(u8, expected, "sha256:") or
+            !std.mem.eql(u8, expected[7..], &hex)) return error.DiffMismatch;
+    }
+};
+
+fn apply(io: Io, root: Io.Dir, layer: *Layer, whiteouts: bool) !void {
     var cached: Parent = .{};
     defer cached.close(io);
-    var input = Io.Reader.fixed(tar);
     var name_buf: [1024]u8 = undefined;
     var link_buf: [1024]u8 = undefined;
-    var it = std.tar.Iterator.init(&input, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
-    // Linux v6.12 madvise(2), MADV_DONTNEED. On the second pass the
-    // page-allocated record is dead behind the reader. Reclaim whole pages
-    // before writing more tmpfs data so a large layer fits a small guest.
-    var released: usize = 0;
-    const batch = 1024 * 1024;
+    var it = std.tar.Iterator.init(&layer.reader, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
     for (0..16384) |_| {
-        if (!whiteouts and input.seek - released >= batch) {
-            const end = std.mem.alignBackward(usize, input.seek, batch);
-            if (linux.madvise(tar.ptr + released, end - released, linux.MADV.DONTNEED) != 0)
-                return error.LayerReclaim;
-            released = end;
-        }
         const skipped = it.unread_file_bytes +| it.padding;
-        const before = input.bufferedLen();
+        const before = layer.remaining();
         const item = (it.next() catch |err| {
             if (err != error.TarUnsupportedHeader) return err;
-            if (before - input.bufferedLen() != skipped +| 512) return err;
+            if (before - layer.remaining() != skipped +| 512) return err;
             cached.close(io);
             try hardLink(io, root, &it.header_buffer, whiteouts);
             continue;
@@ -206,17 +231,21 @@ fn apply(io: Io, root: Io.Dir, tar: []u8, whiteouts: bool) !void {
     return error.TooManyEntries;
 }
 
-fn record(io: Io, file: Io.File, offset: *u64, limit: usize) ![]u8 {
+fn recordSize(io: Io, file: Io.File, offset: *u64, limit: usize) !usize {
     var header: [4]u8 = undefined;
     if (try file.readPositionalAll(io, &header, offset.*) != 4) return error.ShortRecord;
     const size = std.mem.readInt(u32, &header, .little);
     if (size == 0 or size > limit) return error.InvalidLength;
-    // Only expose a complete read. Raw pages avoid touching discarded
-    // MADV_DONTNEED batches again during safety-mode teardown.
+    offset.* = try std.math.add(u64, offset.*, 4);
+    return size;
+}
+
+fn record(io: Io, file: Io.File, offset: *u64, limit: usize) ![]u8 {
+    const size = try recordSize(io, file, offset, limit);
     const data = try pages.allocPages(size);
     errdefer pages.freePages(data);
-    if (try file.readPositionalAll(io, data, offset.* + 4) != size) return error.ShortRecord;
-    offset.* += 4 + size;
+    if (try file.readPositionalAll(io, data, offset.*) != size) return error.ShortRecord;
+    offset.* += size;
     return data;
 }
 
@@ -313,9 +342,9 @@ fn devices(io: Io, root: Io.Dir) !void {
 // one bounded lower per slot. Only a new launcher on an idle slot may
 // invalidate it. The upper and work directories die with the namespace.
 const slots = @import("../transport/slots.zig");
-const bases = slots.paths("/base", true, "");
-const trees = slots.paths("/base", true, "/tree");
-const overlays = slots.paths("lowerdir=/base", true, "/tree,upperdir=/mnt/upper,workdir=/mnt/work");
+const bases = slots.paths("/bases/base", true, "");
+const trees = slots.paths("/bases/base", true, "/tree");
+const overlays = slots.paths("lowerdir=/bases/base", true, "/tree,upperdir=/mnt/upper,workdir=/mnt/work");
 const archives = slots.paths("/image/src/" ++ launch.archive, false, "");
 const launches = slots.paths("/image/src/" ++ launch.path, false, "");
 var budget = launch.Budget.forGuest(false);
@@ -328,15 +357,55 @@ fn rootOptions(comptime mode: []const u8) [:0]const u8 {
 }
 const flags_root = linux.MS.NODEV | linux.MS.NOSUID;
 
+var disk_roots = false;
+
+fn rootDiskSize(path: [*:0]const u8) !u8 {
+    const fd = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd > std.math.maxInt(i32)) return error.OpenRootDevice;
+    defer _ = linux.close(@intCast(fd));
+    var bytes: [512]u8 = undefined;
+    if (linux.read(@intCast(fd), &bytes, bytes.len) != bytes.len) return error.ReadRootDevice;
+    if (!std.mem.startsWith(u8, &bytes, launch.root_disk_magic)) return 0;
+    const gib = bytes[launch.root_disk_magic.len];
+    if (gib == 0 or gib > launch.root_disk_max_gib) return error.InvalidRootDisk;
+    return gib;
+}
+
+// Linux v6.12.121 fs/namespace.c. Probe both devices before mounting
+// either. Never assign named volumes by the order of asynchronous probes.
+pub fn mountRoots() ![*:0]const u8 {
+    const first = "/dev/vda";
+    const second = "/dev/vdb";
+    const a = try rootDiskSize(first);
+    if (linux.faccessat(linux.AT.FDCWD, second, linux.F_OK, 0) != 0) {
+        if (a != 0) return error.MissingVolumeDevice;
+        return first;
+    }
+    const b = try rootDiskSize(second);
+    if ((a == 0) == (b == 0)) return error.AmbiguousRootDevice;
+    budget = .disk(@max(a, b));
+    if (linux.mkdirat(linux.AT.FDCWD, "/bases", 0o700) != 0) return error.BaseDirectory;
+    if (linux.mount(if (a != 0) first else second, "/bases", "ext4", flags_root, 0) != 0)
+        return error.RootDiskMount;
+    disk_roots = true;
+    return if (a != 0) second else first;
+}
+
+pub fn unmountRoots() !void {
+    if (disk_roots and linux.umount2("/bases", 0) != 0) return error.RootDiskBusy;
+}
+
 // Set by PID 1 before cloning launchers. Children inherit the session bound.
 var base_count: u8 = 0;
 
 pub fn initBases(count: u16) !void {
     std.debug.assert(count > 0 and count <= slots.max);
-    budget = .forSession(@import("diagnostics").ram_mib, count);
+    if (!disk_roots and linux.mkdirat(linux.AT.FDCWD, "/bases", 0o700) != 0) return error.BaseDirectory;
+    if (!disk_roots) budget = .forSession(@import("diagnostics").ram_mib, count);
     base_count = @intCast(@min(count, slots.base_max));
     for (bases[0..base_count]) |path| {
         if (linux.mkdirat(linux.AT.FDCWD, path.ptr, 0o700) != 0) return error.BaseDirectory;
+        if (disk_roots) continue;
         if (linux.mount("tmpfs", path.ptr, "tmpfs", flags_root, @intFromPtr(rootOptions("0700").ptr)) != 0)
             return error.BaseMount;
     }
@@ -346,18 +415,21 @@ fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void
     const root = Io.Dir.cwd();
     var remaining = budget.archive;
     for (0..settings.layers) |i| {
-        const tar = try record(io, file, offset, @min(remaining, budget.layer));
-        defer pages.freePages(tar);
-        remaining -= tar.len;
-        if (settings.base) |base| {
-            var digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(tar, &digest, .{});
-            const expected = base.diff_ids[i];
-            if (!std.mem.startsWith(u8, expected, "sha256:") or
-                !std.mem.eql(u8, expected[7..], &std.fmt.bytesToHex(digest, .lower))) return error.DiffMismatch;
+        const size = try recordSize(io, file, offset, @min(remaining, budget.layer));
+        remaining -= size;
+        var buffer: [64 * 1024]u8 = undefined;
+        for ([_]bool{ true, false }) |whiteouts| {
+            var layer = Layer{
+                .io = io,
+                .file = file,
+                .offset = offset.*,
+                .left = size,
+                .reader = .{ .vtable = &.{ .stream = Layer.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
+            };
+            try apply(io, root, &layer, whiteouts);
+            if (settings.base) |base| try layer.verify(base.diff_ids[i]);
         }
-        try apply(io, root, tar, true);
-        try apply(io, root, tar, false);
+        offset.* += size;
     }
 }
 
@@ -386,7 +458,7 @@ fn ensureBase(io: Io, base_index: u8, settings: launch.Settings) !void {
     });
     defer dir.close(io);
     // Linux v6.12.121 fs/locks.c, flock(2), include/uapi/asm-generic/fcntl.h.
-    // Launchers race on a cold digest. Lock the stable tmpfs root, never the
+    // Launchers race on a cold digest. Lock the stable base directory, never the
     // replaceable marker. The extractor inherits the lock through clone, so
     // a killed launcher cannot leave a second writer racing the first.
     if (linux.flock(dir.handle, std.posix.LOCK.EX) != 0) return error.BaseLock;
@@ -440,13 +512,35 @@ fn mountWritable(lower: ?[:0]const u8) !void {
     if (linux.mount("tmpfs", "/mnt", "tmpfs", flags_root, @intFromPtr(data.ptr)) != 0) return error.MountFailed;
 }
 
-fn mountRoot(io: Io, settings: launch.Settings, file: Io.File, offset: *u64) !void {
+const upper_paths = slots.paths("/bases/rw", true, "");
+
+// Reap after the last detached mount closes. A failed cleanup is retried
+// before admitting a new generation in this slot.
+pub fn discardUpper(index: u16) void {
+    if (!disk_roots) return;
+    const io = Io.Threaded.global_single_threaded.io();
+    Io.Dir.cwd().deleteTree(io, upper_paths[index]) catch |err| {
+        std.log.warn("root cleanup slot={d}: {s}", .{ index, @errorName(err) });
+    };
+}
+
+// A retained overlay bypasses this path. Only recycle the slot after the
+// supervisor has dropped its last root descriptor and reaped its processes.
+fn mountUpper(io: Io, index: u16, lower: [:0]const u8) !void {
+    if (!disk_roots) return mountWritable(lower);
+    const path = upper_paths[index];
+    try Io.Dir.cwd().deleteTree(io, path);
+    if (linux.mkdirat(linux.AT.FDCWD, path.ptr, 0o700) != 0) return error.UpperDirectory;
+    if (linux.mount(path.ptr, "/mnt", null, linux.MS.BIND, 0) != 0) return error.UpperMount;
+}
+
+fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: Io.File, offset: *u64) !void {
     if (settings.base) |base| {
         if (base.index >= base_count) return error.InvalidBase;
         if (base.manifest.len != 64 or base.diff_ids.len != settings.layers) return error.InvalidBase;
         if (base.overlay) {
             try ensureBase(io, base.index, settings);
-            try mountWritable(bases[base.index]);
+            try mountUpper(io, index, bases[base.index]);
             const tmp = try Io.Dir.openDirAbsolute(io, "/mnt", .{});
             defer tmp.close(io);
             for ([_]Str{ "upper", "work", "merged" }) |name| try tmp.createDir(io, name, .default_dir);
@@ -612,7 +706,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     try mount_trees.prepareAll(io, settings.mounts, slot_index);
     if (saved != null and saved.?.root_fd >= 0) {
         try restoreRoot(saved.?.root_fd, settings.read_only_root);
-    } else try mountRoot(io, settings, file, &offset);
+    } else try mountRoot(io, slot_index, settings, file, &offset);
     const root = Io.Dir.cwd();
     file.close(io);
     const ids = try serviceIds(io, root, saved, settings.user);
@@ -890,4 +984,38 @@ fn installSecrets(io: Io, root: Io.Dir, grants: []const runtime.Entry, settings:
             return error.SecretPermissions;
     }
     if (linux.mount(null, path, null, flags | linux.MS.RDONLY | linux.MS.REMOUNT, 0) != 0) return error.SecretReadOnly;
+}
+
+test "layer reader hashes skipped bytes without crossing into the next record" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "archive", .{ .read = true });
+    defer file.close(t.io);
+    const payload = try t.allocator.alloc(u8, 200_000);
+    defer t.allocator.free(payload);
+    @memset(payload, 42);
+    try file.writePositionalAll(t.io, payload, 4);
+    try file.writePositionalAll(t.io, "next", payload.len + 4);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(payload);
+    const digest = "sha256:".* ++ std.fmt.bytesToHex(hash.finalResult(), .lower);
+    var buf: [512]u8 = undefined;
+    var layer = Layer{
+        .io = t.io,
+        .file = file,
+        .offset = 4,
+        .left = payload.len,
+        .reader = .{ .vtable = &.{ .stream = Layer.stream }, .buffer = &buf, .seek = 0, .end = 0 },
+    };
+    var truncated = layer;
+    var corrupt = layer;
+    truncated.left += 5;
+    try t.expectEqual(42, try layer.reader.takeByte());
+    try t.expectEqual(payload.len - 1, layer.remaining());
+    try layer.verify(&digest);
+    try t.expectEqual(payload.len + 4, layer.offset);
+    try t.expectError(error.ReadFailed, truncated.verify(&digest));
+    try file.writePositionalAll(t.io, "!", 1024);
+    try t.expectError(error.DiffMismatch, corrupt.verify(&digest));
 }

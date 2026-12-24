@@ -236,7 +236,18 @@ const Preparation = struct {
         }
         self.result catch |err| {
             std.log.warn("image preparation failed: {s}", .{@errorName(err)});
-            Server.respond(fd, "400 Bad Request", "{\"message\":\"image preparation failed\"}") catch {};
+            const budget = server.image_store.?.budget;
+            var buffer: [256]u8 = undefined;
+            const fallback = "{\"message\":\"Image preparation failed. Check wick engine logs\"}";
+            const body: []const u8 = if (err == error.LayerTooLarge)
+                std.fmt.bufPrint(&buffer, "{{\"message\":\"Unpacked image exceeds Wick limits of {d} MiB per layer or {d} MiB total\"}}", .{
+                    budget.layer >> 20, budget.archive >> 20,
+                }) catch fallback
+            else
+                std.fmt.bufPrint(&buffer, "{{\"message\":\"Image preparation failed: {s}\"}}", .{@errorName(err)}) catch fallback;
+            Server.respond(fd, "400 Bad Request", body) catch |failure| {
+                std.log.warn("image preparation response: {s}", .{@errorName(failure)});
+            };
             return;
         };
         const req = Server.Request.parse(&self.buffer, self.count) catch unreachable;
@@ -253,6 +264,7 @@ const Preparation = struct {
 // A create already in preparation checks the digest again before staging.
 const Transfer = struct {
     registry: @import("../pull.zig").Registry = .{},
+    cancelled: std.atomic.Value(bool) = .init(false),
     pruning: bool = false,
     prune: Prune = .{},
     watch: Watch = .{},
@@ -269,7 +281,7 @@ const Transfer = struct {
         if (self.pruning) return self.prune.run(server.image_store.?, req);
         const path = std.mem.sliceTo(req.path, '?');
         const result = if (std.mem.eql(u8, path, "/images/create"))
-            server.pullImage(self.fd, req, &self.registry)
+            server.pullImage(self.fd, req, &self.registry, &self.cancelled)
         else
             @import("../images/archive.zig").handle(server.image_store.?, self.fd, req, &server.import_cache);
         result catch |err| {
@@ -290,6 +302,7 @@ const Transfer = struct {
         self.count = data.len;
         errdefer @import("../container/runtime_secrets.zig").wipe(self.buffer[0..self.count]);
         self.fd = fd;
+        self.cancelled.store(false, .monotonic);
         self.worker = try std.Thread.spawn(.{}, run, .{ self, server });
         self.watch.arm(loop, self.signal[0], &self.byte);
     }
@@ -429,7 +442,9 @@ fn enqueue(self: *HostLoop, client: *Client, fd: i32) bool {
     client.fd = fd;
     client.queued = self.transfer_ticket;
     self.transfer_ticket += 1;
-    client.deadline_ms = self.loop.now() +| 120_000;
+    // A queued pull has no active network request yet. Capacity and FIFO
+    // order bound waiters even when an earlier image takes minutes.
+    client.deadline_ms = if (client.queued_pull) 0 else self.loop.now() +| 120_000;
     return true;
 }
 
@@ -452,7 +467,7 @@ fn drainTransfers(self: *HostLoop, server: *Server) void {
         client.queued = null;
         self.occupied.unset(client.watch.index);
         defer @import("../container/runtime_secrets.zig").wipe(client.buffer[0..client.count]);
-        if (client.deadline_ms <= self.loop.now()) {
+        if (client.deadline_ms != 0 and client.deadline_ms <= self.loop.now()) {
             Server.close(fd);
             continue;
         }
@@ -493,6 +508,8 @@ pub fn create(server: *Server, notify: i32) !*HostLoop {
 pub fn destroy(self: *HostLoop) void {
     // No pool or in-flight callbacks after the session worker joins.
     self.loop.deinit();
+    // Wake every watchdog before joining the first pull.
+    for (&self.pulls) |*slot| slot.cancelled.store(true, .monotonic);
     self.transfer.finish(true);
     for (&self.pulls) |*slot| {
         slot.finish(true);

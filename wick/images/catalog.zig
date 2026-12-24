@@ -31,12 +31,10 @@ pub fn manifest(store: Store, arena: Allocator, digest: image.Digest) !image.Man
     _ = try image.key(m.config.digest);
     if (m.layers.len > image.layers_max or m.config.size > image.metadata_max)
         return error.InvalidManifest;
-    var remaining: usize = image.image_max;
     for (m.layers) |layer| {
         _ = try image.key(layer.digest);
-        if (layer.size == 0 or layer.size > @min(remaining, image.layer_max))
+        if (layer.size == 0 or layer.size > image.layer_max)
             return error.InvalidSize;
-        remaining -= layer.size;
     }
     return m;
 }

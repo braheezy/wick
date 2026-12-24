@@ -217,7 +217,7 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
         if (item.kind != .file) continue;
         const digest = blobName(item.name) orelse continue;
         const stat = try dir.statFile(store.io, item.name, .{ .follow_symlinks = false });
-        if (stat.kind != .file or stat.nlink != 1 or stat.size == 0 or stat.size > image.image_max)
+        if (stat.kind != .file or stat.nlink != 1 or stat.size == 0 or stat.size > image.layer_max)
             continue;
         const reach = marks.get(digest) orelse .orphan;
         const candidate = (reach == .orphan and self.filter.accepts(stat.mtime.nanoseconds)) or (reach == .named and action == .all);

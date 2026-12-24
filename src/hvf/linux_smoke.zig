@@ -159,6 +159,7 @@ pub fn main(init: std.process.Init) !void {
         if (!@import("options").managed) return error.UnsupportedEngine;
         const settings = try @import("wick").Settings.read(init.io, .cwd());
         trial.managed = true;
+        trial.root_disk_gib = settings.root_disk_gib;
         trial.cpus = settings.cpus;
         trial.ram_mib = @as(u16, settings.memory_gib) * 1024;
         trial.idle_seconds = settings.idle_seconds;
@@ -653,6 +654,7 @@ fn imageSession(
 
 const Trial = struct {
     managed: bool = false,
+    root_disk_gib: u8 = 0,
     cpus: u8 = @import("options").cpus,
     ram_mib: u16 = @import("options").ram_mib,
     idle_seconds: u32 = 0,
@@ -792,6 +794,9 @@ fn bootGuest(
     if (!trial.serve) _ = hvf.alarm(if (wick_enabled) 120 else 30);
     defer _ = hvf.alarm(0);
 
+    const roots = if (trial.managed) try @import("wick").createRootDisk(io, .cwd(), trial.root_disk_gib) else null;
+    defer if (roots) |file| file.close(io);
+    var second = if (roots) |file| try Block.initFile(ram, ram_base, io, file) else null;
     var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
     if (block_enabled and !trial.reset_overlap) {
         device.sync = syncDisk;
@@ -828,6 +833,7 @@ fn bootGuest(
         devices.data.transport.reserved = &vm.reserved;
         devices.net.transport.reserved = &vm.reserved;
         device.transport.reserved = &vm.reserved;
+        if (second) |*d| d.transport.reserved = &vm.reserved;
     }
     if (root) |dir| {
         if (trial.generations) |mode| {
@@ -862,7 +868,7 @@ fn bootGuest(
                 .io = io,
                 .allocator = std.heap.page_allocator,
                 .dir = dir,
-                .budget = .forSession(trial.ram_mib, trial.slot_count orelse 1),
+                .budget = if (trial.managed and trial.overlay) .disk(trial.root_disk_gib) else .forSession(trial.ram_mib, trial.slot_count orelse 1),
             });
         }
         server.source = if (trial.store == null) trial.source else null;
@@ -934,6 +940,7 @@ fn bootGuest(
             break :blk @import("wisp").Board.fsStatus(&devices.fs);
         } else null,
         .block = if (block_enabled) &device else null,
+        .second_block = if (second) |*d| d else null,
         .fs = if (fs_enabled) &devices.fs else null,
         .handoff = if (trial.trace) &handoff else null,
         .spin_limit = trial.spin,

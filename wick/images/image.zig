@@ -8,10 +8,19 @@ pub const metadata_max = 512 * 1024;
 const scratch_max = 8 * 1024 * 1024;
 const small_manifest_max = 16 * 1024;
 const small_scratch_bytes = 64 * 1024;
-pub const layer_max = 128 * 1024 * 1024;
+// The launch decoder passes a single layer to zlib through avail_in (uInt).
+pub const layer_max = std.math.maxInt(c_uint);
 pub const layers_max = 32;
-pub const image_max = 128 * 1024 * 1024;
 pub const Digest = @import("reference.zig").Digest;
+
+// Stream layers independently. No allocation depends on their combined size.
+fn checkLayers(layers: []const Descriptor) !void {
+    if (layers.len > layers_max) return error.TooManyLayers;
+    for (layers) |layer| {
+        if (layer.size == 0) return error.InvalidSize;
+        if (layer.size > layer_max) return error.StoredLayerTooLarge;
+    }
+}
 
 pub const Prepared = struct {
     index: u8 = 0,
@@ -179,8 +188,8 @@ pub const Store = struct {
     }
 
     fn verify(self: Store, source: anytype, manifest: Manifest, arena: Allocator, builder: ?*launch.Builder) !void {
-        if (manifest.schemaVersion != 2 or manifest.layers.len > layers_max)
-            return error.InvalidManifest;
+        if (manifest.schemaVersion != 2) return error.InvalidManifest;
+        try checkLayers(manifest.layers);
         const media = manifest.config.mediaType;
         if (!eq(media, "application/vnd.oci.image.config.v1+json") and
             !eq(media, "application/vnd.docker.container.image.v1+json"))
@@ -202,16 +211,12 @@ pub const Store = struct {
             // blob is read on this path. The guest checks archive diff IDs.
             if (b.base != null) return;
         }
-        var remaining: usize = image_max;
         for (manifest.layers, config.rootfs.diff_ids) |layer, diff_id| {
             _ = try key(diff_id);
             const raw = eq(layer.mediaType, "application/vnd.oci.image.layer.v1.tar");
             if (!raw and !eq(layer.mediaType, "application/vnd.oci.image.layer.v1.tar+gzip") and
                 !eq(layer.mediaType, "application/vnd.docker.image.rootfs.diff.tar.gzip"))
                 return error.UnsupportedLayer;
-            if (layer.size > remaining) return error.ImageTooLarge;
-            remaining -= layer.size;
-            if (layer.size == 0 or layer.size > layer_max) return error.InvalidSize;
             if (comptime @hasDecl(std.meta.Child(@TypeOf(source)), "streamLayer")) {
                 try self.ensureLayer(source, layer);
                 continue;
@@ -878,4 +883,14 @@ test "existing namespace keys survive catalog lookup and refresh" {
     try t.expectEqual(replacement, try store.readRef(legacy));
     try t.expectEqual(replacement, try store.resolve(&("team/app@sha256:".* ++ replacement)));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "ref-team+app@dev", .{}));
+}
+
+test "registry images can exceed one GiB across or within layers" {
+    const t = std.testing;
+    var layers: [3]Descriptor = @splat(.{ .mediaType = "", .digest = "", .size = layer_max });
+    try checkLayers(&layers);
+    layers[0].size = std.math.maxInt(usize);
+    try t.expectError(error.StoredLayerTooLarge, checkLayers(&layers));
+    layers[0].size = 0;
+    try t.expectError(error.InvalidSize, checkLayers(&layers));
 }

@@ -264,6 +264,13 @@ Container-level networking, DNS, IPAM, and bridge configuration remain Wick's re
 
 Make host-mounted source trees fast enough for everyday edit, build, and test loops. The target is to improve on Colima for metadata-heavy file operations while preserving the behavior developers expect from a live bind mount. Compare against recorded Colima configurations, including VZ with virtiofs. Colima exposes several mount backends with different performance characteristics. [Colima configuration](https://colima.run/docs/configuration/)
 
+The board exposes an optional second virtio-blk device at `0x0a005000`
+on interrupt 39. It has a separate FIFO worker, staging buffer and reset
+barrier. Both block devices join before guest memory or borrowed files
+are released. The positional file backend stages at most 8 MiB plus
+request framing per worker and reports I/O errors through virtio status.
+Wick uses this slot for [managed image roots](DETACHED.md#image-base-lifetime).
+
 Use guest-native storage by default for OCI layers, writable layers, named volumes, and build and package caches. Back it with virtual block storage so Linux handles metadata, OverlayFS, and caching locally. Keep container-to-container traffic inside the shared guest as well. Reserve host–guest file sharing for paths users explicitly export, especially source trees that need to remain editable with macOS tools.
 
 Use VirtioFS as the first live-mount candidate. Measure the cost of lookups, directory scans, and small reads before choosing where to batch requests or cache metadata. Evaluate each caching policy with host and guest edits, atomic saves, renames, deletes, and watcher delivery. Record platform behavior for case sensitivity, symlinks, and permissions. Evaluate opt-in synchronized guest workspaces for repositories that benefit from guest-local builds, with explicit rules for conflicts and write-back.

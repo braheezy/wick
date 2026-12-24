@@ -44,7 +44,7 @@ fn readStatus(context: *anyopaque) u32 {
 /// Call once per MMIO exit and pass value to Vm.complete. The caller owns
 /// serial output. Unattached Virtio slots advertise device ID zero.
 pub fn access(self: *Board, vm: *Vm, op: Vm.Access) !Result {
-    if (op.address < virtio_base or op.address >= virtio_base + 0x5000) return self.serial(op);
+    if (op.address < virtio_base or op.address >= virtio_base + 0x6000) return self.serial(op);
     const offset: u32 = @truncate(op.address & 0xfff);
     const spi: u32 = @intCast(34 + (op.address - virtio_base) / 0x1000);
     const config_bytes = spi == 36 or (spi == 37 and self.expansion != .console);
@@ -52,6 +52,7 @@ pub fn access(self: *Board, vm: *Vm, op: Vm.Access) !Result {
     if (offset >= 0x200 or (!byte and (op.width_bytes != 4 or offset % 4 != 0)))
         return error.InvalidDeviceAccess;
     switch (spi) {
+        39 => if (vm.second_block) |w| return deviceAccess(vm, w, w.device, op, offset, spi),
         34 => if (vm.block) |w| return deviceAccess(vm, w, w.device, op, offset, spi),
         35 => if (self.control) |d| return deviceAccess(vm, d, d, op, offset, spi),
         36 => if (vm.fs) |w| return deviceAccess(vm, w, w.device, op, offset, spi),
@@ -137,9 +138,10 @@ test "empty slots identify modern virtio and reject malformed accesses" {
     var board = Board{};
     var vm: Vm = undefined;
     vm.block = null;
+    vm.second_block = null;
     vm.fs = null;
     var op = Vm.Access{ .address = 0x0a000000, .width_bytes = 4, .write = null };
-    for (0..5) |i| {
+    for (0..6) |i| {
         op.address = 0x0a000000 + 0x1000 * i;
         try std.testing.expectEqual(0x74726976, (try board.access(&vm, op)).value);
         op.address += 4;
@@ -151,6 +153,6 @@ test "empty slots identify modern virtio and reject malformed accesses" {
     }
     op.address = 0x0a000200;
     try std.testing.expectError(error.InvalidDeviceAccess, board.access(&vm, op));
-    op.address = 0x0a005000;
+    op.address = 0x0a006000;
     try std.testing.expectError(error.UnhandledGuestAddress, board.access(&vm, op));
 }

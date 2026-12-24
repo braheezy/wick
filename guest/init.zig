@@ -23,7 +23,11 @@ pub fn main() void {
         const disk_path = if (volume_disk) "/image/cache" else "/mnt";
         if (@import("options").cache or volume_disk) {
             const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
-            if (linux.mount("/dev/vda", disk_path, "ext4", flags, 0) != 0) std.process.exit(60);
+            const device = if (volume_disk) @import("agent").mountRoots() catch |err| {
+                std.debug.print("image disk: {s}\n", .{@errorName(err)});
+                std.process.exit(65);
+            } else "/dev/vda";
+            if (linux.mount(device, disk_path, "ext4", flags, 0) != 0) std.process.exit(60);
             if (volume_disk) @import("agent").initVolumes() catch std.process.exit(63);
         }
         if (@import("options").uio_modules) {
@@ -32,6 +36,7 @@ pub fn main() void {
         }
         checkControl();
         if (@import("options").cache or volume_disk) {
+            if (volume_disk) @import("agent").unmountRoots() catch std.process.exit(66);
             if (linux.umount2(disk_path, 0) != 0) std.process.exit(61);
             const done = "WISP_DISK_OK\n";
             if (linux.write(1, done.ptr, done.len) != done.len) std.process.exit(62);
