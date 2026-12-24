@@ -32,6 +32,8 @@ const allowed = [_]Sys{
     .inotify_rm_watch, .eventfd2, .epoll_create1, .epoll_ctl, .epoll_pwait,
     .epoll_pwait2, .pselect6, .ppoll, .signalfd4, .timerfd_create,
     .timerfd_settime, .timerfd_gettime,
+    // Linux 6.12.121 fs/aio.c, legacy native AIO. io_uring stays denied.
+    .io_setup, .io_destroy, .io_submit, .io_cancel, .io_getevents, .io_pgetevents,
     .brk, .mmap, .munmap, .mremap, .mprotect, .msync, .madvise, .mincore,
     .memfd_create, .membarrier, .futex, .futex_waitv, .set_tid_address,
     .set_robust_list, .get_robust_list, .rseq, .sched_getaffinity, .sched_yield,
@@ -109,6 +111,11 @@ pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bo
     // Only explicit exec overrides can select zero. The capability bounding
     // set and no-new-privileges restrictions also apply to UID zero.
     if (!exec_override and (ids.uid == 0 or ids.gid == 0)) return error.RootIdentity;
+    // Linux 6.12.121 fs/file.c sysctl_nr_open defaults to 1 << 20.
+    // Set the workload limits before dropping CAP_SYS_RESOURCE. This
+    // changes neither the supervisor's poll budget nor the macOS limits.
+    const files: linux.rlimit = .{ .cur = 1 << 20, .max = 1 << 20 };
+    if (linux.setrlimit(.NOFILE, &files) != 0) return error.WorkloadDescriptorLimit;
     const pr = linux.PR;
     // Drop the bounding set while CAP_SETPCAP is still effective. Refuse a
     // kernel with additional capabilities until its ABI has been reviewed.
@@ -178,9 +185,19 @@ test "arm64 filter checks the ABI first and denies unknown calls" {
         .capset,
         .seccomp,
         .io_uring_setup,
+        .io_uring_enter,
+        .io_uring_register,
     };
     for (blocked) |call| {
         try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
+    }
+}
+
+test "native AIO can create, use and release a context" {
+    const calls = [_]Sys{ .io_setup, .io_submit, .io_getevents, .io_pgetevents, .io_cancel, .io_destroy };
+    for (calls) |call| {
+        const decision = try evaluate(arch, @intCast(@backingInt(call)), 0);
+        try std.testing.expectEqual(seccomp.RET.ALLOW, decision);
     }
 }
 

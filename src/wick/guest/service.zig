@@ -382,7 +382,9 @@ const Live = struct {
         const executing = s.execution != null;
         s.policy_fd = -1;
         live.releaseChild();
-        s.channel.mode = mode;
+        // The attach socket expires with the old process. Its replacement
+        // sends logs without depending on a reader or keeping the slot active.
+        s.channel.mode = if (mode == .output) .logs else mode;
         s.execution = null;
         s.restart_fd = root;
         s.waiting = code;

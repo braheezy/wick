@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -28,6 +29,61 @@ def replay(path, service):
     for event in events:
         assert event["Actor"]["Attributes"]["name"] == f"tiny-{service}-1"
     assert events[-1]["Actor"]["Attributes"]["exitCode"] == "0"
+
+
+def restart_streams(compose, project, env):
+    """Observe both streams before stopping, through retry and retained-root start."""
+    (project / "compose.yaml").write_text("""services:
+  stable:
+    image: alpine
+    restart: always
+    command: ["sh", "-ec", "echo live-stable >&2; exec sleep 300"]
+  retry:
+    image: alpine
+    restart: always
+    command:
+      - sh
+      - -ec
+      - |
+        if ! test -e /tmp/ran; then
+          echo live-before
+          touch /tmp/ran
+          exit 2
+        fi
+        echo live-after >&2
+        exec sleep 300
+""")
+    for attempt in range(2):
+        expected = ["live-stable", "live-after"]
+        if attempt == 0:
+            expected.append("live-before")
+        capture = project / f"up-{attempt}.log"
+        with capture.open("w") as log, subprocess.Popen(
+            compose + ["up"], env=env, cwd=project, stdout=log, stderr=subprocess.STDOUT,
+        ) as proc:
+            try:
+                for _ in range(160):
+                    output = capture.read_text()
+                    if proc.poll() is not None:
+                        raise RuntimeError(output)
+                    if all(marker in output for marker in expected):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError(output)
+                proc.send_signal(signal.SIGINT)
+                code = proc.wait(timeout=15)
+                output = capture.read_text()
+                print(output, flush=True)
+                assert code in (0, 130), code
+                for marker in expected:
+                    assert output.count(marker) == 1, output
+                if attempt:
+                    assert "live-before" not in output, output
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    subprocess.run(compose + ["down"], env=env, cwd=project, check=True, timeout=15)
 
 
 def exercise(binary, home):
@@ -87,6 +143,7 @@ volumes:
         time.sleep(3)
         assert wick("status") == "running\n"
         run(*compose, "down")
+        restart_streams(compose, project, env)
         wait_idle()
         with ThreadPoolExecutor(max_workers=4) as workers:
             reports = list(workers.map(lambda _: run(*docker, "ps", "-q"), range(4)))

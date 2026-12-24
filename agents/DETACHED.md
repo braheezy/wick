@@ -253,8 +253,10 @@ no configured logging attributes to add.
   TTY output is a single raw stream.
 - Replay and registration happen in the same session-worker turn.
   `--tail 0 -f` starts with the next write. A follow request on an exited
-  service returns its snapshot and EOF. Running restart keeps the history
-  and followers. Final exit closes followers, and removal frees history.
+  service returns its snapshot and EOF. Manual restart of a running service
+  keeps the history and followers. Automatic retry closes process streams
+  and preserves history so Compose can follow from the next start event.
+  Final exit closes followers, and removal frees history.
 - Up to four clients can follow each service, with 32 total across a pool.
   Nonblocking sends disconnect a stalled follower when its socket fills.
   Subscriber admission reclaims disconnected readers even on silent
@@ -589,6 +591,18 @@ Unlisted calls return `EPERM`. Ordinary forks and threads use legacy
 still place children directly in a [limited cgroup](#resource-limits)
 before installing the filter. See the [Linux 6.12 seccomp documentation](https://docs.kernel.org/6.12/userspace-api/seccomp_filter.html)
 and [Linux capability sets](https://man7.org/linux/man-pages/man7/capabilities.7.html).
+
+The launcher sets both `RLIMIT_NOFILE` values to 1,048,576 for image
+commands and exec before dropping capabilities. The guest supervisor
+retains a separate descriptor budget. The filter allows the six native
+Linux AIO calls used by libaio and denies the three io_uring calls.
+MariaDB 11.8 can report the io_uring denial and use native AIO.
+
+Run `python3 -B src/wick/harness/image_entrypoints_test.py /path/to/docker.sock`
+against a disposable managed VM with the Docker CLI. It uses WordPress
+and MariaDB without restart policies, checks the first copy and retained
+permissions, and queries MariaDB for native AIO, open files and table cache
+capacity. It publishes no ports and removes its temporary database volume.
 
 Docker inspection reports the configured user, capability drop and no-new-privileges
 setting. The [create policy](../src/wick/container/policy.zig) accepts explicit

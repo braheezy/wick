@@ -7,6 +7,7 @@ const launch = @import("../container/launch.zig");
 const pages = @import("../images/pages.zig");
 const Str = []const u8;
 const runtime = @import("../container/runtime_secrets.zig");
+const workdir = @import("workdir.zig");
 
 pub fn safe(name: Str) !void {
     var parts = std.mem.splitScalar(u8, name, '/');
@@ -205,6 +206,7 @@ fn apply(io: Io, root: Io.Dir, layer: *Layer, whiteouts: bool) !void {
             dir.createDir(io, name, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
             const child = try dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true });
             defer child.close(io);
+            try workdir.directoryOwner(child.handle, &it.header_buffer);
             try child.setPermissions(io, perms);
             continue;
         }
@@ -741,13 +743,16 @@ fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !vo
     try bridge.join(setup orelse return error.NoBridge, name, slot_index);
 }
 
-fn serviceIds(io: Io, root: Io.Dir, saved: ?*LaunchRecord, user: Str) !identity.Ids {
-    const slot = saved orelse return identity.resolve(io, root, user);
-    if (slot.root_fd < 0) {
+fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const launch.Settings) !identity.Ids {
+    const ids = if (saved) |slot| blk: {
+        if (slot.root_fd >= 0) return slot.ids;
         slot.accounts.capture(io, root);
-        slot.ids = try slot.accounts.service(user);
-    }
-    return slot.ids;
+        slot.ids = try slot.accounts.service(settings.user);
+        break :blk slot.ids;
+    } else try identity.resolve(io, root, settings.user);
+    if (settings.user.len == 0 and !settings.read_only_root)
+        try workdir.prepare(io, root, settings.cwd, ids);
+    return ids;
 }
 
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
@@ -790,7 +795,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     } else try mountRoot(io, slot_index, settings, file, &offset);
     const root = Io.Dir.cwd();
     file.close(io);
-    const ids = try serviceIds(io, root, saved, settings.user);
+    const ids = try prepareIdentity(io, root, saved, &settings);
     try devices(io, root);
     try processes(io, root);
     if (!nat) try configureNetwork(settings, setup, slot_index);

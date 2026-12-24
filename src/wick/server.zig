@@ -910,10 +910,7 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
         try self.removeStopped();
         return respond(fd, "204 No Content", "");
     }
-    if (post and std.mem.eql(u8, action, "/attach") and
-        (self.state == .created or (self.scheduled and self.state == .running)) and
-        self.attached < 0)
-    {
+    if (post and std.mem.eql(u8, action, "/attach") and self.canAttach()) {
         return self.attachClient(fd, request);
     }
     if (post and std.mem.eql(u8, action, "/wait")) return self.registerWait(fd);
@@ -948,9 +945,19 @@ fn unknownEndpoint(fd: i32) !void {
     try respond(fd, "404 Not Found", "{\"message\":\"unknown fixture or endpoint\"}");
 }
 
+fn canAttach(self: *const Server) bool {
+    if (self.attached >= 0) return false;
+    return switch (self.state) {
+        .created => true,
+        .exited => self.root_saved,
+        .running => self.scheduled,
+        else => false,
+    };
+}
+
 fn attachClient(self: *Server, fd: i32, request: Request) !void {
-    if (self.detached.policy.mode != .no)
-        return respond(fd, "409 Conflict", "{\"message\":\"restart requires detached mode\"}");
+    // Engine API v1.52 ContainerAttach. Policy containers can subscribe
+    // to stdout and stderr. Create excludes stdin and TTY for retries.
     if (self.primary().streams) {
         // Darwin sys/socket.h (macOS 27.2 SDK). Absorb several
         // transfers while the peer drains a previous packet.
@@ -1033,10 +1040,6 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool) !void {
     }
     if (resume_root) {
         self.detached.health_state = .{};
-        self.detached.attach = .{};
-        self.detached.attach_stdin = false;
-        self.detached.attach_stdout = false;
-        self.detached.attach_stderr = false;
         self.execution.last_started = 0;
         self.exit_code = 0;
     }
@@ -1238,8 +1241,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             },
             'P' => {
                 if (self.pool == null) return error.BadGuestFrame;
-                try self.detached.policyFrame(self, data);
-                self.pool.?.events.policy(self);
+                try self.policyChange(data);
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
@@ -1636,16 +1638,39 @@ fn finishClients(self: *Server) !void {
     }
 }
 
-pub fn markExited(self: *Server, code: u8) void {
+fn policyChange(self: *Server, data: []const u8) !void {
+    try self.detached.policyFrame(self, data);
+    if (self.detached.restarting) {
+        // Compose 5.8.1 follows ContainerLogs from the next
+        // start event. End the previous process's subscription
+        // before publishing die or it receives output twice.
+        const streams = self.detached.attach.mode != .none;
+        self.endOutput();
+        if (streams) self.detached.attach.mode = .logs;
+    }
+    self.pool.?.events.policy(self);
+}
+
+fn endOutput(self: *Server) void {
     const attach = &self.detached.attach;
     if (attach.total >= 16 * 1024 * 1024)
         std.log.info("attach bytes={d} requests={d} retries={d}", .{ attach.total, attach.requests, attach.retries });
     self.detached.attach.clear();
+    self.detached.attach = .{};
+    self.detached.attach_stdin = false;
+    self.detached.attach_stdout = false;
+    self.detached.attach_stderr = false;
+    self.detached.logs.finish();
+    close(self.attached);
+    self.attached = -1;
+}
+
+pub fn markExited(self: *Server, code: u8) void {
+    self.endOutput();
     self.detached.completeControl(false);
     self.detached.paused = false;
     self.detached.guest_pid = 0;
     self.detached.restarting = false;
-    self.detached.logs.finish();
     self.detached.stats.cancel();
     self.detached.endHealth(false);
     self.refresh = .idle;
@@ -1662,8 +1687,6 @@ pub fn markExited(self: *Server, code: u8) void {
     self.exit_code = code;
     self.plan = .empty;
     self.connected = false;
-    close(self.attached);
-    self.attached = -1;
     const running = self.state == .running;
     self.state = .exited;
     if (running) {

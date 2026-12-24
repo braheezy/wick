@@ -257,7 +257,7 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     if (detached.policy.mode != .no) {
         if (self.pool == null or !image_run or host.AutoRemove or value.Tty or
             value.OpenStdin or value.AttachStdin)
-            return reject(ctx.fd, "400 Bad Request", "{\"message\":\"restart requires a detached pool container without auto-remove\"}");
+            return reject(ctx.fd, "400 Bad Request", "{\"message\":\"restart requires a pool container without auto-remove, TTY or stdin\"}");
         for (ctx.selected.slice()) |v| {
             if (v.source != .guest and v.source != .volume and v.source != .live) return error.RestartNeedsLiveProject;
         }

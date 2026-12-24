@@ -33,7 +33,7 @@ EXCEPTIONS = {
     "host/launcher.zig:bootGuest": (118, 220),
     "host/launcher.zig:run": (157, 265),
     "replay/Bulk.zig:advance": (59, 120),
-    "server.zig:exchange": (76, 125),
+    "server.zig:exchange": (76, 124),
     "workspace/disk_guest.zig:reconcile": (52, 120),
 }
 

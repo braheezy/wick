@@ -300,6 +300,14 @@ is limited to 64 KiB. The user specification is limited to 127 bytes. Service st
 rejects root and GID zero. Unknown accounts fail during guest setup with
 exit 126. Probes and restarts reuse the resolved service IDs.
 
+Wick reads numeric ustar directory owners from image layers. Some images
+prepare a working directory for an entrypoint that unpacks files and restores
+their permissions. With the default 65534 identity and a writable root,
+[the launcher](../src/wick/guest/workdir.zig) transfers a non-root-owned
+`01777` working directory and matching same-owner subdirectories to that
+identity. It does so once on the private root before mounting volumes.
+Explicit users, links, files and root-owned directories stay untouched.
+
 Docker and Compose exec accept `-u USER[:GROUP]` or `--user`. Named accounts
 resolve against a snapshot taken before the first service command. Changes
 to account files during the service lifetime do not affect exec resolution.
@@ -862,7 +870,7 @@ against a disposable pool with three free slots and Alpine available.
 ## Restart policies
 
 The [service restart field](https://docs.docker.com/reference/compose-file/services/#restart)
-controls what happens when a detached container process exits.
+controls what happens when a container process exits.
 
 | Setting | Behavior within one pool session |
 | --- | --- |
@@ -890,9 +898,12 @@ VM shutdown cancel the pending retry.
 Manual restart of a running service resets the retry budget without
 incrementing the automatic restart count. Changing the policy causes
 replacement on the next `up`. One-off `run --rm` drops the policy. Automatic
-restart requires detached pool mode without a TTY, stdin or synchronized
-workspace. Dependency restart propagation (`depends_on.*.restart: true`)
-remains unsupported.
+restart requires a pool container without auto-remove, a TTY, stdin or a
+synchronized workspace. Foreground Compose can attach stdout and stderr
+before a first start or a start from a stopped root. On an automatic retry,
+Wick closes the old process streams before publishing the exit. Compose
+5.8.1 follows the next process through the logs endpoint. Dependency restart
+propagation (`depends_on.*.restart: true`) remains unsupported.
 
 ## Health checks
 
@@ -956,7 +967,9 @@ with the VM session. Network, volume and image events remain unsupported.
 Run `python3 -B src/wick/harness/compose_foreground_test.py zig-out/bin/wick`
 with a managed runtime, HVF, Docker CLI, the Homebrew Compose plugin and
 registry access. It checks concurrent pulls, attached logs, fast exits,
-repeated socket activation and explicit shutdown in a temporary home.
+automatic retry, stop and start, repeated socket activation and explicit
+shutdown in a temporary home. The restart test requires live output from
+both services before it sends SIGINT and checks for duplicate lines.
 
 Run the health and lifecycle suites on a disposable five-slot pool using
 the pinned streaming kernel and Docker Hub Alpine.
