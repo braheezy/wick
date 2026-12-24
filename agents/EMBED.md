@@ -4,7 +4,19 @@
 `wisp` module. Its [PID 1](../examples/init.zig) runs directly from an
 initramfs. Neither executable imports Wick. Use Zig 0.17.0, macOS 15 or newer
 with the in-kernel GIC, Xcode command line tools and `dtc`. The build signs a
-copy of the host with [the hypervisor entitlement](../src/hvf/entitlements.plist).
+copy of the host with [the hypervisor entitlement](../src/wisp/hvf/entitlements.plist).
+
+For a separate Zig application, declare the `wick` package as a dependency
+in `build.zig.zon`. In `build.zig`, add its public module to the application
+module using the same target and optimization mode.
+
+```zig
+const wick = b.dependency("wick", .{ .target = target, .optimize = optimize });
+app.addImport("wisp", wick.module("wisp"));
+```
+
+Then use `const wisp = @import("wisp");` in the application. The module
+provides the generated device and host bindings and links Hypervisor.framework.
 
 Use [the pinned kernel build](KERNEL.md) for Linux 6.12.121-wisp or supply
 a trusted uncompressed ARM64 Linux Image with initramfs, PSCI, GICv3 and
@@ -29,8 +41,8 @@ verifies the current CPU after each move. It stays on the last CPU for disk
 I/O and poweroff. The standalone DTB uses quiet kernel logging to reduce
 serial exits. The smoke probe retains verbose early console output.
 
-The [mapped disk](../src/hvf/FileDisk.zig) uses page-aligned synchronous
-`msync` on writes tracked by the [block device](../src/virtio/block.zig).
+The [mapped disk](../src/wisp/hvf/FileDisk.zig) uses page-aligned synchronous
+`msync` on writes tracked by the [block device](../src/wisp/virtio/block.zig).
 Only the device may modify the mapping during use. The first flush covers
 the full image. Later flushes merge adjacent or overlapping pages and
 fall back to the entire image above 32 disjoint ranges. Failed flushes

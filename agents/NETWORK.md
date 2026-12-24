@@ -17,7 +17,7 @@ the local store. The bridge supports one name per VM and one DNS label per
 endpoint. Remove all members, including stopped containers, before running
 `wick network rm team-dev`. The guest creates the data path on first use.
 
-Run `python3 wick/harness/network_test.py zig-out/bin/wick` with Docker
+Run `python3 src/wick/harness/network_test.py zig-out/bin/wick` with Docker
 Compose on PATH. It uses a disposable home and BusyBox to check formatted
 inspection, restart, cross-project HTTP and DNS, and teardown.
 
@@ -48,7 +48,7 @@ at start. libslirp binds the port after the probe closes. Retry a lost
 bind race up to four total attempts. Inspect reports the active mapping
 until stop. A subsequent start may pick a different port. Default-network
 publishers use a separate bridge at 10.75.0.0/22 without Compose DNS.
-Run `python3 wick/harness/ephemeral_test.py /path/to/wick` with an installed
+Run `python3 src/wick/harness/ephemeral_test.py /path/to/wick` with an installed
 runtime to check concurrent HTTP listeners and restart. [Native Compose](COMPOSE.md#local-tcp-ports)
 also accepts `HOST:TARGET`. Only one service may own a given host port.
 
@@ -93,14 +93,14 @@ source address. There is no replay, TLS termination or HTTP routing.
 The managed engine and standalone builder statically link the same private
 build of [libslirp v4.9.8](https://gitlab.freedesktop.org/slirp/libslirp/-/tree/73e7e5f592966de8cda3479869328c3dd7a13ef8).
 Zig fetches the source pinned in build.zig.zon. The
-[wrapper](../wick/network/slirp/library.zig) uses the same release for the
+[wrapper](../src/wick/network/slirp/library.zig) uses the same release for the
 translated SlirpConfig v6 bindings and the library. Wisp and the Wick CLI
 do not link libslirp. The builder uses it for its private BuildKit socket.
 
 The Darwin adapter provides the GLib operations needed by the network path.
 It uses macOS libc and libresolv. The build omits migration, guest command
 execution and diagnostic string reports. The source tree stays unmodified.
-The [generator](../wick/network/slirp/prepare.zig) checks the version
+The [generator](../src/wick/network/slirp/prepare.zig) checks the version
 and function boundaries in src/misc.c and collects upstream file notices
 in share/wick/LICENSE.libslirp.
 

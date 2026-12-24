@@ -1,7 +1,7 @@
 .{
-    .name = .wisp,
+    .name = .wick,
     .version = "0.0.0",
-    .fingerprint = 0xc4bdec9fc8797333,
+    .fingerprint = 0x041a3722c8797333,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .libxev = .{
@@ -25,7 +25,6 @@
         "src",
         "guest",
         "examples",
-        "wick",
         "tests/fixtures",
     },
 }

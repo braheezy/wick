@@ -8,7 +8,7 @@ The host holds an exclusive advisory lock through VM teardown and disk sync.
 
 ## Official Docker Compose volumes
 
-The [stock Compose fixture](../wick/compose/stack.py) uses two fresh
+The [stock Compose fixture](../src/wick/compose/stack.py) uses two fresh
 Wick processes with the same disk. Run `wick-compose-stack` with
 `--docker-compose` before the kernel and ext4 seed. Docker Compose 5.8.1
 creates a project volume and an explicitly named cache together. It mounts
@@ -17,14 +17,14 @@ for comparison. After `down`, the second VM verifies label filtering,
 recreates the services and reads all three files. After `down -v`, only
 the external file survives. A stopped container still pins its volumes.
 
-The [guest](../wick/volumes/volume_guest.zig) stores at most 128 labels in 2048
+The [guest](../src/wick/volumes/volume_guest.zig) stores at most 128 labels in 2048
 bytes of encoded JSON in `trusted.wick.labels` on the volume root inode.
 Linux requires CAP_SYS_ADMIN for this namespace. No file inside the mount
 is reserved for metadata. The guest syncs a new labeled directory under
 `.creating` before renaming it into the inventory without replacement.
 Boot removes an empty staging directory left by an interrupted create.
 
-The [control protocol](../wick/volumes/volume_wire.zig) sends 18-byte chunks as
+The [control protocol](../src/wick/volumes/volume_wire.zig) sends 18-byte chunks as
 base64 in `1 V T` frames. Each chunk requires a guest acknowledgement
 before the next chunk or the final `1 V M <name>` request. The boot scan
 sends the same chunks before the associated volume name under individual
@@ -34,11 +34,11 @@ Only metadata uses these frames. Container data stays on guest ext4.
 
 ## Creating disks
 
-Wick uses a [Zig formatter](../wick/runtime/ext4.zig) for the managed 1 GiB
+Wick uses a [Zig formatter](../src/wick/runtime/ext4.zig) for the managed 1 GiB
 volume disk, preloaded builder disks and disposable test seeds. It writes
 4 KiB blocks, 256-byte inodes, extents, metadata checksums, sparse backup
 superblocks and an internal JBD2 journal. Linux owns the filesystem once
-mounted. The [publisher](../wick/runtime/disk.zig) syncs a private, sparse
+mounted. The [publisher](../src/wick/runtime/disk.zig) syncs a private, sparse
 file and installs it without replacing existing paths.
 
 The standalone command takes an absolute output path and a size in MiB.
@@ -56,7 +56,7 @@ The test copies the seed and discards its working disk on exit.
 ```sh
 work=$(mktemp -d /private/tmp/wick-volumes.XXXXXXXX)
 mkdir "$work/stage" "$work/store"
-zig run wick/runtime/disk.zig -- "$work/empty.ext4" 16
+zig run src/wick/runtime/disk.zig -- "$work/empty.ext4" 16
 zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work/stage" \
   -Dwick-volumes=true -Dwick-nat=true -Doptimize=ReleaseSafe -- \
   zig-out/kernel/Image --volumes-service "$work/empty.ext4"

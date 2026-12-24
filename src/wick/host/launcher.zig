@@ -319,7 +319,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (@import("options").vm_recovery) {
-        try @import("vm_recovery.zig").verify(init.io, .{
+        try @import("recovery").verify(init.io, .{
             .kernel = image,
             .dtb = dtb,
             .initramfs = initramfs,

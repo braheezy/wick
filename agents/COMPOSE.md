@@ -1,6 +1,6 @@
 # Native Compose in Wick
 
-`wick/compose/` contains the native planner, executor and shared engine
+`src/wick/compose/` contains the native planner, executor and shared engine
 protocol. Configuration runs locally
 without a Docker plugin, engine socket, VM or image pull. Docker Compose is the
 reference implementation for differential tests.
@@ -93,7 +93,7 @@ Use `--quiet` to hide build output. Wick only prunes dangling images when
 `--prune` is explicit because its prune endpoint is engine-wide.
 
 Run `zig build wick-compose-test` to compare normalized projects and invalid
-rules, then `python3 -B wick/harness/compose_watch_test.py zig-out/bin/wick`
+rules, then `python3 -B src/wick/harness/compose_watch_test.py zig-out/bin/wick`
 with the signed runtime for all five actions, excludes, atomic saves,
 deletions, hook environment, scaled services, rebuild and interruption.
 
@@ -189,7 +189,7 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 | `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Opt in per pool with `monitor=PROJECT`. Fixed read-only binds expose [guest monitoring views](MONITORING.md) and a scoped socket. Process visibility follows the service PID namespace. |
 | Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) supports [non-root service users](#service-users), private PID namespaces and a restricted proc mount. |
 
-The [application profile test](../wick/compose/stack.py) runs as part of
+The [application profile test](../src/wick/compose/stack.py) runs as part of
 `wick-compose-stack --mounts` (pass `--mounts` before the kernel path).
 A non-root web service waits for a healthy backend on a named network.
 It reads a file secret, checks environment overrides and an extra host,
@@ -234,7 +234,7 @@ restart cannot move a running sidecar to a new namespace. Run `up -d`
 again to reconcile exited services. When `up` replaces the owner, Wick
 also replaces selected sidecars even if their configuration is unchanged.
 
-The [three-slot VM test](../wick/compose/stack.py) compares namespace
+The [three-slot VM test](../src/wick/compose/stack.py) compares namespace
 identifiers, process entries, private roots and inspect IDs. It exercises
 runtime secrets, retries, manual restart, descendant cleanup, owner
 replacement and owner exit during retry backoff.
@@ -270,7 +270,7 @@ The independent `monitor=trial` option can appear alongside `pid-host=trial`.
 
 In enabled pools, Docker inspect reports the guest process number in
 `State.Pid` for both private and shared containers after launch. It is
-zero after exit and during retry backoff. The [stack test](../wick/compose/stack.py)
+zero after exit and during retry backoff. The [stack test](../src/wick/compose/stack.py)
 accepts `--pid-host` before the kernel and disk arguments to check denied,
 project and wildcard configurations in separate VMs.
 
@@ -294,7 +294,7 @@ When both are empty, Wick uses 65534 for both IDs. A bare UID uses its
 image account's primary GID. For an unlisted UID, Wick uses the same number
 as the GID to avoid inheriting group zero. Specify both IDs for portability.
 
-The [guest launcher](../wick/container/identity.zig) reads regular `/etc/passwd` and
+The [guest launcher](../src/wick/container/identity.zig) reads regular `/etc/passwd` and
 `/etc/group` files from the image before mounting project files. Each file
 is limited to 64 KiB. The user specification is limited to 127 bytes. Service startup
 rejects root and GID zero. Unknown accounts fail during guest setup with
@@ -316,7 +316,7 @@ even when another service with the same UID has a writable view.
 
 ## Official Docker Compose on Wick
 
-The [live stack test](../wick/compose/stack.py) also runs Docker Compose
+The [live stack test](../src/wick/compose/stack.py) also runs Docker Compose
 5.8.1 directly against a disposable Wick pool. Pass `--docker-compose`
 before the kernel and seed disk to `wick-compose-stack`. This path uses
 Docker Engine API v1.52. The plugin supplies its own labels and reconciles
@@ -324,7 +324,7 @@ its own services. These labels never grant native Wick project access.
 
 Verified detached startup, unchanged reconciliation, ps, ls, logs,
 `exec -T --interactive=false`, restart, stop and down. A separate pair
-of Alpine services exercised the [network API](../wick/network/ComposeNetwork.zig)
+of Alpine services exercised the [network API](../src/wick/network/ComposeNetwork.zig)
 using both the generated project name and `networks.default.name`.
 The client reached the server by service name and the Mac reached the
 published TCP port on loopback. Inspect reports the same network ID and
@@ -614,7 +614,7 @@ ExecInspect, ContainerAttach and ContainerWait.
 - Both commands propagate guest exit status and accept `-T`, `-w DIR` and
   repeated `-e KEY=VALUE`. Exec accepts piped stdin. Compose run still
   uses separate stdout and stderr without terminal allocation.
-  Run `python3 wick/harness/compose_exec_test.py zig-out/bin/wick` for
+  Run `python3 src/wick/harness/compose_exec_test.py zig-out/bin/wick` for
   Bash stdin, quoted arguments, executable scripts and curl on port 8080.
   In private network namespaces, services can also bind low ports without
   capabilities. See [guest setup](DETACHED.md#private-service-ports-and-hostnames).
@@ -856,7 +856,7 @@ Shutdown defaults to 10 seconds. The guest supports 0–30 whole seconds.
 Specify service durations in seconds or equivalent integral multiples of
 1000ms. Use `-t SECONDS` or `--timeout=SECONDS` to override the grace period
 for stop, restart, down or replacement and rollback during up. Zero forces
-immediate termination. Run `python3 wick/compose/lifecycle_test.py SOCKET`
+immediate termination. Run `python3 src/wick/compose/lifecycle_test.py SOCKET`
 against a disposable pool with three free slots and Alpine available.
 
 ## Restart policies
@@ -953,7 +953,7 @@ in publication order, then streams live updates. Supported actions are
 `create`, `start`, `die`, `destroy` and `health_status`. History ends
 with the VM session. Network, volume and image events remain unsupported.
 
-Run `python3 -B wick/harness/compose_foreground_test.py zig-out/bin/wick`
+Run `python3 -B src/wick/harness/compose_foreground_test.py zig-out/bin/wick`
 with a managed runtime, HVF, Docker CLI, the Homebrew Compose plugin and
 registry access. It checks concurrent pulls, attached logs, fast exits,
 repeated socket activation and explicit shutdown in a temporary home.
@@ -1057,11 +1057,11 @@ most 256 file references and 2 MiB of parsed file inputs per invocation.
 Expansion has a 4 MiB budget and nesting is bounded to 16 levels.
 Engine limits include 64 process environment entries.
 
-Run the [environment probe](../wick/compose/env_test.py) against a disposable
+Run the [environment probe](../src/wick/compose/env_test.py) against a disposable
 pool with Alpine available.
 
 ```sh
-python3 -B wick/compose/env_test.py "${DOCKER_HOST#unix://}"
+python3 -B src/wick/compose/env_test.py "${DOCKER_HOST#unix://}"
 ```
 
 ## Keeping up with upstream
@@ -1085,7 +1085,7 @@ python3 -B wick/compose/env_test.py "${DOCKER_HOST#unix://}"
    and 28 invalid inputs. Keep checking the same release when changing Wick
    to distinguish regressions from reference changes.
 3. Periodically run `zig build wick-compose-drift` with network access. The
-   [Zig checker](../wick/compose_drift.zig) resolves upstream HEAD through
+   [Zig checker](../src/wick/compose_drift.zig) resolves upstream HEAD through
    GitHub, prints the immutable schema URL and digest and fails on any byte
    change. Review the changed JSON properties and prose changes, including
    [service semantics](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/05-services.md).
@@ -1172,14 +1172,14 @@ builds and unsupported fields.
 Only build trusted projects. Build inputs are readable by Buildx independently
 of the engine's runtime bind permissions. Use .dockerignore where appropriate.
 
-The [live build test](../wick/compose/build_test.py) needs a disposable pool
+The [live build test](../src/wick/compose/build_test.py) needs a disposable pool
 with at least two slots, a named builder and registry access. It leaves
 randomly tagged images and builder cache. It checks a pinned Alpine base,
 inline and alternate Dockerfiles, linked targets, aliases, changed files,
 a failed rebuild, a CLI argument override and serial scheduling.
 
 ```sh
-python3 -B wick/compose/build_test.py "${DOCKER_HOST#unix://}" wick-native
+python3 -B src/wick/compose/build_test.py "${DOCKER_HOST#unix://}" wick-native
 ```
 
 On Apple Silicon with ReleaseSafe, four service slots and a two-vCPU
@@ -1209,7 +1209,7 @@ zig build wick-compose-stack -Dwick=true -Dtree=true -Dwick-volumes=true \
   zig-out/libexec/wick-builder zig-out/kernel-builder/Image
 ```
 
-The [harness](../wick/compose/application_test.py) creates a 2 GiB sparse
+The [harness](../src/wick/compose/application_test.py) creates a 2 GiB sparse
 builder disk, a separate copy of the seed and an empty image store.
 The application profile builds the web image with a required secret.
 The next Dockerfile step checks that the grant is gone. The application
@@ -1333,11 +1333,11 @@ contents at the same source use `wick compose up -d --force-recreate`.
 This replaces all project services in the current file. Missing inputs
 do not block config, planning, reuse, ps or down.
 
-Run the [runtime probe](../wick/harness/runtime_secrets_test.py) on a disposable
+Run the [runtime probe](../src/wick/harness/runtime_secrets_test.py) on a disposable
 PIPE pool with at least two free slots and Alpine available.
 
 ```sh
-python3 -B wick/harness/runtime_secrets_test.py "${DOCKER_HOST#unix://}" --stage "$stage"
+python3 -B src/wick/harness/runtime_secrets_test.py "${DOCKER_HOST#unix://}" --stage "$stage"
 ```
 
 ## Planning and execution

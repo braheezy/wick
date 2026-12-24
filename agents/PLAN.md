@@ -17,7 +17,7 @@ project names and registry credentials out of public fixtures. A CLI route
 alone does not establish engine support.
 
 - Verify Docker Engine /info and /version with
-  `python3 wick/harness/engine_info_test.py zig-out/bin/wick`. Check the
+  `python3 src/wick/harness/engine_info_test.py zig-out/bin/wick`. Check the
   running VM through Docker context, explicit socket and Wick, including
   pending configuration changes, paused containers and shared image tags.
 
@@ -25,30 +25,30 @@ alone does not establish engine support.
    defaults, profiles, env files, secrets, health and completion dependencies.
    Start with existing config, build, detached up, ps, logs, exec, run and
    teardown. Verify version, builds and pulls with
-   `python3 wick/harness/compose_images_test.py zig-out/bin/wick`.
+   `python3 src/wick/harness/compose_images_test.py zig-out/bin/wick`.
    Verify profile selection, overrides, forced recreation and orphan cleanup
-   with `python3 wick/harness/compose_orphans_test.py zig-out/bin/wick`.
-   Run `python3 wick/harness/exec_tty_test.py zig-out/bin/wick` for Docker and
+   with `python3 src/wick/harness/compose_orphans_test.py zig-out/bin/wick`.
+   Run `python3 src/wick/harness/exec_tty_test.py zig-out/bin/wick` for Docker and
    Compose terminal exec, resize, interrupt and terminal restoration.
    Verify [Develop watch](COMPOSE.md#develop-and-watch) with
-   `python3 -B wick/harness/compose_watch_test.py zig-out/bin/wick`.
+   `python3 -B src/wick/harness/compose_watch_test.py zig-out/bin/wick`.
    Remaining watch work includes large-file streaming, directory metadata,
    service log multiplexing and scoped dangling-image cleanup.
    The curl fixture uses 8080. Check private port 80 binds, hostname
-   consistency and log reopening with `wick/harness/ephemeral_test.py`.
+   consistency and log reopening with `src/wick/harness/ephemeral_test.py`.
 2. Extend Docker lifecycle tests for ephemeral loopback ports and
    templates. Use disposable resources. Verify age-filtered system pruning
-   with `python3 wick/harness/system_prune_test.py zig-out/bin/wick`.
-   Run `python3 wick/harness/exec_user_test.py zig-out/bin/wick` for Docker
-   and Compose exec identities and `python3 wick/harness/exec_stream_test.py zig-out/bin/wick`
+   with `python3 src/wick/harness/system_prune_test.py zig-out/bin/wick`.
+   Run `python3 src/wick/harness/exec_user_test.py zig-out/bin/wick` for Docker
+   and Compose exec identities and `python3 src/wick/harness/exec_stream_test.py zig-out/bin/wick`
    for bidirectional input, output and logs.
-   Run `python3 wick/harness/copy_test.py zig-out/bin/wick`
+   Run `python3 src/wick/harness/copy_test.py zig-out/bin/wick`
    with a signed runtime to verify Docker cp for regular files and nested
    directories, stopped roots, restart persistence and rejected uploads.
    The pool handles one archive at a time with a 16 MiB budget including
    framing. Remaining gaps include links, ownership preservation (-a),
    larger transfers and containers before first start.
-   Run `python3 wick/harness/list_filters_test.py zig-out/bin/wick`
+   Run `python3 src/wick/harness/list_filters_test.py zig-out/bin/wick`
    for Docker ps filters across running and exited slots. Name and ID patterns
    handle substrings, anchors and `.*`. Full regex syntax, image ancestry
    beyond the recorded image and exposed ports without published bindings
@@ -56,16 +56,16 @@ alone does not establish engine support.
    Context and login use Docker's configuration. Context selection does
    not change Wick's managed engine routing.
 3. Verify [local Bake plans and exports](BUILDER.md#local-bake) with
-   `python3 wick/harness/bake_plan_test.py zig-out/bin/wick` before live tests.
+   `python3 src/wick/harness/bake_plan_test.py zig-out/bin/wick` before live tests.
    The four project command forms passed on representative HCL. The project's
    actual definitions and Dockerfiles still need a trial. Keep expression
    parsing and source diagnostics independent of target inheritance, matrix
    expansion and exporter selection. Verify managed builder selection with
-   `python3 wick/harness/builder_profiles_test.py zig-out/bin/wick`.
+   `python3 src/wick/harness/builder_profiles_test.py zig-out/bin/wick`.
    The docker-container spelling maps to a shared remote worker.
    Separate per-builder workers and direct Docker plugin creation remain open. Verify
-   AMD64 RUN and multi-platform output with `wick/harness/amd64_test.py`
-   and authenticated pushes with `wick/harness/buildx_registry_test.py`.
+   AMD64 RUN and multi-platform output with `src/wick/harness/amd64_test.py`
+   and authenticated pushes with `src/wick/harness/buildx_registry_test.py`.
    Test Dockerfile.playwright and its browser dependencies separately from Alpine shell commands.
 
 ## Registry credentials
@@ -77,7 +77,7 @@ registry.gitlab.com. GitLab access tokens occupy the password field.
 Only fixed HTTPS authorities may receive credentials. See
 [Docker login](https://docs.docker.com/reference/cli/docker/login/) and
 [GitLab registry authentication](https://docs.gitlab.com/user/packages/container_registry/authenticate_with_container_registry/).
-The [fixture](../wick/harness/registry_test.py) exercises Docker configuration
+The [fixture](../src/wick/harness/registry_test.py) exercises Docker configuration
 with a mock login endpoint. A live private project, pushes, identity tokens,
 and self-managed registries remain unverified or unsupported.
 
@@ -85,7 +85,7 @@ and self-managed registries remain unverified or unsupported.
 
 The first public bottle (v0.1.0) contains the client and diagnostic.
 The next release includes the signed Wisp-backed engine, Linux images and
-on-demand builder. Require a fresh-home run of the [installed test](../wick/harness/installed_test.py)
+on-demand builder. Require a fresh-home run of the [installed test](../src/wick/harness/installed_test.py)
 on Apple Silicon in addition to the offline Homebrew test.
 
 ```sh
@@ -155,7 +155,7 @@ Use a small web app, API and database as a shared end-to-end regression.
 
 ## Large local Compose projects
 
-Prioritize these Wick workflows next. Use the [pinned schema](../wick/compose/compose-spec.json)
+Prioritize these Wick workflows next. Use the [pinned schema](../src/wick/compose/compose-spec.json)
 and compare synthetic fixtures with Docker Compose 5.8.1. No private project
 file or real credentials are required. Keep configuration, plan and live
 results separate. A field is complete when it affects the running workload

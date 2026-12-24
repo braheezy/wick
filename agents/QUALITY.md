@@ -1,6 +1,6 @@
 # Wick layout and checks
 
-Keep the Zig module roots in `wick/` so each can import its subsystems.
+Keep the Zig module roots in `src/wick/` so each can import its subsystems.
 `WickRoot` in [build.zig](../build.zig) supplies the paths for the build and
 the file list for `zig build wick-layout`. This check also runs with
 `zig build check` and catches new top-level Zig helpers, Python scripts and
@@ -8,6 +8,7 @@ headers.
 
 | Directory | Responsibility |
 | --- | --- |
+| host | VM launcher, filesystem exports, event feeds and shutdown |
 | engine | Host requests, container creation, sessions, execution and logs |
 | container | Launch settings, identity, mounts, limits and policy |
 | guest | Linux processes, isolation, cgroups and the service loop |
@@ -21,7 +22,7 @@ headers.
 ## Complexity
 
 Run `zig build wick-quality` for Wick changes. It runs the normal checks
-and [the Wick function limits](../wick/harness/complexity.py). The gate uses
+and [the Wick function limits](../src/wick/harness/complexity.py). The gate uses
 Lizard 1.26.2 from Python 3 when installed (`python3 -m lizard --version`).
 Otherwise it runs the same version through uvx, which may download it once.
 
@@ -42,7 +43,7 @@ limits. It prefers a `lizard` executable on PATH, then uses the gate's lookup.
 - `zig build lint` requires ZLint. Review warnings in changed files because
   the command exits successfully when there are only warnings.
 - `zig build coverage` requires zig-cov. The instrumented test root is
-  `src/wisp.zig`. This does not measure the separate Wick test suites.
+  `src/wisp/root.zig`. This does not measure the separate Wick test suites.
 - `zig build test --fuzz=10000` exercises Wisp fuzz tests after queue changes.
 - `zig build bench -Dimage=/absolute/path/to/Image` uses Hyperfine for boot
   timing. See [benchmarks](BENCHMARKS.md) for container workloads.
@@ -65,9 +66,9 @@ secret for a GitHub App with contents write access to the tap.
    `Formula/wick.rb`. Keep all binary artifacts out of the tap.
 4. Verify with `brew install --force-bottle braheezy/tap/wick`, then
    `brew test braheezy/tap/wick`. On a Mac with virtualization and network
-   access, run `python3 -B wick/harness/installed_test.py "$(command -v wick)"`.
+   access, run `python3 -B src/wick/harness/installed_test.py "$(command -v wick)"`.
    This test uses a temporary HOME including its own Docker context.
-   Run `python3 -B wick/harness/upgrade_test.py zig-out/bin/wick` with a
+   Run `python3 -B src/wick/harness/upgrade_test.py zig-out/bin/wick` with a
    complete runtime to test Homebrew cleanup, idle shutdown and explicit
    restart. Optionally append the previous installation's `bin/wick` and
    the v0.3.0 client to reproduce the original failure in a temporary HOME.
@@ -104,7 +105,7 @@ through the existing per-user listener. An explicit `wick engine stop`
 closes the socket. Run `wick engine start` to restore it.
 Wick handles containers, resources, registry operations
 and build orchestration in Zig. Python is only used by development tools.
-Run `python3 -B wick/harness/disk_roots_test.py zig-out/bin/wick` with
+Run `python3 -B src/wick/harness/disk_roots_test.py zig-out/bin/wick` with
 a complete managed runtime, Docker CLI, hypervisor access, registry access
 and 6 GiB free. It seeds a synthetic 2,112 MiB layer over Alpine in a
 temporary home, exercises a 2 GiB guest and checks volume persistence

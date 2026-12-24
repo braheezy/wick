@@ -7,7 +7,7 @@ import statistics
 import sys
 import time
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "guest"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "guest"))
 import repository_bench as repo
 
 LOADER = "/tmp/tools/ld-linux-aarch64.so.1 --library-path /tmp/tools"

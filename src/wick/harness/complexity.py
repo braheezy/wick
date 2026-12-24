@@ -10,6 +10,7 @@ import sys
 
 # Each exception applies to one existing function. Lower or remove it when
 # simplifying that function. Lines are Lizard NLOC, excluding blank lines.
+WICK_DIR = "src/wick"
 LIMIT = (50, 120)
 EXCEPTIONS = {
     "agent.zig:serve": (83, 120),
@@ -27,6 +28,10 @@ EXCEPTIONS = {
     "fixture.zig:main": (66, 120),
     "guest/rootfs.zig:run": (67, 120),
     "guest/service.zig:receive": (81, 120),
+    "host/Export.zig:request": (111, 190),
+    "host/launcher.zig:main": (323, 491),
+    "host/launcher.zig:bootGuest": (118, 220),
+    "host/launcher.zig:run": (157, 265),
     "replay/Bulk.zig:advance": (59, 120),
     "server.zig:exchange": (76, 125),
     "workspace/disk_guest.zig:reconcile": (52, 120),
@@ -42,7 +47,7 @@ def check(output):
         complexity, lines = int(row[1]), int(row[0])
         if complexity <= LIMIT[0] and lines <= LIMIT[1]:
             continue
-        key = row[6].removeprefix("wick/") + ":" + row[7]
+        key = row[6].removeprefix(WICK_DIR + "/") + ":" + row[7]
         allowed = remaining.pop(key, LIMIT)
         if complexity > allowed[0] or lines > allowed[1]:
             failures.append(f"{row[6]}:{row[9]} {row[7]} has CCN {complexity}, "
@@ -71,7 +76,7 @@ def pinned_lizard():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check"]:
-        result = subprocess.run([*pinned_lizard(), "-l", "zig", "--csv", "wick"],
+        result = subprocess.run([*pinned_lizard(), "-l", "zig", "--csv", WICK_DIR],
                                 stdout=subprocess.PIPE, text=True, check=True)
         check(result.stdout)
     else:

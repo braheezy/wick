@@ -10,9 +10,9 @@ existing kernel and resource limits.
 
 ## Native protocol
 
-Wick and the kernel bootstrap tool use [the same client](../wick/buildkit/control.zig)
-over a Unix socket. The [generator](../wick/buildkit/generate.zig) checks the digest
-of the [local protobuf projection](../wick/buildkit/wire.schema) and emits RPC
+Wick and the kernel bootstrap tool use [the same client](../src/wick/buildkit/control.zig)
+over a Unix socket. The [generator](../src/wick/buildkit/generate.zig) checks the digest
+of the [local protobuf projection](../src/wick/buildkit/wire.schema) and emits RPC
 paths, enum values and wire keys into the Zig build cache. When updating the
 protocol, refresh the declarations from the upstream paths in the projection,
 review field and method changes, then update the digest and wire fixtures.
@@ -43,7 +43,7 @@ Named profiles keep builds in cache unless given an output. Use
 The original wick-native profile still loads tagged builds by default.
 A bare context builds into cache. Explicit loading of untagged images
 remains unsupported. Verify with
-`python3 wick/harness/builder_profiles_test.py zig-out/bin/wick`.
+`python3 src/wick/harness/builder_profiles_test.py zig-out/bin/wick`.
 
 ## Local Bake
 
@@ -53,9 +53,9 @@ simple interpolation, groups, inheritance and matrix targets. Full HCL
 expressions and functions remain open. Run the following from the repo root.
 
 ```sh
-python3 wick/harness/bake_plan_test.py zig-out/bin/wick
-python3 wick/harness/builder_profiles_test.py zig-out/bin/wick
-python3 wick/harness/buildx_registry_test.py zig-out/bin/wick
+python3 src/wick/harness/bake_plan_test.py zig-out/bin/wick
+python3 src/wick/harness/builder_profiles_test.py zig-out/bin/wick
+python3 src/wick/harness/buildx_registry_test.py zig-out/bin/wick
 ```
 
 The first test compares offline `--print` plans with Buildx v0.39.1. The
@@ -79,9 +79,9 @@ Selecting the same input directly or through a group enables its own exports.
 
 ## Registry acceptance
 
-Run `python3 wick/harness/buildx_registry_test.py zig-out/bin/wick` with
+Run `python3 src/wick/harness/buildx_registry_test.py zig-out/bin/wick` with
 Go 1.23+ and the managed runtime. Go builds only the test registry, pinned
-in `wick/harness/registry/go.mod`. The test downloads the verified BuildKit
+in `src/wick/harness/registry/go.mod`. The test downloads the verified BuildKit
 release for a disposable home and uses synthetic Basic credentials.
 
 A scratch build runs the registry on guest loopback while other builds push
@@ -108,7 +108,7 @@ The helper lives beside the disk as cache.ext4.qemu-x86_64. The launcher
 checks its size and digest while loading directly into the builder's
 10 MiB initramfs region. The default Wisp region stays at 2 MiB.
 
-Run `python3 wick/harness/amd64_test.py zig-out/bin/wick` to check
+Run `python3 src/wick/harness/amd64_test.py zig-out/bin/wick` to check
 multi-platform nested shell execution, tamper rejection and cache reuse.
 The test pulls Alpine 3.22. Browser and Playwright workloads still need
 their own acceptance tests.
@@ -128,11 +128,11 @@ state="$HOME/.wick/builder"
 zig-out/bin/wick engine provision "$state/cache.ext4"
 ```
 
-The [provisioner](../wick/builder/provision.zig) creates a private directory,
+The [provisioner](../src/wick/builder/provision.zig) creates a private directory,
 checks the ARM64 release SHA-256 and installs buildkitd and buildkit-runc
 on the disk and the AMD64 helper beside it. It seeds the CA bundle from /etc/ssl/cert.pem. Use
 `--archive /absolute/path/to/buildkit-v0.26.2.linux-arm64.tar.gz` for
-offline provisioning. Wick's [Zig formatter](../wick/runtime/ext4.zig)
+offline provisioning. Wick's [Zig formatter](../src/wick/runtime/ext4.zig)
 writes the binaries, directories and configuration into the image. The sparse
 ext4 disk defaults to 16 GiB. Choose `--gib 1` through `--gib 128` at
 creation. Existing disks are never overwritten. An upgrade requires a new
@@ -208,14 +208,14 @@ copy it into a layer. Avoid shell tracing, ARG and ENV for secret values.
 Use trusted builders and Dockerfiles. Changing a secret alone does not
 invalidate a cached step. Use `--no-cache` to force fresh authentication.
 
-Run the [secret probe](../wick/harness/build_secrets_test.py) with a disposable
+Run the [secret probe](../src/wick/harness/build_secrets_test.py) with a disposable
 two-slot pool, registry access and a named builder. It creates synthetic
 credentials and leaves tagged test images and BuildKit cache. It tests
 stock Docker, Wick, Compose, missing grants, service isolation, command
 output and the contents of exported layers.
 
 ```sh
-python3 -B wick/harness/build_secrets_test.py "${DOCKER_HOST#unix://}" wick-native
+python3 -B src/wick/harness/build_secrets_test.py "${DOCKER_HOST#unix://}" wick-native
 ```
 
 ## Boundaries
@@ -243,7 +243,7 @@ optionally prunes all unused BuildKit cache on that disk. Omit both flags
 for scratch-only offline builds with no prune.
 
 ```sh
-python3 -B wick/harness/builder_test.py "${DOCKER_HOST#unix://}" "$state/test.ext4" --registry --prune
+python3 -B src/wick/harness/builder_test.py "${DOCKER_HOST#unix://}" "$state/test.ext4" --registry --prune
 ```
 
 On Apple Silicon with Docker CLI 29.10.2 and Buildx 0.39.1, stock build,

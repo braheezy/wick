@@ -21,7 +21,7 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 
 ## Docker Hub image compatibility
 
-The [image check](../wick/harness/image_compat.py) uses Docker CLI 29.10.2, two
+The [image check](../src/wick/harness/image_compat.py) uses Docker CLI 29.10.2, two
 streaming slots, two vCPUs, 8 GiB and a new store. The offline first
 command checks nonblocking getrandom, PID 1, readable /proc/self/smaps
 and absence of /proc/sys. Then pull each public tag and run its supplied
@@ -86,7 +86,7 @@ unpacked host stage and sparse guest disk all consume host disk space.
 Allow room for all three. Capacity is shared across images, writable
 roots and filesystem metadata. There is no per-container disk quota.
 
-The [formatter](../wick/runtime/disk.zig) unlinks a new private file
+The [formatter](../src/wick/runtime/disk.zig) unlinks a new private file
 before formatting it. Its descriptor outlives both block workers and
 closes after VM stop. A crash releases the file. The guest distinguishes
 the new device from the persistent named-volume disk using the Wick root
@@ -94,7 +94,7 @@ disk v1 header in ext4's reserved boot area (ASCII `WICKROOT1` followed by
 capacity in GiB as u8). Duplicate or missing identifiers on a two-device
 boot fail before mounting either disk. The named-volume disk stays separate.
 
-The managed [archive budget](../wick/container/launch.zig) tracks disk
+The managed [archive budget](../src/wick/container/launch.zig) tracks disk
 capacity. Launch files begin with `WICKIMG2` and a settings record.
 Each settings or tar record starts with a little-endian u64 payload length
 in bytes, excluding the prefix. Prepared archives use the same tar records.
@@ -365,7 +365,7 @@ interactive exec remain outside this path.
 Wick control v1 advertises UIO with `1 HELLO IO`. New guests add ` S` for
 [runtime secrets](COMPOSE.md#runtime-secrets). Only PIPE pools advertise
 `runtime_secrets` in the Wick Compose snapshot. The engine accepts the
-[base64 packet](../wick/container/runtime_secrets.zig) in ContainerCreate.WickSecrets.
+[base64 packet](../src/wick/container/runtime_secrets.zig) in ContainerCreate.WickSecrets.
 A secret start appends S after the mode digit (0 for detached without streams).
 The VM owner publishes a slot byte, little-endian u16 length and packet in
 the last 16 KiB of UIO. The supervisor copies the packet to the service launch mapping,
@@ -436,7 +436,7 @@ For running pooled services, `docker stats --no-stream NAME...` uses
 Engine API v1.52 ContainerStats with `stream=false`. One request per slot
 can wait for samples. A second concurrent request or an exit during
 sampling returns 409. PID 1 takes two fresh CPU readings one guest
-CPU quota period apart (currently 100 ms, see [Limits.zig](../wick/container/Limits.zig)).
+CPU quota period apart (currently 100 ms, see [Limits.zig](../src/wick/container/Limits.zig)).
 The existing poll loop schedules only pending pairs and services the slots
 concurrently. The shorter interval gives less smoothing on bursty work.
 The API also accepts `one-shot=true` with `stream=false` for a single
@@ -450,7 +450,7 @@ and zeroes the unused memory and PID fields. The final or single reply
 reads all three counters. Each reply uses the normal slot ACK. Exit
 retires any outstanding request before reuse.
 
-[Stats.zig](../wick/engine/Stats.zig) reports CPU time, memory usage and task
+[Stats.zig](../src/wick/engine/Stats.zig) reports CPU time, memory usage and task
 counts from `cpu.stat`, `memory.current` and `pids.current`. Aggregate CPU
 capacity uses host elapsed time times configured guest vCPUs. Unlimited
 memory uses configured guest RAM. Streaming, network and block I/O
@@ -505,7 +505,7 @@ service or a different active exec. The guest command establishes its own
 session and controlling terminal inside the PID namespace. The master
 carries combined output, returned as an unframed Docker raw stream.
 
-Run `python3 wick/harness/exec_stream_test.py zig-out/bin/wick` for shared
+Run `python3 src/wick/harness/exec_stream_test.py zig-out/bin/wick` for shared
 stream, backpressure and log tests. The console-only probe still has a
 4096-byte combined output limit and reports 125 on overflow. Missing programs return 127. Closing
 Docker leaves the command running without replay. Stop can interrupt the
@@ -573,7 +573,7 @@ Each image gets a read-only, nosuid, nodev, noexec proc mount with
 to read /proc/self/smaps. Isolated network namespaces bring up loopback
 without an external interface.
 
-The [guest launcher](../wick/guest/isolation.zig) applies the same restrictions
+The [guest launcher](../src/wick/guest/isolation.zig) applies the same restrictions
 before each image command and each exec. It clears the capability bounding
 and ambient sets, drops supplementary groups, switches to the [resolved IDs](COMPOSE.md#service-users), clears effective, permitted and inheritable capabilities, and sets
 `no_new_privs`. It installs the filter before executing the image program.
@@ -591,7 +591,7 @@ before installing the filter. See the [Linux 6.12 seccomp documentation](https:/
 and [Linux capability sets](https://man7.org/linux/man-pages/man7/capabilities.7.html).
 
 Docker inspection reports the configured user, capability drop and no-new-privileges
-setting. The [create policy](../wick/container/policy.zig) accepts explicit
+setting. The [create policy](../src/wick/container/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
 It rejects privileged mode, added capabilities, host IPC/UTS sharing,
 custom seccomp profiles, devices and additional groups. Exec rejects
@@ -678,7 +678,7 @@ The Docker API also accepts an explicit DNS hostname up to 64 bytes.
 The private UTS name, /etc/hostname, /etc/hosts and inspect agree across
 restarts. An explicit HOSTNAME environment value overrides the default
 in the process environment. The service alias still controls bridge DNS.
-Run `python3 -B wick/harness/ephemeral_test.py zig-out/bin/wick` to check
+Run `python3 -B src/wick/harness/ephemeral_test.py zig-out/bin/wick` to check
 two simultaneous port 80 listeners and a retained-root restart.
 
 ## Configurable service pool
@@ -693,12 +693,12 @@ removal. Preparation reserves its slot until the worker joins. The HTTP worker
 allows one partial request per configured slot with a minimum of eight
 readers. The preparation queue still admits eight outstanding requests.
 
-[Pool.zig](../wick/engine/Pool.zig) allocates extra records once at startup and
+[Pool.zig](../src/wick/engine/Pool.zig) allocates extra records once at startup and
 keeps their addresses stable. The first record owns the shared listener and
 volume inventory. The session joins workers before releasing extra records
 and finally closing the listener. The vCPU owner only reads the fixed
 capacity and atomic control mailboxes while the lifecycle worker is active.
-[slots.zig](../wick/transport/slots.zig) defines the bounds, console ID mapping
+[slots.zig](../src/wick/transport/slots.zig) defines the bounds, console ID mapping
 and compile-time paths. The kqueue worker tracks ready readers and touched
 slots in bitsets. Only touched slots publish commands after a request.
 Shutdown visits the whole pool. Creation, name and short-ID lookup, DNS,

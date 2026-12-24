@@ -1,4 +1,4 @@
-// Linux 6.12.121 fs/fuse/file.c. Private test ABI with src/hvf/Generation.zig.
+// Linux 6.12.121 fs/fuse/file.c. Private test ABI with src/wick/host/Generation.zig.
 // Only the paired Wisp guest may interpret these private flags on a buffered OPEN.
 #include <linux/io.h>
 

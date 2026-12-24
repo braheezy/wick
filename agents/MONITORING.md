@@ -32,8 +32,8 @@ snapshot files or extra executable in the image are required.
   per-service usage through the socket. Host cgroup namespace
   sharing and privileged containers remain unsupported.
 - Read-only mounts alone cannot restrict Unix socket requests. The
-  [guest listener](../wick/monitor/observer.zig) serves a separate
-  [read-only API](../wick/monitor/api.zig) with no forwarding to the
+  [guest listener](../src/wick/monitor/observer.zig) serves a separate
+  [read-only API](../src/wick/monitor/api.zig) with no forwarding to the
   Mac. It handles ping, info, version, lists, inspect and one-shot stats.
   It denies writes, logs, process lists, event streams and unknown routes.
 - Containers become visible after launch and leave on retirement. Only
@@ -58,10 +58,10 @@ zig build wick-monitor-test -Dwick=true -Dwick-parity=true -Dtree=true \
   zig-out/kernel-stream/Image "$work/cache"
 ```
 
-The [fixture](../wick/monitor/fixture.py) pins the ARM64 manifest digest and
+The [fixture](../src/wick/monitor/fixture.py) pins the ARM64 manifest digest and
 verifies the layer digest for `datadog/agent:7.67.0`. Its 286,026,090-byte compressed layer
 exceeds Wick's 128 MiB limit. The fixture repacks the original binary,
-libraries and selected utilities. The [hardware check](../wick/monitor/test.py)
+libraries and selected utilities. The [hardware check](../src/wick/monitor/test.py)
 executes the Agent's container and docker checks with a dummy key and
 networking disabled. It tests read-only guest mounts, project scope, tags,
 PID count changes and removal. Discovery is asynchronous, so a check

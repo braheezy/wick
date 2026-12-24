@@ -362,7 +362,7 @@ Wisp reads an explicit 16 MiB empty ext4 seed directly into a new, unlinked disk
 ```sh
 seed_dir=$(mktemp -d) || exit 1
 SEED="$seed_dir/empty.ext4"
-zig run wick/runtime/disk.zig -- "$SEED" 16
+zig run src/wick/runtime/disk.zig -- "$SEED" 16
 zig build cache-bench -Doptimize=ReleaseSafe -Dwick-replay=true \
   -Dwick-cache="$SEED" -Dtree=true -Dtree-watch=true -Dtree-attrs=true \
   -Dtree-plus=true -Dtree-entries=true -Dfs-module="$MODULE" -- "$IMAGE"
@@ -560,7 +560,7 @@ First-boot warm startup rose 30 µs and bulk throughput fell 1.7%. Restart start
 
 Replace single-digit fixture correlation with a versioned bounded protocol for concurrent jobs. Keep the serial replay as a baseline. Supervise two isolated guest processes, stream output before exit, cancel one job while the other finishes and reclaim its mounts and descriptors. Bound buffering for slow readers and reject excess creates predictably. Verify shutdown with both slots occupied, interrupted starts, repeated slot reuse, cache isolation and recovery after device reset. Compare client-visible startup, throughput, idle CPU and resident RAM against 5v on the same single-vCPU board before adding CPUs.
 
-**Implemented for the in-process replay.** The serial v1 path remains the default. Pass `overlap` to the cache replay to switch from the initial HELLO to Wick v2. The guest and host share the codec in `wick/transport/protocol.zig`. Each command grants one event, with a 32-byte line limit, eight hex digits for a monotonically increasing job ID and zero reserved for session messages. The guest limits a session to 256 commands. A full table returns busy without replacing either child. An ID remains retired after exit or rejection.
+**Implemented for the in-process replay.** The serial v1 path remains the default. Pass `overlap` to the cache replay to switch from the initial HELLO to Wick v2. The guest and host share the codec in `src/wick/transport/protocol.zig`. Each command grants one event, with a 32-byte line limit, eight hex digits for a monotonically increasing job ID and zero reserved for session messages. The guest limits a session to 256 commands. A full table returns busy without replacing either child. An ID remains retired after exit or rejection.
 
 PID 1 owns two namespace-isolated children and four close-on-exec pipe readers. Each stream retains up to 192 bytes while assembling the fixture lines. The guest polls both jobs, forwards bounded output before waiting for exit and reaps the exact PID before reusing a slot. Each job has its own read-only source mount. Only the build sees the writable cache. The guest rejects a second writer to protect the staging file. The host worker owns two sets of Docker create, attach, wait and start socket pairs. Accepted sockets use `O_NONBLOCK` so a stalled attach reader loses only that stream. The VM owner still handles all console descriptors and interrupts.
 

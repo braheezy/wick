@@ -14,7 +14,7 @@ pub fn build(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.Opti
     const tool = b.addExecutable(.{
         .name = "prepare-slirp",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("wick/network/slirp/prepare.zig"),
+            .root_source_file = b.path("src/wick/network/slirp/prepare.zig"),
             .target = b.graph.host,
         }),
     });
@@ -24,12 +24,12 @@ pub fn build(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.Opti
     const output = prepare.addOutputDirectoryArg2("slirp", .{});
 
     const module = b.createModule(.{
-        .root_source_file = b.path("wick/network/slirp/compat.zig"),
+        .root_source_file = b.path("src/wick/network/slirp/compat.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    module.addIncludePath(b.path("wick/network/slirp"));
+    module.addIncludePath(b.path("src/wick/network/slirp"));
     module.addIncludePath(output);
     const flags = &.{ "-std=gnu99", "-DBUILDING_LIBSLIRP", "-fno-strict-aliasing" };
     module.addCSourceFiles(.{

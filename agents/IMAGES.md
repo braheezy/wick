@@ -14,7 +14,7 @@ disposable pool and its printed socket path. The probe pulls Alpine, uses
 the tag `wick-probe/local:dev` and retains cached blobs.
 
 ```sh
-python3 -B wick/harness/images_test.py "${DOCKER_HOST#unix://}"
+python3 -B src/wick/harness/images_test.py "${DOCKER_HOST#unix://}"
 docker pull nginx:alpine
 docker run --rm --pull never --entrypoint /usr/sbin/nginx nginx:alpine -v
 docker pull networkstatic/iperf3
@@ -101,7 +101,7 @@ docker system df -v
 docker system df --format json
 ```
 
-[Engine v1.52 disk usage](../wick/images/disk_usage.zig) groups named and
+[Engine v1.52 disk usage](../src/wick/images/disk_usage.zig) groups named and
 container-pinned images by config ID. Size is the union of their stored
 config and layer descriptors. Shared size counts bytes also referenced by
 another image ID. Reclaimable size includes each blob once if no occupied
@@ -140,7 +140,7 @@ running and stopped containers' bases, even when a tag has moved. Aliases
 with the same config ID and shared blobs stay protected. Neither mode
 touches volumes, binds, guest writable layers or the build cache.
 
-The [collector](../wick/images/Prune.zig) implements Engine API v1.52
+The [collector](../src/wick/images/Prune.zig) implements Engine API v1.52
 `POST /images/prune` with the CLI's dangling and until filters. Unsupported
 filters such as label return 400 before deletion. It validates the
 reference graph, then unlinks eligible names, idle prepared archives and
@@ -175,11 +175,11 @@ invalidates removed bases before responding. Serial serve runs inline.
 ### Verification
 
 Use an empty disposable two-slot pool and a single-tag Linux ARM64 Alpine
-Docker save tar from another store. The [probe](../wick/harness/prune_test.py)
+Docker save tar from another store. The [probe](../src/wick/harness/prune_test.py)
 intentionally removes images from the target pool.
 
 ```sh
-python3 -B wick/harness/prune_test.py "${DOCKER_HOST#unix://}" "$work/store" "$work/stage" "$archive"
+python3 -B src/wick/harness/prune_test.py "${DOCKER_HOST#unix://}" "$work/store" "$work/stage" "$archive"
 ```
 
 On Linux 6.12.121-wisp with one vCPU and 256 MiB, the probe verified
@@ -205,10 +205,10 @@ Use the three cached images from live acceptance and an idle, disposable
 two-slot pool. Add `--df-only` to skip container creation.
 
 ```sh
-python3 -B wick/harness/image_speed.py "${DOCKER_HOST#unix://}"
+python3 -B src/wick/harness/image_speed.py "${DOCKER_HOST#unix://}"
 ```
 
-The [probe](../wick/harness/image_speed.py) times full HTTP reads on new Unix
+The [probe](../src/wick/harness/image_speed.py) times full HTTP reads on new Unix
 connections and separate Docker CLI processes. On Apple Silicon with
 ReleaseSafe, one vCPU, 256 MiB and Docker CLI 29.10.2, a synthetic store
 of 512 distinct Alpine configs sharing one 4,209,212-byte layer reported
@@ -248,7 +248,7 @@ the builds. The pinned image below is moby/buildkit v0.26.2.
 image=moby/buildkit@sha256:de10faf919fc71ba4eb1dd7bd6449566d012b0c9436b1c61bfee21d621b009aa
 docker buildx create --name wick-export --driver docker-container \
   --driver-opt "image=$image" --bootstrap "$BUILDER_CONTEXT"
-python3 -B wick/harness/buildkit_test.py "${DOCKER_HOST#unix://}" wick-export
+python3 -B src/wick/harness/buildkit_test.py "${DOCKER_HOST#unix://}" wick-export
 ```
 
 For a local ARM64 Dockerfile or Bake project with explicit tags and
@@ -260,7 +260,7 @@ docker buildx bake --builder wick-export --load
 docker run --rm --pull never demo:dev
 ```
 
-The [live probe](../wick/harness/buildkit_test.py) compiles the repository's command
+The [live probe](../src/wick/harness/buildkit_test.py) compiles the repository's command
 fixture and builds a local FROM scratch image with COPY and ENTRYPOINT.
 It changes one file, then twice loads two Bake targets that share a 4 MiB
 layer. It verifies the resulting file content, multiple tags, shared

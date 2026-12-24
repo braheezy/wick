@@ -481,49 +481,37 @@ A C-compatible ABI may be introduced later if external consumers justify it.
 
 ## 10. Repository structure
 
+Wick and Wisp share one Zig package. [build.zig.zon](../build.zig.zon)
+names the package `wick`, pins dependencies and lists packaged paths.
+[build.zig](../build.zig) exports [Wisp](../src/wisp/root.zig) as the
+`wisp` module. The Wick engine, builder and [embedding example](EMBED.md)
+import it with `@import("wisp")`. Wisp has no dependency on Wick.
+
 ```text
-wisp/
+wick/
 ├── build.zig
 ├── build.zig.zon
 ├── src/
-│   ├── wisp.zig
-│   ├── vm.zig
-│   ├── hvf/
-│   ├── aarch64/
-│   ├── boot/
-│   ├── memory/
-│   ├── interrupt/
-│   ├── dtb/
-│   ├── bus/
-│   ├── virtio/
-│   │   ├── transport/
-│   │   ├── queue/
-│   │   └── devices/
-│   ├── backend/
-│   │   ├── storage/
-│   │   ├── network/
-│   │   └── filesystem/
-│   ├── ipc/
-│   └── generated/
-├── specs/
-├── tools/
-│   └── codegen/
-├── guest/
-│   ├── kernel/
-│   ├── init/
-│   └── drivers/
-├── tests/
-│   ├── unit/
-│   ├── integration/
-│   ├── conformance/
-│   └── fuzz/
-├── benchmarks/
-├── examples/
-├── docs/
-└── ARCHITECTURE.md
+│   ├── wick/
+│   │   ├── client.zig          CLI
+│   │   ├── server.zig          Docker API
+│   │   ├── builder.zig         Builder VM
+│   │   ├── host/               VM launcher and host integrations
+│   │   ├── guest/              Container runtime
+│   │   └── harness/            Compatibility tests and benchmarks
+│   └── wisp/
+│       ├── root.zig            Public module
+│       ├── diagnostic.zig      wisp-diagnostic CLI
+│       ├── hvf/                Apple Hypervisor.framework backend
+│       └── virtio/             Devices and transport
+├── guest/                      Shared Linux kernel build and guest probes
+├── examples/                   Wisp embedding example
+├── tests/fixtures/             Guest test inputs
+└── agents/                     Design notes and development guides
 ```
 
-The project should also provide a small diagnostic CLI for booting test guests and exercising library functionality. This is not intended to compete with Wick's container CLI.
+See [Wick layout and checks](QUALITY.md) for the subsystem list and rules
+for adding a module root.
 
 ## 11. Performance strategy
 
@@ -684,7 +672,7 @@ placement rules. It gives no snapshot guarantee across racing host writes.
 ### Shared read validation
 
 The [read-only experiment](BENCHMARKS.md#shared-read-validation) pairs
-[Generation.zig](../src/hvf/Generation.zig) with the [experimental guest](../guest/kernel/generation.h).
+[Generation.zig](../src/wick/host/Generation.zig) with the [experimental guest](../guest/kernel/generation.h).
 The paired serial host selects [balanced validation](#balanced-live-binds) for read-only handles on live projects.
 
 - The smoke process maps a zero-padded 16 KiB page read-only at IPA
@@ -825,7 +813,7 @@ enforce participation by arbitrary editors. Use direct reads for strict visibili
 
 The optional smoke argument `project-snapshot=/absolute/path` keeps
 the configured bind source for Wick's path checks. Only the private
-[cloned tree](../src/hvf/Snapshot.zig) is exposed through virtiofs.
+[cloned tree](../src/wick/host/Snapshot.zig) is exposed through virtiofs.
 The host reopens each relative path under the pinned source with
 O_RESOLVE_BENEATH and O_NOFOLLOW_ANY. It clones regular files with
 fclonefileat into a newly created mode 0700 directory in the trusted
