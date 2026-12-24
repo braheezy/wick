@@ -19,6 +19,7 @@ pub const Options = struct {
     dry: bool,
     policy: plan.Recreate = .{},
     wait_ready: bool = false,
+    foreground: bool = false,
     timeout_s: ?u8 = null,
     selection: *const @import("profiles.zig").Selection,
     scales: @import("replicas.zig").Overrides,
@@ -98,12 +99,7 @@ pub fn run(
     if (options.timeout_s) |seconds| {
         for (steps) |*step| step.grace_s = seconds;
     }
-    for (steps) |step| {
-        if (temporary != null) break;
-        try out.print("{s} {s}", .{ @tagName(step.action), step.service });
-        if (step.number != 1) try out.print("[{d}]", .{step.number});
-        try out.writeByte('\n');
-    }
+    if (temporary == null) try describe(arena, steps, out, options.foreground);
     if (!options.dry) {
         const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
         // Resolve every selected create before pulling, stopping or removing
@@ -122,6 +118,7 @@ pub fn run(
             try checkSources(arena, snapshot, steps);
             try checkPorts(snapshot, steps);
         }
+        var entries: [wire.slots]Entry = undefined;
         if (temporary) |key| {
             // The target is the sole root of this dependency closure. Keep its
             // create/start pair out of detached parallel batches.
@@ -130,10 +127,79 @@ pub fn run(
             const target = steps[last];
             if (target.action != .create or !std.mem.eql(u8, key, target.service) or
                 steps[last + 1].action != .start) return error.InvalidRunPlan;
-            try apply(steps[0..last], &engine, limit, false);
+            _ = try apply(steps[0..last], &engine, limit, false, &entries);
             options.code.* = try @import("stream.zig").run(arena, engine.path, &engine.response, target.request.?);
-        } else try apply(steps, &engine, limit, options.wait_ready);
+        } else if (options.foreground) {
+            try foreground(arena, steps, &engine, limit, &entries);
+        } else {
+            _ = try apply(steps, &engine, limit, options.wait_ready, &entries);
+        }
     }
+}
+
+fn describe(arena: std.mem.Allocator, steps: []const plan.Step, out: *std.Io.Writer, live: bool) !void {
+    var report = std.Io.Writer.Allocating.init(arena);
+    const writer = if (live) &report.writer else out;
+    for (steps) |step| {
+        try writer.print("{s} {s}", .{ @tagName(step.action), step.service });
+        if (step.number != 1) try writer.print("[{d}]", .{step.number});
+        try writer.writeByte('\n');
+    }
+    if (live) try client.writeAll(1, report.written());
+}
+
+const Entry = struct {
+    id: [64]u8,
+    service: Str,
+    number: u16,
+    grace_s: u8,
+    origin: enum { kept, resumed, created } = .created,
+    completed: bool = false,
+};
+
+// Retain the exact IDs from apply, including kept replicas. A replacement
+// created by another invocation must never receive this client's stop.
+fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engine, limit: usize, entries: *[wire.slots]Entry) !void {
+    const Signals = @import("Signals.zig");
+    const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const signals = Signals.install(pipe[1]);
+    defer signals.restore();
+    // Match engine/Logs.zig receipt timestamps on the same Darwin host.
+    const c = @import("c");
+    const since = c.clock_gettime_nsec_np(c.CLOCK_REALTIME);
+    const active = try apply(steps, engine, limit, false, entries);
+    if (!Signals.stopping.load(.acquire)) {
+        const stream = @import("stream.zig");
+        const sources = try arena.alloc(stream.LogSource, active.len);
+        for (active, sources) |*entry, *source| {
+            source.* = .{ .id = &entry.id, .service = entry.service, .number = entry.number };
+        }
+        stream.follow(arena, engine.path, &engine.response, sources, .{ .follow = true }, .{
+            .since = since,
+            .cancel = pipe[0],
+        }) catch |err| {
+            if (err != error.Cancelled) return err;
+        };
+    }
+    if (!Signals.stopping.load(.acquire)) return;
+    // A closed terminal must not prevent service shutdown.
+    client.writeAll(2, "Stopping services...\n") catch {};
+    var i = active.len;
+    var failed = false;
+    while (i > 0) {
+        i -= 1;
+        const entry = &active[i];
+        if (entry.completed) continue;
+        engine.mutate(.stop, &entry.id, entry.grace_s) catch |err| {
+            if (err == error.RequestRejected and engine.response.status == 304) continue;
+            std.log.err("stop {s}-{d} failed with {t}", .{ entry.service, entry.number, err });
+            failed = true;
+        };
+    }
+    if (failed) return error.StopFailed;
 }
 
 // Detect missing descendants before replacement. The engine repeats
@@ -338,20 +404,19 @@ const Launch = struct {
 
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a created, running or exited container, so still attempt removal after stop.
-fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bool) !void {
-    const Entry = struct { id: [64]u8, service: Str, number: u16, rollback_grace_s: ?u8, created: bool = true, completed: bool = false };
-    var started: [wire.slots]Entry = undefined;
+fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bool, started: *[wire.slots]Entry) ![]Entry {
     var count: usize = 0;
     errdefer {
         while (count != 0) {
             count -= 1;
-            const grace_s = started[count].rollback_grace_s orelse continue;
+            if (started[count].origin == .kept) continue;
+            const grace_s = started[count].grace_s;
             const id = &started[count].id;
             engine.mutate(.stop, id, grace_s) catch |err| {
                 if (err != error.RequestRejected) std.log.warn("rollback stop: {t}", .{err});
             };
             // Roll back a resumed service to stopped without deleting its root.
-            if (!started[count].created) continue;
+            if (started[count].origin == .resumed) continue;
             engine.mutate(.remove, id, 0) catch |err| {
                 std.log.warn("rollback remove {s}: {t}", .{ id, err });
             };
@@ -371,8 +436,8 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
                         .id = step.id.?[0..64].*,
                         .service = step.service,
                         .number = step.number,
-                        .created = false,
-                        .rollback_grace_s = if (step.action == .start) step.grace_s else null,
+                        .origin = if (step.action == .start) .resumed else .kept,
+                        .grace_s = step.grace_s,
                     };
                     count += 1;
                 },
@@ -418,7 +483,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
                     .id = id,
                     .service = job.request.owner.service,
                     .number = job.request.owner.number,
-                    .rollback_grace_s = steps[index + i * 2].grace_s,
+                    .grace_s = steps[index + i * 2].grace_s,
                 };
                 count += 1;
             }
@@ -438,6 +503,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
         errdefer std.debug.print("{s}[{d}] not ready\n", .{ entry.service, entry.number });
         try engine.healthy(&entry.id, true);
     };
+    return started[0..count];
 }
 
 test "startup batches respect dependencies, mount barriers, images and host capacity" {

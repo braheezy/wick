@@ -1,4 +1,4 @@
-"""Docker Compose 5.8.1 foreground up and Docker socket wake in an isolated VM."""
+"""Native and Docker Compose 5.8.1 foreground up and Docker socket wake in an isolated VM."""
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -36,10 +36,13 @@ def restart_streams(compose, project, env):
     (project / "compose.yaml").write_text("""services:
   stable:
     image: alpine
+    expose: [3306, 33060]
+    stop_grace_period: 1s
     restart: always
     command: ["sh", "-ec", "echo live-stable >&2; exec sleep 300"]
   retry:
     image: alpine
+    stop_grace_period: 1s
     restart: always
     command:
       - sh
@@ -138,12 +141,16 @@ volumes:
         for text in ("Downloading", "first", "last", "quick-exit"):
             assert text in result.stdout, text
         assert result.stdout.count("exited with code 0") == 2
+        native = [binary, "compose", "-p", "tiny"]
+        assert set(run(*native, "ps", "-a", "--services").splitlines()) == {"job", "quick"}
+        assert not run(*native, "--dry-run", "down").strip()
         replay(endpoint, "quick")
         replay(endpoint, "job")
         time.sleep(3)
         assert wick("status") == "running\n"
         run(*compose, "down")
         restart_streams(compose, project, env)
+        restart_streams(native, project, env)
         wait_idle()
         with ThreadPoolExecutor(max_workers=4) as workers:
             reports = list(workers.map(lambda _: run(*docker, "ps", "-q"), range(4)))

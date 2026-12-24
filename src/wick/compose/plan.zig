@@ -194,6 +194,9 @@ pub fn validate(arena: Allocator, snapshot: wire.Snapshot) !void {
         for (container.id) |byte| if (!std.ascii.isHex(byte)) return error.InvalidId;
         if (container.owner) |owner| {
             _ = try wire.Identity.init(owner, container.name);
+            if (container.external != null) return error.InvalidSnapshot;
+        } else if (container.external) |external| {
+            _ = try wire.Identity.init(external, container.name);
         }
         if (ids.getOrPutAssumeCapacity(container.id).found_existing) return error.DuplicateId;
     }
@@ -676,6 +679,7 @@ fn endpoint(in: Input, budget: *Budget) !u16 {
         target = @intCast(list.array.items[0].object.get("target").?.integer);
     }
     if (in.service.get("expose")) |list| {
+        if (list.array.items.len != 1) return error.ExpectedSinglePort;
         const raw = list.array.items[0].string;
         const port = try @import("resources.zig").port(std.mem.cutSuffix(u8, raw, "/tcp") orelse raw);
         if (target != 0 and target != port) return error.ConflictingServicePort;
@@ -1100,6 +1104,7 @@ test "VIP admission reserves one target and hashes the endpoint into every repli
     try t.expect(!eq(u8, actions[0].request.?.owner.hash, results[0].request.?.owner.hash));
     const cases = [_]struct { Str, anyerror }{
         .{ api ++ "}}", error.MissingServicePort },
+        .{ api ++ ", expose: [80, 81]}}", error.ExpectedSinglePort },
         .{ api ++ ", network_mode: none, expose: ['80']}}", error.NoServiceVIP },
         .{ api ++ ", expose: ['81'], ports: ['127.0.0.1:8000:80']}}", error.ConflictingServicePort },
         .{ api ++ ", expose: ['80']}, db: {image: alpine, deploy: {endpoint_mode: vip}, expose: ['81']}}", error.VIPInUse },
@@ -1108,6 +1113,28 @@ test "VIP admission reserves one target and hashes the endpoint into every repli
         const project = try model.normalize(arena, case[0], .{ .fallback = "test" });
         try t.expectError(case[1], build(arena, project.object, snapshot, .up));
     }
+}
+
+test "exposed ports are independent of host publishing and VIPs" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const digest: [64]u8 = @splat('d');
+    const snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = &digest }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    const db = "services: {db: {image: alpine, expose: ";
+    const project = try model.normalize(arena, db ++ "[3306, 33060]}}", .{ .fallback = "test" });
+    const actions = try build(arena, project.object, snapshot, .up);
+    try t.expectEqual(0, actions[0].request.?.bindings.len);
+    try t.expectError(error.InvalidPort, model.normalize(arena, db ++ "[3306, 65536]}}", .{ .fallback = "test" }));
+    try t.expectError(error.InvalidPort, model.normalize(arena, db ++ "['90-80']}}", .{ .fallback = "test" }));
 }
 
 test "short ports default to loopback and reserve hosts independently of targets" {

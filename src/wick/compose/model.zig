@@ -226,11 +226,7 @@ fn normalizeService(
             .working_dir => {
                 if (!std.fs.path.isAbsolute(try string(v.*))) return error.InvalidWorkingDirectory;
             },
-            .expose => {
-                if (v.* != .array or v.array.items.len != 1) return error.ExpectedSinglePort;
-                const raw = try string(v.array.items[0]);
-                _ = try @import("resources.zig").port(std.mem.cutSuffix(u8, raw, "/tcp") orelse raw);
-            },
+            .expose => try @import("resources.zig").expose(arena, v),
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},
             .develop => try @import("develop.zig").normalize(arena, directory, v, vars),
@@ -240,6 +236,9 @@ fn normalizeService(
             .labels, .label_file, .profiles, .environment, .env_file, .deploy, .scale => {},
             else => return error.UnsupportedServiceField,
         }
+    }
+    if (service.get("expose")) |list| {
+        if (list.array.items.len == 0) _ = service.orderedRemove("expose");
     }
     if (service.get("pid")) |pid| {
         diagnostic.field = "pid";

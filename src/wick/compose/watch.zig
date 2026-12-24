@@ -208,40 +208,7 @@ fn launch(a: A, project: Map, opts: execute.Options) !void {
     if (!opts.builds.quiet) try client.writeAll(1, output.written());
 }
 
-// Only the CLI owner installs handlers. Signal delivery can interrupt poll
-// or a build. Finish the current transaction before stopping the project.
-const Signals = struct {
-    interrupt: std.posix.Sigaction,
-    terminate: std.posix.Sigaction,
-    var notify: std.atomic.Value(i32) = .init(-1);
-    var stopping: std.atomic.Value(bool) = .init(false);
-
-    fn stop(_: std.posix.SIG) callconv(.c) void {
-        const fd = notify.load(.acquire);
-        if (fd >= 0 and !stopping.swap(true, .acq_rel)) _ = std.c.write(fd, "s", 1);
-    }
-
-    fn install(fd: i32) Signals {
-        const action: std.posix.Sigaction = .{
-            .handler = .{ .handler = stop },
-            .mask = std.posix.sigemptyset(),
-            .flags = std.posix.SA.RESTART,
-        };
-        // SAFETY: sigaction writes both prior dispositions before return.
-        var prior: Signals = undefined;
-        stopping.store(false, .release);
-        notify.store(fd, .release);
-        std.posix.sigaction(.INT, &action, &prior.interrupt);
-        std.posix.sigaction(.TERM, &action, &prior.terminate);
-        return prior;
-    }
-
-    fn restore(prior: Signals) void {
-        std.posix.sigaction(.INT, &prior.interrupt, null);
-        std.posix.sigaction(.TERM, &prior.terminate, null);
-        notify.store(-1, .release);
-    }
-};
+const Signals = @import("Signals.zig");
 
 fn loop(s: *Session, fd: i32) !void {
     var events = [_]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};

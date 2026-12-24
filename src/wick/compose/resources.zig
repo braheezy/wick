@@ -152,6 +152,32 @@ pub fn port(text: Str) !u16 {
     return std.fmt.parseInt(u16, text, 10) catch error.InvalidPort;
 }
 
+// Compose 05-services.md, expose. These are private declarations, not
+// host bindings. Preserve ranges without allocating an entry per port.
+pub fn expose(arena: Allocator, value: *Value) !void {
+    if (value.* != .array) return error.ExpectedPortList;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var count: usize = 0;
+    for (value.array.items) |item| {
+        if (item != .string) return error.ExpectedString;
+        const raw = item.string;
+        var spec = std.mem.splitScalar(u8, raw, '/');
+        var bounds = std.mem.splitScalar(u8, spec.first(), '-');
+        const first = try port(bounds.first());
+        if (bounds.next()) |end| {
+            if (try port(end) < first or bounds.next() != null) return error.InvalidPort;
+        }
+        if (spec.next()) |protocol| {
+            if (!eq(u8, protocol, "tcp") and !eq(u8, protocol, "udp")) return error.UnsupportedProtocol;
+            if (spec.next() != null) return error.UnsupportedProtocol;
+        }
+        if ((try seen.getOrPut(arena, raw)).found_existing) continue;
+        value.array.items[count] = item;
+        count += 1;
+    }
+    value.array.items.len = count;
+}
+
 pub fn ports(arena: Allocator, value: Value) !void {
     if (value != .array or value.array.items.len == 0) return error.ExpectedPortList;
     for (value.array.items) |*item| {

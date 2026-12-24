@@ -50,6 +50,7 @@ const Invocation = struct {
     preserve: bool = false,
     remove_orphans: bool = false,
     wait_ready: bool = false,
+    foreground: bool = false,
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
     output: Output = .json,
@@ -214,7 +215,7 @@ const Invocation = struct {
         if (self.watch.enabled) {
             if (detached or self.wait_ready or self.preserve) return error.Usage;
             if (self.watch.standalone and self.builds.mode == .auto) self.builds.mode = .force;
-        } else if (startup and !detached and !self.wait_ready) return error.Usage;
+        } else self.foreground = op == .up and !detached and !self.wait_ready and !self.dry;
     }
 
     fn next(args: Args, index: *usize) ![:0]const u8 {
@@ -285,6 +286,7 @@ pub fn run(
                 .declared = if (options.remove_orphans) selection.all_services else null,
             },
             .wait_ready = options.wait_ready,
+            .foreground = options.foreground,
             .timeout_s = options.timeout_s,
             .selection = selection,
             .scales = options.scales,
@@ -439,12 +441,22 @@ test "compose rejects incomplete or conflicting flags before project discovery" 
         &.{ "config", "--services", "--images" },
         &.{ "start", "-t", "1" },
         &.{ "stop", "--remove-orphans" },
-        &.{ "up", "api" },
+        &.{ "up", "-d", "-d" },
         &.{ "up", "-d", "--build", "--no-build" },
         &.{ "up", "-d", "--scale" },
         &.{ "stop", "-t", "1", "--timeout=2" },
     }) |args| {
         var cmd: Invocation = .{};
         try t.expectError(error.Usage, cmd.parse(storage.allocator(), args));
+    }
+}
+
+test "plain compose up follows selected services while wait and detach return" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    for ([_]Args{ &.{"up"}, &.{ "up", "api" }, &.{ "up", "-d" }, &.{ "up", "--wait" }, &.{ "up", "--dry-run" }, &.{ "up", "--watch" } }, 0..) |args, i| {
+        var cmd: Invocation = .{};
+        try cmd.parse(storage.allocator(), args);
+        try std.testing.expectEqual(i < 2, cmd.foreground);
     }
 }

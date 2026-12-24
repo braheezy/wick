@@ -569,6 +569,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
             .restarting = d.restarting,
             .resumable = slot.root_saved,
             .owner = d.identity.get(),
+            .external = if (d.labels.external == .service) d.labels.display.get() else null,
             .digest = if (slot.imageBase().digest) |*digest| digest else null,
             .private = d.private,
             .alias = d.alias[0..d.alias_len],
@@ -1646,6 +1647,7 @@ fn policyChange(self: *Server, data: []const u8) !void {
         // before publishing die or it receives output twice.
         const streams = self.detached.attach.mode != .none;
         self.endOutput();
+        self.detached.logs.retry();
         if (streams) self.detached.attach.mode = .logs;
     }
     self.pool.?.events.policy(self);
@@ -1660,13 +1662,13 @@ fn endOutput(self: *Server) void {
     self.detached.attach_stdin = false;
     self.detached.attach_stdout = false;
     self.detached.attach_stderr = false;
-    self.detached.logs.finish();
     close(self.attached);
     self.attached = -1;
 }
 
 pub fn markExited(self: *Server, code: u8) void {
     self.endOutput();
+    self.detached.logs.finish();
     self.detached.completeControl(false);
     self.detached.paused = false;
     self.detached.guest_pid = 0;

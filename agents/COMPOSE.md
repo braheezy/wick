@@ -5,6 +5,15 @@ protocol. Configuration runs locally
 without a Docker plugin, engine socket, VM or image pull. Docker Compose is the
 reference implementation for differential tests.
 
+Run `wick compose up` to follow output from the selected services. Ctrl+C
+or SIGTERM stops those containers in reverse dependency order. Check the
+stopped containers with `wick compose ps -a`. Use `up -d` to detach or
+`up --wait` to return once the services are running or healthy.
+
+Native foreground startup uses the host clock for the ContainerLogs
+`since` filter. The Wick extension `wick_retries=1` keeps the same follower
+through policy restarts. Docker Compose 5.8.1 reconnects on each start.
+
 Use `wick compose up -d --remove-orphans` or `wick compose down --remove-orphans`
 to remove containers owned by the current project whose service has disappeared
 from the merged files. Service targets and inactive profiles never narrow the
@@ -327,8 +336,10 @@ even when another service with the same UID has a writable view.
 The [live stack test](../src/wick/compose/stack.py) also runs Docker Compose
 5.8.1 directly against a disposable Wick pool. Pass `--docker-compose`
 before the kernel and seed disk to `wick-compose-stack`. This path uses
-Docker Engine API v1.52. The plugin supplies its own labels and reconciles
-its own services. These labels never grant native Wick project access.
+Docker Engine API v1.52. The plugin supplies labels and reconciles its
+services. Native `wick compose ps` also lists services whose validated
+Docker Compose labels and canonical names match the project. Labels alone
+never grant native reconciliation, log or exec access.
 
 Verified detached startup, unchanged reconciliation, ps, ls, logs,
 `exec -T --interactive=false`, restart, stop and down. A separate pair
@@ -781,6 +792,12 @@ zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true \
   -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
   zig-out/kernel-stream/Image --compose-replicas zig-out/bin/wick
 ```
+
+## Private ports
+
+An ordinary service may declare multiple private ports with `expose`,
+including TCP and UDP ranges. For example, `expose: [3306, 33060]` leaves
+both database ports private. Use `ports` to publish a port on the host.
 
 ## TCP service VIP
 

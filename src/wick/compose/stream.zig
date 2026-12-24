@@ -82,19 +82,39 @@ fn drain(fds: []std.c.pollfd, decoders: []Decoder) !void {
     }
 }
 
+pub const LogSource = struct { id: Str, service: Str, number: u16 };
+const Live = struct { since: u64, cancel: i32 };
+
 pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []const wire.Container, opts: Options) !void {
-    const fds = try arena.alloc(std.c.pollfd, records.len);
-    const decoders = try arena.alloc(Decoder, records.len);
+    const sources = try arena.alloc(LogSource, records.len);
+    for (records, sources) |record, *source| {
+        const owner = record.owner.?;
+        source.* = .{ .id = record.id, .service = owner.service, .number = owner.number };
+    }
+    try follow(arena, path, response, sources, opts, null);
+}
+
+// Wick pool v1 extends ContainerLogs for native up. Start from this
+// invocation's timestamp so a resumed root never replays an earlier run.
+pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: []const LogSource, opts: Options, live: ?Live) !void {
+    const fds = try arena.alloc(std.c.pollfd, sources.len + @as(usize, @intFromBool(live != null)));
+    const decoders = try arena.alloc(Decoder, sources.len);
     var opened: usize = 0;
     defer for (fds[0..opened]) |entry| {
         if (entry.fd >= 0) _ = c.close(entry.fd);
     };
-    for (records, fds, decoders) |record, *entry, *decoder| {
-        const owner = record.owner.?;
-        const route = try std.fmt.allocPrint(arena, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}", .{ record.id, opts.follow, opts.timestamps, opts.tail });
+    const extra = if (live) |session| blk: {
+        fds[sources.len] = .{ .fd = session.cancel, .events = std.c.POLL.IN };
+        const second = std.time.ns_per_s;
+        break :blk try std.fmt.allocPrint(arena, "&since={d}.{d:0>9}&wick_retries=1", .{
+            session.since / second, session.since % second,
+        });
+    } else "";
+    for (sources, fds[0..sources.len], decoders) |source, *entry, *decoder| {
+        const route = try std.fmt.allocPrint(arena, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}", .{ source.id, opts.follow, opts.timestamps, opts.tail, extra });
         entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
         opened += 1;
-        decoder.* = .{ .prefix = if (opts.prefix) try std.fmt.allocPrint(arena, "{s}-{d} | ", .{ owner.service, owner.number }) else "" };
+        decoder.* = .{ .prefix = if (opts.prefix) try std.fmt.allocPrint(arena, "{s}-{d} | ", .{ source.service, source.number }) else "" };
         try decoder.feed(response.data[0..response.len]);
     }
     try drain(fds, decoders);

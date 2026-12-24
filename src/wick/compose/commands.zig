@@ -165,7 +165,7 @@ pub const Options = struct {
         var matches: std.ArrayList(wire.Container) = .empty;
         if (op == .ps and self.format == .table) try out.writeAll("NAME\tSERVICE\tSTATE\tPORTS\n");
         for (snapshot.containers) |record| {
-            const owner = record.owner orelse continue;
+            const owner = record.owner orelse (if (op == .ps) record.external else null) orelse continue;
             if (!eq(owner.project, name) or !services.contains(owner.service)) continue;
             if (self.index) |index| if (owner.number != index) continue;
             if (op == .exec and owner.number != (self.index orelse 1)) continue;

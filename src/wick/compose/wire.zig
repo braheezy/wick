@@ -110,6 +110,8 @@ pub const Container = struct {
     restarting: bool = false,
     resumable: bool = false,
     owner: ?Owner,
+    // Docker Compose label metadata is for ps only. Never reconcile it.
+    external: ?Owner = null,
     digest: ?Str,
     private: bool,
     alias: Str = "",

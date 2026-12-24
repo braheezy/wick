@@ -197,7 +197,7 @@ fn identity(arena: Allocator, scope: Scope, key: Str, item: Value) !Str {
         return std.fmt.allocPrint(arena, "/run/secrets/{s}", .{source.string});
     }
     if (item != .string) return error.ExpectedString;
-    if (eq(key, "ports") or eq(key, "expose")) {
+    if (eq(key, "ports")) {
         return std.mem.cutSuffix(u8, item.string, "/tcp") orelse item.string;
     }
     return item.string;

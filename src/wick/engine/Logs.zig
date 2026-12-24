@@ -24,6 +24,7 @@ const Options = struct {
     stdout: bool = false,
     stderr: bool = false,
     follow: bool = false,
+    wick_retries: bool = false,
     timestamps: bool = false,
     details: bool = false,
     tail: usize = capacity,
@@ -234,6 +235,14 @@ const Follower = struct {
 pub fn retains(self: *const Logs, fd: i32) bool {
     for (&self.followers) |*f| if (f.fd == fd) return true;
     return false;
+}
+
+// Wick pool v1 native foreground clients subscribe once per container.
+// Docker Compose re-subscribes on each start instead.
+pub fn retry(self: *Logs) void {
+    for (&self.followers) |*f| {
+        if (f.fd >= 0 and !f.view.options.wick_retries) f.close();
+    }
 }
 
 pub fn finish(self: *Logs) void {

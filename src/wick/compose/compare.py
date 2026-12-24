@@ -187,6 +187,11 @@ services:
       - cache:/mirror:ro
 volumes: {deps: {}, cache: {}}
 """,
+    "private-ports": """name: demo
+services:
+  db: {image: mariadb, expose: [3306, 33060, "53/udp", "8000-8002/tcp", 3306]}
+  web: {image: wordpress, expose: []}
+""",
     "multiple-ports": """name: demo
 services:
   web:
@@ -465,6 +470,7 @@ services:
     environment: [A=base, KEEP=$WICK_TEST_SHELL, PROJECT=$COMPOSE_PROJECT_NAME]
     env_file: first.env
     ports: ["18000:8080"]
+    expose: [80, 81]
     volumes: ["./old:/work:ro", "data:/data"]
     depends_on: [db]
     healthcheck:
@@ -482,6 +488,7 @@ services:
     env_file: [last.env]
     volumes: [{type: bind, source: ./new, target: /work, read_only: true}]
     ports: ["18000:8080/tcp", "18001:8081"]
+    expose: ["80/tcp", 81, 82]
     depends_on: {cache: {condition: service_started}}
     healthcheck:
       test: [CMD, echo, ready]

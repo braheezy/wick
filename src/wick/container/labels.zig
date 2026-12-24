@@ -34,7 +34,7 @@ fn validateMap(map: Map, external: bool) !void {
 const External = enum { none, service, replacement };
 pub const replacement_prefix = 13;
 
-fn validateExternal(map: Map, name: Str) !External {
+fn validateExternal(map: Map, name: Str, display: *wire.Identity) !External {
     const prefix = "com.docker.compose.";
     const project = map.get(prefix ++ "project") orelse return error.ReservedLabel;
     const service = map.get(prefix ++ "service") orelse return error.ReservedLabel;
@@ -51,6 +51,7 @@ fn validateExternal(map: Map, name: Str) !External {
     };
     var buffer: [64]u8 = undefined;
     const canonical = try owner.name(&buffer);
+    display.* = try wire.Identity.init(owner, canonical);
     if (std.mem.eql(u8, canonical, name)) return .service;
     // Compose 5.8.1 stages <old short ID>_<canonical name> before removal.
     // Server checks the prefix against the previous generation in this pool.
@@ -167,6 +168,7 @@ pub const Query = struct {
 // for an unlabeled slot. The complete object includes the verified owner.
 pub const Stored = struct {
     external: External = .none,
+    display: wire.Identity = .{},
     json: Str = "",
 
     pub fn init(identity: wire.Identity, input: ?std.json.Value) !Stored {
@@ -180,7 +182,8 @@ pub const Stored = struct {
         const external = identity.get() == null and name.len != 0 and
             value.object.contains("com.docker.compose.config-hash");
         try validateMap(value.object, external);
-        const kind = if (external) try validateExternal(value.object, name) else .none;
+        var display: wire.Identity = .{};
+        const kind = if (external) try validateExternal(value.object, name, &display) else .none;
         var bytes: [bytes_max + 512]u8 = undefined;
         var out = std.Io.Writer.fixed(&bytes);
         var writer = std.json.Stringify{ .writer = &out };
@@ -191,7 +194,7 @@ pub const Stored = struct {
             try writer.write(entry.string);
         }
         try writer.endObject();
-        return .{ .external = kind, .json = try storage.dupe(u8, out.buffered()) };
+        return .{ .external = kind, .display = display, .json = try storage.dupe(u8, out.buffered()) };
     }
 
     // Engine v1.52 VolumeCreate labels describe disk metadata only.
