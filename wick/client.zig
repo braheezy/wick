@@ -10,7 +10,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var fixed = std.heap.FixedBufferAllocator.init(&arg_memory);
     const args = init.args.toSlice(fixed.allocator()) catch std.process.exit(125);
     dispatch(init.environ, args) catch |err| {
-        std.debug.print("wick: {s}\n", .{@errorName(err)});
+        const reason = switch (err) {
+            error.UnverifiedWickHelper => "could not verify the running helper against its log in ~/.wick. Check the PID and log files before restarting.",
+            error.WickContextConflict => "context 'wick' points elsewhere. Run 'wick context inspect wick' to check its endpoint.",
+            else => @errorName(err),
+        };
+        std.debug.print("wick: {s}\n", .{reason});
         std.process.exit(1);
     };
 }

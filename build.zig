@@ -195,6 +195,18 @@ pub fn build(b: *std.Build) void {
     client.root_module.addOptions("release", release);
     client.root_module.addImport("yaml", yaml.module("yaml"));
     const watch_events = b.createModule(.{ .root_source_file = hostBindings(b, .events) });
+    // Zig skips native SDK discovery with an explicit macOS deployment target.
+    // Keep SDK paths off the Linux guest and host build tools.
+    if (target.query.os_tag == .macos) {
+        if (b.graph.environ_map.get("SDKROOT")) |sdk| {
+            const root: std.Build.LazyPath = .{ .cwd_relative = sdk };
+            libslirp.library.root_module.addSystemIncludePath(root.path(b, "usr/include"));
+            for ([_]*std.Build.Module{ wisp, watch_events }) |module| {
+                module.addLibraryPath(root.path(b, "usr/lib"));
+                module.addSystemFrameworkPath(root.path(b, "System/Library/Frameworks"));
+            }
+        }
+    }
     watch_events.linkFramework("CoreServices", .{});
     watch_events.linkFramework("CoreFoundation", .{});
     const feed = b.createModule(.{ .root_source_file = b.path("src/hvf/Feed.zig") });
@@ -1090,7 +1102,7 @@ const HostAbi = union(enum) { hvf, events, wick_nat: std.Build.LazyPath, wick_zl
 fn hostBindings(b: *std.Build, kind: HostAbi) std.Build.LazyPath {
     const translate = b.addSystemCommand(&.{
         "/bin/sh",           "-eu",           "-c",
-        \\sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
+        \\sdk=${SDKROOT:-$(/usr/bin/xcrun --sdk macosx --show-sdk-path)}
         \\export ZIG_LOCAL_CACHE_DIR="$3.translate-cache"
         \\out="$3.tmp.$$"
         \\trap 'rm -f "$out"' EXIT

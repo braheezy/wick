@@ -182,23 +182,23 @@ and owner teardown. Verified [guest-wide PID access](COMPOSE.md#guest-host-pid-n
 with explicit grants, mixed private and host services, automatic and manual
 restart, orphan reaping and direct Docker CLI access.
 
-## Native Dev Containers in Wick
+## Dev Container tooling compatibility
 
-**Planned, unscheduled.** Open an existing repository on macOS and run its
-development environment directly from `devcontainer.json`. Wick owns the
-[Dev Container specification](https://containers.dev/implementors/spec/),
-workspace policy and lifecycle. Wisp supplies reusable VM and device primitives.
+**Planned, unscheduled.** Run the Dev Containers CLI and VS Code Dev Containers
+extension against Wick on macOS. Those tools own `devcontainer.json`, Features,
+workspace trust and lifecycle hooks. Keep a native `wick dev` command family
+and Dev Container orchestration out of scope.
 
-Cover image, Dockerfile and Compose projects, Features, lifecycle commands,
-users, environment, mounts and forwarded ports. Compare first open, reopen,
-rebuild, command execution and shutdown against the reference Dev Container
-CLI. Require explicit workspace trust before running repository code on the host.
+Start with a disposable image-based project, then exercise Dockerfile and
+Compose projects. Test the Docker CLI against Wick's engine socket and the
+Wick CLI as the configured Docker executable separately. Record which commands
+or API calls fail and fix those gaps in Wick's Docker, BuildKit or Compose support.
 
-Explore Wick-specific optimizations using warm VM reuse, cached Feature layers
-and guest-native dependency directories alongside live source mounts. Measure
-time to the first successful test, reopen latency and edit-to-test latency on
-equivalent Apple Silicon configurations. Verify that changed inputs invalidate
-cached work, lifecycle commands run as expected and host edits remain visible.
+Verify first open, reopen, rebuild, command execution and shutdown. Check
+workspace edits in both directions, file ownership, the effective user,
+environment, forwarded ports and a successful test run. Include a Feature
+and a lifecycle hook in the fixtures. Require explicit workspace trust
+before running repository commands on the host.
 
 ## Storage milestones
 

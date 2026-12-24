@@ -673,7 +673,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             pool.preparing() != null)
             return respond(fd, "409 Conflict", "{\"message\":\"preparation in progress\"}");
         // Pulling updates the shared store independently of slot occupancy.
-        if (pull) return self.pullImage(fd, request);
+        if (pull) return self.pullImage(fd, request, &self.registry);
         if (create) {
             const candidate = try Detached.init(request.path, "");
             const record = pool.available(candidate.name[0..candidate.name_len]) catch |err| {
@@ -717,7 +717,7 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
     try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
-pub fn pullImage(self: *Server, fd: i32, request: Request) !void {
+pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("pull.zig").Registry) !void {
     const store = self.image_store orelse
         return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
     var decoded: [512]u8 = undefined;
@@ -732,7 +732,7 @@ pub fn pullImage(self: *Server, fd: i32, request: Request) !void {
     // for the same repository. Only anonymous pulls share the warm cache.
     var private = @import("pull.zig").Registry{ .basic = basic };
     defer if (basic.len != 0) private.deinit();
-    const registry = if (basic.len == 0) &self.registry else &private;
+    const registry = if (basic.len == 0) anonymous else &private;
     const digest = registry.download(store, ref) catch |err| {
         if (err == error.Unauthorized) return respond(fd, "401 Unauthorized", "{\"message\":\"Registry authentication failed. Run wick login for this registry.\"}");
         std.log.warn("Wick pull failed: {s}", .{@errorName(err)});
@@ -782,7 +782,7 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
     if ((self.serving() or self.detached.enabled) and self.state != .empty and post and
         (std.mem.eql(u8, path, "/containers/create") or std.mem.eql(u8, path, "/images/create")))
         return respond(fd, "409 Conflict", "{\"message\":\"remove the current container first\"}");
-    if (post and std.mem.eql(u8, path, "/images/create")) return self.pullImage(fd, request);
+    if (post and std.mem.eql(u8, path, "/images/create")) return self.pullImage(fd, request, &self.registry);
     if (post and std.mem.eql(u8, path, "/containers/create") and self.state == .empty) {
         return @import("engine/Create.zig").handle(self, fd, request);
     }

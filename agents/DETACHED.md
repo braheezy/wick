@@ -103,8 +103,13 @@ checks, volume inventory and start commands. Shutdown joins writers and
 releases their waiting clients without creating new containers.
 Mount-bearing creates and workspace scans require exclusive admission.
 Pulls and volume mutations may receive 409 during preparation. Existing
-services can exec, stop and report exits. Registry pulls and serial
-`serve` preparation still run synchronously.
+services can exec, stop and report exits.
+
+The pooled engine runs up to eight concurrent registry pulls. Each worker
+has a separate anonymous registry cache. Authenticated state stays request-local.
+Pending pulls and uploads share a bounded FIFO with two reader slots reserved
+for lifecycle requests. Archive transfers and pruning retain exclusive access.
+Serial `serve` preparation still runs synchronously.
 
 PID 1 owns a bounded tmpfs lower per cache entry. Launchers take an exclusive
 flock on the entry's directory through marker inspection and publication.

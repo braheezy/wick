@@ -23,11 +23,12 @@ occupied: Readers = .empty,
 preparations: [@import("../compose/wire.zig").parallel_max]Preparation = @splat(.{}),
 follow: Follow = .{},
 transfer: Transfer = .{},
+pulls: [@import("../compose/wire.zig").parallel_max]Transfer = @splat(.{}),
 archive: @import("../copy/Socket.zig") = .{},
 archive_watch: Watch = .{},
 archive_byte: [1]u8 = undefined,
 owner: ?*Server = null,
-upload_ticket: u64 = 0,
+transfer_ticket: u64 = 0,
 timer: xev.Completion = .{},
 timer_armed: bool = false,
 log_timer: xev.Completion = .{},
@@ -251,8 +252,8 @@ const Preparation = struct {
 // Other transfers only publish immutable blobs and atomically replace refs.
 // A create already in preparation checks the digest again before staging.
 const Transfer = struct {
+    registry: @import("../pull.zig").Registry = .{},
     pruning: bool = false,
-    uploading: bool = false,
     prune: Prune = .{},
     watch: Watch = .{},
     signal: [2]i32 = .{ -1, -1 },
@@ -268,7 +269,7 @@ const Transfer = struct {
         if (self.pruning) return self.prune.run(server.image_store.?, req);
         const path = std.mem.sliceTo(req.path, '?');
         const result = if (std.mem.eql(u8, path, "/images/create"))
-            server.pullImage(self.fd, req)
+            server.pullImage(self.fd, req, &self.registry)
         else
             @import("../images/archive.zig").handle(server.image_store.?, self.fd, req, &server.import_cache);
         result catch |err| {
@@ -304,7 +305,6 @@ const Transfer = struct {
         };
         @import("../container/runtime_secrets.zig").wipe(self.buffer[0..self.count]);
         self.pruning = false;
-        self.uploading = false;
         Server.close(self.fd);
         Server.close(self.signal[0]);
         self.worker = null;
@@ -318,6 +318,7 @@ const Client = struct {
     count: usize = 0,
     deadline_ms: i64 = 0,
     queued: ?u64 = null,
+    queued_pull: bool = false,
     buffer: [32768]u8 = undefined,
 
     fn read(self: *Client, loop: *xev.Loop) void {
@@ -353,13 +354,26 @@ const Client = struct {
                 const pull = std.mem.eql(u8, req.method, "POST") and
                     std.mem.eql(u8, path, "/images/create");
                 const save = get and std.mem.eql(u8, path, "/images/get");
-                if (req.upload and host.transfer.uploading and host.enqueue(self, fd)) return;
-                if ((!get or save or prune) and host.transfer.worker != null) {
+                if (pull or req.upload) {
+                    const slot = host.availableTransfer(pull);
+                    if (slot == null or host.firstQueued() != null) {
+                        self.queued_pull = pull;
+                        if (host.enqueue(self, fd)) return;
+                        return Server.respond(fd, "503 Service Unavailable", "{\"message\":\"image transfer queue full\"}");
+                    }
+                    slot.?.start(loop, server, fd, self.buffer[0..self.count]) catch
+                        return Server.respond(fd, "503 Service Unavailable", "{}");
+                    server.catalog.clear();
+                    server.catalog.suspended = true;
+                    transferred = true;
+                    return;
+                }
+                if ((!get or save or prune) and host.busy()) {
                     const body = "{\"message\":\"image transfer busy\"}";
                     Server.respond(fd, "409 Conflict", body) catch {};
                     return;
                 }
-                if (pull or save or req.upload or prune) {
+                if (save or prune) {
                     if (prune) {
                         host.transfer.prune.capture(server) catch {
                             const msg = "{\"message\":\"image preparation busy\"}";
@@ -373,7 +387,6 @@ const Client = struct {
                         Server.respond(fd, "503 Service Unavailable", "{}") catch {};
                         return;
                     };
-                    host.transfer.uploading = req.upload;
                     server.catalog.clear();
                     server.catalog.suspended = true;
                     transferred = true;
@@ -388,7 +401,22 @@ const Client = struct {
     }
 };
 
-// Bake may deliver several Docker exporters simultaneously. Keep just
+fn busy(self: *const HostLoop) bool {
+    if (self.transfer.worker != null) return true;
+    for (&self.pulls) |*slot| if (slot.worker != null) return true;
+    return false;
+}
+
+// Pulls publish verified blobs and refs atomically. Archive operations and
+// pruning still require exclusive access. Never bypass a waiting writer.
+fn availableTransfer(self: *HostLoop, pull: bool) ?*Transfer {
+    if (self.transfer.worker != null) return null;
+    if (!pull) return if (self.busy()) null else &self.transfer;
+    for (&self.pulls) |*slot| if (slot.worker == null) return slot;
+    return null;
+}
+
+// Compose and Bake may deliver simultaneous pulls and uploads. Keep just
 // the received prefix in the existing client slot. Socket backpressure
 // bounds the rest. Reserve two slots for lifecycle and metadata requests.
 fn enqueue(self: *HostLoop, client: *Client, fd: i32) bool {
@@ -399,21 +427,26 @@ fn enqueue(self: *HostLoop, client: *Client, fd: i32) bool {
     if (count + 2 >= self.clients.len) return false;
     std.debug.assert(client.fd < 0 and !client.watch.ready);
     client.fd = fd;
-    client.queued = self.upload_ticket;
-    self.upload_ticket += 1;
-    client.deadline_ms = self.loop.now() +| idle_ms;
+    client.queued = self.transfer_ticket;
+    self.transfer_ticket += 1;
+    client.deadline_ms = self.loop.now() +| 120_000;
     return true;
 }
 
-fn nextUpload(self: *HostLoop, server: *Server) void {
-    std.debug.assert(self.transfer.worker == null);
+fn firstQueued(self: *HostLoop) ?*Client {
+    var first: ?*Client = null;
+    for (self.clients) |*candidate| {
+        const ticket = candidate.queued orelse continue;
+        if (first == null or ticket < first.?.queued.?) first = candidate;
+    }
+    return first;
+}
+
+fn drainTransfers(self: *HostLoop, server: *Server) void {
+    defer server.catalog.suspended = self.busy();
     for (0..self.clients.len) |_| {
-        var first: ?*Client = null;
-        for (self.clients) |*candidate| {
-            const ticket = candidate.queued orelse continue;
-            if (first == null or ticket < first.?.queued.?) first = candidate;
-        }
-        const client = first orelse return;
+        const client = self.firstQueued() orelse return;
+        const slot = self.availableTransfer(client.queued_pull) orelse return;
         const fd = client.fd;
         client.fd = -1;
         client.queued = null;
@@ -423,13 +456,11 @@ fn nextUpload(self: *HostLoop, server: *Server) void {
             Server.close(fd);
             continue;
         }
-        self.transfer.start(&self.loop, server, fd, client.buffer[0..client.count]) catch {
+        slot.start(&self.loop, server, fd, client.buffer[0..client.count]) catch {
             Server.respond(fd, "503 Service Unavailable", "{}") catch {};
             Server.close(fd);
             continue;
         };
-        self.transfer.uploading = true;
-        return;
     }
 }
 
@@ -463,12 +494,19 @@ pub fn destroy(self: *HostLoop) void {
     // No pool or in-flight callbacks after the session worker joins.
     self.loop.deinit();
     self.transfer.finish(true);
+    for (&self.pulls) |*slot| {
+        slot.finish(true);
+        slot.registry.deinit();
+    }
     self.archive.finish(null);
     if (self.owner) |server| server.archive_socket = null;
     if (self.follow.worker != null) self.follow.join();
     if (self.follow.scans != 0) std.log.info("workspace scans={d}", .{self.follow.scans});
     for (&self.preparations) |*job| job.finish(self, true);
-    for (self.clients) |*client| Server.close(client.fd);
+    for (self.clients) |*client| {
+        @import("../container/runtime_secrets.zig").wipe(client.buffer[0..client.count]);
+        Server.close(client.fd);
+    }
     std.heap.page_allocator.free(self.clients);
     std.heap.page_allocator.destroy(self);
 }
@@ -573,7 +611,7 @@ fn idleExpired(ctx: ?*anyopaque, _: *xev.Loop, _: *xev.Completion, _: xev.Result
 // can disappear automatically. Timer callbacks never perform teardown.
 fn idle(self: *HostLoop, server: *Server) bool {
     if (server.idle_seconds == 0) return false;
-    if (self.occupied.count() != 0 or self.transfer.worker != null or self.archive.thread != null or
+    if (self.occupied.count() != 0 or self.busy() or self.archive.thread != null or
         server.volume_store.op != .idle or server.pool.?.preparing() != null)
     {
         self.idle_since = null;
@@ -631,11 +669,11 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                     return .client;
                 }
             }
-            if (self.transfer.watch.ready) {
-                self.transfer.finish(false);
-                self.nextUpload(server);
-                server.catalog.suspended = self.transfer.uploading;
+            if (self.transfer.watch.ready) self.transfer.finish(false);
+            for (&self.pulls) |*slot| {
+                if (slot.watch.ready) slot.finish(false);
             }
+            if (server.catalog.suspended) self.drainTransfers(server);
             for (&self.preparations) |*job| {
                 if (!job.watch.ready) continue;
                 job.finish(self, false);
@@ -801,4 +839,56 @@ test "queued uploads reserve lifecycle capacity and expire without an armed read
     try t.expect(clients[0].queued == null and clients[0].fd == -1);
     var byte: u8 = undefined;
     try t.expectEqual(0, c.recv(sockets[1], &byte, 1, c.MSG_DONTWAIT));
+}
+
+test "pull slots accept concurrent requests and hand off queued work before idle" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var server = Server{
+        .listener = -1,
+        .image_store = .{ .io = t.io, .dir = tmp.dir, .allocator = t.allocator },
+    };
+    const host = try std.heap.page_allocator.create(HostLoop);
+    host.* = .{ .loop = try xev.Loop.init(.{}) };
+    defer host.destroy();
+    host.clients = try std.heap.page_allocator.alloc(Client, host.pulls.len + 1);
+    @memset(host.clients, .{});
+    var peers: [@import("../compose/wire.zig").parallel_max + 1]i32 = @splat(-1);
+    defer for (peers) |fd| Server.close(fd);
+    // Invalid references exercise the actual HTTP workers without networking.
+    // Hold completion dispatch until the last request has queued.
+    const request = "POST /v1.52/images/create HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
+    for (host.clients, 0..) |*client, i| {
+        var sockets: [2]i32 = undefined;
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets));
+        peers[i] = sockets[1];
+        client.fd = sockets[0];
+        client.watch.index = i;
+        client.watch.bytes = request.len;
+        client.deadline_ms = host.loop.now() + idle_ms;
+        @memcpy(client.buffer[0..request.len], request);
+        try client.handle(host, &server);
+        if (client.fd >= 0) host.occupied.set(i);
+    }
+    for (&host.pulls) |*slot| try t.expect(slot.worker != null);
+    try t.expect(host.availableTransfer(false) == null);
+    try t.expectEqual(1, host.occupied.count());
+    try t.expect(server.catalog.suspended);
+    for (0..peers.len) |_| {
+        try host.loop.run(.once);
+        for (&host.pulls) |*slot| if (slot.watch.ready) {
+            slot.finish(false);
+        };
+        host.drainTransfers(&server);
+        if (!host.busy()) break;
+    }
+    try t.expect(!server.catalog.suspended and !host.busy());
+    try t.expectEqual(0, host.occupied.count());
+    for (peers) |peer| {
+        var response: [256]u8 = undefined;
+        const n = c.recv(peer, &response, response.len, c.MSG_DONTWAIT);
+        try t.expect(n > 0);
+        try t.expect(std.mem.startsWith(u8, response[0..@intCast(n)], "HTTP/1.1 400"));
+    }
 }

@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <libproc.h>
 #include <Hypervisor/hv_gic.h>
 #include <Hypervisor/hv_gic_config.h>
 #include <Hypervisor/hv_gic_parameters.h>

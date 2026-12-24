@@ -67,6 +67,30 @@ secret for a GitHub App with contents write access to the tap.
    `brew test braheezy/tap/wick`. On a Mac with virtualization and network
    access, run `python3 -B wick/harness/installed_test.py "$(command -v wick)"`.
    This test uses a temporary HOME including its own Docker context.
+   Run `python3 -B wick/harness/upgrade_test.py zig-out/bin/wick` with a
+   complete runtime to test Homebrew cleanup, idle shutdown and explicit
+   restart. Optionally append the previous installation's `bin/wick` and
+   the v0.3.0 client to reproduce the original failure in a temporary HOME.
+
+### Testing on a second Mac
+
+With both pinned kernels in `zig-out/kernel-{stream,builder}/Image`, build a
+separate prefix for Apple Silicon Macs running macOS 26 or later. Use an
+installed SDK path for `SDKROOT`.
+
+```sh
+SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" zig build wick-runtime \
+  --prefix zig-out/wick-dev -Dtarget=aarch64-macos.26.0 -Dcpu=baseline \
+  -Dmanaged=true -Doptimize=ReleaseSafe
+cp LICENSE zig-out/wick-dev/share/wick/
+COPYFILE_DISABLE=1 tar -czf zig-out/wick-dev.tar.gz -C zig-out wick-dev
+scp zig-out/wick-dev.tar.gz test-mac:
+```
+
+On the test Mac, extract into a fresh directory. Run `wick-dev/bin/wick
+engine doctor` from there. Keep `bin`, `libexec` and `share` together.
+The portable build uses the same per-user engine and data as Homebrew Wick.
+Use a temporary HOME for isolated tests.
 
 ### Local runtime
 
@@ -85,6 +109,11 @@ interoperability tests. Engine API support still determines which requests work.
 - `wick engine status` is passive. Use `doctor`, `logs` or `socket` for diagnosis.
   `wick engine logs` reads the last 100 lines of `~/.wick/wick-engine.log`
   directly, including any unfinished final line.
+- After an upgrade, Wick reuses the running engine and reports a pending
+  update in `wick engine doctor`. The next start after idle shutdown uses
+  the installed runtime. To switch sooner, stop workloads and run
+  `wick engine restart`. Repeating `wick docker setup` preserves a matching
+  context and refuses to replace one pointing elsewhere.
 - `wick engine config --cpus 4 --memory 4G --idle-seconds 600` saves settings.
   Apply with `wick engine restart` after stopping workloads. Defaults are
   two CPUs, 8 GiB, 32 slots and ten minutes idle. Zero disables the timer.

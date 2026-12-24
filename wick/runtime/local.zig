@@ -8,7 +8,6 @@ const Str = []const u8;
 const Z = [:0]const u8;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
-extern "c" fn proc_pidpath(pid: c_int, buf: [*]u8, size: u32) c_int;
 extern "c" fn mkdir(path: [*:0]const u8, mode: u16) c_int;
 extern "c" fn flock(fd: c_int, operation: c_int) c_int;
 
@@ -44,7 +43,9 @@ const State = struct {
         return fmt(s.a, "{s}/{s}", .{ s.prefix, suffix });
     }
 
-    fn pid(s: State, name: Str) !?i32 {
+    const Helper = struct { id: i32, previous: bool };
+
+    fn helper(s: State, name: Str) !?Helper {
         var buf: [32]u8 = undefined;
         const file = try s.path(try fmt(s.a, "{s}.pid", .{name}));
         const text = std.Io.Dir.cwd().readFile(s.io, file, &buf) catch |err| switch (err) {
@@ -53,25 +54,74 @@ const State = struct {
         };
         const id = try std.fmt.parseInt(i32, text, 10);
         if (id <= 1) return error.InvalidPid;
-        var exe: [4096]u8 = undefined;
-        const n = proc_pidpath(id, &exe, exe.len);
+        var exe: [c.PROC_PIDPATHINFO_MAXSIZE]u8 = undefined;
+        const n = c.proc_pidpath(id, &exe, exe.len);
         if (n <= 0) {
-            if (std.c._errno().* == c.ESRCH) return null;
-            return error.UnknownProcess;
+            const err = std.c._errno().*;
+            if (err == c.ESRCH) return null;
+            if (err != c.ENOENT) return error.UnknownProcess;
+            return s.verifyHelper(.{ .id = id, .previous = true }, name);
         }
         const current = exe[0..@intCast(n)];
         if (!eq(u8, std.fs.path.basename(current), name)) return null;
-        // Both helpers launch as process group leaders under libexec.
-        if (!eq(u8, std.fs.path.basename(std.fs.path.dirname(current) orelse return null), "libexec")) return null;
+        const dir = std.fs.path.dirname(current) orelse return null;
+        if (!eq(u8, std.fs.path.basename(dir), "libexec")) return null;
         if (c.getpgid(id) != id) return null;
-        return id;
+        const prefix = std.fs.path.dirname(dir) orelse return null;
+        if (!eq(u8, prefix, s.prefix)) return s.verifyHelper(.{ .id = id, .previous = true }, name);
+        return .{ .id = id, .previous = false };
+    }
+
+    // macOS libproc.h and sys/proc_info.h, PROC_PIDTBSDINFO and PROC_PIDFDVNODEINFO.
+    // Homebrew can unlink the executable while the process is serving containers.
+    // Verify the same-user group leader and the private log opened by spawn.
+    // The process name or the saved PID alone cannot authorize a signal.
+    fn verifyHelper(s: State, process: Helper, name: Str) !?Helper {
+        const id = process.id;
+        // SAFETY: only read a full record returned by proc_pidinfo.
+        var info: c.struct_proc_bsdinfo = undefined;
+        const size = @sizeOf(@TypeOf(info));
+        if (c.proc_pidinfo(id, c.PROC_PIDTBSDINFO, 0, &info, size) != size) {
+            if (std.c._errno().* == c.ESRCH) return null;
+            return error.UnverifiedWickHelper;
+        }
+        if (info.pbi_pid != id or info.pbi_pgid != id) return null;
+        if (info.pbi_uid != c.getuid() or info.pbi_ruid != c.getuid()) return null;
+        if (!eq(u8, std.mem.sliceTo(&info.pbi_comm, 0), name)) return null;
+        const log = try fmt(s.a, "{s}/{s}.log", .{ s.root, name });
+        // SAFETY: fstatat initializes the metadata on success.
+        var st: std.c.Stat = undefined;
+        if (std.c.fstatat(c.AT_FDCWD, log.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0 or
+            !std.c.S.ISREG(st.mode) or st.uid != c.getuid()) return error.UnverifiedWickHelper;
+        // SAFETY: only read a full vnode record returned by proc_pidfdinfo.
+        var fd: c.struct_vnode_fdinfo = undefined;
+        const len = @sizeOf(@TypeOf(fd));
+        if (c.proc_pidfdinfo(id, c.STDERR_FILENO, c.PROC_PIDFDVNODEINFO, &fd, len) != len) {
+            if (std.c._errno().* == c.ESRCH) return null;
+            return error.UnverifiedWickHelper;
+        }
+        const log_stat = fd.pvi.vi_stat;
+        if (log_stat.vst_ino != st.ino or log_stat.vst_dev != @as(u32, @bitCast(st.dev))) {
+            return error.UnverifiedWickHelper;
+        }
+        return process;
     }
 
     fn stop(s: State, name: Str) !void {
-        const id = try s.pid(name) orelse return;
-        if (std.c.kill(id, .TERM) != 0) return error.StopFailed;
+        const process = try s.helper(name) orelse return;
+        // Even this installation can be serving a different HOME.
+        if (!process.previous and try s.verifyHelper(process, name) == null) return;
+        if (std.c.kill(process.id, .TERM) != 0) {
+            if (std.c._errno().* == c.ESRCH) return;
+            return error.StopFailed;
+        }
         for (0..300) |_| {
-            if (try s.pid(name) == null) return;
+            // File descriptors can close before exit. Wait for the PID to
+            // disappear before handing the disk to a replacement VM.
+            if (std.c.kill(process.id, @fromBackingInt(@intCast(0))) != 0) {
+                if (std.c._errno().* == c.ESRCH) return;
+                return error.StopFailed;
+            }
             try std.Io.sleep(s.io, .fromMilliseconds(50), .awake);
         }
         return error.StopTimeout;
@@ -90,7 +140,7 @@ const State = struct {
     }
 
     fn engine(s: State) !void {
-        const running = try s.pid("wick-engine") != null;
+        const running = try s.helper("wick-engine") != null;
         if (running and s.project != null) return error.RestartForProjectChange;
         if (!running) {
             const exe = try s.tool("libexec/wick-engine");
@@ -115,7 +165,7 @@ const State = struct {
         for (0..200) |_| {
             @import("../compose/execute.zig").verifyEngine(s.host) catch |err| {
                 if (err != error.ConnectionFailed) return err;
-                if (try s.pid("wick-engine") == null) return error.EngineExited;
+                if (try s.helper("wick-engine") == null) return error.EngineExited;
                 try std.Io.sleep(s.io, .fromMilliseconds(50), .awake);
                 continue;
             };
@@ -129,7 +179,7 @@ const State = struct {
         const disk = try s.path("cache.ext4");
         const image = try s.tool("share/wick/builder.Image");
         const config = try s.path("buildx");
-        if (try s.pid("wick-builder") == null) {
+        if (try s.helper("wick-builder") == null) {
             const exe = try s.tool("libexec/wick-builder");
             if (c.access(image.ptr, c.R_OK) != 0) return error.MissingBuilderKernel;
             if (c.access(disk.ptr, c.F_OK) != 0) {
@@ -144,7 +194,7 @@ const State = struct {
         }
         for (0..200) |_| {
             if (c.access(socket.ptr, c.F_OK) == 0) break;
-            if (try s.pid("wick-builder") == null) return error.BuilderExited;
+            if (try s.helper("wick-builder") == null) return error.BuilderExited;
             try std.Io.sleep(s.io, .fromMilliseconds(50), .awake);
         } else return error.BuilderNotReady;
         try privateDir(config);
@@ -221,7 +271,17 @@ pub fn command(a: Allocator, env: std.process.Environ, cmd: Command, args: []con
     }
     if (cmd == .setup) {
         try s.engine();
-        try @import("registry.zig").run(a, env, host, &.{ "context", "create", "wick", "--docker", try fmt(a, "host={s}", .{host}) });
+        const registry = @import("registry.zig");
+        const config = try registry.load(a, io, env);
+        if (try config.matchesEngine("wick", host)) {
+            try client.writeAll(1, "wick\n");
+        } else {
+            const endpoint = try fmt(a, "host={s}", .{host});
+            registry.run(a, env, host, &.{ "context", "create", "wick", "--docker", endpoint }) catch |err| switch (err) {
+                error.PathAlreadyExists => return error.WickContextConflict,
+                else => return err,
+            };
+        }
         return host;
     }
     try s.engine();
@@ -248,10 +308,14 @@ fn status(s: State, cmd: Command) !Str {
     const a = s.a;
     const prefix = s.prefix;
     // Status polling must not count as client activity and pin an idle VM.
-    const active = try s.pid("wick-engine") != null and c.access(host[7..].ptr, c.F_OK) == 0;
+    const engine = try s.helper("wick-engine");
+    const active = engine != null and c.access(host[7..].ptr, c.F_OK) == 0;
     if (active and cmd == .doctor) try @import("../compose/execute.zig").verifyEngine(host);
     try client.writeAll(1, if (active) "running\n" else "stopped\n");
     if (cmd == .doctor) {
+        if (active and engine.?.previous) {
+            try client.writeAll(1, "Engine update pending until idle shutdown or wick engine restart.\n");
+        }
         try client.writeAll(1, try fmt(a, "runtime {s}\nsocket {s}\n", .{ prefix, host }));
         for ([_]Str{
             "libexec/wick-engine",
