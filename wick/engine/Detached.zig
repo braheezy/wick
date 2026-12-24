@@ -63,6 +63,8 @@ started_ns: u64 = 0,
 private: bool = false,
 alias: [63]u8 = undefined,
 alias_len: usize = 0,
+hostname: [64]u8 = @splat(0),
+hostname_len: usize = 0,
 name: [64]u8 = undefined,
 name_len: usize = 0,
 image: [256]u8 = undefined,
@@ -122,6 +124,15 @@ pub fn init(path: []const u8, image: []const u8) !Detached {
     var self: Detached = .{};
     try self.setNameAndImage(path, image);
     return self;
+}
+
+// Moby v28.5.1 daemon/container.go newContainer uses the short container
+// ID when Config.Hostname is empty. Keep it stable across renames.
+pub fn setHostname(self: *Detached, requested: []const u8, id: *const [64]u8) !void {
+    const name = if (requested.len > 0) requested else id[0..12];
+    try @import("../network/extra_hosts.zig").validateHostname(name);
+    @memcpy(self.hostname[0..name.len], name);
+    self.hostname_len = name.len;
 }
 
 pub fn setNameAndImage(self: *Detached, path: []const u8, image: []const u8) !void {
@@ -395,6 +406,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
         .Config = .{
+            .Hostname = self.hostname[0..self.hostname_len],
             .Healthcheck = self.probe.load(&health_args),
             .Tty = self.tty,
             .OpenStdin = self.open_stdin,
@@ -577,6 +589,16 @@ pub fn completeStop(self: *Detached) void {
     Server.close(self.stop_fd);
     self.stop_fd = -1;
     self.grace = null;
+}
+
+test "default hostname follows the short ID and explicit hostnames stay bounded" {
+    var state: Detached = .{};
+    const id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try state.setHostname("", id);
+    try std.testing.expectEqualStrings("0123456789ab", state.hostname[0..state.hostname_len]);
+    try state.setHostname("web.example", id);
+    try std.testing.expectEqualStrings("web.example", state.hostname[0..state.hostname_len]);
+    try std.testing.expectError(error.InvalidHostName, state.setHostname("a\nb", id));
 }
 
 test "detached names match a complete path component" {

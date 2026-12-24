@@ -26,20 +26,28 @@ def exercise(home):
     def inspect(name):
         return json.loads(run("inspect", name))[0]
 
-    def start(name):
+    def start(name, guest=80):
         run("start", name)
-        mapping = inspect(name)["NetworkSettings"]["Ports"]["8080/tcp"]
+        record = inspect(name)
+        mapping = record["NetworkSettings"]["Ports"][f"{guest}/tcp"]
         assert len(mapping) == 1 and mapping[0]["HostIp"] == "127.0.0.1"
         port = int(mapping[0]["HostPort"])
         assert 0 < port <= 65535
         address = f"127.0.0.1:{port}"
-        assert run("port", name, "8080") == address
+        assert run("port", name, str(guest)) == address
         listed = run("ps", "--format", "{{.Ports}}")
         assert address in listed, (address, listed, run("ps", "-a"), run("logs", name), run("engine", "logs")[-500:])
         for _ in range(50):
             try:
                 with http.open("http://" + address, timeout=1) as response:
                     assert response.read(64).strip() == name.encode()
+                hostname = record["Id"][:12]
+                assert record["Config"]["Hostname"] == hostname
+                assert run("exec", name, "hostname") == hostname
+                assert run("exec", name, "cat", "/etc/hostname") == hostname
+                assert run("exec", name, "sh", "-ec",
+                           'echo "$HOSTNAME" >/dev/stdout; test ! -e /proc/sys') == hostname
+                assert run("exec", name, "id", "-u") == "65534"
                 return port
             except OSError:
                 time.sleep(0.1)
@@ -57,8 +65,8 @@ def exercise(home):
         assert run("port", unnamed, "8080").startswith("127.0.0.1:")
         run("rm", "-f", unnamed)
         for name in ("first", "second"):
-            run("create", "-p", "127.0.0.1::8080", "--name", name, "busybox:1.37",
-                "sh", "-c", f"echo {name} >/tmp/index.html; exec httpd -f -p 8080 -h /tmp")
+            run("create", "-p", "127.0.0.1::80", "--name", name, "busybox:1.37",
+                "sh", "-ec", f"echo ready >/proc/self/fd/2; echo {name} >/tmp/index.html; exec httpd -f -p 80 -h /tmp")
             assert not inspect(name)["NetworkSettings"]["Ports"]
         first = start("first")
         second = start("second")
@@ -78,7 +86,7 @@ def exercise(home):
         run("create", "--network", "wick", "-p", f"127.0.0.1:{fixed}:8080",
             "--name", "named", "busybox:1.37", "sh", "-c",
             "echo named >/tmp/index.html; exec httpd -f -p 8080 -h /tmp")
-        assert start("named") == fixed
+        assert start("named", 8080) == fixed
         run("rm", "-f", "named")
         released(fixed)
         run("rm", "-f", "first")

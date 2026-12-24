@@ -34,7 +34,8 @@ alone does not establish engine support.
    `python3 -B wick/harness/compose_watch_test.py zig-out/bin/wick`.
    Remaining watch work includes large-file streaming, directory metadata,
    service log multiplexing and scoped dangling-image cleanup.
-   Port 80 binding for the default service user remains open. The curl fixture uses 8080.
+   The curl fixture uses 8080. Check private port 80 binds, hostname
+   consistency and log reopening with `wick/harness/ephemeral_test.py`.
 2. Extend Docker lifecycle tests for ephemeral loopback ports and
    templates. Use disposable resources. Verify age-filtered system pruning
    with `python3 wick/harness/system_prune_test.py zig-out/bin/wick`.

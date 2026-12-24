@@ -616,7 +616,8 @@ ExecInspect, ContainerAttach and ContainerWait.
   uses separate stdout and stderr without terminal allocation.
   Run `python3 wick/harness/compose_exec_test.py zig-out/bin/wick` for
   Bash stdin, quoted arguments, executable scripts and curl on port 8080.
-  The default Alpine fixture cannot bind port 80.
+  In private network namespaces, services can also bind low ports without
+  capabilities. See [guest setup](DETACHED.md#private-service-ports-and-hostnames).
 
 The disposable three-slot stack test verifies exit 17 on both command paths,
 interrupted follow and foreground removal, stable service IDs, dependency

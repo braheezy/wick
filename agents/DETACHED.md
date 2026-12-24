@@ -657,9 +657,29 @@ It provides no continuous synchronization or correction after host sleep.
 The decoder still accepts the original eight-byte request.
 
 After layer extraction, the launcher mounts a private 64 KiB tmpfs at
-/dev with execution and setuid disabled. It creates null, zero, random
-and urandom only. The image root and project mounts retain NODEV. The
-offline policy check exercises null and zero in the service and exec child.
+/dev with execution and setuid disabled. It creates null, zero, random,
+urandom and tty, plus fd, stdin, stdout and stderr links into /proc/self/fd.
+Before dropping privileges, the launcher assigns the anonymous output
+pipes to the selected UID and GID. This lets servers reopen their log
+streams. The image root and project mounts retain NODEV.
+
+## Private service ports and hostnames
+
+As in [Moby v28.5.1](https://github.com/moby/moby/blob/v28.5.1/daemon/oci_linux.go#L707-L724),
+the trusted launcher sets `net.ipv4.ip_unprivileged_port_start=0` in
+each new network namespace. It uses a temporary proc mount before entering
+the image. Shared guest networking skips this step. Applications retain
+the read-only PID-only proc view and an empty capability set. Host port
+publication remains a separate operation.
+
+The default hostname is the first 12 container ID characters, following
+[Moby newContainer](https://github.com/moby/moby/blob/v28.5.1/daemon/container.go#L131-L141).
+The Docker API also accepts an explicit DNS hostname up to 64 bytes.
+The private UTS name, /etc/hostname, /etc/hosts and inspect agree across
+restarts. An explicit HOSTNAME environment value overrides the default
+in the process environment. The service alias still controls bridge DNS.
+Run `python3 -B wick/harness/ephemeral_test.py zig-out/bin/wick` to check
+two simultaneous port 80 listeners and a retained-root restart.
 
 ## Configurable service pool
 

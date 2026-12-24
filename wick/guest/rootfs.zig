@@ -258,17 +258,38 @@ fn terminated(a: std.mem.Allocator, s: Str) ![:0]const u8 {
 
 const identity = @import("../container/identity.zig");
 
+// Linux 6.12.121 fs/pipe.c get_pipe_inode and fs/proc/fd.c. Reopening
+// /proc/self/fd/{1,2} checks pipe permissions again after setuid. Only
+// transfer the launcher's anonymous output pipes, never a PTY or /dev/null.
+fn outputOwners(ids: identity.Ids) !void {
+    for ([_]i32{ 1, 2 }) |fd| {
+        var stat: linux.Statx = std.mem.zeroes(linux.Statx);
+        if (linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &stat) != 0)
+            return error.OutputStat;
+        if (!linux.S.ISFIFO(stat.mode)) continue;
+        if (linux.fchown(fd, ids.uid, ids.gid) != 0) return error.OutputOwner;
+    }
+}
+
 fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, saved: ?*LaunchRecord, override: bool) !noreturn {
     var argv: [32:null]?[*:0]const u8 = @splat(null);
-    var env: [64:null]?[*:0]const u8 = @splat(null);
-    if (settings.argv.len == 0 or settings.argv.len > argv.len or settings.env.len > env.len)
+    var env: [65:null]?[*:0]const u8 = @splat(null);
+    if (settings.argv.len == 0 or settings.argv.len > argv.len or settings.env.len >= env.len)
         return error.InvalidArguments;
     for (settings.argv, 0..) |arg, i| argv[i] = try terminated(a, arg);
     var path: Str = "/usr/local/bin:/usr/bin:/bin";
+    var has_hostname = false;
     for (settings.env, 0..) |entry, i| {
         env[i] = try terminated(a, entry);
+        if (std.mem.startsWith(u8, entry, "HOSTNAME=")) has_hostname = true;
         if (std.mem.startsWith(u8, entry, "PATH=")) path = entry[5..];
     }
+    var hostname_env: ["HOSTNAME=".len + 64 + 1]u8 = @splat(0);
+    if (!has_hostname and settings.hostname.len != 0) {
+        const entry = try std.fmt.bufPrintSentinel(&hostname_env, "HOSTNAME={s}", .{settings.hostname}, 0);
+        env[settings.env.len] = entry.ptr;
+    }
+    try outputOwners(ids);
     try @import("isolation.zig").restrict(ids, override);
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     if (saved) |slot| {
@@ -337,6 +358,11 @@ fn devices(io: Io, root: Io.Dir) !void {
         const dev = @as(linux.dev_t, 1 << 8) | node.minor;
         if (linux.mknodat(linux.AT.FDCWD, node.path.ptr, linux.S.IFCHR | 0o666, dev) != 0)
             return error.DeviceNode;
+    }
+    if (linux.symlinkat("/proc/self/fd", linux.AT.FDCWD, "/dev/fd") != 0) return error.DeviceLink;
+    inline for (.{ "stdin", "stdout", "stderr" }, 0..) |name, fd| {
+        const target_path = std.fmt.comptimePrint("/proc/self/fd/{d}", .{fd});
+        if (linux.symlinkat(target_path, linux.AT.FDCWD, "/dev/" ++ name) != 0) return error.DeviceLink;
     }
 }
 
@@ -653,6 +679,58 @@ pub const LaunchRecord = struct {
     }
 };
 
+// Moby v28.5.1 daemon/oci_linux.go and Linux 6.12.121
+// Documentation/networking/ip-sysctl.rst, ip_unprivileged_port_start.
+// Only IMG creates a fresh netns. Temporarily mount proc on the trusted
+// staging mountpoint before entering the image. The image still gets
+// read-only subset=pid procfs and an empty capability set.
+fn privatePorts() !void {
+    const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
+    if (linux.mount("proc", "/mnt", "proc", flags, 0) != 0) return error.NetworkProcMount;
+    const path = "/mnt/sys/net/ipv4/ip_unprivileged_port_start";
+    const raw = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (raw > std.math.maxInt(i32)) return error.PortRangeOpen;
+    const fd: i32 = @intCast(raw);
+    const n = linux.write(fd, "0", 1);
+    if (linux.close(fd) != 0 or n != 1) return error.PortRangeWrite;
+    if (linux.umount2("/mnt", 0) != 0) return error.NetworkProcUnmount;
+}
+
+fn replaceFile(io: Io, dir: Io.Dir, path: Str, bytes: Str) !void {
+    // Never follow an image link or modify its hard-link peers on restart.
+    dir.deleteFile(io, path) catch |err| if (err != error.FileNotFound) return err;
+    try dir.writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, index: u16) !void {
+    const private = settings.service_name.len != 0;
+    const name = settings.hostname;
+    if (!nat and !private and settings.extra_hosts.len == 0 and name.len == 0) return;
+    root.createDir(io, "etc", .default_dir) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+    };
+    const etc = try root.openDir(io, "etc", .{ .follow_symlinks = false });
+    defer etc.close(io);
+    if (nat or private) {
+        const resolver = if (private) "nameserver 10.74.0.1\noptions attempts:1 timeout:1\n" else "nameserver 10.73.0.3\n";
+        try replaceFile(io, etc, "resolv.conf", resolver);
+    }
+    if (name.len == 0 and settings.extra_hosts.len == 0) return;
+    const hosts = @import("../network/extra_hosts.zig");
+    const link = @import("../network/link.zig");
+    const ip = if (nat) link.guest else if (private or settings.bindings.len != 0)
+        @import("../network/bridge.zig").address(index, !private)
+    else
+        link.local;
+    var buffer: hosts.File = @splat(0);
+    try replaceFile(io, etc, "hosts", try hosts.renderFile(settings.extra_hosts, private, name, ip, &buffer));
+    if (name.len != 0) {
+        // Linux 6.12.121 kernel/sys.c sethostname, in the new UTS namespace.
+        if (linux.syscall2(.sethostname, @intFromPtr(name.ptr), name.len) != 0) return error.SetHostname;
+        try replaceFile(io, etc, "hostname", try std.fmt.bufPrint(&buffer, "{s}\n", .{name}));
+    }
+}
+
 // IMG owns a fresh CLONE_NEWNET namespace. Only published or named
 // services need a veth. Others still need loopback for local IPC.
 fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !void {
@@ -692,6 +770,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         slot.vip_port = settings.vip_port;
     }
     if (settings.layers > 32) return error.TooManyLayers;
+    if (!nat) try privatePorts();
     const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup != null, saved != null);
     // Pin every source before entering the image. Keep descriptors owned
     // here through partial setup, then release them before execve.
@@ -714,28 +793,8 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     const ids = try serviceIds(io, root, saved, settings.user);
     try devices(io, root);
     try processes(io, root);
-    const private = settings.service_name.len != 0;
     if (!nat) try configureNetwork(settings, setup, slot_index);
-    if (nat or private or settings.extra_hosts.len != 0) {
-        root.createDir(io, "etc", .default_dir) catch |err| {
-            if (err != error.PathAlreadyExists) return err;
-        };
-        const etc = try root.openDir(io, "etc", .{ .follow_symlinks = false });
-        defer etc.close(io);
-        if (nat or private) {
-            etc.deleteFile(io, "resolv.conf") catch |err| if (err != error.FileNotFound) return err;
-            try etc.writeFile(io, .{ .sub_path = "resolv.conf", .data = if (private) "nameserver 10.74.0.1\noptions attempts:1 timeout:1\n" else "nameserver 10.73.0.3\n" });
-        }
-        if (settings.extra_hosts.len != 0) {
-            const hosts = @import("../network/extra_hosts.zig");
-            var buffer: [hosts.bytes_max]u8 = undefined;
-            const data_hosts = try hosts.render(settings.extra_hosts, private, &buffer);
-            // Unlink rather than follow an image-provided link. Do this before
-            // mounting any host export or volume and repeat it on restart.
-            etc.deleteFile(io, "hosts") catch |err| if (err != error.FileNotFound) return err;
-            try etc.writeFile(io, .{ .sub_path = "hosts", .data = data_hosts });
-        }
-    }
+    try networkFiles(io, root, settings, nat, slot_index);
     var secret_env: [64]Str = undefined;
     if (saved) |slot| {
         if (slot.secrets.len != 0) {

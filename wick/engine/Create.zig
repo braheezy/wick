@@ -40,6 +40,7 @@ const Config = struct {
     OpenStdin: bool = false,
     AttachStdin: bool = false,
     User: []const u8 = "",
+    Hostname: []const u8 = "",
     WorkingDir: []const u8 = "",
     Cmd: ?[]const []const u8 = null,
     Env: ?[]const []const u8 = null,
@@ -96,6 +97,7 @@ pub fn handle(self: *Server, fd: i32, request: Server.Request) !void {
         slots.id(self.index)
     else if (self.number == '9') '1' else self.number + 1;
     try self.assignId(next);
+    if (image_run) try create.detached.setHostname(value.Hostname, &self.identity);
     if (image_run) {
         if (try create.prepareImage() != .proceed) return;
         if (try create.stage(config.arena.allocator()) != .proceed) return;
@@ -434,6 +436,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .retain_root = self.pool != null and !host.AutoRemove and ctx.peer == null and
                 (!detached.project or self.project.?.shared()),
             .user = value.User,
+            .hostname = detached.hostname[0..detached.hostname_len],
             .stored_user = &detached.user,
             .stored_command = &detached.command,
             .extra_hosts = host.ExtraHosts orelse &.{},

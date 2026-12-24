@@ -41,6 +41,32 @@ pub const Entry = struct {
     }
 };
 
+// Linux 6.12.121 include/uapi/linux/utsname.h __NEW_UTS_LEN.
+pub fn validateHostname(name: Str) !void {
+    if (name.len == 0 or name.len > 64) return error.InvalidHostName;
+    var parts = std.mem.splitScalar(u8, name, '.');
+    while (parts.next()) |part| {
+        if (part.len == 0 or part.len > 63 or part[0] == '-' or part[part.len - 1] == '-')
+            return error.InvalidHostName;
+        for (part) |ch| {
+            if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidHostName;
+        }
+    }
+}
+
+// Keep the existing ExtraHosts budget independent of the container record.
+pub const File = [bytes_max + 96]u8;
+
+pub fn renderFile(entries: []const Str, private: bool, name: Str, ip: [4]u8, buffer: *File) !Str {
+    const base = try render(entries, private, buffer[0..bytes_max]);
+    if (name.len == 0) return base;
+    try validateHostname(name);
+    const line = try std.fmt.bufPrint(buffer[base.len..], "{d}.{d}.{d}.{d}\t{s}\n", .{
+        ip[0], ip[1], ip[2], ip[3], name,
+    });
+    return buffer[0 .. base.len + line.len];
+}
+
 pub fn render(entries: []const Str, private: bool, buffer: *[bytes_max]u8) !Str {
     return renderInto(entries, private, buffer) catch |err| switch (err) {
         error.WriteFailed => error.ExtraHostsTooLarge,
@@ -107,4 +133,15 @@ test "hosts file rejects record injection, oversize input and unavailable gatewa
     try std.testing.expectError(error.ExtraHostsTooLarge, render(&large, true, &buffer));
     const data = try render(&.{ "a:host-gateway", "b=[::1]" }, true, &buffer);
     try std.testing.expect(std.mem.endsWith(u8, data, "10.74.0.1\ta\n::1\tb\n"));
+}
+
+test "container hosts record uses the local slot address and preserves extra hosts" {
+    const t = std.testing;
+    var buffer: File = @splat(0);
+    const ip = [4]u8{ 10, 74, 0, 2 };
+    const data = try renderFile(&.{"gateway:host-gateway"}, true, "web.test", ip, &buffer);
+    try t.expect(std.mem.endsWith(u8, data, "10.74.0.1\tgateway\n10.74.0.2\tweb.test\n"));
+    for ([_]Str{ "a..b", "a.", "-x", "x-", "a b", "a\nb", "bad\x00name", &@as([65]u8, @splat('a')) }) |name| {
+        try t.expectError(error.InvalidHostName, renderFile(&.{}, true, name, ip, &buffer));
+    }
 }
