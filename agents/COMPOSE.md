@@ -943,8 +943,19 @@ In-place restart resets readiness and the retry count.
 Use `docker inspect` for the resolved check, status and failing streak.
 Probe output is discarded. `docker events -f event=health_status` streams
 healthy and unhealthy transitions live, with optional container and type
-filters. The pool permits four subscribers and drops slow readers. Historical
-replay and general Docker event streams are unsupported.
+filters. The pool permits four subscribers and drops slow readers.
+
+Docker Compose 5.8.1 reads `SystemTime` from `/info` before foreground
+startup. Its `/events` subscription uses a Unix `since` timestamp and
+container label filters. Wick replays up to 256 recent container events
+in publication order, then streams live updates. Supported actions are
+`create`, `start`, `die`, `destroy` and `health_status`. History ends
+with the VM session. Network, volume and image events remain unsupported.
+
+Run `python3 -B wick/harness/compose_foreground_test.py zig-out/bin/wick`
+with a managed runtime, HVF, Docker CLI, the Homebrew Compose plugin and
+registry access. It checks concurrent pulls, attached logs, fast exits,
+repeated socket activation and explicit shutdown in a temporary home.
 
 Run the health and lifecycle suites on a disposable five-slot pool using
 the pinned streaming kernel and Docker Hub Alpine.

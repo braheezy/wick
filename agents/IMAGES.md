@@ -77,8 +77,12 @@ The second run included the metadata cache and revised layer preparation.
 - Registry pulls validate all layer sizes before fetching the first layer.
   The registry path supports up to 32 layers with signed 64-bit OCI sizes
   and no separate total byte limit. Zlib receives up to 128 KiB at a time.
-  The engine reports the image reference and failure reason through the
-  Docker API. The [unpacked limits](DETACHED.md#image-base-lifetime) follow
+  Docker Engine API v1.52 ImageCreate streams newline-delimited JSON with
+  short layer IDs, download byte counts and completion after verification.
+  Lookup failures retain HTTP status codes. Once streaming begins, failures
+  end the stream with `errorDetail.message` and `error`. The native client
+  requests only the digest with `X-Wick-Pull: digest` to bound its response.
+  The [unpacked limits](DETACHED.md#image-base-lifetime) follow
   the root disk capacity for managed engines and guest RAM for tmpfs probes.
 - The pool admits eight concurrent pulls or one exclusive archive worker.
   Pulls and loads share a bounded FIFO. A create rechecks its digest after

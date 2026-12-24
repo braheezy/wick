@@ -159,10 +159,7 @@ pub fn main(init: std.process.Init) !void {
         if (!@import("options").managed) return error.UnsupportedEngine;
         const settings = try @import("wick").Settings.read(init.io, .cwd());
         trial.managed = true;
-        trial.root_disk_gib = settings.root_disk_gib;
-        trial.cpus = settings.cpus;
-        trial.ram_mib = @as(u16, settings.memory_gib) * 1024;
-        trial.idle_seconds = settings.idle_seconds;
+        trial.configure(settings);
         args = args[0 .. args.len - 1];
     }
     var volume_path: ?[]const u8 = null;
@@ -438,6 +435,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (volume_path) |path| {
         if (root == null) return error.MissingStage;
+        if (trial.managed and trial.idle_seconds != 0) {
+            return managedSession(init.io, image, root.?, trial, path, args[0]);
+        }
         try volumeSession(init.io, image, root.?, trial, lose_exit, path);
         if (active) {
             root.?.deinit();
@@ -521,6 +521,38 @@ fn syncDisk(disk: []u8) !void {
     if (hvf.msync(disk.ptr, disk.len, hvf.MS_SYNC) != 0) return error.DiskFlushFailed;
 }
 
+// Keep the pinned project and kernel across idle periods. Only the VM
+// session borrows the volume mapping. Power down and flush it before
+// waiting for the next connection. Explicit shutdown ends the helper.
+fn managedSession(
+    io: std.Io,
+    image: []const u8,
+    root: *Export,
+    initial: Trial,
+    path: []const u8,
+    executable: []const u8,
+) !void {
+    // SAFETY: open initializes the signal queue before any read.
+    var signals: @import("Shutdown.zig") = undefined;
+    try signals.open();
+    defer signals.close();
+    var activation = @import("wick").Activation{ .shutdown = signals.fd };
+    defer activation.deinit(io);
+    var trial = initial;
+    trial.activation = &activation;
+    while (true) {
+        try volumeSession(io, image, root, trial, false, path);
+        if (!activation.idle) return;
+        const backend = root.backend();
+        backend.reset(backend.context);
+        // Let a removed Homebrew keg retire after its last container.
+        std.Io.Dir.cwd().access(io, executable, .{}) catch return;
+        if (!try activation.wait(io)) return;
+        const settings = try @import("wick").Settings.read(io, .cwd());
+        trial.configure(settings);
+    }
+}
+
 // Darwin 27.2 SDK sys/mman.h. The caller supplies a dedicated, formatted
 // image outside the staging export. Lock before mapping and hold until both
 // workers and any replacement VM have stopped. Never resize or format it.
@@ -576,15 +608,18 @@ fn imageSession(
     const stage = try std.Io.Dir.openDirAbsolute(io, trial.source.?, .{ .follow_symlinks = false });
     defer stage.close(io);
     var signals: @import("Shutdown.zig") = undefined;
-    if (trial.serve) try signals.open();
-    defer if (trial.serve) signals.close();
+    const watch_signals = trial.serve and trial.activation == null;
+    if (watch_signals) try signals.open();
+    defer if (watch_signals) signals.close();
     var server: @import("wick") = undefined;
     if (trial.inputs) |inputs| {
         server = .{ .listener = -1, .inputs = inputs };
+    } else if (trial.activation) |activation| {
+        try activation.open(&server);
     } else try server.openAt(false, trial.managed);
     defer server.deinit();
     server.idle_seconds = trial.idle_seconds;
-    if (trial.serve) server.shutdown_fd = signals.fd;
+    if (watch_signals) server.shutdown_fd = signals.fd;
     var workspace: @import("wick").Workspace = undefined;
     if (trial.replica) {
         if (!trial.serve) return error.RequiresListener;
@@ -653,6 +688,14 @@ fn imageSession(
 }
 
 const Trial = struct {
+    fn configure(self: *Trial, settings: @import("wick").Settings) void {
+        self.root_disk_gib = settings.root_disk_gib;
+        self.cpus = settings.cpus;
+        self.ram_mib = @as(u16, settings.memory_gib) * 1024;
+        self.idle_seconds = settings.idle_seconds;
+    }
+
+    activation: ?*@import("wick").Activation = null,
     managed: bool = false,
     root_disk_gib: u8 = 0,
     cpus: u8 = @import("options").cpus,

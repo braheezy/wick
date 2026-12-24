@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("c");
 pub const createRootDisk = @import("runtime/disk.zig").roots;
+pub const Activation = @import("engine/Activation.zig");
 pub const Settings = @import("runtime/Settings.zig");
 pub const ring = @import("transport/ring.zig");
 pub const Scheduler = @import("replay/Scheduler.zig");
@@ -90,6 +91,7 @@ state: enum { empty, created, running, exited } = .empty,
 number: u8 = '0',
 shutdown_fd: i32 = -1,
 idle_seconds: u32 = 0,
+activation: ?*Activation = null,
 stopping: bool = false,
 identity: [64]u8 = @splat('0'),
 exit_code: u8 = 0,
@@ -185,6 +187,7 @@ pub fn deinit(self: *Server) void {
         return;
     }
     if (self.index != 0 or self.job_id != null or self.inputs != null) return; // Borrowed listener.
+    if (self.activation != null) return;
     close(self.listener);
     unlink(&self.path);
     if (self.directory[0] != 0) removeDir(&self.directory);
@@ -253,6 +256,7 @@ pub const Request = struct {
     path: []const u8,
     body: []const u8,
     registry_auth: []const u8 = "",
+    digest_only: bool = false,
     upload: bool = false,
     length: ?usize = null,
 
@@ -288,9 +292,11 @@ pub const Request = struct {
             std.mem.eql(u8, std.mem.sliceTo(path, '?'), "/images/load");
         const copy = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/containers/") and std.mem.endsWith(u8, std.mem.sliceTo(path, '?'), "/archive");
         var registry_auth: ?[]const u8 = null;
+        var digest_only = false;
         var chunked = false;
         var has_length = false;
         while (lines.next()) |line| {
+            if (std.ascii.eqlIgnoreCase(line, "X-Wick-Pull: digest")) digest_only = true;
             const key = "X-Registry-Auth:";
             if (std.ascii.startsWithIgnoreCase(line, key)) {
                 if (registry_auth != null) return error.BadRequest;
@@ -322,7 +328,7 @@ pub const Request = struct {
         if (length > buffer.len - end - 4) return error.RequestTooLarge;
         if (count - end - 4 < length) return null;
         if (count - end - 4 != length) return error.BadRequest;
-        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "" };
+        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "", .digest_only = digest_only };
     }
 };
 
@@ -399,6 +405,7 @@ pub fn created(self: *const Server, fd: i32) !void {
         .{&self.identity},
     );
     try respond(fd, "201 Created", body);
+    if (self.pool) |pool| pool.events.lifecycle(self, .create);
 }
 
 pub fn removeStopped(self: *Server) !void {
@@ -412,6 +419,11 @@ pub fn removeStopped(self: *Server) !void {
 }
 
 fn releaseSlot(self: *Server) void {
+    // A canceled create was never visible. Explicit removal goes through
+    // markExited even for a container which has never run.
+    if (self.state != .created) {
+        if (self.pool) |pool| pool.events.lifecycle(self, .destroy);
+    }
     if (self.root_saved) {
         self.drop_root = true;
         self.root_saved = false;
@@ -721,6 +733,10 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
 // Docker Engine v1.52 ImageCreate ErrorResponse. Only include a validated
 // image label and local diagnostics, never registry bodies or auth headers.
 fn pullFailure(buffer: []u8, name: []const u8, err: anyerror) ![]const u8 {
+    return formatPullFailure(buffer, name, err, false);
+}
+
+fn formatPullFailure(buffer: []u8, name: []const u8, err: anyerror, streaming: bool) ![]const u8 {
     const image = @import("images/image.zig");
     const reason: []const u8 = switch (err) {
         error.StoredLayerTooLarge => std.fmt.comptimePrint("a layer exceeds the signed file size range of {d} bytes", .{image.layer_max}),
@@ -738,7 +754,10 @@ fn pullFailure(buffer: []u8, name: []const u8, err: anyerror) ![]const u8 {
     var message: [384]u8 = undefined;
     const text = try std.fmt.bufPrint(&message, "Cannot pull {s}: {s}", .{ name, reason });
     var writer = std.Io.Writer.fixed(buffer);
-    try std.json.Stringify.value(.{ .message = text }, .{}, &writer);
+    if (streaming) {
+        try std.json.Stringify.value(.{ .@"error" = text, .errorDetail = .{ .message = text } }, .{}, &writer);
+        try writer.writeByte('\n');
+    } else try std.json.Stringify.value(.{ .message = text }, .{}, &writer);
     return writer.buffered();
 }
 
@@ -750,6 +769,19 @@ test "Docker pull errors identify the image and precise limit" {
     , try pullFailure(&buf, "wordpress:latest", error.PullTimeout));
     try t.expect(std.mem.indexOf(u8, try pullFailure(&buf, "app:dev", error.StoredLayerTooLarge), "signed file size range") != null);
     try t.expect(std.mem.indexOf(u8, try pullFailure(&buf, "app:dev", error.ImageNotFound), "image or tag") != null);
+}
+
+test "late pull failures terminate the Docker progress stream with an error" {
+    var buf: [1024]u8 = @splat(0);
+    const line = try formatPullFailure(&buf, "app:dev", error.DigestMismatch, true);
+    const t = std.testing;
+    try t.expectEqual('\n', line[line.len - 1]);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+    defer parsed.deinit();
+    const message = parsed.value.object.get("error").?.string;
+    try t.expectEqualStrings("Cannot pull app:dev: downloaded content failed digest verification", message);
+    const detail = parsed.value.object.get("errorDetail").?;
+    try t.expectEqualStrings(message, detail.object.get("message").?.string);
 }
 
 pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("pull.zig").Registry, cancelled: ?*const std.atomic.Value(bool)) !void {
@@ -768,7 +800,9 @@ pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("
     var private = @import("pull.zig").Registry{ .basic = basic };
     defer if (basic.len != 0) private.deinit();
     const registry = if (basic.len == 0) anonymous else &private;
-    const digest = registry.download(store, ref, cancelled) catch |err| {
+    var output = @import("pull.zig").Output{ .fd = fd, .send = send };
+    const digest = registry.download(store, ref, cancelled, if (request.digest_only) null else &output) catch |err| {
+        if (err == error.ClientDisconnected) return err;
         var label: [194]u8 = undefined;
         const name = try ref.label(&label);
         std.log.warn("Wick pull failed for {s}: {s}", .{ name, @errorName(err) });
@@ -779,12 +813,14 @@ pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("
             error.PullTimeout => "504 Gateway Timeout",
             else => "502 Bad Gateway",
         };
-        var body: [512]u8 = undefined;
+        var body: [1024]u8 = @splat(0);
+        if (output.started) return send(fd, try formatPullFailure(&body, name, err, true));
         return respond(fd, status, try pullFailure(&body, name, err));
     };
     var progress: [128]u8 = undefined;
     const message = "{{\"status\":\"Digest: sha256:{s}\"}}\n";
     const body = try std.fmt.bufPrint(&progress, message, .{&digest});
+    if (output.started) return send(fd, body);
     return respond(fd, "200 OK", body);
 }
 
@@ -1016,6 +1052,7 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool) !void {
     self.start_pending = self.pool != null;
     self.detached.enabled = supervised;
     self.state = .running;
+    if (self.pool) |pool| pool.events.lifecycle(self, .start);
 }
 
 // The lifecycle worker and the kill reader take turns owning accept.
@@ -1202,7 +1239,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             'P' => {
                 if (self.pool == null) return error.BadGuestFrame;
                 try self.detached.policyFrame(self, data);
-                self.pool.?.events.publish(self);
+                self.pool.?.events.policy(self);
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
@@ -1216,7 +1253,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                 const old = self.detached.health_state.Status;
                 try self.detached.healthFrame(data);
                 if (self.pool) |pool| {
-                    if (old != self.detached.health_state.Status) pool.events.publish(self);
+                    if (old != self.detached.health_state.Status) pool.events.health(self);
                 }
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
@@ -1627,7 +1664,11 @@ pub fn markExited(self: *Server, code: u8) void {
     self.connected = false;
     close(self.attached);
     self.attached = -1;
+    const running = self.state == .running;
     self.state = .exited;
+    if (running) {
+        if (self.pool) |pool| pool.events.lifecycle(self, .die);
+    }
 }
 
 pub fn replyWait(self: *Server) !void {

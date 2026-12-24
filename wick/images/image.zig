@@ -175,7 +175,7 @@ pub const Store = struct {
         defer file.close(self.io);
         const stat = try file.stat(self.io);
         if (stat.kind != .file or stat.size != item.size) return error.CorruptCache;
-        if (source.verified.hit(digest, stat)) return;
+        if (source.verified.hit(digest, stat)) return source.layerDone(item.digest, false);
         if (!fresh) {
             var map = try file.createMemoryMap(self.io, .{
                 .len = item.size,
@@ -185,6 +185,7 @@ pub const Store = struct {
             if (!eq(&hash(map.memory), &digest)) return error.CorruptCache;
         }
         source.verified.remember(digest, stat);
+        try source.layerDone(item.digest, fresh);
     }
 
     fn verify(self: Store, source: anytype, manifest: Manifest, arena: Allocator, builder: ?*launch.Builder) !void {

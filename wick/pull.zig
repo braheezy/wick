@@ -8,10 +8,39 @@ const image = @import("images/image.zig");
 const Str = []const u8;
 pub const idle_seconds = 120;
 
+// Docker Engine API v1.52 ImageCreate JSON messages. The download task
+// exclusively borrows the response socket until the watchdog and task join.
+// Defer the 200 header until layer work so auth and lookup retain HTTP errors.
+pub const Output = struct {
+    fd: i32,
+    send: *const fn (i32, Str) anyerror!void,
+    started: bool = false,
+
+    fn update(self: *Output, digest: Str, status: Str, current: usize, total: usize) !void {
+        var bytes: [256]u8 = @splat(0);
+        var writer = std.Io.Writer.fixed(&bytes);
+        const detail = struct { current: usize, total: usize };
+        const progress: ?detail = if (total == 0) null else .{ .current = current, .total = total };
+        try std.json.Stringify.value(.{
+            .id = digest[7..19],
+            .status = status,
+            .progressDetail = progress,
+        }, .{ .emit_null_optional_fields = false }, &writer);
+        try writer.writeByte('\n');
+        if (!self.started) {
+            self.started = true;
+            try self.send(self.fd, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n");
+        }
+        try self.send(self.fd, writer.buffered());
+    }
+};
+
 // The download and watchdog borrow this value until Select.cancelDiscard
 // joins both tasks. Only the timestamp crosses threads.
 const Progress = struct {
     last_ms: std.atomic.Value(i64),
+    output: ?*Output = null,
+    digest: Str = "",
 
     fn mark(self: *Progress, io: std.Io) void {
         self.last_ms.store(std.Io.Clock.awake.now(io).toMilliseconds(), .monotonic);
@@ -121,7 +150,15 @@ const Hub = struct {
         const auth = [_]std.http.Header{.{ .name = "Authorization", .value = self.bearer }};
         const start = std.Io.Clock.boot.now(self.client.io);
         defer self.registry_ns += start.durationTo(std.Io.Clock.boot.now(self.client.io)).toNanoseconds();
+        self.progress.digest = digest;
+        if (self.progress.output) |output| try output.update(digest, "Pulling fs layer", 0, 0);
         try stream(self.client, url, &auth, size, out, self.progress);
+    }
+
+    pub fn layerDone(self: *Hub, digest: Str, fresh: bool) !void {
+        if (self.progress.output) |output| {
+            try output.update(digest, if (fresh) "Pull complete" else "Already exists", 0, 0);
+        }
     }
 
     fn stream(
@@ -154,10 +191,18 @@ const Hub = struct {
         if (response.head.content_length) |n| if (n != size) return error.SizeMismatch;
         const reader = response.reader(&.{});
         var remaining = size;
+        var next_ms: i64 = 0;
         while (remaining != 0) {
             const n = try reader.stream(out, .limited(remaining));
             if (n != 0) progress.mark(client.io);
             remaining -= n;
+            if (progress.output) |output| {
+                const now = progress.last_ms.load(.monotonic);
+                if (remaining == 0 or now >= next_ms) {
+                    try output.update(progress.digest, "Downloading", size - remaining, size);
+                    next_ms = now + 100;
+                }
+            }
         }
         var extra: [1]u8 = undefined;
         if (try reader.readSliceShort(&extra) != 0) return error.SizeMismatch;
@@ -269,11 +314,11 @@ pub const Registry = struct {
             std.mem.eql(u8, name, self.repository[0..self.repository_len]);
     }
 
-    pub fn download(self: *Registry, store: image.Store, ref: image.Ref, cancelled: ?*const std.atomic.Value(bool)) ![64]u8 {
+    pub fn download(self: *Registry, store: image.Store, ref: image.Ref, cancelled: ?*const std.atomic.Value(bool), output: ?*Output) ![64]u8 {
         try ref.validate();
         const Io = std.Io;
         const Result = union(enum) { pull: anyerror![64]u8, timer: Io.Cancelable!void };
-        var progress = Progress{ .last_ms = .init(Io.Clock.awake.now(store.io).toMilliseconds()) };
+        var progress = Progress{ .last_ms = .init(Io.Clock.awake.now(store.io).toMilliseconds()), .output = output };
         var results: [2]Result = undefined;
         var pending = Io.Select(Result).init(store.io, &results);
         errdefer self.deinit();
@@ -426,6 +471,7 @@ pub fn main(init: std.process.Init) !void {
     const digest = try registry.download(
         .{ .io = init.io, .allocator = init.gpa, .dir = dir },
         ref,
+        null,
         null,
     );
     std.debug.print("docker.io/{s}{s}:{s} linux/arm64 sha256:{s}\n", .{

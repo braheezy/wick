@@ -331,13 +331,16 @@ pub const Response = struct {
         if (c.connect(fd, @ptrCast(&address), address.sun_len) != 0) return error.ConnectionFailed;
         const connection: Str = if (expected == 101) "Upgrade\r\nUpgrade: tcp" else "close";
         var header: [@import("compose/wire.zig").query_max + 8704]u8 = undefined;
+        // The native response reader buffers metadata, so ask for the final
+        // digest only. Docker clients get a stream of per-layer updates.
+        const pull_header: Str = if (std.mem.startsWith(u8, route, "/images/create?")) "X-Wick-Pull: digest\r\n" else "";
         const auth = options.auth;
         if (std.mem.indexOfAny(u8, auth, "\r\n") != null) return error.InvalidAuth;
         const message = try std.fmt.bufPrint(
             &header,
             "{s} /v1.52{s} HTTP/1.1\r\nHost: localhost\r\nConnection: {s}\r\n" ++
-                "{s}{s}{s}Content-Type: application/{s}\r\nContent-Length: {d}\r\n\r\n",
-            .{ method, route, connection, if (auth.len == 0) "" else "X-Registry-Auth: ", auth, if (auth.len == 0) "" else "\r\n", if (options.tar) "x-tar" else "json", body.len },
+                "{s}{s}{s}{s}Content-Type: application/{s}\r\nContent-Length: {d}\r\n\r\n",
+            .{ method, route, connection, pull_header, if (auth.len == 0) "" else "X-Registry-Auth: ", auth, if (auth.len == 0) "" else "\r\n", if (options.tar) "x-tar" else "json", body.len },
         );
         try writeAll(fd, message);
         try writeAll(fd, body);

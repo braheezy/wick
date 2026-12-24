@@ -731,6 +731,7 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
                 return .client;
             }
             if (self.idle(server)) {
+                if (server.activation) |activation| activation.idle = true;
                 server.stopping = true;
                 return .client;
             }

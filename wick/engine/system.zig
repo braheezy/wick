@@ -22,6 +22,7 @@ pub fn version(fd: i32) !void {
 
 const Info = struct {
     Name: Str = "wick",
+    SystemTime: Str,
     ServerVersion: Str = release,
     // Buildx v0.39.1 util/dockerutil/features.go uses DriverStatus to
     // distinguish the Docker exporter from an OCI snapshotter.
@@ -71,7 +72,11 @@ fn countImages(cache: *catalog.Cache, store: image.Store) !usize {
 
 pub fn info(server: *Server, store: image.Store, fd: i32) !void {
     const primary = server.primary();
+    const c = @import("c");
+    var timestamp: [31]u8 = @splat(0);
+    const now = c.clock_gettime_nsec_np(c.CLOCK_REALTIME);
     var result = Info{
+        .SystemTime = std.mem.trimEnd(u8, @import("timestamp.zig").stamp(now, &timestamp), " "),
         .NCPU = primary.guest_cpus,
         .MemTotal = primary.guest_bytes,
         .Images = try countImages(&primary.catalog, store),
@@ -86,7 +91,7 @@ pub fn info(server: *Server, store: image.Store, fd: i32) !void {
 }
 
 test "info counts each occupied slot once including paused and never-started containers" {
-    var info_value = Info{ .NCPU = 2, .MemTotal = 8 << 30, .Images = 0 };
+    var info_value = Info{ .SystemTime = "", .NCPU = 2, .MemTotal = 8 << 30, .Images = 0 };
     var slot = Server{ .listener = -1 };
     info_value.record(&slot);
     slot.state = .created;

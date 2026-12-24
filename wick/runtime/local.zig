@@ -139,6 +139,10 @@ const State = struct {
         try std.Io.Dir.cwd().writeFile(s.io, .{ .sub_path = pid_file, .data = try fmt(s.a, "{d}", .{child.id.?}) });
     }
 
+    fn idle(s: State) !bool {
+        return c.access((try s.path("engine.idle")).ptr, c.F_OK) == 0;
+    }
+
     fn engine(s: State) !void {
         const running = try s.helper("wick-engine") != null;
         if (running and s.project != null) return error.RestartForProjectChange;
@@ -155,6 +159,11 @@ const State = struct {
                 try @import("disk.zig").create(s.io, .cwd(), disk, .{});
             }
             try s.clearSocket("docker.sock");
+            // A killed helper can leave a stale marker. The launch lock and
+            // socket check exclude another live managed listener here.
+            std.Io.Dir.cwd().deleteFile(s.io, try s.path("engine.idle")) catch |err| {
+                if (err != error.FileNotFound) return err;
+            };
             const volume = try fmt(s.a, "volumes={s}", .{disk});
             const images = try fmt(s.a, "store={s}", .{store});
             const base = [_]Str{ exe, stage, image, "slots=32", volume, "managed" };
@@ -309,10 +318,12 @@ fn status(s: State, cmd: Command) !Str {
     const prefix = s.prefix;
     // Status polling must not count as client activity and pin an idle VM.
     const engine = try s.helper("wick-engine");
-    const active = engine != null and c.access(host[7..].ptr, c.F_OK) == 0;
+    const sleeping = engine != null and try s.idle();
+    const active = engine != null and !sleeping and c.access(host[7..].ptr, c.F_OK) == 0;
     if (active and cmd == .doctor) try @import("../compose/execute.zig").verifyEngine(host);
     try client.writeAll(1, if (active) "running\n" else "stopped\n");
     if (cmd == .doctor) {
+        if (sleeping) try client.writeAll(1, "Idle VM. A Docker connection will start it.\n");
         if (active and engine.?.previous) {
             try client.writeAll(1, "Engine update pending until idle shutdown or wick engine restart.\n");
         }

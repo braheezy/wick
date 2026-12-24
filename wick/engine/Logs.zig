@@ -143,6 +143,7 @@ const History = struct {
     }
 };
 
+pub const parseInstant = Options.instant;
 pub const stamp = @import("timestamp.zig").stamp;
 
 // Batch small lines. Never wait for a log reader on the lifecycle worker.

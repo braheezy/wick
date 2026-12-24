@@ -469,11 +469,10 @@ fn commit(ctx: *Create, next: u8) !void {
     const fd = ctx.fd;
     const value = ctx.value;
     const detached = &ctx.detached;
-    errdefer self.clearStage();
-    const pending = try self.primary().volume_store.mountAll(fd, ctx.selected.slice());
-    if (pending) {
-        self.primary().volume_store.slot_index = self.index;
-    } else try self.created(fd);
+    const pending = self.primary().volume_store.mountAll(fd, ctx.selected.slice()) catch |err| {
+        self.clearStage();
+        return err;
+    };
     self.execution = .{};
     self.detached.logs.clear();
     std.debug.assert(self.detached.labels.json.len == 0);
@@ -497,4 +496,12 @@ fn commit(ctx: *Create, next: u8) !void {
     self.automatic = value.HostConfig.AutoRemove;
     self.number = next;
     self.state = .created;
+    // Publish the response and event only once the slot holds the new
+    // identity and labels. Pending mounts complete through Volumes.reply.
+    if (pending) {
+        self.primary().volume_store.slot_index = self.index;
+    } else {
+        errdefer self.cancelCreate();
+        try self.created(fd);
+    }
 }

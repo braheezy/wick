@@ -111,7 +111,7 @@ pub const Query = struct {
         return result;
     }
 
-    fn collect(self: *Query, values: std.json.Value, kind: List.Kind) !void {
+    pub fn collect(self: *Query, values: std.json.Value, kind: List.Kind) !void {
         switch (values) {
             .object => |set| {
                 if (set.count() == 0) return error.UnsupportedListFilter;

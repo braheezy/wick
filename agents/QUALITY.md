@@ -99,8 +99,10 @@ creates a private socket, a persistent image store and a sparse 1 GiB
 volume disk. No login agent or environment export is required. Native
 Compose uses the same engine. An explicit DOCKER_HOST selects a separate
 endpoint. `wick docker setup` creates a context without switching to it.
-Use `docker --context wick ps` with the engine running. External clients
-cannot cold-start Wick. Wick handles containers, resources, registry operations
+After idle shutdown, `docker --context wick ps` or Compose wakes the VM
+through the existing per-user listener. An explicit `wick engine stop`
+closes the socket. Run `wick engine start` to restore it.
+Wick handles containers, resources, registry operations
 and build orchestration in Zig. Python is only used by development tools.
 Run `python3 -B wick/harness/disk_roots_test.py zig-out/bin/wick` with
 a complete managed runtime, Docker CLI, hypervisor access, registry access
@@ -114,17 +116,21 @@ wick-engine and wick-builder. The Docker CLI is optional for
 interoperability tests. Engine API support still determines which requests work.
 
 - `wick engine status` is passive. Use `doctor`, `logs` or `socket` for diagnosis.
+  A powered-down VM reports `stopped`. The doctor output distinguishes
+  idle socket activation from an explicit stop.
   `wick engine logs` reads the last 100 lines of `~/.wick/wick-engine.log`
   directly, including any unfinished final line.
 - After an upgrade, Wick reuses the running engine and reports a pending
-  update in `wick engine doctor`. The next start after idle shutdown uses
-  the installed runtime. To switch sooner, stop workloads and run
+  update in `wick engine doctor`. A helper whose executable was removed
+  retires on idle shutdown. To switch immediately, stop workloads and run
   `wick engine restart`. Repeating `wick docker setup` preserves a matching
   context and refuses to replace one pointing elsewhere.
 - `wick engine config --cpus 4 --memory 4G --idle-seconds 600` saves settings.
   Apply with `wick engine restart` after stopping workloads. Defaults are
   two CPUs, 8 GiB, 32 slots and ten minutes idle. Zero disables the timer.
-  Only empty pools can stop automatically. Stopping the engine discards
+  Only empty pools can stop automatically. The helper retains the socket,
+  kernel and pinned project grant while idle. Each wake reads the latest
+  settings and mounts the volume disk again. Stopping the engine discards
   live container state. Images and named volumes survive.
 - `wick engine restart --project-ro "$PWD"` grants a single project root
   for that session. Use `--project-rw` only for intentional writable access.
