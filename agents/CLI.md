@@ -32,7 +32,7 @@ NOTICE alongside the JSON diff.
 The extractor calls `newDockerCommand` in `cmd/docker/docker.go` and
 `HandleGlobalFlags` in `cli/cobra.go` with empty arguments and a synthetic
 HOME of `/wick-snapshot`. It records Cobra command paths before plugin
-discovery and server-specific filtering. Compose and Buildx need separate
+discovery and server-specific filtering. Compose (below) and Buildx need separate
 sources. Built-in forwarding commands can still appear.
 
 Flags are local declarations, including hidden flags. Inherited flags
@@ -47,3 +47,50 @@ hostname. Keep these cases in parser tests.
 
 Treat usage strings as documentation. Custom value parsers, positional
 validation, dynamic defaults and handler semantics require separate review.
+
+## Docker Compose
+
+Inspect the checked-in Compose snapshot without Go or a running daemon.
+
+```sh
+python3 src/wick/compat/inventory.py --compose
+python3 src/wick/compat/inventory.py --compose --command up
+python3 src/wick/compat/inventory.py --compose --command 'bridge transformations list'
+```
+
+The snapshot in `src/wick/compat/compose/commands.json` uses the same schema
+with paths rooted at `docker compose`. The extractor follows
+[docker/compose v5.8.1 cmd/main.go](https://github.com/docker/compose/blob/v5.8.1/cmd/main.go)
+and registers RootCommand and HooksCommand. Counts include hidden entries
+such as alpha and docker-cli-plugin-hooks. The route comparison reads
+`src/wick/compose/plan.zig` and accounts for watch, version, config and
+pull separately in `src/wick/compose/cli.zig`. Wick's plan is an extension.
+
+Compose requires Go 1.26.11 or newer and omits vendored modules. Populate
+the Go module cache once using the verified archive and its go.sum.
+Run these commands from the repository root.
+
+```sh
+archive=/tmp/wick-compose-581.tgz
+curl -fL https://codeload.github.com/docker/compose/tar.gz/refs/tags/v5.8.1 -o "$archive"
+(
+  set -e
+  echo "5ed75d95a0aface6495a2aefc0a46c1fb56d0889abdf0840dc02c372a2ae7430  $archive" | shasum -a 256 -c -
+  cd "$(mktemp -d)"
+  tar -xzf "$archive" --strip-components=1
+  go build -mod=readonly ./cmd/compose
+)
+```
+
+The drift check runs offline. Append `--write` to refresh the snapshot.
+
+```sh
+python3 src/wick/compat/inventory.py --compose --archive /tmp/wick-compose-581.tgz
+```
+
+Extraction uses noninteractive input and output. For example,
+[exec.go](https://github.com/docker/compose/blob/v5.8.1/cmd/compose/exec.go)
+sets the no-tty default from the output terminal and accepts the legacy
+no-TTY spelling via a normalization function. Only the canonical flag
+appears in the snapshot. Preserve terminal detection and legacy spelling
+when implementing the parser.
