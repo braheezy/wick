@@ -10,7 +10,7 @@ interactive navigation or complex text layout becomes necessary.
 
 - Auto selects inline output for an interactive stdout, plain output for
   pipes and dumb terminals. Respect NO_COLOR and Wick's color setting.
-  Compose accepts --progress auto, plain, json or quiet. Plain keeps action
+  Compose accepts --progress auto, layers, plain, json or quiet. Plain keeps action
   lines for scripts. Quiet suppresses progress while preserving service logs.
   JSON emits one object per line. Diagnostics belong on stderr.
 - Dry runs describe intent. Live actions begin at dispatch and complete only
@@ -20,7 +20,7 @@ interactive navigation or complex text layout becomes necessary.
 - Use the same stable service color in progress and logs. Never rely on
   color alone. Fall back to a short display in narrow windows. Avoid
   control bytes from project metadata, credentials and command arguments.
-- Byte counters describe individual layers. Distinguish downloading from
+- Byte counters describe image transfers and individual layers. Distinguish downloading from
   verification and container preparation. Show a percentage only with a
   measured total. Guest extraction needs a separate guest progress source.
   Do not infer it from the registry transfer.
@@ -76,9 +76,20 @@ keep the display inline. On completion the renderer releases the terminal
 before foreground log streaming begins. Ctrl+C starts a new stop display.
 
 [The pull decoder](../src/wick/progress/pull.zig) accepts partial messages
-and verifies the final digest record. The bar resets at each layer. Its
-number is the observed layer order and the speed is an average for the
-current transfer. Container preparation currently has an elapsed timer.
+and verifies the final digest record. Each image has a bar spanning all
+missing compressed layers. The engine predicts the total from the manifest
+and local blob sizes, counting duplicate digests once. It corrects the total
+as layers open, including cache hits from concurrent pulls and bytes received
+before a retry. These predictions never replace digest verification.
+Registry metadata and guest extraction are excluded.
+
+After 250 ms the renderer can show average bytes per second since the first
+uncached layer started and round remaining seconds up. Narrow displays drop
+details first. Use `--progress=layers` to see the active layer's position,
+short digest, status and available byte counts. Redirecting that mode emits
+plain layer records. Older engines fall back to per-layer bars.
+
+Container preparation currently has an elapsed timer.
 The guest does not send extraction byte counts. BuildKit reports observed
 vertices and cache hits. A build may discover more vertices as it runs.
 
@@ -86,13 +97,23 @@ vertices and cache hits. A build may discover more vertices as it runs.
 wick compose up
 wick compose --progress plain up -d
 wick compose pull --progress=json
+wick compose pull --progress=layers
+wick pull --progress=layers alpine
 wick compose build --progress=quiet
 NO_COLOR=1 wick compose up
 ```
 
 JSON progress uses `action`, `name`, `replica` and `phase`. Layer events
 include the short layer ID in `layer` and byte counts in `current` and
-`total`. A zero total means unknown. Foreground `stdout` and `stderr`
+`total`. A zero layer total means unknown. Wick requests the ImageCreate
+extension with `X-Wick-Pull: aggregate`. Only opted-in responses include
+`wickTransfer`. The CLI exposes it as `transfer` with image byte counts
+`downloaded` and `total`, one-based `layer`, `layers` and the number of
+cached layers observed so far in `cached`. A fully cached image transfers
+zero bytes. The CLI adds `estimate.remaining`, `bytes_per_second` and
+`eta_seconds`. Unavailable estimates are null.
+
+Foreground `stdout` and `stderr`
 events carry base64 in `detail`. Decode each chunk before joining the
 bytes for a service, replica and stream. Endpoint events contain a
 loopback address in `detail`. HTTP schemes are hints based on guest ports,

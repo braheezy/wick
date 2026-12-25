@@ -212,6 +212,8 @@ pub const Store = struct {
             // blob is read on this path. The guest checks archive diff IDs.
             if (b.base != null) return;
         }
+        if (comptime @hasDecl(std.meta.Child(@TypeOf(source)), "planLayers"))
+            try source.planLayers(self, manifest.layers);
         for (manifest.layers, config.rootfs.diff_ids) |layer, diff_id| {
             _ = try key(diff_id);
             const raw = eq(layer.mediaType, "application/vnd.oci.image.layer.v1.tar");

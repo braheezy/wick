@@ -3,10 +3,13 @@
 const std = @import("std");
 const Str = []const u8;
 const Terminal = @This();
+const Transfer = @import("transfer.zig");
 const Writer = std.Io.Writer;
 pub const Phase = enum { started, completed, failed, progress };
 pub const Event = struct {
     action: Str,
+    transfer: ?Transfer = null,
+    estimate: ?Transfer.Estimate = null,
     dependency: Str = "",
     retained: bool = false,
     reason: Str = "",
@@ -43,6 +46,8 @@ const Row = struct {
     layer: [12]u8 = @splat(0),
     ordinal: usize = 0,
     layer_ms: u64 = 0,
+    transfer: ?Transfer = null,
+    first_ms: ?u64 = null,
     start: u64 = 0,
     end: u64 = 0,
     phase: Phase = .started,
@@ -57,6 +62,10 @@ pub fn tint(name: Str) Str {
     return palette[std.hash.Wyhash.hash(0, name) % palette.len];
 }
 project: Str,
+expanded: bool = false,
+pulled: usize = 0,
+cached: usize = 0,
+received: u128 = 0,
 color: bool,
 start: u64,
 lines: usize = 0,
@@ -166,11 +175,16 @@ pub fn update(self: *Terminal, e: Event, now: u64) void {
         r.ordinal += 1;
         r.layer_ms = now;
     }
+    if (e.transfer) |sample| {
+        r.transfer = sample;
+        if (r.first_ms == null and sample.total > 0 and !eq(u8, e.detail, "Already exists")) r.first_ms = now;
+    }
     if (e.reason.len != 0 and e.phase != .failed) {
         r.recreated = e.phase == .completed and eq(u8, e.action, "start");
         const status = std.fmt.bufPrint(&buf, "{s} - {s}", .{ if (r.recreated) @as(Str, "Recreated") else "Recreating", replacement(e) }) catch verb(e);
         copy(&r.status, status);
     } else copy(&r.status, verb(e));
+    if (e.phase == .completed and (eq(u8, e.action, "pull") or eq(u8, e.action, "image") or eq(u8, e.action, "cache"))) self.finishImage(r, e);
     r.phase = e.phase;
     r.current = e.current;
     r.total = e.total;
@@ -215,7 +229,9 @@ fn row(self: *const Terminal, out: *Writer, r: *const Row, width: usize, now: u6
     try out.splatByteAll(' ', n - label.len + 2);
     const status = std.mem.sliceTo(&r.status, 0);
     const span = width - n - 8;
-    if (r.total > 0 and span >= 28) {
+    if (r.phase == .progress and r.transfer != null and r.transfer.?.total > 0 and span >= 16) {
+        try self.aggregate(out, r, span, now);
+    } else if (r.total > 0 and span >= 28) {
         try self.bar(out, r, span, now);
     } else {
         const timed = span > 28 and status.len + 11 <= span;
@@ -267,26 +283,15 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
         if (final) try out.writeAll(if (self.failed) "Failed\n" else "Done\n");
         return;
     }
-    var title_buf: [32]u8 = @splat(0);
-    copy(&title_buf, self.project);
-    const title = title_buf[0..@min(self.project.len, if (width < 52) width / 2 else @min(width - 32, 32))];
-    try out.print("{s}◆ {s}{s}", .{ self.paint("\x1b[1;96m"), title, self.paint("\x1b[0m") });
-    if (width >= 52) {
-        if (self.failed) {
-            try out.writeAll("  Failed  ");
-        } else if (self.running) |n| {
-            try out.print("  {d} running  ", .{n});
-            if (self.recreated != 0 and width >= 80) try out.print("· {d} recreated  ", .{self.recreated});
-        } else if (final) {
-            try out.print("  {d} {s}  ", .{ self.completed, self.outcome });
-        } else try out.writeAll("  ");
-
-        try duration(out, now -| self.start);
-    }
-    try out.writeByte('\n');
-    self.lines = 1;
+    try self.heading(out, width, now, final);
     const height = size[0] - 1;
     if (final and !self.failed) {
+        if (self.pulled + self.cached > 0 and self.lines < height) {
+            var buf: [128]u8 = @splat(0);
+            const summary = try std.fmt.bufPrint(&buf, "  {d} pulled · {d} cached · {f} transferred", .{ self.pulled, self.cached, sizeOf(self.received) });
+            if (summary.len <= width) try out.print("{s}\n", .{summary}) else try out.print("  {d} pulled  {d} cached\n", .{ self.pulled, self.cached });
+            self.lines += 1;
+        }
         for (self.changes[0..@min(self.recreated, self.changes.len)]) |*r| {
             if (self.lines < height) try self.render(out, r, width, now);
         }
@@ -311,16 +316,21 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
         }
         return;
     }
+    var detail_lines = height -| (self.count + self.consumers + 4);
     for ([_]Group{ .Runtime, .Images, .Services }) |group| {
-        var heading = false;
+        var labeled = false;
         for (self.rows[0..self.count]) |*r| {
             if (r.group != group) continue;
-            if (!heading) {
+            if (!labeled) {
                 try out.print("  {s}{s}{s}\n", .{ self.paint("\x1b[1m"), @tagName(group), self.paint("\x1b[0m") });
                 self.lines += 1;
-                heading = true;
+                labeled = true;
             }
             try self.render(out, r, width, now);
+            if (self.expanded and r.phase == .progress and r.ordinal != 0 and detail_lines > 0) {
+                try self.layerDetail(out, r, width);
+                detail_lines -= 1;
+            }
         }
     }
     try self.dependents(out, width, height, now);
@@ -340,6 +350,27 @@ fn dependents(self: *Terminal, out: *Writer, width: usize, height: usize, now: u
         try out.print("    +{d} more services\n", .{self.consumers - self.waiting.len});
         self.lines += 1;
     }
+}
+
+test "expanded details leave space for active services on a short display" {
+    var view = Terminal{ .project = "demo", .color = false, .start = 0, .expanded = true };
+    var buf: [4096]u8 = @splat(0);
+    var out = Writer.fixed(&buf);
+    view.update(.{ .name = "wick", .action = "engine" }, 0);
+    for ([_]Str{ "first", "second", "third" }) |name| {
+        view.update(.{
+            .name = name,
+            .action = "layer",
+            .layer = "0123456789ab",
+            .phase = .progress,
+            .transfer = .{ .downloaded = 1, .total = 4, .layer = 1, .layers = 2, .cached = 0 },
+        }, 0);
+    }
+    view.update(.{ .name = "web", .action = "start" }, 0);
+    try view.frame(&out, .{ 11, 90 }, 500, false);
+    try std.testing.expect(view.lines <= 10);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "web") != null);
+    try std.testing.expectEqual(1, std.mem.count(u8, out.buffered(), "Layer 1/2"));
 }
 
 test "terminal redraws, clips narrow rows and collapses successful work" {
@@ -388,4 +419,104 @@ test "successful readiness preserves recreation reasons in scrollback" {
     try view.frame(&out, .{ 20, 80 }, 200, true);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "1 recreated") != null);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "configuration changed") != null);
+}
+
+const Size = struct {
+    value: u128,
+    pub fn format(self: Size, out: *Writer) !void {
+        const units = [_]Str{ "B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB" };
+        var unit: usize = 0;
+        var scale: u128 = 1;
+        while (unit + 1 < units.len and self.value / scale >= 1024) : (unit += 1) scale *= 1024;
+        const amount = self.value / scale;
+        try out.print("{d}", .{amount});
+        if (unit > 0 and amount < 10 and self.value % scale != 0) try out.print(".{d}", .{self.value % scale * 10 / scale});
+        try out.print(" {s}", .{units[unit]});
+    }
+};
+fn sizeOf(n: u128) Size {
+    return .{ .value = n };
+}
+
+fn finishImage(self: *Terminal, r: *Row, e: Event) void {
+    if (eq(u8, e.action, "cache")) {
+        self.cached += 1;
+        return;
+    }
+    const sample = r.transfer orelse return;
+    if (sample.downloaded == 0) {
+        self.cached += 1;
+        copy(&r.status, "Cached");
+        return;
+    }
+    self.pulled += 1;
+    self.received += sample.downloaded;
+    var buf: [96]u8 = @splat(0);
+    const text = std.fmt.bufPrint(&buf, "Pulled  {f}", .{sizeOf(sample.downloaded)}) catch "Pulled";
+    copy(&r.status, text);
+}
+
+fn aggregate(self: *const Terminal, out: *Writer, r: *const Row, span: usize, now: u64) !void {
+    const sample = r.transfer.?;
+    const percent: usize = @intCast(@as(u128, sample.downloaded) * 100 / sample.total);
+    const elapsed = now -| (r.first_ms orelse now);
+    const estimate = sample.estimate(elapsed);
+    try out.writeAll(self.paint("\x1b[96m"));
+    for (0..10) |i| try out.writeAll(if (i < percent / 10) "━" else "─");
+    try out.print("{s} {d:>3}%", .{ self.paint("\x1b[0m"), percent });
+    var buf: [128]u8 = @splat(0);
+    var text = Writer.fixed(&buf);
+    if (estimate.remaining == 0) {
+        try text.print("  {f}", .{sizeOf(sample.total)});
+    } else {
+        try text.print("  {f} left", .{sizeOf(estimate.remaining)});
+    }
+    if (text.buffered().len + 15 > span) return;
+    var used = text.buffered().len;
+    if (estimate.bytes_per_second) |rate| {
+        try text.print("  {f}/s", .{sizeOf(rate)});
+        if (text.buffered().len + 15 <= span) used = text.buffered().len;
+        if (estimate.remaining != 0) {
+            const seconds = estimate.eta_seconds.?;
+            try text.print("  ETA {d}s", .{seconds});
+            if (text.buffered().len + 15 <= span) used = text.buffered().len;
+        }
+    }
+    try out.writeAll(text.buffered()[0..used]);
+}
+
+fn layerDetail(self: *Terminal, out: *Writer, r: *const Row, width: usize) !void {
+    if (width < 46) return;
+    const sample = r.transfer orelse return;
+    var buf: [256]u8 = @splat(0);
+    var text = Writer.fixed(&buf);
+    try text.print("Layer {d}/{d}  {s}  {s}", .{ sample.layer, sample.layers, &r.layer, std.mem.sliceTo(&r.status, 0) });
+    if (r.total != 0) try text.print("  {f} / {f}", .{ sizeOf(r.current), sizeOf(r.total) });
+    if (sample.cached != 0) try text.print("  {d} cached", .{sample.cached});
+    const content = text.buffered();
+    try out.print("    {s}└─ {s}{s}\n", .{ self.paint("\x1b[2m"), content[0..@min(content.len, width - 8)], self.paint("\x1b[0m") });
+    self.lines += 1;
+}
+
+fn heading(self: *Terminal, out: *Writer, width: usize, now: u64, final: bool) !void {
+    var title_buf: [32]u8 = @splat(0);
+    copy(&title_buf, self.project);
+    const title = title_buf[0..@min(self.project.len, if (width < 52) width / 2 else @min(width - 32, 32))];
+    try out.print("{s}◆ {s}{s}", .{ self.paint("\x1b[1;96m"), title, self.paint("\x1b[0m") });
+    if (width >= 52) {
+        if (self.failed) {
+            try out.writeAll("  Failed  ");
+        } else if (self.running) |n| {
+            try out.print("  {d} running  ", .{n});
+            if (self.recreated != 0 and width >= 80) try out.print("· {d} recreated  ", .{self.recreated});
+        } else if (final and self.pulled + self.cached > 0) {
+            try out.writeAll("  ");
+        } else if (final) {
+            try out.print("  {d} {s}  ", .{ self.completed, self.outcome });
+        } else try out.writeAll("  ");
+
+        try duration(out, now -| self.start);
+    }
+    try out.writeByte('\n');
+    self.lines = 1;
 }

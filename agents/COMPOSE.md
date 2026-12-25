@@ -13,8 +13,9 @@ stopped containers with `wick compose ps -a`. Use `up -d` to detach or
 Interactive startup shows live [Wick progress](PROGRESS.md), then switches
 to service logs. Use `wick compose up --progress=plain` for action lines,
 `--progress=json` for newline-delimited events or `--progress=quiet` to
-hide progress. Redirected stdout defaults to plain output. The layer
-counter and bar track individual downloads. A cached image skips the bar.
+hide progress. Redirected stdout defaults to plain output. The bar tracks
+the missing bytes for each image. Use `wick compose pull --progress=layers`
+to see the active layer below it. A cached image skips the bar.
 
 Native foreground startup uses the host clock for the ContainerLogs
 `since` filter. The Wick extension `wick_retries=1` keeps the same follower

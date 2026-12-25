@@ -4,8 +4,10 @@ const std = @import("std");
 const report = @import("report.zig");
 const Str = []const u8;
 const Decoder = @This();
+const Transfer = @import("transfer.zig");
 const Message = struct {
     status: Str = "",
+    wickTransfer: ?Transfer = null,
     id: Str = "",
     @"error": ?Str = null,
     progressDetail: ?struct { current: u64, total: u64 } = null,
@@ -14,6 +16,7 @@ image: Str,
 line: [2048]u8 = @splat(0),
 used: usize = 0,
 digest: bool = false,
+start_ms: ?u64 = null,
 
 pub fn feed(self: *Decoder, bytes: Str) !void {
     var rest = bytes;
@@ -45,9 +48,17 @@ fn consume(self: *Decoder) !void {
         return;
     }
     if (m.status.len == 0 or m.id.len != 12) return error.InvalidPullMessage;
+    for (m.id) |ch| if (!std.ascii.isHex(ch)) return error.InvalidPullMessage;
     const detail = m.progressDetail;
     if (detail) |d| if (d.current > d.total) return error.InvalidPullMessage;
-    report.emit(.{ .action = "layer", .phase = .progress, .name = self.image, .detail = m.status, .layer = m.id, .current = if (detail) |d| d.current else 0, .total = if (detail) |d| d.total else 0 });
+    var estimate: ?Transfer.Estimate = null;
+    if (m.wickTransfer) |sample| {
+        try sample.validate();
+        const ms = report.now();
+        if (self.start_ms == null and sample.total > 0 and !std.mem.eql(u8, m.status, "Already exists")) self.start_ms = ms;
+        estimate = sample.estimate(ms -| (self.start_ms orelse ms));
+    }
+    report.emit(.{ .transfer = m.wickTransfer, .estimate = estimate, .action = "layer", .phase = .progress, .name = self.image, .detail = m.status, .layer = m.id, .current = if (detail) |d| d.current else 0, .total = if (detail) |d| d.total else 0 });
 }
 
 test "fragmented pull messages require a final digest and propagate late failures" {

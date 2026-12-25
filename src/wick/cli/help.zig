@@ -142,7 +142,7 @@ const Page = struct {
         try self.option("-p, --project-name NAME", "Set the project name");
         try self.option("    --env-file FILE", "Load variables from a file");
         try self.option("    --profile NAME", "Enable a service profile");
-        try self.option("    --progress MODE", "Progress output (auto, plain, json, quiet)");
+        try self.option("    --progress MODE", "Progress output (auto, layers, plain, json, quiet)");
         try self.option("    --parallel N", "Limit concurrent preparations");
         try self.option("    --dry-run", "Preview the plan");
     }

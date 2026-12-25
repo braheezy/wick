@@ -8,7 +8,7 @@ const write = @import("../client.zig").writeAll;
 const Str = []const u8;
 pub const Event = terminal.Event;
 pub const Phase = terminal.Phase;
-pub const Mode = enum { auto, plain, quiet, json };
+pub const Mode = enum { auto, plain, quiet, json, layers };
 const Color = @import("../cli/help.zig").Color;
 extern "c" fn isatty(fd: c_int) c_int;
 var mode: Mode = .auto;
@@ -28,7 +28,7 @@ fn unlock() void {
     if (std.c.pthread_mutex_unlock(&mutex) != .SUCCESS) unreachable;
 }
 // Darwin SDK time.h. Use the monotonic clock for durations.
-fn now() u64 {
+pub fn now() u64 {
     return c.clock_gettime_nsec_np(c.CLOCK_MONOTONIC) / std.time.ns_per_ms;
 }
 pub fn begin(request: Mode, project: Str, env: std.process.Environ, colors: Color) void {
@@ -38,14 +38,15 @@ pub fn begin(request: Mode, project: Str, env: std.process.Environ, colors: Colo
     broken = false;
     stopping = false;
     color = false;
-    if (request != .auto) return;
+    if (request != .auto and request != .layers) return;
+    mode = .auto;
     if (isatty(1) != 1 or std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb")) {
-        mode = .plain;
+        mode = if (request == .layers) .layers else .plain;
         return;
     }
     color = colors == .always or (colors == .auto and env.getPosix("NO_COLOR") == null);
     last_ms = 0;
-    display = .{ .project = project, .color = color, .start = now() };
+    display = .{ .expanded = request == .layers, .project = project, .color = color, .start = now() };
     thread = std.Thread.spawn(.{}, tick, .{}) catch null;
 }
 
@@ -92,7 +93,7 @@ pub fn check() !void {
     if (broken) return error.WriteFailed;
 }
 pub fn rich() bool {
-    return display != null or mode == .json;
+    return display != null or mode == .json or mode == .layers;
 }
 pub fn json() bool {
     return mode == .json;
@@ -107,6 +108,15 @@ pub fn prefix(a: std.mem.Allocator, service: Str, replica: u16, width: usize) !S
 fn line(e: Event, out: *std.Io.Writer) !void {
     if (mode == .json) {
         try std.json.Stringify.value(e, .{}, out);
+        return out.writeByte('\n');
+    }
+    if (mode == .layers and e.layer.len != 0) {
+        try out.print("{s} {s} {s}", .{ e.name, e.layer, e.detail });
+        if (e.total > 0) try out.print(" {d}/{d} B", .{ e.current, e.total });
+        if (e.transfer) |sample| {
+            try out.print("  layer {d}/{d}", .{ sample.layer, sample.layers });
+            if (sample.total > 0) try out.print("  image {d}/{d} B", .{ sample.downloaded, sample.total });
+        }
         return out.writeByte('\n');
     }
     if (std.mem.eql(u8, e.action, "engine") or std.mem.eql(u8, e.action, "ready") or std.mem.eql(u8, e.action, "cache")) return;

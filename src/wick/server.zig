@@ -257,6 +257,7 @@ pub const Request = struct {
     body: []const u8,
     registry_auth: []const u8 = "",
     digest_only: bool = false,
+    aggregate: bool = false,
     upload: bool = false,
     length: ?usize = null,
 
@@ -293,9 +294,11 @@ pub const Request = struct {
         const copy = std.mem.eql(u8, method, "PUT") and std.mem.startsWith(u8, path, "/containers/") and std.mem.endsWith(u8, std.mem.sliceTo(path, '?'), "/archive");
         var registry_auth: ?[]const u8 = null;
         var digest_only = false;
+        var aggregate = false;
         var chunked = false;
         var has_length = false;
         while (lines.next()) |line| {
+            if (std.ascii.eqlIgnoreCase(line, "X-Wick-Pull: aggregate")) aggregate = true;
             if (std.ascii.eqlIgnoreCase(line, "X-Wick-Pull: digest")) digest_only = true;
             const key = "X-Registry-Auth:";
             if (std.ascii.startsWithIgnoreCase(line, key)) {
@@ -328,7 +331,7 @@ pub const Request = struct {
         if (length > buffer.len - end - 4) return error.RequestTooLarge;
         if (count - end - 4 < length) return null;
         if (count - end - 4 != length) return error.BadRequest;
-        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "", .digest_only = digest_only };
+        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "", .digest_only = digest_only, .aggregate = aggregate };
     }
 };
 
@@ -801,7 +804,7 @@ pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("
     var private = @import("pull.zig").Registry{ .basic = basic };
     defer if (basic.len != 0) private.deinit();
     const registry = if (basic.len == 0) anonymous else &private;
-    var output = @import("pull.zig").Output{ .fd = fd, .send = send };
+    var output = @import("pull.zig").Output{ .fd = fd, .send = send, .aggregate = request.aggregate };
     const digest = registry.download(store, ref, cancelled, if (request.digest_only) null else &output) catch |err| {
         if (err == error.ClientDisconnected) return err;
         var label: [194]u8 = undefined;

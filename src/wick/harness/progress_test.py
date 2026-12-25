@@ -31,7 +31,7 @@ def respond(listener, route):
     return conn
 
 
-def exercise(binary, cwd, listener, mode, color=False, fail=False):
+def exercise(binary, cwd, listener, mode, color=False, fail=False, aggregate=False):
     command = [binary, "compose", "pull"]
     env = dict(HOME=str(cwd), TERM="xterm-256color", DOCKER_HOST=f"unix://{cwd}/sock")
     if not color:
@@ -40,7 +40,7 @@ def exercise(binary, cwd, listener, mode, color=False, fail=False):
         command += ["--progress", mode]
     master, slave = pty.openpty()
     resize(slave, 90)
-    output = subprocess.PIPE if mode else slave
+    output = slave if mode in (None, "layers") else subprocess.PIPE
     with subprocess.Popen(command, env=env, cwd=cwd, stdout=output, stderr=subprocess.PIPE) as proc:
         os.close(slave)
         try:
@@ -52,16 +52,26 @@ def exercise(binary, cwd, listener, mode, color=False, fail=False):
             with respond(listener, b"/images/create?") as conn:
                 message = dict(status="Downloading", id="123456789abc",
                                progressDetail=dict(current=524288, total=1048576))
+                if aggregate:
+                    message["wickTransfer"] = dict(layer=2, layers=4, cached=1,
+                                                   downloaded=524288, total=2097152)
                 packet = json.dumps(message).encode()
                 conn.sendall(packet[:15])
                 conn.sendall(packet[15:] + b"\n")
-                if not mode:
+                if output == slave:
                     for _ in range(12):
                         assert select.select([master], [], [], 2)[0]
                         before += os.read(master, 8192)
-                        if b"50%" in before:
+                        if (b"ETA " if aggregate else b"50%") in before:
                             break
-                    assert b"50%" in before and b"Layer 1" in before, before
+                    if aggregate:
+                        assert b"25%" in before and b"1.5 MiB left" in before, before
+                        assert b"/s" in before and b"ETA " in before, before
+                        assert (b"Layer 2/4" in before) == (mode == "layers"), before
+                        if mode == "layers":
+                            assert b"1 cached" in before, before
+                    else:
+                        assert b"50%" in before and b"Layer 1" in before, before
                     assert bool(re.search(rb"\x1b\[[0-9;]+m", before)) == color
                     resize(master, 32)
                     assert select.select([master], [], [], 2)[0]
@@ -73,6 +83,9 @@ def exercise(binary, cwd, listener, mode, color=False, fail=False):
             if mode == "json":
                 rows = [json.loads(line) for line in data.splitlines()]
                 assert rows[1]["current"] == 524288
+                if aggregate:
+                    assert rows[1]["transfer"] == message["wickTransfer"]
+                    assert rows[1]["estimate"]["remaining"] == 1572864
                 assert rows[-1]["phase"] == ("failed" if fail else "completed")
             if mode == "quiet":
                 assert data == b"", data
@@ -96,4 +109,6 @@ if __name__ == "__main__":
             exercise(binary_path, home, server, progress)
         exercise(binary_path, home, server, "json", fail=True)
         exercise(binary_path, home, server, None, color=True)
+        for progress in (None, "layers", "json"):
+            exercise(binary_path, home, server, progress, aggregate=True)
     print("Progress streaming, resize, color, plain, quiet, JSON and late errors passed")

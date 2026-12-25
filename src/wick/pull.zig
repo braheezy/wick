@@ -15,9 +15,11 @@ pub const Output = struct {
     fd: i32,
     send: *const fn (i32, Str) anyerror!void,
     started: bool = false,
+    aggregate: bool = false,
+    meter: Meter = .{},
 
     fn update(self: *Output, digest: Str, status: Str, current: usize, total: usize) !void {
-        var bytes: [256]u8 = @splat(0);
+        var bytes: [512]u8 = @splat(0);
         var writer = std.Io.Writer.fixed(&bytes);
         const detail = struct { current: usize, total: usize };
         const progress: ?detail = if (total == 0) null else .{ .current = current, .total = total };
@@ -25,6 +27,7 @@ pub const Output = struct {
             .id = digest[7..19],
             .status = status,
             .progressDetail = progress,
+            .wickTransfer = if (self.aggregate) self.meter.sample(current) else null,
         }, .{ .emit_null_optional_fields = false }, &writer);
         try writer.writeByte('\n');
         if (!self.started) {
@@ -129,6 +132,76 @@ const Verified = struct {
     }
 };
 
+// OCI image-spec v1.1.1 manifest.md. Predict missing payloads by full
+// digest, then correct each prediction when the store opens that layer.
+// Transfers are serial per image. Concurrent pulls can fill the cache.
+// No predictions participate in content verification or admission.
+const Meter = struct {
+    after: [image.layers_max]u128 = @splat(0),
+    layers: u8 = 0,
+    index: u8 = 0,
+    cached: u8 = 0,
+    received: u128 = 0,
+    active: u64 = 0,
+    partial: u64 = 0,
+
+    fn plan(self: *Meter, store: image.Store, layers: []const image.Descriptor) !void {
+        std.debug.assert(layers.len <= image.layers_max);
+        // A registry reconnect may retry an incomplete layer.
+        self.* = .{ .layers = @intCast(layers.len), .received = self.received + self.partial };
+        var missing: u128 = 0;
+        var i = layers.len;
+        while (i > 0) {
+            i -= 1;
+            self.after[i] = missing;
+            const layer = layers[i];
+            const digest = try image.key(layer.digest);
+            for (layers[0..i]) |prior| {
+                if (std.mem.eql(u8, prior.digest, layer.digest)) break;
+            } else {
+                const stat = store.dir.statFile(store.io, &digest, .{ .follow_symlinks = false }) catch |err| {
+                    if (err == error.Canceled) return err;
+                    missing += layer.size;
+                    continue;
+                };
+                if (stat.kind != .file or stat.size != layer.size) missing += layer.size;
+            }
+        }
+    }
+
+    fn sample(self: *const Meter, current: u64) ?@import("progress/transfer.zig") {
+        const total = self.received + self.active + self.after[self.index];
+        if (total > std.math.maxInt(u64)) return null;
+        return .{ .layer = self.index + 1, .layers = self.layers, .cached = self.cached, .downloaded = @intCast(self.received + current), .total = @intCast(total) };
+    }
+};
+
+test "meter excludes duplicate and cached payloads and counts bytes retried" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = image.Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    const cached: image.Digest = @splat('a');
+    const missing: image.Digest = @splat('b');
+    try tmp.dir.writeFile(t.io, .{ .sub_path = &cached, .data = "abc" });
+    const hit = image.Descriptor{ .mediaType = "", .digest = "sha256:" ++ cached, .size = 3 };
+    const miss = image.Descriptor{ .mediaType = "", .digest = "sha256:" ++ missing, .size = 40 };
+    const layers = [_]image.Descriptor{ hit, miss, miss, hit };
+    var meter = Meter{};
+    try meter.plan(store, &layers);
+    try t.expectEqual(40, meter.sample(0).?.total);
+    meter.index = 1;
+    meter.active = miss.size;
+    meter.partial = 10;
+    try t.expectEqual(40, meter.sample(10).?.total);
+    try meter.plan(store, &layers);
+    const retry = meter.sample(0).?;
+    try t.expectEqual(10, retry.downloaded);
+    try t.expectEqual(50, retry.total);
+    meter.received = std.math.maxInt(u64);
+    try t.expect(meter.sample(0) == null);
+}
+
 const Hub = struct {
     index: *Index,
     client: *std.http.Client,
@@ -138,6 +211,11 @@ const Hub = struct {
     registry_ns: i96 = 0,
     verified: *Verified,
     progress: *Progress,
+
+    pub fn planLayers(self: *Hub, store: image.Store, layers: []const image.Descriptor) !void {
+        const output = self.progress.output orelse return;
+        if (output.aggregate) try output.meter.plan(store, layers);
+    }
 
     // Stream at most the declared size, including on the CDN hop.
     pub fn streamLayer(self: *Hub, digest: Str, size: usize, out: *std.Io.Writer) !void {
@@ -151,13 +229,22 @@ const Hub = struct {
         const start = std.Io.Clock.boot.now(self.client.io);
         defer self.registry_ns += start.durationTo(std.Io.Clock.boot.now(self.client.io)).toNanoseconds();
         self.progress.digest = digest;
-        if (self.progress.output) |output| try output.update(digest, "Pulling fs layer", 0, 0);
+        if (self.progress.output) |output| {
+            output.meter.active = size;
+            try output.update(digest, "Pulling fs layer", 0, 0);
+        }
         try stream(self.client, url, &auth, size, out, self.progress);
     }
 
     pub fn layerDone(self: *Hub, digest: Str, fresh: bool) !void {
         if (self.progress.output) |output| {
+            const meter = &output.meter;
+            if (!fresh) meter.cached += 1;
+            meter.received += meter.active;
+            meter.active = 0;
+            meter.partial = 0;
             try output.update(digest, if (fresh) "Pull complete" else "Already exists", 0, 0);
+            meter.index += 1;
         }
     }
 
@@ -197,6 +284,7 @@ const Hub = struct {
             if (n != 0) progress.mark(client.io);
             remaining -= n;
             if (progress.output) |output| {
+                output.meter.partial = size - remaining;
                 const now = progress.last_ms.load(.monotonic);
                 if (remaining == 0 or now >= next_ms) {
                     try output.update(progress.digest, "Downloading", size - remaining, size);
