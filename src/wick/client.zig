@@ -32,7 +32,6 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     if (try help.show(mode, a, env, args)) |bytes| return writeAll(1, bytes);
     const command = args[0];
     if (std.mem.eql(u8, command, "buildx")) return @import("builder/buildx.zig").cli(a, env, args[1..]);
-    if (docker.offline(command)) return docker.config(a, env, args);
     if (std.mem.eql(u8, command, "help") or docker.helpRequest(args)) return docker.help(a, args);
     if (std.mem.eql(u8, command, "engine")) {
         if (args.len >= 2 and std.mem.eql(u8, args[1], "provision")) {
@@ -50,8 +49,16 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
         _ = try local.manage(a, env, .setup);
         return;
     }
-    if (docker.supports(args[0]) and (!std.mem.eql(u8, args[0], "run") or !docker.fastRun(args[1..]))) {
-        return docker.run(a, env, args);
+    if (!std.mem.eql(u8, command, "compose")) {
+        const invocation = try @import("compat/docker.zig").parse(a, args);
+        args = invocation.args;
+        switch (invocation.handler) {
+            .offline => return docker.config(a, env, args),
+            .engine => if (!std.mem.eql(u8, args[0], "run") or !docker.fastRun(args[1..]))
+                return docker.run(a, env, invocation),
+            .build => {},
+            .unsupported => return error.NotYetSupported,
+        }
     }
     const host = env.getPosix("DOCKER_HOST") orelse if (args.len >= 2 and (std.mem.eql(u8, args[0], "run") or std.mem.eql(u8, args[0], "build"))) try local.manage(a, env, .start) else "";
     if (std.mem.eql(u8, args[0], "build")) {
@@ -377,6 +384,8 @@ test {
     _ = @import("builder/hcl.zig");
     _ = @import("builder/plan.zig");
     _ = @import("builder/options.zig");
+    _ = @import("compat/docker.zig");
+    _ = @import("compat/parser.zig");
     _ = @import("runtime/manifests.zig");
     _ = @import("runtime/disk.zig");
     _ = @import("runtime/engine_log.zig");

@@ -7,11 +7,10 @@ python3 src/wick/compat/inventory.py
 python3 src/wick/compat/inventory.py --command 'container ls'
 ```
 
-The inventory compares canonical top-level names with the Command enum in
-`src/wick/runtime/docker.zig`. Review the separate build and offline branches
-in `client.zig` and `runtime/docker.zig` when updating the exceptions in
-`routes()`. A matching route says nothing about accepted flags, nested
-commands, Engine API behavior or successful workflows.
+The inventory counts a top-level name if it has a registered handler or
+at least one registered descendant in `src/wick/compat/handlers.py`.
+It includes delegated builds. See the parser matrices below for individual
+paths, including groups with only some subcommands routed.
 
 ## Reproduce the snapshot
 
@@ -95,41 +94,59 @@ no-TTY spelling via a normalization function. Only the canonical flag
 appears in the snapshot. Preserve terminal detection and legacy spelling
 when implementing the parser.
 
-## Compose parser tables
+## Regenerate and check both command trees
 
-Regenerate after updating the Compose snapshot. The Wick quality gate
-runs the second command to detect drift.
-
-```sh
-python3 src/wick/compat/compose/generate.py
-python3 src/wick/compat/compose/generate.py --check
-```
-
-Print the flag matrix for all Compose command paths, including hidden
-entries, with the following command.
+Run these commands after changing either snapshot or the handler registry.
+The second command also runs under `zig build wick-quality`.
 
 ```sh
-python3 src/wick/compat/compose/generate.py --matrix
+python3 -B src/wick/compat/generate.py
+python3 -B src/wick/compat/generate.py --check
 ```
 
-The summary counts flag placements for globals and routed commands.
-For example, persistent dry-run counts separately before the command and
-after each routed command. Unrouted commands list local declarations only.
-A handled flag accepts at least one form in the invocation parser. The
-matrix does not measure end-to-end behavior or every value and combination.
-For example, config accepts JSON format and exec requires a guest command.
+Inspect the Docker and Compose flag matrices separately.
 
-The generator combines local declarations and inherited persistent flags.
-Its HANDLED mapping controls which options reach the handwritten handlers.
-When adding a flag, update that mapping and the handler, then regenerate.
-The invocation test in `src/wick/compose/cli.zig` exercises each generated
-long name and shorthand with a sample value. Add behavior-specific tests
-for new semantics. The scanner borrows argv and returns a typed flag ID
-and a raw value. Handlers validate values and populate option structs.
+```sh
+python3 -B src/wick/compat/generate.py --matrix
+python3 -B src/wick/compat/generate.py --matrix --compose
+```
 
-Visible commands without a route and unhandled flags return
-`NotYetSupported` before project discovery. Unknown names and missing
-values return `Usage`. Explicit false is supported for watch --prune.
-The Wick plan command shares the up table. Standalone watch preserves
-selected startup overrides from up. Those extensions are excluded from
-the upstream matrix.
+A placement is a flag in one command scope. For example, Compose dry-run
+counts at the root and again for each routed command that inherits it.
+The summary excludes unrouted paths, aliases, frontend help, delegated
+Buildx commands and Wick extensions. Docker and Compose have separate roots.
+The matrix tracks parser acceptance of at least one form per flag. Value
+constraints, combinations and end-to-end behavior require separate tests.
+
+## Add a handler
+
+1. Find the canonical path and local flags with the inventory. The generator
+   adds inherited persistent flags, applies local shadowing and records
+   aliases on their parent. New command paths default to `NotYetSupported`.
+2. In `src/wick/compat/handlers.py`, add the canonical path to DOCKER or
+   COMPOSE with the space-separated names of flags the handler accepts.
+   Use REDIRECT for a Docker path with equivalent behavior and arguments.
+   Keep feature policy in the handler. Regenerate both tables.
+3. Connect the implementation to the indicated handler family. Docker
+   dispatch starts in `src/wick/client.zig`. Engine calls enter
+   `runtime/docker.zig`, offline registry calls enter `runtime/registry.zig`,
+   and builds keep their Buildx parser. Compose dispatch enters
+   `compose/cli.zig`. A new lifecycle operation also needs a plan command.
+4. Add tests for values, conflicts, positional arguments and side effects.
+   Run `zig build wick-quality wick-client` and
+   `python3 src/wick/harness/offline_cli_test.py zig-out/bin/wick`.
+
+The generated tables drive `compat/parser.zig`. Docker.Options(.ps) and
+Compose.Options(.version) illustrate the compile-time struct API. Scalar
+fields are optional. Repeated fields preserve input order. Custom pflag
+types retain raw strings for handler validation. The invocation arena
+owns lists and the strings borrow argv or static defaults. Use the scanner
+directly for order-sensitive behavior or specialized validation.
+
+Docker ps and images and Compose version use typed options. The Docker
+adapter supplies canonical argv to existing handlers. Most Compose handlers
+consume tokens directly. Unknown names and missing values return `Usage`.
+Unregistered commands and flags return `NotYetSupported` before engine
+startup or project discovery. The frontend still handles help separately.
+Compose plan shares the up table. Standalone watch preserves startup
+overrides, and Wick run retains its secret option.

@@ -18,7 +18,7 @@ pub const Options = struct {
     pub fn parse(self: *Options, arena: Allocator, args: []const [:0]const u8, selection: *Selection) !void {
         selection.mode = .pull;
         selection.dependencies = false;
-        var scanner = @import("flags.zig").init(.pull, args);
+        var scanner = @import("../compat/parser.zig").Compose.init(.pull, args);
         while (try scanner.next()) |token| {
             const flag = token.id orelse {
                 try selection.targets.put(arena, token.value, .null);

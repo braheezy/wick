@@ -26,7 +26,7 @@ test "parallel flag clamps to the preparation budget" {
     }
 }
 
-const Scanner = @import("flags.zig");
+const Scanner = @import("../compat/parser.zig").Compose;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const Output = enum { json, profiles, services, images, quiet };
@@ -59,23 +59,29 @@ const Invocation = struct {
     fn parse(self: *Invocation, arena: Allocator, args: Args) !void {
         var scanner = Scanner.init(.global, args);
         const name = try self.global(arena, &scanner);
-        const flags = scanner.rest;
-        if (eq(u8, name, "version")) {
-            self.version = try @import("version.zig").parse(flags);
-            return;
+        if (eq(u8, name, "plan")) return self.operation(arena, .plan, scanner.rest);
+        const matched = try Scanner.resolve(.global, args[args.len - scanner.rest.len - 1 ..]);
+        const flags = matched.rest;
+        switch (matched.handler) {
+            .unsupported => try Scanner.reject(matched),
+            .global => return error.Usage,
+            .version => self.version = try @import("version.zig").parse(arena, flags),
+            .pull => {
+                self.resolve_files = false;
+                self.pull = .{ .dry = self.dry };
+                try self.pull.?.parse(arena, flags, &self.selection);
+            },
+            .config => try self.config(flags),
+            .watch => {
+                self.watch.standalone = true;
+                self.watch.enabled = true;
+                try self.operation(arena, .up, flags);
+            },
+            inline else => |handler| try self.operation(arena, @field(plan.Command, @tagName(handler)), flags),
         }
-        if (eq(u8, name, "pull")) {
-            self.resolve_files = false;
-            self.pull = .{ .dry = self.dry };
-            return self.pull.?.parse(arena, flags, &self.selection);
-        }
-        if (eq(u8, name, "config")) return self.config(flags);
-        self.watch.standalone = eq(u8, name, "watch");
-        self.watch.enabled = self.watch.standalone;
-        const op = if (self.watch.standalone)
-            plan.Command.up
-        else
-            std.meta.stringToEnum(plan.Command, name) orelse return @import("flags.zig").unknown(name);
+    }
+
+    fn operation(self: *Invocation, arena: Allocator, op: plan.Command, flags: Args) !void {
         self.command = op;
         self.resolve_files = switch (op) {
             .up, .plan, .run => true,
@@ -498,6 +504,7 @@ test "Compose support matrix agrees with invocation parsing for every generated 
     const schema = @import("../compat/compose/flags.zig");
     for (schema.tables, 0..) |table, i| {
         const command: schema.Command = @fromBackingInt(@intCast(i));
+        if (table.handler == .unsupported) continue;
         for (table.flags) |spec| {
             var buf: [128]u8 = undefined;
             const long = try std.fmt.bufPrintSentinel(&buf, "--{s}", .{@tagName(spec.id)}, 0);
@@ -519,7 +526,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
     if (command != .global) try argv.append(arena, @tagName(command));
     if (command == .run and spec.id != .rm) try argv.append(arena, "--rm");
     try argv.append(arena, spelling);
-    if (!spec.boolean) try argv.append(arena, switch (spec.id) {
+    if (spec.kind != .boolean) try argv.append(arena, switch (spec.id) {
         .format => "json",
         .@"build-arg", .env => "A=B",
         .scale => "api=2",

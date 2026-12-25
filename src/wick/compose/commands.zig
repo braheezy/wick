@@ -31,7 +31,7 @@ pub const Options = struct {
     pub fn parse(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection) !void {
         if (op == .exec or op == .run) return self.process(arena, op, args, selection);
         selection.mode = .lifecycle;
-        var scanner = @import("flags.zig").init(if (op == .ps) .ps else .logs, args);
+        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .ps) .ps else .logs, args);
         while (try scanner.next()) |token| {
             const value = token.value;
             const flag = token.id orelse {
@@ -69,7 +69,7 @@ pub const Options = struct {
 
     fn process(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection) !void {
         selection.mode = if (op == .run) .startup else .lifecycle;
-        var scanner = @import("flags.zig").init(if (op == .run) .run else .exec, args);
+        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .run) .run else .exec, args);
         var remove = false;
         while (try scanner.next()) |token| {
             const value = token.value;

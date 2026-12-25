@@ -139,7 +139,7 @@ pub fn build(b: *std.Build) void {
     budgets.addArg("--check");
     const quality = b.step("wick-quality", "Run check and enforce Wick function complexity limits");
     const cli_drift = b.addSystemCommand(&.{ "python3", "-B" });
-    cli_drift.addFileArg(b.path("src/wick/compat/compose/generate.py"));
+    cli_drift.addFileArg(b.path("src/wick/compat/generate.py"));
     cli_drift.addArg("--check");
     quality.dependOn(&cli_drift.step);
     quality.dependOn(check);

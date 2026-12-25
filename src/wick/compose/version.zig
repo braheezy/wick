@@ -4,22 +4,13 @@ const std = @import("std");
 const version = @import("release").version;
 pub const Format = enum { pretty, json, short };
 
-pub fn parse(args: []const [:0]const u8) !Format {
-    var short = false;
-    var format: Format = .pretty;
-    var scanner = @import("flags.zig").init(.version, args);
-    while (try scanner.next()) |token| {
-        switch (token.id orelse return error.Usage) {
-            .@"dry-run" => {},
-            .short => short = true,
-            .format => {
-                format = std.meta.stringToEnum(Format, token.value) orelse return error.Usage;
-                if (format == .short) return error.Usage;
-            },
-            else => return error.NotYetSupported,
-        }
-    }
-    return if (short) .short else format;
+pub fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Format {
+    var positionals: std.ArrayList([:0]const u8) = .empty;
+    const options = try @import("../compat/parser.zig").Compose.parse(.version, arena, args, &positionals);
+    if (positionals.items.len != 0) return error.Usage;
+    const format = std.meta.stringToEnum(Format, options.format orelse "pretty") orelse return error.Usage;
+    if (format == .short) return error.Usage;
+    return if (options.short orelse false) .short else format;
 }
 
 pub fn write(out: *std.Io.Writer, format: Format) !void {

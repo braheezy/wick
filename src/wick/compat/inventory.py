@@ -5,10 +5,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
+import sys
 import shutil
 import subprocess
 import tempfile
+
+sys.dont_write_bytecode = True
+from handlers import COMPOSE, DOCKER, REDIRECT
 
 HERE = Path(__file__).resolve().parent
 COMPOSE_SHA256 = "5ed75d95a0aface6495a2aefc0a46c1fb56d0889abdf0840dc02c372a2ae7430"
@@ -47,31 +50,12 @@ def extract(archive, compose):
         return json.loads((root / "commands.json").read_text())
 
 
-def routes(compose):
-    if compose:
-        source = (HERE.parent / "compose/plan.zig").read_text()
-    else:
-        source = (HERE.parent / "runtime/docker.zig").read_text()
-    body = source.split("pub const Command = enum {", 1)[1].split("};", 1)[0]
-    names = set()
-    for item in body.split(","):
-        if item.strip():
-            name = item.strip().removeprefix('@"').removesuffix('"')
-            if not re.fullmatch("[a-z]+", name):
-                raise SystemExit("Review Docker route enum parsing")
-            names.add(name)
-    if compose:
-        # Invocation in compose/cli.zig handles these separately.
-        return names | {"watch", "pull", "version", "config"}
-    # Separate branches in client.zig and runtime/docker.zig offline().
-    return names | {"build", "context", "login", "logout"}
-
-
 def report(data, prefix, compose):
     roots = {key.split()[-1] for key in data if key.count(" ") == prefix.count(" ") + 1}
     flags = sum(len(row["flags"]) for row in data.values())
     aliases = sum(len(row["aliases"] or []) for row in data.values())
-    routed = routes(compose)
+    registry = COMPOSE if compose else DOCKER.keys() | REDIRECT.keys()
+    routed = {name.split()[0] for name in registry}
     print(f"{len(data)-1} command paths, {flags} local flag declarations "
           f"(including globals), {aliases} aliases")
     print(f"{len(roots & routed)}/{len(roots)} canonical top-level names routed")
