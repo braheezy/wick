@@ -22,10 +22,13 @@ pub fn directory(head: Str) !bool {
     return stat.value.mode & (1 << 31) != 0;
 }
 pub fn load(io: std.Io, path: Str, source: Str) !void {
-    const bytes = try u.read(std.heap.page_allocator, io, source, @import("../images/archive.zig").max_bytes);
-    defer std.heap.page_allocator.free(bytes);
+    const stdin = u.eq(u8, source, "-");
+    const file = if (stdin) std.Io.File.stdin() else try u.cwd.openFile(io, source, .{});
+    defer if (!stdin) file.close(io);
+    var buffer: [8192]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
     var r = client.Response{ .receive_timeout_s = 300 };
-    const fd = try r.openWith(path, "POST", "/images/load?quiet=1", bytes, 200, .{ .tar = true });
+    const fd = try r.openWith(path, "POST", "/images/load?quiet=1", "", 200, .{ .tar = true, .archive = &reader.interface });
     defer _ = c.close(fd);
     try r.finish(fd);
     if (std.mem.indexOf(u8, r.data[0..r.len], "\"error\"") != null) return error.ImageLoadFailed;

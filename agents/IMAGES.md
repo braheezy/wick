@@ -291,10 +291,14 @@ describes config and layer bytes. Docker's optional manifest-level usage
 fields are unavailable.
 
 The archive endpoint accepts an uncompressed Docker save tar with one
-manifest.json entry and 1–32 distinct tags, up to 132 MiB, 32 raw or gzip layers,
-128 MiB total stored layers. Expanded layers use the same
-[session budget](DETACHED.md#image-base-lifetime) as launch. Archive transfers buffer
-the bounded tar in memory. The loader checks hashes and platform, then
+manifest.json entry, 1–32 distinct tags and up to 32 raw or gzip layers.
+Expanded layers use the same
+[session budget](DETACHED.md#image-base-lifetime) as launch. Wick streams BuildKit exports and
+image loads in 64 KiB chunks. The engine stages uploads in an unlinked
+temporary file and maps the completed archive read-only. Allow temporary
+disk space for the tar alongside the image cache. The socket transfer
+deadline is 30 seconds. Image save still buffers up to 132 MiB in memory.
+The loader checks hashes and platform, then
 preserves the original manifest when a single indexed manifest agrees
 with every verified descriptor. Plain Docker save input gets a local OCI
 manifest. Config IDs survive a round trip. Wick save exports one tag and

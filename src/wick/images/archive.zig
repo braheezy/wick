@@ -12,9 +12,9 @@ const catalog = @import("catalog.zig");
 const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const Record = struct { Config: Str, RepoTags: []const Str, Layers: []const Str };
-// Docker save/load buffers the entire tar, unlike streaming registry pulls.
+// Only Docker save still uses a fixed output buffer.
 const payload_max = 128 * 1024 * 1024;
-pub const max_bytes = payload_max + 4 * 1024 * 1024;
+const max_bytes = payload_max + 4 * 1024 * 1024;
 const blob_prefix = "blobs/sha256/";
 const media = "application/vnd.oci.image.";
 const Store = image.Store;
@@ -174,11 +174,9 @@ fn loadCached(store: Store, arena: Allocator, bytes: Str, cache: *DiffCache) ![]
         cfg.rootfs.diff_ids.len != record.Layers.len) return error.InvalidConfig;
     const layers = try arena.alloc(image.Descriptor, record.Layers.len);
     var remaining: usize = store.budget.archive;
-    var payload: usize = payload_max;
     for (record.Layers, cfg.rootfs.diff_ids, layers) |path, diff, *layer| {
         const expected = try image.key(diff);
-        const data = try lookup(files, path, @min(payload, image.layer_max));
-        payload -= data.len;
+        const data = try lookup(files, path, image.layer_max);
         const digest = try blobKey(path, data);
         const gzip = std.mem.startsWith(u8, data, "\x1f\x8b");
         const limit = @min(remaining, store.budget.layer);
@@ -282,31 +280,52 @@ pub const Transfer = struct {
     }
 
     pub fn upload(self: *Transfer, bytes: []u8, length: ?usize) !Str {
+        var out = std.Io.Writer.fixed(bytes);
+        _ = try self.receive(&out, length, bytes.len);
+        return out.buffered();
+    }
+
+    fn copyBody(self: *Transfer, out: *std.Io.Writer, size: usize) !void {
+        var buffer: [65536]u8 = undefined;
+        var left = size;
+        while (left != 0) {
+            const part = buffer[0..@min(left, buffer.len)];
+            try self.read(part);
+            try out.writeAll(part);
+            left -= part.len;
+        }
+    }
+
+    fn chunkSize(self: *Transfer) !usize {
+        var line: [17]u8 = undefined;
+        for (&line, 0..) |*ch, i| {
+            try self.read(ch[0..1]);
+            if (ch.* == '\r' and i != 0) {
+                try self.read(ch[0..1]);
+                if (ch.* != '\n') return error.InvalidChunk;
+                return std.fmt.parseInt(usize, line[0..i], 16);
+            }
+            if (!std.ascii.isHex(ch.*)) return error.InvalidChunk;
+        }
+        return error.InvalidChunk;
+    }
+
+    fn receive(self: *Transfer, out: *std.Io.Writer, length: ?usize, limit: usize) !usize {
         if (length) |n| {
-            if (n > bytes.len) return error.InvalidSize;
-            try self.read(bytes[0..n]);
-            return bytes[0..n];
+            if (n > limit) return error.InvalidSize;
+            try self.copyBody(out, n);
+            return n;
         }
         var used: usize = 0;
-        for (0..65536) |_| {
-            var line: [10]u8 = undefined;
-            for (&line, 0..) |*ch, i| {
-                try self.read(ch[0..1]);
-                if (ch.* == '\r' and i != 0) {
-                    try self.read(ch[0..1]);
-                    if (ch.* != '\n') return error.InvalidChunk;
-                    const n = try std.fmt.parseInt(usize, line[0..i], 16);
-                    if (n > bytes.len - used) return error.InvalidSize;
-                    try self.read(bytes[used..][0..n]);
-                    try self.crlf();
-                    if (n == 0) return bytes[0..used];
-                    used += n;
-                    break;
-                }
-                if (!std.ascii.isHex(ch.*)) return error.InvalidChunk;
-            } else return error.InvalidChunk;
+        while (used <= limit) {
+            const n = try self.chunkSize();
+            if (n > limit - used) return error.InvalidSize;
+            try self.copyBody(out, n);
+            try self.crlf();
+            if (n == 0) return used;
+            used += n;
         }
-        return error.TooManyChunks;
+        unreachable;
     }
 
     pub fn send(self: *Transfer, bytes: Str) !void {
@@ -320,6 +339,30 @@ pub const Transfer = struct {
     }
 };
 
+extern "c" fn mkstemp(path: [*:0]u8) c_int;
+
+// The tar index borrows read-only slices. Unlink before writing and map
+// only completed bytes so a full disk fails during write, never on page fault.
+fn importTar(store: Store, arena: Allocator, stream: *Transfer, length: ?usize, cache: *DiffCache) ![]const Str {
+    var path = "/private/tmp/wick-load.XXXXXX".*;
+    const fd = mkstemp(&path);
+    if (fd < 0) return error.CreateTemporaryFile;
+    defer _ = c.close(fd);
+    if (c.unlink(&path) != 0) return error.Unlink;
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+    var buffer: [32768]u8 = undefined;
+    var writer = file.writerStreaming(store.io, &buffer);
+    const size = try stream.receive(&writer.interface, length, image.layer_max);
+    try writer.interface.flush();
+    if (size < 1024) return error.InvalidArchive;
+    const bytes = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    defer std.posix.munmap(bytes);
+    const names = try loadCached(store, arena, bytes, cache);
+    const result = try arena.alloc(Str, names.len);
+    for (names, result) |name, *dest| dest.* = try arena.dupe(u8, name);
+    return result;
+}
+
 pub fn handle(store: Store, fd: i32, req: Server.Request, cache: *DiffCache) !void {
     const scratch = try store.allocator.alloc(u8, 8 * 1024 * 1024);
     defer store.allocator.free(scratch);
@@ -331,17 +374,17 @@ pub fn handle(store: Store, fd: i32, req: Server.Request, cache: *DiffCache) !vo
         .pending = req.body,
         .deadline = std.Io.Clock.awake.now(store.io).nanoseconds + 30 * std.time.ns_per_s,
     };
-    // One virtual allocation per active transfer. Only written pages are touched.
-    const bytes = try pages.allocPages(max_bytes);
-    defer pages.freePages(bytes);
     if (req.upload) {
-        const names = try loadCached(store, arena, try stream.upload(bytes, req.length), cache);
+        const names = try importTar(store, arena, &stream, req.length, cache);
         const format = "{{\"stream\":\"Loaded image: {s}\\n\"}}\n";
         var buffer: [8192]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
         for (names) |name| try out.print(format, .{name});
         return Server.respond(fd, "200 OK", out.buffered());
     }
+    // One virtual allocation per active transfer. Only written pages are touched.
+    const bytes = try pages.allocPages(max_bytes);
+    defer pages.freePages(bytes);
     const prefix = "/images/get?names=";
     if (!std.mem.startsWith(u8, req.path, prefix)) return error.InvalidReference;
     var decoded: [512]u8 = undefined;
@@ -358,12 +401,16 @@ pub fn handle(store: Store, fd: i32, req: Server.Request, cache: *DiffCache) !vo
 test "chunk framing is limited to image load and refuses conflicting lengths" {
     const t = std.testing;
     const head = "POST /v1.52/images/load?quiet=1 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n";
+    const large = "POST /v1.52/images/load HTTP/1.1\r\nContent-Length: 5368709120\r\n\r\n";
+    try t.expectEqual(@as(?usize, 5368709120), (try Server.Request.parse(large, large.len)).?.length);
     const conflict = head ++ "Content-Length: 9\r\n\r\n";
     try t.expectError(error.BadRequest, Server.Request.parse(conflict, conflict.len));
     const valid = head ++ "\r\n3\r\nabc\r\n0\r\n\r\n";
     const req = (try Server.Request.parse(valid, valid.len)).?;
     var stream = Transfer{ .io = t.io, .fd = -1, .deadline = 0, .pending = req.body };
     var buf: [3]u8 = undefined;
+    try t.expectEqualStrings("abc", try stream.upload(&buf, null));
+    stream.pending = "1\r\na\r\n2\r\nbc\r\n0\r\n\r\n";
     try t.expectEqualStrings("abc", try stream.upload(&buf, null));
     stream.pending = "4\r\n";
     try t.expectError(error.InvalidSize, stream.upload(&buf, null));

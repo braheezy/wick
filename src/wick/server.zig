@@ -355,7 +355,7 @@ pub const Request = struct {
             }
         }
         if (upload or copy) {
-            if (chunked == has_length or length > @import("images/archive.zig").max_bytes)
+            if (chunked == has_length or length > (if (copy) @as(usize, @import("copy/wire.zig").limit) else @import("images/image.zig").layer_max))
                 return error.BadRequest;
             return .{
                 .method = method,

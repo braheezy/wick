@@ -406,7 +406,7 @@ pub const Response = struct {
     pub fn open(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16) !i32 {
         return self.openWith(path, method, route, body, expected, .{});
     }
-    pub fn openWith(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16, options: struct { tar: bool = false, auth: Str = "" }) !i32 {
+    pub fn openWith(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16, options: struct { tar: bool = false, auth: Str = "", archive: ?*std.Io.Reader = null }) !i32 {
         self.status = 0;
         for (route) |byte| if (byte <= 32 or byte == 127) return error.InvalidRoute;
         var address = std.mem.zeroes(c.struct_sockaddr_un);
@@ -441,14 +441,16 @@ pub const Response = struct {
             "";
         const auth = options.auth;
         if (std.mem.indexOfAny(u8, auth, "\r\n") != null) return error.InvalidAuth;
+        var length: [48]u8 = undefined;
+        const framing = if (options.archive != null) "Transfer-Encoding: chunked" else try std.fmt.bufPrint(&length, "Content-Length: {d}", .{body.len});
         const message = try std.fmt.bufPrint(
             &header,
             "{s} /v1.52{s} HTTP/1.1\r\nHost: localhost\r\nConnection: {s}\r\n" ++
-                "{s}{s}{s}{s}Content-Type: application/{s}\r\nContent-Length: {d}\r\n\r\n",
-            .{ method, route, connection, extension, if (auth.len == 0) "" else "X-Registry-Auth: ", auth, if (auth.len == 0) "" else "\r\n", if (options.tar) "x-tar" else "json", body.len },
+                "{s}{s}{s}{s}Content-Type: application/{s}\r\n{s}\r\n\r\n",
+            .{ method, route, connection, extension, if (auth.len == 0) "" else "X-Registry-Auth: ", auth, if (auth.len == 0) "" else "\r\n", if (options.tar) "x-tar" else "json", framing },
         );
         try writeAll(fd, message);
-        try writeAll(fd, body);
+        if (options.archive) |reader| try sendArchive(fd, reader) else try writeAll(fd, body);
         const end = try self.readHead(fd);
         const status = try parseStatus(self.data[0..end]);
         self.status = status;
@@ -527,4 +529,17 @@ fn reportsProgress(args: []const [:0]const u8) bool {
     return std.mem.eql(u8, command, "pull") or std.mem.eql(u8, command, "build") or
         (args.len > 1 and ((std.mem.eql(u8, command, "image") and std.mem.eql(u8, args[1], "pull")) or
             (std.mem.eql(u8, command, "engine") and (std.mem.eql(u8, args[1], "start") or std.mem.eql(u8, args[1], "restart")))));
+}
+
+// Docker Engine v1.52 ImageLoad, RFC 9112 §7.1 chunked transfer coding.
+fn sendArchive(fd: i32, reader: *std.Io.Reader) !void {
+    var buffer: [65536]u8 = undefined;
+    var header: [24]u8 = undefined;
+    while (true) {
+        const n = try reader.readSliceShort(&buffer);
+        try writeAll(fd, try std.fmt.bufPrint(&header, "{x}\r\n", .{n}));
+        try writeAll(fd, buffer[0..n]);
+        try writeAll(fd, "\r\n");
+        if (n == 0) return;
+    }
 }
