@@ -3,11 +3,13 @@
 const std = @import("std");
 const Str = []const u8;
 const Terminal = @This();
+const Build = @import("build.zig").Sample;
 const Transfer = @import("transfer.zig");
 const Writer = std.Io.Writer;
 pub const Phase = enum { started, completed, failed, progress };
 pub const Event = struct {
     action: Str,
+    build: ?Build = null,
     probe: ?@import("../transport/probe.zig") = null,
     transfer: ?Transfer = null,
     estimate: ?Transfer.Estimate = null,
@@ -50,6 +52,7 @@ const Resource = struct {
 
 const Row = struct {
     group: Group = .Services,
+    build: ?Build = null,
     waiting: bool = false,
     recreated: bool = false,
     label: [200]u8 = @splat(0),
@@ -75,6 +78,9 @@ pub fn tint(name: Str) Str {
 }
 project: Str,
 expanded: bool = false,
+build_steps: u64 = 0,
+build_cached: u64 = 0,
+build_partial: bool = false,
 pulled: usize = 0,
 cached: usize = 0,
 received: u128 = 0,
@@ -197,6 +203,14 @@ pub fn update(self: *Terminal, e: Event, now: u64) void {
     if (e.phase == .started or !std.mem.eql(u8, r.name(), label)) {
         r.* = .{ .start = now, .group = group };
         copy(&r.label, label);
+    }
+    if (e.build) |sample| r.build = sample;
+    if (e.phase == .completed and eq(u8, e.action, "build")) {
+        if (r.build) |sample| {
+            self.build_steps += sample.observed;
+            self.build_cached += sample.cached;
+            self.build_partial = self.build_partial or sample.limited;
+        }
     }
     if (e.layer.len == r.layer.len and !std.mem.eql(u8, &r.layer, e.layer)) {
         @memcpy(&r.layer, e.layer);
@@ -376,6 +390,21 @@ fn resourceSummary(self: *Terminal, out: *Writer, width: usize, height: usize) !
     }
 }
 
+fn finalSummary(self: *Terminal, out: *Writer, width: usize, height: usize, now: u64) !void {
+    if ((self.pulled + self.cached > 0 or self.extracted > 0) and self.lines < height)
+        try self.imageSummary(out, width);
+    if (self.build_steps > 0 and self.lines < height) {
+        var buf: [96]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "  {d} build steps, {d} cached{s}", .{ self.build_steps, self.build_cached, if (self.build_partial) @as(Str, " (partial)") else "" });
+        try out.print("{s}\n", .{text[0..@min(text.len, width - 1)]});
+        self.lines += 1;
+    }
+    for (self.changes[0..@min(self.recreated, self.changes.len)]) |*r| {
+        if (self.lines < height) try self.render(out, r, width, now);
+    }
+    try self.resourceSummary(out, width, height);
+}
+
 pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool) !void {
     try self.clear(out, size[0]);
     if (self.count == 0) return;
@@ -386,15 +415,7 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
     }
     try self.heading(out, width, now, final);
     const height = size[0] - 1;
-    if (final and !self.failed) {
-        if ((self.pulled + self.cached > 0 or self.extracted > 0) and self.lines < height)
-            try self.imageSummary(out, width);
-        for (self.changes[0..@min(self.recreated, self.changes.len)]) |*r| {
-            if (self.lines < height) try self.render(out, r, width, now);
-        }
-        try self.resourceSummary(out, width, height);
-        return;
-    }
+    if (final and !self.failed) return self.finalSummary(out, width, height, now);
     if (self.failed or height < self.count + @min(self.consumers, self.waiting.len) + 4) {
         // Under pressure, failures and live operations take priority over
         // headings and completed work.
@@ -431,6 +452,14 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
                 labeled = true;
             }
             try self.render(out, r, width, now);
+            if (r.build != null and r.phase == .progress and detail_lines > 0) {
+                const sample = r.build.?;
+                var buf: [96]u8 = undefined;
+                const text = try std.fmt.bufPrint(&buf, "    #{d} {s} {s}  ({d} observed)", .{ sample.step, sample.operation, @tagName(sample.state), sample.observed });
+                try out.print("{s}\n", .{text[0..@min(text.len, width - 1)]});
+                self.lines += 1;
+                detail_lines -= 1;
+            }
             if (self.expanded and r.phase == .progress and r.ordinal != 0 and detail_lines > 0) {
                 try self.layerDetail(out, r, width);
                 detail_lines -= 1;
@@ -683,4 +712,36 @@ test "replica labels use the same service color as log prefixes" {
     var needle: [64]u8 = undefined;
     const expected = try std.fmt.bufPrint(&needle, "{s}api[12]", .{tint("api")});
     try std.testing.expect(std.mem.find(u8, out.buffered(), expected) != null);
+}
+
+test "build frame shows observed activity and preserves a cache summary" {
+    var view = Terminal{ .project = "demo", .color = false, .start = 0 };
+    var event = Event{ .action = "build", .name = "api" };
+    view.update(event, 0);
+    const sample = Build{
+        .step = 3,
+        .state = .running,
+        .operation = "COPY",
+        .observed = 4,
+        .running = 1,
+        .completed = 2,
+        .cached = 1,
+        .failed = 0,
+        .limited = false,
+        .discovered = true,
+    };
+    event.phase = .progress;
+    event.build = sample;
+    var detail: [96]u8 = undefined;
+    event.detail = try std.fmt.bufPrint(&detail, "{f}", .{sample});
+    view.update(event, 30);
+    var bytes: [1024]u8 = undefined;
+    var out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 12, 90 }, 100, false);
+    for ([_]Str{ "2 done, 1 active, 1 cached", "#3 COPY running", "4 observed" }) |text|
+        try std.testing.expect(std.mem.find(u8, out.buffered(), text) != null);
+    view.update(.{ .action = "build", .name = "api", .phase = .completed }, 200);
+    out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 12, 90 }, 220, true);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "4 build steps, 1 cached") != null);
 }

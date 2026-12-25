@@ -10,6 +10,12 @@ or SIGTERM stops those containers in reverse dependency order. Check the
 stopped containers with `wick compose ps -a`. Use `up -d` to detach or
 `up --wait` to return once the services are running or healthy.
 
+For interactive filtering, run `wick compose up --log-filter` or
+`wick compose logs -f --log-filter` in a terminal. Type `/?` to list services,
+`/db` to focus on db or `/` to show all services again. Press Enter after
+each command. Hidden lines stay available through a separate `logs` command
+while the engine retains them.
+
 Interactive startup shows live [Wick progress](PROGRESS.md), then switches
 to service logs. Use `wick compose up --progress=plain` for action lines,
 `--progress=json` for newline-delimited events or `--progress=quiet` to

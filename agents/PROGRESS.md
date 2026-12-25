@@ -113,6 +113,21 @@ stream keeps the plain ASCII prefix even when the other stream is a TTY.
 `--no-log-prefix` leaves the payload untouched. The JSON event format is
 also available with `wick compose --progress=json logs`.
 
+### Interactive log filtering
+
+Use `wick compose up --log-filter` or `wick compose logs -f --log-filter`.
+Type a command and press Enter. `/?` lists attached services, `/db` shows
+every replica of the service named db, and `/` restores all services.
+An unknown name leaves the selection unchanged. Ctrl+D on an empty line
+closes the filter and restores all services. Ctrl+C keeps its usual meaning.
+
+The option requires terminal input and output and auto or layers mode.
+Wick reads commands in normal line mode. The log poll loop drains hidden
+streams without buffering or replaying them. Filtering takes effect on
+the next logical line independently for each replica and output stream.
+No input is forwarded to the containers. Without the option Wick never
+polls stdin while following logs.
+
 [The pull decoder](../src/wick/progress/pull.zig) accepts partial messages
 and verifies the final digest record. Each image has a bar spanning all
 missing compressed layers. The engine predicts the total from the manifest
@@ -134,8 +149,22 @@ once, including tar headers and padding. It excludes the whiteout scan
 and Wick record headers. Only a verified final sample contributes to the
 extracted total. This is archive input, so the number can differ from
 both registry traffic and disk usage. Reusable guest bases skip the bar.
-BuildKit reports observed
-vertices and cache hits. A build may discover more vertices as it runs.
+
+### BuildKit steps
+
+Wick counts distinct BuildKit vertices per target. The live row shows
+completed, active and cached steps. A second line, when space permits,
+shows the latest transition and how many steps have been observed.
+More steps may appear during a build, so the display omits a percentage.
+The final summary retains the observed step and cache counts.
+
+JSON build progress adds a `build` object with a solve-local step number,
+state, operation and counts. Cached steps count toward completion.
+The tracker stores up to 16,384 vertices per solve. Later updates to tracked
+vertices set `limited` if additional vertices were skipped. Operation labels
+come from a fixed vocabulary to avoid exposing Dockerfile arguments.
+Build logs and diagnostics still go to stderr. Redirected
+`wick compose build --progress=layers` prints individual step transitions.
 
 ```sh
 wick compose up
@@ -170,6 +199,13 @@ bytes for a service, replica and stream. Endpoint events contain a
 loopback address in `detail`. HTTP schemes are hints based on guest ports,
 not application health checks.
 
+In color terminals identified as iTerm2, WezTerm, Ghostty, VS Code, Warp,
+Kitty or Windows Terminal, Wick wraps the visible HTTP(S) URL in an
+[OSC 8 hyperlink](https://github.com/xtermjs/xterm.js/blob/5.5.0/src/common/InputHandler.ts#L2829-L2847).
+Only a fixed scheme, loopback IP and numeric host port enter the link.
+Unrecognized terminals, tmux, screen and monochrome output keep the visible
+URL. Non-web ports remain plain addresses. JSON contains no link escapes.
+
 For `action=dependency`, `name` identifies a consumer and `dependency`
 identifies the service it needs. Each consumer receives a separate event
 even when the terminal groups them. Health and completion events identify
@@ -192,4 +228,5 @@ Run the socket and pseudo-terminal tests without an engine or registry.
 ```sh
 zig build wick-client wick-quality lint wick-compose-test
 python3 -B src/wick/harness/progress_test.py zig-out/bin/wick
+python3 -B src/wick/harness/log_filter_test.py zig-out/bin/wick
 ```

@@ -195,6 +195,7 @@ const Invocation = struct {
                 .progress => try self.setProgress(token.value),
                 .@"dry-run" => self.dry = true,
                 .@"no-color" => self.commands.no_color = true,
+                .@"log-filter" => self.commands.log_filter = true,
                 .@"no-log-prefix" => self.commands.prefix = false,
                 .timestamps => self.commands.timestamps = true,
                 .@"no-up" => self.watch.no_up = true,
@@ -246,6 +247,24 @@ const Invocation = struct {
     }
 };
 
+fn parseInvocation(options: *Invocation, arena: Allocator, args: Args, colors: @import("../cli/help.zig").Color, environ: std.process.Environ) !bool {
+    var cli_error = Diagnostic{ .compose = true };
+    options.diagnostic = &cli_error;
+    defer options.diagnostic = null;
+    options.parse(arena, args) catch |err| {
+        if (!cli_error.show(err, colors, environ)) return err;
+        return false;
+    };
+    if (!options.commands.log_filter) return true;
+    if ((!options.foreground and !options.commands.follow) or options.progress == .json or
+        options.progress == .plain or options.progress == .quiet or !@import("LogFilter.zig").available())
+    {
+        try @import("../client.zig").writeAll(2, "Log filtering requires foreground up or logs -f with terminal input and output in auto or layers mode.\n");
+        return false;
+    }
+    return true;
+}
+
 pub fn run(
     arena: std.mem.Allocator,
     args: []const [:0]const u8,
@@ -255,13 +274,11 @@ pub fn run(
     code: *u8,
     colors: @import("../cli/help.zig").Color,
 ) !void {
-    var cli_error = Diagnostic{ .compose = true };
-    var options = Invocation{ .diagnostic = &cli_error };
-    options.parse(arena, args) catch |err| {
-        if (!cli_error.show(err, colors, environ)) return err;
+    var options = Invocation{};
+    if (!try parseInvocation(&options, arena, args, colors, environ)) {
         code.* = 1;
         return;
-    };
+    }
     if (options.version) |format| return @import("version.zig").write(out, format);
     const files = &options.files;
     const selection = &options.selection;

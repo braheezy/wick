@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 // A read may split the header or body anywhere. Never allocate from the
 // declared frame size. Prefix each logical log line, even across packets.
 const progress = @import("../progress/report.zig");
+const Filter = @import("LogFilter.zig");
 const Terminal = @import("../runtime/terminal.zig");
 pub const Decoder = struct {
     raw: bool = false,
@@ -19,6 +20,9 @@ pub const Decoder = struct {
     remaining: u32 = 0,
     prefixes: [2]Str = .{ "", "" },
     source: ?LogSource = null,
+    filter: ?*const Filter = null,
+    service: Str = "",
+    showing: [2]bool = .{ true, true },
     line_start: [2]bool = .{ true, true },
 
     pub fn feed(self: *Decoder, bytes: Str) !void {
@@ -47,12 +51,15 @@ pub const Decoder = struct {
     fn output(self: *Decoder, fd: u8, data: Str) !void {
         if (self.source) |src| return progress.log(src.service, src.number, fd, data);
         const prefix = self.prefixes[fd - 1];
-        if (prefix.len == 0) return client.writeAll(fd, data);
+        if (prefix.len == 0 and self.filter == null) return client.writeAll(fd, data);
         var rest = data;
         while (rest.len > 0) {
-            if (self.line_start[fd - 1]) try client.writeAll(fd, prefix);
+            if (self.line_start[fd - 1]) {
+                if (self.filter) |filter| self.showing[fd - 1] = filter.visible(self.service);
+                if (self.showing[fd - 1] and prefix.len != 0) try client.writeAll(fd, prefix);
+            }
             const end = if (std.mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
-            try client.writeAll(fd, rest[0..end]);
+            if (self.showing[fd - 1]) try client.writeAll(fd, rest[0..end]);
             self.line_start[fd - 1] = rest[end - 1] == '\n';
             rest = rest[end..];
         }
@@ -63,7 +70,8 @@ pub const Decoder = struct {
     }
 };
 
-fn drain(fds: []std.c.pollfd, decoders: []Decoder) !void {
+fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter) !void {
+    const sockets = fds.len - @as(usize, @intFromBool(filter != null));
     var active = decoders.len;
     var buffer: [32768]u8 = undefined;
     while (active != 0) {
@@ -71,7 +79,10 @@ fn drain(fds: []std.c.pollfd, decoders: []Decoder) !void {
             if (std.c.errno(-1) == .INTR) continue;
             return error.PollFailed;
         }
-        if (fds.len > decoders.len and fds[decoders.len].revents != 0) return error.Cancelled;
+        if (sockets > decoders.len and fds[decoders.len].revents != 0) return error.Cancelled;
+        if (filter) |input| {
+            if (fds[sockets].revents != 0) try input.read(&fds[sockets]);
+        }
         for (fds[0..decoders.len], decoders) |*entry, *decoder| {
             if (entry.revents == 0 or entry.fd < 0) continue;
             const count = c.read(entry.fd, &buffer, buffer.len);
@@ -101,7 +112,14 @@ pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []
 // Wick pool v1 extends ContainerLogs for native up. Start from this
 // invocation's timestamp so a resumed root never replays an earlier run.
 pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: []const LogSource, opts: Options, live: ?Live) !void {
-    const fds = try arena.alloc(std.c.pollfd, sources.len + @as(usize, @intFromBool(live != null)));
+    var filter = Filter{ .sources = sources };
+    const input = if (opts.log_filter) &filter else null;
+    const sockets = sources.len + @as(usize, @intFromBool(live != null));
+    const fds = try arena.alloc(std.c.pollfd, sockets + @as(usize, @intFromBool(opts.log_filter)));
+    if (opts.log_filter and sources.len != 0) {
+        fds[sockets] = .{ .fd = 0, .events = std.c.POLL.IN };
+        try Filter.intro();
+    }
     const decoders = try arena.alloc(Decoder, sources.len);
     var opened: usize = 0;
     defer for (fds[0..opened]) |entry| {
@@ -120,7 +138,7 @@ pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: 
         const route = try std.fmt.allocPrint(arena, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}", .{ source.id, opts.follow, opts.timestamps, opts.tail, extra });
         entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
         opened += 1;
-        decoder.* = .{};
+        decoder.* = .{ .filter = input, .service = source.service };
         if (progress.json()) {
             decoder.source = source;
         } else if (opts.prefix) {
@@ -131,7 +149,7 @@ pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: 
         }
         try decoder.feed(response.data[0..response.len]);
     }
-    try drain(fds, decoders);
+    try drain(fds, decoders, input);
 }
 
 // Keep a single outstanding stdin chunk. A command can write more than the
@@ -290,7 +308,7 @@ fn attached(arena: Allocator, path: Str, response: *client.Response, id: Str, ca
     const start = try response.post(path, id, "/start", "", 204);
     _ = c.close(start);
     var decoders = [_]Decoder{.{}};
-    try drain(&fds, &decoders);
+    try drain(&fds, &decoders, null);
     try wait.finish(waiter);
     const result = try std.json.parseFromSliceLeaky(struct { StatusCode: u8 }, arena, wait.data[0..wait.len], .{});
     return result.StatusCode;

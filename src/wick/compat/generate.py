@@ -78,6 +78,9 @@ def tree(compose):
 
 def extensions(rows, compose):
     if compose:
+        for name in ("up", "logs"):
+            rows[name]["flags"]["log-filter"] = dict(type="bool", short="", implicit="true")
+            rows[name]["handled"].add("log-filter")
         # Wick also accepts the root progress option after these commands.
         for name in ("pull", "up", "start", "stop", "restart", "down", "watch"):
             rows[name]["flags"]["progress"] = rows["global"]["flags"]["progress"]

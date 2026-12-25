@@ -175,6 +175,7 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
             .timestamps = logs.timestamps,
             .prefix = logs.prefix,
             .log_styles = logs.log_styles,
+            .log_filter = logs.log_filter,
         }, .{
             .since = since,
             .cancel = pipe[0],

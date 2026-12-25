@@ -488,6 +488,8 @@ test {
     _ = @import("monitor/metadata.zig");
     _ = @import("container/secret_source.zig");
     _ = @import("container/runtime_secrets.zig");
+    _ = @import("progress/build.zig");
+    _ = @import("progress/report.zig");
     _ = @import("progress/terminal.zig");
     _ = @import("progress/pull.zig");
     _ = @import("compose/model.zig");

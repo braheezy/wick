@@ -109,6 +109,8 @@ const Page = struct {
             try self.option("-T, --no-TTY", "Disable automatic terminal allocation");
         if (eq(u8, item.name, "up") or eq(u8, item.name, "down") or eq(u8, item.name, "plan"))
             try self.option("    --remove-orphans", "Remove project containers for services absent from all files");
+        if (eq(u8, item.name, "up") or eq(u8, item.name, "logs"))
+            try self.option("    --log-filter", "Focus live logs with /SERVICE, / for all, /? for help (logs requires -f)");
         if (eq(u8, item.name, "watch")) {
             try self.option("    --no-up", "Watch an already running project");
             try self.option("    --quiet", "Hide build progress");

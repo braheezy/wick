@@ -10,42 +10,34 @@ const Request = @import("request.zig");
 pub const Progress = struct {
     a: u.A,
     target: u.Str = "build",
-    cached_count: usize = 0,
-    seen: std.AutoHashMapUnmanaged([32]u8, bool) = .empty,
+    build: @import("../progress/build.zig") = .{},
+
+    fn vertex(self: *Progress, data: u.Str) !void {
+        const err = try p.get(data, t.Vertex.@"error");
+        if (err.len != 0) {
+            try write(2, "ERROR ");
+            try write(2, err);
+            try write(2, "\n");
+        }
+        const sample = try self.build.observe(self.a, data) orelse return;
+        if (output.rich()) {
+            var buf: [160]u8 = undefined;
+            const detail = try std.fmt.bufPrint(&buf, "{f}", .{sample});
+            output.emit(.{ .action = "build", .name = self.target, .phase = .progress, .detail = detail, .build = sample });
+        } else if (err.len == 0 and (sample.state == .cached or sample.discovered)) {
+            const name = try p.get(data, t.Vertex.name);
+            if (name.len == 0) return;
+            if (sample.state == .cached) try write(2, "CACHED ");
+            try write(2, name);
+            try write(2, "\n");
+        }
+    }
+
     pub fn report(self: *Progress, bytes: u.Str) !void {
         var rows = p.Decode{ .rest = bytes };
         while (try rows.next()) |row| {
             switch (row.tag) {
-                t.StatusResponse.vertexes => {
-                    const name = try p.get(row.data, t.Vertex.name);
-                    const err = try p.get(row.data, t.Vertex.@"error");
-                    if (err.len != 0) {
-                        try write(2, "ERROR ");
-                        try write(2, err);
-                        try write(2, "\n");
-                    } else if (name.len != 0) {
-                        const cached = try p.num(row.data, t.Vertex.cached) != 0;
-                        var hash: [32]u8 = undefined;
-                        std.crypto.hash.sha2.Sha256.hash(try p.get(row.data, t.Vertex.digest), &hash, .{});
-                        if (self.seen.count() < 16384) {
-                            const state = try self.seen.getOrPut(self.a, hash);
-                            if (state.found_existing and (!cached or state.value_ptr.*)) continue;
-                            state.value_ptr.* = cached;
-                        }
-                        if (output.rich()) {
-                            // Dockerfile command text can contain credentials. Keep
-                            // it out of the project dashboard and progress records.
-                            if (cached) self.cached_count += 1;
-                            var buf: [96]u8 = @splat(0);
-                            const status = try std.fmt.bufPrint(&buf, "{d} step{s}, {d} cached", .{ self.seen.count(), if (self.seen.count() == 1) @as(u.Str, "") else "s", self.cached_count });
-                            output.emit(.{ .action = "build", .name = self.target, .phase = .progress, .detail = status });
-                            continue;
-                        }
-                        if (cached) try write(2, "CACHED ");
-                        try write(2, name);
-                        try write(2, "\n");
-                    }
-                },
+                t.StatusResponse.vertexes => try self.vertex(row.data),
                 t.StatusResponse.logs => try write(2, try p.get(row.data, t.VertexLog.msg)),
                 t.StatusResponse.warnings => try write(2, try p.get(row.data, t.VertexWarning.short)),
                 else => {},

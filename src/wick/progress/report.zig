@@ -20,6 +20,7 @@ var stopping = false;
 var last_ms: u64 = 0;
 var broken = false;
 var color = false;
+var links = false;
 
 fn lock() void {
     if (std.c.pthread_mutex_lock(&mutex) != .SUCCESS) unreachable;
@@ -38,6 +39,7 @@ pub fn begin(request: Mode, project: Str, env: std.process.Environ, colors: Colo
     broken = false;
     stopping = false;
     color = false;
+    links = false;
     if (request != .auto and request != .layers) return;
     mode = .auto;
     if (isatty(1) != 1 or std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb")) {
@@ -45,6 +47,7 @@ pub fn begin(request: Mode, project: Str, env: std.process.Environ, colors: Colo
         return;
     }
     color = colors == .always or (colors == .auto and env.getPosix("NO_COLOR") == null);
+    links = color and supportsLinks(env);
     last_ms = 0;
     display = .{ .expanded = request == .layers, .project = project, .color = color, .start = now() };
     thread = std.Thread.spawn(.{}, tick, .{}) catch null;
@@ -128,6 +131,10 @@ fn line(e: Event, out: *std.Io.Writer) !void {
         try std.json.Stringify.value(e, .{}, out);
         return out.writeByte('\n');
     }
+    if (mode == .layers and e.build != null) {
+        const b = e.build.?;
+        return out.print("build {s} #{d} {s} {s}  {f}\n", .{ e.name, b.step, b.operation, @tagName(b.state), b });
+    }
     if (mode == .layers and e.resource())
         return out.print("{s} {s} {s}\n", .{ e.action, e.name, e.detail });
     if (mode == .layers and e.phase == .progress and e.probe != null)
@@ -210,6 +217,24 @@ pub fn restart() void {
     stopping = false;
     thread = std.Thread.spawn(.{}, tick, .{}) catch null;
 }
+
+// OSC 8, xterm.js 5.5.0 src/common/InputHandler.ts setHyperlink.
+// Terminate both OSC sequences with ECMA-48 ST (ESC backslash).
+// Only opt in for recognized terminals. Multiplexers may strip OSC sequences.
+fn supportsLinks(env: std.process.Environ) bool {
+    if (env.getPosix("TMUX") != null or env.getPosix("STY") != null) return false;
+    const program = env.getPosix("TERM_PROGRAM") orelse "";
+    for ([_]Str{ "iTerm.app", "WezTerm", "ghostty", "vscode", "WarpTerminal" }) |name| {
+        if (std.mem.eql(u8, program, name)) return true;
+    }
+    return env.getPosix("KITTY_WINDOW_ID") != null or env.getPosix("WT_SESSION") != null;
+}
+
+fn endpointLine(buf: []u8, url: Str, service: Str, number: u16, link: bool) !Str {
+    if (link) return std.fmt.bufPrint(buf, "  → \x1b]8;;{s}\x1b\\{s}\x1b]8;;\x1b\\  {s}-{d}\n", .{ url, url, service, number });
+    return std.fmt.bufPrint(buf, "  → {s}  {s}-{d}\n", .{ url, service, number });
+}
+
 pub fn endpoint(service: Str, number: u16, host: u16, guest: u16) !void {
     var buf: [256]u8 = @splat(0);
     const scheme: Str = switch (guest) {
@@ -222,7 +247,7 @@ pub fn endpoint(service: Str, number: u16, host: u16, guest: u16) !void {
         emit(.{ .action = "endpoint", .name = service, .replica = number, .phase = .completed, .detail = url });
     } else {
         var line_buf: [384]u8 = @splat(0);
-        try write(1, try std.fmt.bufPrint(&line_buf, "  → {s}  {s}-{d}\n", .{ url, service, number }));
+        try write(1, try endpointLine(&line_buf, url, service, number, links and scheme.len != 0));
     }
 }
 
@@ -266,4 +291,12 @@ pub fn builderStatus(comptime text: Str) !void {
     if (mode == .quiet) return;
     if (!rich()) return write(2, text ++ "...\n");
     emit(.{ .action = "engine", .name = "BuildKit", .phase = .progress, .detail = text });
+}
+
+test "endpoint hyperlink closes before the service label and keeps plain text fallback" {
+    var buf: [256]u8 = undefined;
+    const url = "http://127.0.0.1:8080";
+    const linked = try endpointLine(&buf, url, "api", 2, true);
+    try std.testing.expectEqualStrings("  → \x1b]8;;" ++ url ++ "\x1b\\" ++ url ++ "\x1b]8;;\x1b\\  api-2\n", linked);
+    try std.testing.expectEqualStrings("  → " ++ url ++ "  api-2\n", try endpointLine(&buf, url, "api", 2, false));
 }
