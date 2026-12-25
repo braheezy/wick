@@ -150,3 +150,22 @@ Unregistered commands and flags return `NotYetSupported` before engine
 startup or project discovery. The frontend still handles help separately.
 Compose plan shares the up table. Standalone watch preserves startup
 overrides, and Wick run retains its secret option.
+
+## Compose resource listings and one-off runs
+
+`wick compose config --volumes` and `--networks` print the logical keys
+used by the selected services. Inactive profiles and unused declarations
+are excluded. Like Compose 5.8.1 cmd/compose/config.go, both modes skip
+service env file resolution. Run `python3 src/wick/compose/compare.py
+zig-out/bin/wick` with Docker Compose installed to compare output offline.
+
+Foreground `wick compose up` accepts `--timestamps` and `--no-log-prefix`.
+Wick already emits monochrome log prefixes, so `--no-color` is accepted
+without changing guest output.
+
+`wick compose run --rm --build -P app` forces the startup build selection
+and retains the service's configured port mappings for the one-off
+container. The long spelling of `-P` is `--service-ports`. Without this
+option the target drops its mappings. Published ports use the same
+loopback restriction and conflict checks as up. Options after the service
+name belong to the guest command.

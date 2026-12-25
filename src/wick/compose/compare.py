@@ -777,7 +777,7 @@ second'
         args = ["-p", "override", "-f", file.name] if name == "override" else []
         if name == "explicit-files":
             args = ["--env-file", "first.env", "--env-file=second.env"]
-        modes = [["--format", "json"], ["--services"], ["--images"], ["-q"]]
+        modes = [["--format", "json"], ["--services"], ["--images"], ["--volumes"], ["--networks"], ["-q"]]
         if name.startswith("profiles-"):
             modes.append(["--profiles"])
             args = {
@@ -798,6 +798,28 @@ second'
             if outputs[0] != outputs[1]:
                 diff = difflib.unified_diff(*(s.splitlines() for s in outputs), "docker", "wick")
                 raise AssertionError(f"{name} {flags}\n" + "\n".join(diff))
+    # Resource selectors skip missing service env files and omit inactive resources.
+    file.write_text("""name: probe
+services:
+  app:
+    image: alpine
+    volumes: [data:/data]
+    env_file: missing.env
+  dev:
+    image: alpine
+    profiles: [dev]
+    volumes: [cache:/cache]
+volumes:
+  data: {}
+  cache: {}
+  unused: {}
+""")
+    for args in ([], ["--profile", "dev"]):
+        for selector in ("--volumes", "--networks"):
+            command = [*args, "config", selector]
+            expected, actual = [sorted(invoke(cli, command, cwd).splitlines())
+                                for cli in (docker, wick)]
+            assert expected == actual, (command, expected, actual)
     for name, text in INVALID.items():
         file.write_text(text)
         for cli in (docker, wick):
@@ -837,7 +859,7 @@ services:
     compare_layers(docker, wick, cwd)
     compare_extends(docker, wick, cwd)
     compare_include(docker, wick, cwd)
-    print(f"Matched {len(CASES)} projects across 4 config modes and {len(INVALID)} errors")
+    print(f"Matched {len(CASES)} projects across 6 config modes and {len(INVALID)} errors")
 
 
 if __name__ == "__main__":

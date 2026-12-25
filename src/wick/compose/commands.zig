@@ -25,6 +25,8 @@ pub const Options = struct {
     directory: Str = "",
     user: Str = "",
     no_tty: bool = false,
+    build: bool = false,
+    service_ports: bool = false,
     env: std.ArrayList(Str) = .empty,
     target: ?Str = null,
 
@@ -86,6 +88,8 @@ pub const Options = struct {
             switch (flag) {
                 .index => try self.setIndex(value),
                 .rm => remove = true,
+                .build => self.build = true,
+                .@"service-ports" => self.service_ports = true,
                 .@"no-deps" => selection.dependencies = false,
                 .@"no-tty" => self.no_tty = true,
                 .user => {
@@ -114,7 +118,9 @@ pub const Options = struct {
 
     pub fn override(self: Options, arena: Allocator, services: Map) !void {
         const service = &services.getPtr(self.target.?).?.object;
-        _ = service.orderedRemove("ports");
+        // Compose v5.8.1 cmd/compose/run.go. Only an explicit -P retains
+        // the service bindings for normal planner and host preflight checks.
+        if (!self.service_ports) _ = service.orderedRemove("ports");
         _ = service.orderedRemove("deploy");
         _ = service.orderedRemove("healthcheck");
         _ = service.orderedRemove("restart");

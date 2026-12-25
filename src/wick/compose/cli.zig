@@ -29,7 +29,7 @@ test "parallel flag clamps to the preparation budget" {
 const Scanner = @import("../compat/parser.zig").Compose;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
-const Output = enum { json, profiles, services, images, quiet };
+const Output = enum { json, profiles, services, images, volumes, networks, quiet };
 
 // Arguments and parsed strings borrow argv or the invocation arena.
 // Complete validation before project discovery, environment reads or I/O.
@@ -91,6 +91,7 @@ const Invocation = struct {
             .logs, .ps, .exec, .run => {
                 if (self.dry) return error.Usage;
                 try self.commands.parse(arena, op, flags, &self.selection);
+                if (self.commands.build) self.builds.mode = .force;
             },
             .build => {
                 try self.builds.parse(arena, flags);
@@ -138,11 +139,18 @@ const Invocation = struct {
                 .services => .services,
                 .profiles => .profiles,
                 .images => .images,
+                .volumes => .volumes,
+                .networks => .networks,
                 .quiet => .quiet,
                 else => return error.NotYetSupported,
             };
         }
-        if (self.output == .services or self.output == .profiles) self.resolve_files = false;
+        // Compose v5.8.1 cmd/compose/config.go loads resource lists without
+        // resolving service env files.
+        switch (self.output) {
+            .services, .profiles, .networks, .volumes => self.resolve_files = false,
+            else => {},
+        }
     }
 
     fn lifecycleScanner(self: *const Invocation, op: plan.Command, flags: Args) Scanner {
@@ -169,6 +177,10 @@ const Invocation = struct {
             };
             switch (flag) {
                 .@"dry-run" => self.dry = true,
+                // Compose v5.8.1 cmd/compose/up.go. Wick log prefixes are plain text.
+                .@"no-color" => {},
+                .@"no-log-prefix" => self.commands.prefix = false,
+                .timestamps => self.commands.timestamps = true,
                 .@"no-up" => self.watch.no_up = true,
                 .quiet => self.watch.quiet = true,
                 .prune => self.watch.prune = if (eq(u8, token.value, "true"))
@@ -294,6 +306,10 @@ pub fn run(
             try vars.transform(&result, true);
             try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
             try out.writeByte('\n');
+        },
+        .volumes, .networks => {
+            const resources = result.object.get(@tagName(options.output)) orelse return;
+            for (resources.object.keys()) |key| try out.print("{s}\n", .{key});
         },
         .services, .images => {
             const services = result.object.get("services").?.object;
@@ -562,4 +578,59 @@ test "Compose global and command shorthands use separate scopes" {
     cmd = .{};
     try cmd.parse(storage.allocator(), &.{ "watch", "--build", "--prune", "--prune=false", "--quiet" });
     try t.expect(cmd.watch.quiet and !cmd.watch.prune and cmd.builds.mode == .force);
+}
+
+test "Compose run only rebuilds and publishes when requested before the service" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "run", "--rm", "app", "echo", "--service-ports", "--build" },
+        &.{ "run", "--rm", "-P", "--build", "app", "echo" },
+    }, 0..) |args, i| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        const project = try model.normalize(arena, "services: {app: {image: alpine, build: ., ports: ['18080:80']}}", .{ .fallback = "probe" });
+        const services = project.object.get("services").?.object;
+        try cmd.commands.override(arena, services);
+        const digest: [64]u8 = @splat('a');
+        var snapshot = wire.Snapshot{
+            .containers = &.{},
+            .images = &.{.{ .name = "alpine", .digest = &digest }},
+            .volumes = false,
+            .publish = false,
+            .export_path = null,
+            .writable = false,
+        };
+        const selection = try @import("bake.zig").Selection.startup(services, snapshot.images, cmd.builds);
+        try t.expectEqual(i == 1, selection.any());
+        if (i == 1) {
+            try t.expectError(error.NoPublisher, plan.reconcile(arena, project.object, snapshot, .run, .{}, "app"));
+            snapshot.publish = true;
+        }
+        const steps = try plan.reconcile(arena, project.object, snapshot, .run, .{}, "app");
+        const request = steps[0].request.?;
+        try t.expectEqual(i, request.bindings.len);
+        const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, request.body, .{});
+        const host = body.object.get("HostConfig").?.object;
+        try t.expect(host.get("AutoRemove").?.bool);
+        try t.expectEqual(i == 1, host.contains("PortBindings"));
+        if (i == 1) {
+            try t.expectEqual(18080, request.bindings[0].host);
+            try t.expectEqual(80, request.bindings[0].guest);
+            try t.expect(std.mem.indexOf(u8, request.body, "\"HostIp\":\"127.0.0.1\"") != null);
+        }
+    }
+}
+
+test "Compose up log options preserve foreground defaults" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{"up"});
+    try std.testing.expect(cmd.foreground and cmd.commands.prefix and !cmd.commands.timestamps);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--no-color", "--timestamps", "api", "--no-log-prefix" });
+    try std.testing.expect(cmd.foreground and !cmd.commands.prefix and cmd.commands.timestamps);
 }

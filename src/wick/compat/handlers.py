@@ -4,18 +4,18 @@
 COMPOSE = {
     "global": "dry-run env-file file parallel profile project-name",
     "build": "build-arg builder dry-run no-cache print pull with-dependencies",
-    "config": "format images no-env-resolution profiles quiet services",
+    "config": "format images networks no-env-resolution profiles quiet services volumes",
     "down": "dry-run remove-orphans timeout",
     "exec": "env index no-tty user workdir",
     "logs": "follow index no-color no-log-prefix tail timestamps",
     "ps": "all format quiet services status",
     "pull": "dry-run ignore-buildable ignore-pull-failures include-deps policy quiet",
     "restart": "dry-run timeout",
-    "run": "env no-deps no-tty rm workdir",
+    "run": "build env no-deps no-tty rm service-ports workdir",
     "start": "dry-run",
     "stop": "dry-run timeout",
     "up": ("build detach dry-run force-recreate no-build no-deps no-recreate "
-           "remove-orphans scale timeout wait watch"),
+           "no-color no-log-prefix remove-orphans scale timeout timestamps wait watch"),
     "version": "dry-run format short",
     "watch": "dry-run no-up prune quiet",
 }

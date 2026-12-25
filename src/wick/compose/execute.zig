@@ -130,7 +130,7 @@ pub fn run(
             _ = try apply(steps[0..last], &engine, limit, false, &entries);
             options.code.* = try @import("stream.zig").run(arena, engine.path, &engine.response, target.request.?);
         } else if (options.foreground) {
-            try foreground(arena, steps, &engine, limit, &entries);
+            try foreground(arena, steps, &engine, limit, &entries, options.commands);
         } else {
             _ = try apply(steps, &engine, limit, options.wait_ready, &entries);
         }
@@ -159,7 +159,7 @@ const Entry = struct {
 
 // Retain the exact IDs from apply, including kept replicas. A replacement
 // created by another invocation must never receive this client's stop.
-fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engine, limit: usize, entries: *[wire.slots]Entry) !void {
+fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engine, limit: usize, entries: *[wire.slots]Entry, logs: @import("commands.zig").Options) !void {
     const Signals = @import("Signals.zig");
     const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (pipe) |fd| {
@@ -177,7 +177,11 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
         for (active, sources) |*entry, *source| {
             source.* = .{ .id = &entry.id, .service = entry.service, .number = entry.number };
         }
-        stream.follow(arena, engine.path, &engine.response, sources, .{ .follow = true }, .{
+        stream.follow(arena, engine.path, &engine.response, sources, .{
+            .follow = true,
+            .timestamps = logs.timestamps,
+            .prefix = logs.prefix,
+        }, .{
             .since = since,
             .cancel = pipe[0],
         }) catch |err| {
