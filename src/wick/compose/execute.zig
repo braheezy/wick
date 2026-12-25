@@ -571,29 +571,44 @@ fn resolveSecrets(arena: std.mem.Allocator, req: *plan.Request, environ: std.pro
     req.body = body;
 }
 
-// Look up assigned ports after start. A stale snapshot or unavailable
-// endpoint hint must never block attaching to the running containers.
+const Resources = @import("startup_resources.zig");
+
+fn startupView(arena: std.mem.Allocator, engine: *Engine) !Resources.View {
+    const bytes = engine.response.request(engine.path, "GET", wire.resources_query, 200) catch |err| {
+        // Engines predating the resource view still have port assignments.
+        if (err != error.RequestRejected) return err;
+        const snapshot = try engine.read(arena, wire.route);
+        var legacy = Resources.View.empty;
+        for (snapshot.containers) |container| {
+            if (container.state != .running or container.restarting) continue;
+            try legacy.put(arena, container.id, .{ .id = container.id, .bindings = container.bindings });
+        }
+        return legacy;
+    };
+    return Resources.decode(arena, bytes);
+}
+
+// An unavailable summary must never block foreground log attachment.
 fn endpoints(arena: std.mem.Allocator, engine: *Engine, active: []const Entry) !void {
     if (!report.rich()) return;
-    const snapshot = engine.read(arena, wire.route) catch return;
+    const view = startupView(arena, engine) catch return;
+    var resources = Resources{};
     var running: usize = 0;
-    for (snapshot.containers) |container| {
-        if (container.state != .running or container.restarting) continue;
-        for (active) |*entry| {
-            if (!std.mem.eql(u8, &entry.id, container.id)) continue;
-            running += 1;
-            break;
-        }
+    var kept: usize = 0;
+    var resumed: usize = 0;
+    for (active) |*entry| {
+        const row = view.get(&entry.id) orelse continue;
+        resources.add(row, entry.origin == .created) catch return;
+        running += 1;
+        if (entry.origin == .kept) kept += 1;
+        if (entry.origin == .resumed) resumed += 1;
     }
-    report.running(running);
+    resources.emit();
+    report.running(running, kept, resumed);
     report.finish();
-    for (snapshot.containers) |container| {
-        if (container.state != .running or container.restarting or container.bindings.len == 0) continue;
-        for (active) |*entry| {
-            if (!std.mem.eql(u8, &entry.id, container.id)) continue;
-            for (container.bindings) |binding| try report.endpoint(entry.service, entry.number, binding.host, binding.guest);
-            break;
-        }
+    for (active) |*entry| {
+        const row = view.get(&entry.id) orelse continue;
+        for (row.bindings) |binding| try report.endpoint(entry.service, entry.number, binding.host, binding.guest);
     }
 }
 

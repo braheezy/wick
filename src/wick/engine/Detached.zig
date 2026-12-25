@@ -18,6 +18,7 @@ const StoredMount = struct {
     target_len: u16,
     read_only: bool,
     bind: bool,
+    created: bool,
 
     fn name(self: *const StoredMount) []const u8 {
         return self.source[0..self.source_len];
@@ -64,6 +65,7 @@ created_s: i64 = 0,
 created_ns: i96 = 0,
 started_ns: u64 = 0,
 private: bool = false,
+first_member: bool = false,
 alias: [63]u8 = undefined,
 alias_len: usize = 0,
 hostname: [64]u8 = @splat(0),
@@ -103,6 +105,7 @@ pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
     self.mount_count = entries.len;
     for (self.mounts[0..entries.len], entries) |*entry, item| {
         entry.bind = item.source != .volume;
+        entry.created = false;
         if (entry.bind and item.source != .guest) {
             self.project = true;
             self.read_only = self.read_only and item.read_only;
@@ -114,6 +117,25 @@ pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
         @memcpy(entry.target[0..item.target.len], item.target);
         entry.read_only = item.read_only;
     }
+}
+
+// Only successful guest mount acknowledgements can mark a volume new.
+pub fn volumeCreated(self: *Detached, name: []const u8) void {
+    for (self.mounts[0..self.mount_count]) |*entry| {
+        if (!entry.bind and std.mem.eql(u8, entry.name(), name)) entry.created = true;
+    }
+}
+
+const Volume = @import("../compose/wire.zig").Volume;
+
+pub fn namedVolumes(self: *const Detached, storage: *[mounts_api.limit]Volume) []const Volume {
+    var count: usize = 0;
+    for (self.mounts[0..self.mount_count]) |*entry| {
+        if (entry.bind) continue;
+        storage[count] = .{ .name = entry.name(), .created = entry.created };
+        count += 1;
+    }
+    return storage[0..count];
 }
 
 pub fn usesVolume(self: *const Detached, name: []const u8) bool {

@@ -13,6 +13,18 @@ pub const query_max = images_query.len + slots * 194;
 pub const snapshot_max = slots * 1024 + 8192;
 pub const images_query = route ++ "?images=";
 
+// Wick pool v1. Only running slots appear in this post-start view.
+// Creation flags refer to the exact container ID, never to a service name.
+pub const resources_query = route ++ "?resources=1";
+pub const Volume = struct { name: Str, created: bool };
+pub const Active = struct {
+    id: Str,
+    bindings: []const @import("../network/publish.zig").Binding,
+    network: Str = "",
+    first_member: bool = false,
+    volumes: []const Volume = &.{},
+};
+
 pub const Image = struct { name: Str, digest: ?Str };
 
 pub const network_max = 128;

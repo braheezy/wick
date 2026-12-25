@@ -285,8 +285,10 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     }
     // A pool has one Linux bridge. Check membership on create even if
     // another client changed the pool since the planner's snapshot.
+    detached.first_member = private and !ctx.external;
     if (private and !self.pool.?.bridge.shared()) for (self.pool.?.all()) |sibling| {
         if (sibling == self or sibling.state == .empty or !sibling.detached.private) continue;
+        detached.first_member = false;
         if (!compose.compatible(value.WickCompose, sibling.detached.identity.get())) {
             return reject(ctx.fd, "409 Conflict", "{\"message\":\"network in use or alias taken\"}");
         }

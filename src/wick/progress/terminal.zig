@@ -21,6 +21,10 @@ pub const Event = struct {
     layer: Str = "",
     current: u64 = 0,
     total: u64 = 0,
+
+    pub fn resource(self: Event) bool {
+        return eq(u8, self.action, "volume") or eq(u8, self.action, "network");
+    }
 };
 
 const eq = std.mem.eql;
@@ -36,6 +40,12 @@ const Group = enum {
         }
         return .Services;
     }
+};
+
+const Resource = struct {
+    label: [128]u8 = @splat(0),
+    kind: [7]u8 = @splat(0),
+    status: [10]u8 = @splat(0),
 };
 
 const Row = struct {
@@ -77,6 +87,10 @@ count: usize = 0,
 rows: [16]Row = @splat(.{}),
 completed: usize = 0,
 running: ?usize = null,
+kept: usize = 0,
+resumed: usize = 0,
+resources: [4]Resource = @splat(.{}),
+resource_count: usize = 0,
 outcome: Str = "done",
 failed: bool = false,
 recreated: usize = 0,
@@ -163,7 +177,18 @@ fn replacement(e: Event) Str {
     return "cannot resume";
 }
 
+fn resource(self: *Terminal, e: Event) void {
+    const i = self.resource_count;
+    self.resource_count += 1;
+    if (i >= self.resources.len) return;
+    const item = &self.resources[i];
+    copy(&item.label, e.name);
+    copy(&item.kind, e.action);
+    copy(&item.status, e.detail);
+}
+
 pub fn update(self: *Terminal, e: Event, now: u64) void {
+    if (e.resource()) return self.resource(e);
     var buf: [224]u8 = @splat(0);
     const label = if (e.replica <= 1) e.name else std.fmt.bufPrint(&buf, "{s}[{d}]", .{ e.name, e.replica }) catch e.name;
     if (e.dependency.len != 0) return self.dependency(e, now);
@@ -295,7 +320,9 @@ pub fn clear(self: *Terminal, out: *Writer, height: u16) !void {
 fn imageSummary(self: *Terminal, out: *Writer, width: usize) !void {
     var buf: [192]u8 = @splat(0);
     var summary = Writer.fixed(&buf);
-    if (self.pulled + self.cached > 0) {
+    if (self.pulled == 0 and self.cached > 0) {
+        try summary.print("  {d} image{s} cached", .{ self.cached, if (self.cached == 1) @as(Str, "") else "s" });
+    } else if (self.pulled > 0) {
         try summary.print("  {d} pulled · {d} cached", .{ self.pulled, self.cached });
         if (self.received > 0 or self.extracted == 0)
             try summary.print(" · {f} transferred", .{sizeOf(self.received)});
@@ -310,6 +337,41 @@ fn imageSummary(self: *Terminal, out: *Writer, width: usize) !void {
         try out.print("  {f} extracted\n", .{sizeOf(self.extracted)});
     } else try out.print("  {d} pulled  {d} cached\n", .{ self.pulled, self.cached });
     self.lines += 1;
+}
+
+fn resourceSummary(self: *Terminal, out: *Writer, width: usize, height: usize) !void {
+    const available = height -| self.lines;
+    if (self.resource_count == 0 or available == 0) return;
+    const limit = @min(self.resources.len, available);
+    const visible = if (self.resource_count <= limit) self.resource_count else limit - 1;
+    const compact = width < 42;
+    var column: usize = 0;
+    for (self.resources[0..visible]) |*item| {
+        column = @max(column, std.mem.sliceTo(&item.label, 0).len);
+    }
+    column = @min(column, width - (if (compact) @as(usize, 14) else 23));
+    for (self.resources[0..visible]) |*item| {
+        const label = std.mem.sliceTo(&item.label, 0);
+        const kind = std.mem.sliceTo(&item.kind, 0);
+        const status = std.mem.sliceTo(&item.status, 0);
+        if (compact) {
+            try out.writeAll("  ");
+        } else try out.print("  {s}{s:<7}{s}  ", .{ self.paint("\x1b[2m"), kind, self.paint("\x1b[0m") });
+        if (label.len > column) {
+            try out.print("…{s}", .{label[label.len - column + 1 ..]});
+        } else {
+            try out.writeAll(label);
+            try out.splatByteAll(' ', column - label.len);
+        }
+        try out.print("  {s}\n", .{status});
+        self.lines += 1;
+    }
+    if (self.resource_count > visible) {
+        if (visible == 0) {
+            try out.print("  {d} resource{s}\n", .{ self.resource_count, if (self.resource_count == 1) @as(Str, "") else "s" });
+        } else try out.print("  +{d} more resources\n", .{self.resource_count - visible});
+        self.lines += 1;
+    }
 }
 
 pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool) !void {
@@ -328,6 +390,7 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
         for (self.changes[0..@min(self.recreated, self.changes.len)]) |*r| {
             if (self.lines < height) try self.render(out, r, width, now);
         }
+        try self.resourceSummary(out, width, height);
         return;
     }
     if (self.failed or height < self.count + @min(self.consumers, self.waiting.len) + 4) {
@@ -389,6 +452,26 @@ fn dependents(self: *Terminal, out: *Writer, width: usize, height: usize, now: u
         try out.print("    +{d} more services\n", .{self.consumers - self.waiting.len});
         self.lines += 1;
     }
+}
+
+test "resources stay separate from service rows and collapse on short displays" {
+    const t = std.testing;
+    var view = Terminal{ .project = "demo", .color = false, .start = 0, .running = 2, .kept = 1, .resumed = 1 };
+    view.update(.{ .action = "keep", .phase = .completed, .name = "data" }, 100);
+    view.update(.{ .action = "network", .phase = .completed, .name = "demo_default", .detail = "Connected" }, 100);
+    for ([_]Str{ "data", "logs", "extra", "other" }) |name| {
+        view.update(.{ .action = "volume", .phase = .completed, .name = name, .detail = "Reused" }, 100);
+    }
+    try t.expectEqual(1, view.count);
+    var bytes: [1024]u8 = @splat(0);
+    var out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 16, 90 }, 200, true);
+    for ([_]Str{ "1 kept", "1 resumed", "demo_default", "Connected", "volume", "Reused", "+2 more resources" }) |part|
+        try t.expect(std.mem.indexOf(u8, out.buffered(), part) != null);
+    out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 4, 24 }, 300, true);
+    try t.expectEqual(3, view.lines);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "…o_default") != null);
 }
 
 test "expanded details leave space for active services on a short display" {
@@ -569,8 +652,14 @@ fn heading(self: *Terminal, out: *Writer, width: usize, now: u64, final: bool) !
         if (self.failed) {
             try out.writeAll("  Failed  ");
         } else if (self.running) |n| {
-            try out.print("  {d} running  ", .{n});
-            if (self.recreated != 0 and width >= 80) try out.print("· {d} recreated  ", .{self.recreated});
+            try out.print("  {d} running", .{n});
+            var space = width -| (title.len + 32);
+            for ([_]usize{ self.recreated, self.kept, self.resumed }, [_]Str{ "recreated", "kept", "resumed" }) |count, label| {
+                if (count == 0 or space < label.len + 9) continue;
+                try out.print(" · {d} {s}", .{ count, label });
+                space -= label.len + 9;
+            }
+            try out.writeAll("  ");
         } else if (final and self.pulled + self.cached > 0) {
             try out.writeAll("  ");
         } else if (final) {

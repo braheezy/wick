@@ -80,6 +80,23 @@ scrollback, including after a successful `--wait`. It reports the first
 applicable reason in planner order. A selected PID namespace owner may
 require a sidecar to be replaced even if its configuration is unchanged.
 
+After startup, `GET /wick/compose/v1?resources=1` returns running native
+Compose containers, excluding pending restarts. The CLI matches exact IDs
+from this run, so `--no-recreate` reflects the mounted volumes even if the
+file changed. The guest confirms creation per named volume. Only new
+containers can contribute creation or first bridge membership to this run.
+Kept and resumed containers contribute reuse. Shared volumes appear once,
+with creation taking precedence. Bind paths stay out of this response.
+
+The terminal reserves up to four lines for resources, including an overflow
+count. JSON emits every resource before the endpoint hints. On engines that
+reject the query the CLI tries the planning snapshot for ports and counts.
+Missing summary data never prevents log attachment.
+
+To exercise creation, reuse, resume, changed configuration and disabled
+networking against a disposable engine with Alpine available, run
+`python3 -B src/wick/compose/startup_resources_test.py /path/to/docker.sock --wick zig-out/bin/wick`.
+
 [report.zig](../src/wick/progress/report.zig) serializes CLI events.
 [terminal.zig](../src/wick/progress/terminal.zig) holds up to 16 recent rows
 and prioritizes active operations on short displays. The timer reads the

@@ -110,6 +110,8 @@ fn line(e: Event, out: *std.Io.Writer) !void {
         try std.json.Stringify.value(e, .{}, out);
         return out.writeByte('\n');
     }
+    if (mode == .layers and e.resource())
+        return out.print("{s} {s} {s}\n", .{ e.action, e.name, e.detail });
     if (mode == .layers and e.phase == .progress and e.probe != null)
         return out.print("{s}-{d} Retrying - {f}\n", .{ e.name, e.replica, e.probe.? });
     if (mode == .layers and std.mem.eql(u8, e.action, "extract"))
@@ -219,10 +221,14 @@ pub fn log(service: Str, replica: u16, fd: u8, data: Str) !void {
     }
 }
 
-pub fn running(count: usize) void {
+pub fn running(count: usize, kept: usize, resumed: usize) void {
     lock();
     defer unlock();
-    if (display) |*view| view.running = count;
+    if (display) |*view| {
+        view.running = count;
+        view.kept = kept;
+        view.resumed = resumed;
+    }
 }
 
 // Keep durable BuildKit diagnostics above the ephemeral frame.

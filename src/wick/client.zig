@@ -478,6 +478,7 @@ test {
     _ = @import("compose/watch_sync.zig");
     _ = @import("compose/plan.zig");
     _ = @import("compose/execute.zig");
+    _ = @import("compose/startup_resources.zig");
     _ = @import("compose/cli.zig");
     _ = @import("compose/commands.zig");
     _ = @import("compose/stream.zig");

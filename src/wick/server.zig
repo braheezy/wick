@@ -573,6 +573,34 @@ pub fn pidPeer(self: *Server, owner: ?compose.Owner, name: []const u8) !Detached
     return error.PidOwnerRequired;
 }
 
+// Send one bounded view without exposing bind sources or holding any
+// slot references across a worker turn. The planner snapshot stays unchanged.
+fn startupResources(self: *const Server, fd: i32) !void {
+    const bytes = try std.heap.page_allocator.alloc(u8, compose.snapshot_max);
+    defer std.heap.page_allocator.free(bytes);
+    var out = std.Io.Writer.fixed(bytes);
+    try out.writeByte('[');
+    var first = true;
+    for (self.pool.?.all()) |slot| {
+        const d = &slot.detached;
+        if (slot.state != .running or d.restarting) continue;
+        const owner = d.identity.get() orelse continue;
+        if (!first) try out.writeByte(',');
+        first = false;
+        var network: [compose.network_max]u8 = @splat(0);
+        var storage: [@import("container/mount.zig").limit]compose.Volume = @splat(.{ .name = "", .created = false });
+        try std.json.Stringify.value(compose.Active{
+            .id = &slot.identity,
+            .bindings = slot.bindings.slice(),
+            .network = if (d.private) owner.networkName(&network) else "",
+            .first_member = d.first_member,
+            .volumes = d.namedVolumes(&storage),
+        }, .{}, &out);
+    }
+    try out.writeByte(']');
+    try respond(fd, "200 OK", out.buffered());
+}
+
 fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     var images: [compose.slots]compose.Image = undefined;
     var digests: [compose.slots]@import("images/image.zig").Digest = undefined;
@@ -654,7 +682,9 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
 fn handlePoolRequest(self: *Server, fd: i32, request: Request, path: []const u8, post: bool) !bool {
     const pool = self.pool.?;
     if (std.mem.eql(u8, path, compose.route) and std.mem.eql(u8, request.method, "GET")) {
-        try self.snapshot(fd, request.path);
+        if (std.mem.eql(u8, request.path, compose.resources_query)) {
+            try self.startupResources(fd);
+        } else try self.snapshot(fd, request.path);
         return true;
     }
     if (post and try @import("engine/prune.zig").handle(self, fd, request, path)) return true;

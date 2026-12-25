@@ -20,6 +20,14 @@ On first start, the service row shows **Extracting** while the guest
 applies the image. A cached download can still need extraction. Reusing
 an extracted base or restarting a retained container skips this work.
 
+Run `wick compose up -d` twice to check reuse. The summary counts running
+containers that Wick kept or resumed and lists each named volume once.
+**Created** means the guest created the volume during this startup.
+**Connected** marks the first project container on Wick's existing bridge.
+Later starts show **Reused**. Use `--progress=json` for the full list of
+`network` and `volume` events when terminal space is limited. These rows
+describe running containers and do not imply that health checks passed.
+
 Native foreground startup uses the host clock for the ContainerLogs
 `since` filter. The Wick extension `wick_retries=1` keeps the same follower
 through policy restarts. Docker Compose 5.8.1 reconnects on each start.
