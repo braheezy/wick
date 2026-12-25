@@ -36,6 +36,20 @@ fn open(path: [*:0]const u8) !i32 {
     return @intCast(fd);
 }
 
+// Linux 6.12.121 fs/file.c dup3 and drivers/char/mem.c read_null.
+// The launcher's devtmpfs is still mounted here. Leave fd 0 readable
+// across exec even without an attachment, so reads immediately get EOF.
+pub fn installStdin(input: ?i32) !void {
+    const source = input orelse blk: {
+        const fd = linux.openat(linux.AT.FDCWD, "/dev/null", .{}, 0);
+        if (fd > std.math.maxInt(i32)) return error.OpenNull;
+        break :blk @as(i32, @intCast(fd));
+    };
+    if (source == 0) return;
+    defer close(source);
+    if (linux.dup3(source, 0, 0) != 0) return error.RedirectStdin;
+}
+
 pub fn resize(self: *Channel, packed_size: u32) !void {
     if (!self.mode.terminal()) return error.NotTerminal;
     var size = [4]u16{ @truncate(packed_size >> 16), @truncate(packed_size), 0, 0 };

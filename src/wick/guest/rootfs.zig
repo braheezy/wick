@@ -798,7 +798,7 @@ fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const
         break :blk slot.ids;
     } else try identity.resolve(io, root, settings.user);
     if (settings.user.len == 0 and !settings.read_only_root)
-        try workdir.prepare(io, root, settings.cwd, ids);
+        try workdir.prepare(io, root, settings.cwd, ids, settings.image_workdir);
     return ids;
 }
 

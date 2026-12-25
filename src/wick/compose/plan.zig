@@ -120,7 +120,7 @@ const Inventory = struct {
                     continue;
                 }
             }
-            if (container.private) {
+            if (container.private and container.state != .exited) {
                 if (container.owner) |owner| {
                     var buffer: [wire.network_max]u8 = undefined;
                     if (!eq(u8, network_name, owner.networkName(&buffer))) {
@@ -884,6 +884,10 @@ test "plan deduplicates pulls, retains equivalent settings and detects changed i
     , .{ .fallback = "other" });
     try std.testing.expectError(error.NetworkInUse, build(arena, other.object, snapshot, .up));
     try std.testing.expectEqual(0, (try build(arena, other.object, snapshot, .down)).len);
+    snapshot.containers = &.{stopped};
+    const replacement = try build(arena, other.object, snapshot, .up);
+    try std.testing.expectEqual(Action.create, replacement[0].action);
+    try std.testing.expectEqual(Action.start, replacement[1].action);
 }
 
 test "orphan cleanup frees capacity only for verified owners in the current project" {

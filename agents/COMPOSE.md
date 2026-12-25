@@ -339,7 +339,12 @@ their permissions. With the default 65534 identity and a writable root,
 [the launcher](../src/wick/guest/workdir.zig) transfers a non-root-owned
 `01777` working directory and matching same-owner subdirectories to that
 identity. It does so once on the private root before mounting volumes.
-Explicit users, links, files and root-owned directories stay untouched.
+For an image-defined `WORKDIR` owned by 0:0 with mode `0755`, the same
+fallback identity takes ownership of the working directory alone. This
+lets applications create files such as SQLite databases. Existing files
+and subdirectories keep their owners. This rule skips the filesystem
+root, user-supplied working directories, explicit users and read-only
+root filesystems. Neither rule follows links or changes bind mounts.
 
 Docker and Compose exec accept `-u USER[:GROUP]` or `--user`. Named accounts
 resolve against a snapshot taken before the first service command. Changes
@@ -446,7 +451,11 @@ containers. The network remains available after `down`.
 
 Projects using the same name can reach each other by service DNS. Wick
 rejects different network names and duplicate service aliases across projects
-before startup. Stopped containers retain their reservations until removal.
+before startup. An exited container releases its implicit bridge and DNS
+alias. It retains its container name and writable root. A resume checks
+the bridge and alias again, so stop the conflicting project first.
+Explicitly created networks still require removal of all members before
+`network rm`.
 Each project's `down` removes only its own containers. Inspect shows the
 effective name and the running container's private IPv4 address.
 

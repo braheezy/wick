@@ -1098,6 +1098,39 @@ fn stopBinds(self: *Server) void {
     }
 }
 
+// Creation reserves the bridge until exit. A retained writable root does
+// not retain the service DNS alias. Resume must acquire both again on
+// the lifecycle worker before opening ports or acknowledging the start.
+pub fn networkAdmission(self: *const Server, candidate: *const Detached, predecessor: ?*Server) !bool {
+    const pool = self.pool.?;
+    const shared = pool.bridge.shared();
+    const owner = candidate.identity.get();
+    var first = pool.bridge.length == 0;
+    for (pool.all()) |slot| {
+        if (slot == self or slot.state == .empty or slot.state == .exited) continue;
+        const other = &slot.detached;
+        if (!other.private) continue;
+        first = false;
+        if (shared) {
+            if (slot == predecessor) continue;
+            if (!std.ascii.eqlIgnoreCase(candidate.alias[0..candidate.alias_len], other.alias[0..other.alias_len])) continue;
+            if (owner == null) return error.DuplicateDNSName;
+        }
+        if (!compose.compatible(owner, other.identity.get())) return error.NetworkInUse;
+    }
+    return first;
+}
+
+fn resumePortConflict(self: *const Server) bool {
+    if (self.bindings.len == 0) return false;
+    for (self.pool.?.all()) |other| {
+        if (other == self or other.state == .empty or other.state == .exited) continue;
+        if (other.sharesEndpoint(self.detached.identity.get(), self.vip_port, self.bindings)) continue;
+        if (self.bindings.conflicts(&other.bindings)) return true;
+    }
+    return false;
+}
+
 fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !void {
     if (self.detached.pid_peer) |peer| {
         const target = self.pool.?.all()[peer.index];
@@ -1111,16 +1144,14 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !voi
     const supervised = self.staged and (self.pool != null or self.attached < 0);
     if (self.detached.project and !self.project.?.shared() and self.project.?.access.load(.acquire) != 0)
         return respond(fd, "409 Conflict", "{\"message\":\"project already mounted\"}");
+    if (resume_root and self.detached.private) {
+        self.detached.first_member = self.networkAdmission(&self.detached, null) catch
+            return respond(fd, "409 Conflict", "{\"message\":\"network in use or alias taken\"}");
+    }
     if (try self.awaitWorkspace(fd)) return;
     if (supervised and self.inputs != null) return error.RequiresListener;
-    if (resume_root and self.bindings.len != 0) {
-        for (self.pool.?.all()) |other| {
-            if (other == self or other.state == .empty or other.state == .exited) continue;
-            if (other.sharesEndpoint(self.detached.identity.get(), self.vip_port, self.bindings)) continue;
-            if (self.bindings.conflicts(&other.bindings))
-                return respond(fd, "409 Conflict", "{\"message\":\"port in use\"}");
-        }
-    }
+    if (resume_root and self.resumePortConflict())
+        return respond(fd, "409 Conflict", "{\"message\":\"port in use\"}");
     const start_network = Nat != void and self.online and !self.lose_exit and
         !self.hasPublisher();
     if (Nat != void and start_network) {

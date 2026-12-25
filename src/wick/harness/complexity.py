@@ -14,7 +14,6 @@ WICK_DIR = "src/wick"
 LIMIT = (50, 120)
 EXCEPTIONS = {
     "agent.zig:serve": (83, 120),
-    "agent.zig:spawnSlot": (51, 120),
     "command_test.zig:main": (123, 198),
     "compose/build_config.zig:normalize": (57, 120),
     "compose/execute.zig:run": (69, 120),

@@ -77,6 +77,7 @@ pub const Settings = struct {
     argv: []const Str,
     env: []const Str,
     cwd: Str,
+    image_workdir: bool = false,
     layers: usize,
     mounts: []const @import("mount.zig").Named = &.{},
 };
@@ -174,6 +175,7 @@ pub const Builder = struct {
             .mounts = self.mounts,
             .limits = self.limits,
             .cwd = if (cwd.len == 0) "/" else cwd,
+            .image_workdir = self.cwd.len == 0 and defaults.WorkingDir.len != 0,
         };
         var buf: [settings_max]u8 = undefined;
         var writer = Io.Writer.fixed(&buf);

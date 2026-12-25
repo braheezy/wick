@@ -622,6 +622,11 @@ and MariaDB without restart policies, checks the first copy and retained
 permissions, and queries MariaDB for native AIO, open files and table cache
 capacity. It publishes no ports and removes its temporary database volume.
 
+Detached processes and noninteractive exec commands inherit a readable
+`/dev/null` on descriptor 0 when no input stream is attached. Programs
+can check whether stdin is a terminal and receive immediate EOF on read.
+Attached pipes and terminals keep their normal input streams.
+
 Docker inspection reports the configured user, capability drop and no-new-privileges
 setting. The [create policy](../src/wick/container/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.

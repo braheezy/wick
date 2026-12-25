@@ -34,6 +34,10 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
             time.sleep(0.05)
         else:
             raise AssertionError("service did not reach sleep")
+        # A detached entrypoint and noninteractive exec both need a valid
+        # stdin that returns EOF. Python sets sys.stdin to None for a bad fd.
+        assert run("exec", "app", "readlink", "/proc/1/fd/0").strip() == "/dev/null"
+        assert run("exec", "app", "sh", "-c", "test -c /dev/stdin && cat && echo eof").strip() == "eof"
         for count in (30, 50):
             lines = run("logs", "--tail", str(count), "app").splitlines()
             assert lines == [str(n) for n in range(61 - len(lines), 61)], lines

@@ -291,16 +291,6 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
         const name = try std.fmt.bufPrint(&detached.name, "wick-{x}", .{nonce});
         detached.name_len = name.len;
     }
-    // A pool has one Linux bridge. Check membership on create even if
-    // another client changed the pool since the planner's snapshot.
-    detached.first_member = private and !ctx.external;
-    if (private and !self.pool.?.bridge.shared()) for (self.pool.?.all()) |sibling| {
-        if (sibling == self or sibling.state == .empty or !sibling.detached.private) continue;
-        detached.first_member = false;
-        if (!compose.compatible(value.WickCompose, sibling.detached.identity.get())) {
-            return reject(ctx.fd, "409 Conflict", "{\"message\":\"network in use or alias taken\"}");
-        }
-    };
     if (!image_run and extra_hosts.len != 0) return error.UnsupportedFixture;
     detached.extra_hosts = try @import("../network/extra_hosts.zig").Stored.init(extra_hosts, private);
     detached.labels = try @import("../container/labels.zig").Stored.create(detached.identity, value.Labels, container_name);
@@ -345,18 +335,13 @@ fn endpoints(ctx: *Create) !Progress {
     const service_name = if (private) alias else "";
     if (private and !@import("../network/discovery.zig").valid(service_name))
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"wick requires a DNS label as container name\"}");
-    if (ctx.external and self.pool.?.bridge.shared()) {
-        for (self.pool.?.all()) |sibling| {
-            if (sibling == predecessor or sibling == self or sibling.state == .empty) continue;
-            const other = &sibling.detached;
-            if (!other.private or !std.ascii.eqlIgnoreCase(alias, other.alias[0..other.alias_len])) continue;
-            if (value.WickCompose != null and compose.compatible(value.WickCompose, other.identity.get())) continue;
-            return reject(ctx.fd, "409 Conflict", "{\"message\":\"network alias already in use\"}");
-        }
-    }
     @memcpy(detached.alias[0..service_name.len], service_name);
     detached.alias_len = service_name.len;
     detached.private = private;
+    if (private) {
+        detached.first_member = self.networkAdmission(detached, predecessor) catch
+            return reject(ctx.fd, "409 Conflict", "{\"message\":\"network in use or alias taken\"}");
+    }
     // Full IDs and the prefix printed by docker ps must never be
     // reinterpreted as a name belonging to a later container.
     if (self.serving() and Server.reservedName(detached.name[0..detached.name_len])) {

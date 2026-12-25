@@ -495,11 +495,7 @@ pub fn spawnSlot(
         if (setup) |ends| close(ends[0]);
         close(output[0]);
         close(diagnostic[0]);
-        close(0);
-        if (input) |source| {
-            if (linux.dup3(source, 0, 0) != 0) std.process.exit(32);
-            close(source);
-        }
+        @import("guest/stream_guest.zig").installStdin(input) catch std.process.exit(32);
         if (terminal) {
             // Linux 6.12.121 drivers/tty/tty_jobctrl.c, TIOCSCTTY.
             if (linux.setsid() > std.math.maxInt(i32) or linux.ioctl(0, linux.T.IOCSCTTY, 0) != 0)

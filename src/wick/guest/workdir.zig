@@ -31,12 +31,24 @@ fn eligible(owner: Ids, mode: u16) bool {
     return owner.uid != 0 and mode & 0o1777 == 0o1777;
 }
 
-fn adopt(dir: Io.Dir, expected: ?Ids, ids: Ids) !?Ids {
+// A default Docker process can create files in a root-owned image
+// WORKDIR. Give Wick's fallback identity that ability on the private
+// directory alone. Never recurse through a root-owned working tree.
+fn privateWorkdir(owner: Ids, mode: u16) bool {
+    return owner.uid == 0 and owner.gid == 0 and mode & 0o7777 == 0o755;
+}
+
+fn adopt(dir: Io.Dir, expected: ?Ids, ids: Ids, image_workdir: bool) !?Ids {
     var stat: linux.Statx = std.mem.zeroes(linux.Statx);
     const mask: linux.STATX = .{ .MODE = true, .UID = true, .GID = true };
     if (linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, mask, &stat) != 0)
         return error.DirectoryOwnership;
     const owner: Ids = .{ .uid = stat.uid, .gid = stat.gid };
+    if (image_workdir and privateWorkdir(owner, stat.mode)) {
+        std.debug.assert(expected == null);
+        if (linux.fchown(dir.handle, ids.uid, ids.gid) != 0) return error.DirectoryOwnership;
+        return null;
+    }
     if (!eligible(owner, stat.mode)) return null;
     if (expected) |parent| {
         if (!std.meta.eql(parent, owner)) return null;
@@ -49,7 +61,7 @@ fn adopt(dir: Io.Dir, expected: ?Ids, ids: Ids) !?Ids {
 // code. A non-root entrypoint may need to restore permissions (e.g. tar)
 // inside an image's pre-created 01777 working tree. Follow only matching
 // directories, never links, files, mounted data or a previously used root.
-pub fn prepare(io: Io, root: Io.Dir, cwd: []const u8, ids: Ids) !void {
+pub fn prepare(io: Io, root: Io.Dir, cwd: []const u8, ids: Ids, image_workdir: bool) !void {
     const fs = @import("rootfs.zig");
     const path = std.mem.trim(u8, cwd, "/");
     if (path.len == 0) return;
@@ -65,7 +77,7 @@ pub fn prepare(io: Io, root: Io.Dir, cwd: []const u8, ids: Ids) !void {
         else => return err,
     };
     defer dir.close(io);
-    const owner = try adopt(dir, null, ids) orelse return;
+    const owner = try adopt(dir, null, ids, image_workdir) orelse return;
     var walker = try dir.walkSelectively(std.heap.page_allocator);
     defer {
         while (walker.stack.items.len != 0) walker.leave(io);
@@ -78,7 +90,7 @@ pub fn prepare(io: Io, root: Io.Dir, cwd: []const u8, ids: Ids) !void {
         try fs.safe(entry.path);
         const child = try entry.dir.openDir(io, entry.basename, options);
         defer child.close(io);
-        if (try adopt(child, owner, ids) != null) try walker.enter(io, entry);
+        if (try adopt(child, owner, ids, false) != null) try walker.enter(io, entry);
     } else return error.TooManyEntries;
 }
 
@@ -92,4 +104,13 @@ test "only non-root sticky shared image directories qualify for adoption" {
     try t.expect(!eligible(.{ .uid = 0, .gid = 0 }, 0o41777));
     try t.expect(!eligible(user, 0o40777));
     try t.expect(!eligible(user, 0o41755));
+}
+
+test "default writable workdir adoption excludes sticky and restricted directories" {
+    const root = Ids{ .uid = 0, .gid = 0 };
+    try std.testing.expect(privateWorkdir(root, 0o40755));
+    try std.testing.expect(!privateWorkdir(root, 0o41777));
+    try std.testing.expect(!privateWorkdir(root, 0o40555));
+    try std.testing.expect(!privateWorkdir(root, 0o40700));
+    try std.testing.expect(!privateWorkdir(.{ .uid = 0, .gid = 33 }, 0o40755));
 }

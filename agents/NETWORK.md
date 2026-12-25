@@ -13,6 +13,9 @@ keys and the optional `driver: bridge` declaration. Sharing a name shares servic
 To mix standalone containers and projects, reserve the bridge first with
 `wick network create team-dev`. Join standalone containers with
 `--network team-dev`. The gateway belongs to the Linux guest.
+Created and running containers reserve their implicit bridge name and
+service DNS aliases. Exited containers can resume only after reacquiring
+compatible reservations. A different project can use the bridge in between.
 The user-created reservation, ID and labels survive engine restarts in
 the local store. The bridge supports one name per VM and one DNS label per
 endpoint. Remove all members, including stopped containers, before running

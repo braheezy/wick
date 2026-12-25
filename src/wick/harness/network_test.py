@@ -47,6 +47,26 @@ networks:
 """)
 
     try:
+        # Exited slots retain their identity and writable root, but release
+        # the implicit bridge and service name. A resume must reacquire both.
+        for project in ("first", "second"):
+            (home / (project + ".yaml")).write_text("""
+services:
+  web:
+    image: busybox:1.37
+    command: ["sleep", "120"]
+""")
+        stack("first", "up", "-d")
+        run("exec", "first-web-1", "touch", "/tmp/retained")
+        stack("first", "stop", "-t", "0")
+        stack("second", "up", "-d")
+        run("start", "first-web-1", fail=True)
+        assert run("exec", "second-web-1", "hostname")
+        stack("second", "stop", "-t", "0")
+        stack("first", "up", "-d")
+        run("exec", "first-web-1", "test", "-f", "/tmp/retained")
+        for project in ("first", "second"):
+            stack(project, "down", "-t", "0")
         (home / "private.yaml").write_text("""
 services:
   api:

@@ -46,11 +46,8 @@ pub fn spawn(
         close(console);
         close(out[0]);
         if (err[0] >= 0) close(err[0]);
-        if (reader) |fd| {
-            if (!inline_exec.tty) close(input.writer);
-            if (linux.dup3(fd, 0, 0) != 0) std.process.exit(125);
-            close(fd);
-        } else close(0);
+        if (reader != null and !inline_exec.tty) close(input.writer);
+        @import("stream_guest.zig").installStdin(reader) catch std.process.exit(125);
         if (linux.dup3(if (inline_exec.tty) 0 else out[1], 1, 0) != 1 or
             linux.dup3(if (inline_exec.tty) 0 else err[1], 2, 0) != 2) std.process.exit(125);
         if (!inline_exec.tty) {
