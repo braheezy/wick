@@ -194,8 +194,7 @@ const Invocation = struct {
             switch (flag) {
                 .progress => try self.setProgress(token.value),
                 .@"dry-run" => self.dry = true,
-                // Compose v5.8.1 cmd/compose/up.go. Wick log prefixes are plain text.
-                .@"no-color" => {},
+                .@"no-color" => self.commands.no_color = true,
                 .@"no-log-prefix" => self.commands.prefix = false,
                 .timestamps => self.commands.timestamps = true,
                 .@"no-up" => self.watch.no_up = true,
@@ -498,15 +497,19 @@ test "plain compose up follows selected services while wait and detach return" {
     }
 }
 
-fn beginProgress(options: *Invocation, project: Str, environ: std.process.Environ, colors: @import("../cli/help.zig").Color) bool {
+fn beginProgress(options: *Invocation, project: Str, environ: std.process.Environ, requested_color: @import("../cli/help.zig").Color) bool {
     const builds = &options.builds;
     const command = options.command;
+    const colors = if (options.commands.no_color) @import("../cli/help.zig").Color.never else requested_color;
+    if (options.foreground or command == .logs)
+        options.commands.log_styles = report.logStyles(options.progress orelse .auto, environ, colors);
     if (options.watch.enabled and !options.dry) {
         report.begin(if (options.watch.quiet) .quiet else .plain, project, environ, colors);
         return true;
     }
     const live = if (options.pull) |p| !p.dry else if (command) |op| switch (op) {
         .up, .start, .stop, .down, .restart, .build => !options.dry and !builds.print,
+        .logs => options.progress == .json,
         else => false,
     } else false;
     if (live) {
@@ -684,7 +687,7 @@ test "Compose up log options preserve foreground defaults" {
     try std.testing.expect(cmd.foreground and cmd.commands.prefix and !cmd.commands.timestamps);
     cmd = .{};
     try cmd.parse(storage.allocator(), &.{ "up", "--no-color", "--timestamps", "api", "--no-log-prefix" });
-    try std.testing.expect(cmd.foreground and !cmd.commands.prefix and cmd.commands.timestamps);
+    try std.testing.expect(cmd.foreground and cmd.commands.no_color and !cmd.commands.prefix and cmd.commands.timestamps);
 }
 
 test "Compose progress respects option values and guest arguments" {

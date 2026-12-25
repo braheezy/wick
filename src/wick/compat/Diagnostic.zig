@@ -72,8 +72,6 @@ pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: b
             try out.writeByte('.');
         },
     }
-    if (self.compose and self.kind == .flag and std.mem.eql(u8, self.path, "down") and std.mem.eql(u8, self.name, "volumes"))
-        try out.writeAll("\n       Omit the flag to remove containers and keep named volumes.");
     const topic = self.helpPath();
     try out.print("\n       See {s}wick help{s}", .{ bold, if (self.compose) @as(Str, " compose") else "" });
     if (topic.len != 0) try out.print(" {s}", .{topic});

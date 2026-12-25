@@ -1,4 +1,5 @@
-"""Exercise Wick's CLI with a slow ImageCreate stream and no guest VM."""
+"""Exercise Wick's CLI with ImageCreate and ContainerLogs streams and no guest VM."""
+import base64
 import fcntl
 import json
 import os
@@ -97,6 +98,64 @@ def exercise(binary, cwd, listener, mode, color=False, fail=False, aggregate=Fal
             os.close(master)
 
 
+def log_frame(fd, payload):
+    return struct.pack(">B3xI", fd, len(payload)) + payload
+
+
+def exercise_logs(binary, cwd, listener, flags=(), mode="auto", tty=1):
+    env = dict(HOME=str(cwd), TERM="xterm-256color", DOCKER_HOST=f"unix://{cwd}/sock")
+    command = [binary, "compose", "-p", "demo", "--progress", mode, "logs", *flags]
+    containers = []
+    for i, (name, number) in enumerate([("db", 1), ("web", 12)]):
+        owner = dict(project="demo", service=name, number=number, hash="c"*64)
+        containers.append(dict(id="ab"[i]*64, name=f"demo-{name}-{number}", owner=owner,
+                               state="running", digest=None, private=False, published=False, bound=False))
+    master, slave = pty.openpty()
+    streams = [slave if tty == fd else subprocess.PIPE for fd in (1, 2)]
+    try:
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=streams[0], stderr=streams[1]) as proc:
+            try:
+                with respond(listener, b"/wick/compose/v1") as conn:
+                    conn.sendall(json.dumps(dict(containers=containers, images=[], volumes=False,
+                                                 publish=False, export_path=None, writable=False)).encode())
+                for record in containers:
+                    with respond(listener, b"/containers/" + record["id"].encode() + b"/logs?") as conn:
+                        conn.sendall(log_frame(1, b"he") + log_frame(2, b"warn\n") +
+                                     log_frame(1, b"llo\nagain\n"))
+                result = list(proc.communicate(timeout=5))
+                assert proc.returncode == 0, result
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        if tty:
+            data = b""
+            while select.select([master], [], [], 0)[0]:
+                data += os.read(master, 4096)
+            result[tty - 1] = data.replace(b"\r\n", b"\n")
+    finally:
+        os.close(master)
+        os.close(slave)
+    if mode == "json":
+        assert not result[1]
+        rows = [json.loads(line) for line in result[0].splitlines()]
+        for service, replica in [("db", 1), ("web", 12)]:
+            for action, expected in [("stdout", b"hello\nagain\n"), ("stderr", b"warn\n")]:
+                assert b"".join(base64.b64decode(r["detail"]) for r in rows
+                                if (r["name"], r["replica"], r["action"]) == (service, replica, action)) == expected
+        return
+    for fd, data in enumerate(result, 1):
+        aligned = tty == fd and mode == "auto" and "--no-log-prefix" not in flags
+        ansi = rb"\x1b\[[0-9;]+m"
+        assert bool(re.search(ansi, data)) == (aligned and "--no-color" not in flags), data
+        expected = []
+        for label in ("db-1", "web-12"):
+            prefix = f"{label:<6} │ " if aligned else f"{label} | "
+            if "--no-log-prefix" in flags:
+                prefix = ""
+            expected.extend(prefix + line for line in (["hello", "again"] if fd == 1 else ["warn"]))
+        assert sorted(re.sub(ansi, b"", data).decode().splitlines()) == sorted(expected), data
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as server:
         home = Path(directory)
@@ -111,4 +170,11 @@ if __name__ == "__main__":
         exercise(binary_path, home, server, None, color=True)
         for progress in (None, "layers", "json"):
             exercise(binary_path, home, server, progress, aggregate=True)
-    print("Progress streaming, resize, color, plain, quiet, JSON and late errors passed")
+        (home / "compose.yaml").write_text("services: {db: {image: alpine}, web: {image: alpine}}\n")
+        exercise_logs(binary_path, home, server)
+        exercise_logs(binary_path, home, server, tty=2)
+        exercise_logs(binary_path, home, server, flags=["--no-color"])
+        exercise_logs(binary_path, home, server, flags=["--no-log-prefix"])
+        exercise_logs(binary_path, home, server, mode="plain")
+        exercise_logs(binary_path, home, server, mode="json", tty=0)
+    print("Compose logs, progress streaming, resize, color, plain, quiet, JSON and late errors passed")

@@ -98,11 +98,29 @@ pub fn rich() bool {
 pub fn json() bool {
     return mode == .json;
 }
-pub fn prefix(a: std.mem.Allocator, service: Str, replica: u16, width: usize) !Str {
-    const label = try std.fmt.allocPrint(a, "{s}-{d}", .{ service, replica });
-    if (mode != .auto or title.len == 0) return std.fmt.allocPrint(a, "{s} | ", .{label});
+
+pub const LogStyle = enum { plain, aligned, colored };
+
+// A log follower can outlive the progress renderer or run without one.
+// Select once per destination so a redirected stream stays script-friendly.
+pub fn logStyles(request: Mode, env: std.process.Environ, colors: Color) [2]LogStyle {
+    var styles: [2]LogStyle = @splat(.plain);
+    if (request != .auto and request != .layers) return styles;
+    if (std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb")) return styles;
+    for (&styles, 1..) |*style, fd| {
+        if (isatty(@intCast(fd)) != 1) continue;
+        style.* = if (colors == .never or (colors == .auto and env.getPosix("NO_COLOR") != null)) .aligned else .colored;
+    }
+    return styles;
+}
+
+pub fn prefix(a: std.mem.Allocator, service: Str, replica: u16, width: usize, style: LogStyle) !Str {
+    if (style == .plain) return std.fmt.allocPrint(a, "{s}-{d} | ", .{ service, replica });
+    var buf: [64]u8 = undefined;
+    const label = try std.fmt.bufPrint(&buf, "{s}-{d}", .{ service, replica });
     const pad: [64]u8 = @splat(32);
-    return std.fmt.allocPrint(a, "{s}{s}{s} │ {s}", .{ if (color) terminal.tint(service) else "", label, pad[0..@min(pad.len, width -| label.len)], if (color) "\x1b[0m" else "" });
+    const colored = style == .colored;
+    return std.fmt.allocPrint(a, "{s}{s}{s} │ {s}", .{ if (colored) terminal.tint(service) else "", label, pad[0..@min(pad.len, width -| label.len)], if (colored) "\x1b[0m" else "" });
 }
 
 fn line(e: Event, out: *std.Io.Writer) !void {

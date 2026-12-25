@@ -264,7 +264,9 @@ fn row(self: *const Terminal, out: *Writer, r: *const Row, width: usize, now: u6
     const n = @min(width / 3, 22);
     const label = r.name()[0..@min(n, r.name().len)];
     const reset = self.paint("\x1b[0m");
-    try out.print("  {s}{s} {s}{s}{s}", .{ self.paint(color), mark, self.paint(tint(r.name())), label, reset });
+    // The replica suffix is display-only. Logs use the service as the color key.
+    const key = if (r.group == .Services) std.mem.sliceTo(r.name(), '[') else r.name();
+    try out.print("  {s}{s} {s}{s}{s}", .{ self.paint(color), mark, self.paint(tint(key)), label, reset });
     try out.splatByteAll(' ', n - label.len + 2);
     const status = std.mem.sliceTo(&r.status, 0);
     const span = width - n - 8;
@@ -670,4 +672,15 @@ fn heading(self: *Terminal, out: *Writer, width: usize, now: u64, final: bool) !
     }
     try out.writeByte('\n');
     self.lines = 1;
+}
+
+test "replica labels use the same service color as log prefixes" {
+    var view = Terminal{ .project = "demo", .color = true, .start = 0 };
+    view.update(.{ .action = "start", .name = "api", .replica = 12, .phase = .started }, 0);
+    var bytes: [1024]u8 = undefined;
+    var out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 12, 90 }, 100, false);
+    var needle: [64]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&needle, "{s}api[12]", .{tint("api")});
+    try std.testing.expect(std.mem.find(u8, out.buffered(), expected) != null);
 }

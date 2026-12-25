@@ -17,7 +17,7 @@ pub const Decoder = struct {
     header: [8]u8 = undefined,
     used: usize = 0,
     remaining: u32 = 0,
-    prefix: Str = "",
+    prefixes: [2]Str = .{ "", "" },
     source: ?LogSource = null,
     line_start: [2]bool = .{ true, true },
 
@@ -46,10 +46,11 @@ pub const Decoder = struct {
 
     fn output(self: *Decoder, fd: u8, data: Str) !void {
         if (self.source) |src| return progress.log(src.service, src.number, fd, data);
-        if (self.prefix.len == 0) return client.writeAll(fd, data);
+        const prefix = self.prefixes[fd - 1];
+        if (prefix.len == 0) return client.writeAll(fd, data);
         var rest = data;
         while (rest.len > 0) {
-            if (self.line_start[fd - 1]) try client.writeAll(fd, self.prefix);
+            if (self.line_start[fd - 1]) try client.writeAll(fd, prefix);
             const end = if (std.mem.findScalar(u8, rest, '\n')) |i| i + 1 else rest.len;
             try client.writeAll(fd, rest[0..end]);
             self.line_start[fd - 1] = rest[end - 1] == '\n';
@@ -119,7 +120,15 @@ pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: 
         const route = try std.fmt.allocPrint(arena, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}", .{ source.id, opts.follow, opts.timestamps, opts.tail, extra });
         entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
         opened += 1;
-        decoder.* = .{ .prefix = if (opts.prefix) try progress.prefix(arena, source.service, source.number, width) else "", .source = if (progress.json()) source else null };
+        decoder.* = .{};
+        if (progress.json()) {
+            decoder.source = source;
+        } else if (opts.prefix) {
+            const styles = opts.log_styles;
+            const stdout = try progress.prefix(arena, source.service, source.number, width, styles[0]);
+            const stderr = if (styles[0] == styles[1]) stdout else try progress.prefix(arena, source.service, source.number, width, styles[1]);
+            decoder.prefixes = .{ stdout, stderr };
+        }
         try decoder.feed(response.data[0..response.len]);
     }
     try drain(fds, decoders);

@@ -18,6 +18,8 @@ pub const Options = struct {
     status: ?Str = null,
     follow: bool = false,
     prefix: bool = true,
+    no_color: bool = false,
+    log_styles: [2]@import("../progress/report.zig").LogStyle = @splat(.plain),
     timestamps: bool = false,
     tail: Str = "all",
     index: ?u16 = null,
@@ -53,7 +55,7 @@ pub const Options = struct {
                 .index => try self.setIndex(value),
                 .follow => self.follow = true,
                 .@"no-log-prefix" => self.prefix = false,
-                .@"no-color" => {},
+                .@"no-color" => self.no_color = true,
                 .timestamps => self.timestamps = true,
                 .tail => {
                     if (!eq(value, "all")) _ = try decimal(u32, value);

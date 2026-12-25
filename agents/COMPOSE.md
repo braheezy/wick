@@ -634,7 +634,10 @@ ExecInspect, ContainerAttach and ContainerWait.
   Name, Project, Service and State.
 - `logs` reads retained output and `-f` follows the selected containers
   concurrently. Use `--index N`, `--tail N`, `-t` for timestamps or
-  `--no-log-prefix`. The pool permits 32 simultaneous live log subscriptions.
+  `--no-log-prefix`. Terminal labels align as in foreground `up`. Use
+  `--no-color` for monochrome labels or `wick compose --progress=json logs`
+  for [base64 stream events](PROGRESS.md). Redirected text keeps the plain
+  `service-1 | ` prefix. The pool permits 32 simultaneous live log subscriptions.
   Interrupting the reader leaves the services running.
 - `exec` selects replica 1 unless given `--index N`. When stdin and stdout
   are terminals, Wick resolves the container and shares the Zig terminal path

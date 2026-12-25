@@ -104,6 +104,15 @@ terminal dimensions on each redraw. ECMA-48 cursor movement and erasing
 keep the display inline. On completion the renderer releases the terminal
 before foreground log streaming begins. Ctrl+C starts a new stop display.
 
+Foreground `up` and standalone `logs` select prefix styles independently
+for stdout and stderr before opening the streams. The widest selected
+service and replica label sets the terminal column. Progress and logs
+use the service name as the color key across replicas. A redirected
+stream keeps the plain ASCII prefix even when the other stream is a TTY.
+`--no-color` disables Wick's colors while retaining terminal alignment.
+`--no-log-prefix` leaves the payload untouched. The JSON event format is
+also available with `wick compose --progress=json logs`.
+
 [The pull decoder](../src/wick/progress/pull.zig) accepts partial messages
 and verifies the final digest record. Each image has a bar spanning all
 missing compressed layers. The engine predicts the total from the manifest

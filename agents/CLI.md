@@ -129,10 +129,11 @@ spellings and missing values have distinct messages. For example,
 
 ```text
 error  wick compose down does not yet support -v (--volumes).
-       Omit the flag to remove containers and keep named volumes.
        See wick help compose down
 ```
 
+Use shared message templates by error kind. Keep command and flag names
+in the generated metadata and avoid command-specific advice.
 Pass the diagnostic to new scanners with `reportTo` or `parseReporting`.
 Keep flag values and guest arguments out of messages. The help hint uses
 the Wick help catalog so it can fall back to a supported parent topic.
