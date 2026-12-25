@@ -59,8 +59,20 @@ Compose records the consumers of each shared health or completion check.
 The terminal shows up to three of them and a count of additional services.
 When a check fails the affected services say which dependency blocked them.
 The CLI suggests a log command only for a retained container. Rollback
-removes newly created containers and their logs. The health endpoint
-reports status, so Wick does not infer the failing probe's output.
+removes newly created containers and their logs. The service row shows
+the last failed attempt and the retry threshold while waiting. On failure
+the reason remains visible after rollback, for example
+
+```text
+◆ demo  Failed  1.2s
+  ✗ db       Health check failed
+    └─ Timed out after 500 ms (2/2 failed)
+  ○ api      Blocked by db
+```
+
+The guest discards probe output. Only the probe result and numeric
+counters cross the guest boundary. A command returning 124 is distinct
+from a probe stopped by its deadline.
 
 When a replacement starts successfully, the startup summary reports a
 recreation count on wide terminals and keeps up to three reasons in
@@ -139,6 +151,15 @@ the replica checked. The `retained` field indicates whether its container
 survives startup rollback. Replacement create and start events include
 `reason` with a value of `pid_peer`, `forced`, `image`, `configuration`
 or `unavailable_root`. Ordinary creates leave this field empty.
+
+For `healthy` and `ready` events, `probe` is optional. A `progress` event
+reports a retry. A `failed` event can carry the final result. For
+`reason=probe`, `failures` is the consecutive failure count and `retries`
+is the threshold. `exit_code` and `timeout_ms` are mutually exclusive.
+Both can be null for a legacy guest. Other reasons are `disabled` for
+a missing required check, `stopped` for a container that is no longer
+running, and `busy` for a second subscriber. Plain output preserves the
+action lines and sends failure details to stderr.
 
 Run the socket and pseudo-terminal tests without an engine or registry.
 

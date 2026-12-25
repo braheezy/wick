@@ -479,9 +479,12 @@ const Live = struct {
         const previous = probe.state;
         probe.state.record(s.saved.timing.?, probe.elapsed_ms, code);
         if (std.meta.eql(previous, probe.state)) return;
-        var buf: [32]u8 = undefined;
-        try s.send(try std.fmt.bufPrint(&buf, "1 h {c} {d} {d}\n", .{
-            s.id, @backingInt(probe.state.Status), probe.state.FailingStreak,
+        // Wick pool v1 h. A timeout is distinct from a command that exits 124.
+        var buf: [32]u8 = @splat(0);
+        var result: [3]u8 = @splat(0);
+        const detail = if (code == 124 and s.saved.probe_timeout) "T" else try std.fmt.bufPrint(&result, "{d}", .{code});
+        try s.send(try std.fmt.bufPrint(&buf, "1 h {c} {d} {d} {s}\n", .{
+            s.id, @backingInt(probe.state.Status), probe.state.FailingStreak, detail,
         }));
     }
 

@@ -329,15 +329,19 @@ pub const Engine = struct {
         }
     }
 
-    fn healthy(self: *Engine, id: Str, allow_unprobed: bool) !void {
+    fn healthy(self: *Engine, id: Str, allow_unprobed: bool, task: report.Task) !void {
+        self.response.health = task.event;
+        defer self.response.health = null;
         var buffer: [128]u8 = undefined;
         const route = try std.fmt.bufPrint(&buffer, "/containers/{s}/{s}", .{ id, if (allow_unprobed) "wick-ready" else "wick-health" });
         const previous = self.response.receive_timeout_s;
         defer self.response.receive_timeout_s = previous;
         self.response.receive_timeout_s = 300;
         _ = self.response.request(self.path, "POST", route, 204) catch |err| {
-            if (err == error.RequestRejected) return error.DependencyNotHealthy;
-            return err;
+            const failure = if (err == error.RequestRejected) error.DependencyNotHealthy else err;
+            const failed = report.Task{ .event = self.response.health.? };
+            failed.fail(failure);
+            return failure;
         };
     }
 
@@ -515,12 +519,8 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
     }
     if (wait_ready) for (started[0..count]) |*entry| {
         if (entry.completed) continue;
-        errdefer std.debug.print("{s}[{d}] not ready\n", .{ entry.service, entry.number });
-        const ready = readiness(entry, "ready");
-        engine.healthy(&entry.id, true) catch |err| {
-            ready.fail(err);
-            return err;
-        };
+        const ready = readiness(entry, "ready", true);
+        try engine.healthy(&entry.id, true, ready);
         ready.done();
     };
     return started[0..count];
@@ -634,8 +634,10 @@ fn dependencies(step: plan.Step, phase: report.Phase) void {
 
 // Rollback deletes newly created containers. Only suggest inspecting
 // services whose logs remain accessible after a failed readiness check.
-fn readiness(entry: *const Entry, action: Str) report.Task {
-    return report.beginTask(.{ .action = action, .name = entry.service, .replica = entry.number, .retained = entry.origin != .created });
+fn readiness(entry: *const Entry, action: Str, announce: bool) report.Task {
+    const event = report.Event{ .action = action, .name = entry.service, .replica = entry.number, .retained = entry.origin != .created };
+    if (announce) report.emit(event);
+    return .{ .event = event };
 }
 
 fn gate(engine: *Engine, step: plan.Step, active: []Entry) !void {
@@ -643,18 +645,18 @@ fn gate(engine: *Engine, step: plan.Step, active: []Entry) !void {
     for (active) |*entry| {
         if (!std.mem.eql(u8, step.service, entry.service)) continue;
         // Preserve the single action line used by plain-output scripts.
-        const task = if (!matched or report.rich()) readiness(entry, @tagName(step.action)) else null;
+        const task = readiness(entry, @tagName(step.action), !matched or report.rich());
         if (!matched) dependencies(step, .started);
         matched = true;
-        const result = if (step.action == .healthy) engine.healthy(&entry.id, false) else engine.wait(&entry.id, step.service);
+        const result = if (step.action == .healthy) engine.healthy(&entry.id, false, task) else engine.wait(&entry.id, step.service);
         result catch |err| {
-            if (task) |t| t.fail(err);
+            if (step.action == .wait) task.fail(err);
             dependencies(step, .failed);
-            if (!report.rich()) std.log.err("{t} {s}[{d}] failed", .{ step.action, step.service, entry.number });
+            if (step.action == .wait and !report.rich()) std.log.err("{t} {s}[{d}] failed", .{ step.action, step.service, entry.number });
             return err;
         };
         if (step.action == .wait) entry.completed = true;
-        if (task) |t| t.done();
+        task.done();
     }
     std.debug.assert(matched);
     dependencies(step, .completed);

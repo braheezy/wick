@@ -68,6 +68,13 @@ def exercise(args, directory):
         call("docker", "exec", db, "rm", "/tmp/ready")
         assert wait("unhealthy") >= 2
         assert "DependencyNotHealthy" in call(*compose, "up", "-d", fail=True)
+        retained = subprocess.run([*compose, "up", "--wait", "--progress=json", "db"],
+                                  env=env, capture_output=True, text=True, timeout=30)
+        assert retained.returncode and "DependencyNotHealthy" in retained.stderr, retained
+        ready = [json.loads(line) for line in retained.stdout.splitlines()]
+        failed, = [r for r in ready if r["action"] == "ready" and r["phase"] == "failed"]
+        assert failed["retained"] and failed["probe"]["exit_code"] == 1, failed
+        assert failed["probe"]["failures"] >= 2
         assert state()["Running"]
         call("docker", "exec", db, "touch", "/tmp/ready")
         assert wait("healthy") == 0
@@ -80,10 +87,26 @@ def exercise(args, directory):
         assert output.splitlines()[:3] == [
             "health_status: healthy", "health_status: unhealthy", "health_status: healthy"
         ], (output, errors)
-        for test in ('"exit 7"', '"sleep 30"', '[NONE]'):
+        for test, expected in (
+                ('"echo private-probe-output >&2; exit 7"', dict(exit_code=7)),
+                ('"exit 124"', dict(exit_code=124)),
+                ('"sleep 30"', dict(timeout_ms=500)),
+                ('[NONE]', dict(reason="disabled"))):
             file.write_text(definition.replace("[CMD, /usr/bin/test, -f, /tmp/ready]", test)
                             .replace("start_period: 2s", "start_period: 0s"))
-            assert "DependencyNotHealthy" in call(*compose, "up", "-d", "-t", "0", fail=True)
+            result = subprocess.run([*compose, "up", "-d", "-t", "0", "--progress=json"],
+                                    env=env, capture_output=True, text=True, timeout=30)
+            assert result.returncode and "DependencyNotHealthy" in result.stderr, result
+            assert "private-probe-output" not in result.stdout + result.stderr
+            rows = [json.loads(line) for line in result.stdout.splitlines()]
+            checks = [r for r in rows if r["action"] == "healthy" and r.get("probe")]
+            assert checks and checks[-1]["phase"] == "failed", rows
+            sample = checks[-1]["probe"]
+            assert expected.items() <= sample.items(), sample
+            if test != "[NONE]":
+                assert sample["retries"] == 2 and sample["failures"] == 2
+                assert checks[0]["phase"] == "progress" and checks[0]["probe"]["failures"] == 1
+            assert any(r["phase"] == "failed" and r["dependency"] == "db" for r in rows)
             assert len(call(*compose, "ps").splitlines()) == 1
     finally:
         if events.poll() is None:

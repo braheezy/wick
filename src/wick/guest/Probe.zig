@@ -54,17 +54,18 @@ pub fn launch(
     self: *Probe,
     target: i32,
     index: u16,
-    saved: *const Record,
+    saved: *Record,
     fd: *i32,
     now: std.Io.Timestamp,
 ) !void {
     std.debug.assert(self.pid < 0 and fd.* < 0);
     self.elapsed_ms = self.start.?.durationTo(now).toMilliseconds();
+    saved.probe_timeout = false;
     self.pid = try @import("ExecChild.zig").fork(fd);
     if (self.pid == 0) std.process.exit(run(target, index, saved) catch 125);
 }
 
-fn run(target: i32, index: u16, saved: *const Record) !u8 {
+fn run(target: i32, index: u16, saved: *Record) !u8 {
     const flags = linux.CLONE.NEWNS | linux.CLONE.NEWPID | linux.CLONE.NEWNET |
         linux.CLONE.NEWIPC | linux.CLONE.NEWUTS;
     if (linux.setns(target, flags) != 0) return error.JoinFailed;
@@ -89,7 +90,9 @@ fn run(target: i32, index: u16, saved: *const Record) !u8 {
     var timed_out = true;
     if (raw <= std.math.maxInt(i32)) {
         var poll = linux.pollfd{ .fd = @intCast(raw), .events = linux.POLL.IN, .revents = 0 };
-        timed_out = linux.poll(@ptrCast(&poll), 1, saved.timing.?.timeout_ms) != 1;
+        const result = linux.poll(@ptrCast(&poll), 1, saved.timing.?.timeout_ms);
+        saved.probe_timeout = result == 0;
+        timed_out = result != 1;
         // The launcher exits immediately after reaping. Close the pidfd on exit.
     }
     // The unreaped leader pins its PID until group cleanup completes.
@@ -101,7 +104,8 @@ fn run(target: i32, index: u16, saved: *const Record) !u8 {
     }
     const code = try reap(pid);
     if (group != .SUCCESS and group != .SRCH) return error.SignalFailed;
-    return if (timed_out) 124 else code;
+    if (!timed_out) return code;
+    return if (saved.probe_timeout) 124 else 125;
 }
 
 fn reap(pid: i32) !u8 {

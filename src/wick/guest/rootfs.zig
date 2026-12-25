@@ -696,6 +696,9 @@ pub const LaunchRecord = struct {
     merged: bool,
     prepared: bool,
     extraction: bool,
+    // One probe launcher writes this shared flag. The supervisor only
+    // reads it after wait4 and resets it before the next fork.
+    probe_timeout: bool,
     len: usize,
     bytes: [launch.settings_max]u8,
     secrets: runtime.Packet,

@@ -110,6 +110,8 @@ fn line(e: Event, out: *std.Io.Writer) !void {
         try std.json.Stringify.value(e, .{}, out);
         return out.writeByte('\n');
     }
+    if (mode == .layers and e.phase == .progress and e.probe != null)
+        return out.print("{s}-{d} Retrying - {f}\n", .{ e.name, e.replica, e.probe.? });
     if (mode == .layers and std.mem.eql(u8, e.action, "extract"))
         return out.print("{s}-{d} Extracting {d}/{d} B\n", .{ e.name, e.replica, e.current, e.total });
     if (mode == .layers and e.layer.len != 0) {
@@ -165,6 +167,11 @@ pub const Task = struct {
         var e = self.event;
         e.phase = .failed;
         e.detail = @errorName(err);
+        if (!json() and display == null and (std.mem.eql(u8, e.action, "healthy") or std.mem.eql(u8, e.action, "ready"))) {
+            if (e.probe) |sample| {
+                std.log.err("{s}[{d}] not ready - {f}", .{ e.name, e.replica, sample });
+            } else std.log.err("{s}[{d}] not ready", .{ e.name, e.replica });
+        }
         emit(e);
     }
 };

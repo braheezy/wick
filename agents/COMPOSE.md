@@ -973,6 +973,15 @@ retries, exit or a second subscriber return 409. The receive timeout is
 300 seconds. Startup errors use the usual rollback. This barrier applies
 during reconciliation only. Losing readiness later leaves dependents running.
 
+Native Compose requests [probe diagnostics](PROGRESS.md) on both
+`wick-health` and `wick-ready` with `X-Wick-Health: 1`. The worker sends
+HTTP 102 with a bounded JSON sample in `X-Wick-Health` for counted retries
+and before a final failure. A late subscriber gets the latest failure.
+Clients omitting the header receive only the final response. The guest
+pool v1 `h` frame appends the numeric result or `T` for a confirmed timeout
+after the status and streak. The engine also accepts the original two
+fields. Recovery and restart clear the previous failure.
+
 The supervisor waits on a one-shot timerfd between checks and a launcher
 pidfd while running. Both can park in the guest epoll set. Interactive exec
 remains available. Each slot runs at most one probe. Timeout kills its process

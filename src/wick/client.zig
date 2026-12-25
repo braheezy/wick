@@ -272,6 +272,7 @@ test "reject malformed status lines, path injection and truncated attach frames"
 }
 
 const Extraction = @import("transport/extraction.zig");
+const Probe = @import("transport/probe.zig");
 
 test "interim extraction messages preserve a coalesced final status and reject early EOF" {
     const t = std.testing;
@@ -300,6 +301,7 @@ test "interim extraction messages preserve a coalesced final status and reject e
 
 pub const Response = struct {
     extraction: ?report.Event = null,
+    health: ?report.Event = null,
 
     status: u16 = 0,
     archive_directory: bool = false,
@@ -312,19 +314,33 @@ pub const Response = struct {
     // samples and the final response. Preserve any buffered body.
     fn readHead(self: *Response, fd: i32) !usize {
         var sequence = Extraction{};
+        var retries: u32 = 0;
         self.len = 0;
         while (true) {
             const end = std.mem.indexOf(u8, self.data[0..self.len], "\r\n\r\n") orelse {
                 if (!try self.read(fd)) return error.TruncatedResponse;
                 continue;
             };
-            var event = self.extraction orelse return end;
             const head = self.data[0..end];
-            if (!std.mem.startsWith(u8, head, Extraction.header)) return end;
-            try sequence.accept(head[Extraction.header.len..]);
-            event.current = sequence.current;
-            event.total = sequence.total;
-            report.emit(event);
+            if (self.health) |*event| {
+                if (!std.mem.startsWith(u8, head, Probe.header)) return end;
+                if (retries > std.math.maxInt(u16) or event.probe != null) return error.BadHealthMessage;
+                const sample = try Probe.decode(head[Probe.header.len..]);
+                if (sample.retrying()) {
+                    var update = event.*;
+                    update.phase = .progress;
+                    update.probe = sample;
+                    report.emit(update);
+                    retries += 1;
+                } else event.probe = sample;
+            } else {
+                var event = self.extraction orelse return end;
+                if (!std.mem.startsWith(u8, head, Extraction.header)) return end;
+                try sequence.accept(head[Extraction.header.len..]);
+                event.current = sequence.current;
+                event.total = sequence.total;
+                report.emit(event);
+            }
             self.len -= end + 4;
             std.mem.copyForwards(u8, self.data[0..self.len], self.data[end + 4 ..][0..self.len]);
         }
@@ -399,7 +415,9 @@ pub const Response = struct {
         if (c.connect(fd, @ptrCast(&address), address.sun_len) != 0) return error.ConnectionFailed;
         const connection: Str = if (expected == 101) "Upgrade\r\nUpgrade: tcp" else "close";
         var header: [@import("compose/wire.zig").query_max + 8704]u8 = undefined;
-        const extension: Str = if (self.extraction != null)
+        const extension: Str = if (self.health != null)
+            Probe.request ++ "\r\n"
+        else if (self.extraction != null)
             Extraction.request ++ "\r\n"
         else if (std.mem.startsWith(u8, route, "/images/create?") and report.rich())
             "X-Wick-Pull: aggregate\r\n"

@@ -8,6 +8,7 @@ const Writer = std.Io.Writer;
 pub const Phase = enum { started, completed, failed, progress };
 pub const Event = struct {
     action: Str,
+    probe: ?@import("../transport/probe.zig") = null,
     transfer: ?Transfer = null,
     estimate: ?Transfer.Estimate = null,
     dependency: Str = "",
@@ -43,6 +44,7 @@ const Row = struct {
     recreated: bool = false,
     label: [200]u8 = @splat(0),
     status: [96]u8 = @splat(0),
+    diagnostic: [72]u8 = @splat(0),
     layer: [12]u8 = @splat(0),
     ordinal: usize = 0,
     layer_ms: u64 = 0,
@@ -188,6 +190,13 @@ pub fn update(self: *Terminal, e: Event, now: u64) void {
         r.recreated = e.phase == .completed and eq(u8, e.action, "start");
         const status = std.fmt.bufPrint(&buf, "{s} - {s}", .{ if (r.recreated) @as(Str, "Recreated") else "Recreating", replacement(e) }) catch verb(e);
         copy(&r.status, status);
+    } else if (e.probe) |sample| {
+        if (e.phase == .failed) {
+            copy(&r.status, if (sample.reason == .probe) verb(e) else "Readiness check failed");
+            copy(&r.diagnostic, std.fmt.bufPrint(&buf, "{f}", .{sample}) catch "Probe failed");
+        } else {
+            copy(&r.status, std.fmt.bufPrint(&buf, "Retrying - {f}", .{sample}) catch verb(e));
+        }
     } else copy(&r.status, verb(e));
     if (e.phase == .completed and (eq(u8, e.action, "pull") or eq(u8, e.action, "image") or eq(u8, e.action, "cache"))) self.finishImage(r, e);
     r.phase = e.phase;
@@ -326,7 +335,13 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
         // headings and completed work.
         for ([_]Phase{ .failed, .started, .progress, .completed }) |phase| {
             for (self.rows[0..self.count]) |*r| {
-                if (r.phase == phase and self.lines < height) try self.render(out, r, width, now);
+                if (r.phase != phase or self.lines >= height) continue;
+                try self.render(out, r, width, now);
+                if (phase == .failed and self.lines < height and r.diagnostic[0] != 0) {
+                    const reason = std.mem.sliceTo(&r.diagnostic, 0);
+                    try out.print("    └─ {s}\n", .{reason[0..@min(width - 8, reason.len)]});
+                    self.lines += 1;
+                }
             }
             if (phase == .progress) {
                 try self.dependents(out, width, height, now);
@@ -440,11 +455,15 @@ test "separate image and service rows survive a shared gate and a short terminal
     for ([_]Str{ "api", "web", "worker", "admin" }) |name| view.update(.{ .action = "dependency", .name = name, .dependency = "db" }, 100);
     try view.frame(&out, .{ 18, 80 }, 300, false);
     for ([_]Str{ "Images", "Services", "Cached", "Waiting for db", "+1 more" }) |expected| try t.expect(std.mem.indexOf(u8, out.buffered(), expected) != null);
-    view.update(.{ .action = "healthy", .name = "db", .phase = .failed, .detail = "DependencyNotHealthy", .retained = true }, 400);
+    view.update(.{ .action = "healthy", .name = "db", .phase = .progress, .probe = .{ .failures = 1, .retries = 2, .exit_code = 7 } }, 350);
+    out = Writer.fixed(&buf);
+    try view.frame(&out, .{ 18, 80 }, 350, false);
+    try t.expect(std.mem.indexOf(u8, out.buffered(), "Retrying - Exit code 7 (1/2 failed)") != null);
+    view.update(.{ .action = "healthy", .name = "db", .phase = .failed, .detail = "DependencyNotHealthy", .retained = true, .probe = .{ .failures = 2, .retries = 2, .timeout_ms = 500 } }, 400);
     view.update(.{ .action = "dependency", .name = "web", .phase = .failed, .dependency = "db" }, 400);
     out = Writer.fixed(&buf);
     try view.frame(&out, .{ 9, 80 }, 400, true);
-    for ([_]Str{ "Health check failed", "Blocked by db", "wick compose logs db" }) |expected| try t.expect(std.mem.indexOf(u8, out.buffered(), expected) != null);
+    for ([_]Str{ "Health check failed", "Timed out after 500 ms (2/2 failed)", "Blocked by db", "wick compose logs db" }) |expected| try t.expect(std.mem.indexOf(u8, out.buffered(), expected) != null);
     out = Writer.fixed(&buf);
     try view.frame(&out, .{ 3, 50 }, 400, true);
     try t.expectEqual(2, view.lines);

@@ -6,6 +6,7 @@ const Server = @import("../server.zig");
 const protocol = @import("../transport/protocol.zig");
 
 const Lifecycle = protocol.Lifecycle;
+const Probe = @import("../transport/probe.zig");
 
 const mounts_api = @import("../container/mount.zig");
 // Container metadata outlives request storage. Keep only the relative
@@ -30,6 +31,8 @@ restart_count: u32 = 0,
 probe: health.Stored = .{},
 health_state: health.State = .{},
 health_fd: i32 = -1,
+health_details: bool = false,
+last_failure: ?Probe = null,
 paused: bool = false,
 control_fd: i32 = -1,
 control: u8 = 0,
@@ -466,7 +469,7 @@ pub fn policyFrame(self: *Detached, server: *Server, data: []const u8) !void {
         self.restarting = true;
         self.restart_count +|= 1;
         server.exit_code = code;
-        self.health_state = .{};
+        self.resetHealth();
         self.paused = false;
     }
 }
@@ -479,7 +482,7 @@ pub fn completeControl(self: *Detached, success: bool) void {
     if (self.control_fd < 0) return;
     if (success) {
         if (self.control >= Lifecycle.restart) {
-            self.health_state = .{};
+            self.resetHealth();
             self.started_ns = @import("c").clock_gettime_nsec_np(@import("c").CLOCK_REALTIME);
         }
         if (self.control == Lifecycle.pause) self.paused = true;
@@ -688,27 +691,65 @@ test "terminal dimensions require two distinct nonzero u16 fields" {
         try t.expectError(error.BadSize, terminalSize(path));
 }
 
-// Wick pool extension. One readiness subscriber per slot, released on
-// terminal health transition, container exit or server shutdown.
-pub fn waitHealthy(self: *Detached, fd: i32) !void {
+pub fn resetHealth(self: *Detached) void {
+    self.health_state = .{};
+    self.last_failure = null;
+}
+
+fn sendProbe(fd: i32, sample: Probe) !void {
+    var bytes: [256]u8 = @splat(0);
+    var writer = std.Io.Writer.fixed(&bytes);
+    try writer.writeAll(Probe.header);
+    try std.json.Stringify.value(sample, .{}, &writer);
+    try writer.writeAll("\r\n\r\n");
+    try Server.send(fd, writer.buffered());
+}
+
+pub fn rejectHealth(fd: i32, details: bool, sample: Probe) !void {
+    if (details) try sendProbe(fd, sample);
+    try Server.respond(fd, "409 Conflict", "{}");
+}
+
+// One readiness subscriber per slot. Only its worker writes to the
+// nonblocking socket. A stalled subscriber cannot delay the guest ACK.
+pub fn waitHealthy(self: *Detached, fd: i32, details: bool) !void {
     switch (self.health_state.Status) {
         .healthy => return Server.respond(fd, "204 No Content", ""),
-        .unhealthy => return Server.respond(fd, "409 Conflict", "{}"),
+        .unhealthy => return rejectHealth(fd, details, self.last_failure.?),
         .starting => {},
     }
     if (self.health_fd >= 0) {
         if (!@import("HealthEvents.zig").disconnected(self.health_fd))
-            return Server.respond(fd, "409 Conflict", "{}");
-        Server.close(self.health_fd);
+            return rejectHealth(fd, details, .{ .reason = .busy });
+        self.closeHealth();
+    }
+    if (details) {
+        if (self.last_failure) |sample| try sendProbe(fd, sample);
     }
     self.health_fd = fd;
+    self.health_details = details;
 }
 
-pub fn endHealth(self: *Detached, ok: bool) void {
-    if (self.health_fd < 0) return;
-    Server.respond(self.health_fd, if (ok) "204 No Content" else "409 Conflict", "") catch {};
+fn closeHealth(self: *Detached) void {
     Server.close(self.health_fd);
     self.health_fd = -1;
+    self.health_details = false;
+}
+
+pub fn endHealth(self: *Detached, failure: ?Probe) void {
+    if (self.health_fd < 0) return;
+    defer self.closeHealth();
+    const result = if (failure) |sample|
+        rejectHealth(self.health_fd, self.health_details, sample)
+    else
+        Server.respond(self.health_fd, "204 No Content", "");
+    result catch |err| std.log.debug("health client closed: {s}", .{@errorName(err)});
+}
+
+fn decimal(comptime T: type, bytes: []const u8) !T {
+    if (bytes.len == 0) return error.BadGuestFrame;
+    for (bytes) |byte| if (!std.ascii.isDigit(byte)) return error.BadGuestFrame;
+    return std.fmt.parseInt(T, bytes, 10) catch error.BadGuestFrame;
 }
 
 pub fn healthFrame(self: *Detached, data: []const u8) !void {
@@ -719,12 +760,32 @@ pub fn healthFrame(self: *Detached, data: []const u8) !void {
         '2' => .unhealthy,
         else => return error.BadGuestFrame,
     };
-    for (data[2..]) |byte| if (!std.ascii.isDigit(byte)) return error.BadGuestFrame;
-    const streak = std.fmt.parseInt(u32, data[2..], 10) catch return error.BadGuestFrame;
-    const retries = if (self.probe.config.Retries == 0) 3 else self.probe.config.Retries;
-    if ((status == .unhealthy) != (streak >= retries)) return error.BadGuestFrame;
+    var parts = std.mem.splitScalar(u8, data[2..], ' ');
+    const streak = try decimal(u32, parts.first());
+    const timing = try health.Timing.init(self.probe.config);
+    if ((status == .unhealthy) != (streak >= timing.retries)) return error.BadGuestFrame;
+    var sample = Probe{ .failures = streak, .retries = timing.retries };
+    // Legacy guests send only status and streak.
+    if (parts.next()) |result| {
+        if (std.mem.eql(u8, result, "T")) {
+            if (streak == 0) return error.BadGuestFrame;
+            sample.timeout_ms = @intCast(timing.timeout_ms);
+        } else {
+            const code = try decimal(u8, result);
+            if ((code == 0) != (streak == 0)) return error.BadGuestFrame;
+            sample.exit_code = code;
+        }
+        if (parts.next() != null) return error.BadGuestFrame;
+    }
     self.health_state = .{ .Status = status, .FailingStreak = streak };
-    if (status != .starting) self.endHealth(status == .healthy);
+    self.last_failure = if (streak > 0) sample else null;
+    switch (status) {
+        .healthy => self.endHealth(null),
+        .unhealthy => self.endHealth(sample),
+        .starting => if (self.health_details and streak > 0) {
+            sendProbe(self.health_fd, sample) catch self.closeHealth();
+        },
+    }
 }
 
 test "guest health frames require a configured check and a consistent streak" {
@@ -740,6 +801,20 @@ test "guest health frames require a configured check and a consistent streak" {
     }
     try service.healthFrame("2 2");
     try t.expectEqualStrings("Up (unhealthy)", service.runningStatus());
+    try t.expect(service.last_failure.?.exit_code == null);
+    service.resetHealth();
+    try service.healthFrame("0 1 124");
+    try t.expectEqual(124, service.last_failure.?.exit_code.?);
+    try t.expect(service.last_failure.?.timeout_ms == null);
+    for ([_][]const u8{ "2 2 0", "1 0 T", "2 2 256", "2 2 +1", "2 2 T extra", "2 2 " }) |bad| {
+        try t.expectError(error.BadGuestFrame, service.healthFrame(bad));
+        try t.expectEqual(124, service.last_failure.?.exit_code.?);
+    }
+    try service.healthFrame("2 2 T");
+    try t.expectEqual(30000, service.last_failure.?.timeout_ms.?);
+    try t.expect(service.last_failure.?.exit_code == null);
+    try service.healthFrame("1 0 0");
+    try t.expect(service.last_failure == null);
 }
 
 test "restart notifications require ordered transitions and an enabled policy" {

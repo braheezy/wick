@@ -289,6 +289,7 @@ pub const Request = struct {
     digest_only: bool = false,
     aggregate: bool = false,
     extract: bool = false,
+    health_details: bool = false,
     upload: bool = false,
     length: ?usize = null,
 
@@ -327,9 +328,11 @@ pub const Request = struct {
         var digest_only = false;
         var aggregate = false;
         var extract = false;
+        var health_details = false;
         var chunked = false;
         var has_length = false;
         while (lines.next()) |line| {
+            if (std.ascii.eqlIgnoreCase(line, @import("transport/probe.zig").request)) health_details = true;
             if (std.ascii.eqlIgnoreCase(line, @import("transport/extraction.zig").request)) extract = true;
             if (std.ascii.eqlIgnoreCase(line, "X-Wick-Pull: aggregate")) aggregate = true;
             if (std.ascii.eqlIgnoreCase(line, "X-Wick-Pull: digest")) digest_only = true;
@@ -364,7 +367,7 @@ pub const Request = struct {
         if (length > buffer.len - end - 4) return error.RequestTooLarge;
         if (count - end - 4 < length) return null;
         if (count - end - 4 != length) return error.BadRequest;
-        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "", .digest_only = digest_only, .aggregate = aggregate, .extract = extract };
+        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "", .digest_only = digest_only, .aggregate = aggregate, .extract = extract, .health_details = health_details };
     }
 };
 
@@ -911,11 +914,11 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
     return self.handleContainer(fd, request, action, post);
 }
 
-fn waitReady(self: *Server, fd: i32, allow_unprobed: bool) !void {
-    if (self.state != .running) return respond(fd, "409 Conflict", "{}");
-    if (self.detached.probe.len != 0) return self.detached.waitHealthy(fd);
+fn waitReady(self: *Server, fd: i32, allow_unprobed: bool, details: bool) !void {
+    if (self.state != .running) return Detached.rejectHealth(fd, details, .{ .reason = .stopped });
+    if (self.detached.probe.len != 0) return self.detached.waitHealthy(fd, details);
     if (allow_unprobed) return respond(fd, "204 No Content", "");
-    return respond(fd, "409 Conflict", "{}");
+    return Detached.rejectHealth(fd, details, .{ .reason = .disabled });
 }
 
 fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8, post: bool) !void {
@@ -924,7 +927,7 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
         return @import("copy/Transaction.zig").start(self, fd, request);
     }
     if (post and (std.mem.eql(u8, action, "/wick-ready") or std.mem.eql(u8, action, "/wick-health")))
-        return self.waitReady(fd, std.mem.eql(u8, action, "/wick-ready"));
+        return self.waitReady(fd, std.mem.eql(u8, action, "/wick-ready"), request.health_details);
     if (self.detached.enabled and post and std.mem.eql(u8, action, "/exec"))
         return self.execution.create(self, fd, request.body);
     if (post and std.mem.eql(u8, action, "/rename"))
@@ -1083,7 +1086,7 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !voi
         self.primary().project_users.update(self.project.?, self.detached.read_only, true);
     }
     if (resume_root) {
-        self.detached.health_state = .{};
+        self.detached.resetHealth();
         self.execution.last_started = 0;
         self.exit_code = 0;
     }
@@ -1728,7 +1731,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.detached.guest_pid = 0;
     self.detached.restarting = false;
     self.detached.stats.cancel();
-    self.detached.endHealth(false);
+    self.detached.endHealth(.{ .reason = .stopped });
     self.refresh = .idle;
     self.refresh_failures = 0;
     if (self.state == .running and self.detached.project) {
