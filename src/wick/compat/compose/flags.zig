@@ -855,7 +855,7 @@ pub const tables = [_]Table{
             .{ .id = .@"quiet-build", .kind = .boolean },
             .{ .id = .@"quiet-pull", .kind = .boolean },
             .{ .id = .@"remove-orphans", .kind = .boolean, .handled = true },
-            .{ .id = .@"renew-anon-volumes", .kind = .boolean, .short = 'V' },
+            .{ .id = .@"renew-anon-volumes", .kind = .boolean, .handled = true, .short = 'V' },
             .{ .id = .scale, .kind = .many, .handled = true },
             .{ .id = .timeout, .kind = .signed, .handled = true, .short = 't' },
             .{ .id = .timestamps, .kind = .boolean, .handled = true },

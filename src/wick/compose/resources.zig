@@ -27,20 +27,20 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, diagnostic: *@
         for (v.array.items, 0..) |*item, index| {
             diagnostic.index = index;
             const spec = try Mount.parse(arena, item.*);
-            const source = spec.source;
+            const source = spec.source orelse "";
             const target = spec.target;
             for (v.array.items[0..index]) |prior| {
                 if (eq(u8, prior.object.get("target").?.string, target)) return error.ConflictingMounts;
             }
             if (!std.fs.path.isAbsolute(target)) return error.InvalidVolumeTarget;
-            if (source.len == 0) return error.InvalidVolumeSource;
+            if (spec.source != null and source.len == 0) return error.InvalidVolumeSource;
             const bind = spec.bind;
             const kind: Str = if (bind) "bind" else "volume";
             const path = if (bind)
                 try std.fs.path.resolveAlloc(arena, &.{ directory, source })
             else
                 source;
-            if (!bind and !used.contains(source)) {
+            if (!bind and spec.source != null and !used.contains(source)) {
                 if (!declared.object.contains(source)) return error.UndefinedVolume;
                 const id = try std.fmt.allocPrint(arena, "{s}_{s}", .{ name, source });
                 var definition: Map = .empty;
@@ -49,7 +49,7 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, diagnostic: *@
             }
             var map: Map = .empty;
             try map.put(arena, "type", .{ .string = kind });
-            try map.put(arena, "source", .{ .string = path });
+            if (spec.source != null) try map.put(arena, "source", .{ .string = path });
             try map.put(arena, "target", .{ .string = target });
             if (spec.ro) try map.put(arena, "read_only", .{ .bool = true });
             if (spec.options) |options| try map.put(arena, kind, .{ .object = options });
@@ -69,7 +69,7 @@ pub fn mountTarget(arena: Allocator, value: Value) !Str {
 }
 
 const Mount = struct {
-    source: Str,
+    source: ?Str,
     target: Str,
     ro: bool,
     bind: bool,
@@ -111,9 +111,8 @@ const Mount = struct {
             options = fields;
         }
         const target = try text(input, "target");
-        if (!bind and !input.contains("source")) return error.UnsupportedAnonymousVolumes;
         return .{
-            .source = try text(input, "source"),
+            .source = if (bind or input.contains("source")) try text(input, "source") else null,
             .target = target,
             .ro = if (input.get("read_only")) |v| try flag(v) else false,
             .bind = bind,
@@ -130,7 +129,13 @@ const Mount = struct {
     fn short(raw: Str) !Mount {
         var parts = std.mem.splitScalar(u8, raw, ':');
         const source = parts.first();
-        const target = parts.next() orelse return error.UnsupportedAnonymousVolumes;
+        const target = parts.next() orelse return .{
+            .source = null,
+            .target = source,
+            .ro = false,
+            .bind = false,
+            .options = .empty,
+        };
         const mode = parts.next() orelse "rw";
         const ro = eq(u8, mode, "ro");
         if ((!ro and !eq(u8, mode, "rw")) or parts.next() != null) return error.UnsupportedMountMode;

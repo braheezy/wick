@@ -1,0 +1,87 @@
+"""Exercise anonymous mounts in a disposable Wick engine with a project export."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def exercise(root, engine, wick):
+    project = root / "project"
+    project.mkdir()
+    nested = project / "node_modules"
+    nested.mkdir()
+    env = dict(HOME=str(root), PATH=os.environ["PATH"], TERM="dumb",
+               DOCKER_HOST=f"unix://{root}/.wick/docker.sock")
+
+    def run(binary, *args):
+        return subprocess.check_output([binary, *args], cwd=project, env=env,
+                                       text=True, timeout=90)
+
+    def compose(*args):
+        return run(wick, "compose", "-p", "demo", *args)
+
+    def up(*flags):
+        compose("up", "-d", "-t", "0", "--scale", "web=2", *flags)
+
+    def execute(index, script):
+        return compose("exec", "-T", "--index", str(index), "web", "sh", "-ec", script).strip()
+
+    file = project / "compose.yaml"
+    file.write_text("""services:
+  web:
+    image: alpine
+    command: sleep 300
+    volumes:
+      - .:/app:ro
+      - /app/node_modules
+      - type: volume
+        target: /cache
+      - data:/shared
+volumes:
+  data: {}
+""")
+    run(engine, "engine", "start", "--project-ro", str(project))
+    try:
+        run(wick, "pull", "alpine")
+        assert compose("config", "--volumes").strip() == "data"
+        up()
+        for index in (1, 2):
+            execute(index, f"echo {index} >/app/node_modules/id; echo cache{index} >/cache/id")
+        execute(1, "echo ok >/shared/id")
+        assert not (nested / "id").exists()
+        up()
+        compose("stop", "-t", "0")
+        for flags in ((), ("--force-recreate",)):
+            if flags:
+                # Reordering must not exchange the two private directories.
+                content = file.read_text().replace("      - /app/node_modules\n", "")
+                file.write_text(content.replace("      - data:/shared",
+                                                "      - data:/shared\n      - /app/node_modules"))
+            up(*flags)
+            for index in (1, 2):
+                assert execute(index, "cat /app/node_modules/id /cache/id /shared/id") == (
+                    f"{index}\ncache{index}\nok")
+        up("--force-recreate", "-V")
+        for index in (1, 2):
+            execute(index, "test ! -e /app/node_modules/id; test ! -e /cache/id")
+        execute(1, "touch /cache/id")
+        compose("down", "-t", "0")
+        up()
+        assert execute(1, "test ! -e /cache/id; cat /shared/id") == "ok"
+        before = run(wick, "volume", "ls")
+        compose("run", "--rm", "-T", "--no-deps", "web", "touch", "/cache/job")
+        assert run(wick, "volume", "ls") == before
+        compose("down", "-t", "0")
+    finally:
+        run(engine, "engine", "stop")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wick", default="zig-out/bin/wick")
+    parser.add_argument("--engine", default="/opt/homebrew/bin/wick")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as directory:
+        exercise(Path(directory), Path(args.engine).resolve(), Path(args.wick).resolve())
+    print("Compose anonymous volume checks passed")

@@ -20,6 +20,7 @@ pub const Options = struct {
     prefix: bool = true,
     no_color: bool = false,
     log_filter: bool = false,
+    renew_anonymous: bool = false,
     log_styles: [2]@import("../progress/report.zig").LogStyle = @splat(.plain),
     timestamps: bool = false,
     tail: Str = "all",

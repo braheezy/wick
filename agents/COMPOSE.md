@@ -698,11 +698,23 @@ volumes:
   deps: {}
 ```
 
+For an anonymous volume, use `- /app/node_modules` or omit `source` from
+the long volume entry above. No top-level declaration is required.
+Each replica gets separate storage. Compose reuses it by target when
+recreating a container. Use `wick compose up -d --force-recreate -V`
+(`--renew-anon-volumes`) to start with fresh volumes. Plain `down` leaves
+the volumes on disk. A subsequent `up` creates new ones. Use a named
+volume for data that needs to survive this cycle. A one-off `run --rm`
+cleans up its anonymous volumes on exit.
+
+Run `python3 src/wick/compose/anonymous_test.py` with a built client and
+an installed Wick engine to exercise this lifecycle in a temporary home.
+
 Wick accepts up to eight mounts per container, including multiple views of
 the same volume. Mount targets must be distinct absolute paths. Parents
 attach before children. Nested targets must already exist inside their
 parent. The example hides the host dependency directory and writes only
-to guest ext4 there. Without `nocopy: true`, named volume targets must be
+to guest ext4 there. Without `nocopy: true`, volume targets must be
 empty. Wick does not copy image data or create host paths.
 
 Multiple live services and replicas can share the authorized [project](PROJECTS.md) directory

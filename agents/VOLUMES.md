@@ -139,8 +139,9 @@ services before SIGTERM and the remaining disk checks.
   Subsequent characters can also include dot, underscore and hyphen.
 - Targets are absolute directory paths up to 256 bytes and 16 components.
   Symlinks are rejected. Nonempty targets require explicit `volume-nocopy`.
-  Docker image copy-up and anonymous volumes are unsupported. A [project bind](PROJECTS.md)
-  can be mounted alongside named volumes.
+  Docker image copy-up is unsupported. Native [Compose](COMPOSE.md#service-mounts)
+  assigns a random local volume name to each anonymous mount. A
+  [project bind](PROJECTS.md) can coexist with named and anonymous volumes.
 - New volume roots belong to guest UID and GID 65534. Mounts disable device
   nodes, setuid and execution. Read-only mounts also reject writes.
 - Use `docker volume create`, `ls` with optional label filters, `inspect`

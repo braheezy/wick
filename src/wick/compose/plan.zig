@@ -19,6 +19,7 @@ pub const Action = enum { pull, keep, wait, healthy, restart, stop, remove, crea
 pub const Replacement = enum { forced, pid_peer, image, configuration, unavailable_root };
 pub const Step = struct {
     replacement: ?Replacement = null,
+    previous_id: ?Str = null,
     consumers: std.ArrayList(Str) = .empty,
     action: Action,
     service: Str,
@@ -39,6 +40,18 @@ pub const Request = struct {
     bindings: []const publish.Binding = &.{},
     secrets: []const @import("../container/secret_source.zig").Source = &.{},
     sensitive_body: ?[]u8 = null,
+    pending_mounts: ?*const Pending = null,
+
+    // Anonymous sources are resolved once per replica, before secrets,
+    // teardown or concurrent execution. The invocation arena owns both forms.
+    pub fn finishMounts(self: *Request, arena: Allocator, list: []const mounts.Mount) !void {
+        const pending = self.pending_mounts.?;
+        var config = pending.config;
+        config.HostConfig.Mounts = list;
+        self.body = try config.encode(arena, pending.probe, pending.vip, pending.labels, pending.user);
+        self.mounts_list = list;
+        self.pending_mounts = null;
+    }
 };
 
 const Names = std.StringHashMapUnmanaged(void);
@@ -449,6 +462,14 @@ fn withLabels(arena: Allocator, body: Str, labels: ?Str) !Str {
     return std.fmt.allocPrint(arena, "{s},\"Labels\":{s}}}", .{ body[0 .. body.len - 1], json });
 }
 
+const Pending = struct {
+    config: Config,
+    probe: ?Str,
+    vip: u16,
+    labels: ?Str,
+    user: Str,
+};
+
 // Build and hash the service once. Only materialize a body for missing
 // or changed replicas, sharing immutable settings and secret descriptors.
 const Template = struct {
@@ -509,6 +530,7 @@ const Template = struct {
                 .number = number,
                 .action = .create,
                 .replacement = reason,
+                .previous_id = if (inventory.by_number[i]) |old| old.id else null,
                 .request = try self.create(arena, number, reserved, target.temporary_alias),
                 .grace_s = target.grace_s,
             });
@@ -535,6 +557,13 @@ const Template = struct {
             return error.NameInUse;
         result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
         config.HostConfig.AutoRemove = alias != null;
+        for (result.mounts_list) |entry| {
+            if (entry.Source.len != 0) continue;
+            const pending = try arena.create(Pending);
+            pending.* = .{ .config = config, .probe = self.probe, .vip = self.vip, .labels = self.labels, .user = self.user };
+            result.pending_mounts = pending;
+            return result;
+        }
         result.body = try config.encode(arena, self.probe, self.vip, self.labels, self.user);
         return result;
     }
@@ -729,7 +758,9 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
     var guest_count: usize = 0;
     for (items, result) |item, *out| {
         const m = item.object;
-        const source = m.get("source").?.string;
+        // A missing source is a per-replica volume. Hash the logical mount
+        // before the executor chooses a name or inherits one by destination.
+        const source = if (m.get("source")) |v| v.string else "";
         const ro = m.contains("read_only");
         const bind = eq(u8, m.get("type").?.string, "bind");
         const guest = if (bind) mounts.Guest.parse(source) else null;
@@ -746,12 +777,12 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
                 return error.ProjectInUse;
             owns_export = true;
         } else if (!in.snapshot.volumes) return error.NoVolumeDisk;
-        const resolved = if (bind)
+        const resolved = if (bind or source.len == 0)
             source
         else
             in.project.get("volumes").?.object.get(source).?.object.get("name").?.string;
         const target = m.get("target").?.string;
-        const named = mounts.Named{ .name = if (bind) "project" else resolved, .target = target };
+        const named = mounts.Named{ .name = if (bind or resolved.len == 0) "project" else resolved, .target = target };
         try named.validate();
         out.* = .{
             .Source = resolved,

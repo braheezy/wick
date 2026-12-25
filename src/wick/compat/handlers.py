@@ -15,7 +15,7 @@ COMPOSE = {
     "start": "dry-run",
     "stop": "dry-run timeout",
     "up": ("build detach dry-run force-recreate no-build no-deps no-recreate "
-           "no-color no-log-prefix remove-orphans scale timeout timestamps wait watch"),
+           "no-color no-log-prefix remove-orphans renew-anon-volumes scale timeout timestamps wait watch"),
     "version": "dry-run format short",
     "watch": "dry-run no-up prune quiet",
 }

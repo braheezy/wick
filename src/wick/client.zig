@@ -497,6 +497,7 @@ test {
     _ = @import("compose/develop.zig");
     _ = @import("compose/watch_tree.zig");
     _ = @import("compose/watch_sync.zig");
+    _ = @import("compose/anonymous.zig");
     _ = @import("compose/plan.zig");
     _ = @import("compose/execute.zig");
     _ = @import("compose/startup_resources.zig");

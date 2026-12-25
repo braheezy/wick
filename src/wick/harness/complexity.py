@@ -17,7 +17,7 @@ EXCEPTIONS = {
     "agent.zig:spawnSlot": (51, 120),
     "command_test.zig:main": (123, 198),
     "compose/build_config.zig:normalize": (57, 120),
-    "compose/execute.zig:run": (72, 120),
+    "compose/execute.zig:run": (69, 120),
     "compose/model.zig:normalizeFiles": (71, 120),
     "compose/model.zig:normalizeService": (74, 120),
     "compose/plan.zig:prepare": (65, 120),

@@ -168,6 +168,18 @@ services:
     "profiles-repeat": PROFILE_PROJECT,
     "profiles-env": PROFILE_PROJECT,
     "profiles-override": PROFILE_PROJECT,
+    "anonymous-mounts": """name: demo
+services:
+  web:
+    image: alpine
+    volumes:
+      - ./src:/app
+      - /app/node_modules
+      - type: volume
+        target: /cache
+        read_only: true
+        volume: {nocopy: true}
+""",
     "nested-mounts": """name: demo
 services:
   web:

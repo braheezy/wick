@@ -6,6 +6,7 @@ const model = @import("model.zig");
 const bake = @import("bake.zig");
 const plan = @import("plan.zig");
 const wire = @import("wire.zig");
+const anonymous = @import("anonymous.zig");
 const report = @import("../progress/report.zig");
 const Str = []const u8;
 
@@ -102,11 +103,7 @@ pub fn run(
                 if (req.sensitive_body) |bytes| @import("../container/runtime_secrets.zig").wipe(bytes);
             }
         };
-        for (steps) |*step| {
-            if (step.action != .create or step.request.?.secrets.len == 0) continue;
-            errdefer std.debug.print("services.{s}.secrets: ", .{step.service});
-            try resolveSecrets(arena, &step.request.?, options.environ);
-        }
+        try resolveCreates(arena, &engine, steps, options);
         if (options.command == .up or temporary != null) {
             try checkSources(arena, snapshot, steps);
             try checkPorts(snapshot, steps);
@@ -121,6 +118,7 @@ pub fn run(
             if (target.action != .create or !std.mem.eql(u8, key, target.service) or
                 steps[last + 1].action != .start) return error.InvalidRunPlan;
             _ = try apply(steps[0..last], &engine, limit, false, &entries);
+            defer anonymous.cleanup(&engine, target.request.?.mounts_list);
             options.code.* = try @import("stream.zig").run(arena, engine.path, &engine.response, target.request.?);
         } else if (options.foreground) {
             try foreground(arena, steps, &engine, limit, &entries, options.commands);
@@ -128,6 +126,16 @@ pub fn run(
             const active = try apply(steps, &engine, limit, options.wait_ready, &entries);
             if (options.command == .up) try endpoints(arena, &engine, active);
         }
+    }
+}
+
+fn resolveCreates(arena: std.mem.Allocator, engine: *Engine, steps: []plan.Step, options: Options) !void {
+    for (steps) |*step| {
+        if (step.action != .create) continue;
+        try anonymous.resolve(arena, engine, &step.request.?, if (options.commands.renew_anonymous) null else step.previous_id);
+        if (step.request.?.secrets.len == 0) continue;
+        errdefer std.debug.print("services.{s}.secrets: ", .{step.service});
+        try resolveSecrets(arena, &step.request.?, options.environ);
     }
 }
 

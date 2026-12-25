@@ -216,6 +216,7 @@ const Invocation = struct {
                     detached = true;
                 },
                 .scale => try self.scales.add(arena, token.value),
+                .@"renew-anon-volumes" => self.commands.renew_anonymous = true,
                 .@"force-recreate" => {
                     if (self.preserve) return error.Usage;
                     self.force = true;
@@ -743,9 +744,8 @@ test "project errors keep the parsed command and locate unsupported features wit
     const Case = struct { files: []const Str, err: anyerror, reason: Str, path: Str };
     const base = "services: {web: {image: alpine, volumes: ['./data:/data']}}";
     for ([_]Case{
-        .{ .files = &.{"services: {web: {image: alpine, volumes: ['./data:/data', '/private']}}"}, .err = error.UnsupportedAnonymousVolumes, .reason = "does not yet support anonymous volumes.", .path = "services.web.volumes[1]" },
-        .{ .files = &.{"services: {web: {image: alpine, volumes: [{type: volume, target: /private}]}}"}, .err = error.UnsupportedAnonymousVolumes, .reason = "does not yet support anonymous volumes.", .path = "services.web.volumes[0]" },
-        .{ .files = &.{ base, "services: {web: {volumes: [/private]}}" }, .err = error.UnsupportedAnonymousVolumes, .reason = "does not yet support anonymous volumes.", .path = "services.web.volumes[0]" },
+        .{ .files = &.{"services: {web: {image: alpine, volumes: ['./data:/data', 'private:/cache:bad']}}"}, .err = error.UnsupportedMountMode, .reason = "does not yet support mount mode.", .path = "services.web.volumes[1]" },
+        .{ .files = &.{ base, "services: {web: {volumes: ['private:/cache:bad']}}" }, .err = error.UnsupportedMountMode, .reason = "does not yet support mount mode.", .path = "services.web.volumes[0]" },
         .{ .files = &.{"services: {web: {image: alpine, privileged: true}}"}, .err = error.UnsupportedServiceField, .reason = "does not yet support this service field.", .path = "services.web.privileged" },
         .{ .files = &.{"services: {web: {image: alpine, volumes: ['private:/data']}}"}, .err = error.UndefinedVolume, .reason = "failed (undefined volume).", .path = "services.web.volumes[0]" },
     }) |case| {

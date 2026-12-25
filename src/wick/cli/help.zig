@@ -121,6 +121,7 @@ const Page = struct {
             try self.option("-w, --watch", "Watch files using each service’s develop rules");
             try self.option("-d, --detach", "Run in the background");
             try self.option("    --wait", "Wait for running or healthy services (implies -d)");
+            try self.option("-V, --renew-anon-volumes", "Use fresh anonymous volumes when recreating containers");
             try self.option("    --force-recreate", "Replace selected containers");
             try self.option("    --no-recreate", "Keep existing containers despite changes");
             try self.option("    --build", "Build images before starting");

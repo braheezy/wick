@@ -143,10 +143,10 @@ The same renderer handles errors after parsing. It splits Zig error names
 into words and recognizes the `Unsupported` prefix or suffix. Use a
 descriptive feature name with that convention for unsupported syntax.
 Compose can attach a service, field and zero-based list index. For example,
-a short mount containing only a container path produces
+a short mount with an unsupported mode such as `data:/cache:bad` produces
 
 ```text
-error  wick compose up does not yet support anonymous volumes.
+error  wick compose up does not yet support mount mode.
        At services.web.volumes[0]
        See wick help compose up
 ```
