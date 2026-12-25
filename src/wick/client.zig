@@ -271,13 +271,64 @@ test "reject malformed status lines, path injection and truncated attach frames"
         try t.expectError(error.InvalidFrame, streams(frame));
 }
 
+const Extraction = @import("transport/extraction.zig");
+
+test "interim extraction messages preserve a coalesced final status and reject early EOF" {
+    const t = std.testing;
+    const response = try t.allocator.create(Response);
+    defer t.allocator.destroy(response);
+    response.* = .{ .extraction = .{ .action = "extract", .name = "db", .phase = .progress } };
+    const samples = Extraction.header ++ "000000000000000000000100\r\n\r\n" ++
+        Extraction.header ++ "000000000100000000000100\r\n\r\n";
+    for ([_]Str{ "", "HTTP/1.1 409 Conflict\r\n\r\nlate failure", "HTTP/1.1 204 No Content\r\n\r\n" }) |last| {
+        var pair: [2]i32 = @splat(-1);
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer _ = c.close(pair[0]);
+        try writeAll(pair[1], samples[0..10]);
+        try writeAll(pair[1], samples[10..]);
+        try writeAll(pair[1], last);
+        _ = c.close(pair[1]);
+        if (last.len == 0) {
+            try t.expectError(error.TruncatedResponse, response.readHead(pair[0]));
+        } else {
+            _ = try response.readHead(pair[0]);
+            try response.finish(pair[0]);
+            try t.expectEqualStrings(last, response.data[0..response.len]);
+        }
+    }
+}
+
 pub const Response = struct {
+    extraction: ?report.Event = null,
+
     status: u16 = 0,
     archive_directory: bool = false,
     raw: bool = false,
     receive_timeout_s: u16 = 20,
     data: [@import("compose/wire.zig").snapshot_max + 1024]u8 = undefined,
     len: usize = 0,
+
+    // A read may end midway through a 102 header or contain several
+    // samples and the final response. Preserve any buffered body.
+    fn readHead(self: *Response, fd: i32) !usize {
+        var sequence = Extraction{};
+        self.len = 0;
+        while (true) {
+            const end = std.mem.indexOf(u8, self.data[0..self.len], "\r\n\r\n") orelse {
+                if (!try self.read(fd)) return error.TruncatedResponse;
+                continue;
+            };
+            var event = self.extraction orelse return end;
+            const head = self.data[0..end];
+            if (!std.mem.startsWith(u8, head, Extraction.header)) return end;
+            try sequence.accept(head[Extraction.header.len..]);
+            event.current = sequence.current;
+            event.total = sequence.total;
+            report.emit(event);
+            self.len -= end + 4;
+            std.mem.copyForwards(u8, self.data[0..self.len], self.data[end + 4 ..][0..self.len]);
+        }
+    }
 
     fn read(self: *Response, fd: i32) !bool {
         if (self.len == self.data.len) return error.ResponseTooLarge;
@@ -348,7 +399,12 @@ pub const Response = struct {
         if (c.connect(fd, @ptrCast(&address), address.sun_len) != 0) return error.ConnectionFailed;
         const connection: Str = if (expected == 101) "Upgrade\r\nUpgrade: tcp" else "close";
         var header: [@import("compose/wire.zig").query_max + 8704]u8 = undefined;
-        const extension: Str = if (std.mem.startsWith(u8, route, "/images/create?") and report.rich()) "X-Wick-Pull: aggregate\r\n" else "";
+        const extension: Str = if (self.extraction != null)
+            Extraction.request ++ "\r\n"
+        else if (std.mem.startsWith(u8, route, "/images/create?") and report.rich())
+            "X-Wick-Pull: aggregate\r\n"
+        else
+            "";
         const auth = options.auth;
         if (std.mem.indexOfAny(u8, auth, "\r\n") != null) return error.InvalidAuth;
         const message = try std.fmt.bufPrint(
@@ -359,25 +415,21 @@ pub const Response = struct {
         );
         try writeAll(fd, message);
         try writeAll(fd, body);
-        self.len = 0;
-        while (try self.read(fd)) {
-            const end = std.mem.indexOf(u8, self.data[0..self.len], "\r\n\r\n") orelse continue;
-            const status = try parseStatus(self.data[0..end]);
-            self.status = status;
-            self.raw = std.mem.indexOf(u8, self.data[0..end], "application/vnd.docker.raw-stream") != null;
-            if (status == 404 and expected == 201) return error.MissingImage;
-            if (status == 401 and std.mem.startsWith(u8, route, "/images/create?")) return error.RegistryLoginRequired;
-            if (status == 409 and std.mem.startsWith(u8, route, "/images/create?")) {
-                try self.finish(fd);
-                if (std.mem.eql(u8, self.data[end + 4 .. self.len], "{\"message\":\"image transfer busy\"}")) return error.ImageTransferBusy;
-            }
-            if (if (expected == 0) status < 200 or status >= 300 else status != expected) return error.RequestRejected;
-            if (std.mem.eql(u8, method, "HEAD")) self.archive_directory = try @import("runtime/archive.zig").directory(self.data[0..end]);
-            self.len -= end + 4;
-            std.mem.copyForwards(u8, self.data[0..self.len], self.data[end + 4 ..][0..self.len]);
-            return fd;
+        const end = try self.readHead(fd);
+        const status = try parseStatus(self.data[0..end]);
+        self.status = status;
+        self.raw = std.mem.indexOf(u8, self.data[0..end], "application/vnd.docker.raw-stream") != null;
+        if (status == 404 and expected == 201) return error.MissingImage;
+        if (status == 401 and std.mem.startsWith(u8, route, "/images/create?")) return error.RegistryLoginRequired;
+        if (status == 409 and std.mem.startsWith(u8, route, "/images/create?")) {
+            try self.finish(fd);
+            if (std.mem.eql(u8, self.data[end + 4 .. self.len], "{\"message\":\"image transfer busy\"}")) return error.ImageTransferBusy;
         }
-        return error.TruncatedResponse;
+        if (if (expected == 0) status < 200 or status >= 300 else status != expected) return error.RequestRejected;
+        if (std.mem.eql(u8, method, "HEAD")) self.archive_directory = try @import("runtime/archive.zig").directory(self.data[0..end]);
+        self.len -= end + 4;
+        std.mem.copyForwards(u8, self.data[0..self.len], self.data[end + 4 ..][0..self.len]);
+        return fd;
     }
 };
 

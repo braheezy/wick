@@ -143,6 +143,7 @@ const Layer = struct {
     file: Io.File,
     offset: u64,
     left: usize,
+    meter: ?*Meter = null,
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
     reader: Io.Reader,
 
@@ -157,6 +158,7 @@ const Layer = struct {
         try out.writeAll(bytes);
         self.offset += n;
         self.left -= n;
+        if (self.meter) |meter| meter.advance(n);
         return n;
     }
 
@@ -441,7 +443,46 @@ pub fn initBases(count: u16) !void {
     }
 }
 
-fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void {
+// One sample per ~3% of the unpacked tar payload. Only the apply pass
+// advances. Reserve the last sample until both passes verify every layer.
+// Linux v6.12.121 socket.h, MSG_DONTWAIT and MSG_NOSIGNAL. Telemetry
+// may be dropped and never consumes a reply on the setup socket.
+const Meter = struct {
+    fd: i32 = -1,
+    total: u64 = 0,
+    current: u64 = 0,
+    next: u64 = 0,
+
+    fn socket(saved: ?*LaunchRecord, setup: ?i32) ?i32 {
+        const record_ptr = saved orelse return null;
+        return if (record_ptr.extraction) setup else null;
+    }
+
+    fn init(io: Io, file: Io.File, layers: usize, setup: ?i32) Meter {
+        const fd = setup orelse return .{};
+        const stat = file.stat(io) catch return .{};
+        const total = stat.size -| layers * @sizeOf(launch.Length);
+        if (total == 0 or total > std.math.maxInt(u48)) return .{};
+        var meter = Meter{ .fd = fd, .total = total };
+        meter.publish();
+        return meter;
+    }
+
+    fn advance(self: *Meter, n: usize) void {
+        self.current +|= n;
+        if (self.current >= self.next and self.current < self.total) self.publish();
+    }
+
+    fn publish(self: *Meter) void {
+        const wire = @import("../transport/extraction.zig");
+        const packet = wire.packet(@intCast(self.current), @intCast(self.total));
+        _ = linux.sendto(self.fd, &packet, packet.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+        self.next = self.current + @divCeil(self.total, wire.intervals);
+    }
+};
+
+fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings, setup: ?i32) !void {
+    var meter = Meter.init(io, file, settings.layers, setup);
     const root = Io.Dir.cwd();
     var remaining = budget.archive;
     for (0..settings.layers) |i| {
@@ -454,6 +495,7 @@ fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void
                 .file = file,
                 .offset = offset.*,
                 .left = size,
+                .meter = if (whiteouts or meter.fd < 0) null else &meter,
                 .reader = .{ .vtable = &.{ .stream = Layer.stream }, .buffer = &buffer, .seek = 0, .end = 0 },
             };
             try apply(io, root, &layer, whiteouts);
@@ -461,6 +503,7 @@ fn extract(io: Io, file: Io.File, offset: *u64, settings: launch.Settings) !void
         }
         offset.* += size;
     }
+    if (meter.fd >= 0 and meter.current == meter.total) meter.publish();
 }
 
 fn archive(io: Io, base_index: u8) !Io.File {
@@ -472,15 +515,15 @@ fn enter(path: [*:0]const u8) !void {
     if (linux.chroot(path) != 0 or linux.chdir("/") != 0) return error.ChrootFailed;
 }
 
-fn populate(io: Io, base_index: u8, settings: launch.Settings) !void {
+fn populate(io: Io, base_index: u8, settings: launch.Settings, setup: ?i32) !void {
     const file = try archive(io, base_index);
     defer file.close(io);
     try enter(trees[base_index].ptr);
     var offset: u64 = 0;
-    try extract(io, file, &offset, settings);
+    try extract(io, file, &offset, settings, setup);
 }
 
-fn ensureBase(io: Io, base_index: u8, settings: launch.Settings) !void {
+fn ensureBase(io: Io, base_index: u8, settings: launch.Settings, setup: ?i32) !void {
     const path = bases[base_index];
     const dir = try Io.Dir.openDirAbsolute(io, path, .{
         .follow_symlinks = false,
@@ -507,7 +550,7 @@ fn ensureBase(io: Io, base_index: u8, settings: launch.Settings) !void {
     const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
     if (pid > std.math.maxInt(i32)) return error.CloneFailed;
     if (pid == 0) {
-        populate(io, base_index, settings) catch |err| {
+        populate(io, base_index, settings, setup) catch |err| {
             std.debug.print("{s}\n", .{@errorName(err)});
             std.process.exit(126);
         };
@@ -564,12 +607,12 @@ fn mountUpper(io: Io, index: u16, lower: [:0]const u8) !void {
     if (linux.mount(path.ptr, "/mnt", null, linux.MS.BIND, 0) != 0) return error.UpperMount;
 }
 
-fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: Io.File, offset: *u64) !void {
+fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: Io.File, offset: *u64, setup: ?i32) !void {
     if (settings.base) |base| {
         if (base.index >= base_count) return error.InvalidBase;
         if (base.manifest.len != 64 or base.diff_ids.len != settings.layers) return error.InvalidBase;
         if (base.overlay) {
-            try ensureBase(io, base.index, settings);
+            try ensureBase(io, base.index, settings, setup);
             try mountUpper(io, index, bases[base.index]);
             const tmp = try Io.Dir.openDirAbsolute(io, "/mnt", .{});
             defer tmp.close(io);
@@ -584,11 +627,11 @@ fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: Io.File, offse
         defer layers.close(io);
         try enter("/mnt");
         var start: u64 = 0;
-        return extract(io, layers, &start, settings);
+        return extract(io, layers, &start, settings, setup);
     }
     try mountWritable(null);
     try enter("/mnt");
-    try extract(io, file, offset, settings);
+    try extract(io, file, offset, settings, null);
 }
 
 // Linux 6.12.121 include/uapi/linux/mount.h and fs/namespace.c.
@@ -652,6 +695,7 @@ pub const LaunchRecord = struct {
     retained: i32,
     merged: bool,
     prepared: bool,
+    extraction: bool,
     len: usize,
     bytes: [launch.settings_max]u8,
     secrets: runtime.Packet,
@@ -792,7 +836,10 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     try mount_trees.prepareAll(io, settings.mounts, slot_index);
     if (saved != null and saved.?.root_fd >= 0) {
         try restoreRoot(saved.?.root_fd, settings.read_only_root);
-    } else try mountRoot(io, slot_index, settings, file, &offset);
+    } else {
+        const progress = Meter.socket(saved, setup);
+        try mountRoot(io, slot_index, settings, file, &offset, progress);
+    }
     const root = Io.Dir.cwd();
     file.close(io);
     const ids = try prepareIdentity(io, root, saved, &settings);

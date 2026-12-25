@@ -508,9 +508,10 @@ pub fn submitFixture(context: *anyopaque, line: []const u8, _: []u8) !usize {
     return 0;
 }
 
-pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
-    const self: *Session = @ptrCast(@alignCast(context));
-    const secrets = self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO S");
+fn negotiate(self: *Session, incoming: []const u8) []const u8 {
+    const progress = self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO S G");
+    if (progress) self.server.guest_progress = true;
+    const secrets = progress or (self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO S"));
     const capable = secrets or (self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO"));
     if (secrets and self.stream_pages != null and self.commands[0].pages == null and self.server.pool != null) {
         @memset(self.stream_pages.?[stream_wire.capacity..], 0);
@@ -519,6 +520,12 @@ pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
     }
     const line = if (capable) incoming[0..7] else incoming;
     if (capable and self.stream_pages != null) self.server.streams = true;
+    return line;
+}
+
+pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
+    const self: *Session = @ptrCast(@alignCast(context));
+    const line = self.negotiate(incoming);
     switch (self.phase) {
         .pending, .done => return error.ControlBusy,
         .volume => if (!std.mem.startsWith(u8, line, "1 V ")) return error.BadGuestFrame,
@@ -550,7 +557,7 @@ pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
                     @memcpy(self.transfer.packet[8..][0..frame.size], pages[0..frame.size]);
                 },
                 'X', 'O', 'E' => {},
-                'x', 'o', 'e', 'r', 's', 'l', 'h', 'i', 'P' => if (!self.detached) return error.BadGuestFrame,
+                'x', 'o', 'e', 'r', 's', 'l', 'h', 'i', 'P', 'g' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
             }
         },
@@ -1068,6 +1075,7 @@ test "detached stop survives backpressure and is delivered once to the current r
 const Commands = struct {
     stream_mode: stream_wire.Mode = .none,
     host_pid: bool = false,
+    extraction: bool = false,
     resume_root: bool = false,
     discard: std.atomic.Value(bool) = .init(false),
     peer: ?@import("Detached.zig").PidPeer = null,
@@ -1107,6 +1115,7 @@ const Commands = struct {
             self.stream_mode = record.detached.attach.mode;
             self.peer = record.detached.pid_peer;
             self.host_pid = record.detached.host_pid;
+            self.extraction = record.extraction.fd >= 0;
             self.next_id = record.identity;
             // Release transfers sole packet ownership to the VM owner.
             self.secrets = record.secrets;
@@ -1198,9 +1207,10 @@ const Commands = struct {
             }
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
             const n = try request.encode(output);
-            if (self.stream_mode == .none and !secret and !self.host_pid) return output[0..n];
+            if (self.stream_mode == .none and !secret and !self.host_pid and !self.extraction) return output[0..n];
             std.debug.assert(n == 25);
-            output[24..26].* = .{ ' ', @backingInt(self.stream_mode) };
+            // Wick pool v1 G replaces the separator to keep PID joins within 31 bytes.
+            output[24..26].* = .{ if (self.extraction) 'G' else ' ', @backingInt(self.stream_mode) };
             var end: usize = 26;
             if (secret) {
                 output[end] = 'S';

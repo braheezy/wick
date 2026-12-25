@@ -91,6 +91,10 @@ const Live = struct {
         if (count == 0 or linux.errno(count) == .CONNRESET) {
             live.polls[4].fd = -1;
             const saved = live.service.saved;
+            if (saved.extraction) {
+                const end = [_]u8{ '1', ' ', 'g', ' ', live.service.id, ' ', '+', '\n' };
+                try live.service.send(&end);
+            }
             if (pool.host_pid and saved.prepared) {
                 var frame: [32]u8 = undefined;
                 try live.service.send(try std.fmt.bufPrint(&frame, "1 i {c} {d}\n", .{
@@ -103,6 +107,11 @@ const Live = struct {
                     return;
                 };
             }
+            return;
+        }
+        if (count == 25 and message[0] == '@' and live.service.saved.extraction) {
+            var frame: [32]u8 = @splat(0);
+            try live.service.send(try std.fmt.bufPrint(&frame, "1 g {c} {s}\n", .{ live.service.id, message[1..25] }));
             return;
         }
         if (count == 1 and message[0] == '?') {
@@ -164,6 +173,7 @@ const Live = struct {
                 }
             }
         }
+        saved.extraction = options.extraction;
         saved.root_fd = root_fd;
         saved.prepared = false;
         saved.vip_port = 0;
@@ -976,6 +986,25 @@ const Pool = struct {
         return false;
     }
 
+    fn startOptions(self: *Pool, buf: []u8) !protocol.StartOptions {
+        const n = buf.len;
+        var options = protocol.StartOptions{};
+        if (n != 25) {
+            if (n < 27 or n > 31 or (buf[24] != ' ' and buf[24] != 'G')) return error.BadServiceCommand;
+            options = try protocol.StartOptions.decode(buf[26 .. n - 1], self.slots.len, self.host_pid);
+            options.extraction = buf[24] == 'G';
+            if (self.pages == null and (options.secret or buf[25] != '0')) return error.BadServiceCommand;
+            options.mode = switch (buf[25]) {
+                '0' => if (options.secret or options.extraction or options.pid != .private) .none else return error.BadServiceCommand,
+                '1'...'4' => @fromBackingInt(@intCast(buf[25])),
+                @backingInt(stream.Mode.logs) => .logs,
+                else => return error.BadServiceCommand,
+            };
+            buf[24] = '\n';
+        }
+        return options;
+    }
+
     fn receive(self: *Pool, awaiting: ?u8, expected_bank: u8) !bool {
         var buf: [32]u8 = undefined;
         const n = linux.read(self.fd, &buf, buf.len);
@@ -1045,20 +1074,8 @@ const Pool = struct {
             return false;
         }
         if (std.mem.startsWith(u8, line, "1 DET ") or std.mem.startsWith(u8, line, "1 PUB ")) {
-            var mode: stream.Mode = .none;
-            var options = protocol.StartOptions{};
-            if (n != 25) {
-                if (n < 27 or n > 31 or buf[24] != ' ') return error.BadServiceCommand;
-                options = try protocol.StartOptions.decode(buf[26 .. n - 1], self.slots.len, self.host_pid);
-                if (self.pages == null and (options.secret or buf[25] != '0')) return error.BadServiceCommand;
-                mode = switch (buf[25]) {
-                    '0' => if (options.secret or options.pid != .private) .none else return error.BadServiceCommand,
-                    '1'...'4' => @fromBackingInt(@intCast(buf[25])),
-                    @backingInt(stream.Mode.logs) => .logs,
-                    else => return error.BadServiceCommand,
-                };
-                buf[24] = '\n';
-            }
+            const options = try self.startOptions(line);
+            const mode = options.mode;
             const request = try protocol.Request.decode(buf[0..25]);
             if (request.mode != .DET and !(self.network and request.mode == .PUB)) return error.BadServiceCommand;
             const index = try limits.resolve(tag, request.id, self.slots.len);

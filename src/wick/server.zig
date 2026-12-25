@@ -34,6 +34,8 @@ guest_bytes: u64 = 0,
 guest_cpus: u32 = 1,
 index: u16 = 0,
 start_pending: bool = false,
+guest_progress: bool = false,
+extraction: @import("engine/Extraction.zig") = .{},
 root_saved: bool = false,
 drop_root: bool = false,
 refresh: enum { idle, pending, sent } = .idle,
@@ -176,6 +178,7 @@ pub fn deinit(self: *Server) void {
     close(self.attached);
     close(self.waiting);
     close(self.detached.stop_fd);
+    close(self.extraction.fd);
     close(self.detached.control_fd);
     close(self.detached.stats.fd);
     close(self.detached.health_fd);
@@ -240,6 +243,33 @@ pub fn respond(fd: i32, status: []const u8, body: []const u8) !void {
     try send(fd, body);
 }
 
+test "extraction retains only the requesting socket through setup and clears it on exit" {
+    const t = std.testing;
+    const server = try t.allocator.create(Server);
+    defer t.allocator.destroy(server);
+    server.* = .{ .listener = -1, .number = '1', .state = .running };
+    var output: [32]u8 = @splat(0);
+    const sample = "1 g 1 000000000001000000000002";
+    try t.expectError(error.BadGuestFrame, exchange(server, sample, &output));
+    for ([_]bool{ false, true }) |exited| {
+        var pair: [2]i32 = @splat(-1);
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer close(pair[1]);
+        server.extraction = .{ .fd = pair[0], .pending = true };
+        try t.expect(server.retains(pair[0]));
+        const n = try exchange(server, sample, &output);
+        try t.expectEqualStrings("1 A 1\n", output[0..n]);
+        if (exited) server.markExited(1) else _ = try exchange(server, "1 g 1 +", &output);
+        try t.expect(!server.retains(pair[0]));
+        var buf: [512]u8 = @splat(0);
+        const size = c.read(pair[1], &buf, buf.len);
+        try t.expect(size > 0);
+        const bytes = buf[0..@intCast(size)];
+        try t.expect(std.mem.startsWith(u8, bytes, @import("transport/extraction.zig").header));
+        try t.expect(std.mem.indexOf(u8, bytes, "204 No Content") != null);
+    }
+}
+
 test "maximum inventory fits before the HTTP client starts reading" {
     const t = std.testing;
     var pair: [2]i32 = undefined;
@@ -258,6 +288,7 @@ pub const Request = struct {
     registry_auth: []const u8 = "",
     digest_only: bool = false,
     aggregate: bool = false,
+    extract: bool = false,
     upload: bool = false,
     length: ?usize = null,
 
@@ -295,9 +326,11 @@ pub const Request = struct {
         var registry_auth: ?[]const u8 = null;
         var digest_only = false;
         var aggregate = false;
+        var extract = false;
         var chunked = false;
         var has_length = false;
         while (lines.next()) |line| {
+            if (std.ascii.eqlIgnoreCase(line, @import("transport/extraction.zig").request)) extract = true;
             if (std.ascii.eqlIgnoreCase(line, "X-Wick-Pull: aggregate")) aggregate = true;
             if (std.ascii.eqlIgnoreCase(line, "X-Wick-Pull: digest")) digest_only = true;
             const key = "X-Registry-Auth:";
@@ -331,7 +364,7 @@ pub const Request = struct {
         if (length > buffer.len - end - 4) return error.RequestTooLarge;
         if (count - end - 4 < length) return null;
         if (count - end - 4 != length) return error.BadRequest;
-        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "", .digest_only = digest_only, .aggregate = aggregate };
+        return .{ .method = method, .path = path, .body = buffer[end + 4 ..][0..length], .registry_auth = registry_auth orelse "", .digest_only = digest_only, .aggregate = aggregate, .extract = extract };
     }
 };
 
@@ -513,6 +546,7 @@ fn awaitingInspect(self: *Server) bool {
 
 fn retains(self: *const Server, fd: i32) bool {
     if (self.preparation) |job| if (job.fd == fd) return true;
+    if (self.extraction.fd == fd) return true;
     if (self.detached.logs.retains(fd)) return true;
     return self.attached == fd or self.waiting == fd or self.detached.stop_fd == fd or self.detached.control_fd == fd or
         self.detached.health_fd == fd or self.detached.stats.fd == fd or self.detached.wait_fd == fd or
@@ -919,7 +953,7 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
     }
     if (post and std.mem.eql(u8, action, "/wait")) return self.registerWait(fd);
     if ((starting and self.state == .created) or resume_root)
-        return self.startContainer(fd, resume_root);
+        return self.startContainer(fd, resume_root, request.extract);
     if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
         self.state == .exited)
     {
@@ -998,7 +1032,11 @@ fn registerWait(self: *Server, fd: i32) !void {
     slot.* = fd;
 }
 
-fn startContainer(self: *Server, fd: i32, resume_root: bool) !void {
+fn reportExtraction(self: *Server, requested: bool, resume_root: bool) bool {
+    return requested and !resume_root and self.pool != null and self.primary().guest_progress;
+}
+
+fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !void {
     if (self.detached.pid_peer) |peer| {
         const target = self.pool.?.all()[peer.index];
         if (target.state != .running or target.detached.restarting or !std.mem.eql(u8, &target.identity, &peer.id))
@@ -1038,7 +1076,9 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool) !void {
         self.nat.?.release(self.bindings);
         self.bindings = self.requested_bindings;
     };
-    try respond(fd, "204 No Content", "");
+    if (self.reportExtraction(extract, resume_root)) {
+        self.extraction = .{ .fd = fd, .pending = true };
+    } else try respond(fd, "204 No Content", "");
     if (self.detached.project) {
         self.primary().project_users.update(self.project.?, self.detached.read_only, true);
     }
@@ -1221,6 +1261,22 @@ fn command(self: *const Server) protocol.Mode {
     return .BLD;
 }
 
+fn refreshReply(self: *Server, data: []const u8) !void {
+    if (self.refresh != .sent or data.len != 1) return error.BadGuestFrame;
+    switch (data[0]) {
+        '+' => self.refresh_failures = 0,
+        '!' => {
+            self.refresh_failures +|= 1;
+            if (self.refresh_failures <= 2) {
+                self.workspace.?.hint(null);
+            } else std.log.warn("workspace refresh failed", .{});
+        },
+        else => return error.BadGuestFrame,
+    }
+    if (self.workspace) |ws| ws.trace("ack");
+    self.refresh = .idle;
+}
+
 pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
     const self: *Server = @ptrCast(@alignCast(context));
     if (std.mem.eql(u8, line, "1 HELLO")) {
@@ -1249,6 +1305,11 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
+            'g' => {
+                try self.extraction.frame(data);
+                output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
+                return 6;
+            },
             'i' => {
                 if (self.pool == null or self.primary().host_pid == null) return error.BadGuestFrame;
                 try self.detached.pidFrame(data);
@@ -1270,19 +1331,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
                 return 6;
             },
             'r' => {
-                if (self.refresh != .sent or data.len != 1) return error.BadGuestFrame;
-                switch (data[0]) {
-                    '+' => self.refresh_failures = 0,
-                    '!' => {
-                        self.refresh_failures +|= 1;
-                        if (self.refresh_failures <= 2) {
-                            self.workspace.?.hint(null);
-                        } else std.log.warn("workspace refresh failed", .{});
-                    },
-                    else => return error.BadGuestFrame,
-                }
-                if (self.workspace) |ws| ws.trace("ack");
-                self.refresh = .idle;
+                try self.refreshReply(data);
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
@@ -1644,6 +1693,7 @@ fn finishClients(self: *Server) !void {
 
 fn policyChange(self: *Server, data: []const u8) !void {
     try self.detached.policyFrame(self, data);
+    self.extraction.finish();
     if (self.detached.restarting) {
         // Compose 5.8.1 follows ContainerLogs from the next
         // start event. End the previous process's subscription
@@ -1670,6 +1720,7 @@ fn endOutput(self: *Server) void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    self.extraction.finish();
     self.endOutput();
     self.detached.logs.finish();
     self.detached.completeControl(false);

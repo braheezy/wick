@@ -66,6 +66,7 @@ expanded: bool = false,
 pulled: usize = 0,
 cached: usize = 0,
 received: u128 = 0,
+extracted: u128 = 0,
 color: bool,
 start: u64,
 lines: usize = 0,
@@ -175,6 +176,10 @@ pub fn update(self: *Terminal, e: Event, now: u64) void {
         r.ordinal += 1;
         r.layer_ms = now;
     }
+    if (eq(u8, e.action, "extract")) {
+        if (r.total == 0) r.layer_ms = now;
+        if (e.current == e.total) self.extracted += e.current;
+    }
     if (e.transfer) |sample| {
         r.transfer = sample;
         if (r.first_ms == null and sample.total > 0 and !eq(u8, e.detail, "Already exists")) r.first_ms = now;
@@ -250,7 +255,9 @@ fn row(self: *const Terminal, out: *Writer, r: *const Row, width: usize, now: u6
 fn bar(self: *const Terminal, out: *Writer, r: *const Row, span: usize, now: u64) !void {
     const percent: usize = @intCast(@min(100, @as(u128, r.current) * 100 / r.total));
     const filled = percent / 10;
-    try out.print("Layer {d:<3} ", .{@min(r.ordinal, 999)});
+    if (r.group == .Services) {
+        try out.writeAll("Extracting ");
+    } else try out.print("Layer {d:<3} ", .{@min(r.ordinal, 999)});
     try out.writeAll(self.paint("\x1b[96m"));
     for (0..10) |i| try out.writeAll(if (i < filled) "━" else "─");
     try out.print("{s} {d:>3}%", .{ self.paint("\x1b[0m"), percent });
@@ -259,12 +266,13 @@ fn bar(self: *const Terminal, out: *Writer, r: *const Row, span: usize, now: u64
     const suffix: Str = if (unit == 1024) "KiB" else "MiB";
     var buf: [80]u8 = @splat(0);
     const sizes = try std.fmt.bufPrint(&buf, "  {d}/{d} {s}", .{ r.current / unit, r.total / unit, suffix });
-    if (sizes.len + 25 > span) return;
+    const prefix: usize = if (r.group == .Services) 26 else 25;
+    if (sizes.len + prefix > span) return;
     try out.writeAll(sizes);
     const ms = now -| r.layer_ms;
     if (ms < 100 or r.current == 0) return;
     const speed = @as(u128, r.current) * 1000 / ms / 1048576;
-    const used = sizes.len + 25;
+    const used = sizes.len + prefix;
     const rate = try std.fmt.bufPrint(&buf, "  {d} MiB/s", .{speed});
     if (speed > 0 and used + rate.len <= span) try out.writeAll(rate);
 }
@@ -273,6 +281,26 @@ pub fn clear(self: *Terminal, out: *Writer, height: u16) !void {
     if (self.lines == 0) return;
     try out.print("\r\x1b[{d}A\x1b[J", .{@min(self.lines, height -| 1)});
     self.lines = 0;
+}
+
+fn imageSummary(self: *Terminal, out: *Writer, width: usize) !void {
+    var buf: [192]u8 = @splat(0);
+    var summary = Writer.fixed(&buf);
+    if (self.pulled + self.cached > 0) {
+        try summary.print("  {d} pulled · {d} cached", .{ self.pulled, self.cached });
+        if (self.received > 0 or self.extracted == 0)
+            try summary.print(" · {f} transferred", .{sizeOf(self.received)});
+    }
+    if (self.extracted > 0) {
+        try summary.writeAll(if (summary.buffered().len == 0) "  " else " · ");
+        try summary.print("{f} extracted", .{sizeOf(self.extracted)});
+    }
+    if (summary.buffered().len <= width) {
+        try out.print("{s}\n", .{summary.buffered()});
+    } else if (self.extracted > 0) {
+        try out.print("  {f} extracted\n", .{sizeOf(self.extracted)});
+    } else try out.print("  {d} pulled  {d} cached\n", .{ self.pulled, self.cached });
+    self.lines += 1;
 }
 
 pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool) !void {
@@ -286,12 +314,8 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
     try self.heading(out, width, now, final);
     const height = size[0] - 1;
     if (final and !self.failed) {
-        if (self.pulled + self.cached > 0 and self.lines < height) {
-            var buf: [128]u8 = @splat(0);
-            const summary = try std.fmt.bufPrint(&buf, "  {d} pulled · {d} cached · {f} transferred", .{ self.pulled, self.cached, sizeOf(self.received) });
-            if (summary.len <= width) try out.print("{s}\n", .{summary}) else try out.print("  {d} pulled  {d} cached\n", .{ self.pulled, self.cached });
-            self.lines += 1;
-        }
+        if ((self.pulled + self.cached > 0 or self.extracted > 0) and self.lines < height)
+            try self.imageSummary(out, width);
         for (self.changes[0..@min(self.recreated, self.changes.len)]) |*r| {
             if (self.lines < height) try self.render(out, r, width, now);
         }
@@ -371,6 +395,25 @@ test "expanded details leave space for active services on a short display" {
     try std.testing.expect(view.lines <= 10);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "web") != null);
     try std.testing.expectEqual(1, std.mem.count(u8, out.buffered(), "Layer 1/2"));
+}
+
+test "guest extraction reuses the service row and clears its bar at start" {
+    var view = Terminal{ .project = "demo", .color = false, .start = 0 };
+    var buf: [2048]u8 = @splat(0);
+    var out = Writer.fixed(&buf);
+    view.update(.{ .name = "db", .action = "start" }, 0);
+    view.update(.{ .name = "db", .action = "extract", .phase = .progress, .detail = "Extracting", .current = 1 << 32, .total = 1 << 33 }, 100);
+    try view.frame(&out, .{ 12, 96 }, 1100, false);
+    try std.testing.expectEqual(1, view.count);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "Extracting") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "50%  4096/8192 MiB") != null);
+    try std.testing.expectEqual(0, view.extracted);
+    view.update(.{ .name = "db", .action = "extract", .phase = .progress, .current = 1 << 33, .total = 1 << 33 }, 1900);
+    view.update(.{ .name = "db", .action = "start", .phase = .completed }, 2000);
+    try std.testing.expectEqual(0, view.rows[0].total);
+    try std.testing.expectEqual(0, view.received);
+    try view.frame(&out, .{ 12, 96 }, 2100, true);
+    try std.testing.expect(std.mem.endsWith(u8, out.buffered(), "8 GiB extracted\n"));
 }
 
 test "terminal redraws, clips narrow rows and collapses successful work" {

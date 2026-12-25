@@ -374,6 +374,24 @@ the last 16 KiB of UIO. The supervisor copies the packet to the service launch m
 clears the payload and releases the slot before another secret start. The
 mapping lives through exec sessions and is unmapped at service teardown.
 
+Guests supporting [extraction progress](PROGRESS.md) append ` G` after
+` S` in HELLO. On a fresh pool start with `X-Wick-Extract: 1`, the engine
+replaces the separator before the stream mode with `G`, preserving the
+31-byte limit for secrets and PID joins. Retained roots use the existing
+resume command. The extractor sends up to 33 nonblocking setup packets,
+each containing `@` and two 12-digit hexadecimal counts, current then
+total. The supervisor forwards these as slot-addressed `g` frames and
+sends `g` with `+` when the setup socket closes. Each frame receives the
+usual ACK, even if the HTTP reader disconnects.
+
+The [decoder](../src/wick/transport/extraction.zig) checks length, count,
+monotonicity and a stable nonzero total on both sides of the control socket.
+Only opted-in clients receive HTTP 102 responses carrying the two counts
+in `X-Wick-Extract`. The slot holds one start socket until setup ends,
+the process exits or the engine shuts down. HTTP 204 still acknowledges
+scheduling. Wait, logs and health checks report workload outcomes. Ordinary
+Docker starts keep their immediate response.
+
 For [guest host PID access](COMPOSE.md#guest-host-pid-namespace) the
 pool greeting includes the explicit slot count followed by ` H` before LF.
 Guest PID 1 reaps orphans with wait4 while its child supervises the pool

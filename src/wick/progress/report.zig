@@ -110,6 +110,8 @@ fn line(e: Event, out: *std.Io.Writer) !void {
         try std.json.Stringify.value(e, .{}, out);
         return out.writeByte('\n');
     }
+    if (mode == .layers and std.mem.eql(u8, e.action, "extract"))
+        return out.print("{s}-{d} Extracting {d}/{d} B\n", .{ e.name, e.replica, e.current, e.total });
     if (mode == .layers and e.layer.len != 0) {
         try out.print("{s} {s} {s}", .{ e.name, e.layer, e.detail });
         if (e.total > 0) try out.print(" {d}/{d} B", .{ e.current, e.total });

@@ -341,6 +341,18 @@ pub const Engine = struct {
         };
     }
 
+    fn startContainer(self: *Engine, id: Str, service: Str, number: u16) !void {
+        if (report.rich()) self.response.extraction = .{
+            .action = "extract",
+            .name = service,
+            .replica = number,
+            .phase = .progress,
+            .detail = "Extracting",
+        };
+        defer self.response.extraction = null;
+        try self.mutate(.start, id, 0);
+    }
+
     pub fn mutate(self: *Engine, action: plan.Action, id: Str, grace_s: u8) !void {
         const previous = self.response.receive_timeout_s;
         defer self.response.receive_timeout_s = previous;
@@ -402,7 +414,7 @@ const Launch = struct {
         };
         create.done();
         const starting = report.beginTask(.{ .action = "start", .name = owner.service, .replica = owner.number, .reason = if (self.replacement) |why| @tagName(why) else "" });
-        engine.mutate(.start, &self.id.?, 0) catch |err| {
+        engine.startContainer(&self.id.?, owner.service, owner.number) catch |err| {
             starting.fail(err);
             self.failure = err;
             return;
@@ -446,7 +458,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
             switch (step.action) {
                 .pull => try engine.pull(step.request.?.image),
                 .keep, .start => {
-                    if (step.action == .start) try engine.mutate(.start, step.id.?, 0);
+                    if (step.action == .start) try engine.startContainer(step.id.?, step.service, step.number);
                     std.debug.assert(count < started.len);
                     started[count] = .{
                         .id = step.id.?[0..64].*,

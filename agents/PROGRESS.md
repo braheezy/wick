@@ -34,7 +34,7 @@ interactive navigation or complex text layout becomes necessary.
    Bound redraw frequency, row count and width. Leave a durable summary.
 3. Parse Docker Engine v1.52 ImageCreate JSON messages incrementally, including
    split reads, cached layers, byte counts and late errors. Cover authenticated
-   pulls too. Add guest extraction counters when the transport carries them.
+   pulls too. Report guest extraction separately during container start.
 4. Expose Compose dependency waits, endpoint hints, aligned logs and graceful
    shutdown. Check WordPress with MariaDB across successive foreground runs.
 5. Reuse the reporter for engine startup and BuildKit. Keep build diagnostics
@@ -89,8 +89,14 @@ details first. Use `--progress=layers` to see the active layer's position,
 short digest, status and available byte counts. Redirecting that mode emits
 plain layer records. Older engines fall back to per-layer bars.
 
-Container preparation currently has an elapsed timer.
-The guest does not send extraction byte counts. BuildKit reports observed
+Container creation shows elapsed time during host preparation. During
+start, the service row shows **Extracting** with uncompressed tar bytes
+processed, total bytes and average rate. The guest counts the apply pass
+once, including tar headers and padding. It excludes the whiteout scan
+and Wick record headers. Only a verified final sample contributes to the
+extracted total. This is archive input, so the number can differ from
+both registry traffic and disk usage. Reusable guest bases skip the bar.
+BuildKit reports observed
 vertices and cache hits. A build may discover more vertices as it runs.
 
 ```sh
@@ -112,6 +118,13 @@ extension with `X-Wick-Pull: aggregate`. Only opted-in responses include
 cached layers observed so far in `cached`. A fully cached image transfers
 zero bytes. The CLI adds `estimate.remaining`, `bytes_per_second` and
 `eta_seconds`. Unavailable estimates are null.
+
+For `action=extract`, `phase=progress`, the `name` and `replica` identify
+the service instance. `current` and `total` count uncompressed bytes. These
+events appear between start dispatch and its response. An image shared
+by multiple containers reports extraction only for the launcher doing
+the work. Updates are best effort. Older engines and guests fall back
+to elapsed time. Use service health checks to determine readiness.
 
 Foreground `stdout` and `stderr`
 events carry base64 in `detail`. Decode each chunk before joining the

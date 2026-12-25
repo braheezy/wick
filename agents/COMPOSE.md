@@ -15,7 +15,10 @@ to service logs. Use `wick compose up --progress=plain` for action lines,
 `--progress=json` for newline-delimited events or `--progress=quiet` to
 hide progress. Redirected stdout defaults to plain output. The bar tracks
 the missing bytes for each image. Use `wick compose pull --progress=layers`
-to see the active layer below it. A cached image skips the bar.
+to see the active layer below it. A cached image skips the download bar.
+On first start, the service row shows **Extracting** while the guest
+applies the image. A cached download can still need extraction. Reusing
+an extracted base or restarting a retained container skips this work.
 
 Native foreground startup uses the host clock for the ContainerLogs
 `since` filter. The Wick extension `wick_retries=1` keeps the same follower
