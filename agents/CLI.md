@@ -105,18 +105,31 @@ python3 src/wick/compat/compose/generate.py
 python3 src/wick/compat/compose/generate.py --check
 ```
 
-The generator emits visible command names and flag tables for up, down,
-exec and run. Each table combines local declarations with persistent
-parent flags. The scanner in `src/wick/compose/flags.zig` borrows argv and
-returns a typed flag ID plus the raw value. Handlers in `cli.zig` and
-`commands.zig` validate values, apply Wick policy and populate existing
-option structs. Keep those checks when adding a flag. Review shared
-handlers when an upstream command gains a flag already used elsewhere.
+Print the flag matrix for all Compose command paths, including hidden
+entries, with the following command.
 
-Visible commands without a route and unhandled flags in these tables
-return `NotYetSupported` before project discovery. Unknown names and
-missing values return `Usage`. Explicit false is unsupported until handlers
-can apply it correctly. Compose globals before the command, standalone
-watch options and other subcommand parsers remain handwritten. Plan shares
-the up table and start, stop and restart reuse the down table with
-additional restrictions.
+```sh
+python3 src/wick/compat/compose/generate.py --matrix
+```
+
+The summary counts flag placements for globals and routed commands.
+For example, persistent dry-run counts separately before the command and
+after each routed command. Unrouted commands list local declarations only.
+A handled flag accepts at least one form in the invocation parser. The
+matrix does not measure end-to-end behavior or every value and combination.
+For example, config accepts JSON format and exec requires a guest command.
+
+The generator combines local declarations and inherited persistent flags.
+Its HANDLED mapping controls which options reach the handwritten handlers.
+When adding a flag, update that mapping and the handler, then regenerate.
+The invocation test in `src/wick/compose/cli.zig` exercises each generated
+long name and shorthand with a sample value. Add behavior-specific tests
+for new semantics. The scanner borrows argv and returns a typed flag ID
+and a raw value. Handlers validate values and populate option structs.
+
+Visible commands without a route and unhandled flags return
+`NotYetSupported` before project discovery. Unknown names and missing
+values return `Usage`. Explicit false is supported for watch --prune.
+The Wick plan command shares the up table. Standalone watch preserves
+selected startup overrides from up. Those extensions are excluded from
+the upstream matrix.

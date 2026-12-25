@@ -25,43 +25,29 @@ pub const Options = struct {
     arguments: Map = .empty,
     names: Map = .empty,
 
-    pub fn parse(self: *Options, arena: Allocator, flags: []const Str) !void {
-        var i: usize = 0;
-        while (i < flags.len) : (i += 1) {
-            const flag = flags[i];
-            if (eq(u8, flag, "--print")) {
-                self.print = true;
-            } else if (eq(u8, flag, "--dry-run")) {
-                self.dry = true;
-            } else if (eq(u8, flag, "--with-dependencies")) {
-                self.dependencies = true;
-            } else if (eq(u8, flag, "--pull")) {
-                self.pull = true;
-            } else if (eq(u8, flag, "--no-cache")) {
-                self.no_cache = true;
-            } else if (option(flag, "--builder")) {
-                self.builder = try argument(flags, &i);
-            } else if (option(flag, "--build-arg")) {
-                const arg = try argument(flags, &i);
-                const key = std.mem.sliceTo(arg, '=');
-                if (key.len == 0) return error.Usage;
-                try self.arguments.put(arena, key, if (key.len == arg.len) .null else .{ .string = arg[key.len + 1 ..] });
-            } else if (std.mem.startsWith(u8, flag, "-")) {
-                return error.Usage;
-            } else try self.names.put(arena, flag, .null);
+    pub fn parse(self: *Options, arena: Allocator, flags: []const [:0]const u8) !void {
+        var scanner = @import("flags.zig").init(.build, flags);
+        while (try scanner.next()) |token| {
+            const arg = token.value;
+            const flag = token.id orelse {
+                try self.names.put(arena, arg, .null);
+                continue;
+            };
+            switch (flag) {
+                .print => self.print = true,
+                .@"dry-run" => self.dry = true,
+                .@"with-dependencies" => self.dependencies = true,
+                .pull => self.pull = true,
+                .@"no-cache" => self.no_cache = true,
+                .builder => self.builder = arg,
+                .@"build-arg" => {
+                    const key = std.mem.sliceTo(arg, '=');
+                    if (key.len == 0) return error.Usage;
+                    try self.arguments.put(arena, key, if (key.len == arg.len) .null else .{ .string = arg[key.len + 1 ..] });
+                },
+                else => return error.NotYetSupported,
+            }
         }
-    }
-
-    fn option(flag: Str, comptime key: Str) bool {
-        return eq(u8, flag, key) or std.mem.startsWith(u8, flag, key ++ "=");
-    }
-
-    fn argument(flags: []const Str, i: *usize) !Str {
-        const flag = flags[i.*];
-        if (std.mem.findScalar(u8, flag, '=')) |pos| return flag[pos + 1 ..];
-        i.* += 1;
-        if (i.* == flags.len) return error.Usage;
-        return flags[i.*];
     }
 };
 

@@ -3,12 +3,12 @@
 const std = @import("std");
 const schema = @import("../compat/compose/flags.zig");
 const Args = []const [:0]const u8;
-const Token = struct { id: ?schema.Flag = null, value: []const u8 };
+const Token = struct { id: ?schema.Flag = null, value: [:0]const u8 };
 const Scanner = @This();
 
 table: schema.Table,
 rest: Args,
-short: []const u8 = "",
+short: [:0]const u8 = "",
 positional: bool = false,
 
 pub fn unknown(name: []const u8) error{ Usage, NotYetSupported } {
@@ -63,7 +63,7 @@ fn shorthand(self: *Scanner) !Token {
     for (self.table.flags) |spec| {
         if (spec.short == 0 or spec.short != key) continue;
         if (spec.boolean and !std.mem.startsWith(u8, self.short, "=")) {
-            return .{ .id = spec.id, .value = "true" };
+            return self.option(spec, "");
         }
         const suffix = self.short;
         self.short = "";
@@ -72,16 +72,17 @@ fn shorthand(self: *Scanner) !Token {
     return error.Usage;
 }
 
-fn option(self: *Scanner, spec: schema.Spec, suffix: []const u8) !Token {
+fn option(self: *Scanner, spec: schema.Spec, suffix: [:0]const u8) !Token {
     const value = if (suffix.len != 0)
-        std.mem.cutPrefix(u8, suffix, "=") orelse suffix
+        if (suffix[0] == '=') suffix[1..] else suffix
     else if (spec.boolean)
         "true"
     else if (self.rest.len != 0)
         self.take()
     else
         return error.Usage;
-    if (spec.boolean and !std.mem.eql(u8, value, "true")) {
+    if (!spec.handled) return error.NotYetSupported;
+    if (spec.boolean and spec.id != .prune and !std.mem.eql(u8, value, "true")) {
         if (std.mem.eql(u8, value, "false")) return error.NotYetSupported;
         return error.Usage;
     }

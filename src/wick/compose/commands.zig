@@ -31,16 +31,34 @@ pub const Options = struct {
     pub fn parse(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection) !void {
         if (op == .exec or op == .run) return self.process(arena, op, args, selection);
         selection.mode = .lifecycle;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (!std.mem.startsWith(u8, arg, "-")) {
-                try selection.targets.put(arena, arg, .null);
-            } else if (op == .ps) {
-                try self.psFlag(args, &i);
-            } else if (eq(arg, "--index") or std.mem.startsWith(u8, arg, "--index=")) {
-                try self.setIndex(if (eq(arg, "--index")) try next(args, &i) else arg[8..]);
-            } else try self.logFlag(args, &i);
+        var scanner = @import("flags.zig").init(if (op == .ps) .ps else .logs, args);
+        while (try scanner.next()) |token| {
+            const value = token.value;
+            const flag = token.id orelse {
+                try selection.targets.put(arena, value, .null);
+                continue;
+            };
+            switch (flag) {
+                .all => self.all = true,
+                .quiet => self.format = .quiet,
+                .services => self.format = .services,
+                .format => self.format = if (eq(value, "json")) .json else return error.Usage,
+                .status => {
+                    if (!eq(value, "running") and !eq(value, "created") and
+                        !eq(value, "restarting") and !eq(value, "exited")) return error.Usage;
+                    self.status = value;
+                },
+                .index => try self.setIndex(value),
+                .follow => self.follow = true,
+                .@"no-log-prefix" => self.prefix = false,
+                .@"no-color" => {},
+                .timestamps => self.timestamps = true,
+                .tail => {
+                    if (!eq(value, "all")) _ = try decimal(u32, value);
+                    self.tail = value;
+                },
+                else => return error.NotYetSupported,
+            }
         }
     }
 
@@ -87,48 +105,6 @@ pub const Options = struct {
             }
         }
         return error.Usage;
-    }
-
-    fn psFlag(self: *Options, args: []const [:0]const u8, i: *usize) !void {
-        const arg = args[i.*];
-        if (eq(arg, "-a") or eq(arg, "--all")) {
-            self.all = true;
-        } else if (eq(arg, "-q") or eq(arg, "--quiet")) {
-            self.format = .quiet;
-        } else if (eq(arg, "--services")) {
-            self.format = .services;
-        } else if (eq(arg, "-aq") or eq(arg, "-qa")) {
-            self.format = .quiet;
-            self.all = true;
-        } else if (eq(arg, "--format=json") or (eq(arg, "--format") and eq(try next(args, i), "json"))) {
-            self.format = .json;
-        } else if (eq(arg, "--status") or std.mem.startsWith(u8, arg, "--status=")) {
-            const value = if (eq(arg, "--status")) try next(args, i) else arg[9..];
-            if (!eq(value, "running") and !eq(value, "created") and !eq(value, "restarting") and !eq(value, "exited")) return error.Usage;
-            self.status = value;
-        } else return error.Usage;
-    }
-
-    fn logFlag(self: *Options, args: []const [:0]const u8, i: *usize) !void {
-        const arg = args[i.*];
-        if (eq(arg, "-f") or eq(arg, "--follow")) {
-            self.follow = true;
-        } else if (eq(arg, "--no-log-prefix")) {
-            self.prefix = false;
-        } else if (eq(arg, "--no-color")) {
-            return;
-        } else if (eq(arg, "-t") or eq(arg, "--timestamps")) {
-            self.timestamps = true;
-        } else if (eq(arg, "--tail") or std.mem.startsWith(u8, arg, "--tail=")) {
-            self.tail = if (eq(arg, "--tail")) try next(args, i) else arg[7..];
-            if (!eq(self.tail, "all")) _ = try decimal(u32, self.tail);
-        } else return error.Usage;
-    }
-
-    fn next(args: []const [:0]const u8, i: *usize) !Str {
-        i.* += 1;
-        if (i.* == args.len) return error.Usage;
-        return args[i.*];
     }
 
     fn decimal(comptime T: type, raw: Str) !T {

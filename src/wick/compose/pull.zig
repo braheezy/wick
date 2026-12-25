@@ -1,7 +1,6 @@
 // Docker Compose v5.8.1 cmd/compose/pull.go and pkg/compose/pull.go.
 // Selection happens before I/O. Build-only services have no registry name.
 const std = @import("std");
-const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const wire = @import("wire.zig");
 const Ref = @import("../images/reference.zig").Ref;
@@ -19,29 +18,20 @@ pub const Options = struct {
     pub fn parse(self: *Options, arena: Allocator, args: []const [:0]const u8, selection: *Selection) !void {
         selection.mode = .pull;
         selection.dependencies = false;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (eq(u8, arg, "--include-deps")) {
-                selection.dependencies = true;
-            } else if (eq(u8, arg, "--ignore-buildable")) {
-                self.skip_build = true;
-            } else if (eq(u8, arg, "--ignore-pull-failures")) {
-                self.ignore_errors = true;
-            } else if (eq(u8, arg, "--dry-run")) {
-                self.dry = true;
-            } else if (eq(u8, arg, "--quiet") or eq(u8, arg, "-q")) {
-                self.quiet = true;
-            } else if (eq(u8, arg, "--policy") or std.mem.startsWith(u8, arg, "--policy=")) {
-                const value = std.mem.cutPrefix(u8, arg, "--policy=") orelse blk: {
-                    i += 1;
-                    if (i == args.len) return error.Usage;
-                    break :blk args[i];
-                };
-                self.policy = std.meta.stringToEnum(Policy, value) orelse return error.Usage;
-            } else {
-                if (std.mem.startsWith(u8, arg, "-")) return error.Usage;
-                try selection.targets.put(arena, arg, .null);
+        var scanner = @import("flags.zig").init(.pull, args);
+        while (try scanner.next()) |token| {
+            const flag = token.id orelse {
+                try selection.targets.put(arena, token.value, .null);
+                continue;
+            };
+            switch (flag) {
+                .@"include-deps" => selection.dependencies = true,
+                .@"ignore-buildable" => self.skip_build = true,
+                .@"ignore-pull-failures" => self.ignore_errors = true,
+                .@"dry-run" => self.dry = true,
+                .quiet => self.quiet = true,
+                .policy => self.policy = std.meta.stringToEnum(Policy, token.value) orelse return error.Usage,
+                else => return error.NotYetSupported,
             }
         }
     }
