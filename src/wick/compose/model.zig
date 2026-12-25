@@ -393,7 +393,7 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: [[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]", error.TooDeep },
         .{ "services: {a: {image: x, build: {privileged: true}}}", error.UnsupportedBuildField },
         .{ "services: {a: {imgae: x}}", error.UnknownServiceField },
-        .{ "services: {a: {image: x, volumes: ['./a:/app', './b:/app:ro']}}", error.ConflictingMounts },
+        .{ "services: {a: {image: x, volumes: ['./a:/app', './b:/app/:ro']}}", error.ConflictingMounts },
         .{ "services: {a: {image: x, volumes: [{type: bind, target: /app}]}}", error.MissingMountField },
         .{ "services: {a: {image: x, volumes: [{type: bind, source: ./a, target: /app, read_only: maybe}]}}", error.InvalidMountFlag },
         .{ "services: {a: {image: x, volumes: [{type: bind, source: ./a, target: /app, volume: {}}]}}", error.UnsupportedMount },

@@ -90,6 +90,7 @@ pub fn isCompatibilityError(err: anyerror) bool {
 fn failure(out: *std.Io.Writer, err: anyerror) !void {
     const reason: ?Str = switch (err) {
         error.NetworkInUse => " cannot use a second private network. Wick currently supports one active Compose bridge.",
+        error.InvalidVolumeTarget => " cannot mount at this container path. Use an absolute path outside /proc with no empty, '.' or '..' components below the root.",
         error.NoExport => " cannot access the Mac bind mount. Share its directory with --project-ro or --project-rw when starting the engine.",
         error.AutomaticSharingUnavailable => " needs a shared Mac directory. Start the updated local Wick engine to enable automatic sharing.",
         error.OutsideSharedDirectories => " cannot share this Mac path. Use a path under your home directory, /Volumes or /tmp, or start the engine with an explicit project directory.",

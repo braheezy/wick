@@ -83,6 +83,14 @@ const Mount = struct {
     }
 
     fn parse(arena: Allocator, value: Value) !Mount {
+        var mount = try parseRaw(arena, value);
+        // Use the same directory target for merges, duplicate checks and launch.
+        // Preserve interior components for the guest path safety checks.
+        mount.target = std.mem.trimEnd(u8, mount.target, "/");
+        return mount;
+    }
+
+    fn parseRaw(arena: Allocator, value: Value) !Mount {
         if (value == .string) return short(value.string);
         if (value != .object) return error.ExpectedMount;
         const input = value.object;
@@ -214,4 +222,11 @@ pub fn ports(arena: Allocator, value: Value) !void {
         try map.put(arena, "protocol", .{ .string = "tcp" });
         item.* = .{ .object = map };
     }
+}
+
+test "Compose directory targets ignore trailing slashes" {
+    const arena = std.testing.allocator;
+    try std.testing.expectEqualStrings("/var/www/html", try mountTarget(arena, .{ .string = "./app:/var/www/html/" }));
+    try std.testing.expectEqualStrings("/data", try mountTarget(arena, .{ .string = "db:/data//:ro" }));
+    try std.testing.expectEqualStrings("/cache", try mountTarget(arena, .{ .string = "/cache/" }));
 }
