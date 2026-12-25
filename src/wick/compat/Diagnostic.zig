@@ -135,9 +135,11 @@ pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: b
     }
     try self.location.render(out);
     const topic = self.helpPath();
-    try out.print("\n       See {s}wick help{s}", .{ bold, if (self.compose) @as(Str, " compose") else "" });
+    try out.print("\n       See {s}wick{s}", .{
+        bold, if (self.compose) @as(Str, " compose") else "",
+    });
     if (topic.len != 0) try out.print(" {s}", .{topic});
-    try out.print("{s}\n", .{reset});
+    try out.print(" --help{s}\n", .{reset});
 }
 
 pub fn show(self: Diagnostic, err: anyerror, mode: help.Color, env: std.process.Environ) bool {

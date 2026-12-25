@@ -45,9 +45,27 @@ with tempfile.TemporaryDirectory() as home:
     assert json.loads(run("compose", "version", "-f", "json")) == {"version": version}
     assert not (Path(home) / ".wick").exists()
     for path in ("compose", "compose watch", "compose version", "compose pull", "compose up", "buildx bake", "buildx imagetools create", "buildx imagetools inspect", "run", "engine config", "engine autostart", "network", "network inspect"):
-        page = run("help", *path.split())
-        assert page == run(*path.split(), "--help")
+        page = run(*path.split(), "--help")
         assert "wick " + path in page and "\033" not in page
+    for args, topic in (
+        (("compose", "-f", "missing.yml", "-p", "up", "down", "-v", "--help"), ("compose", "down")),
+        (("compose", "--parallel=invalid", "up", "--bad", "service", "--help"), ("compose", "up")),
+        (("engine", "config", "--cpus", "invalid", "--help"), ("engine", "config")),
+        (("engine", "provision", "/invalid", "--help"), ("engine", "provision")),
+        (("buildx", "imagetools", "create", "-t", "demo", "--help"), ("buildx", "imagetools", "create")),
+        (("image", "inspect", "secret-image", "--help"), ("image", "inspect")),
+        (("context", "inspect", "secret-context", "--help"), ("context", "inspect")),
+        (("run", "--rm", "alpine", "echo", "--help"), ("run",)),
+        (("ps", "--bad", "--help", "--another"), ("ps",)),
+        (("--color=invalid", "compose", "down", "--help"), ("compose", "down")),
+    ):
+        assert run(*args) == run(*topic, "--help"), args
+    assert not (Path(home) / ".wick").exists()
+    removed = subprocess.run([wick, "help", "compose", "down"], cwd=home, env=env,
+                             capture_output=True, timeout=5)
+    assert removed.returncode != 0
+    assert not removed.stdout
+    assert not (Path(home) / ".wick").exists()
     agent = Path(home) / "Library/LaunchAgents/com.github.braheezy.wick.plist"
     run("engine", "autostart", "on")
     assert b"<string>engine</string><string>start</string>" in agent.read_bytes()
@@ -77,7 +95,7 @@ with tempfile.TemporaryDirectory() as home:
             os.close(master)
         assert b"Global options:" in page
         assert (b"\033[38;5;141m" in page) == colored
-    assert "Usage" in run("help", "network", "inspect")
+    assert "Usage" in run("network", "inspect", "--help")
     Path(home, "watch.yml").write_text("""
 name: offline
 services:

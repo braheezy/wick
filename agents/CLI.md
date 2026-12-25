@@ -129,7 +129,7 @@ spellings and missing values have distinct messages. For example,
 
 ```text
 error  wick compose down does not yet support -v (--volumes).
-       See wick help compose down
+       See wick compose down --help
 ```
 
 Use shared message templates by error kind. Keep command and flag names
@@ -148,7 +148,7 @@ a short mount with an unsupported mode such as `data:/cache:bad` produces
 ```text
 error  wick compose up does not yet support mount mode.
        At services.web.volumes[0]
-       See wick help compose up
+       See wick compose up --help
 ```
 
 An index reported during a merge refers to the source list being processed.
@@ -183,7 +183,10 @@ Docker ps and images and Compose version use typed options. The Docker
 adapter supplies canonical argv to existing handlers. Most Compose handlers
 consume tokens directly. Unknown names and missing values return `Usage`.
 Unregistered commands and flags return `NotYetSupported` before engine
-startup or project discovery. The frontend still handles help separately.
+startup or project discovery. The frontend handles help before validation or
+dispatch. Append `--help` to a command, including its existing options and
+arguments, to show the selected command’s help. An explicit `--` ends help
+flag recognition.
 Compose plan shares the up table. Standalone watch preserves startup
 overrides, and Wick run retains its secret option.
 

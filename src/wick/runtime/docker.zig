@@ -28,27 +28,11 @@ pub fn fastRun(args: []const [:0]const u8) bool {
     return true;
 }
 
-pub fn offline(name: Str) bool {
-    return std.meta.stringToEnum(enum { context, login, logout }, name) != null;
-}
-
 test "native foreground run preserves option-like command arguments" {
     try std.testing.expect(fastRun(&.{ "--rm", "alpine", "echo", "-d" }));
     try std.testing.expect(!fastRun(&.{ "--rm", "-d", "alpine" }));
     try std.testing.expect(!fastRun(&.{"alpine"}));
     try std.testing.expect(!supports("context"));
-}
-
-pub fn helpRequest(args: []const [:0]const u8) bool {
-    if (!supports(args[0])) return false;
-    if (args.len == 2) return @import("../cli/help.zig").flag(args[1]);
-    if (args.len != 3 or !@import("../cli/help.zig").flag(args[2])) return false;
-    return std.meta.stringToEnum(enum { container, image, network, system, volume }, args[0]) != null;
-}
-
-test "container arguments are not client help" {
-    try std.testing.expect(!helpRequest(&.{ "run", "alpine", "--help" }));
-    try std.testing.expect(helpRequest(&.{ "image", "inspect", "--help" }));
 }
 
 const registry = @import("registry.zig");
@@ -64,11 +48,6 @@ fn convert(a: A, args: []const [:0]const u8) ![]const Str {
 }
 pub fn config(a: A, env: std.process.Environ, args: []const [:0]const u8) !void {
     return registry.run(a, env, "", try convert(a, args));
-}
-pub fn help(a: A, args: []const [:0]const u8) !void {
-    const path = if (eq(u8, args[0], "help")) args[1..] else args[0 .. args.len - 1];
-    if (path.len == 0 or (!supports(path[0]) and !offline(path[0]))) return error.UnknownCommand;
-    try client.writeAll(1, try fmt(a, "Usage:\n  wick {s} [OPTIONS] [ARG...]\n", .{try std.mem.join(a, " ", try convert(a, path))}));
 }
 pub fn pull(path: Str, image: Str, env: std.process.Environ) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);

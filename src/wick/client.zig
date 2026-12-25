@@ -57,7 +57,6 @@ fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const [:0]cons
         diagnostic.path = "buildx";
         return @import("builder/buildx.zig").cli(a, env, args[1..]);
     }
-    if (std.mem.eql(u8, command, "help") or docker.helpRequest(args)) return docker.help(a, args);
     if (std.mem.eql(u8, command, "engine")) {
         if (args.len >= 2 and std.mem.eql(u8, args[1], "provision")) {
             var threaded = std.Io.Threaded.init(a, .{ .environ = env });

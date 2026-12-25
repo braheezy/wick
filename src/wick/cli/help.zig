@@ -171,7 +171,9 @@ const Page = struct {
                 try self.out.print(" {s}{s}{s}", .{ self.purple, name, self.reset });
                 width += name.len + 1;
             }
-            try self.out.writeAll("\n\nTry wick run --rm alpine uname -m or wick help COMMAND.\n");
+            try self.out.writeAll(
+                "\n\nTry wick run --rm alpine uname -m or wick COMMAND --help.\n",
+            );
         } else if (eq(u8, item.name, "bake")) {
             try self.out.writeAll("\n  wick buildx bake -f docker-bake.hcl --print web\n");
         } else if (eq(u8, item.name, "run")) {
@@ -188,10 +190,13 @@ pub fn parseColor(args: *Args) !Color {
     const raw = if (eq(u8, key, "--color")) blk: {
         if (args.len < 2) return error.MissingColor;
         args.* = args.*[1..];
+        if (flag(args.*[0])) return .auto;
         break :blk args.*[0];
     } else std.mem.cutPrefix(u8, key, "--color=") orelse return .auto;
     args.* = args.*[1..];
-    return std.meta.stringToEnum(Color, raw) orelse error.InvalidColor;
+    if (std.meta.stringToEnum(Color, raw)) |mode| return mode;
+    if (requested(args.*)) return .auto;
+    return error.InvalidColor;
 }
 
 pub fn useColor(mode: Color, env: std.process.Environ, fd: c_int) bool {
@@ -199,25 +204,96 @@ pub fn useColor(mode: Color, env: std.process.Environ, fd: c_int) bool {
         env.getPosix("NO_COLOR") == null and !eq(u8, env.getPosix("TERM") orelse "", "dumb");
 }
 
-pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {
-    const explicit = args.len != 0 and eq(u8, args[0], "help");
-    const path = if (explicit) args[1..] else if (args.len == 0 or (args.len == 1 and children(args[0]) != null)) args else blk: {
-        if (args.len > 4 or !flag(args[args.len - 1])) return null;
-        if (args.len == 4 and !(eq(u8, args[0], "buildx") and eq(u8, args[1], "imagetools"))) return null;
-        if (args.len == 3 and children(args[0]) == null) return null;
-        break :blk args[0 .. args.len - 1];
-    };
-    if (path.len > 0) {
-        if (lookup(&root, path[0]) == null) return null;
-        if (path.len > 1) {
-            const group = children(path[0]) orelse return null;
-            if (lookup(group, path[1]) == null) return null;
+// Help is resolved before command validation or any command side effects.
+fn requested(args: Args) bool {
+    for (args, 0..) |arg, index| {
+        if (eq(u8, arg, "--")) return false;
+        if (eq(u8, arg, "--help")) return true;
+        // Docker also uses -h for hostname, so retain the bare help form.
+        if (eq(u8, arg, "-h") and index == args.len - 1 and index <= 3) {
+            var path: [3][:0]const u8 = undefined;
+            if (catalogPath(args[0..index], &path)) |topic| {
+                if (topic.len == index) return true;
+            } else if (index == 1 or index == 2) return true;
         }
     }
+    return false;
+}
+
+fn composeCommandArgs(args: Args) Args {
+    const Scanner = @import("../compat/parser.zig").Compose;
+    var scanner = Scanner.init(.global, args);
+    scanner.check_support = false;
+    // The scanner consumes known option values, even when they resemble commands.
+    // Invalid project options must not prevent help for the selected command.
+    while (scanner.rest.len != 0 or scanner.short.len != 0) {
+        if (scanner.rest.len != 0 and flag(scanner.rest[0])) return scanner.rest[0..0];
+        const token = scanner.next() catch continue;
+        if (token) |value| {
+            if (value.id == null) return args[args.len - scanner.rest.len - 1 ..];
+        }
+    }
+    return args[args.len..];
+}
+
+fn catalogPath(args: Args, path: *[3][:0]const u8) ?Args {
+    if (args.len == 0) return path[0..0];
+    path[0] = args[0];
+    if (lookup(&root, path[0]) == null) return null;
+    if (eq(u8, path[0], "context") and args.len > 1 and !flag(args[1])) return null;
+    const group = children(path[0]) orelse return path[0..1];
+    const rest = if (eq(u8, path[0], "compose")) composeCommandArgs(args[1..]) else args[1..];
+    if (rest.len == 0 or flag(rest[0])) return path[0..1];
+    if (lookup(group, rest[0]) == null) return null;
+    path[1] = rest[0];
+    if (eq(u8, path[0], "buildx") and eq(u8, path[1], "imagetools")) {
+        if (rest.len > 1 and !flag(rest[1])) {
+            if (lookup(&catalog.imagetools, rest[1]) == null) return null;
+            path[2] = rest[1];
+            return path[0..3];
+        }
+    }
+    return path[0..2];
+}
+
+fn genericHelp(a: std.mem.Allocator, args: Args) !?Str {
+    const parser = @import("../compat/parser.zig");
+    const compose = eq(u8, args[0], "compose");
+    const rest = if (compose) composeCommandArgs(args[1..]) else args;
+    const path = if (compose) blk: {
+        const match = parser.Compose.resolve(.global, rest, null) catch return error.UnknownCommand;
+        break :blk @tagName(match.command);
+    } else blk: {
+        const match = parser.Docker.resolve(.global, rest, null) catch return error.UnknownCommand;
+        break :blk @tagName(match.command);
+    };
+    if (eq(u8, path, "global")) return error.UnknownCommand;
+    return try std.fmt.allocPrint(a, "Usage:\n  wick {s}{s} [OPTIONS] [ARG...]\n", .{
+        if (compose) @as(Str, "compose ") else "", path,
+    });
+}
+
+pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {
+    const implicit = args.len == 0 or (args.len == 1 and children(args[0]) != null);
+    if (!implicit and !requested(args)) return null;
+    var storage: [3][:0]const u8 = undefined;
+    const path = if (args.len != 0 and std.mem.startsWith(u8, args[0], "-"))
+        storage[0..0]
+    else
+        catalogPath(args, &storage) orelse return genericHelp(a, args);
     var output: std.Io.Writer.Allocating = .init(a);
     const color = useColor(mode, env, 1);
     const page = Page{ .out = &output.writer, .bold = if (color) "\x1b[1m" else "", .purple = if (color) "\x1b[38;5;141m" else "", .reset = if (color) "\x1b[0m" else "" };
     try page.render(path);
     return output.written();
+}
+test "long help takes precedence until the explicit argument separator" {
+    const t = std.testing;
+    try t.expect(requested(&.{ "run", "alpine", "echo", "--help" }));
+    try t.expect(requested(&.{ "compose", "down", "--bad", "--help", "service" }));
+    try t.expect(!requested(&.{ "run", "-h", "hostname", "alpine" }));
+    try t.expect(!requested(&.{ "run", "alpine", "--", "--help" }));
+    try t.expect(!requested(&.{ "run", "alpine", "--name=--help" }));
+    try t.expect(requested(&.{ "compose", "down", "-h" }));
 }
 extern "c" fn isatty(fd: c_int) c_int;

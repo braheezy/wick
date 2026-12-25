@@ -730,7 +730,12 @@ test "Compose reports the rejected flag and a usable help path without values" {
         try diagnostic.render(&out, false, case.err == error.NotYetSupported);
         const message = out.buffered();
         try t.expect(std.mem.find(u8, message, case.message) != null);
-        try t.expect(std.mem.endsWith(u8, message, try std.fmt.allocPrint(storage.allocator(), "See wick help {s}\n", .{case.help})));
+        const hint = try std.fmt.allocPrint(
+            storage.allocator(),
+            "See wick {s} --help\n",
+            .{case.help},
+        );
+        try t.expect(std.mem.endsWith(u8, message, hint));
         try t.expect(std.mem.find(u8, message, "private") == null);
         try t.expect(std.mem.findScalar(u8, message, 0x1b) == null);
     }
@@ -757,7 +762,7 @@ test "project errors keep the parsed command and locate unsupported features wit
         var buf: [512]u8 = undefined;
         var out = std.Io.Writer.fixed(&buf);
         try diagnostic.render(&out, false, false);
-        const expected = try std.fmt.allocPrint(arena, "error  wick compose up {s}\n       At {s}\n       See wick help compose up\n", .{ case.reason, case.path });
+        const expected = try std.fmt.allocPrint(arena, "error  wick compose up {s}\n       At {s}\n       See wick compose up --help\n", .{ case.reason, case.path });
         try t.expectEqualStrings(expected, out.buffered());
     }
 }
