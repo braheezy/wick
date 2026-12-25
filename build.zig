@@ -138,6 +138,10 @@ pub fn build(b: *std.Build) void {
     budgets.addFileArg(metric);
     budgets.addArg("--check");
     const quality = b.step("wick-quality", "Run check and enforce Wick function complexity limits");
+    const cli_drift = b.addSystemCommand(&.{ "python3", "-B" });
+    cli_drift.addFileArg(b.path("src/wick/compat/compose/generate.py"));
+    cli_drift.addArg("--check");
+    quality.dependOn(&cli_drift.step);
     quality.dependOn(check);
     quality.dependOn(&budgets.step);
     b.step("complexity", "Report Zig function complexity with Lizard").dependOn(&complexity.step);

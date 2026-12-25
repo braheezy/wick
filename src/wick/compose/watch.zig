@@ -30,10 +30,8 @@ pub const Options = struct {
     quiet: bool = false,
 
     pub fn parse(self: *Options, arg: Str) bool {
-        if (!self.standalone) {
-            if (!u.is(arg, "--watch", "-w")) return false;
-            self.enabled = true;
-        } else if (u.eq(u8, arg, "--no-up")) {
+        std.debug.assert(self.standalone);
+        if (u.eq(u8, arg, "--no-up")) {
             self.no_up = true;
         } else if (u.eq(u8, arg, "--quiet")) {
             self.quiet = true;

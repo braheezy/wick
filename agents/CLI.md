@@ -94,3 +94,29 @@ sets the no-tty default from the output terminal and accepts the legacy
 no-TTY spelling via a normalization function. Only the canonical flag
 appears in the snapshot. Preserve terminal detection and legacy spelling
 when implementing the parser.
+
+## Compose parser tables
+
+Regenerate after updating the Compose snapshot. The Wick quality gate
+runs the second command to detect drift.
+
+```sh
+python3 src/wick/compat/compose/generate.py
+python3 src/wick/compat/compose/generate.py --check
+```
+
+The generator emits visible command names and flag tables for up, down,
+exec and run. Each table combines local declarations with persistent
+parent flags. The scanner in `src/wick/compose/flags.zig` borrows argv and
+returns a typed flag ID plus the raw value. Handlers in `cli.zig` and
+`commands.zig` validate values, apply Wick policy and populate existing
+option structs. Keep those checks when adding a flag. Review shared
+handlers when an upstream command gains a flag already used elsewhere.
+
+Visible commands without a route and unhandled flags in these tables
+return `NotYetSupported` before project discovery. Unknown names and
+missing values return `Usage`. Explicit false is unsupported until handlers
+can apply it correctly. Compose globals before the command, standalone
+watch options and other subcommand parsers remain handwritten. Plan shares
+the up table and start, stop and restart reuse the down table with
+additional restrictions.

@@ -78,7 +78,7 @@ const Invocation = struct {
         const op = if (self.watch.standalone)
             plan.Command.up
         else
-            std.meta.stringToEnum(plan.Command, name) orelse return error.Usage;
+            std.meta.stringToEnum(plan.Command, name) orelse return @import("flags.zig").unknown(name);
         self.command = op;
         self.resolve_files = switch (op) {
             .up, .plan, .run => true,
@@ -167,50 +167,54 @@ const Invocation = struct {
         const startup = op == .up or op == .plan;
         self.selection.mode = if (startup) .startup else .lifecycle;
         var detached = op == .plan;
-        var i: usize = 0;
-        while (i < flags.len) : (i += 1) {
-            const arg = flags[i];
-            if (op == .up and self.watch.parse(arg)) {
+        // Plan shares startup options. Stop and restart use the timeout subset.
+        var scanner = @import("flags.zig").init(if (startup) .up else .down, flags);
+        while (scanner.rest.len != 0 or scanner.short.len != 0) {
+            if (self.watch.standalone and !scanner.positional and scanner.short.len == 0) {
+                if (self.watch.parse(scanner.rest[0])) {
+                    scanner.rest = scanner.rest[1..];
+                    continue;
+                }
+            }
+            const token = try scanner.next() orelse break;
+            const flag = token.id orelse {
+                try self.selection.targets.put(arena, token.value, .null);
                 continue;
-            } else if (eq(u8, arg, "--dry-run")) {
-                self.dry = true;
-            } else if (eq(u8, arg, "-t") or eq(u8, arg, "--timeout") or
-                std.mem.startsWith(u8, arg, "--timeout="))
-            {
-                if (op == .start or self.timeout_s != null) return error.Usage;
-                const raw = std.mem.cutPrefix(u8, arg, "--timeout=") orelse try next(flags, &i);
-                self.timeout_s = try @import("lifecycle.zig").seconds(raw);
-            } else if (!std.mem.startsWith(u8, arg, "-")) {
-                try self.selection.targets.put(arena, arg, .null);
-            } else if (eq(u8, arg, "--remove-orphans")) {
-                if (!startup and op != .down) return error.Usage;
-                self.remove_orphans = true;
-            } else if (!startup) {
-                return error.Usage;
-            } else if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
-                if (detached) return error.Usage;
-                detached = true;
-            } else if (eq(u8, arg, "--scale")) {
-                try self.scales.add(arena, try next(flags, &i));
-            } else if (std.mem.cutPrefix(u8, arg, "--scale=")) |scale| {
-                try self.scales.add(arena, scale);
-            } else if (eq(u8, arg, "--force-recreate")) {
-                if (self.preserve) return error.Usage;
-                self.force = true;
-            } else if (eq(u8, arg, "--no-recreate")) {
-                if (self.force) return error.Usage;
-                self.preserve = true;
-            } else if (op == .up and eq(u8, arg, "--wait")) {
-                self.wait_ready = true;
-            } else if (eq(u8, arg, "--no-deps")) {
-                self.selection.dependencies = false;
-            } else if (self.builds.mode != .auto) {
-                return error.Usage;
-            } else if (eq(u8, arg, "--build")) {
-                self.builds.mode = .force;
-            } else if (eq(u8, arg, "--no-build")) {
-                self.builds.mode = .never;
-            } else return error.Usage;
+            };
+            switch (flag) {
+                .@"dry-run" => self.dry = true,
+                .timeout => {
+                    if (op == .start or self.timeout_s != null) return error.Usage;
+                    self.timeout_s = try @import("lifecycle.zig").seconds(token.value);
+                },
+                .@"remove-orphans" => {
+                    if (!startup and op != .down) return error.Usage;
+                    self.remove_orphans = true;
+                },
+                .detach => {
+                    if (detached) return error.Usage;
+                    detached = true;
+                },
+                .scale => try self.scales.add(arena, token.value),
+                .@"force-recreate" => {
+                    if (self.preserve) return error.Usage;
+                    self.force = true;
+                },
+                .@"no-recreate" => {
+                    if (self.force) return error.Usage;
+                    self.preserve = true;
+                },
+                .wait, .watch => {
+                    if (op != .up or self.watch.standalone) return error.Usage;
+                    if (flag == .wait) self.wait_ready = true else self.watch.enabled = true;
+                },
+                .@"no-deps" => self.selection.dependencies = false,
+                .build, .@"no-build" => {
+                    if (self.builds.mode != .auto) return error.Usage;
+                    self.builds.mode = if (flag == .build) .force else .never;
+                },
+                else => return error.NotYetSupported,
+            }
         }
         if (self.watch.enabled) {
             if (detached or self.wait_ready or self.preserve) return error.Usage;
@@ -458,5 +462,55 @@ test "plain compose up follows selected services while wait and detach return" {
         var cmd: Invocation = .{};
         try cmd.parse(storage.allocator(), args);
         try std.testing.expectEqual(i < 2, cmd.foreground);
+    }
+}
+
+test "generated Compose flags preserve service and guest boundaries" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{ "exec", "-TeA=1", "--env=B=2", "-w/tmp", "api", "echo", "-T", "--privileged" });
+    try t.expect(cmd.commands.no_tty);
+    try t.expectEqualStrings("/tmp", cmd.commands.directory);
+    try t.expectEqualStrings("A=1", cmd.commands.env.items[0]);
+    try t.expectEqualStrings("B=2", cmd.commands.env.items[1]);
+    try t.expectEqualStrings("--privileged", cmd.commands.argv[2]);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "run", "--rm", "--no-tty", "--", "api", "--", "--no-deps" });
+    try t.expect(cmd.commands.no_tty and cmd.selection.dependencies);
+    try t.expectEqualStrings("--", cmd.commands.argv[0]);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "api", "-dt3" });
+    try t.expect(!cmd.foreground and cmd.timeout_s == 3);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "down", "--timeout=4", "api", "--remove-orphans" });
+    try t.expect(cmd.remove_orphans and cmd.timeout_s == 4);
+}
+
+test "Compose distinguishes unsupported operations from malformed invocations" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    for ([_]Args{
+        &.{"scale"},
+        &.{ "down", "-v" },
+        &.{ "up", "--pull=always" },
+        &.{ "exec", "--privileged", "api", "sh" },
+        &.{ "run", "--rm", "--user=0", "api" },
+        &.{ "up", "--detach=false" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try t.expectError(error.NotYetSupported, cmd.parse(storage.allocator(), args));
+    }
+    for ([_]Args{
+        &.{"bogus"},
+        &.{ "down", "--scale=api=2" },
+        &.{ "up", "--detach=maybe" },
+        &.{ "exec", "-Te" },
+        &.{ "run", "--rm", "--" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try t.expectError(error.Usage, cmd.parse(storage.allocator(), args));
     }
 }
