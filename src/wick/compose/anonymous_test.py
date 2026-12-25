@@ -72,7 +72,42 @@ volumes:
         before = run(wick, "volume", "ls")
         compose("run", "--rm", "-T", "--no-deps", "web", "touch", "/cache/job")
         assert run(wick, "volume", "ls") == before
-        compose("down", "-t", "0")
+        preview = compose("down", "--dry-run", "--volumes")
+        assert preview.count("remove volume anon") == 4, preview
+        assert preview.count("remove volume demo_data") == 1, preview
+        assert run(wick, "volume", "ls") == before
+        assert execute(1, "cat /shared/id") == "ok"
+        compose("down", "-v", "-t", "0")
+        after = run(wick, "volume", "ls")
+        assert "demo_data" not in after and "anon" in after, after
+        for line in preview.splitlines():
+            if line.startswith("remove volume "):
+                assert line.split()[-1] not in after
+        assert nested.is_dir()
+        compose("down", "--volumes")
+        file.write_text("""services:
+  one:
+    image: alpine
+    command: sleep 300
+    volumes: [data:/data]
+  two:
+    image: alpine
+    command: sleep 300
+    volumes: [data:/data, other:/other]
+volumes:
+  data: {}
+  other: {}
+""")
+        compose("up", "-d")
+        compose("exec", "-T", "two", "touch", "/data/marker")
+        preview = compose("down", "--dry-run", "-v", "one")
+        assert "demo_other" not in preview, preview
+        assert "keep volume demo_data" in compose("down", "-t0", "--volumes", "one")
+        compose("exec", "-T", "two", "test", "-f", "/data/marker")
+        compose("down", "-t0")
+        assert "demo_data" in run(wick, "volume", "ls")
+        compose("down", "-v")
+        assert "demo_" not in run(wick, "volume", "ls")
     finally:
         run(engine, "engine", "stop")
 

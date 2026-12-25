@@ -97,3 +97,52 @@ test "inherit only anonymous volume mounts at the same destination" {
         try std.testing.expect(generated(next) and !eq(u8, next, name));
     }
 }
+
+// Compose v5.8.1 pkg/compose/down.go and Engine v1.52 VolumeDelete.
+// The runtime project contains only selected services. Capture anonymous
+// IDs before removal, while container inspect can still resolve them.
+pub fn collect(arena: Allocator, engine: *Engine, project: std.json.ObjectMap, steps: []const @import("plan.zig").Step) ![]const Str {
+    var names: std.json.ObjectMap = .empty;
+    for (project.get("services").?.object.values()) |service| {
+        const list = service.object.get("volumes") orelse continue;
+        for (list.array.items) |entry| {
+            if (!eq(u8, entry.object.get("type").?.string, "volume")) continue;
+            const key = entry.object.get("source") orelse continue;
+            const volume = project.get("volumes").?.object.get(key.string).?;
+            const name = volume.object.get("name").?.string;
+            if (!mounts.validName(name)) return error.InvalidVolumeName;
+            try names.put(arena, name, .null);
+        }
+    }
+    for (steps) |step| {
+        if (step.action != .remove) continue;
+        const old = try inspect(arena, engine, step.id.?);
+        for (old.Mounts) |item| {
+            if (!eq(u8, item.Type, "volume") or !generated(item.Name)) continue;
+            // The next inspect reuses the response buffer.
+            try names.put(arena, try arena.dupe(u8, item.Name), .null);
+        }
+    }
+    return names.keys();
+}
+
+pub fn removeVolumes(engine: *Engine, names: []const Str, dry: bool, out: *std.Io.Writer) !void {
+    for (names) |name| {
+        if (!dry) {
+            var buf: ["/volumes/".len + mounts.name_max]u8 = undefined;
+            const route = try std.fmt.bufPrint(&buf, "/volumes/{s}", .{name});
+            _ = engine.response.request(engine.path, "DELETE", route, 204) catch |err| {
+                if (err != error.RequestRejected) return err;
+                switch (engine.response.status) {
+                    404 => continue,
+                    409 => {
+                        try out.print("keep volume {s} (in use)\n", .{name});
+                        continue;
+                    },
+                    else => return err,
+                }
+            };
+        }
+        try out.print("remove volume {s}\n", .{name});
+    }
+}

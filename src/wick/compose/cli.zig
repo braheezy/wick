@@ -53,6 +53,7 @@ const Invocation = struct {
     force: bool = false,
     preserve: bool = false,
     remove_orphans: bool = false,
+    remove_volumes: bool = false,
     wait_ready: bool = false,
     foreground: bool = false,
     progress: ?report.Mode = null,
@@ -207,6 +208,7 @@ const Invocation = struct {
                     if (op == .start or self.timeout_s != null) return error.Usage;
                     self.timeout_s = try @import("lifecycle.zig").seconds(token.value);
                 },
+                .volumes => self.remove_volumes = true,
                 .@"remove-orphans" => {
                     if (!startup and op != .down) return error.Usage;
                     self.remove_orphans = true;
@@ -305,6 +307,7 @@ pub fn run(
         const execution = execute.Options{
             .diagnostic = diagnostic,
             .commands = options.commands,
+            .remove_volumes = options.remove_volumes,
             .code = code,
             .host = if (environ.getPosix("DOCKER_HOST") == null and !offline)
                 try @import("../runtime/local.zig").manage(arena, environ, .start)
@@ -545,6 +548,12 @@ test "generated Compose flags preserve service and guest boundaries" {
     cmd = .{};
     try cmd.parse(storage.allocator(), &.{ "down", "--timeout=4", "api", "--remove-orphans" });
     try t.expect(cmd.remove_orphans and cmd.timeout_s == 4);
+    try t.expect(!cmd.remove_volumes);
+    for ([_][:0]const u8{ "-v", "--volumes" }) |flag| {
+        cmd = .{};
+        try cmd.parse(storage.allocator(), &.{ "down", flag });
+        try t.expect(cmd.remove_volumes);
+    }
 }
 
 test "Compose distinguishes unsupported operations from malformed invocations" {
@@ -553,7 +562,7 @@ test "Compose distinguishes unsupported operations from malformed invocations" {
     defer storage.deinit();
     for ([_]Args{
         &.{"scale"},
-        &.{ "down", "-v" },
+        &.{ "down", "--volumes=false" },
         &.{ "up", "--pull=always" },
         &.{ "exec", "--privileged", "api", "sh" },
         &.{ "run", "--rm", "--user=0", "api" },
@@ -714,7 +723,6 @@ test "Compose reports the rejected flag and a usable help path without values" {
     defer storage.deinit();
     const Case = struct { args: Args, err: anyerror, message: Str, help: Str };
     for ([_]Case{
-        .{ .args = &.{ "-f", "private", "down", "-v" }, .err = error.NotYetSupported, .message = "wick compose down does not yet support -v (--volumes).", .help = "compose down" },
         .{ .args = &.{ "up", "--pull=private" }, .err = error.NotYetSupported, .message = "does not yet support --pull.", .help = "compose up" },
         .{ .args = &.{ "up", "--detach=false" }, .err = error.NotYetSupported, .message = "--detach set to false", .help = "compose up" },
         .{ .args = &.{ "scale", "--help" }, .err = error.NotYetSupported, .message = "compose scale is not supported yet", .help = "compose" },

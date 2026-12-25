@@ -107,6 +107,10 @@ const Page = struct {
     fn composeOptions(self: Page, item: Row) !void {
         if (eq(u8, item.name, "exec"))
             try self.option("-T, --no-TTY", "Disable automatic terminal allocation");
+        if (eq(u8, item.name, "down")) {
+            try self.option("-v, --volumes", "Remove selected named volumes and attached anonymous volumes");
+            try self.option("-t, --timeout SECONDS", "Set the shutdown timeout");
+        }
         if (eq(u8, item.name, "up") or eq(u8, item.name, "down") or eq(u8, item.name, "plan"))
             try self.option("    --remove-orphans", "Remove project containers for services absent from all files");
         if (eq(u8, item.name, "up") or eq(u8, item.name, "logs"))

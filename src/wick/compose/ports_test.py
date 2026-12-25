@@ -85,14 +85,17 @@ def exercise(args, root):
         for reported in (call("docker", "ps"), call(*client, "ps")):
             for port in ports[:5]:
                 assert f"127.0.0.1:{port}->" in reported, reported
-        for port, error in ((web, "PublisherInUse"), (extra, "PortUnavailable")):
+        for port, error in ((web, "publisher in use"), (extra, "already in use")):
             with socket.socket() as busy:
                 if port == extra:
                     busy.bind(("127.0.0.1", extra))
                     busy.listen()
                 services["api"] = service("changed", f"{port}:8080")
                 save()
-                assert error in call(*client, "up", "-d", fail=True)
+                message = call(*client, "up", "-d", fail=True)
+                assert error in message, message
+                if port == extra:
+                    assert f"127.0.0.1:{extra}" in message and "services.api.ports" in message, message
                 assert inspect("api")["Id"] == before["Id"]
                 fetch(api, "api")
         with socket.create_connection(("127.0.0.1", web), timeout=5) as held:

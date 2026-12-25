@@ -520,7 +520,7 @@ pub const tables = [_]Table{
             .{ .id = .@"remove-orphans", .kind = .boolean, .handled = true },
             .{ .id = .rmi },
             .{ .id = .timeout, .kind = .signed, .handled = true, .short = 't' },
-            .{ .id = .volumes, .kind = .boolean, .short = 'v' },
+            .{ .id = .volumes, .kind = .boolean, .handled = true, .short = 'v' },
         },
     },
     .{

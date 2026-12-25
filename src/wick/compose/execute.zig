@@ -20,6 +20,7 @@ pub const Options = struct {
     parallel: u8,
     command: plan.Command,
     dry: bool,
+    remove_volumes: bool = false,
     policy: plan.Recreate = .{},
     wait_ready: bool = false,
     foreground: bool = false,
@@ -81,20 +82,17 @@ pub fn run(
             try solve.run(arena, build_project, selection, bytes);
             snapshot = try engine.read(arena, query.buffered());
             steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
-            for (services.values(), snapshot.images) |service, image| {
-                if (@import("replicas.zig").count(service.object) == 0) continue;
-                if ((service.object.contains("build") or model.neverPull(service.object)) and
-                    image.digest == null)
-                {
-                    return error.BuildImageMissing;
-                }
-            }
+            try verifyBuiltImages(services, snapshot);
         }
     }
     if (options.timeout_s) |seconds| {
         for (steps) |*step| step.grace_s = seconds;
     }
     if (options.command == .up) cached(snapshot);
+    const removals = if (options.command == .down and options.remove_volumes)
+        try anonymous.collect(arena, &engine, project, steps)
+    else
+        &.{};
     if (temporary == null and options.dry) try describe(steps, out);
     if (!options.dry) {
         const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
@@ -126,6 +124,18 @@ pub fn run(
         } else {
             const active = try apply(steps, &engine, limit, options.wait_ready, &entries);
             if (options.command == .up) try endpoints(arena, &engine, active);
+        }
+    }
+    try anonymous.removeVolumes(&engine, removals, options.dry, out);
+}
+
+fn verifyBuiltImages(services: std.json.ObjectMap, snapshot: wire.Snapshot) !void {
+    for (services.values(), snapshot.images) |service, image| {
+        if (@import("replicas.zig").count(service.object) == 0) continue;
+        if ((service.object.contains("build") or model.neverPull(service.object)) and
+            image.digest == null)
+        {
+            return error.BuildImageMissing;
         }
     }
 }
@@ -220,7 +230,7 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
 // Detect missing descendants before replacement. The engine repeats
 // the check against its pinned directory, independently of client input.
 fn checkResources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
-    try checkPorts(snapshot, steps);
+    try checkPorts(snapshot, steps, diagnostic);
     const root = snapshot.export_path orelse return;
     const sdk = @import("c");
     const mounts = @import("../container/mount.zig");
@@ -249,7 +259,7 @@ fn checkResources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []co
 // The client and engine share a Mac. Probe new loopback addresses before
 // teardown. The engine still owns the authoritative bind and rollback if
 // another process races this check. macOS sys/socket.h and netinet/in.h.
-fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step) !void {
+fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
     const c = @import("c");
     var owned = std.StaticBitSet(65536).empty;
     for (snapshot.containers) |container| {
@@ -273,8 +283,16 @@ fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step) !void {
             if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int)) != 0)
                 return error.PortProbe;
             if (c.bind(fd, @ptrCast(&addr), addr.sin_len) != 0) {
-                std.debug.print("services.{s}.ports 127.0.0.1:{d} ", .{ step.service, b.host });
-                return error.PortUnavailable;
+                const reason = std.c.errno(-1);
+                if (diagnostic) |d| {
+                    d.location = .{ .service = step.service, .field = "ports" };
+                    d.host_port = b.host;
+                }
+                return switch (reason) {
+                    .ACCES, .PERM => error.PortPermissionDenied,
+                    .ADDRINUSE => error.PortAlreadyInUse,
+                    else => error.PortUnavailable,
+                };
             }
             owned.set(b.host);
         }

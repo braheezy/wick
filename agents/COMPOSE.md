@@ -744,6 +744,13 @@ the volumes on disk. A subsequent `up` creates new ones. Use a named
 volume for data that needs to survive this cycle. A one-off `run --rm`
 cleans up its anonymous volumes on exit.
 
+Use `down -v` or `down --volumes` to remove named volumes referenced by
+selected services and anonymous volumes attached to the removed containers.
+Preview the names with `down --dry-run -v`. The engine retains volumes still
+in use. Bind mounts and detached anonymous volumes from earlier runs are
+left alone. After plain `down`, a later `down -v` can still resolve named
+volumes from the Compose file.
+
 Run `python3 src/wick/compose/anonymous_test.py` with a built client and
 an installed Wick engine to exercise this lifecycle in a temporary home.
 

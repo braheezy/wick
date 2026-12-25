@@ -25,6 +25,7 @@ pub const Location = struct {
 
 file: ?Str = null,
 bind_path: ?Str = null,
+host_port: ?u16 = null,
 location: Location = .{},
 reason: ?anyerror = null,
 compose: bool = false,
@@ -91,6 +92,8 @@ fn failure(out: *std.Io.Writer, err: anyerror) !void {
     const reason: ?Str = switch (err) {
         error.NetworkInUse => " cannot use a second private network. Wick currently supports one active Compose bridge.",
         error.InvalidVolumeTarget => " cannot mount at this container path. Use an absolute path outside /proc with no empty, '.' or '..' components below the root.",
+        error.PortPermissionDenied => " cannot publish this port because macOS denied permission. Choose a host port above 1023 and keep the container port unchanged.",
+        error.PortAlreadyInUse => " cannot publish this port because the host address is already in use. Choose another host port or stop the listener.",
         error.NoExport => " cannot access the Mac bind mount. Share its directory with --project-ro or --project-rw when starting the engine.",
         error.AutomaticSharingUnavailable => " needs a shared Mac directory. Start the updated local Wick engine to enable automatic sharing.",
         error.OutsideSharedDirectories => " cannot share this Mac path. Use a path under your home directory, /Volumes or /tmp, or start the engine with an explicit project directory.",
@@ -150,6 +153,7 @@ pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: b
         try out.print("\n       Mac path {f}", .{std.zig.fmtString(path[0..@min(path.len, 256)])});
         if (path.len > 256) try out.writeAll("...");
     }
+    if (self.host_port) |port| try out.print("\n       Host address 127.0.0.1:{d}", .{port});
     try self.location.render(out);
     const topic = self.helpPath();
     try out.print("\n       See {s}wick{s}", .{
