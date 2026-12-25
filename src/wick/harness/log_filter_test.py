@@ -31,7 +31,9 @@ def exercise(binary, root, listener):
     for flags in (["up", "-d"], ["logs"], ["logs", "-f"], ["--progress=json", "logs", "-f"]):
         result = subprocess.run([*args, *flags, "--log-filter"], env=env, cwd=root,
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=4)
-        assert result.returncode == 1 and b"Log filtering requires" in result.stderr, result
+        assert result.returncode == 1 and not result.stdout, result
+        assert result.stderr.startswith(b"error  wick compose ") and b"required)." in result.stderr, result
+        assert b"See wick help compose " in result.stderr, result
     containers = []
     for i, (service, number) in enumerate([("api", 1), ("api", 2), ("db", 1)]):
         owner = dict(project="demo", service=service, number=number, hash="c"*64)

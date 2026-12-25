@@ -5,6 +5,7 @@ const std = @import("std");
 const c = @import("c");
 const report = @import("progress/report.zig");
 const Str = []const u8;
+const Diagnostic = @import("compat/Diagnostic.zig");
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var arg_memory: [4096]u8 = undefined;
@@ -22,21 +23,40 @@ pub fn main(init: std.process.Init.Minimal) !void {
 }
 
 fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
-    const local = @import("runtime/local.zig");
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const help = @import("cli/help.zig");
-    const docker = @import("runtime/docker.zig");
     var args = original[1..];
     const mode = try help.parseColor(&args);
     if (try help.show(mode, a, env, args)) |bytes| return writeAll(1, bytes);
+    // The project location borrows normalized keys until the error is drawn.
+    var diagnostic = Diagnostic{ .compose = std.mem.eql(u8, args[0], "compose") };
+    invoke(a, env, args, mode, &diagnostic) catch |err| {
+        if (!diagnostic.compose and !Diagnostic.isCompatibilityError(err)) return err;
+        if (!diagnostic.show(err, mode, env)) return err;
+        std.process.exit(1);
+    };
+}
+
+fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const [:0]const u8, mode: @import("cli/help.zig").Color, diagnostic: *Diagnostic) !void {
+    const local = @import("runtime/local.zig");
+    const docker = @import("runtime/docker.zig");
+    var args = argv;
+    if (diagnostic.compose) {
+        const host = env.getPosix("DOCKER_HOST") orelse "";
+        const code = try composeCommand(a, args[1..], host, env, mode, diagnostic);
+        std.process.exit(code);
+    }
     const command = args[0];
     const layers = layerDetails(args);
     const progress = layers or reportsProgress(args);
     if (progress) report.begin(if (layers) .layers else .auto, "wick", env, mode);
     defer if (progress) report.finish();
-    if (std.mem.eql(u8, command, "buildx")) return @import("builder/buildx.zig").cli(a, env, args[1..]);
+    if (std.mem.eql(u8, command, "buildx")) {
+        diagnostic.path = "buildx";
+        return @import("builder/buildx.zig").cli(a, env, args[1..]);
+    }
     if (std.mem.eql(u8, command, "help") or docker.helpRequest(args)) return docker.help(a, args);
     if (std.mem.eql(u8, command, "engine")) {
         if (args.len >= 2 and std.mem.eql(u8, args[1], "provision")) {
@@ -54,33 +74,24 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
         _ = try local.manage(a, env, .setup);
         return;
     }
-    if (!std.mem.eql(u8, command, "compose")) {
-        const invocation = try parseDocker(a, args, mode, env);
-        args = invocation.args;
-        switch (invocation.handler) {
-            .offline => return docker.config(a, env, args),
-            .engine => if (!std.mem.eql(u8, args[0], "run") or !docker.fastRun(args[1..]))
-                return docker.run(a, env, invocation),
-            .build => {},
-            .unsupported => return error.NotYetSupported,
-        }
+    const invocation = try @import("compat/docker.zig").parseReporting(a, args, diagnostic);
+    args = invocation.args;
+    switch (invocation.handler) {
+        .offline => return docker.config(a, env, args),
+        .engine => if (!std.mem.eql(u8, args[0], "run") or !docker.fastRun(args[1..]))
+            return docker.run(a, env, invocation),
+        .build => {},
+        .unsupported => return error.NotYetSupported,
     }
     const host = env.getPosix("DOCKER_HOST") orelse if (args.len >= 2 and (std.mem.eql(u8, args[0], "run") or std.mem.eql(u8, args[0], "build"))) try local.manage(a, env, .start) else "";
     if (std.mem.eql(u8, args[0], "build")) {
         buildCommand(args[1..], host, env) catch |err| {
+            if (Diagnostic.isCompatibilityError(err)) return err;
             report.finish();
             std.debug.print("wick build: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
         return;
-    }
-    if (std.mem.eql(u8, args[0], "compose")) {
-        const code = composeCommand(args[1..], host, env, mode) catch |err| {
-            std.debug.print("wick compose: {s}\n", .{@errorName(err)});
-            if (err == error.Usage) std.debug.print("Try wick help compose.\n", .{});
-            std.process.exit(1);
-        };
-        std.process.exit(code);
     }
     if (!std.mem.startsWith(u8, host, "unix:///") or args.len < 3 or args.len > 69 or
         !std.mem.eql(u8, args[0], "run"))
@@ -89,6 +100,7 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
         std.process.exit(125);
     }
     const code = run(host, args[1..], env) catch |err| {
+        if (Diagnostic.isCompatibilityError(err)) return err;
         std.debug.print("wick run: {s}\n", .{@errorName(err)});
         std.process.exit(125);
     };
@@ -101,21 +113,10 @@ fn buildCommand(args: []const [:0]const u8, host: Str, environ: std.process.Envi
     try builder.build(args);
 }
 
-fn parseDocker(a: std.mem.Allocator, args: []const [:0]const u8, mode: @import("cli/help.zig").Color, env: std.process.Environ) !@import("compat/docker.zig") {
-    var diagnostic = @import("compat/Diagnostic.zig"){};
-    return @import("compat/docker.zig").parseReporting(a, args, &diagnostic) catch |err| {
-        report.finish();
-        if (!diagnostic.show(err, mode, env)) return err;
-        std.process.exit(1);
-    };
-}
-
-fn composeCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ, colors: @import("cli/help.zig").Color) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    var output: std.Io.Writer.Allocating = .init(arena.allocator());
+fn composeCommand(a: std.mem.Allocator, args: []const [:0]const u8, host: Str, environ: std.process.Environ, colors: @import("cli/help.zig").Color, diagnostic: *Diagnostic) !u8 {
+    var output: std.Io.Writer.Allocating = .init(a);
     var code: u8 = 0;
-    try @import("compose/cli.zig").run(arena.allocator(), args, host, environ, &output.writer, &code, colors);
+    try @import("compose/cli.zig").run(a, args, host, environ, &output.writer, &code, colors, diagnostic);
     try report.check();
     try writeAll(1, output.written());
     return code;

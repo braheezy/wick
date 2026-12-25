@@ -39,7 +39,7 @@ pub fn expand(
     for (includes.array.items) |item| {
         const spec = try Spec.parse(vars.arena, directory, item);
         var base = try self.load(resolver, spec);
-        try merge.apply(vars.arena, &base, project, tags);
+        try merge.apply(vars.arena, &base, project, tags, self.diagnostic);
         project = base;
     }
     self.diagnostic.* = .{};
@@ -124,7 +124,7 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec) !Map {
         if (i == 0) {
             if (tags.count() != 0) return error.UnsupportedTag;
             project = layer;
-        } else try merge.apply(arena, &project, layer, &tags);
+        } else try merge.apply(arena, &project, layer, &tags, self.diagnostic);
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
     parent.remaining = resolver.remaining;

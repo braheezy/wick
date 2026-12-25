@@ -7,7 +7,8 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
+pub fn normalize(arena: Allocator, project: *Map, directory: Str, diagnostic: *@import("model.zig").Diagnostic) !void {
+    diagnostic.* = .{ .field = "volumes" };
     const declared = project.get("volumes") orelse Value{ .object = .empty };
     if (declared != .object) return error.InvalidVolumes;
     for (declared.object.keys(), declared.object.values()) |key, config| {
@@ -17,11 +18,14 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
     }
     var used: Map = .empty;
     const name = project.get("name").?.string;
-    for (project.get("services").?.object.values()) |*service| {
+    const services = project.get("services").?.object;
+    for (services.keys(), services.values()) |key, *service| {
         const v = service.object.getPtr("volumes") orelse continue;
+        diagnostic.* = .{ .service = key, .field = "volumes" };
         if (v.* != .array or v.array.items.len == 0) return error.ExpectedMountList;
         if (v.array.items.len > @import("../container/mount.zig").limit) return error.TooManyMounts;
         for (v.array.items, 0..) |*item, index| {
+            diagnostic.index = index;
             const spec = try Mount.parse(arena, item.*);
             const source = spec.source;
             const target = spec.target;
@@ -52,6 +56,7 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
             item.* = .{ .object = map };
         }
     }
+    diagnostic.* = .{};
     if (used.count() != 0) {
         try project.put(arena, "volumes", .{ .object = used });
     } else {
@@ -105,9 +110,11 @@ const Mount = struct {
             }
             options = fields;
         }
+        const target = try text(input, "target");
+        if (!bind and !input.contains("source")) return error.UnsupportedAnonymousVolumes;
         return .{
             .source = try text(input, "source"),
-            .target = try text(input, "target"),
+            .target = target,
             .ro = if (input.get("read_only")) |v| try flag(v) else false,
             .bind = bind,
             .options = options,
@@ -123,7 +130,7 @@ const Mount = struct {
     fn short(raw: Str) !Mount {
         var parts = std.mem.splitScalar(u8, raw, ':');
         const source = parts.first();
-        const target = parts.next() orelse return error.AnonymousVolume;
+        const target = parts.next() orelse return error.UnsupportedAnonymousVolumes;
         const mode = parts.next() orelse "rw";
         const ro = eq(u8, mode, "ro");
         if ((!ro and !eq(u8, mode, "rw")) or parts.next() != null) return error.UnsupportedMountMode;

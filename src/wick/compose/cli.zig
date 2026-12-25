@@ -247,22 +247,12 @@ const Invocation = struct {
     }
 };
 
-fn parseInvocation(options: *Invocation, arena: Allocator, args: Args, colors: @import("../cli/help.zig").Color, environ: std.process.Environ) !bool {
-    var cli_error = Diagnostic{ .compose = true };
-    options.diagnostic = &cli_error;
-    defer options.diagnostic = null;
-    options.parse(arena, args) catch |err| {
-        if (!cli_error.show(err, colors, environ)) return err;
-        return false;
-    };
-    if (!options.commands.log_filter) return true;
-    if ((!options.foreground and !options.commands.follow) or options.progress == .json or
-        options.progress == .plain or options.progress == .quiet or !@import("LogFilter.zig").available())
-    {
-        try @import("../client.zig").writeAll(2, "Log filtering requires foreground up or logs -f with terminal input and output in auto or layers mode.\n");
-        return false;
-    }
-    return true;
+fn validateFilter(options: *const Invocation) !void {
+    if (!options.commands.log_filter) return;
+    if (!options.foreground and !options.commands.follow) return error.LiveLogStreamRequired;
+    if (options.progress == .json or options.progress == .plain or options.progress == .quiet)
+        return error.InteractiveProgressRequired;
+    if (!@import("LogFilter.zig").available()) return error.InteractiveTerminalRequired;
 }
 
 pub fn run(
@@ -273,29 +263,27 @@ pub fn run(
     out: *std.Io.Writer,
     code: *u8,
     colors: @import("../cli/help.zig").Color,
+    diagnostic: *Diagnostic,
 ) !void {
-    var options = Invocation{};
-    if (!try parseInvocation(&options, arena, args, colors, environ)) {
-        code.* = 1;
-        return;
-    }
+    var options = Invocation{ .diagnostic = diagnostic };
+    try options.parse(arena, args);
+    try validateFilter(&options);
     if (options.version) |format| return @import("version.zig").write(out, format);
     const files = &options.files;
     const selection = &options.selection;
     const builds = &options.builds;
     const command = options.command;
     if (files.count == 0) try files.discover();
-    const inputs = try files.read(arena);
+    const inputs = try files.read(arena, diagnostic);
     const dir = std.fs.path.dirname(files.paths[0]) orelse ".";
     const absolute = c.realpath((try arena.dupeSentinel(u8, dir, 0)).ptr, null) orelse
         return error.ProjectDirectory;
     defer c.free(absolute);
     const fallback = std.fs.path.basename(std.mem.span(absolute));
-    var diagnostic: model.Diagnostic = .{};
     var vars = @import("Variables.zig"){ .arena = arena, .host = environ };
     try @import("dotenv.zig").project(&vars, std.mem.span(absolute), options.env_files.items);
     try selection.environment(arena, vars.lookup("COMPOSE_PROFILES") orelse "");
-    var result = model.normalizeFiles(arena, inputs, .{
+    var result = try model.normalizeFiles(arena, inputs, .{
         .selection = selection,
         .variables = &vars,
         .resolve_labels = (command == null and options.pull == null) or selection.mode == .startup,
@@ -303,12 +291,8 @@ pub fn run(
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = options.project,
-        .diagnostic = &diagnostic,
-    }) catch |err| {
-        if (diagnostic.service) |key| std.debug.print("services.{f}: ", .{std.zig.fmtString(key)});
-        if (diagnostic.field) |key| std.debug.print("{f}: ", .{std.zig.fmtString(key)});
-        return err;
-    };
+        .diagnostic = &diagnostic.location,
+    });
     const live = beginProgress(&options, result.object.get("name").?.string, environ, colors);
     defer if (live) report.finish();
     if (options.pull) |pull| return pull.run(arena, result.object.get("services").?.object, environ, out);
@@ -407,12 +391,12 @@ const Files = struct {
         }
     }
 
-    fn read(self: *const Files, arena: std.mem.Allocator) ![]const Str {
+    fn read(self: *const Files, arena: std.mem.Allocator, diagnostic: *Diagnostic) ![]const Str {
         const bytes = try arena.alloc(u8, @import("parse.zig").bytes_max + 1);
         const inputs = try arena.alloc(Str, self.count);
         var len: usize = 0;
         for (self.paths[0..self.count], inputs) |path, *input| {
-            errdefer std.debug.print("{f}: ", .{std.zig.fmtString(path)});
+            errdefer diagnostic.file = path;
             const stdin = eq(u8, path, "-");
             const fd = if (stdin) 0 else c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
             if (fd < 0) return error.OpenProject;
@@ -748,5 +732,32 @@ test "Compose reports the rejected flag and a usable help path without values" {
         try t.expect(std.mem.endsWith(u8, message, try std.fmt.allocPrint(storage.allocator(), "See wick help {s}\n", .{case.help})));
         try t.expect(std.mem.find(u8, message, "private") == null);
         try t.expect(std.mem.findScalar(u8, message, 0x1b) == null);
+    }
+}
+
+test "project errors keep the parsed command and locate unsupported features without values" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const Case = struct { files: []const Str, err: anyerror, reason: Str, path: Str };
+    const base = "services: {web: {image: alpine, volumes: ['./data:/data']}}";
+    for ([_]Case{
+        .{ .files = &.{"services: {web: {image: alpine, volumes: ['./data:/data', '/private']}}"}, .err = error.UnsupportedAnonymousVolumes, .reason = "does not yet support anonymous volumes.", .path = "services.web.volumes[1]" },
+        .{ .files = &.{"services: {web: {image: alpine, volumes: [{type: volume, target: /private}]}}"}, .err = error.UnsupportedAnonymousVolumes, .reason = "does not yet support anonymous volumes.", .path = "services.web.volumes[0]" },
+        .{ .files = &.{ base, "services: {web: {volumes: [/private]}}" }, .err = error.UnsupportedAnonymousVolumes, .reason = "does not yet support anonymous volumes.", .path = "services.web.volumes[0]" },
+        .{ .files = &.{"services: {web: {image: alpine, privileged: true}}"}, .err = error.UnsupportedServiceField, .reason = "does not yet support this service field.", .path = "services.web.privileged" },
+        .{ .files = &.{"services: {web: {image: alpine, volumes: ['private:/data']}}"}, .err = error.UndefinedVolume, .reason = "failed (undefined volume).", .path = "services.web.volumes[0]" },
+    }) |case| {
+        var diagnostic = Diagnostic{ .compose = true };
+        var cmd = Invocation{ .diagnostic = &diagnostic };
+        try cmd.parse(arena, &.{ "up", "-d" });
+        try t.expectError(case.err, model.normalizeFiles(arena, case.files, .{ .fallback = "demo", .diagnostic = &diagnostic.location }));
+        diagnostic.reason = case.err;
+        var buf: [512]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buf);
+        try diagnostic.render(&out, false, false);
+        const expected = try std.fmt.allocPrint(arena, "error  wick compose up {s}\n       At {s}\n       See wick help compose up\n", .{ case.reason, case.path });
+        try t.expectEqualStrings(expected, out.buffered());
     }
 }

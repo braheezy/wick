@@ -122,8 +122,8 @@ constraints, combinations and end-to-end behavior require separate tests.
 
 The scanner records the canonical command path, the flag name and the
 shorthand used in an invocation-local [diagnostic](../src/wick/compat/Diagnostic.zig).
-The CLI writes the diagnostic to stderr and exits with status 1 before
-project discovery or engine startup. Known unsupported flags, unknown
+The CLI writes the diagnostic to stderr and exits with status 1. Parser
+errors stop before project discovery or engine startup. Known unsupported flags, unknown
 spellings and missing values have distinct messages. For example,
 `wick compose down -v` prints
 
@@ -137,6 +137,22 @@ in the generated metadata and avoid command-specific advice.
 Pass the diagnostic to new scanners with `reportTo` or `parseReporting`.
 Keep flag values and guest arguments out of messages. The help hint uses
 the Wick help catalog so it can fall back to a supported parent topic.
+
+The command path stays available through Compose validation and execution.
+The same renderer handles errors after parsing. It splits Zig error names
+into words and recognizes the `Unsupported` prefix or suffix. Use a
+descriptive feature name with that convention for unsupported syntax.
+Compose can attach a service, field and zero-based list index. For example,
+a short mount containing only a container path produces
+
+```text
+error  wick compose up does not yet support anonymous volumes.
+       At services.web.volumes[0]
+       See wick help compose up
+```
+
+An index reported during a merge refers to the source list being processed.
+An index reported after merging refers to the resulting list.
 
 ## Add a handler
 

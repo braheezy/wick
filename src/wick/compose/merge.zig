@@ -3,6 +3,7 @@
 // Merge raw values before inserting defaults, resolving service files or
 // pruning resources. Each parsed tree belongs to this invocation's arena.
 const std = @import("std");
+const Location = @import("model.zig").Diagnostic;
 const parser = @import("parse.zig");
 const Allocator = std.mem.Allocator;
 const Str = []const u8;
@@ -43,8 +44,8 @@ const Scope = enum {
     }
 };
 
-pub fn apply(arena: Allocator, base: *Map, layer: Map, tags: *parser.Tags) !void {
-    try mappings(arena, base, layer, .project, tags, 0);
+pub fn apply(arena: Allocator, base: *Map, layer: Map, tags: *parser.Tags, location: *Location) !void {
+    try mappings(arena, base, layer, .project, tags, 0, location);
     if (tags.count() != 0) return error.UnsupportedTag;
 }
 
@@ -64,8 +65,8 @@ fn clearsList(scope: Scope, key: Str, value: Value) bool {
         eq(key, "label_file");
 }
 
-pub fn inherit(arena: Allocator, inherited: *Map, child: Map, tags: *parser.Tags) !void {
-    try mappings(arena, inherited, child, .service, tags, 2);
+pub fn inherit(arena: Allocator, inherited: *Map, child: Map, tags: *parser.Tags, location: *Location) !void {
+    try mappings(arena, inherited, child, .service, tags, 2, location);
 }
 
 fn mappings(
@@ -75,9 +76,16 @@ fn mappings(
     scope: Scope,
     tags: *parser.Tags,
     depth: u8,
+    location: *Location,
 ) anyerror!void {
     if (depth >= 16) return error.TooDeep;
     for (layer.keys(), layer.values()) |key, value| {
+        // Report only structural keys, never environment or label entries.
+        errdefer switch (scope) {
+            .services => location.service = key,
+            .service => location.field = key,
+            else => {},
+        };
         if (tags.fetchRemove(key.ptr)) |tag| {
             if (scope == .project and eq(key, "name")) return error.UnsupportedTag;
             if (tag.value == .reset or clearsList(scope, key, value)) {
@@ -104,10 +112,10 @@ fn mappings(
         }
         if (right == .object) {
             var merged: Map = if (left == .object) left.object else .empty;
-            try mappings(arena, &merged, right.object, child, tags, depth + 1);
+            try mappings(arena, &merged, right.object, child, tags, depth + 1, location);
             right = .{ .object = merged };
         } else if (left == .array and right == .array) {
-            right = try sequence(arena, scope, key, left.array, right.array);
+            right = try sequence(arena, scope, key, left.array, right.array, location);
         }
         try base.put(arena, key, right);
     }
@@ -159,6 +167,7 @@ fn sequence(
     key: Str,
     base: std.json.Array,
     layer: std.json.Array,
+    location: *Location,
 ) !Value {
     var items = base;
     const unique = (scope == .service and (eq(key, "ports") or eq(key, "volumes") or
@@ -171,7 +180,8 @@ fn sequence(
     // The first occurrence owns its position. Later files replace the entry.
     var indexed: Map = .empty;
     for ([_]std.json.Array{ base, layer }) |list| {
-        for (list.items) |item| {
+        for (list.items, 0..) |item, i| {
+            errdefer location.index = i;
             const id = try identity(arena, scope, key, item);
             try indexed.put(arena, id, item);
         }

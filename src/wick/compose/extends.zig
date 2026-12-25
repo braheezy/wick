@@ -37,14 +37,14 @@ pub fn apply(
     for (doc.services.keys(), doc.services.values()) |name, *service| {
         if (service.* != .object or !service.object.contains("extends")) continue;
         diagnostic.* = .{ .service = name, .field = "extends" };
-        try self.resolve(doc, service, 0);
+        try self.resolve(doc, service, 0, diagnostic);
         diagnostic.* = .{};
     }
 }
 
 // The services map never grows during traversal. Its stable value pointers
 // identify active edges even across repeated references to an external file.
-fn resolve(self: *Resolver, doc: Document, service: *Value, depth: usize) anyerror!void {
+fn resolve(self: *Resolver, doc: Document, service: *Value, depth: usize, diagnostic: *model.Diagnostic) anyerror!void {
     if (service.* != .object) return error.ExpectedService;
     const spec = service.object.get("extends") orelse return;
     if (depth == self.active.len) return error.InheritanceTooDeep;
@@ -67,12 +67,12 @@ fn resolve(self: *Resolver, doc: Document, service: *Value, depth: usize) anyerr
     const key = name orelse return error.MissingExtendedService;
     const source = if (file) |path| try self.load(doc.directory, path) else doc;
     const parent = source.services.getPtr(key) orelse return error.UnknownExtendedService;
-    try self.resolve(source, parent, depth + 1);
+    try self.resolve(source, parent, depth + 1, diagnostic);
     var result = try parser.duplicate(self.vars.arena, self.budget, parent.*);
     if (file != null) try rebase(self.vars.arena, source.directory, result.object);
     const removed = service.object.orderedRemove("extends");
     std.debug.assert(removed);
-    try merge.inherit(self.vars.arena, &result.object, service.object, doc.tags);
+    try merge.inherit(self.vars.arena, &result.object, service.object, doc.tags, diagnostic);
     service.* = result;
 }
 

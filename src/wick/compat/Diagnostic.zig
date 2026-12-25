@@ -1,11 +1,31 @@
 // One invocation borrows a canonical path and flag names from the schema.
-// Unknown spellings borrow argv only until the CLI prints the error.
+// Spellings and project locations borrow argv or the invocation arena.
 const std = @import("std");
 const help = @import("../cli/help.zig");
 const Str = []const u8;
 const Diagnostic = @This();
 const Kind = enum { arguments, command, unknown_command, flag, unknown_flag, missing, boolean, negative };
 
+pub const Location = struct {
+    service: ?Str = null,
+    field: ?Str = null,
+    index: ?usize = null,
+
+    fn render(self: Location, out: *std.Io.Writer) !void {
+        if (self.service == null and self.field == null) return;
+        try out.writeAll("\n       At ");
+        if (self.service) |name| try out.print("services.{s}", .{spelling(name)});
+        if (self.field) |field| {
+            if (self.service != null) try out.writeByte('.');
+            try out.writeAll(spelling(field));
+        }
+        if (self.index) |index| try out.print("[{d}]", .{index});
+    }
+};
+
+file: ?Str = null,
+location: Location = .{},
+reason: ?anyerror = null,
 compose: bool = false,
 path: Str = "",
 kind: Kind = .arguments,
@@ -44,6 +64,41 @@ fn helpPath(self: Diagnostic) Str {
     return "";
 }
 
+// Zig error tags are static. Split their words without printing argument
+// values or maintaining a second catalogue of Compose features.
+fn words(out: *std.Io.Writer, name: Str) !void {
+    for (name, 0..) |byte, i| {
+        const upper = std.ascii.isUpper(byte);
+        const next_lower = i + 1 < name.len and std.ascii.isLower(name[i + 1]);
+        const prev_upper = i > 0 and std.ascii.isUpper(name[i - 1]);
+        if (i > 0 and upper and (!prev_upper or next_lower)) try out.writeByte(' ');
+        const acronym = upper and !next_lower and (prev_upper or i + 1 < name.len);
+        try out.writeByte(if (acronym) byte else std.ascii.toLower(byte));
+    }
+}
+
+fn unsupportedFeature(err: anyerror) ?Str {
+    const name = @errorName(err);
+    return std.mem.cutPrefix(u8, name, "Unsupported") orelse std.mem.cutSuffix(u8, name, "Unsupported");
+}
+
+pub fn isCompatibilityError(err: anyerror) bool {
+    return err == error.Usage or err == error.NotYetSupported or unsupportedFeature(err) != null;
+}
+
+fn failure(out: *std.Io.Writer, err: anyerror) !void {
+    if (unsupportedFeature(err)) |label| {
+        try out.writeAll(" does not yet support ");
+        if (std.mem.endsWith(u8, label, "Field")) try out.writeAll("this ");
+        if (label.len == 0) try out.writeAll("this operation") else try words(out, label);
+        try out.writeByte('.');
+    } else {
+        try out.writeAll(" failed (");
+        try words(out, @errorName(err));
+        try out.writeAll(").");
+    }
+}
+
 pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: bool) !void {
     const root: Str = if (self.compose) "wick compose" else "wick";
     const bold: Str = if (color) "\x1b[1m" else "";
@@ -52,7 +107,9 @@ pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: b
     try out.print("{s}error{s}  {s}{s}", .{ red, reset, bold, root });
     if (self.path.len != 0) try out.print(" {s}", .{self.path});
     try out.writeAll(reset);
-    switch (self.kind) {
+    if (self.reason) |err| {
+        try failure(out, err);
+    } else switch (self.kind) {
         .command => try out.writeAll(" is not supported yet."),
         .unknown_command => try out.print(" has no command named '{s}'.", .{spelling(self.name)}),
         .unknown_flag => {
@@ -72,6 +129,11 @@ pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: b
             try out.writeByte('.');
         },
     }
+    if (self.file) |path| {
+        try out.print("\n       File {f}", .{std.zig.fmtString(path[0..@min(path.len, 160)])});
+        if (path.len > 160) try out.writeAll("...");
+    }
+    try self.location.render(out);
     const topic = self.helpPath();
     try out.print("\n       See {s}wick help{s}", .{ bold, if (self.compose) @as(Str, " compose") else "" });
     if (topic.len != 0) try out.print(" {s}", .{topic});
@@ -79,11 +141,12 @@ pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: b
 }
 
 pub fn show(self: Diagnostic, err: anyerror, mode: help.Color, env: std.process.Environ) bool {
-    if (err != error.Usage and err != error.NotYetSupported) return false;
+    var message = self;
+    if (err != error.Usage and err != error.NotYetSupported) message.reason = err;
     const color = help.useColor(mode, env, 2);
     var buffer: [1024]u8 = undefined;
     var output = std.Io.Writer.fixed(&buffer);
-    self.render(&output, color, err == error.NotYetSupported) catch return false;
+    message.render(&output, color, err == error.NotYetSupported) catch return false;
     @import("../client.zig").writeAll(2, output.buffered()) catch return false;
     return true;
 }

@@ -21,10 +21,7 @@ const Options = struct {
     diagnostic: ?*Diagnostic = null,
 };
 
-pub const Diagnostic = struct {
-    service: ?Str = null,
-    field: ?Str = null,
-};
+pub const Diagnostic = @import("../compat/Diagnostic.zig").Location;
 
 pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
     return normalizeFiles(arena, &.{input}, options);
@@ -73,7 +70,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         if (i == 0) {
             if (directives[i].count() != 0) return error.UnsupportedTag;
             project = layer;
-        } else try merge.apply(arena, &project, layer, &directives[i]);
+        } else try merge.apply(arena, &project, layer, &directives[i], diagnostic);
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
     var declaration: @import("network.zig").Declaration = .{};
@@ -137,7 +134,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     _ = try order(selected);
     if (selection.needsBuildGraph()) try @import("build_config.zig").validateGraph(selected);
     try @import("secrets.zig").normalize(arena, &project, options.directory);
-    try @import("resources.zig").normalize(arena, &project, options.directory);
+    try @import("resources.zig").normalize(arena, &project, options.directory, diagnostic);
     if (network) try normalizeNetwork(arena, &project, name, declaration);
     return .{ .object = project };
 }
