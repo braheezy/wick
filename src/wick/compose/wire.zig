@@ -134,6 +134,7 @@ pub const Container = struct {
 };
 
 pub const Snapshot = struct {
+    bind_home: ?Str = null,
     restart_policies: bool = false,
     service_pid: bool = false,
     host_pid: ?Str = null,

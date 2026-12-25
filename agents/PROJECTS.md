@@ -4,6 +4,28 @@ Use a disposable project and a trusted ARM64 image. A writable grant lets
 the container change or delete host files. Keep secrets and private state
 outside the project. Use a separate staging directory and image store.
 
+## Managed Mac binds
+
+The managed engine accepts binds below the user's home, `/Volumes` and
+`/private/tmp` (including `/tmp`). Only trusted clients should have access
+to the per-user socket. Avoid putting secrets in shared directories.
+An explicit engine project grant replaces these defaults.
+
+Each running container has up to eight independent bind trees. Bind
+sources are checked during create and pinned at start. An opaque tag
+derived from the slot and mount position names each tree in the guest.
+For a file bind the guest can look up just that basename. The filesystem
+worker selects a tree by FUSE node ID. Each tag has a separate ID range
+and advances its generation on reuse, including after failed starts.
+The lifecycle worker removes each tree under the filesystem lock before
+closing its descriptors on exit. The VM session releases any remaining
+trees after all workers join.
+
+Run `python3 src/wick/compose/sharing_test.py /opt/homebrew/bin/wick`
+with the Docker CLI installed to test several sources, concurrent projects,
+read-only and writable mounts, live edits and explicit grants in a disposable
+home. One fixture uses `network_mode: none` to avoid the single bridge limit.
+
 ## Reproduce on Apple Silicon
 
 Build the [paired kernel](KERNEL.md#shared-generation-experiment) with

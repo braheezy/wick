@@ -1,5 +1,5 @@
 // Docker Engine API v1.52 POST /containers/create, HostConfig.Binds and
-// HostConfig.Mounts. This fixture exposes exactly one pre-opened export.
+// HostConfig.Mounts. Managed binds receive independent live trees.
 const std = @import("std");
 pub const Mount = struct {
     Type: []const u8,
@@ -213,7 +213,8 @@ pub const Named = struct {
             if (self.relative.len != 0 or !self.no_copy or self.file != (kind == .socket)) return error.UnsupportedMount;
             return kind.check(self.target, self.read_only);
         }
-        if (self.source != .volume and !std.mem.eql(u8, self.name, "project"))
+        if (self.source != .volume and !std.mem.eql(u8, self.name, "project") and
+            !(self.source == .live and tagIndex(self.name) != null))
             return error.InvalidProject;
         if ((self.source == .replica or self.source == .disk) and !self.read_only) return error.ReadOnlyProject;
         if (self.relative.len != 0) {
@@ -235,7 +236,30 @@ pub const Named = struct {
     }
 };
 
+// Managed pools have 32 slots with eight mounts each. Only the opaque
+// slot/mount key and optional file basename cross the guest boundary.
+pub const trees = 32 * limit;
+pub fn tag(index: usize, buf: *[10]u8) []const u8 {
+    std.debug.assert(index < trees);
+    @memcpy(buf[0..7], "project");
+    buf[7] = '0' + @as(u8, @intCast(index / 100));
+    buf[8] = '0' + @as(u8, @intCast(index / 10 % 10));
+    buf[9] = '0' + @as(u8, @intCast(index % 10));
+    return buf;
+}
+
+pub fn tagIndex(name: []const u8) ?usize {
+    if (name.len != 10 or !std.mem.startsWith(u8, name, "project")) return null;
+    var index: usize = 0;
+    for (name[7..]) |ch| {
+        if (!std.ascii.isDigit(ch)) return null;
+        index = index * 10 + (ch - '0');
+    }
+    return if (index < trees) index else null;
+}
+
 pub const Project = struct {
+    managed_home: ?[]const u8 = null,
     path: []const u8,
     writable: bool,
     root_fd: ?i32 = null,
@@ -399,27 +423,32 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
             try result.validate();
             return result;
         }
-        if (!std.fs.path.isAbsolute(result.name)) return error.UnsupportedMount;
-        const allowed = project orelse return error.UnsupportedMount;
-        result.relative = try relativeSource(allowed.path, result.name);
-        if (result.relative.len != 0) {
-            if (allowed.replica or allowed.writeback) return error.NoExport;
-            result.file = try isFile(allowed.root_fd orelse return error.NoExport, result.relative);
-        }
-        if (!result.read_only and !allowed.writable) return error.ReadOnlyProject;
-        // Host paths stay out of the guest launch record.
-        if (allowed.persistent and (!volumes or !allowed.replica)) return error.UnsupportedMount;
-        if (allowed.replica) result.source = if (allowed.persistent) .disk else .replica;
-        if (allowed.writeback) {
-            if (!volumes or !allowed.writable or allowed.replica) return error.UnsupportedMount;
-            result.source = .writeback;
-        }
-        result.name = "project";
-        result.no_copy = true;
+        try liveSource(&result, project orelse return error.UnsupportedMount, volumes);
     } else if (!volumes) return error.UnsupportedMount;
     try result.validate();
     return result;
 }
+fn liveSource(result: *Named, allowed: Project, volumes: bool) !void {
+    if (!std.fs.path.isAbsolute(result.name)) return error.UnsupportedMount;
+    result.relative = try relativeSource(allowed.path, result.name);
+    if (allowed.managed_home) |home| {
+        result.file = try @import("shared_paths.zig").isFile(home, result.name);
+    } else if (result.relative.len != 0) {
+        if (allowed.replica or allowed.writeback) return error.NoExport;
+        result.file = try isFile(allowed.root_fd orelse return error.NoExport, result.relative);
+    }
+    if (!result.read_only and !allowed.writable) return error.ReadOnlyProject;
+    // Host paths stay out of the guest launch record.
+    if (allowed.persistent and (!volumes or !allowed.replica)) return error.UnsupportedMount;
+    if (allowed.replica) result.source = if (allowed.persistent) .disk else .replica;
+    if (allowed.writeback) {
+        if (!volumes or !allowed.writable or allowed.replica) return error.UnsupportedMount;
+        result.source = .writeback;
+    }
+    result.name = "project";
+    result.no_copy = true;
+}
+
 pub const volumes_max = 64;
 
 test "image volumes reject host paths, traversal, multiple mounts and unsupported options" {

@@ -18,6 +18,8 @@ const StoredMount = struct {
     target_len: u16,
     read_only: bool,
     bind: bool,
+    live: bool,
+    file: bool,
     created: bool,
 
     fn name(self: *const StoredMount) []const u8 {
@@ -106,6 +108,8 @@ pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
     for (self.mounts[0..entries.len], entries) |*entry, item| {
         entry.bind = item.source != .volume;
         entry.created = false;
+        entry.live = item.source == .live;
+        entry.file = item.file;
         if (entry.bind and item.source != .guest) {
             self.project = true;
             self.read_only = self.read_only and item.read_only;

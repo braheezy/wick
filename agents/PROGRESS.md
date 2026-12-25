@@ -163,7 +163,9 @@ state, operation and counts. Cached steps count toward completion.
 The tracker stores up to 16,384 vertices per solve. Later updates to tracked
 vertices set `limited` if additional vertices were skipped. Operation labels
 come from a fixed vocabulary to avoid exposing Dockerfile arguments.
-Build logs and diagnostics still go to stderr. Redirected
+Build logs and diagnostics go to stderr. With interactive progress and a
+terminal on stderr, build lines carry a colored target and dimmed output.
+Plain and redirected logs retain the original bytes. Redirected
 `wick compose build --progress=layers` prints individual step transitions.
 
 ```sh

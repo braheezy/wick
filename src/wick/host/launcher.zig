@@ -644,6 +644,13 @@ fn imageSession(
     defer if (wick_enabled and volumes_enabled) {
         if (feed) |stream| stream.close();
     };
+    // SAFETY: only the managed branch installs and tears down this callback.
+    var sharing: @import("Sharing.zig") = undefined;
+    if (trial.managed and trial.project == null) {
+        sharing = .{ .stage = root, .io = io };
+        try sharing.start(&server);
+    }
+    defer if (server.sharing != null) sharing.stop();
     server.writeback = trial.writeback;
     if (trial.project) |path| {
         server.project = .{

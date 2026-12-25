@@ -48,6 +48,7 @@ bindings: publish.Set = .{},
 requested_bindings: publish.Set = .{},
 vip_port: u16 = 0,
 volumes: bool = false,
+sharing: ?Sharing = null,
 project: ?mounts.Project = null,
 project_users: ProjectUsers = .{},
 workspace: ?*Workspace = null,
@@ -652,6 +653,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     defer std.heap.page_allocator.free(buffer);
     var out = std.Io.Writer.fixed(buffer);
     try std.json.Stringify.value(compose.Snapshot{
+        .bind_home = if (self.project) |project| project.managed_home else null,
         .runtime_secrets = self.pool.?.records[0].runtime_secrets,
         .parallelism = @min(compose.parallel_max, self.pool.?.all().len),
         .capacity = @intCast(self.pool.?.all().len),
@@ -1069,6 +1071,33 @@ fn reportExtraction(self: *Server, requested: bool, resume_root: bool) bool {
     return requested and !resume_root and self.pool != null and self.primary().guest_progress;
 }
 
+pub const Sharing = struct {
+    context: *anyopaque,
+    attach: *const fn (*anyopaque, usize, []const u8, bool, bool) anyerror!void,
+    release: *const fn (*anyopaque, usize) void,
+};
+
+pub const managed_trees = mounts.trees;
+pub const treeIndex = mounts.tagIndex;
+pub const shared_paths = @import("container/shared_paths.zig");
+
+fn startBinds(self: *Server) !void {
+    const shares = self.primary().sharing orelse return;
+    errdefer self.stopBinds();
+    for (self.detached.mounts[0..self.detached.mount_count], 0..) |*item, i| {
+        if (!item.live) continue;
+        const key = @as(usize, self.index) * mounts.limit + i;
+        try shares.attach(shares.context, key, item.source[0..item.source_len], item.file, item.read_only);
+    }
+}
+
+fn stopBinds(self: *Server) void {
+    const shares = self.primary().sharing orelse return;
+    for (self.detached.mounts[0..self.detached.mount_count], 0..) |*item, i| {
+        if (item.live) shares.release(shares.context, @as(usize, self.index) * mounts.limit + i);
+    }
+}
+
 fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !void {
     if (self.detached.pid_peer) |peer| {
         const target = self.pool.?.all()[peer.index];
@@ -1109,6 +1138,8 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !voi
         self.nat.?.release(self.bindings);
         self.bindings = self.requested_bindings;
     };
+    try self.startBinds();
+    errdefer self.stopBinds();
     if (self.reportExtraction(extract, resume_root)) {
         self.extraction = .{ .fd = fd, .pending = true };
     } else try respond(fd, "204 No Content", "");
@@ -1765,6 +1796,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.refresh = .idle;
     self.refresh_failures = 0;
     if (self.state == .running and self.detached.project) {
+        self.stopBinds();
         self.primary().project_users.update(self.project.?, self.detached.read_only, false);
     }
     self.execution.finish(self, 125);

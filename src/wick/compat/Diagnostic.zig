@@ -24,6 +24,7 @@ pub const Location = struct {
 };
 
 file: ?Str = null,
+bind_path: ?Str = null,
 location: Location = .{},
 reason: ?anyerror = null,
 compose: bool = false,
@@ -87,6 +88,17 @@ pub fn isCompatibilityError(err: anyerror) bool {
 }
 
 fn failure(out: *std.Io.Writer, err: anyerror) !void {
+    const reason: ?Str = switch (err) {
+        error.NetworkInUse => " cannot use a second private network. Wick currently supports one active Compose bridge.",
+        error.NoExport => " cannot access the Mac bind mount. Share its directory with --project-ro or --project-rw when starting the engine.",
+        error.AutomaticSharingUnavailable => " needs a shared Mac directory. Start the updated local Wick engine to enable automatic sharing.",
+        error.OutsideSharedDirectories => " cannot share this Mac path. Use a path under your home directory, /Volumes or /tmp, or start the engine with an explicit project directory.",
+        error.InvalidBindSource => " cannot open this Mac path. Check that it exists and is a directory or regular file without symlinks.",
+        error.PrivateRuntimeDirectory => " cannot mount Wick’s private files or a directory containing them. Choose a narrower Mac path.",
+        error.ReadOnlyProject => " needs write access to a read-only Mac directory. Mark the mount read-only or share the directory with --project-rw.",
+        else => null,
+    };
+    if (reason) |message| return out.writeAll(message);
     if (unsupportedFeature(err)) |label| {
         try out.writeAll(" does not yet support ");
         if (std.mem.endsWith(u8, label, "Field")) try out.writeAll("this ");
@@ -132,6 +144,10 @@ pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: b
     if (self.file) |path| {
         try out.print("\n       File {f}", .{std.zig.fmtString(path[0..@min(path.len, 160)])});
         if (path.len > 160) try out.writeAll("...");
+    }
+    if (self.bind_path) |path| {
+        try out.print("\n       Mac path {f}", .{std.zig.fmtString(path[0..@min(path.len, 256)])});
+        if (path.len > 256) try out.writeAll("...");
     }
     try self.location.render(out);
     const topic = self.helpPath();

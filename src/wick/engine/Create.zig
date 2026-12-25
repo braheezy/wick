@@ -25,6 +25,7 @@ private: bool = false,
 online: bool = false,
 bindings: publish.Set = .{},
 selected: mounts.List = .{},
+mount_tags: [mounts.limit][10]u8 = @splat(@splat(0)),
 monitored: bool = false,
 observer: bool = false,
 secret_conflict: ?[]const u8 = null,
@@ -265,6 +266,13 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     detached.tty = value.Tty;
     detached.read_only_root = host.ReadonlyRootfs;
     detached.setMounts(ctx.selected.slice());
+    if (self.primary().sharing != null) {
+        for (ctx.selected.entries[0..ctx.selected.len], 0..) |*item, i| {
+            if (item.source != .live) continue;
+            item.name = mounts.tag(@as(usize, self.index) * mounts.limit + i, &ctx.mount_tags[i]);
+            item.relative = if (item.file) std.fs.path.basename(item.relative) else "";
+        }
+    }
     detached.pid_peer = ctx.peer;
     detached.host_pid = ctx.host_pid;
     detached.explicit_private_pid = std.mem.eql(u8, host.PidMode, "private");

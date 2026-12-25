@@ -300,3 +300,49 @@ test "endpoint hyperlink closes before the service label and keeps plain text fa
     try std.testing.expectEqualStrings("  → \x1b]8;;" ++ url ++ "\x1b\\" ++ url ++ "\x1b]8;;\x1b\\  api-2\n", linked);
     try std.testing.expectEqualStrings("  → " ++ url ++ "  api-2\n", try endpointLine(&buf, url, "api", 2, false));
 }
+
+// One buffer per solve. A frame redraw must never land inside a log line.
+pub const BuildLogs = struct {
+    pending: [8192]u8 = @splat(0),
+    used: usize = 0,
+
+    pub fn push(self: *BuildLogs, target: Str, bytes: Str) !void {
+        if (display == null or isatty(2) != 1) return diagnostic(2, bytes);
+        var rest = bytes;
+        while (rest.len > 0) {
+            const part = rest[0..@min(rest.len, self.pending.len - self.used)];
+            const end = std.mem.indexOfScalar(u8, part, '\n');
+            const n = end orelse part.len;
+            @memcpy(self.pending[self.used..][0..n], part[0..n]);
+            self.used += n;
+            rest = rest[n + @as(usize, @intFromBool(end != null)) ..];
+            if (end != null or self.used == self.pending.len) try self.flush(target);
+        }
+    }
+
+    pub fn finish(self: *BuildLogs, target: Str) !void {
+        if (self.used > 0) try self.flush(target);
+    }
+
+    fn flush(self: *BuildLogs, target: Str) !void {
+        var buf: [8192 + 256]u8 = undefined;
+        const line_bytes = try buildLine(&buf, target, self.pending[0..self.used], color);
+        self.used = 0;
+        try diagnostic(2, line_bytes);
+    }
+};
+
+fn buildLine(buf: []u8, target: Str, payload: Str, styled: bool) !Str {
+    const label = target[0..@min(target.len, 128)];
+    const reset: Str = if (styled) "\x1b[0m" else "";
+    return std.fmt.bufPrint(buf, "  {s}{s}{s}{s} build │ {s}{s}\n", .{
+        if (styled) terminal.tint(target) else "", label,   reset,
+        if (styled) @as(Str, "\x1b[2m") else "",   payload, reset,
+    });
+}
+
+test "build lines retain indentation and reset dim styling" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("  web build │   Downloading\n", try buildLine(&buf, "web", "  Downloading", false));
+    try std.testing.expect(std.mem.endsWith(u8, try buildLine(&buf, "web", "ok", true), "\x1b[2m build │ ok\x1b[0m\n"));
+}

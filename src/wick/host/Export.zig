@@ -11,8 +11,8 @@ const abi = fs.abi;
 const Reply = fs.Reply;
 const PathPool = @import("PathPool.zig");
 const max_nodes = 4096;
-// The second pinned root has a separate path pool, descriptor table and
-// node ID range. The project never contains the launch or exec records.
+// Pinned bind roots have separate path pools, descriptor tables and node
+// ID ranges. They never contain the launch or exec records.
 const project_id = 1 << 62;
 const max_fds = 128; // Excludes the root, temporary path probes and directory streams.
 const bucket_count = 2 * max_nodes;
@@ -121,6 +121,13 @@ const scale_fixture = !@import("builtin").is_test and @import("options").scale;
 const profiling = @import("builtin").is_test or @import("options").tree_profile;
 profile: if (profiling) ?*Profile else void = if (profiling) null else {},
 project: ?*Export = null,
+// The lifecycle worker installs and retires trees between FUSE requests.
+table: ?*Table = null,
+single: [256]u8 = @splat(0),
+single_len: usize = 0,
+id_limit: u64 = write_bit,
+gate: c.pthread_mutex_t = .{},
+
 access: std.atomic.Value(u8) = .init(0),
 nodes: []Node = &.{},
 paths: PathPool = .{},
@@ -375,12 +382,20 @@ pub fn adoptProject(self: *Export, dir: std.Io.Dir) !void {
     self.generation = project_id / max_nodes + 1;
 }
 
+pub fn lockProject(self: *Export) void {
+    if (self.table != null and c.pthread_mutex_lock(&self.gate) != .SUCCESS) unreachable;
+}
+
+pub fn unlockProject(self: *Export) void {
+    if (self.table != null and c.pthread_mutex_unlock(&self.gate) != .SUCCESS) unreachable;
+}
+
 pub fn backend(self: *Export) fs.Device.Backend {
     return .{
         .context = self,
         .plus = self.plus,
         .buffered_reads = self.project != null and self.project.?.cache != null,
-        .request = request,
+        .request = if (self.table != null) guardedRequest else request,
         .reset = reset,
     };
 }
@@ -428,8 +443,13 @@ fn close(fd: c_int) void {
 
 fn reset(context: *anyopaque) void {
     const self: *Export = @ptrCast(@alignCast(context));
+    self.lockProject();
+    defer self.unlockProject();
     if (self.cache) |cache| cache.stamps = @splat(null);
     if (self.project) |tree| reset(tree);
+    if (self.table) |table| for (table.active) |item| {
+        if (item) |tree| reset(tree);
+    };
     for (&self.scans) |*scan| scan.finish();
     if (self.nodes.len == 0) return;
     for (self.owners) |slot| {
@@ -576,6 +596,88 @@ fn readAhead(self: *Export, node: *const Node, offset: u64) void {
     self.advised +|= 1;
 }
 
+// FUSE node IDs reserve bit 63 for writable handles and bit 62 for
+// projects. The next eight bits select a managed mount. Never reuse a
+// generation when an exited container's slot is assigned to another tree.
+pub const tree_count = 256;
+const stride = project_id / tree_count;
+pub const Table = struct {
+    index: *const fn ([]const u8) ?usize,
+    active: [tree_count]?*Export = @splat(null),
+    next: [tree_count]u64 = @splat(0),
+
+    pub fn install(self: *Table, key: usize, tree: *Export) !void {
+        if (self.active[key] != null) return error.ProjectInUse;
+        const base = project_id + key * stride;
+        const generation = @max(base / max_nodes, self.next[key]);
+        if (generation >= (base + stride) / max_nodes - 1) return error.OVERFLOW;
+        tree.nodes[0].id = generation * max_nodes;
+        tree.generation = generation + 1;
+        tree.id_limit = base + stride;
+        self.active[key] = tree;
+    }
+
+    pub fn remove(self: *Table, key: usize) ?*Export {
+        const tree = self.active[key] orelse return null;
+        self.next[key] = tree.generation;
+        self.active[key] = null;
+        return tree;
+    }
+
+    fn findTree(self: *Table, id: u64) ?*Export {
+        if (id < project_id or id >= write_bit) return null;
+        return self.active[(id - project_id) / stride];
+    }
+};
+
+pub fn openManaged(self: *Export, directory: []const u8) !void {
+    var buf: [1024]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&buf, "{s}", .{directory}, 0);
+    const flags: u32 = sdk.O_DIRECTORY | sdk.O_CLOEXEC | sdk.O_NOFOLLOW_ANY;
+    const fd = c.openat(c.AT.FDCWD, path.ptr, @bitCast(flags));
+    if (fd < 0) return error.OpenExport;
+    errdefer close(fd);
+    try self.adoptProject(.{ .handle = fd });
+}
+
+fn guardedRequest(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Reply) void {
+    const owner: *Export = @ptrCast(@alignCast(context));
+    owner.lockProject();
+    defer owner.unlockProject();
+    const table = owner.table.?;
+    if (header.nodeid == 1 and header.opcode == abi.FUSE_LOOKUP and body.len > 0 and body[body.len - 1] == 0) {
+        if (table.index(body[0 .. body.len - 1])) |key| {
+            const tree = table.active[key] orelse return reply.fail(.NOENT);
+            const root = tree.nodes[0];
+            // SAFETY: fstat initializes the metadata on success.
+            var stat: c.Stat = undefined;
+            if (c.fstat(root.fd, &stat) != 0) return reply.fail(.IO);
+            return reply.put(abi.fuse_entry_out{ .nodeid = root.id, .attr = tree.attr(root.id, stat) });
+        }
+    }
+    if (header.opcode == abi.FUSE_BATCH_FORGET or header.nodeid < project_id)
+        return request(owner, header, body, reply);
+    const tree = table.findTree(header.nodeid) orelse {
+        if (header.opcode == abi.FUSE_FORGET) return;
+        return reply.fail(.NOENT);
+    };
+    if (tree.single_len != 0 and header.nodeid == tree.nodes[0].id) {
+        switch (header.opcode) {
+            abi.FUSE_LOOKUP => if (body.len != tree.single_len + 1 or body[tree.single_len] != 0 or
+                !std.mem.eql(u8, body[0..tree.single_len], tree.single[0..tree.single_len])) return reply.fail(.NOENT),
+            abi.FUSE_GETATTR, abi.FUSE_FORGET => {},
+            else => return reply.fail(.ACCES),
+        }
+    }
+    request(tree, header, body, reply);
+}
+
+fn forgetTree(self: *Export, id: u64) *Export {
+    if (id < project_id) return self;
+    if (self.table) |table| return table.findTree(id) orelse self;
+    return self.project orelse self;
+}
+
 fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Reply) void {
     const owner: *Export = @ptrCast(@alignCast(context));
     const self = if (owner.project != null and header.nodeid >= project_id)
@@ -614,7 +716,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
         if (body.len - prefix != @as(usize, count) * size) return;
         for (0..count) |i| {
             const item = fs.decode(abi.fuse_forget_one, body[prefix + i * size ..][0..size]);
-            const target = if (item.nodeid >= project_id) owner.project orelse owner else owner;
+            const target = owner.forgetTree(item.nodeid);
             target.forget(item.nodeid, item.nlookup);
         }
         return;
@@ -828,9 +930,10 @@ fn verify(self: *Export, fd: c_int, relative: []const u8, head: Slot, stat: *c.S
     const started = self.begin();
     defer self.end(.verify, started);
     if (c.fstat(fd, stat) != 0) return error.IO;
+    if (self.single_len != 0 and !c.S.ISREG(stat.mode)) return error.ACCES;
     if (!c.S.ISDIR(stat.mode) and !c.S.ISREG(stat.mode)) return error.ACCES;
 
-    if (self.nodes[0].id == project_id and c.S.ISREG(stat.mode) and stat.nlink != 1) {
+    if (self.nodes[0].id >= project_id and c.S.ISREG(stat.mode) and stat.nlink != 1) {
         return error.ACCES;
     }
     const identity = Identity.from(stat);
@@ -928,7 +1031,7 @@ fn resolvePath(self: *Export, relative: [:0]const u8, prefetch: bool) !abi.fuse_
         };
     }
     if (prefetch and pressured) return error.MFILE;
-    const limit: u64 = if (self.nodes[0].id == project_id) write_bit else project_id;
+    const limit: u64 = if (self.nodes[0].id >= project_id) self.id_limit else project_id;
     if (self.generation >= limit / max_nodes) return error.OVERFLOW;
     const index = self.free.toggleFirstSet() orelse return error.MFILE;
     errdefer self.free.set(index);
@@ -1863,7 +1966,7 @@ comptime {
 }
 
 fn writable(self: *Export) bool {
-    if (self.nodes[0].id != project_id or self.access.load(.acquire) != 2) return false;
+    if (self.nodes[0].id < project_id or self.access.load(.acquire) != 2) return false;
     if (self.cache == null) return true;
     const changes = self.changes orelse return false;
     return Generation.isBalanced(changes.mode);
@@ -2284,4 +2387,27 @@ test "failed snapshot advice disables hints for the current stream" {
     tree.readAhead(&node, Reply.payload_max);
     try std.testing.expectEqual(0, tree.advised);
     try std.testing.expectEqual(0, cache.streams[0].limit);
+}
+
+test "managed tree IDs separate mounts and reject stale lookups after slot reuse" {
+    const Index = struct {
+        fn parse(_: []const u8) ?usize {
+            return null;
+        }
+    };
+    var table = Table{ .index = Index.parse };
+    var nodes = [_]Node{.{}};
+    var tree = Export{ .nodes = &nodes };
+    tree.free.unset(0);
+    try table.install(255, &tree);
+    const old = nodes[0].id;
+    try std.testing.expect(table.findTree(old) == &tree);
+    try std.testing.expect(table.findTree(old - stride) == null);
+    try std.testing.expect(table.findTree(write_bit) == null);
+    try std.testing.expectError(error.ProjectInUse, table.install(255, &tree));
+    try std.testing.expect(table.remove(255) == &tree);
+    try std.testing.expect(table.remove(255) == null);
+    try table.install(255, &tree);
+    try std.testing.expect(tree.find(old) == null);
+    try std.testing.expect(tree.find(nodes[0].id) == &nodes[0]);
 }

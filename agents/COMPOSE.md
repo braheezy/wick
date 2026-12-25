@@ -143,8 +143,8 @@ Services require `image`, [`build`](#building-services), or both. Supported form
 [environment files and interpolation](#environment-files-and-interpolation),
 short or long dependencies, the implicit or [named default network](#named-default-networks-and-extra-hosts) and `network_mode: none`. Wick also accepts absolute working
 directories, short TCP port mappings and [short and long mounts](#service-mounts).
-Relative sources resolve against the first file’s directory. Only a preauthorized export
-can be mounted. The configuration command never grants access. The parser treats non-null scalars as
+Relative sources resolve against the first file’s directory. The managed engine opens
+requested bind sources on demand. The configuration command never grants access. The parser treats non-null scalars as
 text. Use quoted strings for values subject to YAML type conversion. The parser
 rejects multiple documents per file and unsupported fields.
 Limits across the project are 16 files, 256 KiB and 8,192 parser events.
@@ -673,8 +673,23 @@ startup and live output from replica 2 while replica 1 stays idle.
 
 Combine live source, a nested dependency volume and a separate config file
 with the [Compose service volumes syntax](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/05-services.md#volumes).
-For this example, authorize `src` as the project export and attach a
-[volume disk](VOLUMES.md). Create `src/node_modules` and `src/app.ini`
+Managed Wick accepts Mac paths under your home directory, `/Volumes`
+and `/private/tmp`. Wick resolves `/tmp` to `/private/tmp`. Several
+projects can mount unrelated directories concurrently. A source may be
+outside the Compose directory. The same policy applies to Docker API
+clients. The separate network limit still allows only
+one private bridge at a time.
+
+Each mount opens its source when the container starts. Wick does not scan
+these roots or copy project files. Writes to writable binds change files on
+the Mac. Use `:ro` when possible. Wick rejects symlinks, missing paths and
+mounts that would include `~/.wick`, including a bind of your entire home.
+For a different directory or a stricter boundary, start the engine with
+`--project-ro DIR` or `--project-rw DIR`. This explicit grant replaces
+the default paths.
+
+For this example, use the managed local runtime with its [volume disk](VOLUMES.md).
+Create `src/node_modules` and `src/app.ini`
 on the Mac before startup.
 
 ```yaml
@@ -1479,7 +1494,7 @@ Short dependencies imply startup order only.
 
 The [pool](DETACHED.md#configurable-service-pool) supports 1 to 1000 slots,
 up to 128 distinct image bases,
-one private network, [local TCP ports](#local-tcp-ports), one export and up to eight mounts per service. Projects sharing a bridge must agree on its name and have distinct service aliases. Service names must be DNS labels, container
+one private network, [local TCP ports](#local-tcp-ports) and up to eight mounts per service. Projects sharing a bridge must agree on its name and have distinct service aliases. Service names must be DNS labels, container
 names at most 64 bytes and resolved volume names at most 24 bytes. Only the selected local tag is compared. Remote tag
 updates require a separate pull. Pool transfers run on a separate worker. Concurrent image
 mutations can return 409. Managed container identity is session-local. Image and volume

@@ -66,7 +66,10 @@ fn protect(fd: i32) !void {
 }
 
 fn liveTree(io: Io, volume: mounts.Named) !i32 {
-    var dir = try Io.Dir.openDirAbsolute(io, "/image/src/project", .{ .follow_symlinks = false });
+    try volume.validate();
+    var buffer: [40]u8 = undefined;
+    const source_path = try std.fmt.bufPrint(&buffer, "/image/src/{s}", .{volume.name});
+    var dir = try Io.Dir.openDirAbsolute(io, source_path, .{ .follow_symlinks = false });
     defer dir.close(io);
     if (volume.relative.len != 0) {
         var parts = std.mem.splitScalar(u8, volume.relative, '/');

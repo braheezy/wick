@@ -9,12 +9,14 @@ const write = output.diagnostic;
 const Request = @import("request.zig");
 pub const Progress = struct {
     a: u.A,
+    logs: output.BuildLogs = .{},
     target: u.Str = "build",
     build: @import("../progress/build.zig") = .{},
 
     fn vertex(self: *Progress, data: u.Str) !void {
         const err = try p.get(data, t.Vertex.@"error");
         if (err.len != 0) {
+            try self.logs.finish(self.target);
             try write(2, "ERROR ");
             try write(2, err);
             try write(2, "\n");
@@ -38,7 +40,7 @@ pub const Progress = struct {
         while (try rows.next()) |row| {
             switch (row.tag) {
                 t.StatusResponse.vertexes => try self.vertex(row.data),
-                t.StatusResponse.logs => try write(2, try p.get(row.data, t.VertexLog.msg)),
+                t.StatusResponse.logs => try self.logs.push(self.target, try p.get(row.data, t.VertexLog.msg)),
                 t.StatusResponse.warnings => try write(2, try p.get(row.data, t.VertexWarning.short)),
                 else => {},
             }

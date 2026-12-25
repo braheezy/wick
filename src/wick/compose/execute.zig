@@ -11,6 +11,7 @@ const report = @import("../progress/report.zig");
 const Str = []const u8;
 
 pub const Options = struct {
+    diagnostic: ?*@import("../compat/Diagnostic.zig") = null,
     commands: @import("commands.zig").Options,
     code: *u8,
     host: Str,
@@ -64,6 +65,7 @@ pub fn run(
         options.code.* = try options.commands.inspect(arena, options.command, project, snapshot, engine.path, &engine.response, out);
         return;
     }
+    try @import("sharing.zig").prepare(services, options, snapshot);
     // Preflight capacity, mounts and conflicts before touching any image.
     var steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
     if (startup) {
@@ -105,8 +107,7 @@ pub fn run(
         };
         try resolveCreates(arena, &engine, steps, options);
         if (options.command == .up or temporary != null) {
-            try checkSources(arena, snapshot, steps);
-            try checkPorts(snapshot, steps);
+            try checkResources(arena, snapshot, steps, options.diagnostic);
         }
         var entries: [wire.slots]Entry = undefined;
         if (temporary) |key| {
@@ -218,7 +219,8 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
 
 // Detect missing descendants before replacement. The engine repeats
 // the check against its pinned directory, independently of client input.
-fn checkSources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []const plan.Step) !void {
+fn checkResources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
+    try checkPorts(snapshot, steps);
     const root = snapshot.export_path orelse return;
     const sdk = @import("c");
     const mounts = @import("../container/mount.zig");
@@ -227,9 +229,11 @@ fn checkSources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []cons
     for (steps) |step| {
         if (step.action != .create and step.action != .start) continue;
         if (step.request == null) continue;
-        for (step.request.?.mounts_list) |item| {
+        for (step.request.?.mounts_list, 0..) |item, index| {
             if (!std.mem.eql(u8, item.Type, "bind")) continue;
             if (mounts.Guest.parse(item.Source) != null) continue;
+            errdefer @import("sharing.zig").report(diagnostic, step.service, index, item.Source);
+            if (snapshot.bind_home != null) continue;
             const relative = try mounts.relativeSource(root, item.Source);
             if (relative.len == 0) continue;
             if (fd < 0) {
@@ -237,7 +241,7 @@ fn checkSources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []cons
                 fd = sdk.open(path.ptr, sdk.O_DIRECTORY | sdk.O_CLOEXEC | sdk.O_NOFOLLOW);
                 if (fd < 0) return error.NoExport;
             }
-            _ = try mounts.isFile(fd, relative);
+            _ = mounts.isFile(fd, relative) catch return error.InvalidBindSource;
         }
     }
 }

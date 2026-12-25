@@ -12,6 +12,19 @@ bundle and pass `-Dkernel-dir=/absolute/path`. Run
 and both verified images in `zig-out/share/wick`. Use `wick-components`
 only for compilation checks without kernels.
 
+### Planned user configuration
+
+- Use `~/.config/wick/config.yaml` and reuse Wick’s existing YAML parser.
+  Keep runtime data, sockets and credentials under `~/.wick`. Migrate
+  `~/.wick/settings.json` without losing CPU, memory, disk or idle settings.
+- Support a configurable list of Mac mount roots with independent read-only
+  and writable permissions. Define override precedence and validate the
+  whole file before changing a running engine. Test restricted roots, invalid
+  YAML and upgrades with existing settings.
+- Support simultaneous independent Compose bridges with isolated DNS and
+  repeated service names. Verify two projects with default networks and
+  distinct Mac bind mounts can start and stop independently.
+
 ## Project compatibility priorities
 
 Use the project command inventory in COMPAT.md as acceptance cases. Keep

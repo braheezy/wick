@@ -303,6 +303,7 @@ pub fn run(
         const execute = @import("execute.zig");
         const offline = options.watch.enabled or (op == .build and (options.dry or builds.print));
         const execution = execute.Options{
+            .diagnostic = diagnostic,
             .commands = options.commands,
             .code = code,
             .host = if (environ.getPosix("DOCKER_HOST") == null and !offline)
