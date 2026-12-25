@@ -198,14 +198,14 @@ pub fn expose(arena: Allocator, value: *Value) !void {
     value.array.items.len = count;
 }
 
-pub fn ports(arena: Allocator, value: Value, scope: @import("scope.zig").Scope) !void {
+pub fn ports(arena: Allocator, value: Value) !void {
     if (value != .array or value.array.items.len == 0) return error.ExpectedPortList;
     for (value.array.items) |*item| {
         if (item.* != .string) return error.ExpectedShortPort;
         var spec = std.mem.splitScalar(u8, item.string, '/');
         const address = spec.first();
         const protocol = spec.next() orelse "tcp";
-        const supported = eq(u8, protocol, "tcp") or (scope == .config and eq(u8, protocol, "udp"));
+        const supported = eq(u8, protocol, "tcp") or eq(u8, protocol, "udp");
         if (!supported or spec.next() != null) {
             return error.UnsupportedProtocol;
         }

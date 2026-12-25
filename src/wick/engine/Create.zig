@@ -181,7 +181,7 @@ fn network(ctx: *Create) !Progress {
     const online = can_publish and (self.pool == null or bindings.len != 0);
     if (value.WickVIP != 0) {
         if (!private or value.WickCompose == null or bindings.contains(0)) return error.InvalidServiceVIP;
-        if (bindings.len > 1 or (bindings.len == 1 and bindings.entries[0].guest != value.WickVIP)) return error.InvalidServiceVIP;
+        if (bindings.len > 1 or (bindings.len == 1 and (bindings.entries[0].protocol != .tcp or bindings.entries[0].guest != value.WickVIP))) return error.InvalidServiceVIP;
     }
     ctx.external = external;
     ctx.private = private;

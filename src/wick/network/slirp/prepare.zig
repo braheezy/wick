@@ -33,6 +33,11 @@ pub fn main(init: std.process.Init) !void {
 
 fn adapt(a: Allocator, name: Str, file: Str) !Str {
     const eq = std.mem.eql;
+    // v4.9.8 ip_input.c ip_reass receives a null queue for the first
+    // fragment. Do not apply container_of until a queue exists.
+    if (eq(u8, name, "ip_input.c")) return replaceOnce(a, file, "struct ipas *first = container_of(q, struct ipas, ipq);\n    register struct ipas *cursor;", "struct ipas *first = q ? container_of(q, struct ipas, ipq) : NULL;\n    register struct ipas *cursor;");
+    if (eq(u8, name, "socket.c")) return udpForward(a, file);
+    if (eq(u8, name, "socket.h")) return replaceOnce(a, file, "    int32_t so_state;", "#define WICK_UDP_PEERS 64\n    uint16_t wick_port[WICK_UDP_PEERS];\n    int64_t wick_until[WICK_UDP_PEERS];\n    int32_t so_state;");
     if (eq(u8, name, "misc.c")) return selectMisc(a, file);
     if (eq(u8, name, "slirp.c")) return alignFrames(a, file, &.{ "arp_reply", "arp_req", "buf" });
     if (eq(u8, name, "ncsi.c")) return alignFrames(a, file, &.{"ncsi_reply"});
@@ -112,4 +117,35 @@ fn prepareSources(a: Allocator, io: Io, root: Io.Dir, src: Io.Dir, out: Io.Dir) 
         try text.writer.print("src/{s}\n{s}\n", .{ name, file[0 .. file.len - tail.len] });
     }
     return text.written();
+}
+
+// v4.9.8 socket.c sorecvfrom/sosendto. The normal vhost translation
+// denies host loopback. On a published IPv4 UDP socket, record only
+// verified loopback sources and restrict sends to those recent peers.
+fn replaceOnce(a: Allocator, file: Str, old: Str, new: Str) !Str {
+    if (std.mem.count(u8, file, old) != 1) return error.UnexpectedSocketLayout;
+    return std.mem.replaceOwned(u8, a, file, old, new);
+}
+
+fn udpForward(a: Allocator, file: Str) !Str {
+    const start = "void sorecvfrom(struct socket *so)";
+    const helpers = try replaceOnce(a, file, start, @embedFile("udp_peers.h") ++ "\n" ++ start);
+    const receive = try replaceOnce(a, helpers, "sotranslate_in(so, &saddr);",
+        \\if (wick_udp_forward(so)) {
+        \\                struct sockaddr_in *source = (struct sockaddr_in *)&saddr;
+        \\                if (saddr.ss_family != AF_INET || source->sin_addr.s_addr != loopback_addr.s_addr || !source->sin_port) {
+        \\                    m_free(m);
+        \\                    return;
+        \\                }
+        \\                wick_udp_receive(so, source);
+        \\            } else {
+        \\                sotranslate_in(so, &saddr);
+        \\            }
+    );
+    return replaceOnce(a, receive, "if (sotranslate_out(so, &addr) < 0) {",
+        \\if (wick_udp_forward(so)) {
+        \\        if (addr.ss_family != AF_INET || wick_udp_reply(so, (struct sockaddr_in *)&addr) < 0)
+        \\            return -1;
+        \\    } else if (sotranslate_out(so, &addr) < 0) {
+    );
 }

@@ -142,7 +142,7 @@ or runtime support.
 Services require `image`, [`build`](#building-services), or both. Supported forms include string and list commands and entrypoints,
 [environment files and interpolation](#environment-files-and-interpolation),
 short or long dependencies, the implicit or [named default network](#named-default-networks-and-extra-hosts) and `network_mode: none`. Wick also accepts absolute working
-directories, short TCP port mappings and [short and long mounts](#service-mounts).
+directories, short TCP and UDP port mappings and [short and long mounts](#service-mounts).
 Relative sources resolve against the first file’s directory. The managed engine opens
 requested bind sources on demand. The configuration command never grants access. The parser treats non-null scalars as
 text. Use quoted strings for values subject to YAML type conversion. The parser
@@ -155,8 +155,7 @@ After interpolation, includes and merges, each command validates the fields it u
   dependency ordering and shutdown settings. `down -v` also validates mounts.
 - `build` and `pull` check their image and build inputs independently of
   runtime settings. Config list flags validate the requested resource category.
-- Full `config` preserves short UDP port mappings. `up`, `run` and `plan`
-  reject UDP publishing until the engine can honor it.
+- Published ports accept TCP and UDP. The protocol participates in port conflict checks.
 Limits across the project are 16 files, 256 KiB and 8,192 parser events.
 Nesting is limited to 16 levels and the merged project to 128 services.
 The YAML scanner reads a whole file before emitting events. It has a separate
@@ -787,11 +786,11 @@ persistence and cleanup after a missing nested destination. A guest setup
 failure after detached start appears as exit 126. Inspect and remove the
 exited container or use `compose down`. Named volumes survive removal.
 
-## Local TCP ports
+## Local TCP and UDP ports
 
-Use short TCP syntax. Wick maps an omitted host address to `127.0.0.1`
+Use short syntax. The default protocol is TCP. Wick maps an omitted host address to `127.0.0.1`
 at launch. The normalized config preserves the omitted field for Compose
-comparison. A host port must be unique across the pool. A container port
+comparison. Each host port and protocol pair must be unique across the pool. A container port
 may be reused by other services or reached through multiple host ports.
 
 ```yaml
@@ -806,8 +805,9 @@ services:
 
 With `-Dwick-nat=true` the [pool relay](NETWORK.md#publish-local-services)
 supports eight mappings per service and 32 across the pool. VIP services
-still have one target. Wick rejects wildcard addresses, UDP and dynamic
-port allocation. `wick compose ps`, `docker ps`, `docker port` and inspect
+still have one TCP target. Compose rejects wildcard addresses and dynamic
+port allocation. To publish both protocols on one number use
+`ports: ["5000:5000/tcp", "5000:5000/udp"]`. `wick compose ps`, `docker ps`, `docker port` and inspect
 report active bindings. Rebuild the Wick client and engine together.
 
 Planning detects duplicate assignments and accounts for retained services
@@ -1542,7 +1542,7 @@ Short dependencies imply startup order only.
 
 The [pool](DETACHED.md#configurable-service-pool) supports 1 to 1000 slots,
 up to 128 distinct image bases,
-one private network, [local TCP ports](#local-tcp-ports) and up to eight mounts per service. Projects sharing a bridge must agree on its name and have distinct service aliases. Service names must be DNS labels, container
+one private network, [local TCP and UDP ports](#local-tcp-and-udp-ports) and up to eight mounts per service. Projects sharing a bridge must agree on its name and have distinct service aliases. Service names must be DNS labels, container
 names at most 64 bytes and resolved volume names at most 24 bytes. Only the selected local tag is compared. Remote tag
 updates require a separate pull. Pool transfers run on a separate worker. Concurrent image
 mutations can return 409. Managed container identity is session-local. Image and volume

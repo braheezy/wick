@@ -15,11 +15,13 @@ const publish = @import("publish.zig");
 const link = @import("link.zig");
 // One additional listener for private VIP traffic.
 const capacity = publish.per_pool + 1;
-pub const descriptors = capacity + 2 * max_flows;
-const Route = struct { fd: i32, target: u16, slot: ?u16, isolated: bool = false };
+const Datagrams = @import("Datagrams.zig");
+pub const descriptors = capacity + 2 * max_flows + Datagrams.capacity;
+const Route = struct { fd: i32, target: u16, slot: ?u16, protocol: publish.Protocol, isolated: bool = false };
 const Mask = std.StaticBitSet(max_flows);
 const flags = linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
 
+datagrams: Datagrams = .{},
 routes: [capacity]Route = undefined,
 count: usize = 0,
 port: u16 = 0,
@@ -37,14 +39,15 @@ fn close(fd: i32) void {
     if (fd >= 0 and linux.close(fd) != 0) std.process.exit(53);
 }
 
-fn socket() !i32 {
-    const raw = linux.socket(linux.AF.INET, linux.SOCK.STREAM | flags, 0);
+fn socket(protocol: publish.Protocol) !i32 {
+    const kind: u32 = if (protocol == .udp) linux.SOCK.DGRAM else linux.SOCK.STREAM;
+    const raw = linux.socket(linux.AF.INET, kind | flags, 0);
     if (raw > std.math.maxInt(i32)) return error.Socket;
     return @intCast(raw);
 }
 
-fn listen(ip: [4]u8, port: u16) !i32 {
-    const fd = try socket();
+fn listen(ip: [4]u8, port: u16, protocol: publish.Protocol) !i32 {
+    const fd = try socket(protocol);
     errdefer close(fd);
     const one: i32 = 1;
     const bytes = std.mem.asBytes(&one);
@@ -53,7 +56,7 @@ fn listen(ip: [4]u8, port: u16) !i32 {
     const address = net.address(ip, port);
     if (linux.bind(fd, @ptrCast(&address), @sizeOf(@TypeOf(address))) != 0)
         return error.BindFailed;
-    if (linux.listen(fd, max_flows) != 0) return error.ListenFailed;
+    if (protocol == .tcp and linux.listen(fd, max_flows) != 0) return error.ListenFailed;
     return fd;
 }
 
@@ -64,9 +67,9 @@ pub fn create() !*Balancer {
     return self;
 }
 
-fn add(self: *Balancer, ip: [4]u8, port: u16, target: u16, slot: ?u16) !void {
+fn add(self: *Balancer, ip: [4]u8, port: u16, target: u16, slot: ?u16, protocol: publish.Protocol) !void {
     if (self.count == capacity) return error.TooManyPorts;
-    self.routes[self.count] = .{ .fd = try listen(ip, port), .target = target, .slot = slot };
+    self.routes[self.count] = .{ .fd = try listen(ip, port, protocol), .protocol = protocol, .target = target, .slot = slot };
     self.count += 1;
 }
 
@@ -80,15 +83,15 @@ pub fn attach(self: *Balancer, index: u16, name: []const u8, port: u16, bindings
     }
     if (port == 0) {
         for (bindings.slice()) |b| {
-            try self.add(link.guest, b.host, b.guest, index);
+            try self.add(link.guest, b.host, b.guest, index, b.protocol);
             self.routes[self.count - 1].isolated = std.mem.eql(u8, name, @import("bridge.zig").standalone);
         }
         return;
     }
     const host = if (bindings.len == 0) 0 else bindings.entries[0].host;
     if (self.port == 0) {
-        try self.add(dns.vip, port, port, null);
-        if (host != 0) try self.add(link.guest, host, port, null);
+        try self.add(dns.vip, port, port, null, .tcp);
+        if (host != 0) try self.add(link.guest, host, port, null, .tcp);
         self.port = port;
         self.vip_host = host;
         self.name_len = name.len;
@@ -103,7 +106,10 @@ pub fn label(self: *const Balancer) []const u8 {
 }
 
 pub fn destroy(self: *Balancer) void {
-    for (self.routes[0..self.count]) |route| close(route.fd);
+    for (self.routes[0..self.count]) |route| {
+        if (route.protocol == .udp) self.datagrams.remove(route.fd);
+        close(route.fd);
+    }
     var iter = self.active.iterator(.{});
     while (iter.next()) |i| self.release(i);
     std.heap.page_allocator.destroy(self.buffers);
@@ -132,6 +138,7 @@ pub fn remove(self: *Balancer, slot: usize) void {
     for (self.routes[0..self.count]) |route| {
         const retire = if (route.slot) |index| index == slot else self.port == 0;
         if (retire) {
+            if (route.protocol == .udp) self.datagrams.remove(route.fd);
             close(route.fd);
         } else {
             self.routes[kept] = route;
@@ -251,7 +258,7 @@ fn accept(self: *Balancer, route: Route, backend_slot: ?u16, now: Timestamp) !vo
     const slot = backend_slot orelse return error.NoBackend;
     var unused = self.active.iterator(.{ .kind = .unset });
     const index = unused.next() orelse return error.Full;
-    const backend = try socket();
+    const backend = try socket(.tcp);
     errdefer close(backend);
     const addr = net.address(@import("bridge.zig").address(slot, route.isolated), route.target);
     const result = linux.connect(backend, &addr, @sizeOf(@TypeOf(addr)));
@@ -278,7 +285,7 @@ pub fn prepare(self: *const Balancer, polls: []linux.pollfd, now: Timestamp, del
         n += 2;
         delay.* = @import("../guest/stream_guest.zig").minimum(delay.*, flow.remaining(now));
     }
-    return n;
+    return n + self.datagrams.prepare(polls[n..], now, delay);
 }
 
 // Resolve old watches before accepting new sockets. One accept per listener
@@ -291,9 +298,14 @@ pub fn step(self: *Balancer, polls: []const linux.pollfd, now: Timestamp, pool: 
         if (!keep) self.release(i);
         n += 2;
     }
-    std.debug.assert(n == polls.len);
+    self.datagrams.step(polls[n..], now);
     for (self.routes[0..self.count], polls[0..self.count]) |route, p| {
         if (p.revents & linux.POLL.IN == 0) continue;
+        if (route.protocol == .udp) {
+            const ip = @import("bridge.zig").address(route.slot.?, route.isolated);
+            self.datagrams.forward(route.fd, net.address(ip, route.target), now);
+            continue;
+        }
         const slot = if (route.slot) |index| index else self.select(pool);
         self.accept(route, slot, now) catch continue;
     }

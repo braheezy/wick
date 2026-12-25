@@ -230,7 +230,7 @@ fn normalizeService(
                 if (!std.fs.path.isAbsolute(try string(v.*))) return error.InvalidWorkingDirectory;
             },
             .expose => try @import("resources.zig").expose(arena, v),
-            .ports => try @import("resources.zig").ports(arena, v.*, scope),
+            .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},
             .develop => try @import("develop.zig").normalize(arena, directory, v, vars),
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),

@@ -816,7 +816,7 @@ test "Compose validates only fields needed by the requested operation" {
         try cmd.parse(arena, args);
         try std.testing.expectError(error.UnsupportedServiceField, model.normalize(arena, yaml, .{ .fallback = "demo", .scope = cmd.scope() }));
     }
-    try std.testing.expectError(error.UnsupportedProtocol, model.normalize(arena, "services: {es: {image: alpine, ports: ['5000:5000/udp']}}", .{ .fallback = "demo", .scope = .launch }));
+    try std.testing.expectError(error.UnsupportedProtocol, model.normalize(arena, "services: {es: {image: alpine, ports: ['5000:5000/sctp']}}", .{ .fallback = "demo", .scope = .launch }));
     const config = try model.normalize(arena, "services: {es: {image: alpine, container_name: es}}", .{ .fallback = "demo", .scope = .config });
     try std.testing.expectEqualStrings("es", config.object.get("services").?.object.get("es").?.object.get("container_name").?.string);
     try std.testing.expectError(error.UnknownServiceField, model.normalize(arena, "services: {es: {imag: x}}", .{ .fallback = "demo", .scope = .inspect }));

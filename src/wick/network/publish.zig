@@ -1,7 +1,16 @@
 // Docker Engine v1.52 ContainerCreate, HostConfig.PortBindings.
 const std = @import("std");
 const HostConfig = @import("../container/mount.zig").HostConfig;
-pub const Binding = struct { host: u16, guest: u16 };
+pub const Protocol = enum { tcp, udp };
+pub const Binding = struct {
+    host: u16,
+    guest: u16,
+    protocol: Protocol = .tcp,
+
+    pub fn key(self: Binding) usize {
+        return @as(usize, @backingInt(self.protocol)) * 65536 + self.host;
+    }
+};
 
 fn port(text: []const u8) !u16 {
     if (text.len == 0 or text.len > 5 or text[0] == '0') return error.InvalidPort;
@@ -29,9 +38,14 @@ pub const Set = struct {
     fn request(self: *Set, b: Binding) !void {
         if (self.len == per_service) return error.TooManyPorts;
         if (b.guest == 0) return error.InvalidPort;
-        if (b.host != 0 and self.contains(b.host)) return error.DuplicatePort;
+        if (b.host != 0 and self.containsBinding(b)) return error.DuplicatePort;
         self.entries[self.len] = b;
         self.len += 1;
+    }
+
+    pub fn containsBinding(self: *const Set, binding: Binding) bool {
+        for (self.slice()) |b| if (b.key() == binding.key()) return true;
+        return false;
     }
 
     pub fn contains(self: *const Set, host: u16) bool {
@@ -56,7 +70,7 @@ pub const Set = struct {
 
     pub fn conflicts(self: *const Set, other: *const Set) bool {
         for (self.slice()) |a| {
-            if (a.host != 0 and other.contains(a.host)) return true;
+            if (a.host != 0 and other.containsBinding(a)) return true;
         }
         return false;
     }
@@ -70,8 +84,10 @@ pub fn parse(host: HostConfig, allowed: bool) !Set {
     if (!allowed or ports.object.count() > per_service) return error.UnsupportedPublish;
     var result = Set{};
     for (ports.object.keys(), ports.object.values()) |key, list| {
-        const raw = std.mem.cutSuffix(u8, key, "/tcp") orelse return error.UnsupportedProtocol;
-        const target = try port(raw);
+        var parts = std.mem.splitScalar(u8, key, '/');
+        const target = try port(parts.first());
+        const protocol = std.meta.stringToEnum(Protocol, parts.next() orelse "") orelse return error.UnsupportedProtocol;
+        if (parts.next() != null) return error.UnsupportedProtocol;
         if (list != .array or list.array.items.len == 0) return error.InvalidBindings;
         for (list.array.items) |entry| {
             if (entry != .object or entry.object.count() != 2) return error.InvalidBindings;
@@ -80,7 +96,7 @@ pub fn parse(host: HostConfig, allowed: bool) !Set {
             if (ip != .string or !std.mem.eql(u8, ip.string, "127.0.0.1")) return error.NotLoopback;
             if (number != .string) return error.InvalidPort;
             const dynamic = number.string.len == 0 or std.mem.eql(u8, number.string, "0");
-            try result.request(.{ .guest = target, .host = if (dynamic) 0 else try port(number.string) });
+            try result.request(.{ .protocol = protocol, .guest = target, .host = if (dynamic) 0 else try port(number.string) });
         }
     }
     return result;
@@ -101,14 +117,14 @@ pub const Ports = struct {
         try writer.beginObject();
         for (self.bindings, 0..) |b, i| {
             for (self.bindings[0..i]) |prev| {
-                if (prev.guest == b.guest) break;
+                if (prev.guest == b.guest and prev.protocol == b.protocol) break;
             } else {
                 var key: [9]u8 = undefined;
                 var port_text: [5]u8 = undefined;
-                try writer.objectField(std.fmt.bufPrint(&key, "{d}/tcp", .{b.guest}) catch unreachable);
+                try writer.objectField(std.fmt.bufPrint(&key, "{d}/{s}", .{ b.guest, @tagName(b.protocol) }) catch unreachable);
                 try writer.beginArray();
                 for (self.bindings[i..]) |other| {
-                    if (other.guest != b.guest) continue;
+                    if (other.guest != b.guest or other.protocol != b.protocol) continue;
                     const number: []const u8 = if (other.host == 0) "" else std.fmt.bufPrint(&port_text, "{d}", .{other.host}) catch unreachable;
                     try writer.write(.{ .HostIp = "127.0.0.1", .HostPort = number });
                 }
@@ -119,7 +135,7 @@ pub const Ports = struct {
     }
 };
 
-test "only explicit loopback TCP publishing is accepted on a networked image" {
+test "only explicit loopback TCP and UDP publishing is accepted on a networked image" {
     const allocator = std.testing.allocator;
     const config = try std.json.parseFromSlice(HostConfig, allocator,
         \\{"NetworkMode":"default","PortBindings":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}
@@ -134,7 +150,7 @@ test "only explicit loopback TCP publishing is accepted on a networked image" {
     const bad = [_][]const u8{
         \\{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"}]}
         ,
-        \\{"80/udp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}
+        \\{"80/sctp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}
         ,
         \\{"80/tcp":[]}
         ,
@@ -197,4 +213,22 @@ test "dynamic loopback requests stay unresolved until start and relays are disjo
     try t.expect(!seen.isSet(vip.relays(0, true).entries[0].host));
     try t.expectEqual(vip.relays(0, true), vip.relays(1, true));
     try t.expectError(error.InvalidPort, vip.append(.{ .host = 0, .guest = 80 }));
+}
+
+test "TCP and UDP with identical numbers are distinct mappings" {
+    const t = std.testing;
+    var tcp: Set = .{};
+    var udp: Set = .{};
+    try tcp.append(.{ .host = 5000, .guest = 5000 });
+    try udp.append(.{ .host = 5000, .guest = 5000, .protocol = .udp });
+    try t.expect(!tcp.conflicts(&udp));
+    try tcp.append(udp.entries[0]);
+    try t.expect(tcp.conflicts(&udp));
+    try t.expectError(error.DuplicatePort, tcp.append(udp.entries[0]));
+    const bytes = try std.json.Stringify.valueAlloc(t.allocator, Ports{ .bindings = tcp.slice() }, .{});
+    defer t.allocator.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, bytes, .{});
+    defer parsed.deinit();
+    const decoded = try parse(.{ .NetworkMode = "wick", .PortBindings = parsed.value }, true);
+    try t.expectEqualSlices(Binding, tcp.slice(), decoded.slice());
 }

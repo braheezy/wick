@@ -107,10 +107,10 @@ fn ip(bytes: [4]u8) c.struct_in_addr {
 }
 
 // Darwin sys/socket.h and netinet/in.h. Ask the kernel for a loopback
-// candidate. libslirp 4.9.8 only accepts a port, not an open TCP listener.
+// candidate. libslirp 4.9.8 only accepts a port, not an open socket.
 // Its successful bind is authoritative. Retry a lost race as a whole set.
-fn candidate() !u16 {
-    const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+fn candidate(protocol: publish.Protocol) !u16 {
+    const fd = c.socket(c.AF_INET, if (protocol == .udp) c.SOCK_DGRAM else c.SOCK_STREAM, 0);
     if (fd < 0) return error.PortProbe;
     defer _ = c.close(fd);
     var addr = std.mem.zeroes(c.struct_sockaddr_in);
@@ -129,8 +129,8 @@ pub fn acquire(self: *Nat, requested: publish.Set, slot: ?u16, vip: bool) !publi
         var resolved = requested;
         for (requested.slice(), 0..) |b, i| {
             if (b.host != 0) continue;
-            const port = try candidate();
-            if (resolved.contains(port)) continue :attempts;
+            const port = try candidate(b.protocol);
+            if (resolved.containsBinding(.{ .host = port, .guest = b.guest, .protocol = b.protocol })) continue :attempts;
             resolved.entries[i].host = port;
         }
         var forwards = resolved;
@@ -186,12 +186,12 @@ fn complete(self: *Nat, state: Change) void {
 fn changeForwards(stack: *c.Slirp, bindings: publish.Set, op: Change) Change {
     for (bindings.slice(), 0..) |b, i| {
         if (op == .remove) {
-            if (c.slirp_remove_hostfwd(stack, 0, ip(link.local), b.host) != 0) return .failed;
+            if (c.slirp_remove_hostfwd(stack, @intFromBool(b.protocol == .udp), ip(link.local), b.host) != 0) return .failed;
             continue;
         }
-        if (c.slirp_add_hostfwd(stack, 0, ip(link.local), b.host, ip(link.guest), b.guest) == 0) continue;
+        if (c.slirp_add_hostfwd(stack, @intFromBool(b.protocol == .udp), ip(link.local), b.host, ip(link.guest), b.guest) == 0) continue;
         for (bindings.slice()[0..i]) |previous| {
-            if (c.slirp_remove_hostfwd(stack, 0, ip(link.local), previous.host) != 0) return .failed;
+            if (c.slirp_remove_hostfwd(stack, @intFromBool(previous.protocol == .udp), ip(link.local), previous.host) != 0) return .failed;
         }
         return .rejected;
     }

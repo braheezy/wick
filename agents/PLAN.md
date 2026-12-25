@@ -158,7 +158,7 @@ projects from running unchanged.
 
 | Order | Local workflow | Acceptance criteria |
 | --- | --- | --- |
-| 1 | Publish multiple ports | [Implemented](COMPOSE.md#local-tcp-ports). Verified five TCP mappings on three BusyBox services, host conflicts, listener rollback, independent restart, replacement and teardown. |
+| 1 | Publish multiple ports | [Implemented](COMPOSE.md#local-tcp-and-udp-ports). Verified five TCP mappings on three BusyBox services, host conflicts, listener rollback, independent restart, replacement and teardown. |
 | 2 | Mount source and dependencies together | [Implemented](COMPOSE.md#service-mounts). Verified a project bind, a nested dependency volume, a config file, a writable subdirectory and two cache views. Tested live edits, restart, denied paths and partial setup cleanup. |
 | 3 | Select local services | [Implemented](COMPOSE.md#profiles-and-service-selection). Verified profiles, explicit targets, transitive dependencies, `--no-deps`, isolated build inputs and preservation of unrelated containers. |
 | 4 | Inspect and run commands | [Implemented for non-interactive commands](COMPOSE.md#inspection-and-one-off-commands). Verified `ps`, multi-replica `logs -f`, `exec` and `run --rm` with output, exit status, interruption and cleanup on a disposable pool. |

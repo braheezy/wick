@@ -169,3 +169,75 @@ test "published port resolves ARP and completes a TCP handshake" {
     }
     return error.HandshakeTimeout;
 }
+
+// RFC 768 and RFC 791. An IPv4 UDP checksum of zero means omitted.
+fn udpReply(destination: u16) [43]u8 {
+    const gateway = [_]u8{ 0x52, 0x55 } ++ link.host;
+    var packet = gateway ++ link.guest_mac ++ [_]u8{ 8, 0, 0x45, 0, 0, 29, 0, 1, 0, 0, 64, 17, 0, 0 } ++
+        link.guest ++ link.host ++ [_]u8{ 0x1f, 0x90, 0, 0, 0, 9, 0, 0, 'u' };
+    @memcpy(packet[24..26], &checksum(packet[14..34]));
+    std.mem.writeInt(u16, packet[36..38], destination, .big);
+    return packet;
+}
+
+const UdpGuest = struct {
+    received: bool = false,
+    pub fn inject(self: *UdpGuest, bytes: []const u8) !void {
+        if (bytes.len >= 43 and bytes[23] == 17 and bytes[42] == 'q') self.received = true;
+    }
+};
+
+test "published UDP only replies to a recent sender on this listener" {
+    const c = @import("c");
+    var guest = UdpGuest{};
+    var nat = Nat{ .context = &guest, .wake = wake };
+    try nat.init();
+    defer nat.deinit();
+    var request = publish.Set{};
+    request.entries[0] = .{ .host = 0, .guest = 8080, .protocol = .udp };
+    request.len = 1;
+    const published = try nat.acquire(request, null, false);
+    defer nat.release(published);
+
+    var peers: [2]std.c.pollfd = @splat(.{ .fd = -1, .events = c.POLLIN });
+    defer for (peers) |peer| {
+        if (peer.fd >= 0) _ = c.close(peer.fd);
+    };
+    var addr = std.mem.zeroes(c.struct_sockaddr_in);
+    addr.sin_len = @sizeOf(@TypeOf(addr));
+    addr.sin_family = c.AF_INET;
+    addr.sin_addr.s_addr = @bitCast(link.local);
+    var ports: [2]u16 = undefined;
+    for (&peers, &ports) |*peer, *port| {
+        peer.fd = c.socket(c.AF_INET, c.SOCK_DGRAM, 0);
+        if (peer.fd < 0) return error.SocketFailed;
+        addr.sin_port = 0;
+        if (c.bind(peer.fd, @ptrCast(&addr), addr.sin_len) != 0) return error.BindFailed;
+        var len: c.socklen_t = addr.sin_len;
+        if (c.getsockname(peer.fd, @ptrCast(&addr), &len) != 0) return error.SocketFailed;
+        port.* = std.mem.bigToNative(u16, addr.sin_port);
+    }
+    addr.sin_port = std.mem.nativeToBig(u16, published.entries[0].host);
+    if (c.connect(peers[0].fd, @ptrCast(&addr), addr.sin_len) != 0) return error.ConnectFailed;
+    const gateway = [_]u8{ 0x52, 0x55 } ++ link.host;
+    var arp = gateway ++ link.guest_mac ++ [_]u8{ 8, 6, 0, 1, 8, 0, 6, 4, 0, 2 } ++
+        link.guest_mac ++ link.guest ++ gateway ++ link.host;
+    for (0..100) |_| {
+        try t.expect(Nat.transmit(&nat, &arp));
+        try nat.service(&guest);
+        if (guest.received) break;
+        try t.expectEqual(1, c.send(peers[0].fd, "q", 1, 0));
+        try std.Io.sleep(t.io, .fromMilliseconds(5), .awake);
+    }
+    try t.expect(guest.received);
+    var unsolicited = udpReply(ports[1]);
+    var allowed = udpReply(ports[0]);
+    try t.expect(Nat.transmit(&nat, &unsolicited));
+    try t.expect(Nat.transmit(&nat, &allowed));
+    try nat.service(&guest);
+    try t.expectEqual(1, std.c.poll(&peers, 2, 1000));
+    try t.expectEqual(0, peers[1].revents);
+    var byte: [1]u8 = undefined;
+    try t.expectEqual(1, c.recv(peers[0].fd, &byte, 1, c.MSG_DONTWAIT));
+    try t.expectEqual('u', byte[0]);
+}

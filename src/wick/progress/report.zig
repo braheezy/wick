@@ -235,14 +235,14 @@ fn endpointLine(buf: []u8, url: Str, service: Str, number: u16, link: bool) !Str
     return std.fmt.bufPrint(buf, "  → {s}  {s}-{d}\n", .{ url, service, number });
 }
 
-pub fn endpoint(service: Str, number: u16, host: u16, guest: u16) !void {
+pub fn endpoint(service: Str, number: u16, host: u16, guest: u16, protocol: @import("../network/publish.zig").Protocol) !void {
     var buf: [256]u8 = @splat(0);
-    const scheme: Str = switch (guest) {
+    const scheme: Str = if (protocol == .udp) "" else switch (guest) {
         80, 8080 => "http://",
         443 => "https://",
         else => "",
     };
-    const url = try std.fmt.bufPrint(&buf, "{s}127.0.0.1:{d}", .{ scheme, host });
+    const url = try std.fmt.bufPrint(&buf, "{s}127.0.0.1:{d}{s}", .{ scheme, host, if (protocol == .udp) @as(Str, "/udp") else "" });
     if (json()) {
         emit(.{ .action = "endpoint", .name = service, .replica = number, .phase = .completed, .detail = url });
     } else {

@@ -47,7 +47,7 @@ occupant of that slot. The live test exercises both directions on port
 ### Publish local services
 
 With `-Dwick-nat=true`, default and `--network wick` services can publish up
-to eight TCP mappings, with 32 host ports per pool. Stock Docker CLI
+to eight TCP or UDP mappings, with 32 host ports per pool. Stock Docker CLI
 requests use `-p 127.0.0.1:HOST:TARGET` or `-p 127.0.0.1::TARGET`.
 For an omitted or zero host port, Wick asks macOS for a loopback candidate
 at start. libslirp binds the port after the probe closes. Retry a lost
@@ -55,8 +55,23 @@ bind race up to four total attempts. Inspect reports the active mapping
 until stop. A subsequent start may pick a different port. Default-network
 publishers use a separate bridge at 10.75.0.0/22 without Compose DNS.
 Run `python3 src/wick/harness/ephemeral_test.py /path/to/wick` with an installed
-runtime to check concurrent HTTP listeners and restart. [Native Compose](COMPOSE.md#local-tcp-ports)
-also accepts `HOST:TARGET`. Only one service may own a given host port.
+runtime to check concurrent HTTP listeners and restart. [Native Compose](COMPOSE.md#local-tcp-and-udp-ports)
+also accepts `HOST:TARGET`. Each protocol reserves its host port independently.
+
+For UDP, libslirp forwards datagrams from Mac loopback to an IPv4 guest
+listener. Guest PID 1 uses a connected nonblocking socket per listener and
+source address pair. A shared buffer preserves datagram boundaries. The
+relay retains up to 64 peers across the VM, expires idle peers after two
+minutes, and closes the least recently used peer at capacity. Removing a
+listener retires its peers before descriptor reuse.
+
+The private libslirp v4.9.8 adapter records up to 64 recently observed
+source ports per UDP forward. Replies may reach only those loopback ports
+for two minutes after receipt. General host loopback access remains disabled.
+The adapter also defers fragment queue pointer arithmetic until a queue
+exists in `ip_input.c`. Run `zig build wick-nat-test` and
+`python3 src/wick/compose/udp_test.py` to test reply isolation and a mixed
+TCP/UDP service in a disposable VM.
 
 The first publisher starts libslirp. A single session worker submits bounded
 forwarding changes to the network thread through an atomic request and
@@ -74,7 +89,7 @@ its private address. Applications must listen on svc0 or all interfaces.
 Backends see the relay as the TCP peer. Ordinary established connections
 have no relay idle deadline until one side half-closes.
 
-Run the [port regression](COMPOSE.md#local-tcp-ports) and the
+Run the [port regression](COMPOSE.md#local-tcp-and-udp-ports) and the
 [integrated volume test](VOLUMES.md#two-service-check).
 
 ### Service VIP
@@ -162,7 +177,7 @@ networked image uses the dedicated VM's network namespace. An explicit
 
 The single-service probe accepts explicit TCP mappings such as
 `-p 127.0.0.1:18080:8080`. The service must listen on the guest interface
-or all guest addresses. Wildcard host addresses, automatic ports and UDP publishing are rejected. The [lifecycle limits](DETACHED.md)
+or all guest addresses. Wildcard host addresses are rejected. The [lifecycle limits](DETACHED.md)
 still apply. The tests establish functionality. No throughput comparison or
 concurrent container isolation claim follows from them.
 

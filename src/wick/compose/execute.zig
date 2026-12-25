@@ -261,17 +261,17 @@ fn checkResources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []co
 // another process races this check. macOS sys/socket.h and netinet/in.h.
 fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
     const c = @import("c");
-    var owned = std.StaticBitSet(65536).empty;
+    var owned = std.StaticBitSet(2 * 65536).empty;
     for (snapshot.containers) |container| {
         if (container.state != .running) continue;
-        for (container.bindings) |b| owned.set(b.host);
+        for (container.bindings) |b| owned.set(b.key());
     }
     for (steps) |step| {
         if (step.action != .create and step.action != .start) continue;
         if (step.request == null) continue;
         for (step.request.?.bindings) |b| {
-            if (owned.isSet(b.host)) continue;
-            const fd = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+            if (owned.isSet(b.key())) continue;
+            const fd = c.socket(c.AF_INET, if (b.protocol == .udp) c.SOCK_DGRAM else c.SOCK_STREAM, 0);
             if (fd < 0) return error.PortProbe;
             defer if (c.close(fd) != 0) std.process.exit(125);
             var addr = std.mem.zeroes(c.struct_sockaddr_in);
@@ -280,7 +280,7 @@ fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@
             addr.sin_addr.s_addr = @bitCast(@import("../network/link.zig").local);
             addr.sin_port = std.mem.nativeToBig(u16, b.host);
             const one: c_int = 1;
-            if (c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int)) != 0)
+            if (b.protocol == .tcp and c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int)) != 0)
                 return error.PortProbe;
             if (c.bind(fd, @ptrCast(&addr), addr.sin_len) != 0) {
                 const reason = std.c.errno(-1);
@@ -294,7 +294,7 @@ fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@
                     else => error.PortUnavailable,
                 };
             }
-            owned.set(b.host);
+            owned.set(b.key());
         }
     }
 }
@@ -644,7 +644,7 @@ fn endpoints(arena: std.mem.Allocator, engine: *Engine, active: []const Entry) !
     report.finish();
     for (active) |*entry| {
         const row = view.get(&entry.id) orelse continue;
-        for (row.bindings) |binding| try report.endpoint(entry.service, entry.number, binding.host, binding.guest);
+        for (row.bindings) |binding| try report.endpoint(entry.service, entry.number, binding.host, binding.guest, binding.protocol);
     }
 }
 

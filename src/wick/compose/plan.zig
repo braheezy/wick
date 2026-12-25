@@ -60,14 +60,14 @@ const Budget = struct {
     count: usize = 0,
     foreign_network: bool = false,
     legacy_publisher: bool = false,
-    hosts: [publish.per_pool]u16 = undefined,
+    hosts: [publish.per_pool]usize = undefined,
     host_count: usize = 0,
     vip: bool = false,
     bound: bool = false,
     reserved: Names = .{},
     aliases: Names = .{},
 
-    fn reserve(self: *Budget, host: u16) !void {
+    fn reserve(self: *Budget, host: usize) !void {
         for (self.hosts[0..self.host_count]) |used| if (host != 0 and host == used) return error.PublisherInUse;
         if (self.host_count == publish.per_pool) return error.TooManyPorts;
         self.hosts[self.host_count] = host;
@@ -142,7 +142,7 @@ const Inventory = struct {
             if (container.state != .exited and !(container.vip and budget.vip)) {
                 if (container.vip) budget.vip = true;
                 if (container.published and container.bindings.len == 0) budget.legacy_publisher = true;
-                for (container.bindings) |b| try budget.reserve(b.host);
+                for (container.bindings) |b| try budget.reserve(b.key());
             }
             if (container.bound) budget.bound = true;
         }
@@ -776,8 +776,10 @@ fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?publish.Ports
         // Short syntax with an omitted address is always local in Wick.
         const port = item.object;
         const host = try @import("resources.zig").port(port.get("published").?.string);
-        try budget.reserve(host);
-        binding.* = .{ .host = host, .guest = @intCast(port.get("target").?.integer) };
+        const protocol = std.meta.stringToEnum(publish.Protocol, port.get("protocol").?.string) orelse return error.UnsupportedProtocol;
+        if (vip != 0 and protocol == .udp) return error.UnsupportedServiceVIPProtocol;
+        binding.* = .{ .host = host, .guest = @intCast(port.get("target").?.integer), .protocol = protocol };
+        try budget.reserve(binding.key());
     }
     return .{ .bindings = bindings };
 }
