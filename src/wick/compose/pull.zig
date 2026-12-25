@@ -16,10 +16,10 @@ pub const Options = struct {
     policy: ?Policy = null,
     dry: bool = false,
 
-    pub fn parse(self: *Options, arena: Allocator, args: []const [:0]const u8, selection: *Selection) !void {
+    pub fn parse(self: *Options, arena: Allocator, args: []const [:0]const u8, selection: *Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
         selection.mode = .pull;
         selection.dependencies = false;
-        var scanner = @import("../compat/parser.zig").Compose.init(.pull, args);
+        var scanner = @import("../compat/parser.zig").Compose.init(.pull, args).reportTo(diagnostic);
         while (try scanner.next()) |token| {
             const flag = token.id orelse {
                 try selection.targets.put(arena, token.value, .null);

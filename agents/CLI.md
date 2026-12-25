@@ -118,6 +118,25 @@ Buildx commands and Wick extensions. Docker and Compose have separate roots.
 The matrix tracks parser acceptance of at least one form per flag. Value
 constraints, combinations and end-to-end behavior require separate tests.
 
+## Unsupported commands and flags
+
+The scanner records the canonical command path, the flag name and the
+shorthand used in an invocation-local [diagnostic](../src/wick/compat/Diagnostic.zig).
+The CLI writes the diagnostic to stderr and exits with status 1 before
+project discovery or engine startup. Known unsupported flags, unknown
+spellings and missing values have distinct messages. For example,
+`wick compose down -v` prints
+
+```text
+error  wick compose down does not yet support -v (--volumes).
+       Omit the flag to remove containers and keep named volumes.
+       See wick help compose down
+```
+
+Pass the diagnostic to new scanners with `reportTo` or `parseReporting`.
+Keep flag values and guest arguments out of messages. The help hint uses
+the Wick help catalog so it can fall back to a supported parent topic.
+
 ## Add a handler
 
 1. Find the canonical path and local flags with the inventory. The generator

@@ -30,10 +30,10 @@ pub const Options = struct {
     env: std.ArrayList(Str) = .empty,
     target: ?Str = null,
 
-    pub fn parse(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection) !void {
-        if (op == .exec or op == .run) return self.process(arena, op, args, selection);
+    pub fn parse(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
+        if (op == .exec or op == .run) return self.process(arena, op, args, selection, diagnostic);
         selection.mode = .lifecycle;
-        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .ps) .ps else .logs, args);
+        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .ps) .ps else .logs, args).reportTo(diagnostic);
         while (try scanner.next()) |token| {
             const value = token.value;
             const flag = token.id orelse {
@@ -69,9 +69,9 @@ pub const Options = struct {
         if (self.index.? == 0 or self.index.? > wire.slots) return error.Usage;
     }
 
-    fn process(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection) !void {
+    fn process(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
         selection.mode = if (op == .run) .startup else .lifecycle;
-        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .run) .run else .exec, args);
+        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .run) .run else .exec, args).reportTo(diagnostic);
         var remove = false;
         while (try scanner.next()) |token| {
             const value = token.value;
@@ -197,7 +197,7 @@ test "compose command validation stops at the guest command" {
     const arena = storage.allocator();
     var selection: @import("profiles.zig").Selection = .{};
     var opts: Options = .{};
-    try opts.parse(arena, .run, &.{ "--rm", "api", "test", "-t", "--no-deps" }, &selection);
+    try opts.parse(arena, .run, &.{ "--rm", "api", "test", "-t", "--no-deps" }, &selection, null);
     try std.testing.expect(selection.dependencies);
     try std.testing.expectEqualStrings("--no-deps", opts.argv[2]);
     for ([_]struct { plan.Command, []const [:0]const u8 }{
@@ -208,7 +208,7 @@ test "compose command validation stops at the guest command" {
         .{ .ps, &.{"--status=bad"} },
     }) |case| {
         var invalid: Options = .{};
-        try std.testing.expectError(error.Usage, invalid.parse(arena, case[0], case[1], &selection));
+        try std.testing.expectError(error.Usage, invalid.parse(arena, case[0], case[1], &selection, null));
     }
 }
 
@@ -223,7 +223,7 @@ test "compose exec user flags stop at the service name" {
     }) |args| {
         var selection: @import("profiles.zig").Selection = .{};
         var opts: Options = .{};
-        try opts.parse(storage.allocator(), .exec, args, &selection);
+        try opts.parse(storage.allocator(), .exec, args, &selection, null);
         try std.testing.expectEqualStrings("root", opts.user);
         try std.testing.expectEqualStrings("-u", opts.argv[1]);
     }

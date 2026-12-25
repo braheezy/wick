@@ -1,6 +1,7 @@
 // Docker CLI v29.10.2 and Compose v5.8.1, pflag flag.go parseLongArg/parseSingleShortArg.
 // Tokens borrow argv or static defaults. Each step consumes an argument or a short flag.
 const std = @import("std");
+pub const Diagnostic = @import("Diagnostic.zig");
 pub const Docker = Parser(@import("flags.zig"), false);
 pub const Compose = Parser(@import("compose/flags.zig"), true);
 const Text = [:0]const u8;
@@ -15,6 +16,7 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
         short: [:0]const u8 = "",
         positional: bool = false,
         check_support: bool = true,
+        diagnostic: ?*Diagnostic = null,
 
         pub const Match = struct {
             command: schema.Command,
@@ -23,7 +25,7 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
         };
 
         // Every edge consumes one argument. Resolve aliases in the current scope only.
-        pub fn resolve(root: schema.Command, args: Args) !Match {
+        pub fn resolve(root: schema.Command, args: Args, diagnostic: ?*Diagnostic) !Match {
             var command = root;
             var rest = args;
             while (rest.len != 0) {
@@ -32,23 +34,37 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
                 for (children) |child| {
                     if (!std.mem.eql(u8, child.name, rest[0])) continue;
                     command = child.command;
+                    if (diagnostic) |d| d.path = @tagName(command);
                     rest = rest[1..];
                     break;
-                } else return error.Usage;
+                } else {
+                    if (diagnostic) |d| d.record(.unknown_command, rest[0], 0);
+                    return error.Usage;
+                }
             }
             const table = schema.tables[@backingInt(command)];
             return .{ .command = command, .handler = table.handler, .rest = rest };
         }
 
-        pub fn reject(match: Match) !noreturn {
-            var scanner = init(match.command, match.rest);
-            scanner.check_support = false;
+        pub fn reject(match: Match, diagnostic: ?*Diagnostic) !noreturn {
+            var scanner = init(match.command, match.rest).reportTo(diagnostic);
+            scanner.check_support = match.command == .global;
+            if (diagnostic) |d| d.record(.command, "", 0);
+            // Help is a frontend option, absent from some upstream tables.
+            if (match.rest.len == 1 and @import("../cli/help.zig").flag(match.rest[0]))
+                return error.NotYetSupported;
             while (try scanner.next() != null) {}
             return error.NotYetSupported;
         }
 
         pub fn init(command: schema.Command, args: Args) Scanner {
             return .{ .table = schema.tables[@backingInt(command)], .rest = args };
+        }
+
+        pub fn reportTo(self: Scanner, diagnostic: ?*Diagnostic) Scanner {
+            var scanner = self;
+            scanner.diagnostic = diagnostic;
+            return scanner;
         }
 
         pub fn next(self: *Scanner) !?Token {
@@ -74,9 +90,10 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
             const key = if (compose and std.mem.eql(u8, raw, "no-TTY")) "no-tty" else raw;
             for (self.table.flags) |spec| {
                 if (std.mem.eql(u8, key, @tagName(spec.id))) {
-                    return try self.option(spec, arg[2 + raw.len ..]);
+                    return try self.option(spec, arg[2 + raw.len ..], 0);
                 }
             }
+            if (self.diagnostic) |d| d.record(.unknown_flag, arg[0 .. 2 + raw.len], 0);
             return error.Usage;
         }
 
@@ -92,16 +109,17 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
             for (self.table.flags) |spec| {
                 if (spec.short == 0 or spec.short != key) continue;
                 if (spec.kind == .boolean and !std.mem.startsWith(u8, self.short, "=")) {
-                    return self.option(spec, "");
+                    return self.option(spec, "", key);
                 }
                 const suffix = self.short;
                 self.short = "";
-                return self.option(spec, suffix);
+                return self.option(spec, suffix, key);
             }
+            if (self.diagnostic) |d| d.record(.unknown_flag, "", key);
             return error.Usage;
         }
 
-        fn option(self: *Scanner, spec: schema.Spec, suffix: [:0]const u8) !Token {
+        fn option(self: *Scanner, spec: schema.Spec, suffix: [:0]const u8, short: u8) !Token {
             const value = if (suffix.len != 0)
                 if (suffix[0] == '=') suffix[1..] else suffix
             else if (spec.kind == .boolean)
@@ -110,12 +128,23 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
                 spec.implicit
             else if (self.rest.len != 0)
                 self.take()
-            else
+            else {
+                if (self.diagnostic) |d| d.record(.missing, @tagName(spec.id), short);
                 return error.Usage;
-            if (self.check_support and !spec.handled) return error.NotYetSupported;
+            };
+            if (self.check_support and !spec.handled) {
+                if (self.diagnostic) |d| d.record(.flag, @tagName(spec.id), short);
+                return error.NotYetSupported;
+            }
             if (spec.kind == .boolean and !std.mem.eql(u8, value, "true")) {
-                if (!std.mem.eql(u8, value, "false")) return error.Usage;
-                if (self.check_support and !(compose and spec.id == .prune)) return error.NotYetSupported;
+                if (!std.mem.eql(u8, value, "false")) {
+                    if (self.diagnostic) |d| d.record(.boolean, @tagName(spec.id), short);
+                    return error.Usage;
+                }
+                if (self.check_support and !(compose and spec.id == .prune)) {
+                    if (self.diagnostic) |d| d.record(.negative, @tagName(spec.id), short);
+                    return error.NotYetSupported;
+                }
             }
             return .{ .id = spec.id, .boolean = spec.kind == .boolean, .value = value };
         }
@@ -146,6 +175,10 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
         }
 
         pub fn parse(comptime command: schema.Command, arena: std.mem.Allocator, args: Args, positionals: *std.ArrayList(Text)) !Options(command) {
+            return parseReporting(command, arena, args, positionals, null);
+        }
+
+        pub fn parseReporting(comptime command: schema.Command, arena: std.mem.Allocator, args: Args, positionals: *std.ArrayList(Text), diagnostic: ?*Diagnostic) !Options(command) {
             @setEvalBranchQuota(30000);
             const specs = comptime schema.tables[@backingInt(command)].flags;
             // SAFETY: The loop initializes every field from the same specs as Options.
@@ -153,7 +186,7 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
             inline for (specs) |spec| {
                 @field(options, @tagName(spec.id)) = if (spec.kind == .many) .empty else null;
             }
-            var scanner = init(command, args);
+            var scanner = init(command, args).reportTo(diagnostic);
             while (try scanner.next()) |token| {
                 const id = token.id orelse {
                     try positionals.append(arena, token.value);
@@ -194,7 +227,7 @@ test "every command edge, alias and local or inherited flag resolves in scope" {
         for (schema.tables, 0..) |table, i| {
             const command: schema.Command = @fromBackingInt(@intCast(i));
             for (table.children) |child| {
-                const result = try scanner.resolve(command, &.{child.name});
+                const result = try scanner.resolve(command, &.{child.name}, null);
                 try std.testing.expectEqual(child.command, result.command);
             }
             for (table.flags) |spec| {

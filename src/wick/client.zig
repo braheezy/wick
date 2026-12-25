@@ -55,7 +55,7 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
         return;
     }
     if (!std.mem.eql(u8, command, "compose")) {
-        const invocation = try @import("compat/docker.zig").parse(a, args);
+        const invocation = try parseDocker(a, args, mode, env);
         args = invocation.args;
         switch (invocation.handler) {
             .offline => return docker.config(a, env, args),
@@ -99,6 +99,15 @@ fn buildCommand(args: []const [:0]const u8, host: Str, environ: std.process.Envi
     try @import("compose/execute.zig").verifyEngine(host);
     const builder = @import("builder/buildx.zig"){ .host = host, .environ = environ };
     try builder.build(args);
+}
+
+fn parseDocker(a: std.mem.Allocator, args: []const [:0]const u8, mode: @import("cli/help.zig").Color, env: std.process.Environ) !@import("compat/docker.zig") {
+    var diagnostic = @import("compat/Diagnostic.zig"){};
+    return @import("compat/docker.zig").parseReporting(a, args, &diagnostic) catch |err| {
+        report.finish();
+        if (!diagnostic.show(err, mode, env)) return err;
+        std.process.exit(1);
+    };
 }
 
 fn composeCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ, colors: @import("cli/help.zig").Color) !u8 {

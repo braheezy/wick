@@ -26,6 +26,7 @@ test "parallel flag clamps to the preparation budget" {
     }
 }
 
+const Diagnostic = @import("../compat/Diagnostic.zig");
 const Scanner = @import("../compat/parser.zig").Compose;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
@@ -35,6 +36,7 @@ const Output = enum { json, profiles, services, images, volumes, networks, quiet
 // Arguments and parsed strings borrow argv or the invocation arena.
 // Complete validation before project discovery, environment reads or I/O.
 const Invocation = struct {
+    diagnostic: ?*Diagnostic = null,
     files: Files = .{},
     env_files: std.ArrayList(Str) = .empty,
     project: ?Str = null,
@@ -59,19 +61,22 @@ const Invocation = struct {
     output: Output = .json,
 
     fn parse(self: *Invocation, arena: Allocator, args: Args) !void {
-        var scanner = Scanner.init(.global, args);
+        var scanner = Scanner.init(.global, args).reportTo(self.diagnostic);
         const name = try self.global(arena, &scanner);
-        if (eq(u8, name, "plan")) return self.operation(arena, .plan, scanner.rest);
-        const matched = try Scanner.resolve(.global, args[args.len - scanner.rest.len - 1 ..]);
+        if (eq(u8, name, "plan")) {
+            if (self.diagnostic) |d| d.path = "plan";
+            return self.operation(arena, .plan, scanner.rest);
+        }
+        const matched = try Scanner.resolve(.global, args[args.len - scanner.rest.len - 1 ..], self.diagnostic);
         const flags = matched.rest;
         switch (matched.handler) {
-            .unsupported => try Scanner.reject(matched),
+            .unsupported => try Scanner.reject(matched, self.diagnostic),
             .global => return error.Usage,
-            .version => self.version = try @import("version.zig").parse(arena, flags),
+            .version => self.version = try @import("version.zig").parse(arena, flags, self.diagnostic),
             .pull => {
                 self.resolve_files = false;
                 self.pull = .{ .dry = self.dry };
-                try self.pull.?.parse(arena, flags, &self.selection);
+                try self.pull.?.parse(arena, flags, &self.selection, self.diagnostic);
                 try self.setProgress(self.pull.?.progress_mode);
             },
             .config => try self.config(flags),
@@ -93,11 +98,11 @@ const Invocation = struct {
         switch (op) {
             .logs, .ps, .exec, .run => {
                 if (self.dry) return error.Usage;
-                try self.commands.parse(arena, op, flags, &self.selection);
+                try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
                 if (self.commands.build) self.builds.mode = .force;
             },
             .build => {
-                try self.builds.parse(arena, flags);
+                try self.builds.parseReporting(arena, flags, self.diagnostic);
                 try self.setProgress(self.builds.progress_mode);
                 self.selection.mode = .build;
                 self.selection.targets = self.builds.names;
@@ -136,7 +141,7 @@ const Invocation = struct {
 
     fn config(self: *Invocation, flags: Args) !void {
         var selected = false;
-        var scanner = Scanner.init(.config, flags);
+        var scanner = Scanner.init(.config, flags).reportTo(self.diagnostic);
         while (try scanner.next()) |token| {
             const flag = token.id orelse return error.Usage;
             if (flag == .@"no-env-resolution") {
@@ -180,7 +185,7 @@ const Invocation = struct {
         const startup = op == .up or op == .plan;
         self.selection.mode = if (startup) .startup else .lifecycle;
         var detached = op == .plan;
-        var scanner = self.lifecycleScanner(op, flags);
+        var scanner = self.lifecycleScanner(op, flags).reportTo(self.diagnostic);
         while (try scanner.next()) |token| {
             const flag = token.id orelse {
                 try self.selection.targets.put(arena, token.value, .null);
@@ -251,8 +256,13 @@ pub fn run(
     code: *u8,
     colors: @import("../cli/help.zig").Color,
 ) !void {
-    var options: Invocation = .{};
-    try options.parse(arena, args);
+    var cli_error = Diagnostic{ .compose = true };
+    var options = Invocation{ .diagnostic = &cli_error };
+    options.parse(arena, args) catch |err| {
+        if (!cli_error.show(err, colors, environ)) return err;
+        code.* = 1;
+        return;
+    };
     if (options.version) |format| return @import("version.zig").write(out, format);
     const files = &options.files;
     const selection = &options.selection;
@@ -690,4 +700,33 @@ test "Compose progress respects option values and guest arguments" {
     try std.testing.expect(cmd.progress == null);
     cmd = .{};
     try std.testing.expectError(error.Usage, cmd.parse(arena, &.{ "pull", "--progress=quiet", "--progress=json" }));
+}
+
+test "Compose reports the rejected flag and a usable help path without values" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const Case = struct { args: Args, err: anyerror, message: Str, help: Str };
+    for ([_]Case{
+        .{ .args = &.{ "-f", "private", "down", "-v" }, .err = error.NotYetSupported, .message = "wick compose down does not yet support -v (--volumes).", .help = "compose down" },
+        .{ .args = &.{ "up", "--pull=private" }, .err = error.NotYetSupported, .message = "does not yet support --pull.", .help = "compose up" },
+        .{ .args = &.{ "up", "--detach=false" }, .err = error.NotYetSupported, .message = "--detach set to false", .help = "compose up" },
+        .{ .args = &.{ "scale", "--help" }, .err = error.NotYetSupported, .message = "compose scale is not supported yet", .help = "compose" },
+        .{ .args = &.{ "down", "-t" }, .err = error.Usage, .message = "requires a value for -t (--timeout)", .help = "compose down" },
+        .{ .args = &.{ "down", "--bad=private" }, .err = error.Usage, .message = "no flag named '--bad'", .help = "compose down" },
+        .{ .args = &.{ "up", "-dZ" }, .err = error.Usage, .message = "no flag named '-Z'", .help = "compose up" },
+        .{ .args = &.{"bogus\x1b[2J"}, .err = error.Usage, .message = "no command named '<invalid>'", .help = "compose" },
+    }) |case| {
+        var diagnostic = Diagnostic{ .compose = true };
+        var cmd = Invocation{ .diagnostic = &diagnostic };
+        try t.expectError(case.err, cmd.parse(storage.allocator(), case.args));
+        var buffer: [512]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        try diagnostic.render(&out, false, case.err == error.NotYetSupported);
+        const message = out.buffered();
+        try t.expect(std.mem.find(u8, message, case.message) != null);
+        try t.expect(std.mem.endsWith(u8, message, try std.fmt.allocPrint(storage.allocator(), "See wick help {s}\n", .{case.help})));
+        try t.expect(std.mem.find(u8, message, "private") == null);
+        try t.expect(std.mem.findScalar(u8, message, 0x1b) == null);
+    }
 }

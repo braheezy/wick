@@ -12,8 +12,12 @@ target: schema.Command,
 args: Args,
 
 pub fn parse(arena: std.mem.Allocator, args: Args) !Invocation {
-    const matched = try Scanner.resolve(.global, args);
-    if (matched.handler == .unsupported) try Scanner.reject(matched);
+    return parseReporting(arena, args, null);
+}
+
+pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@import("Diagnostic.zig")) !Invocation {
+    const matched = try Scanner.resolve(.global, args, diagnostic);
+    if (matched.handler == .unsupported) try Scanner.reject(matched, diagnostic);
     const target = schema.tables[@backingInt(matched.command)].target;
     // Buildx accepts a superset of the legacy Docker build options.
     if (matched.handler == .build) return .{ .handler = .build, .target = target, .args = args[args.len - matched.rest.len - 1 ..] };
@@ -24,7 +28,7 @@ pub fn parse(arena: std.mem.Allocator, args: Args) !Invocation {
         try argv.append(arena, path[space + 1 ..]);
     } else try argv.append(arena, path);
 
-    var scanner = Scanner.init(matched.command, matched.rest);
+    var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     while (try scanner.next()) |token| {
         if (token.id) |id| {
             try argv.append(arena, try std.fmt.allocPrintSentinel(arena, "--{s}", .{@tagName(id)}, 0));
@@ -93,4 +97,28 @@ test "unregistered commands fail before engine startup and reject invalid syntax
         &.{ "swarm", "init", "--advertise-addr" },
         &.{ "rm", "--", "--force" },
     }) |args| try t.expectError(error.Usage, parse(arena.allocator(), args));
+}
+
+test "Docker diagnostics identify nested commands and rejected flags without values" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const Diagnostic = @import("Diagnostic.zig");
+    for ([_]Args{
+        &.{ "container", "update", "--memory=128m", "private" },
+        &.{ "run", "--gpus=private", "alpine" },
+        &.{ "--host", "private", "ps" },
+    }, [_][]const u8{
+        "wick container update is not supported yet",
+        "wick run does not yet support --gpus",
+        "wick does not yet support --host",
+    }) |args, expected| {
+        var diagnostic = Diagnostic{};
+        try t.expectError(error.NotYetSupported, parseReporting(arena.allocator(), args, &diagnostic));
+        var buffer: [512]u8 = undefined;
+        var out = std.Io.Writer.fixed(&buffer);
+        try diagnostic.render(&out, false, true);
+        try t.expect(std.mem.find(u8, out.buffered(), expected) != null);
+        try t.expect(std.mem.find(u8, out.buffered(), "private") == null);
+    }
 }

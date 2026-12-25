@@ -27,7 +27,11 @@ pub const Options = struct {
     names: Map = .empty,
 
     pub fn parse(self: *Options, arena: Allocator, flags: []const [:0]const u8) !void {
-        var scanner = @import("../compat/parser.zig").Compose.init(.build, flags);
+        return self.parseReporting(arena, flags, null);
+    }
+
+    pub fn parseReporting(self: *Options, arena: Allocator, flags: []const [:0]const u8, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
+        var scanner = @import("../compat/parser.zig").Compose.init(.build, flags).reportTo(diagnostic);
         while (try scanner.next()) |token| {
             const arg = token.value;
             const flag = token.id orelse {

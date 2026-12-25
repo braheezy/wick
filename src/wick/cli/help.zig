@@ -191,6 +191,11 @@ pub fn parseColor(args: *Args) !Color {
     return std.meta.stringToEnum(Color, raw) orelse error.InvalidColor;
 }
 
+pub fn useColor(mode: Color, env: std.process.Environ, fd: c_int) bool {
+    return mode == .always or mode == .auto and isatty(fd) == 1 and
+        env.getPosix("NO_COLOR") == null and !eq(u8, env.getPosix("TERM") orelse "", "dumb");
+}
+
 pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: Args) !?Str {
     const explicit = args.len != 0 and eq(u8, args[0], "help");
     const path = if (explicit) args[1..] else if (args.len == 0 or (args.len == 1 and children(args[0]) != null)) args else blk: {
@@ -207,7 +212,7 @@ pub fn show(mode: Color, a: std.mem.Allocator, env: std.process.Environ, args: A
         }
     }
     var output: std.Io.Writer.Allocating = .init(a);
-    const color = mode == .always or mode == .auto and isatty(1) == 1 and env.getPosix("NO_COLOR") == null and !eq(u8, env.getPosix("TERM") orelse "", "dumb");
+    const color = useColor(mode, env, 1);
     const page = Page{ .out = &output.writer, .bold = if (color) "\x1b[1m" else "", .purple = if (color) "\x1b[38;5;141m" else "", .reset = if (color) "\x1b[0m" else "" };
     try page.render(path);
     return output.written();
