@@ -1,0 +1,104 @@
+"""Explicit Wick routes and accepted flag names. Missing entries fail closed."""
+
+# A handler accepts at least one form. Values and combinations remain policy.
+COMPOSE = {
+    "global": "dry-run env-file file parallel profile progress project-name",
+    "build": "build-arg builder dry-run no-cache print progress pull with-dependencies",
+    "config": "format images networks no-env-resolution profiles quiet services volumes",
+    "down": "dry-run remove-orphans timeout",
+    "exec": "env index no-tty user workdir",
+    "logs": "follow index no-color no-log-prefix tail timestamps",
+    "ps": "all format quiet services status",
+    "pull": "dry-run ignore-buildable ignore-pull-failures include-deps policy quiet",
+    "restart": "dry-run timeout",
+    "run": "build env no-deps no-tty rm service-ports workdir",
+    "start": "dry-run",
+    "stop": "dry-run timeout",
+    "up": ("build detach dry-run force-recreate no-build no-deps no-recreate "
+           "no-color no-log-prefix remove-orphans scale timeout timestamps wait watch"),
+    "version": "dry-run format short",
+    "watch": "dry-run no-up prune quiet",
+}
+
+
+PROCESS = "env interactive tty user workdir"
+CREATE = PROCESS + " entrypoint label name net network pid platform privileged publish rm volume"
+LIST = "all filter format no-trunc quiet"
+DOCKER = {
+    "attach": "no-stdin",
+    "build": "",  # Buildx handles its extended grammar.
+    "context": "",
+    "context create": "description docker",
+    "context inspect": "",
+    "context ls": "",
+    "context rm": "",
+    "context show": "",
+    "context use": "",
+    "cp": "",
+    "create": CREATE,
+    "diff": "",
+    "events": "",
+    "exec": PROCESS,
+    "export": "output",
+    "history": "format",
+    "images": LIST,
+    "info": "format",
+    "inspect": "format type",
+    "kill": "",
+    "load": "input",
+    "login": "password password-stdin username",
+    "logout": "",
+    "logs": "follow since tail timestamps until",
+    "pause": "",
+    "port": "",
+    "ps": LIST,
+    "pull": "quiet",
+    "rename": "",
+    "restart": "time timeout",
+    "rm": "force",
+    "rmi": "force",
+    "run": CREATE + " detach",
+    "save": "output",
+    "start": "",
+    "stats": "format no-stream",
+    "stop": "time timeout",
+    "tag": "",
+    "top": "",
+    "unpause": "",
+    "version": "format",
+    "wait": "",
+    "container prune": "filter force",
+    "image prune": "all filter force",
+    "network prune": "filter force",
+    "system df": "format",
+    "system prune": "all filter force",
+    "volume prune": "filter force",
+}
+for group in ("container", "image", "network", "volume"):
+    DOCKER[group + " inspect"] = "format"
+for group in ("network", "volume"):
+    DOCKER[group + " create"] = "driver label"
+    DOCKER[group + " ls"] = "filter format quiet"
+    DOCKER[group + " rm"] = "force"
+
+# Equivalent entry points use a single handler and flag policy.
+REDIRECT = {"container ls": "ps", "image ls": "images", "image rm": "rmi",
+            "system info": "info", "system events": "events"}
+for group, commands in {
+    "container": ("attach cp create diff exec export kill logs pause port rename "
+                  "restart rm run start stats stop top unpause wait"),
+    "image": "build history load pull save tag",
+}.items():
+    for name in commands.split():
+        REDIRECT[group + " " + name] = name
+
+
+def route(name, compose):
+    if compose:
+        return name if name in COMPOSE else "unsupported"
+    target = REDIRECT.get(name, name)
+    if target not in DOCKER:
+        return "unsupported"
+    if target.split()[0] in ("context", "login", "logout"):
+        return "offline"
+    return "build" if target == "build" else "engine"

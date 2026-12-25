@@ -1,0 +1,2463 @@
+{
+  "docker compose": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "all-resources": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "ansi": {
+        "default": "auto",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "compatibility": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "dry-run": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": true,
+        "short": "",
+        "type": "bool"
+      },
+      "env-file": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "file": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "f",
+        "type": "stringArray"
+      },
+      "insecure-registry": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "no-ansi": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "parallel": {
+        "default": "-1",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "profile": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "progress": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "project-directory": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "project-name": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "p",
+        "type": "string"
+      },
+      "verbose": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "version": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "v",
+        "type": "bool"
+      },
+      "workdir": {
+        "default": "",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": false,
+    "use": "compose"
+  },
+  "docker compose alpha": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {},
+    "hidden": true,
+    "interspersed": true,
+    "use": "alpha [COMMAND]"
+  },
+  "docker compose alpha generate": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "format": {
+        "default": "yaml",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "name": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "project-dir": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "generate [OPTIONS] [CONTAINERS...]"
+  },
+  "docker compose alpha viz": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "image": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "indentation-size": {
+        "default": "1",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "networks": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "ports": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "spaces": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "viz [OPTIONS]"
+  },
+  "docker compose attach": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "detach-keys": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "index": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "no-stdin": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "sig-proxy": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "attach [OPTIONS] SERVICE"
+  },
+  "docker compose bridge": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {},
+    "hidden": false,
+    "interspersed": true,
+    "use": "bridge CMD [OPTIONS]"
+  },
+  "docker compose bridge convert": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "output": {
+        "default": "out",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "o",
+        "type": "string"
+      },
+      "templates": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "transformation": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "t",
+        "type": "stringArray"
+      },
+      "yes": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "y",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "convert"
+  },
+  "docker compose bridge transformations": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {},
+    "hidden": false,
+    "interspersed": true,
+    "use": "transformations CMD [OPTIONS]"
+  },
+  "docker compose bridge transformations create": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "from": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "f",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "create [OPTION] PATH"
+  },
+  "docker compose bridge transformations list": {
+    "aliases": [
+      "ls"
+    ],
+    "disableParsing": false,
+    "flags": {
+      "format": {
+        "default": "table",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "list"
+  },
+  "docker compose build": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "build-arg": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "builder": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "check": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "compress": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "force-rm": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "memory": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "m",
+        "type": "bytes"
+      },
+      "no-cache": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-rm": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "parallel": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "print": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "progress": {
+        "default": "",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "provenance": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "pull": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "push": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      },
+      "sbom": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "ssh": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "with-dependencies": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "build [OPTIONS] [SERVICE...]"
+  },
+  "docker compose commit": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "author": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "a",
+        "type": "string"
+      },
+      "change": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "c",
+        "type": "list"
+      },
+      "index": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "message": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "m",
+        "type": "string"
+      },
+      "pause": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "p",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "commit [OPTIONS] SERVICE [REPOSITORY[:TAG]]"
+  },
+  "docker compose config": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "environment": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "format": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "hash": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "images": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "lock-image-digests": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "models": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "networks": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-consistency": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-env-resolution": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-interpolate": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-normalize": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-path-resolution": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "output": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "o",
+        "type": "string"
+      },
+      "profiles": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      },
+      "resolve-image-digests": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "services": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "variables": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "volumes": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "config [OPTIONS] [SERVICE...]"
+  },
+  "docker compose cp": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "all": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "archive": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "a",
+        "type": "bool"
+      },
+      "follow-link": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "L",
+        "type": "bool"
+      },
+      "index": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "cp [OPTIONS] SERVICE:SRC_PATH DEST_PATH|-\n\tdocker compose cp [OPTIONS] SRC_PATH|- SERVICE:DEST_PATH"
+  },
+  "docker compose create": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "build": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "force-recreate": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-build": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-recreate": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "pull": {
+        "default": "policy",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "quiet-pull": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "remove-orphans": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "scale": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "yes": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "y",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "create [OPTIONS] [SERVICE...]"
+  },
+  "docker compose docker-cli-plugin-hooks": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {},
+    "hidden": true,
+    "interspersed": true,
+    "use": "docker-cli-plugin-hooks"
+  },
+  "docker compose down": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "remove-orphans": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "rmi": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "timeout": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "t",
+        "type": "int"
+      },
+      "volumes": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "v",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "down [OPTIONS] [SERVICES]"
+  },
+  "docker compose events": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "json": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "since": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "until": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "events [OPTIONS] [SERVICE...]"
+  },
+  "docker compose exec": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "detach": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "d",
+        "type": "bool"
+      },
+      "env": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "e",
+        "type": "stringArray"
+      },
+      "index": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "interactive": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "i",
+        "type": "bool"
+      },
+      "no-tty": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "T",
+        "type": "bool"
+      },
+      "privileged": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "tty": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "t",
+        "type": "bool"
+      },
+      "user": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "u",
+        "type": "string"
+      },
+      "workdir": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "w",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": false,
+    "use": "exec [OPTIONS] SERVICE COMMAND [ARGS...]"
+  },
+  "docker compose export": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "index": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "output": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "o",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "export [OPTIONS] SERVICE"
+  },
+  "docker compose images": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "format": {
+        "default": "table",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "images [OPTIONS] [SERVICE...]"
+  },
+  "docker compose kill": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "remove-orphans": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "signal": {
+        "default": "SIGKILL",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "s",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "kill [OPTIONS] [SERVICE...]"
+  },
+  "docker compose logs": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "follow": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "f",
+        "type": "bool"
+      },
+      "index": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "no-color": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-log-prefix": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "since": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "tail": {
+        "default": "all",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "n",
+        "type": "string"
+      },
+      "timestamps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "t",
+        "type": "bool"
+      },
+      "until": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "logs [OPTIONS] [SERVICE...]"
+  },
+  "docker compose ls": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "all": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "a",
+        "type": "bool"
+      },
+      "filter": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "filter"
+      },
+      "format": {
+        "default": "table",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "ls [OPTIONS]"
+  },
+  "docker compose pause": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {},
+    "hidden": false,
+    "interspersed": true,
+    "use": "pause [SERVICE...]"
+  },
+  "docker compose port": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "index": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "protocol": {
+        "default": "tcp",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "port [OPTIONS] SERVICE [PRIVATE_PORT]"
+  },
+  "docker compose ps": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "all": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "a",
+        "type": "bool"
+      },
+      "filter": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "format": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "no-trunc": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "orphans": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      },
+      "services": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "status": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "ps [OPTIONS] [SERVICE...]"
+  },
+  "docker compose publish": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "app": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "insecure-registry": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "oci-version": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "resolve-image-digests": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "with-env": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "yes": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "y",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "publish [OPTIONS] REPOSITORY[:TAG]"
+  },
+  "docker compose pull": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "ignore-buildable": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "ignore-pull-failures": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "include-deps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-parallel": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "parallel": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "policy": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "pull [OPTIONS] [SERVICE...]"
+  },
+  "docker compose push": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "ignore-missing": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "ignore-push-failures": {
+        "default": "false",
+        "deprecated": true,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "include-deps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "push [OPTIONS] [SERVICE...]"
+  },
+  "docker compose restart": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "no-deps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "timeout": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "t",
+        "type": "int"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "restart [OPTIONS] [SERVICE...]"
+  },
+  "docker compose rm": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "all": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "a",
+        "type": "bool"
+      },
+      "force": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "f",
+        "type": "bool"
+      },
+      "stop": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "s",
+        "type": "bool"
+      },
+      "volumes": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "v",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "rm [OPTIONS] [SERVICE...]"
+  },
+  "docker compose run": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "build": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "cap-add": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "list"
+      },
+      "cap-drop": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "list"
+      },
+      "detach": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "d",
+        "type": "bool"
+      },
+      "entrypoint": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "env": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "e",
+        "type": "stringArray"
+      },
+      "env-from-file": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "interactive": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "i",
+        "type": "bool"
+      },
+      "label": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "l",
+        "type": "stringArray"
+      },
+      "name": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "no-deps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-recreate": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-tty": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "T",
+        "type": "bool"
+      },
+      "publish": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "p",
+        "type": "stringArray"
+      },
+      "pull": {
+        "default": "policy",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      },
+      "quiet-build": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "quiet-pull": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "remove-orphans": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "rm": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "service-ports": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "P",
+        "type": "bool"
+      },
+      "tty": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": true,
+        "implicit": "true",
+        "persistent": false,
+        "short": "t",
+        "type": "bool"
+      },
+      "use-aliases": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "user": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "u",
+        "type": "string"
+      },
+      "volume": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "v",
+        "type": "stringArray"
+      },
+      "workdir": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "w",
+        "type": "string"
+      }
+    },
+    "hidden": false,
+    "interspersed": false,
+    "use": "run [OPTIONS] SERVICE [COMMAND] [ARGS...]"
+  },
+  "docker compose scale": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "no-deps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "scale [SERVICE=REPLICAS...]"
+  },
+  "docker compose start": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "wait": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "wait-timeout": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "start [SERVICE...]"
+  },
+  "docker compose stats": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "aggregate": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "all": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "a",
+        "type": "bool"
+      },
+      "all-projects": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "format": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "no-stream": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-trunc": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "stats [OPTIONS] [SERVICE]"
+  },
+  "docker compose stop": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "timeout": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "t",
+        "type": "int"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "stop [OPTIONS] [SERVICE...]"
+  },
+  "docker compose top": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {},
+    "hidden": false,
+    "interspersed": true,
+    "use": "top [SERVICES...]"
+  },
+  "docker compose unpause": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {},
+    "hidden": false,
+    "interspersed": true,
+    "use": "unpause [SERVICE...]"
+  },
+  "docker compose up": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "abort-on-container-exit": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "abort-on-container-failure": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "always-recreate-deps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "attach": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "attach-dependencies": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "build": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "detach": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "d",
+        "type": "bool"
+      },
+      "exit-code-from": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "force-recreate": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "menu": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-attach": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "no-build": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-color": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-deps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-log-prefix": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-recreate": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "no-start": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "pull": {
+        "default": "policy",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "quiet-build": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "quiet-pull": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "remove-orphans": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "renew-anon-volumes": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "V",
+        "type": "bool"
+      },
+      "scale": {
+        "default": "[]",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "stringArray"
+      },
+      "timeout": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "t",
+        "type": "int"
+      },
+      "timestamps": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "wait": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "wait-timeout": {
+        "default": "0",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "int"
+      },
+      "watch": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "w",
+        "type": "bool"
+      },
+      "yes": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "y",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "up [OPTIONS] [SERVICE...]"
+  },
+  "docker compose version": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "format": {
+        "default": "",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "f",
+        "type": "string"
+      },
+      "short": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "version [OPTIONS]"
+  },
+  "docker compose volumes": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "format": {
+        "default": "table",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "",
+        "persistent": false,
+        "short": "",
+        "type": "string"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "q",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "volumes [OPTIONS] [SERVICE...]"
+  },
+  "docker compose wait": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "down-project": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "wait SERVICE [SERVICE...] [OPTIONS]"
+  },
+  "docker compose watch": {
+    "aliases": null,
+    "disableParsing": false,
+    "flags": {
+      "no-up": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "prune": {
+        "default": "true",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      },
+      "quiet": {
+        "default": "false",
+        "deprecated": false,
+        "hidden": false,
+        "implicit": "true",
+        "persistent": false,
+        "short": "",
+        "type": "bool"
+      }
+    },
+    "hidden": false,
+    "interspersed": true,
+    "use": "watch [SERVICE...]"
+  }
+}

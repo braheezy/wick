@@ -1,47 +1,8 @@
 // Docker Engine API v1.52 command routing.
 const std = @import("std");
 const Str = []const u8;
-pub const Command = enum {
-    attach,
-    container,
-    cp,
-    create,
-    diff,
-    events,
-    exec,
-    @"export",
-    history,
-    image,
-    images,
-    import,
-    info,
-    inspect,
-    kill,
-    load,
-    logs,
-    network,
-    pause,
-    port,
-    ps,
-    pull,
-    push,
-    rename,
-    restart,
-    rm,
-    rmi,
-    run,
-    save,
-    start,
-    stats,
-    stop,
-    system,
-    tag,
-    top,
-    unpause,
-    version,
-    volume,
-    wait,
-};
+const schema = @import("../compat/flags.zig");
+pub const Command = schema.EngineCommand;
 
 pub fn supports(name: Str) bool {
     return std.meta.stringToEnum(Command, name) != null;
@@ -118,26 +79,15 @@ pub fn validateName(name: Str) !void {
     if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidName;
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidName;
 }
-pub fn run(a: A, env: std.process.Environ, args: []const [:0]const u8) !void {
+pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker.zig")) !void {
     const host = env.getPosix("DOCKER_HOST") orelse try @import("local.zig").manage(a, env, .start);
     if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
     const path = host[7..];
-    var list = try convert(a, args);
+    const list = try convert(a, invocation.args);
     const r = try a.create(client.Response);
     r.* = .{};
-    if (list.len >= 2 and eq(u8, list[1], "inspect") and std.meta.stringToEnum(enum { container, image, volume, network }, list[0]) != null) {
-        return @import("inspect.zig").run(a, path, r, list);
-    }
-    if (eq(u8, list[0], "image") and list.len > 1) {
-        if (std.meta.stringToEnum(enum { pull, push, save, load, tag, history, import }, list[1]) != null) list = list[1..];
-    }
-    if (eq(u8, list[0], "container") and list.len > 1 and !eq(u8, list[1], "prune")) {
-        list = list[1..];
-        if (eq(u8, list[0], "ls")) return status(a, path, list);
-    }
-    const cmd = std.meta.stringToEnum(Command, list[0]) orelse return error.InvalidCommand;
-    switch (cmd) {
-        .inspect, .info, .version => try @import("inspect.zig").run(a, path, r, list),
+    switch (invocation.target) {
+        .inspect, .info, .version, .@"container inspect", .@"image inspect", .@"network inspect", .@"volume inspect" => try @import("inspect.zig").run(a, path, r, list),
         .attach => std.process.exit(try @import("process.zig").attach(a, path, list[1..], r)),
         .run, .create, .exec => std.process.exit(try @import("process.zig").run(a, env, path, list, r)),
         .pull => {
@@ -155,7 +105,7 @@ pub fn run(a: A, env: std.process.Environ, args: []const [:0]const u8) !void {
             }
             if (count == 0) return error.MissingImage;
         },
-        .ps, .images => try status(a, path, list),
+        inline .ps, .images => |cmd| try status(cmd, a, path, invocation.args[1..]),
         .logs => try logs(a, path, list[1..], r),
         .start, .stop, .restart, .pause, .unpause, .kill, .rm => try lifecycle(a, path, list, r),
         else => try @import("resources.zig").run(a, env, path, list, r),
@@ -191,43 +141,23 @@ fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     }
 }
 
-fn status(a: A, path: Str, args: []const Str) !void {
-    var all = false;
-    var quiet = false;
-    var full = false;
+fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]const u8) !void {
+    var names: std.ArrayList([:0]const u8) = .empty;
+    const options = try @import("../compat/parser.zig").Docker.parse(command, a, args, &names);
+    if (names.items.len != 0) return error.InvalidListOption;
+    const all = options.all orelse false;
+    const quiet = options.quiet orelse false;
+    const full = options.@"no-trunc" orelse false;
+    const template = options.format;
     var filters: std.json.ObjectMap = .empty;
-    var template: ?Str = null;
-    var i: usize = 1;
-    while (i < args.len) : (i += 1) {
-        const arg = args[i];
-        const key = std.mem.sliceTo(arg, '=');
-        if (eq(u8, key, "--format") or eq(u8, key, "--filter") or eq(u8, key, "-f")) {
-            const v = if (arg.len > key.len) arg[key.len + 1 ..] else blk: {
-                i += 1;
-                if (i == args.len) return error.MissingValue;
-                break :blk args[i];
-            };
-            if (eq(u8, key, "--format")) {
-                template = v;
-            } else {
-                const k = std.mem.sliceTo(v, '=');
-                if (k.len == 0 or k.len == v.len) return error.InvalidFilter;
-                const item = try filters.getOrPut(a, k);
-                if (!item.found_existing) item.value_ptr.* = .{ .object = .empty };
-                try item.value_ptr.object.put(a, v[k.len + 1 ..], .{ .bool = true });
-            }
-            continue;
-        }
-        if (eq(u8, arg, "--all") or eq(u8, arg, "-a")) {
-            all = true;
-        } else if (eq(u8, arg, "--quiet") or eq(u8, arg, "-q")) {
-            quiet = true;
-        } else if (eq(u8, arg, "-aq") or eq(u8, arg, "-qa")) {
-            all = true;
-            quiet = true;
-        } else if (eq(u8, arg, "--no-trunc")) full = true else return error.InvalidListOption;
+    for (options.filter.items) |value| {
+        const key = std.mem.sliceTo(value, '=');
+        if (key.len == 0 or key.len == value.len) return error.InvalidFilter;
+        const item = try filters.getOrPut(a, key);
+        if (!item.found_existing) item.value_ptr.* = .{ .object = .empty };
+        try item.value_ptr.object.put(a, value[key.len + 1 ..], .{ .bool = true });
     }
-    const images = eq(u8, args[0], "images");
+    const images = command == .images;
     const r = try a.create(client.Response);
     r.* = .{};
     var route: Str = if (images) "/images/json" else if (all) "/containers/json?all=1" else "/containers/json";

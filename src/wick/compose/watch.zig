@@ -28,22 +28,6 @@ pub const Options = struct {
     no_up: bool = false,
     prune: bool = false,
     quiet: bool = false,
-
-    pub fn parse(self: *Options, arg: Str) bool {
-        if (!self.standalone) {
-            if (!u.is(arg, "--watch", "-w")) return false;
-            self.enabled = true;
-        } else if (u.eq(u8, arg, "--no-up")) {
-            self.no_up = true;
-        } else if (u.eq(u8, arg, "--quiet")) {
-            self.quiet = true;
-        } else if (u.is(arg, "--prune", "--prune=true")) {
-            self.prune = true;
-        } else if (u.eq(u8, arg, "--prune=false")) {
-            self.prune = false;
-        } else return false;
-        return true;
-    }
 };
 
 const Rule = struct {

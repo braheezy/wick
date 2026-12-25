@@ -26,10 +26,11 @@ test "parallel flag clamps to the preparation budget" {
     }
 }
 
+const Scanner = @import("../compat/parser.zig").Compose;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const report = @import("../progress/report.zig");
-const Output = enum { json, profiles, services, images, quiet };
+const Output = enum { json, profiles, services, images, volumes, networks, quiet };
 
 // Arguments and parsed strings borrow argv or the invocation arena.
 // Complete validation before project discovery, environment reads or I/O.
@@ -58,30 +59,32 @@ const Invocation = struct {
     output: Output = .json,
 
     fn parse(self: *Invocation, arena: Allocator, args: Args) !void {
-        var index: usize = 0;
-        while (index < args.len and std.mem.startsWith(u8, args[index], "-")) : (index += 1) {
-            try self.global(arena, args, &index);
+        var scanner = Scanner.init(.global, args);
+        const name = try self.global(arena, &scanner);
+        if (eq(u8, name, "plan")) return self.operation(arena, .plan, scanner.rest);
+        const matched = try Scanner.resolve(.global, args[args.len - scanner.rest.len - 1 ..]);
+        const flags = matched.rest;
+        switch (matched.handler) {
+            .unsupported => try Scanner.reject(matched),
+            .global => return error.Usage,
+            .version => self.version = try @import("version.zig").parse(arena, flags),
+            .pull => {
+                self.resolve_files = false;
+                self.pull = .{ .dry = self.dry };
+                try self.pull.?.parse(arena, flags, &self.selection);
+                try self.setProgress(self.pull.?.progress_mode);
+            },
+            .config => try self.config(flags),
+            .watch => {
+                self.watch.standalone = true;
+                self.watch.enabled = true;
+                try self.operation(arena, .up, flags);
+            },
+            inline else => |handler| try self.operation(arena, @field(plan.Command, @tagName(handler)), flags),
         }
-        if (index == args.len) return error.Usage;
-        const name = args[index];
-        const tail = args[index + 1 ..];
-        const flags = if (eq(u8, name, "build") or eq(u8, name, "pull")) try self.progressFlags(arena, tail) else tail;
-        if (eq(u8, name, "version")) {
-            self.version = try @import("version.zig").parse(flags);
-            return;
-        }
-        if (eq(u8, name, "pull")) {
-            self.resolve_files = false;
-            self.pull = .{ .dry = self.dry };
-            return self.pull.?.parse(arena, flags, &self.selection);
-        }
-        if (eq(u8, name, "config")) return self.config(flags);
-        self.watch.standalone = eq(u8, name, "watch");
-        self.watch.enabled = self.watch.standalone;
-        const op = if (self.watch.standalone)
-            plan.Command.up
-        else
-            std.meta.stringToEnum(plan.Command, name) orelse return error.Usage;
+    }
+
+    fn operation(self: *Invocation, arena: Allocator, op: plan.Command, flags: Args) !void {
         self.command = op;
         self.resolve_files = switch (op) {
             .up, .plan, .run => true,
@@ -91,11 +94,11 @@ const Invocation = struct {
             .logs, .ps, .exec, .run => {
                 if (self.dry) return error.Usage;
                 try self.commands.parse(arena, op, flags, &self.selection);
+                if (self.commands.build) self.builds.mode = .force;
             },
             .build => {
-                const values = try arena.alloc(Str, flags.len);
-                for (flags, values) |arg, *v| v.* = arg;
-                try self.builds.parse(arena, values);
+                try self.builds.parse(arena, flags);
+                try self.setProgress(self.builds.progress_mode);
                 self.selection.mode = .build;
                 self.selection.targets = self.builds.names;
                 self.selection.dependencies = self.builds.dependencies;
@@ -105,142 +108,137 @@ const Invocation = struct {
         }
     }
 
-    fn progressFlags(self: *Invocation, arena: Allocator, args: Args) !Args {
-        var filtered: std.ArrayList([:0]const u8) = .empty;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            if (eq(u8, std.mem.sliceTo(args[i], '='), "--progress")) {
-                try self.global(arena, args, &i);
-            } else try filtered.append(arena, args[i]);
-        }
-        return filtered.items;
+    fn setProgress(self: *Invocation, value: ?Str) !void {
+        const mode = value orelse return;
+        if (self.progress != null) return error.Usage;
+        self.progress = std.meta.stringToEnum(report.Mode, mode) orelse return error.Usage;
     }
 
-    fn global(self: *Invocation, arena: Allocator, args: Args, index: *usize) !void {
-        const arg = args[index.*];
-        if (eq(u8, arg, "--dry-run")) {
-            self.dry = true;
-            return;
+    fn global(self: *Invocation, arena: Allocator, scanner: *Scanner) !Str {
+        while (try scanner.next()) |token| {
+            const value = token.value;
+            switch (token.id orelse return value) {
+                .progress => try self.setProgress(token.value),
+                .@"dry-run" => self.dry = true,
+                .profile => try self.selection.enabled.put(arena, value, .null),
+                .@"env-file" => try self.env_files.append(arena, value),
+                .parallel => {
+                    if (self.parallel != null) return error.Usage;
+                    self.parallel = try parallelLimit(value);
+                },
+                .file => try self.files.add(value),
+                .@"project-name" => self.project = value,
+                else => return error.NotYetSupported,
+            }
         }
-        const key = std.mem.sliceTo(arg, '=');
-        const value = if (key.len == arg.len)
-            try next(args, index)
-        else if (std.mem.startsWith(u8, key, "--"))
-            arg[key.len + 1 ..]
-        else
-            return error.Usage;
-
-        if (eq(u8, key, "--progress")) {
-            if (self.progress != null) return error.Usage;
-            self.progress = std.meta.stringToEnum(report.Mode, value) orelse return error.Usage;
-        } else if (eq(u8, key, "--profile")) {
-            try self.selection.enabled.put(arena, value, .null);
-        } else if (eq(u8, key, "--env-file")) {
-            try self.env_files.append(arena, value);
-        } else if (eq(u8, key, "--parallel")) {
-            if (self.parallel != null) return error.Usage;
-            self.parallel = try parallelLimit(value);
-        } else if (eq(u8, key, "-f") or eq(u8, key, "--file")) {
-            try self.files.add(value);
-        } else if (eq(u8, key, "-p") or eq(u8, key, "--project-name")) {
-            self.project = value;
-        } else return error.Usage;
+        return error.Usage;
     }
 
     fn config(self: *Invocation, flags: Args) !void {
         var selected = false;
-        var format = false;
-        for (flags) |arg| {
-            if (eq(u8, arg, "--no-env-resolution")) {
+        var scanner = Scanner.init(.config, flags);
+        while (try scanner.next()) |token| {
+            const flag = token.id orelse return error.Usage;
+            if (flag == .@"no-env-resolution") {
                 self.resolve_files = false;
-                continue;
-            }
-            if (format) {
-                if (!eq(u8, arg, "json")) return error.Usage;
-                format = false;
                 continue;
             }
             if (selected) return error.Usage;
             selected = true;
-            if (eq(u8, arg, "--format")) {
-                format = true;
-            } else if (eq(u8, arg, "--format=json")) {
-                self.output = .json;
-            } else if (eq(u8, arg, "--services")) {
-                self.output = .services;
-            } else if (eq(u8, arg, "--profiles")) {
-                self.output = .profiles;
-            } else if (eq(u8, arg, "--images")) {
-                self.output = .images;
-            } else if (eq(u8, arg, "-q") or eq(u8, arg, "--quiet")) {
-                self.output = .quiet;
-            } else return error.Usage;
+            self.output = switch (flag) {
+                .format => if (eq(u8, token.value, "json")) .json else return error.Usage,
+                .services => .services,
+                .profiles => .profiles,
+                .images => .images,
+                .volumes => .volumes,
+                .networks => .networks,
+                .quiet => .quiet,
+                else => return error.NotYetSupported,
+            };
         }
-        if (format) return error.Usage;
-        if (self.output == .services or self.output == .profiles) self.resolve_files = false;
+        // Compose v5.8.1 cmd/compose/config.go loads resource lists without
+        // resolving service env files.
+        switch (self.output) {
+            .services, .profiles, .networks, .volumes => self.resolve_files = false,
+            else => {},
+        }
+    }
+
+    fn lifecycleScanner(self: *const Invocation, op: plan.Command, flags: Args) Scanner {
+        return Scanner.init(switch (op) {
+            .plan => .up,
+            .up => if (self.watch.standalone) .watch else .up,
+            .down => .down,
+            .start => .start,
+            .stop => .stop,
+            .restart => .restart,
+            else => unreachable,
+        }, flags);
     }
 
     fn lifecycle(self: *Invocation, arena: Allocator, op: plan.Command, flags: Args) !void {
         const startup = op == .up or op == .plan;
         self.selection.mode = if (startup) .startup else .lifecycle;
         var detached = op == .plan;
-        var i: usize = 0;
-        while (i < flags.len) : (i += 1) {
-            const arg = flags[i];
-            if (eq(u8, std.mem.sliceTo(arg, '='), "--progress")) {
-                try self.global(arena, flags, &i);
-            } else if (op == .up and self.watch.parse(arg)) {
+        var scanner = self.lifecycleScanner(op, flags);
+        while (try scanner.next()) |token| {
+            const flag = token.id orelse {
+                try self.selection.targets.put(arena, token.value, .null);
                 continue;
-            } else if (eq(u8, arg, "--dry-run")) {
-                self.dry = true;
-            } else if (eq(u8, arg, "-t") or eq(u8, arg, "--timeout") or
-                std.mem.startsWith(u8, arg, "--timeout="))
-            {
-                if (op == .start or self.timeout_s != null) return error.Usage;
-                const raw = std.mem.cutPrefix(u8, arg, "--timeout=") orelse try next(flags, &i);
-                self.timeout_s = try @import("lifecycle.zig").seconds(raw);
-            } else if (!std.mem.startsWith(u8, arg, "-")) {
-                try self.selection.targets.put(arena, arg, .null);
-            } else if (eq(u8, arg, "--remove-orphans")) {
-                if (!startup and op != .down) return error.Usage;
-                self.remove_orphans = true;
-            } else if (!startup) {
-                return error.Usage;
-            } else if (eq(u8, arg, "-d") or eq(u8, arg, "--detach")) {
-                if (detached) return error.Usage;
-                detached = true;
-            } else if (eq(u8, arg, "--scale")) {
-                try self.scales.add(arena, try next(flags, &i));
-            } else if (std.mem.cutPrefix(u8, arg, "--scale=")) |scale| {
-                try self.scales.add(arena, scale);
-            } else if (eq(u8, arg, "--force-recreate")) {
-                if (self.preserve) return error.Usage;
-                self.force = true;
-            } else if (eq(u8, arg, "--no-recreate")) {
-                if (self.force) return error.Usage;
-                self.preserve = true;
-            } else if (op == .up and eq(u8, arg, "--wait")) {
-                self.wait_ready = true;
-            } else if (eq(u8, arg, "--no-deps")) {
-                self.selection.dependencies = false;
-            } else if (self.builds.mode != .auto) {
-                return error.Usage;
-            } else if (eq(u8, arg, "--build")) {
-                self.builds.mode = .force;
-            } else if (eq(u8, arg, "--no-build")) {
-                self.builds.mode = .never;
-            } else return error.Usage;
+            };
+            switch (flag) {
+                .progress => try self.setProgress(token.value),
+                .@"dry-run" => self.dry = true,
+                // Compose v5.8.1 cmd/compose/up.go. Wick log prefixes are plain text.
+                .@"no-color" => {},
+                .@"no-log-prefix" => self.commands.prefix = false,
+                .timestamps => self.commands.timestamps = true,
+                .@"no-up" => self.watch.no_up = true,
+                .quiet => self.watch.quiet = true,
+                .prune => self.watch.prune = if (eq(u8, token.value, "true"))
+                    true
+                else if (eq(u8, token.value, "false")) false else return error.Usage,
+                .timeout => {
+                    if (op == .start or self.timeout_s != null) return error.Usage;
+                    self.timeout_s = try @import("lifecycle.zig").seconds(token.value);
+                },
+                .@"remove-orphans" => {
+                    if (!startup and op != .down) return error.Usage;
+                    self.remove_orphans = true;
+                },
+                .detach => {
+                    if (detached) return error.Usage;
+                    detached = true;
+                },
+                .scale => try self.scales.add(arena, token.value),
+                .@"force-recreate" => {
+                    if (self.preserve) return error.Usage;
+                    self.force = true;
+                },
+                .@"no-recreate" => {
+                    if (self.force) return error.Usage;
+                    self.preserve = true;
+                },
+                .wait, .watch => {
+                    if (op != .up or self.watch.standalone) return error.Usage;
+                    if (flag == .wait) self.wait_ready = true else self.watch.enabled = true;
+                },
+                .@"no-deps" => self.selection.dependencies = false,
+                .build, .@"no-build" => {
+                    if (self.builds.mode != .auto) return error.Usage;
+                    self.builds.mode = if (flag == .build) .force else .never;
+                },
+                else => return error.NotYetSupported,
+            }
         }
+        try self.finishLifecycle(op, detached);
+    }
+
+    fn finishLifecycle(self: *Invocation, op: plan.Command, detached: bool) !void {
         if (self.watch.enabled) {
             if (detached or self.wait_ready or self.preserve) return error.Usage;
             if (self.watch.standalone and self.builds.mode == .auto) self.builds.mode = .force;
         } else self.foreground = op == .up and !detached and !self.wait_ready and !self.dry;
-    }
-
-    fn next(args: Args, index: *usize) ![:0]const u8 {
-        index.* += 1;
-        if (index.* == args.len) return error.Usage;
-        return args[index.*];
     }
 };
 
@@ -327,6 +325,10 @@ pub fn run(
             try vars.transform(&result, true);
             try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
             try out.writeByte('\n');
+        },
+        .volumes, .networks => {
+            const resources = result.object.get(@tagName(options.output)) orelse return;
+            for (resources.object.keys()) |key| try out.print("{s}\n", .{key});
         },
         .services, .images => {
             const services = result.object.get("services").?.object;
@@ -504,4 +506,188 @@ fn beginProgress(options: *Invocation, project: Str, environ: std.process.Enviro
         report.begin(mode, project, environ, colors);
     }
     return live;
+}
+
+test "generated Compose flags preserve service and guest boundaries" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{ "exec", "-TeA=1", "--env=B=2", "-w/tmp", "api", "echo", "-T", "--privileged" });
+    try t.expect(cmd.commands.no_tty);
+    try t.expectEqualStrings("/tmp", cmd.commands.directory);
+    try t.expectEqualStrings("A=1", cmd.commands.env.items[0]);
+    try t.expectEqualStrings("B=2", cmd.commands.env.items[1]);
+    try t.expectEqualStrings("--privileged", cmd.commands.argv[2]);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "run", "--rm", "--no-tty", "--", "api", "--", "--no-deps" });
+    try t.expect(cmd.commands.no_tty and cmd.selection.dependencies);
+    try t.expectEqualStrings("--", cmd.commands.argv[0]);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "api", "-dt3" });
+    try t.expect(!cmd.foreground and cmd.timeout_s == 3);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "down", "--timeout=4", "api", "--remove-orphans" });
+    try t.expect(cmd.remove_orphans and cmd.timeout_s == 4);
+}
+
+test "Compose distinguishes unsupported operations from malformed invocations" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    for ([_]Args{
+        &.{"scale"},
+        &.{ "down", "-v" },
+        &.{ "up", "--pull=always" },
+        &.{ "exec", "--privileged", "api", "sh" },
+        &.{ "run", "--rm", "--user=0", "api" },
+        &.{ "up", "--detach=false" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try t.expectError(error.NotYetSupported, cmd.parse(storage.allocator(), args));
+    }
+    for ([_]Args{
+        &.{"bogus"},
+        &.{ "down", "--scale=api=2" },
+        &.{ "up", "--detach=maybe" },
+        &.{ "exec", "-Te" },
+        &.{ "run", "--rm", "--" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try t.expectError(error.Usage, cmd.parse(storage.allocator(), args));
+    }
+}
+
+test "Compose support matrix agrees with invocation parsing for every generated spelling" {
+    const schema = @import("../compat/compose/flags.zig");
+    for (schema.tables, 0..) |table, i| {
+        const command: schema.Command = @fromBackingInt(@intCast(i));
+        if (table.handler == .unsupported) continue;
+        for (table.flags) |spec| {
+            var buf: [128]u8 = undefined;
+            const long = try std.fmt.bufPrintSentinel(&buf, "--{s}", .{@tagName(spec.id)}, 0);
+            try checkFlag(command, spec, long);
+            if (spec.short != 0) {
+                const short = [_:0]u8{ '-', spec.short };
+                try checkFlag(command, spec, &short);
+            }
+        }
+    }
+}
+
+fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @import("../compat/compose/flags.zig").Spec, spelling: [:0]const u8) !void {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var argv: std.ArrayList([:0]const u8) = .empty;
+    const arena = storage.allocator();
+    if (command != .global) try argv.append(arena, @tagName(command));
+    if (command == .run and spec.id != .rm) try argv.append(arena, "--rm");
+    try argv.append(arena, spelling);
+    if (spec.kind != .boolean) try argv.append(arena, switch (spec.id) {
+        .format, .progress => "json",
+        .@"build-arg", .env => "A=B",
+        .scale => "api=2",
+        .status => "running",
+        .policy => "missing",
+        .workdir => "/tmp",
+        else => "1",
+    });
+    switch (command) {
+        .global => try argv.append(arena, "version"),
+        .run, .exec => try argv.appendSlice(arena, &.{ "api", "sh" }),
+        else => {},
+    }
+    errdefer std.log.warn("Failed parsing compose {s} {s}", .{ @tagName(command), spelling });
+    var cmd: Invocation = .{};
+    if (spec.handled) {
+        try cmd.parse(arena, argv.items);
+    } else {
+        try t.expectError(error.NotYetSupported, cmd.parse(arena, argv.items));
+    }
+}
+
+test "Compose global and command shorthands use separate scopes" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{ "-fapp.yml", "-pdemo", "logs", "api", "-ftn3" });
+    try t.expectEqualStrings("app.yml", cmd.files.paths[0]);
+    try t.expectEqualStrings("demo", cmd.project.?);
+    try t.expect(cmd.commands.follow and cmd.commands.timestamps);
+    try t.expectEqualStrings("3", cmd.commands.tail);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "watch", "--build", "--prune", "--prune=false", "--quiet" });
+    try t.expect(cmd.watch.quiet and !cmd.watch.prune and cmd.builds.mode == .force);
+}
+
+test "Compose run only rebuilds and publishes when requested before the service" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "run", "--rm", "app", "echo", "--service-ports", "--build" },
+        &.{ "run", "--rm", "-P", "--build", "app", "echo" },
+    }, 0..) |args, i| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        const project = try model.normalize(arena, "services: {app: {image: alpine, build: ., ports: ['18080:80']}}", .{ .fallback = "probe" });
+        const services = project.object.get("services").?.object;
+        try cmd.commands.override(arena, services);
+        const digest: [64]u8 = @splat('a');
+        var snapshot = wire.Snapshot{
+            .containers = &.{},
+            .images = &.{.{ .name = "alpine", .digest = &digest }},
+            .volumes = false,
+            .publish = false,
+            .export_path = null,
+            .writable = false,
+        };
+        const selection = try @import("bake.zig").Selection.startup(services, snapshot.images, cmd.builds);
+        try t.expectEqual(i == 1, selection.any());
+        if (i == 1) {
+            try t.expectError(error.NoPublisher, plan.reconcile(arena, project.object, snapshot, .run, .{}, "app"));
+            snapshot.publish = true;
+        }
+        const steps = try plan.reconcile(arena, project.object, snapshot, .run, .{}, "app");
+        const request = steps[0].request.?;
+        try t.expectEqual(i, request.bindings.len);
+        const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, request.body, .{});
+        const host = body.object.get("HostConfig").?.object;
+        try t.expect(host.get("AutoRemove").?.bool);
+        try t.expectEqual(i == 1, host.contains("PortBindings"));
+        if (i == 1) {
+            try t.expectEqual(18080, request.bindings[0].host);
+            try t.expectEqual(80, request.bindings[0].guest);
+            try t.expect(std.mem.indexOf(u8, request.body, "\"HostIp\":\"127.0.0.1\"") != null);
+        }
+    }
+}
+
+test "Compose up log options preserve foreground defaults" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{"up"});
+    try std.testing.expect(cmd.foreground and cmd.commands.prefix and !cmd.commands.timestamps);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--no-color", "--timestamps", "api", "--no-log-prefix" });
+    try std.testing.expect(cmd.foreground and !cmd.commands.prefix and cmd.commands.timestamps);
+}
+
+test "Compose progress respects option values and guest arguments" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "build", "--builder", "--progress=quiet", "--progress", "plain" });
+    try std.testing.expectEqualStrings("--progress=quiet", cmd.builds.builder.?);
+    try std.testing.expectEqual(report.Mode.plain, cmd.progress.?);
+    cmd = .{};
+    try cmd.parse(arena, &.{ "exec", "api", "tool", "--progress=json" });
+    try std.testing.expect(cmd.progress == null);
+    cmd = .{};
+    try std.testing.expectError(error.Usage, cmd.parse(arena, &.{ "pull", "--progress=quiet", "--progress=json" }));
 }

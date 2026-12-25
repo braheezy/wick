@@ -392,11 +392,12 @@ const HostConfig = struct {
             try writer.objectField("PidMode");
             try writer.write(self.pid_mode);
         }
-        if (!self.AutoRemove) {
-            if (self.policy.mode != .no) {
-                try writer.objectField("RestartPolicy");
-                try writer.write(self.policy.wire());
-            }
+        if (!self.AutoRemove and self.policy.mode != .no) {
+            try writer.objectField("RestartPolicy");
+            try writer.write(self.policy.wire());
+        }
+        // Compose v5.8.1 cmd/compose/run.go permits --rm with --service-ports.
+        if (!self.AutoRemove or self.PortBindings != null) {
             try writer.objectField("PortBindings");
             try writer.write(self.PortBindings);
         }

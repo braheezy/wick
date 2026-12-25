@@ -25,109 +25,90 @@ pub const Options = struct {
     directory: Str = "",
     user: Str = "",
     no_tty: bool = false,
+    build: bool = false,
+    service_ports: bool = false,
     env: std.ArrayList(Str) = .empty,
     target: ?Str = null,
 
     pub fn parse(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection) !void {
-        const process = op == .exec or op == .run;
-        selection.mode = if (op == .run) .startup else .lifecycle;
-        var remove = false;
-        var i: usize = 0;
-        while (i < args.len) : (i += 1) {
-            const arg = args[i];
-            if (!std.mem.startsWith(u8, arg, "-")) {
-                try selection.targets.put(arena, arg, .null);
-                if (!process) continue;
-                self.target = arg;
-                const cmd = try arena.alloc(Str, args.len - i - 1);
-                for (cmd, args[i + 1 ..]) |*dst, src| dst.* = src;
-                self.argv = cmd;
-                break;
-            }
-            if (op == .ps) {
-                try self.psFlag(args, &i);
-            } else if (op != .run and (eq(arg, "--index") or std.mem.startsWith(u8, arg, "--index="))) {
-                self.index = try decimal(u16, if (eq(arg, "--index")) try next(args, &i) else arg[8..]);
-                if (self.index.? == 0 or self.index.? > wire.slots) return error.Usage;
-            } else if (op == .logs) {
-                try self.logFlag(args, &i);
-            } else if (op == .run and eq(arg, "--rm")) {
-                remove = true;
-            } else if (op == .run and eq(arg, "--no-deps")) {
-                selection.dependencies = false;
-            } else if (eq(arg, "-T") or eq(arg, "--no-TTY")) {
-                self.no_tty = true;
-            } else if (op == .exec and try self.userFlag(args, &i)) {
+        if (op == .exec or op == .run) return self.process(arena, op, args, selection);
+        selection.mode = .lifecycle;
+        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .ps) .ps else .logs, args);
+        while (try scanner.next()) |token| {
+            const value = token.value;
+            const flag = token.id orelse {
+                try selection.targets.put(arena, value, .null);
                 continue;
-            } else if (eq(arg, "-w") or eq(arg, "--workdir")) {
-                self.directory = try next(args, &i);
-                if (!std.fs.path.isAbsolute(self.directory)) return error.InvalidDirectory;
-            } else if (eq(arg, "-e") or eq(arg, "--env")) {
-                const pair = try next(args, &i);
-                if ((std.mem.findScalar(u8, pair, '=') orelse 0) == 0) return error.InvalidEnvironment;
-                try self.env.append(arena, pair);
-            } else return error.Usage;
+            };
+            switch (flag) {
+                .all => self.all = true,
+                .quiet => self.format = .quiet,
+                .services => self.format = .services,
+                .format => self.format = if (eq(value, "json")) .json else return error.Usage,
+                .status => {
+                    if (!eq(value, "running") and !eq(value, "created") and
+                        !eq(value, "restarting") and !eq(value, "exited")) return error.Usage;
+                    self.status = value;
+                },
+                .index => try self.setIndex(value),
+                .follow => self.follow = true,
+                .@"no-log-prefix" => self.prefix = false,
+                .@"no-color" => {},
+                .timestamps => self.timestamps = true,
+                .tail => {
+                    if (!eq(value, "all")) _ = try decimal(u32, value);
+                    self.tail = value;
+                },
+                else => return error.NotYetSupported,
+            }
         }
-        if (process and self.target == null) return error.Usage;
-        if (op == .run and !remove) return error.Usage;
-        if (op == .exec and self.argv.len == 0) return error.Usage;
     }
 
-    fn userFlag(self: *Options, args: []const [:0]const u8, i: *usize) !bool {
-        const arg = args[i.*];
-        const user = if (eq(arg, "-u") or eq(arg, "--user"))
-            try next(args, i)
-        else if (std.mem.cutPrefix(u8, arg, "--user=")) |value|
-            value
-        else if (std.mem.cutPrefix(u8, arg, "-u")) |value|
-            std.mem.cutPrefix(u8, value, "=") orelse value
-        else
-            return false;
-        _ = try @import("../container/identity.zig").execSpec(user);
-        self.user = user;
-        return true;
+    fn setIndex(self: *Options, raw: Str) !void {
+        self.index = try decimal(u16, raw);
+        if (self.index.? == 0 or self.index.? > wire.slots) return error.Usage;
     }
 
-    fn psFlag(self: *Options, args: []const [:0]const u8, i: *usize) !void {
-        const arg = args[i.*];
-        if (eq(arg, "-a") or eq(arg, "--all")) {
-            self.all = true;
-        } else if (eq(arg, "-q") or eq(arg, "--quiet")) {
-            self.format = .quiet;
-        } else if (eq(arg, "--services")) {
-            self.format = .services;
-        } else if (eq(arg, "-aq") or eq(arg, "-qa")) {
-            self.format = .quiet;
-            self.all = true;
-        } else if (eq(arg, "--format=json") or (eq(arg, "--format") and eq(try next(args, i), "json"))) {
-            self.format = .json;
-        } else if (eq(arg, "--status") or std.mem.startsWith(u8, arg, "--status=")) {
-            const value = if (eq(arg, "--status")) try next(args, i) else arg[9..];
-            if (!eq(value, "running") and !eq(value, "created") and !eq(value, "restarting") and !eq(value, "exited")) return error.Usage;
-            self.status = value;
-        } else return error.Usage;
-    }
-
-    fn logFlag(self: *Options, args: []const [:0]const u8, i: *usize) !void {
-        const arg = args[i.*];
-        if (eq(arg, "-f") or eq(arg, "--follow")) {
-            self.follow = true;
-        } else if (eq(arg, "--no-log-prefix")) {
-            self.prefix = false;
-        } else if (eq(arg, "--no-color")) {
-            return;
-        } else if (eq(arg, "-t") or eq(arg, "--timestamps")) {
-            self.timestamps = true;
-        } else if (eq(arg, "--tail") or std.mem.startsWith(u8, arg, "--tail=")) {
-            self.tail = if (eq(arg, "--tail")) try next(args, i) else arg[7..];
-            if (!eq(self.tail, "all")) _ = try decimal(u32, self.tail);
-        } else return error.Usage;
-    }
-
-    fn next(args: []const [:0]const u8, i: *usize) !Str {
-        i.* += 1;
-        if (i.* == args.len) return error.Usage;
-        return args[i.*];
+    fn process(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection) !void {
+        selection.mode = if (op == .run) .startup else .lifecycle;
+        var scanner = @import("../compat/parser.zig").Compose.init(if (op == .run) .run else .exec, args);
+        var remove = false;
+        while (try scanner.next()) |token| {
+            const value = token.value;
+            const flag = token.id orelse {
+                if (op == .run and !remove) return error.Usage;
+                if (op == .exec and scanner.rest.len == 0) return error.Usage;
+                try selection.targets.put(arena, value, .null);
+                self.target = value;
+                const cmd = try arena.alloc(Str, scanner.rest.len);
+                for (cmd, scanner.rest) |*dst, src| dst.* = src;
+                self.argv = cmd;
+                return;
+            };
+            switch (flag) {
+                .index => try self.setIndex(value),
+                .rm => remove = true,
+                .build => self.build = true,
+                .@"service-ports" => self.service_ports = true,
+                .@"no-deps" => selection.dependencies = false,
+                .@"no-tty" => self.no_tty = true,
+                .user => {
+                    if (op != .exec) return error.NotYetSupported;
+                    _ = try @import("../container/identity.zig").execSpec(value);
+                    self.user = value;
+                },
+                .workdir => {
+                    if (!std.fs.path.isAbsolute(value)) return error.InvalidDirectory;
+                    self.directory = value;
+                },
+                .env => {
+                    if ((std.mem.findScalar(u8, value, '=') orelse 0) == 0) return error.InvalidEnvironment;
+                    try self.env.append(arena, value);
+                },
+                else => return error.NotYetSupported,
+            }
+        }
+        return error.Usage;
     }
 
     fn decimal(comptime T: type, raw: Str) !T {
@@ -137,7 +118,9 @@ pub const Options = struct {
 
     pub fn override(self: Options, arena: Allocator, services: Map) !void {
         const service = &services.getPtr(self.target.?).?.object;
-        _ = service.orderedRemove("ports");
+        // Compose v5.8.1 cmd/compose/run.go. Only an explicit -P retains
+        // the service bindings for normal planner and host preflight checks.
+        if (!self.service_ports) _ = service.orderedRemove("ports");
         _ = service.orderedRemove("deploy");
         _ = service.orderedRemove("healthcheck");
         _ = service.orderedRemove("restart");
