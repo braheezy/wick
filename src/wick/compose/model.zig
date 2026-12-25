@@ -10,7 +10,9 @@ const Allocator = std.mem.Allocator;
 pub const services_max = 128;
 const Variables = @import("Variables.zig");
 const Selection = @import("profiles.zig").Selection;
+const Scope = @import("scope.zig").Scope;
 const Options = struct {
+    scope: Scope = .launch,
     selection: ?*Selection = null,
     variables: ?*Variables = null,
     resolve_files: bool = true,
@@ -73,20 +75,8 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         } else try merge.apply(arena, &project, layer, &directives[i], diagnostic);
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
-    var declarations: @import("network.zig").Definitions = .empty;
-    for (project.keys()) |key| {
-        if (std.mem.startsWith(u8, key, "x-")) continue;
-        diagnostic.field = key;
-        const field = std.meta.stringToEnum(fields.Project, key) orelse
-            return error.UnknownProjectField;
-        switch (field) {
-            .services, .name, .volumes, .secrets => {},
-            .networks => declarations = try @import("network.zig").declared(arena, project.get(key).?, diagnostic),
-            .version => if (project.get(key).? != .string) return error.InvalidVersion,
-            else => return error.UnsupportedProjectField,
-        }
-    }
-    diagnostic.field = null;
+    try options.scope.project(&project, if (options.selection) |sel| sel.dependencies else false, diagnostic);
+    const declarations = try projectFields(arena, project, diagnostic);
     _ = project.orderedRemove("version");
     _ = project.orderedRemove("networks");
     try project.put(arena, "name", .{ .string = name });
@@ -106,11 +96,15 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         if (service.* != .object) return error.ExpectedService;
         diagnostic.field = "profiles";
         try selection.register(arena, key, &service.object);
-        try normalizeService(arena, &service.object, diagnostic, options.directory, vars);
+        if (options.scope != .inspect) try normalizeService(arena, &service.object, diagnostic, options.directory, vars, options.scope);
         diagnostic.* = .{};
     }
     const selected = try selection.select(arena, services.object);
     project.getPtr("services").?.* = .{ .object = selected };
+    switch (options.scope) {
+        .inspect, .images, .pull => return .{ .object = project },
+        else => {},
+    }
     var networks: Map = .empty;
     for (selected.keys(), selected.values()) |key, *service| {
         if (!selection.runtime.contains(key)) continue;
@@ -140,6 +134,24 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     return .{ .object = project };
 }
 
+fn projectFields(arena: Allocator, project: Map, diagnostic: *Diagnostic) !@import("network.zig").Definitions {
+    var declarations: @import("network.zig").Definitions = .empty;
+    for (project.keys()) |key| {
+        if (std.mem.startsWith(u8, key, "x-")) continue;
+        diagnostic.field = key;
+        const field = std.meta.stringToEnum(fields.Project, key) orelse
+            return error.UnknownProjectField;
+        switch (field) {
+            .services, .name, .volumes, .secrets => {},
+            .networks => declarations = try @import("network.zig").declared(arena, project.get(key).?, diagnostic),
+            .version => if (project.get(key).? != .string) return error.InvalidVersion,
+            else => return error.UnsupportedProjectField,
+        }
+    }
+    diagnostic.field = null;
+    return declarations;
+}
+
 fn defaultNetwork(arena: Allocator, value: Value) !Value {
     var map: Map = .empty;
     try map.put(arena, "default", value);
@@ -167,6 +179,7 @@ fn normalizeService(
     diagnostic: *Diagnostic,
     directory: Str,
     vars: *Variables,
+    scope: Scope,
 ) !void {
     // Compose spec 2109aa20513b6aa60c40c994b7b1496911734187, 11-extension.md.
     // Keep Wick's explicit secret grant extension for runtime validation.
@@ -185,7 +198,18 @@ fn normalizeService(
             return error.UnknownServiceField;
         switch (field) {
             .secrets => try @import("secrets.zig").serviceGrants(arena, v.*),
-            .build => v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars),
+            .build => {
+                if (scope != .pull and scope != .images)
+                    v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars);
+            },
+            .container_name => {
+                if (scope != .config) return error.UnsupportedServiceField;
+                const name = try string(v.*);
+                if (name.len < 2 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidContainerName;
+                for (name) |ch| {
+                    if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidContainerName;
+                }
+            },
             .platform => try @import("build_config.zig").platform(v.*),
             .pull_policy => try pullPolicy(service, v.*),
             .image => {
@@ -213,7 +237,7 @@ fn normalizeService(
                 if (!std.fs.path.isAbsolute(try string(v.*))) return error.InvalidWorkingDirectory;
             },
             .expose => try @import("resources.zig").expose(arena, v),
-            .ports => try @import("resources.zig").ports(arena, v.*),
+            .ports => try @import("resources.zig").ports(arena, v.*, scope),
             .volumes => {},
             .develop => try @import("develop.zig").normalize(arena, directory, v, vars),
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
@@ -223,6 +247,10 @@ fn normalizeService(
             else => return error.UnsupportedServiceField,
         }
     }
+    try finishService(arena, service, diagnostic, scope);
+}
+
+fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope: Scope) !void {
     if (service.get("expose")) |list| {
         if (list.array.items.len == 0) _ = service.orderedRemove("expose");
     }
@@ -233,7 +261,7 @@ fn normalizeService(
     diagnostic.field = if (service.contains("deploy")) "deploy" else "scale";
     try @import("replicas.zig").normalize(arena, service);
     diagnostic.field = null;
-    if (!service.contains("image") and !service.contains("build")) return error.MissingImage;
+    if (scope.needsImage() and !service.contains("image") and !service.contains("build")) return error.MissingImage;
     if (!service.contains("command")) try service.put(arena, "command", .null);
     if (!service.contains("entrypoint")) try service.put(arena, "entrypoint", .null);
     if (!service.contains("network_mode") and !service.contains("networks")) {

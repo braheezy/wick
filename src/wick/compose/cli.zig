@@ -90,6 +90,24 @@ const Invocation = struct {
         }
     }
 
+    fn scope(self: *const Invocation) @import("scope.zig").Scope {
+        if (self.pull != null) return .pull;
+        if (self.command) |op| return switch (op) {
+            .ps, .logs, .exec => .inspect,
+            .start, .stop, .restart => .lifecycle,
+            .down => if (self.remove_volumes) .remove_volumes else .lifecycle,
+            .build => .build,
+            .up, .run, .plan => .launch,
+        };
+        return switch (self.output) {
+            .services, .profiles => .inspect,
+            .images => .images,
+            .volumes => .volumes,
+            .networks => .networks,
+            .json, .quiet => .config,
+        };
+    }
+
     fn operation(self: *Invocation, arena: Allocator, op: plan.Command, flags: Args) !void {
         self.command = op;
         self.resolve_files = switch (op) {
@@ -287,6 +305,7 @@ pub fn run(
     try @import("dotenv.zig").project(&vars, std.mem.span(absolute), options.env_files.items);
     try selection.environment(arena, vars.lookup("COMPOSE_PROFILES") orelse "");
     var result = try model.normalizeFiles(arena, inputs, .{
+        .scope = options.scope(),
         .selection = selection,
         .variables = &vars,
         .resolve_labels = (command == null and options.pull == null) or selection.mode == .startup,
@@ -774,4 +793,32 @@ test "project errors keep the parsed command and locate unsupported features wit
         const expected = try std.fmt.allocPrint(arena, "error  wick compose up {s}\n       At {s}\n       See wick compose up --help\n", .{ case.reason, case.path });
         try t.expectEqualStrings(expected, out.buffered());
     }
+}
+
+test "Compose validates only fields needed by the requested operation" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const yaml = "services: {es: {image: alpine, container_name: es, ports: ['5000:5000/udp'], privileged: true}}";
+    for ([_]Args{
+        &.{"ps"},   &.{ "logs", "es" },           &.{ "exec", "es", "true" },
+        &.{"stop"}, &.{"restart"},                &.{"start"},
+        &.{"down"}, &.{ "down", "-v" },           &.{"build"},
+        &.{"pull"}, &.{ "config", "--services" }, &.{ "config", "--images" },
+    }) |args| {
+        var cmd = Invocation{};
+        try cmd.parse(arena, args);
+        const result = try model.normalize(arena, yaml, .{ .fallback = "demo", .selection = &cmd.selection, .scope = cmd.scope() });
+        try std.testing.expect(result.object.get("services").?.object.contains("es"));
+    }
+    for ([_]Args{ &.{"up"}, &.{"plan"}, &.{ "run", "--rm", "es" } }) |args| {
+        var cmd = Invocation{};
+        try cmd.parse(arena, args);
+        try std.testing.expectError(error.UnsupportedServiceField, model.normalize(arena, yaml, .{ .fallback = "demo", .scope = cmd.scope() }));
+    }
+    try std.testing.expectError(error.UnsupportedProtocol, model.normalize(arena, "services: {es: {image: alpine, ports: ['5000:5000/udp']}}", .{ .fallback = "demo", .scope = .launch }));
+    const config = try model.normalize(arena, "services: {es: {image: alpine, container_name: es}}", .{ .fallback = "demo", .scope = .config });
+    try std.testing.expectEqualStrings("es", config.object.get("services").?.object.get("es").?.object.get("container_name").?.string);
+    try std.testing.expectError(error.UnknownServiceField, model.normalize(arena, "services: {es: {imag: x}}", .{ .fallback = "demo", .scope = .inspect }));
+    try std.testing.expectError(error.UndefinedVolume, model.normalize(arena, "services: {es: {volumes: ['unknown:/data']}}", .{ .fallback = "demo", .scope = .remove_volumes }));
 }

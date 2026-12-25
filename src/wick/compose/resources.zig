@@ -198,13 +198,15 @@ pub fn expose(arena: Allocator, value: *Value) !void {
     value.array.items.len = count;
 }
 
-pub fn ports(arena: Allocator, value: Value) !void {
+pub fn ports(arena: Allocator, value: Value, scope: @import("scope.zig").Scope) !void {
     if (value != .array or value.array.items.len == 0) return error.ExpectedPortList;
     for (value.array.items) |*item| {
         if (item.* != .string) return error.ExpectedShortPort;
         var spec = std.mem.splitScalar(u8, item.string, '/');
         const address = spec.first();
-        if (!eq(u8, spec.next() orelse "tcp", "tcp") or spec.next() != null) {
+        const protocol = spec.next() orelse "tcp";
+        const supported = eq(u8, protocol, "tcp") or (scope == .config and eq(u8, protocol, "udp"));
+        if (!supported or spec.next() != null) {
             return error.UnsupportedProtocol;
         }
         var parts = std.mem.splitBackwardsScalar(u8, address, ':');
@@ -219,7 +221,7 @@ pub fn ports(arena: Allocator, value: Value) !void {
         try map.put(arena, "mode", .{ .string = "ingress" });
         try map.put(arena, "target", .{ .integer = guest });
         try map.put(arena, "published", .{ .string = host });
-        try map.put(arena, "protocol", .{ .string = "tcp" });
+        try map.put(arena, "protocol", .{ .string = protocol });
         item.* = .{ .object = map };
     }
 }

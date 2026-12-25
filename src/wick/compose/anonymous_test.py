@@ -72,6 +72,14 @@ volumes:
         before = run(wick, "volume", "ls")
         compose("run", "--rm", "-T", "--no-deps", "web", "touch", "/cache/job")
         assert run(wick, "volume", "ls") == before
+        # Editing startup-only fields must not lock operators out of a live stack.
+        file.write_text(file.read_text().replace("    image: alpine", """    image: alpine
+    container_name: edited
+    ports: ["5000:5000/udp"]
+    privileged: true"""))
+        assert "demo-web-1" in compose("ps")
+        compose("logs", "web")
+        assert execute(1, "cat /shared/id") == "ok"
         preview = compose("down", "--dry-run", "--volumes")
         assert preview.count("remove volume anon") == 4, preview
         assert preview.count("remove volume demo_data") == 1, preview

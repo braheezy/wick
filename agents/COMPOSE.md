@@ -146,7 +146,17 @@ directories, short TCP port mappings and [short and long mounts](#service-mounts
 Relative sources resolve against the first file’s directory. The managed engine opens
 requested bind sources on demand. The configuration command never grants access. The parser treats non-null scalars as
 text. Use quoted strings for values subject to YAML type conversion. The parser
-rejects multiple documents per file and unsupported fields.
+rejects multiple documents per file and unknown project or service keys.
+After interpolation, includes and merges, each command validates the fields it uses.
+
+- `ps`, `logs` and `exec` match the selected project and services against the
+  engine snapshot. A changed `container_name` cannot hide an existing container.
+- `start`, `stop`, `restart` and `down` use existing container IDs and retain
+  dependency ordering and shutdown settings. `down -v` also validates mounts.
+- `build` and `pull` check their image and build inputs independently of
+  runtime settings. Config list flags validate the requested resource category.
+- Full `config` preserves valid custom container names and short UDP port
+  mappings. `up`, `run` and `plan` reject both until the engine can honor them.
 Limits across the project are 16 files, 256 KiB and 8,192 parser events.
 Nesting is limited to 16 levels and the merged project to 128 services.
 The YAML scanner reads a whole file before emitting events. It has a separate
@@ -632,7 +642,7 @@ Explicit `build` includes runtime dependencies only with `--with-dependencies`.
 
 `ps`, `start`, `stop`, `restart` and `down` operate on active services or just the named
 targets. Unselected containers retain their slots and port reservations.
-The project still goes through parsing, interpolation and service field
+The project still goes through parsing, interpolation and command-specific
 validation. Inactive services skip service environment file reads, secret
 materialization, builds and pulls.
 

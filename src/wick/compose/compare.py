@@ -231,7 +231,8 @@ services:
     ports: ["18000:8080", "127.0.0.1:18001:8081/tcp", "18002:8080"]
   api:
     image: busybox
-    ports: ["18003:8080"]
+    container_name: custom-api
+    ports: ["18003:8080", "18003:8080/udp"]
 """,
     "vip": """name: demo
 services:
