@@ -8,7 +8,8 @@ one DNS label each (1–63 ASCII letters, digits or interior hyphens,
 excluding localhost). Pair mode has no default route or external DNS. Private communication works without libslirp.
 
 [Compose](COMPOSE.md#named-default-networks-and-extra-hosts) reserves this
-single bridge by effective network name. Sharing a name shares service DNS.
+single bridge by effective network name. Native Compose accepts custom
+keys and the optional `driver: bridge` declaration. Sharing a name shares service DNS.
 To mix standalone containers and projects, reserve the bridge first with
 `wick network create team-dev`. Join standalone containers with
 `--network team-dev`. The gateway belongs to the Linux guest.

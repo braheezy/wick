@@ -129,8 +129,7 @@ fn canonical(arena: Allocator, scope: Scope, key: Str, value: Value) !Value {
     if (value == .object) return value;
     var map: Map = .empty;
     if (scope == .service and eq(key, "networks") and value == .array) {
-        try @import("network.zig").membership(value);
-        try map.put(arena, "default", .null);
+        return @import("network.zig").membership(arena, value);
     } else if (scope == .service and eq(key, "build") and value == .string) {
         try map.put(arena, "context", value);
     } else if (scope == .service and (eq(key, "env_file") or eq(key, "label_file")) and

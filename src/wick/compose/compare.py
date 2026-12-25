@@ -96,6 +96,26 @@ services:
   db: {image: alpine, user: "1234"}
   web: {image: alpine, user: "1001:1010"}
 """,
+    "external-driver": "name: demo\nservices: {app: {image: alpine}}\nnetworks: {default: {driver: bridge, external: true}}",
+    "custom-bridge": """name: demo
+services:
+  db: {image: alpine, networks: [storage]}
+  web: {image: alpine, networks: {storage: {}}}
+networks:
+  storage:
+    driver: bridge
+  unused: {}
+""",
+    "bridge-memberships": """name: demo
+services:
+  gateway: {image: alpine, networks: [front, back]}
+  api: {image: alpine, networks: {back: null}}
+  sidecar: {image: alpine}
+networks:
+  default: {driver: bridge}
+  front: {external: true}
+  back: {name: shared-dev, driver: bridge}
+""",
     "named-network": """name: demo
 networks:
   default: {name: "team-${WICK_TEST_SHELL}"}
@@ -419,6 +439,7 @@ INVALID = {
     "watch-hook": "services: {app: {image: alpine, develop: {watch: [{path: ., action: sync+exec, target: /app, exec: {user: app}}]}}}",
     "numeric-user": "name: demo\nservices: {app: {image: alpine, user: 1234}}",
     "both-networks": "name: demo\nservices: {app: {image: alpine, networks: [default], network_mode: none}}",
+    "undeclared-default-peer": "name: demo\nservices: {app: {image: alpine, networks: [existing, missing]}}\nnetworks: {existing: {}}",
     "unknown-network": "name: demo\nservices: {app: {image: alpine, networks: [missing]}}",
     "missing-labels": "name: demo\nservices: {api: {image: alpine, label_file: missing.labels}}",
     "invalid-labels": "name: demo\nservices: {api: {image: alpine, labels: {key: [nested]}}}",

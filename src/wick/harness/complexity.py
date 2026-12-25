@@ -19,7 +19,7 @@ EXCEPTIONS = {
     "compose/build_config.zig:normalize": (57, 120),
     "compose/execute.zig:run": (69, 120),
     "compose/model.zig:normalizeFiles": (71, 120),
-    "compose/model.zig:normalizeService": (74, 120),
+    "compose/model.zig:normalizeService": (73, 120),
     "compose/plan.zig:prepare": (65, 120),
     "engine/Detached.zig:handle": (68, 120),
     "engine/Session.zig:process": (57, 120),

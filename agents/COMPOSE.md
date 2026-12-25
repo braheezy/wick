@@ -411,25 +411,38 @@ unsupported. Native Compose coverage below is independent.
 services:
   api:
     image: alpine
+    networks: [backend]
     extra_hosts:
       dev.test: "192.0.2.8"
       gateway.test: host-gateway
+  db:
+    image: alpine
+    networks: {backend: {}}
 networks:
-  default:
+  backend:
+    driver: bridge
     name: team.local
 ```
 
-The [private bridge](NETWORK.md#private-pair-network) has one active network
-name per pool. It defaults to `<project>_default`. An explicit name is literal
-and case sensitive, with up to 128 ASCII letters, digits, dots, underscores
-or hyphens and an alphanumeric first character. Services join by default or
-with `networks: [default]`. Use `network_mode: none` to opt out.
+Services can join a named bridge with list or mapping syntax. Without
+`name`, the example uses `<project>_backend`. The driver defaults to
+`bridge`. An explicit name is literal and case sensitive, with up to 128
+ASCII letters, digits, dots, underscores or hyphens and an alphanumeric
+first character. A service without a network entry joins `default`, which
+normally resolves to `<project>_default`. Use `network_mode: none` to opt out.
 
-To use a pre-created network, run `wick network create team.local` and
-set `external: true` alongside `name` under `networks.default`. Both Wick
-and Docker Compose can join it. Wick rejects a missing external network
-before starting containers. The project does not own the network, so
-`down` leaves it available to other projects.
+The [private bridge](NETWORK.md#private-pair-network) has one active network
+name per pool. `config` preserves multiple declarations and memberships.
+Startup rejects a selection that needs multiple networks before pulling
+images or modifying containers. Check `wick compose config --networks`
+for an implicit `default` when using a custom key. Unused definitions do
+not reserve a network.
+
+To use a pre-created network, run `wick network create team.local` and set
+`external: true` alongside `name` under `networks.backend`. An external
+network without a name uses its key literally. Both Wick and Docker Compose
+can join it. Wick rejects a missing external network before starting
+containers. The network remains available after `down`.
 
 Projects using the same name can reach each other by service DNS. Wick
 rejects different network names and duplicate service aliases across projects

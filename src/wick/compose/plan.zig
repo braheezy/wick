@@ -297,6 +297,9 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     var replacing: [model.services_max]bool = @splat(false);
     const starting = command == .up or command == .plan or command == .run;
     if (starting) {
+        if (project.get("networks")) |networks| {
+            if (networks.object.count() > 1) return error.MultipleBridgeNetworksUnsupported;
+        }
         const host_allowed = wire.hostPidAllowed(snapshot.host_pid, name);
         var needed = budget.count;
         for (services.values()) |service| {

@@ -39,13 +39,46 @@ services:
     image: busybox:1.37
     command: {json.dumps(command)}
     stop_grace_period: 1s
+    networks: [shared]
 networks:
-  default:
+  shared:
     name: team-dev
     external: {json.dumps(external)}
 """)
 
     try:
+        (home / "private.yaml").write_text("""
+services:
+  api:
+    image: busybox:1.37
+    command: ["sh", "-c", "echo private >/tmp/index.html; exec httpd -f -p 8080 -h /tmp"]
+    networks: [backend]
+  web:
+    image: busybox:1.37
+    command: ["sleep", "120"]
+    networks: {backend: {}}
+networks:
+  backend: {driver: bridge}
+""")
+        (home / "split.yaml").write_text("""
+services:
+  router: {image: busybox:1.37, networks: [front, back]}
+networks:
+  front: {}
+  back: {}
+""")
+        assert set(stack("split", "config", "--networks").splitlines()) == {"front", "back"}
+        stack("split", "up", "-d", fail=True)
+        assert not stack("split", "ps", "-q").strip()
+        stack("private", "up", "-d")
+        try:
+            stack("private", "up", "-d")
+            response = stack("private", "exec", "-T", "web", "wget", "-qO-", "http://api:8080")
+            assert response.strip() == "private", response
+            info = json.loads(run("inspect", "private-web-1"))[0]
+            assert "private_backend" in info["NetworkSettings"]["Networks"], info
+        finally:
+            stack("private", "down", "-t", "0")
         fixture("front", "client", ["sleep", "120"], True)
         fixture("back", "api", ["sh", "-c", "echo shared >/tmp/index.html; exec httpd -f -p 8080 -h /tmp"], False)
         stack("front", "up", "-d", fail=True)

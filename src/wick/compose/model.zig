@@ -73,7 +73,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         } else try merge.apply(arena, &project, layer, &directives[i], diagnostic);
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
-    var declaration: @import("network.zig").Declaration = .{};
+    var declarations: @import("network.zig").Definitions = .empty;
     for (project.keys()) |key| {
         if (std.mem.startsWith(u8, key, "x-")) continue;
         diagnostic.field = key;
@@ -81,7 +81,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
             return error.UnknownProjectField;
         switch (field) {
             .services, .name, .volumes, .secrets => {},
-            .networks => declaration = try @import("network.zig").declared(project.get(key).?),
+            .networks => declarations = try @import("network.zig").declared(arena, project.get(key).?, diagnostic),
             .version => if (project.get(key).? != .string) return error.InvalidVersion,
             else => return error.UnsupportedProjectField,
         }
@@ -111,7 +111,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     }
     const selected = try selection.select(arena, services.object);
     project.getPtr("services").?.* = .{ .object = selected };
-    var network = false;
+    var networks: Map = .empty;
     for (selected.keys(), selected.values()) |key, *service| {
         if (!selection.runtime.contains(key)) continue;
         diagnostic.service = key;
@@ -128,27 +128,16 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
             diagnostic.field = if (service.object.contains("env_file")) "env_file" else "environment";
             try @import("dotenv.zig").service(vars, &service.object, options.directory, options.resolve_files);
         }
+        diagnostic.field = "networks";
+        try @import("network.zig").collect(arena, &networks, declarations, name, service.object);
         diagnostic.* = .{};
-        if (service.object.contains("networks")) network = true;
     }
     _ = try order(selected);
     if (selection.needsBuildGraph()) try @import("build_config.zig").validateGraph(selected);
     try @import("secrets.zig").normalize(arena, &project, options.directory);
     try @import("resources.zig").normalize(arena, &project, options.directory, diagnostic);
-    if (network) try normalizeNetwork(arena, &project, name, declaration);
+    if (networks.count() != 0) try project.put(arena, "networks", .{ .object = networks });
     return .{ .object = project };
-}
-
-fn normalizeNetwork(arena: Allocator, project: *Map, name: Str, declaration: @import("network.zig").Declaration) !void {
-    var config: Map = .empty;
-    const id = declaration.name orelse if (declaration.external)
-        "default"
-    else
-        try std.fmt.allocPrint(arena, "{s}_default", .{name});
-    if (declaration.external) try config.put(arena, "external", .{ .bool = true });
-    try config.put(arena, "name", .{ .string = id });
-    if (!declaration.external) try config.put(arena, "ipam", .{ .object = .empty });
-    try project.put(arena, "networks", try defaultNetwork(arena, .{ .object = config }));
 }
 
 fn defaultNetwork(arena: Allocator, value: Value) !Value {
@@ -209,7 +198,7 @@ fn normalizeService(
             .extra_hosts => v.* = try @import("network.zig").normalize(arena, v.*),
             .networks => {
                 if (service.contains("network_mode")) return error.ConflictingNetworks;
-                try @import("network.zig").membership(v.*);
+                v.* = try @import("network.zig").membership(arena, v.*);
             },
             .network_mode => {
                 if (!std.mem.eql(u8, try string(v.*), "none")) return error.UnsupportedNetworkMode;
@@ -247,9 +236,7 @@ fn normalizeService(
     if (!service.contains("image") and !service.contains("build")) return error.MissingImage;
     if (!service.contains("command")) try service.put(arena, "command", .null);
     if (!service.contains("entrypoint")) try service.put(arena, "entrypoint", .null);
-    if (!service.contains("network_mode") and
-        (service.get("networks") == null or service.get("networks").? == .array))
-    {
+    if (!service.contains("network_mode") and !service.contains("networks")) {
         try service.put(arena, "networks", try defaultNetwork(arena, .null));
     }
 }

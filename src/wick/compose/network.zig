@@ -1,5 +1,5 @@
 // compose-spec 2109aa20513b6aa60c40c994b7b1496911734187,
-// 05-services.md extra_hosts and networks, 06-networks.md default, external and name.
+// 05-services.md extra_hosts and networks, 06-networks.md default, driver, external and name.
 const std = @import("std");
 const hosts = @import("../network/extra_hosts.zig");
 const wire = @import("wire.zig");
@@ -8,27 +8,67 @@ const Value = std.json.Value;
 const Map = std.json.ObjectMap;
 const Allocator = std.mem.Allocator;
 
-pub const Declaration = struct { name: ?Str = null, external: bool = false };
+const Diagnostic = @import("../compat/Diagnostic.zig").Location;
+pub const Definitions = std.StringHashMapUnmanaged(Declaration);
+const Declaration = struct { name: ?Str = null, external: bool = false, driver: ?Str = null };
 
-pub fn declared(value: Value) !Declaration {
-    if (value != .object or value.object.count() != 1) return error.UnsupportedNetworks;
-    const network = value.object.get("default") orelse return error.UnsupportedNetworks;
+fn declaration(network: Value, field_name: *Str) !Declaration {
     if (network == .null) return .{};
-    if (network != .object) return error.UnsupportedNetworks;
+    if (network != .object) return error.ExpectedNetworkMapping;
     var result = Declaration{};
     for (network.object.keys(), network.object.values()) |key, field| {
+        field_name.* = key;
         if (std.mem.eql(u8, key, "name")) {
             if (field != .string) return error.InvalidNetworkName;
             try wire.validateNetwork(field.string);
             result.name = field.string;
         } else if (std.mem.eql(u8, key, "external")) {
-            if (field != .string) return error.UnsupportedNetworks;
+            if (field != .string) return error.InvalidExternalNetwork;
             if (std.ascii.eqlIgnoreCase(field.string, "true")) {
                 result.external = true;
-            } else if (!std.ascii.eqlIgnoreCase(field.string, "false")) return error.UnsupportedNetworks;
-        } else return error.UnsupportedNetworks;
+            } else if (!std.ascii.eqlIgnoreCase(field.string, "false")) return error.InvalidExternalNetwork;
+        } else if (std.mem.eql(u8, key, "driver")) {
+            if (field != .string or !std.mem.eql(u8, field.string, "bridge")) return error.UnsupportedNetworkDriver;
+            result.driver = field.string;
+        } else if (!std.mem.startsWith(u8, key, "x-")) return error.UnsupportedNetworkField;
     }
     return result;
+}
+
+pub fn declared(arena: Allocator, value: Value, location: *Diagnostic) !Definitions {
+    if (value != .object) return error.ExpectedNetworkMapping;
+    var definitions: Definitions = .empty;
+    for (value.object.keys(), value.object.values()) |key, entry| {
+        try wire.validateNetwork(key);
+        var field: Str = "";
+        const spec = declaration(entry, &field) catch |err| {
+            const dot = if (field.len != 0) "." else "";
+            location.field = try std.fmt.allocPrint(arena, "networks.{s}{s}{s}", .{ key, dot, field });
+            return err;
+        };
+        try definitions.put(arena, key, spec);
+    }
+    return definitions;
+}
+
+fn definition(arena: Allocator, project: Str, key: Str, spec: Declaration) !Value {
+    const id = spec.name orelse if (spec.external) key else try std.fmt.allocPrint(arena, "{s}_{s}", .{ project, key });
+    try wire.validateNetwork(id);
+    var config: Map = .empty;
+    try config.put(arena, "name", .{ .string = id });
+    if (spec.driver) |driver| try config.put(arena, "driver", .{ .string = driver });
+    if (spec.external) try config.put(arena, "external", .{ .bool = true });
+    try config.put(arena, "ipam", .{ .object = .empty });
+    return .{ .object = config };
+}
+
+pub fn collect(arena: Allocator, used: *Map, definitions: Definitions, project: Str, service: Map) !void {
+    const memberships = service.get("networks") orelse return;
+    for (memberships.object.keys()) |key| {
+        if (used.contains(key)) continue;
+        const spec = definitions.get(key) orelse if (std.mem.eql(u8, key, "default")) Declaration{} else return error.UndefinedNetwork;
+        try used.put(arena, key, try definition(arena, project, key, spec));
+    }
 }
 
 pub fn mode(project: Map, snapshot: wire.Snapshot, name: Str) !Str {
@@ -43,29 +83,37 @@ pub fn mode(project: Map, snapshot: wire.Snapshot, name: Str) !Str {
 
 fn external(project: Map) bool {
     const networks = project.get("networks") orelse return false;
-    const field = networks.object.get("default").?.object.get("external") orelse return false;
-    return field.bool;
+    for (networks.object.values()) |config| {
+        if (config.object.contains("external")) return true;
+    }
+    return false;
 }
 
-pub fn membership(value: Value) !void {
+pub fn membership(arena: Allocator, value: Value) !Value {
+    var map: Map = .empty;
     switch (value) {
-        .array => |list| {
-            if (list.items.len != 1 or list.items[0] != .string or
-                !std.mem.eql(u8, list.items[0].string, "default")) return error.UnsupportedNetworks;
+        .array => |list| for (list.items) |item| {
+            if (item != .string) return error.InvalidNetworkName;
+            try wire.validateNetwork(item.string);
+            try map.put(arena, item.string, .null);
         },
-        .object => |map| {
-            if (map.count() != 1) return error.UnsupportedNetworks;
-            const item = map.get("default") orelse return error.UnsupportedNetworks;
-            if (item != .null and (item != .object or item.object.count() != 0))
-                return error.UnsupportedNetworks;
+        .object => |obj| {
+            for (obj.keys(), obj.values()) |key, item| {
+                try wire.validateNetwork(key);
+                if (item != .null and (item != .object or item.object.count() != 0))
+                    return error.UnsupportedNetworkAttachmentOptions;
+            }
+            map = obj;
         },
-        else => return error.UnsupportedNetworks,
+        else => return error.ExpectedNetworkMembership,
     }
+    if (map.count() == 0) try map.put(arena, "default", .null);
+    return .{ .object = map };
 }
 
 pub fn projectName(project: Map) Str {
     const networks = project.get("networks") orelse return "";
-    return networks.object.get("default").?.object.get("name").?.string;
+    return networks.object.values()[0].object.get("name").?.string;
 }
 
 pub fn normalize(arena: Allocator, value: Value) !Value {
