@@ -385,6 +385,7 @@ fn batchLen(steps: []const plan.Step, limit: usize) usize {
 // Each thread borrows immutable plan bytes until join and uses a private
 // HTTP response buffer. Keep the ID even when start fails.
 const Launch = struct {
+    replacement: ?plan.Replacement = null,
     request: plan.Request,
     thread: ?std.Thread = null,
     id: ?[64]u8 = null,
@@ -393,14 +394,14 @@ const Launch = struct {
     fn run(self: *Launch, path: Str) void {
         var engine = Engine{ .path = path };
         const owner = self.request.owner;
-        const create = report.start("create", owner.service, owner.number);
+        const create = report.beginTask(.{ .action = "create", .name = owner.service, .replica = owner.number, .reason = if (self.replacement) |why| @tagName(why) else "" });
         self.id = engine.create(self.request) catch |err| {
             create.fail(err);
             self.failure = err;
             return;
         };
         create.done();
-        const starting = report.start("start", owner.service, owner.number);
+        const starting = report.beginTask(.{ .action = "start", .name = owner.service, .replica = owner.number, .reason = if (self.replacement) |why| @tagName(why) else "" });
         engine.mutate(.start, &self.id.?, 0) catch |err| {
             starting.fail(err);
             self.failure = err;
@@ -433,6 +434,11 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
     var index: usize = 0;
     while (index < steps.len) {
         const step = steps[index];
+        if (step.action == .wait or step.action == .healthy) {
+            try gate(engine, step, started[0..count]);
+            index += 1;
+            continue;
+        }
         if (step.action != .create) {
             const task = taskFor(step);
             errdefer task.fail(error.OperationFailed);
@@ -451,21 +457,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
                     };
                     count += 1;
                 },
-                .wait, .healthy => {
-                    var matched = false;
-                    for (started[0..count]) |*entry| {
-                        if (!std.mem.eql(u8, step.service, entry.service)) continue;
-                        errdefer std.debug.print("replica {d}: ", .{entry.number});
-                        if (step.action == .healthy) {
-                            try engine.healthy(&entry.id, false);
-                        } else {
-                            try engine.wait(&entry.id, step.service);
-                            entry.completed = true;
-                        }
-                        matched = true;
-                    }
-                    std.debug.assert(matched);
-                },
+                .wait, .healthy => unreachable,
                 .stop, .restart, .remove => try engine.mutate(step.action, step.id.?, step.grace_s),
                 .create => unreachable,
             }
@@ -476,7 +468,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
         const n = batchLen(steps[index..], limit);
         var storage: [wire.parallel_max]Launch = undefined;
         const jobs = storage[0..n];
-        for (jobs, 0..) |*job, i| job.* = .{ .request = steps[index + i * 2].request.? };
+        for (jobs, 0..) |*job, i| job.* = .{ .request = steps[index + i * 2].request.?, .replacement = steps[index + i * 2].replacement };
         for (jobs[1..]) |*job| {
             job.thread = std.Thread.spawn(.{}, Launch.run, .{ job, engine.path }) catch {
                 job.run(engine.path);
@@ -512,9 +504,11 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
     if (wait_ready) for (started[0..count]) |*entry| {
         if (entry.completed) continue;
         errdefer std.debug.print("{s}[{d}] not ready\n", .{ entry.service, entry.number });
-        const ready = report.start("ready", entry.service, entry.number);
-        errdefer ready.fail(error.NotReady);
-        try engine.healthy(&entry.id, true);
+        const ready = readiness(entry, "ready");
+        engine.healthy(&entry.id, true) catch |err| {
+            ready.fail(err);
+            return err;
+        };
         ready.done();
     };
     return started[0..count];
@@ -617,4 +611,39 @@ fn cached(snapshot: wire.Snapshot) void {
 fn taskFor(step: plan.Step) report.Task {
     if (step.action == .pull and report.rich()) return report.start("pull", step.request.?.image, 1);
     return report.start(@tagName(step.action), step.service, step.number);
+}
+
+fn dependencies(step: plan.Step, phase: report.Phase) void {
+    if (!report.rich()) return;
+    for (step.consumers.items) |name| {
+        report.emit(.{ .action = "dependency", .name = name, .dependency = step.service, .phase = phase });
+    }
+}
+
+// Rollback deletes newly created containers. Only suggest inspecting
+// services whose logs remain accessible after a failed readiness check.
+fn readiness(entry: *const Entry, action: Str) report.Task {
+    return report.beginTask(.{ .action = action, .name = entry.service, .replica = entry.number, .retained = entry.origin != .created });
+}
+
+fn gate(engine: *Engine, step: plan.Step, active: []Entry) !void {
+    var matched = false;
+    for (active) |*entry| {
+        if (!std.mem.eql(u8, step.service, entry.service)) continue;
+        // Preserve the single action line used by plain-output scripts.
+        const task = if (!matched or report.rich()) readiness(entry, @tagName(step.action)) else null;
+        if (!matched) dependencies(step, .started);
+        matched = true;
+        const result = if (step.action == .healthy) engine.healthy(&entry.id, false) else engine.wait(&entry.id, step.service);
+        result catch |err| {
+            if (task) |t| t.fail(err);
+            dependencies(step, .failed);
+            if (!report.rich()) std.log.err("{t} {s}[{d}] failed", .{ step.action, step.service, entry.number });
+            return err;
+        };
+        if (step.action == .wait) entry.completed = true;
+        if (task) |t| t.done();
+    }
+    std.debug.assert(matched);
+    dependencies(step, .completed);
 }

@@ -16,7 +16,10 @@ const eq = std.mem.eql;
 
 pub const Command = enum { up, down, start, stop, restart, ps, plan, build, logs, exec, run };
 pub const Action = enum { pull, keep, wait, healthy, restart, stop, remove, create, start };
+pub const Replacement = enum { forced, pid_peer, image, configuration, unavailable_root };
 pub const Step = struct {
+    replacement: ?Replacement = null,
+    consumers: std.ArrayList(Str) = .empty,
     action: Action,
     service: Str,
     number: u16 = 1,
@@ -203,14 +206,15 @@ pub fn validate(arena: Allocator, snapshot: wire.Snapshot) !void {
 }
 
 const Barriers = struct {
-    checked: [model.services_max]bool = @splat(false),
-    waited: [model.services_max]bool = @splat(false),
+    checked: [model.services_max]?usize = @splat(null),
+    waited: [model.services_max]?usize = @splat(null),
 
     fn append(
         self: *Barriers,
         arena: Allocator,
         startup: *std.ArrayList(Step),
         services: Map,
+        consumer: Str,
         service: Map,
     ) !void {
         const deps = service.get("depends_on") orelse return;
@@ -219,14 +223,14 @@ const Barriers = struct {
             if (replicas.count(services.values()[idx].object) == 0)
                 return error.DependencyScaledToZero;
             const condition = options.object.get("condition").?.string;
-            if (eq(u8, condition, "service_healthy") and !self.checked[idx]) {
-                try startup.append(arena, .{ .action = .healthy, .service = dep });
-                self.checked[idx] = true;
+            const action: Action = if (eq(u8, condition, "service_healthy")) .healthy else if (eq(u8, condition, "service_completed_successfully")) .wait else continue;
+            // Indices survive reallocations as more services join the same gate.
+            const position = if (action == .healthy) &self.checked[idx] else &self.waited[idx];
+            if (position.* == null) {
+                position.* = startup.items.len;
+                try startup.append(arena, .{ .action = action, .service = dep });
             }
-            if (eq(u8, condition, "service_completed_successfully") and !self.waited[idx]) {
-                try startup.append(arena, .{ .action = .wait, .service = dep });
-                self.waited[idx] = true;
-            }
+            try startup.items[position.*.?].consumers.append(arena, consumer);
         }
     }
 };
@@ -304,7 +308,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
             lifecycle.default_s;
         const desired = if (starting) replicas.count(service) else 0;
         if (desired > 0) {
-            try barriers.append(arena, &startup, services, service);
+            try barriers.append(arena, &startup, services, key, service);
             const template = try prepare(arena, .{
                 .project = project,
                 .key = key,
@@ -341,6 +345,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                 .digest = local,
                 // An empty target set means the entire active project.
                 .preserve = policy.preserve,
+                .peer_changed = replace_peer,
                 .force = replace_peer or (if (policy.force) |targets| targets.count() == 0 or targets.contains(key) else false),
                 .grace_s = grace_s,
             });
@@ -458,6 +463,7 @@ const Template = struct {
         digest: ?Str,
         temporary_alias: ?Str,
         force: bool,
+        peer_changed: bool,
         preserve: bool = false,
         grace_s: u8,
     };
@@ -474,6 +480,7 @@ const Template = struct {
         const local = target.digest;
         for (0..target.desired) |i| {
             const number: u16 = @intCast(i + 1);
+            var reason: ?Replacement = null;
             if (inventory.by_number[i]) |old| {
                 const same = local != null and old.digest != null and
                     eq(u8, local.?, old.digest.?);
@@ -494,11 +501,13 @@ const Template = struct {
                     inventory.by_number[i] = null;
                     continue;
                 }
+                reason = if (target.peer_changed) .pid_peer else if (target.force) .forced else if (!same) .image else if (!unchanged) .configuration else .unavailable_root;
             }
             try startup.append(arena, .{
                 .service = key,
                 .number = number,
                 .action = .create,
+                .replacement = reason,
                 .request = try self.create(arena, number, reserved, target.temporary_alias),
                 .grace_s = target.grace_s,
             });
@@ -832,6 +841,7 @@ test "plan deduplicates pulls, retains equivalent settings and detects changed i
     try std.testing.expectEqualStrings(&id, changed[0].id.?);
     try std.testing.expectEqual(Action.remove, changed[1].action);
     try std.testing.expectEqual(Action.create, changed[2].action);
+    try std.testing.expectEqual(Replacement.image, changed[2].replacement.?);
     try std.testing.expectEqual(Action.start, changed[3].action);
 
     const other = try model.normalize(arena,
@@ -992,6 +1002,9 @@ test "a shared completion barrier separates a job from both consumers" {
     try t.expectEqual(expected.len, steps.len);
     for (steps, expected) |step, action| try t.expectEqual(action, step.action);
     try t.expectEqualStrings("job", steps[3].service);
+    try t.expectEqual(2, steps[3].consumers.items.len);
+    try t.expectEqualStrings(steps[4].service, steps[3].consumers.items[0]);
+    try t.expectEqualStrings(steps[6].service, steps[3].consumers.items[1]);
     try t.expectEqual(3, steps[1].grace_s);
     try t.expectEqual(10, steps[4].grace_s);
 }

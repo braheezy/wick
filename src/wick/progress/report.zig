@@ -7,6 +7,7 @@ const terminal = @import("terminal.zig");
 const write = @import("../client.zig").writeAll;
 const Str = []const u8;
 pub const Event = terminal.Event;
+pub const Phase = terminal.Phase;
 pub const Mode = enum { auto, plain, quiet, json };
 const Color = @import("../cli/help.zig").Color;
 extern "c" fn isatty(fd: c_int) c_int;
@@ -156,7 +157,9 @@ pub const Task = struct {
     }
 };
 pub fn start(action: Str, name: Str, replica: u16) Task {
-    const e = Event{ .action = action, .name = name, .replica = replica };
+    return beginTask(.{ .action = action, .name = name, .replica = replica });
+}
+pub fn beginTask(e: Event) Task {
     emit(e);
     return .{ .event = e };
 }

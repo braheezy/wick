@@ -50,6 +50,24 @@ queue with backpressure for transitions and replaceable byte samples.
 
 ## Current implementation
 
+The [startup and failure sketches](PRIOR_ART.md) guide the inline view.
+On larger terminals, Runtime, Images and Services group operations by type.
+On short terminals, failures and active operations take precedence over
+completed work. Image and service labels can coincide without sharing a row.
+
+Compose records the consumers of each shared health or completion check.
+The terminal shows up to three of them and a count of additional services.
+When a check fails the affected services say which dependency blocked them.
+The CLI suggests a log command only for a retained container. Rollback
+removes newly created containers and their logs. The health endpoint
+reports status, so Wick does not infer the failing probe's output.
+
+When a replacement starts successfully, the startup summary reports a
+recreation count on wide terminals and keeps up to three reasons in
+scrollback, including after a successful `--wait`. It reports the first
+applicable reason in planner order. A selected PID namespace owner may
+require a sidecar to be replaced even if its configuration is unchanged.
+
 [report.zig](../src/wick/progress/report.zig) serializes CLI events.
 [terminal.zig](../src/wick/progress/terminal.zig) holds up to 16 recent rows
 and prioritizes active operations on short displays. The timer reads the
@@ -79,6 +97,14 @@ events carry base64 in `detail`. Decode each chunk before joining the
 bytes for a service, replica and stream. Endpoint events contain a
 loopback address in `detail`. HTTP schemes are hints based on guest ports,
 not application health checks.
+
+For `action=dependency`, `name` identifies a consumer and `dependency`
+identifies the service it needs. Each consumer receives a separate event
+even when the terminal groups them. Health and completion events identify
+the replica checked. The `retained` field indicates whether its container
+survives startup rollback. Replacement create and start events include
+`reason` with a value of `pid_peer`, `forced`, `image`, `configuration`
+or `unavailable_root`. Ordinary creates leave this field empty.
 
 Run the socket and pseudo-terminal tests without an engine or registry.
 
