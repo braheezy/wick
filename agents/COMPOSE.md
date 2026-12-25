@@ -48,7 +48,7 @@ set of declared names used for this check. Preview with `wick compose plan
 for the number or `--format json` for structured output. Development
 builds default to build.zig.zon and bottles use the formula version.
 
-`wick compose pull [SERVICE...]` fetches selected images sequentially,
+`wick compose pull [SERVICE...]` fetches selected images,
 once per distinct image string. Use `--include-deps` for dependencies,
 `--ignore-buildable` to skip services with build definitions and
 `--policy missing` to skip local non-latest images. Dry runs list candidates
@@ -1652,10 +1652,14 @@ health checks and application readiness are outside the timed interval.
 
 ### Scaling benchmark
 
-Use `wick compose --parallel 2 up -d` to limit independent create/start
-pairs. Wick accepts positive limits and `-1` for the maximum available.
-The session caps concurrency at eight or the configured slot count,
-whichever is smaller. Pulls and teardown stay serial.
+Without service arguments, `wick compose pull` and `wick compose up` pull
+distinct images concurrently. The default is four. Use `--parallel 2` to
+limit concurrency to two or `--parallel -1` for the maximum of eight.
+With explicit services, pulls run sequentially, including dependencies.
+On pull failure Wick stops scheduling new pulls and waits for active requests
+before returning, unless `pull --ignore-pull-failures` was requested.
+Container changes wait for successful pulls. Independent create/start pairs
+also respect `--parallel` and the session slot count. Teardown stays serial.
 
 The offline benchmark uses a disposable 32-slot VM. It needs an empty
 staging directory and the pinned Linux kernel. The output CSV must be a

@@ -19,7 +19,7 @@ def resize(fd, columns):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 12, columns, 0, 0))
 
 
-def respond(listener, route):
+def respond(listener, route, requests=None):
     conn, _ = listener.accept()
     conn.settimeout(3)
     data = b""
@@ -27,6 +27,8 @@ def respond(listener, route):
         packet = conn.recv(4096)
         assert packet and len(data) < 8192
         data += packet
+    if requests is not None:
+        requests.append(data.split()[1])
     assert route in data and b"X-Wick-Pull: digest" not in data
     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
     return conn
@@ -156,14 +158,77 @@ def exercise_logs(binary, cwd, listener, flags=(), mode="auto", tty=1):
         assert sorted(re.sub(ansi, b"", data).decode().splitlines()) == sorted(expected), data
 
 
+def exercise_pulls(binary, cwd, listener, action, width, targeted=False, failure=None):
+    (cwd / "compose.yaml").write_text(
+        "services:\n  db: {image: alpine}\n  cache: {image: busybox}\n"
+        "  web: {image: redis, depends_on: [db, cache]}\n")
+    command = [binary, "compose", "-p", "trial", "--progress", "json"]
+    if width == 2:
+        command += ["--parallel", "2"]
+    command += ["up", "-d"] if action == "up" else ["pull"]
+    if failure == "ignore":
+        command.append("--ignore-pull-failures")
+    if targeted:
+        if action == "pull":
+            command.append("--include-deps")
+        command.append("web")
+    env = dict(HOME=str(cwd), TERM="dumb", DOCKER_HOST=f"unix://{cwd}/sock")
+    requests = []
+
+    def finish(conn, fail=False):
+        with conn:
+            event = dict(error="test failure") if fail else dict(status="Digest: sha256:" + "a"*64)
+            conn.sendall(json.dumps(event).encode() + b"\n")
+
+    with subprocess.Popen(command, env=env, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        pending = []
+        try:
+            with respond(listener, b"/wick/compose/v1?images=", requests) as conn:
+                names = requests.pop().split(b"images=")[1].decode().split(",")
+                assert sorted(names) == ["alpine", "busybox", "redis"], names
+                conn.sendall(json.dumps(dict(containers=[], capacity=8, parallelism=1,
+                    images=[dict(name=name, digest=None) for name in names],
+                    volumes=False, publish=False, export_path=None, writable=False)).encode())
+            expected = 2 if failure == "stop" else 3
+            for _ in range(expected):
+                if len(pending) == width:
+                    assert not select.select([listener], [], [], 0.1)[0], command
+                    finish(pending.pop(), failure == "ignore")
+                pending.append(respond(listener, b"/images/create?", requests))
+            assert len(set(requests)) == expected, requests
+            # Fail up before it can mutate containers. Outstanding pulls must drain.
+            failed = action == "up" or failure == "stop"
+            finish(pending.pop(), failed)
+            if pending:
+                assert not select.select([listener], [], [], 0.1)[0]
+                assert proc.poll() is None
+            while pending:
+                finish(pending.pop())
+            output = proc.communicate(timeout=5)
+            assert (proc.returncode > 0 if failed else proc.returncode == 0), output
+        except BaseException:
+            for conn in pending:
+                conn.close()
+            if proc.poll() is None:
+                proc.kill()
+            print(command, proc.communicate())
+            raise
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as server:
         home = Path(directory)
-        (home / "compose.yaml").write_text("services: {db: {image: alpine}}\n")
         server.bind(str(home / "sock"))
         server.settimeout(5)
         server.listen()
         binary_path = Path(sys.argv[1]).resolve()
+        exercise_pulls(binary_path, home, server, "pull", 2, failure="ignore")
+        for action in ("pull", "up"):
+            exercise_pulls(binary_path, home, server, action, 2, failure="stop")
+            exercise_pulls(binary_path, home, server, action, 3)
+            exercise_pulls(binary_path, home, server, action, 2)
+            exercise_pulls(binary_path, home, server, action, 1, targeted=True)
+        (home / "compose.yaml").write_text("services: {db: {image: alpine}}\n")
         for progress in ("plain", "quiet", "json", None):
             exercise(binary_path, home, server, progress)
         exercise(binary_path, home, server, "json", fail=True)
@@ -177,4 +242,4 @@ if __name__ == "__main__":
         exercise_logs(binary_path, home, server, flags=["--no-log-prefix"])
         exercise_logs(binary_path, home, server, mode="plain")
         exercise_logs(binary_path, home, server, mode="json", tty=0)
-    print("Compose logs, progress streaming, resize, color, plain, quiet, JSON and late errors passed")
+    print("Compose parallel pulls, logs, progress streaming, resize, color, plain, quiet, JSON and late errors passed")

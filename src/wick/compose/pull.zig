@@ -2,6 +2,7 @@
 // Selection happens before I/O. Build-only services have no registry name.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const pulls = @import("pulls.zig");
 const wire = @import("wire.zig");
 const Ref = @import("../images/reference.zig").Ref;
 const Selection = @import("profiles.zig").Selection;
@@ -58,7 +59,7 @@ pub const Options = struct {
         return result;
     }
 
-    pub fn run(self: Options, arena: Allocator, services: std.json.ObjectMap, env: std.process.Environ, out: *std.Io.Writer) !void {
+    pub fn run(self: Options, arena: Allocator, services: std.json.ObjectMap, env: std.process.Environ, width: u8, out: *std.Io.Writer) !void {
         const targets = try self.images(arena, services);
         if (targets.count() == 0) return;
         if (self.dry) {
@@ -75,20 +76,17 @@ pub const Options = struct {
             try writer.writeAll(name);
         }
         const snapshot = try engine.read(arena, writer.buffered());
+        const jobs = try arena.alloc(pulls.Job, snapshot.images.len);
+        var count: usize = 0;
         for (snapshot.images, targets.values()) |image, missing| {
             const progress = @import("../progress/report.zig");
             if (missing.bool and image.digest != null) {
                 progress.start("cache", image.name, 1).done();
                 continue;
             }
-            const task = progress.start("image", image.name, 1);
-            engine.pull(image.name) catch |err| {
-                task.fail(err);
-                if (!self.ignore_errors) return err;
-                std.debug.print("wick compose: {s}: {s}\n", .{ image.name, @errorName(err) });
-                continue;
-            };
-            task.done();
+            jobs[count] = .{ .image = image.name };
+            count += 1;
         }
+        try pulls.run(&engine, jobs[0..count], width, self.ignore_errors);
     }
 };

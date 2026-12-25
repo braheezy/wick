@@ -317,7 +317,10 @@ pub fn run(
     });
     const live = beginProgress(&options, result.object.get("name").?.string, environ, colors);
     defer if (live) report.finish();
-    if (options.pull) |pull| return pull.run(arena, result.object.get("services").?.object, environ, out);
+    if (options.pull) |pull| {
+        const width = @import("pulls.zig").limit(options.parallel orelse wire.parallel_default, selection.targets.count() != 0);
+        return pull.run(arena, result.object.get("services").?.object, environ, width, out);
+    }
     if (command) |op| {
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
         builds.directory = std.mem.span(absolute);

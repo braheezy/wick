@@ -8,6 +8,8 @@ const plan = @import("plan.zig");
 const wire = @import("wire.zig");
 const anonymous = @import("anonymous.zig");
 const report = @import("../progress/report.zig");
+const pulls = @import("pulls.zig");
+const Limits = struct { startup: usize, images: usize };
 const Str = []const u8;
 
 pub const Options = struct {
@@ -27,6 +29,13 @@ pub const Options = struct {
     timeout_s: ?u8 = null,
     selection: *const @import("profiles.zig").Selection,
     scales: @import("replicas.zig").Overrides,
+
+    fn limits(self: Options, parallelism: u8) Limits {
+        return .{
+            .startup = std.math.clamp(parallelism, 1, self.parallel),
+            .images = pulls.limit(self.parallel, self.command != .up or self.selection.targets.count() != 0),
+        };
+    }
 };
 
 pub fn run(
@@ -95,7 +104,7 @@ pub fn run(
         &.{};
     if (temporary == null and options.dry) try describe(steps, out);
     if (!options.dry) {
-        const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
+        const limits = options.limits(snapshot.parallelism);
         // Resolve every selected create before pulling, stopping or removing
         // containers. A missing input must leave the running project intact.
         defer for (steps) |step| {
@@ -116,13 +125,13 @@ pub fn run(
             const target = steps[last];
             if (target.action != .create or !std.mem.eql(u8, key, target.service) or
                 steps[last + 1].action != .start) return error.InvalidRunPlan;
-            _ = try apply(steps[0..last], &engine, limit, false, &entries);
+            _ = try apply(steps[0..last], &engine, limits, false, &entries);
             defer anonymous.cleanup(&engine, target.request.?.mounts_list);
             options.code.* = try @import("stream.zig").run(arena, engine.path, &engine.response, target.request.?);
         } else if (options.foreground) {
-            try foreground(arena, steps, &engine, limit, &entries, options.commands);
+            try foreground(arena, steps, &engine, limits, &entries, options.commands);
         } else {
-            const active = try apply(steps, &engine, limit, options.wait_ready, &entries);
+            const active = try apply(steps, &engine, limits, options.wait_ready, &entries);
             if (options.command == .up) try endpoints(arena, &engine, active);
         }
     }
@@ -169,7 +178,7 @@ const Entry = struct {
 
 // Retain the exact IDs from apply, including kept replicas. A replacement
 // created by another invocation must never receive this client's stop.
-fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engine, limit: usize, entries: *[wire.slots]Entry, logs: @import("commands.zig").Options) !void {
+fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engine, limits: Limits, entries: *[wire.slots]Entry, logs: @import("commands.zig").Options) !void {
     const Signals = @import("Signals.zig");
     const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (pipe) |fd| {
@@ -180,7 +189,7 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
     // Match engine/Logs.zig receipt timestamps on the same Darwin host.
     const c = @import("c");
     const since = c.clock_gettime_nsec_np(c.CLOCK_REALTIME);
-    const active = try apply(steps, engine, limit, false, entries);
+    const active = try apply(steps, engine, limits, false, entries);
     try endpoints(arena, engine, active);
     report.finish();
     if (!Signals.stopping.load(.acquire)) {
@@ -465,7 +474,7 @@ const Launch = struct {
 
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a created, running or exited container, so still attempt removal after stop.
-fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bool, started: *[wire.slots]Entry) ![]Entry {
+fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: bool, started: *[wire.slots]Entry) ![]Entry {
     var count: usize = 0;
     errdefer {
         while (count != 0) {
@@ -483,7 +492,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
             };
         }
     }
-    var index: usize = 0;
+    var index = try pulls.prefix(steps, engine, limits.images);
     while (index < steps.len) {
         const step = steps[index];
         if (step.action == .wait or step.action == .healthy) {
@@ -492,11 +501,11 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
             continue;
         }
         if (step.action != .create) {
-            const task = taskFor(step);
+            const task = report.start(@tagName(step.action), step.service, step.number);
             errdefer task.fail(error.OperationFailed);
             errdefer std.debug.print("{s} {s} failed\n", .{ @tagName(step.action), step.service });
             switch (step.action) {
-                .pull => try engine.pull(step.request.?.image),
+                .pull => unreachable,
                 .keep, .start => {
                     if (step.action == .start) try engine.startContainer(step.id.?, step.service, step.number);
                     std.debug.assert(count < started.len);
@@ -517,7 +526,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
             index += 1;
             continue;
         }
-        const n = batchLen(steps[index..], limit);
+        const n = batchLen(steps[index..], limits.startup);
         var storage: [wire.parallel_max]Launch = undefined;
         const jobs = storage[0..n];
         for (jobs, 0..) |*job, i| job.* = .{ .request = steps[index + i * 2].request.?, .replacement = steps[index + i * 2].replacement };
@@ -671,11 +680,6 @@ fn cached(snapshot: wire.Snapshot) void {
         } else report.start("cache", image.name, 1).done();
     }
 }
-fn taskFor(step: plan.Step) report.Task {
-    if (step.action == .pull and report.rich()) return report.start("pull", step.request.?.image, 1);
-    return report.start(@tagName(step.action), step.service, step.number);
-}
-
 fn dependencies(step: plan.Step, phase: report.Phase) void {
     if (!report.rich()) return;
     for (step.consumers.items) |name| {
