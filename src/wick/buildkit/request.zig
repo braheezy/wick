@@ -25,6 +25,7 @@ exporters: std.ArrayList(Str) = .empty,
 cache: std.ArrayList(struct { import: bool, data: Str }) = .empty,
 imports: std.json.Array,
 quiet: bool = false,
+progress_name: Str = "build",
 
 pub fn init(a: A, io: std.Io, env: std.process.Environ, directory: ?Str) Request {
     return .{ .a = a, .io = io, .env = env, .directory = directory, .imports = std.json.Array.init(a) };

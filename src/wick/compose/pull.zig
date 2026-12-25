@@ -1,7 +1,6 @@
 // Docker Compose v5.8.1 cmd/compose/pull.go and pkg/compose/pull.go.
 // Selection happens before I/O. Build-only services have no registry name.
 const std = @import("std");
-const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const wire = @import("wire.zig");
 const Ref = @import("../images/reference.zig").Ref;
@@ -81,13 +80,19 @@ pub const Options = struct {
         }
         const snapshot = try engine.read(arena, writer.buffered());
         for (snapshot.images, targets.values()) |image, missing| {
-            if (missing.bool and image.digest != null) continue;
+            const progress = @import("../progress/report.zig");
+            if (missing.bool and image.digest != null) {
+                progress.start("cache", image.name, 1).done();
+                continue;
+            }
+            const task = progress.start("image", image.name, 1);
             engine.pull(image.name) catch |err| {
+                task.fail(err);
                 if (!self.ignore_errors) return err;
                 std.debug.print("wick compose: {s}: {s}\n", .{ image.name, @errorName(err) });
                 continue;
             };
-            if (!self.quiet) try out.print("Pulled {s}\n", .{image.name});
+            task.done();
         }
     }
 };

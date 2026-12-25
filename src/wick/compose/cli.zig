@@ -28,6 +28,7 @@ test "parallel flag clamps to the preparation budget" {
 
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
+const report = @import("../progress/report.zig");
 const Output = enum { json, profiles, services, images, quiet };
 
 // Arguments and parsed strings borrow argv or the invocation arena.
@@ -51,6 +52,7 @@ const Invocation = struct {
     remove_orphans: bool = false,
     wait_ready: bool = false,
     foreground: bool = false,
+    progress: ?report.Mode = null,
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
     output: Output = .json,
@@ -62,7 +64,8 @@ const Invocation = struct {
         }
         if (index == args.len) return error.Usage;
         const name = args[index];
-        const flags = args[index + 1 ..];
+        const tail = args[index + 1 ..];
+        const flags = if (eq(u8, name, "build") or eq(u8, name, "pull")) try self.progressFlags(arena, tail) else tail;
         if (eq(u8, name, "version")) {
             self.version = try @import("version.zig").parse(flags);
             return;
@@ -102,6 +105,17 @@ const Invocation = struct {
         }
     }
 
+    fn progressFlags(self: *Invocation, arena: Allocator, args: Args) !Args {
+        var filtered: std.ArrayList([:0]const u8) = .empty;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            if (eq(u8, std.mem.sliceTo(args[i], '='), "--progress")) {
+                try self.global(arena, args, &i);
+            } else try filtered.append(arena, args[i]);
+        }
+        return filtered.items;
+    }
+
     fn global(self: *Invocation, arena: Allocator, args: Args, index: *usize) !void {
         const arg = args[index.*];
         if (eq(u8, arg, "--dry-run")) {
@@ -116,7 +130,10 @@ const Invocation = struct {
         else
             return error.Usage;
 
-        if (eq(u8, key, "--profile")) {
+        if (eq(u8, key, "--progress")) {
+            if (self.progress != null) return error.Usage;
+            self.progress = std.meta.stringToEnum(report.Mode, value) orelse return error.Usage;
+        } else if (eq(u8, key, "--profile")) {
             try self.selection.enabled.put(arena, value, .null);
         } else if (eq(u8, key, "--env-file")) {
             try self.env_files.append(arena, value);
@@ -170,7 +187,9 @@ const Invocation = struct {
         var i: usize = 0;
         while (i < flags.len) : (i += 1) {
             const arg = flags[i];
-            if (op == .up and self.watch.parse(arg)) {
+            if (eq(u8, std.mem.sliceTo(arg, '='), "--progress")) {
+                try self.global(arena, flags, &i);
+            } else if (op == .up and self.watch.parse(arg)) {
                 continue;
             } else if (eq(u8, arg, "--dry-run")) {
                 self.dry = true;
@@ -232,6 +251,7 @@ pub fn run(
     environ: std.process.Environ,
     out: *std.Io.Writer,
     code: *u8,
+    colors: @import("../cli/help.zig").Color,
 ) !void {
     var options: Invocation = .{};
     try options.parse(arena, args);
@@ -265,6 +285,8 @@ pub fn run(
         if (diagnostic.field) |key| std.debug.print("{f}: ", .{std.zig.fmtString(key)});
         return err;
     };
+    const live = beginProgress(&options, result.object.get("name").?.string, environ, colors);
+    defer if (live) report.finish();
     if (options.pull) |pull| return pull.run(arena, result.object.get("services").?.object, environ, out);
     if (command) |op| {
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
@@ -436,6 +458,9 @@ test "compose rejects incomplete or conflicting flags before project discovery" 
     defer storage.deinit();
     for ([_]Args{
         &.{"--file"},
+        &.{ "up", "--progress=invalid" },
+        &.{ "--progress=json", "pull", "--progress", "quiet" },
+        &.{ "build", "--progress" },
         &.{ "--parallel=2", "--parallel", "3", "plan" },
         &.{ "config", "--format" },
         &.{ "config", "--services", "--images" },
@@ -459,4 +484,24 @@ test "plain compose up follows selected services while wait and detach return" {
         try cmd.parse(storage.allocator(), args);
         try std.testing.expectEqual(i < 2, cmd.foreground);
     }
+}
+
+fn beginProgress(options: *Invocation, project: Str, environ: std.process.Environ, colors: @import("../cli/help.zig").Color) bool {
+    const builds = &options.builds;
+    const command = options.command;
+    if (options.watch.enabled and !options.dry) {
+        report.begin(if (options.watch.quiet) .quiet else .plain, project, environ, colors);
+        return true;
+    }
+    const live = if (options.pull) |p| !p.dry else if (command) |op| switch (op) {
+        .up, .start, .stop, .down, .restart, .build => !options.dry and !builds.print,
+        else => false,
+    } else false;
+    if (live) {
+        const quiet = if (options.pull) |p| p.quiet else false;
+        const mode = if (quiet) report.Mode.quiet else options.progress orelse .auto;
+        if (mode == .quiet) builds.quiet = true;
+        report.begin(mode, project, environ, colors);
+    }
+    return live;
 }

@@ -6,6 +6,7 @@ const model = @import("model.zig");
 const bake = @import("bake.zig");
 const plan = @import("plan.zig");
 const wire = @import("wire.zig");
+const report = @import("../progress/report.zig");
 const Str = []const u8;
 
 pub const Options = struct {
@@ -42,7 +43,7 @@ pub fn run(
         const selection = try bake.Selection.explicit(build_services, options.builds);
         const bytes = try bake.document(arena, build_project, selection, options.builds);
         if (options.builds.print) return out.print("{s}\n", .{bytes});
-        try selection.describe(build_services, out);
+        if (options.dry) try selection.describe(build_services, out);
         if (options.dry or !selection.any()) return;
         try verifyEngine(options.host);
         return solve.run(arena, build_project, selection, bytes);
@@ -56,16 +57,7 @@ pub fn run(
     var storage: [wire.query_max]u8 = undefined;
     var query = std.Io.Writer.fixed(&storage);
     const startup = options.command == .up or options.command == .plan or options.command == .run;
-    if (startup) {
-        if (services.count() > wire.slots) return error.InsufficientServiceSlots;
-        try query.writeAll(wire.images_query);
-        for (services.keys(), 0..) |key, i| {
-            const image = try model.imageName(arena, project, key);
-            _ = try @import("../images/reference.zig").Ref.parseName(image);
-            if (i != 0) try query.writeByte(',');
-            try query.writeAll(image);
-        }
-    } else try query.writeAll(wire.route);
+    try prepareQuery(arena, project, &query, startup);
     var snapshot = try engine.read(arena, query.buffered());
     if (options.command == .ps or options.command == .logs or options.command == .exec) {
         options.code.* = try options.commands.inspect(arena, options.command, project, snapshot, engine.path, &engine.response, out);
@@ -77,7 +69,7 @@ pub fn run(
         const selection = try bake.Selection.startupFor(build_services, services, snapshot.images, options.builds);
         if (selection.any()) {
             const bytes = try bake.document(arena, build_project, selection, options.builds);
-            if (temporary == null) try selection.describe(build_services, out);
+            if (options.dry and temporary == null) try selection.describe(build_services, out);
             if (options.dry) {
                 // The resulting digests determine which containers can be kept.
                 try out.writeAll("replan after build\n");
@@ -99,7 +91,8 @@ pub fn run(
     if (options.timeout_s) |seconds| {
         for (steps) |*step| step.grace_s = seconds;
     }
-    if (temporary == null) try describe(arena, steps, out, options.foreground);
+    if (options.command == .up) cached(snapshot);
+    if (temporary == null and options.dry) try describe(steps, out);
     if (!options.dry) {
         const limit = std.math.clamp(snapshot.parallelism, 1, options.parallel);
         // Resolve every selected create before pulling, stopping or removing
@@ -132,20 +125,18 @@ pub fn run(
         } else if (options.foreground) {
             try foreground(arena, steps, &engine, limit, &entries);
         } else {
-            _ = try apply(steps, &engine, limit, options.wait_ready, &entries);
+            const active = try apply(steps, &engine, limit, options.wait_ready, &entries);
+            if (options.command == .up) try endpoints(arena, &engine, active);
         }
     }
 }
 
-fn describe(arena: std.mem.Allocator, steps: []const plan.Step, out: *std.Io.Writer, live: bool) !void {
-    var report = std.Io.Writer.Allocating.init(arena);
-    const writer = if (live) &report.writer else out;
+fn describe(steps: []const plan.Step, writer: *std.Io.Writer) !void {
     for (steps) |step| {
         try writer.print("{s} {s}", .{ @tagName(step.action), step.service });
         if (step.number != 1) try writer.print("[{d}]", .{step.number});
         try writer.writeByte('\n');
     }
-    if (live) try client.writeAll(1, report.written());
 }
 
 const Entry = struct {
@@ -171,6 +162,8 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
     const c = @import("c");
     const since = c.clock_gettime_nsec_np(c.CLOCK_REALTIME);
     const active = try apply(steps, engine, limit, false, entries);
+    try endpoints(arena, engine, active);
+    report.finish();
     if (!Signals.stopping.load(.acquire)) {
         const stream = @import("stream.zig");
         const sources = try arena.alloc(stream.LogSource, active.len);
@@ -186,18 +179,25 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
     }
     if (!Signals.stopping.load(.acquire)) return;
     // A closed terminal must not prevent service shutdown.
-    client.writeAll(2, "Stopping services...\n") catch {};
+    report.restart();
     var i = active.len;
     var failed = false;
     while (i > 0) {
         i -= 1;
         const entry = &active[i];
         if (entry.completed) continue;
+        const task = report.start("stop", entry.service, entry.number);
         engine.mutate(.stop, &entry.id, entry.grace_s) catch |err| {
-            if (err == error.RequestRejected and engine.response.status == 304) continue;
+            if (err == error.RequestRejected and engine.response.status == 304) {
+                task.done();
+                continue;
+            }
+            task.fail(err);
             std.log.err("stop {s}-{d} failed with {t}", .{ entry.service, entry.number, err });
             failed = true;
+            continue;
         };
+        task.done();
     }
     if (failed) return error.StopFailed;
 }
@@ -392,13 +392,21 @@ const Launch = struct {
 
     fn run(self: *Launch, path: Str) void {
         var engine = Engine{ .path = path };
+        const owner = self.request.owner;
+        const create = report.start("create", owner.service, owner.number);
         self.id = engine.create(self.request) catch |err| {
+            create.fail(err);
             self.failure = err;
             return;
         };
+        create.done();
+        const starting = report.start("start", owner.service, owner.number);
         engine.mutate(.start, &self.id.?, 0) catch |err| {
+            starting.fail(err);
             self.failure = err;
+            return;
         };
+        starting.done();
     }
 };
 
@@ -426,6 +434,8 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
     while (index < steps.len) {
         const step = steps[index];
         if (step.action != .create) {
+            const task = taskFor(step);
+            errdefer task.fail(error.OperationFailed);
             errdefer std.debug.print("{s} {s} failed\n", .{ @tagName(step.action), step.service });
             switch (step.action) {
                 .pull => try engine.pull(step.request.?.image),
@@ -459,6 +469,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
                 .stop, .restart, .remove => try engine.mutate(step.action, step.id.?, step.grace_s),
                 .create => unreachable,
             }
+            task.done();
             index += 1;
             continue;
         }
@@ -501,7 +512,10 @@ fn apply(steps: []const plan.Step, engine: *Engine, limit: usize, wait_ready: bo
     if (wait_ready) for (started[0..count]) |*entry| {
         if (entry.completed) continue;
         errdefer std.debug.print("{s}[{d}] not ready\n", .{ entry.service, entry.number });
+        const ready = report.start("ready", entry.service, entry.number);
+        errdefer ready.fail(error.NotReady);
         try engine.healthy(&entry.id, true);
+        ready.done();
     };
     return started[0..count];
 }
@@ -549,4 +563,58 @@ fn resolveSecrets(arena: std.mem.Allocator, req: *plan.Request, environ: std.pro
     const body = try std.fmt.allocPrint(arena, "{s},\"WickSecrets\":\"{s}\"}}", .{ req.body[0 .. req.body.len - 1], encoded });
     req.sensitive_body = body;
     req.body = body;
+}
+
+// Look up assigned ports after start. A stale snapshot or unavailable
+// endpoint hint must never block attaching to the running containers.
+fn endpoints(arena: std.mem.Allocator, engine: *Engine, active: []const Entry) !void {
+    if (!report.rich()) return;
+    const snapshot = engine.read(arena, wire.route) catch return;
+    var running: usize = 0;
+    for (snapshot.containers) |container| {
+        if (container.state != .running or container.restarting) continue;
+        for (active) |*entry| {
+            if (!std.mem.eql(u8, &entry.id, container.id)) continue;
+            running += 1;
+            break;
+        }
+    }
+    report.running(running);
+    report.finish();
+    for (snapshot.containers) |container| {
+        if (container.state != .running or container.restarting or container.bindings.len == 0) continue;
+        for (active) |*entry| {
+            if (!std.mem.eql(u8, &entry.id, container.id)) continue;
+            for (container.bindings) |binding| try report.endpoint(entry.service, entry.number, binding.host, binding.guest);
+            break;
+        }
+    }
+}
+
+fn prepareQuery(arena: std.mem.Allocator, project: std.json.ObjectMap, query: *std.Io.Writer, startup: bool) !void {
+    const services = project.get("services").?.object;
+    if (startup) {
+        if (services.count() > wire.slots) return error.InsufficientServiceSlots;
+        try query.writeAll(wire.images_query);
+        for (services.keys(), 0..) |key, i| {
+            const image = try model.imageName(arena, project, key);
+            _ = try @import("../images/reference.zig").Ref.parseName(image);
+            if (i != 0) try query.writeByte(',');
+            try query.writeAll(image);
+        }
+    } else try query.writeAll(wire.route);
+}
+
+fn cached(snapshot: wire.Snapshot) void {
+    if (!report.rich()) return;
+    for (snapshot.images, 0..) |image, i| {
+        if (image.digest == null) continue;
+        for (snapshot.images[0..i]) |prev| {
+            if (std.mem.eql(u8, prev.name, image.name)) break;
+        } else report.start("cache", image.name, 1).done();
+    }
+}
+fn taskFor(step: plan.Step) report.Task {
+    if (step.action == .pull and report.rich()) return report.start("pull", step.request.?.image, 1);
+    return report.start(@tagName(step.action), step.service, step.number);
 }

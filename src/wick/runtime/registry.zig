@@ -179,8 +179,7 @@ fn pull(cfg: Config, path: Str, image: Str) !void {
     const route = try fmt(cfg.a, "/images/create?fromImage={s}&tag={s}", .{ ref.name, ref.tag });
     const fd = try r.openWith(path, "POST", route, "", 200, .{ .auth = header });
     defer _ = c.close(fd);
-    try r.finish(fd);
-    if (std.mem.indexOf(u8, r.data[0..r.len], "\"error\"") != null) return error.PullFailed;
+    try r.pullStream(fd, image);
 }
 fn prompt(a: A, secret: bool) !Str {
     var attr = std.mem.zeroes(c.struct_termios);

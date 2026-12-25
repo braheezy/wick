@@ -1,0 +1,88 @@
+# Wick CLI progress
+
+Wick should answer three questions during long operations. What is running,
+what is waiting and what can I use when it finishes? Keep scrollback useful
+after the process exits. Use an inline region, leave the cursor visible,
+avoid raw input and preserve the shell's screen. Revisit libvaxis if
+interactive navigation or complex text layout becomes necessary.
+
+## Output contract
+
+- Auto selects inline output for an interactive stdout, plain output for
+  pipes and dumb terminals. Respect NO_COLOR and Wick's color setting.
+  Compose accepts --progress auto, plain, json or quiet. Plain keeps action
+  lines for scripts. Quiet suppresses progress while preserving service logs.
+  JSON emits one object per line. Diagnostics belong on stderr.
+- Dry runs describe intent. Live actions begin at dispatch and complete only
+  on a response. Show dependency gates, cache hits, retries, elapsed time
+  and published loopback endpoints. A started service may still be unready.
+  Keep failures visible. Collapse success before foreground logs.
+- Use the same stable service color in progress and logs. Never rely on
+  color alone. Fall back to a short display in narrow windows. Avoid
+  control bytes from project metadata, credentials and command arguments.
+- Byte counters describe individual layers. Distinguish downloading from
+  verification and container preparation. Show a percentage only with a
+  measured total. Guest extraction needs a separate guest progress source.
+  Do not infer it from the registry transfer.
+
+## Delivery order and acceptance
+
+1. Send structured lifecycle events from the executor and parallel workers.
+   One synchronized reporter consumes them. Use fixed storage for active
+   rows and coalesce redraws. Join workers before finalizing the display.
+2. Render an inline ANSI region with elapsed time and activity indicators.
+   Bound redraw frequency, row count and width. Leave a durable summary.
+3. Parse Docker Engine v1.52 ImageCreate JSON messages incrementally, including
+   split reads, cached layers, byte counts and late errors. Cover authenticated
+   pulls too. Add guest extraction counters when the transport carries them.
+4. Expose Compose dependency waits, endpoint hints, aligned logs and graceful
+   shutdown. Check WordPress with MariaDB across successive foreground runs.
+5. Reuse the reporter for engine startup and BuildKit. Keep build diagnostics
+   intact. Add vertex-level updates where BuildKit reports them.
+6. Test rendered frames, no color, resize, pipes, JSON, quiet mode, cancellation
+   and failed startup. Compare plain output with existing script fixtures.
+   Keep terminal tests separate from managed VM checks.
+
+The initial implementation favors synchronous event delivery with a mutex
+and a timer for terminal painting. It needs no unbounded queue or heap per
+frame. If a slow output sink delays workers measurably, introduce a bounded
+queue with backpressure for transitions and replaceable byte samples.
+
+## Current implementation
+
+[report.zig](../src/wick/progress/report.zig) serializes CLI events.
+[terminal.zig](../src/wick/progress/terminal.zig) holds up to 16 recent rows
+and prioritizes active operations on short displays. The timer reads the
+terminal dimensions on each redraw. ECMA-48 cursor movement and erasing
+keep the display inline. On completion the renderer releases the terminal
+before foreground log streaming begins. Ctrl+C starts a new stop display.
+
+[The pull decoder](../src/wick/progress/pull.zig) accepts partial messages
+and verifies the final digest record. The bar resets at each layer. Its
+number is the observed layer order and the speed is an average for the
+current transfer. Container preparation currently has an elapsed timer.
+The guest does not send extraction byte counts. BuildKit reports observed
+vertices and cache hits. A build may discover more vertices as it runs.
+
+```sh
+wick compose up
+wick compose --progress plain up -d
+wick compose pull --progress=json
+wick compose build --progress=quiet
+NO_COLOR=1 wick compose up
+```
+
+JSON progress uses `action`, `name`, `replica` and `phase`. Layer events
+include the short layer ID in `layer` and byte counts in `current` and
+`total`. A zero total means unknown. Foreground `stdout` and `stderr`
+events carry base64 in `detail`. Decode each chunk before joining the
+bytes for a service, replica and stream. Endpoint events contain a
+loopback address in `detail`. HTTP schemes are hints based on guest ports,
+not application health checks.
+
+Run the socket and pseudo-terminal tests without an engine or registry.
+
+```sh
+zig build wick-client wick-quality lint wick-compose-test
+python3 -B src/wick/harness/progress_test.py zig-out/bin/wick
+```

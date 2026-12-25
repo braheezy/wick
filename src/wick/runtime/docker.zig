@@ -145,8 +145,11 @@ pub fn run(a: A, env: std.process.Environ, args: []const [:0]const u8) !void {
             for (list[1..]) |image| {
                 if (eq(u8, image, "-q") or eq(u8, image, "--quiet")) continue;
                 if (std.mem.startsWith(u8, image, "-")) return error.InvalidPullOption;
+                const progress = @import("../progress/report.zig");
+                const task = if (progress.rich()) progress.start("image", image, 1) else null;
+                errdefer if (task) |t| t.fail(error.PullFailed);
                 try client.pull(path, image, r, env);
-                try client.writeAll(1, try fmt(a, "{s}\n", .{image}));
+                if (task) |t| t.done() else try client.writeAll(1, try fmt(a, "{s}\n", .{image}));
                 count += 1;
             }
             if (count == 0) return error.MissingImage;

@@ -1,0 +1,223 @@
+// One command per CLI process. The main thread starts the session before
+// spawning workers and joins all producers before closing it. Only the
+// renderer retains event data, copied into fixed-size rows under the lock.
+const std = @import("std");
+const c = @import("c");
+const terminal = @import("terminal.zig");
+const write = @import("../client.zig").writeAll;
+const Str = []const u8;
+pub const Event = terminal.Event;
+pub const Mode = enum { auto, plain, quiet, json };
+const Color = @import("../cli/help.zig").Color;
+extern "c" fn isatty(fd: c_int) c_int;
+var mode: Mode = .auto;
+var title: Str = "";
+var display: ?terminal = null;
+var thread: ?std.Thread = null;
+var mutex: std.c.pthread_mutex_t = .{};
+var stopping = false;
+var last_ms: u64 = 0;
+var broken = false;
+var color = false;
+
+fn lock() void {
+    if (std.c.pthread_mutex_lock(&mutex) != .SUCCESS) unreachable;
+}
+fn unlock() void {
+    if (std.c.pthread_mutex_unlock(&mutex) != .SUCCESS) unreachable;
+}
+// Darwin SDK time.h. Use the monotonic clock for durations.
+fn now() u64 {
+    return c.clock_gettime_nsec_np(c.CLOCK_MONOTONIC) / std.time.ns_per_ms;
+}
+pub fn begin(request: Mode, project: Str, env: std.process.Environ, colors: Color) void {
+    std.debug.assert(thread == null);
+    mode = request;
+    title = project;
+    broken = false;
+    stopping = false;
+    color = false;
+    if (request != .auto) return;
+    if (isatty(1) != 1 or std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb")) {
+        mode = .plain;
+        return;
+    }
+    color = colors == .always or (colors == .auto and env.getPosix("NO_COLOR") == null);
+    last_ms = 0;
+    display = .{ .project = project, .color = color, .start = now() };
+    thread = std.Thread.spawn(.{}, tick, .{}) catch null;
+}
+
+fn tick() void {
+    while (true) {
+        var empty: [0]std.c.pollfd = .{};
+        _ = std.c.poll(&empty, 0, 100);
+        lock();
+        defer unlock();
+        if (stopping) return;
+        draw(now(), false);
+    }
+}
+
+fn draw(ms: u64, final: bool) void {
+    if (broken) return;
+    if (display) |*view| {
+        if (!final and ms -| last_ms < 90) return;
+        last_ms = ms;
+        var buf: [8192]u8 = @splat(0);
+        var out = std.Io.Writer.fixed(&buf);
+        view.frame(&out, @import("../runtime/terminal.zig").size(), ms, final) catch {
+            broken = true;
+            return;
+        };
+        write(1, out.buffered()) catch {
+            broken = true;
+        };
+    }
+}
+
+pub fn finish() void {
+    if (thread) |worker| {
+        lock();
+        stopping = true;
+        unlock();
+        worker.join();
+        thread = null;
+    }
+    draw(now(), true);
+    display = null;
+}
+pub fn check() !void {
+    if (broken) return error.WriteFailed;
+}
+pub fn rich() bool {
+    return display != null or mode == .json;
+}
+pub fn json() bool {
+    return mode == .json;
+}
+pub fn prefix(a: std.mem.Allocator, service: Str, replica: u16, width: usize) !Str {
+    const label = try std.fmt.allocPrint(a, "{s}-{d}", .{ service, replica });
+    if (mode != .auto or title.len == 0) return std.fmt.allocPrint(a, "{s} | ", .{label});
+    const pad: [64]u8 = @splat(32);
+    return std.fmt.allocPrint(a, "{s}{s}{s} │ {s}", .{ if (color) terminal.tint(service) else "", label, pad[0..@min(pad.len, width -| label.len)], if (color) "\x1b[0m" else "" });
+}
+
+fn line(e: Event, out: *std.Io.Writer) !void {
+    if (mode == .json) {
+        try std.json.Stringify.value(e, .{}, out);
+        return out.writeByte('\n');
+    }
+    if (std.mem.eql(u8, e.action, "engine") or std.mem.eql(u8, e.action, "ready") or std.mem.eql(u8, e.action, "cache")) return;
+    if (std.mem.eql(u8, e.action, "image")) {
+        if (e.phase == .completed) try out.print("Pulled {s}\n", .{e.name});
+        return;
+    }
+    if (e.phase != .started) return;
+    try out.print("{s} {s}", .{ e.action, e.name });
+    if (e.replica != 1) try out.print("[{d}]", .{e.replica});
+    try out.writeByte('\n');
+}
+
+pub fn emit(e: Event) void {
+    if (mode == .quiet or (mode == .auto and display == null)) return;
+    lock();
+    defer unlock();
+    if (broken) return;
+    if (display) |*view| {
+        const ms = now();
+        view.update(e, ms);
+        draw(ms, false);
+    } else {
+        var buf: [4096]u8 = @splat(0);
+        var out = std.Io.Writer.fixed(&buf);
+        line(e, &out) catch {
+            broken = true;
+            return;
+        };
+        write(1, out.buffered()) catch {
+            broken = true;
+        };
+    }
+}
+
+pub const Task = struct {
+    event: Event,
+    pub fn done(self: Task) void {
+        var e = self.event;
+        e.phase = .completed;
+        emit(e);
+    }
+    pub fn fail(self: Task, err: anyerror) void {
+        var e = self.event;
+        e.phase = .failed;
+        e.detail = @errorName(err);
+        emit(e);
+    }
+};
+pub fn start(action: Str, name: Str, replica: u16) Task {
+    const e = Event{ .action = action, .name = name, .replica = replica };
+    emit(e);
+    return .{ .event = e };
+}
+
+pub fn restart() void {
+    if (mode != .auto or title.len == 0) return;
+    display = .{ .project = title, .color = color, .start = now() };
+    last_ms = 0;
+    stopping = false;
+    thread = std.Thread.spawn(.{}, tick, .{}) catch null;
+}
+pub fn endpoint(service: Str, number: u16, host: u16, guest: u16) !void {
+    var buf: [256]u8 = @splat(0);
+    const scheme: Str = switch (guest) {
+        80, 8080 => "http://",
+        443 => "https://",
+        else => "",
+    };
+    const url = try std.fmt.bufPrint(&buf, "{s}127.0.0.1:{d}", .{ scheme, host });
+    if (json()) {
+        emit(.{ .action = "endpoint", .name = service, .replica = number, .phase = .completed, .detail = url });
+    } else {
+        var line_buf: [384]u8 = @splat(0);
+        try write(1, try std.fmt.bufPrint(&line_buf, "  → {s}  {s}-{d}\n", .{ url, service, number }));
+    }
+}
+
+// Container stream frames can split UTF-8 or contain binary output.
+// Keep chunks lossless and bounded even on arbitrarily long lines.
+pub fn log(service: Str, replica: u16, fd: u8, data: Str) !void {
+    var rest = data;
+    while (rest.len > 0) {
+        const n = @min(rest.len, 1536);
+        var buf: [2048]u8 = @splat(0);
+        emit(.{ .action = if (fd == 1) "stdout" else "stderr", .name = service, .replica = replica, .phase = .progress, .detail = std.base64.standard.Encoder.encode(&buf, rest[0..n]) });
+        try check();
+        rest = rest[n..];
+    }
+}
+
+pub fn running(count: usize) void {
+    lock();
+    defer unlock();
+    if (display) |*view| view.running = count;
+}
+
+// Keep durable BuildKit diagnostics above the ephemeral frame.
+pub fn diagnostic(fd: i32, bytes: Str) !void {
+    lock();
+    defer unlock();
+    if (display) |*view| {
+        var buf: [64]u8 = @splat(0);
+        var out = std.Io.Writer.fixed(&buf);
+        try view.clear(&out, @import("../runtime/terminal.zig").size()[0]);
+        try write(1, out.buffered());
+    }
+    try write(fd, bytes);
+}
+
+pub fn builderStatus(comptime text: Str) !void {
+    if (mode == .quiet) return;
+    if (!rich()) return write(2, text ++ "...\n");
+    emit(.{ .action = "engine", .name = "BuildKit", .phase = .progress, .detail = text });
+}

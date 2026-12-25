@@ -90,10 +90,25 @@ fn execute(s: *Solve, targets: V) !void {
             .target = item,
             .stage = stage,
         };
-        const data = try job.build(layout);
+        const progress = @import("../progress/report.zig");
+        job.req.progress_name = targetLabel(name);
+        const task = if (progress.rich() or s.dir != null) progress.start("build", job.req.progress_name, 1) else null;
+        const data = job.build(layout) catch |err| {
+            if (task) |t| t.fail(err);
+            return err;
+        };
+        if (task) |t| t.done();
         try u.put(s.a, &s.results, name, data);
         if (layout) |path| try u.put(s.a, &s.layouts, name, .{ .string = path });
     }
+}
+
+// Compose bake targets have a synthetic svc-<index>- prefix.
+fn targetLabel(name: Str) Str {
+    const tail = std.mem.cutPrefix(u8, name, "svc-") orelse return name;
+    const i = std.mem.indexOfScalar(u8, tail, '-') orelse return name;
+    _ = std.fmt.parseInt(usize, tail[0..i], 10) catch return name;
+    return tail[i + 1 ..];
 }
 
 const Job = struct {

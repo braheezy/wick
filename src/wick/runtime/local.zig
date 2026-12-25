@@ -146,6 +146,8 @@ const State = struct {
     fn engine(s: State) !void {
         const running = try s.helper("wick-engine") != null;
         if (running and s.project != null) return error.RestartForProjectChange;
+        const task = if (!running) @import("../progress/report.zig").start("engine", "Wick", 1) else null;
+        errdefer if (task) |t| t.fail(error.EngineStartupFailed);
         if (!running) {
             const exe = try s.tool("libexec/wick-engine");
             const image = try s.tool("share/wick/Image");
@@ -178,6 +180,7 @@ const State = struct {
                 try std.Io.sleep(s.io, .fromMilliseconds(50), .awake);
                 continue;
             };
+            if (task) |t| t.done();
             return;
         }
         return error.EngineNotReady;
@@ -188,14 +191,18 @@ const State = struct {
         const disk = try s.path("cache.ext4");
         const image = try s.tool("share/wick/builder.Image");
         const config = try s.path("buildx");
-        if (try s.helper("wick-builder") == null) {
+        const launch = try s.helper("wick-builder") == null;
+        const progress = @import("../progress/report.zig");
+        const task = if (launch and progress.rich()) progress.start("engine", "BuildKit", 1) else null;
+        errdefer if (task) |t| t.fail(error.BuilderStartupFailed);
+        if (launch) {
             const exe = try s.tool("libexec/wick-builder");
             if (c.access(image.ptr, c.R_OK) != 0) return error.MissingBuilderKernel;
             if (c.access(disk.ptr, c.F_OK) != 0) {
-                try client.writeAll(2, "Preparing the local BuildKit cache...\n");
+                try progress.builderStatus("Preparing the local BuildKit cache");
                 try provision.run(s.io, &.{disk});
             } else if (c.access((try s.path("cache.ext4.qemu-x86_64")).ptr, c.F_OK) != 0) {
-                try client.writeAll(2, "Preparing AMD64 build support...\n");
+                try progress.builderStatus("Preparing AMD64 build support");
                 try provision.run(s.io, &.{ disk, "--emulator-only" });
             }
             try s.clearSocket("buildkit.sock");
@@ -207,6 +214,7 @@ const State = struct {
             try std.Io.sleep(s.io, .fromMilliseconds(50), .awake);
         } else return error.BuilderNotReady;
         try privateDir(config);
+        if (task) |t| t.done();
     }
 
     fn clearSocket(s: State, name: Str) !void {

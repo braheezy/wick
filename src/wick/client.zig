@@ -3,6 +3,7 @@
 // ContainerStart. Wick sends close-delimited replies and upgrades attach.
 const std = @import("std");
 const c = @import("c");
+const report = @import("progress/report.zig");
 const Str = []const u8;
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -31,6 +32,9 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     const mode = try help.parseColor(&args);
     if (try help.show(mode, a, env, args)) |bytes| return writeAll(1, bytes);
     const command = args[0];
+    const progress = reportsProgress(args);
+    if (progress) report.begin(.auto, "wick", env, mode);
+    defer if (progress) report.finish();
     if (std.mem.eql(u8, command, "buildx")) return @import("builder/buildx.zig").cli(a, env, args[1..]);
     if (docker.offline(command)) return docker.config(a, env, args);
     if (std.mem.eql(u8, command, "help") or docker.helpRequest(args)) return docker.help(a, args);
@@ -56,13 +60,14 @@ fn dispatch(env: std.process.Environ, original: []const [:0]const u8) !void {
     const host = env.getPosix("DOCKER_HOST") orelse if (args.len >= 2 and (std.mem.eql(u8, args[0], "run") or std.mem.eql(u8, args[0], "build"))) try local.manage(a, env, .start) else "";
     if (std.mem.eql(u8, args[0], "build")) {
         buildCommand(args[1..], host, env) catch |err| {
+            report.finish();
             std.debug.print("wick build: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
         return;
     }
     if (std.mem.eql(u8, args[0], "compose")) {
-        const code = composeCommand(args[1..], host, env) catch |err| {
+        const code = composeCommand(args[1..], host, env, mode) catch |err| {
             std.debug.print("wick compose: {s}\n", .{@errorName(err)});
             if (err == error.Usage) std.debug.print("Try wick help compose.\n", .{});
             std.process.exit(1);
@@ -88,12 +93,13 @@ fn buildCommand(args: []const [:0]const u8, host: Str, environ: std.process.Envi
     try builder.build(args);
 }
 
-fn composeCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ) !u8 {
+fn composeCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ, colors: @import("cli/help.zig").Color) !u8 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     var output: std.Io.Writer.Allocating = .init(arena.allocator());
     var code: u8 = 0;
-    try @import("compose/cli.zig").run(arena.allocator(), args, host, environ, &output.writer, &code);
+    try @import("compose/cli.zig").run(arena.allocator(), args, host, environ, &output.writer, &code, colors);
+    try report.check();
     try writeAll(1, output.written());
     return code;
 }
@@ -214,7 +220,7 @@ pub fn pull(path: Str, image: Str, response: *Response, env: std.process.Environ
         return err;
     };
     defer _ = c.close(fd);
-    try response.finish(fd);
+    try response.pullStream(fd, image);
 }
 
 fn streams(bytes: Str) !void {
@@ -282,6 +288,16 @@ pub const Response = struct {
         return n != 0;
     }
 
+    pub fn pullStream(self: *Response, fd: i32, image: Str) !void {
+        var decoder = @import("progress/pull.zig"){ .image = image };
+        while (true) {
+            try decoder.feed(self.data[0..self.len]);
+            self.len = 0;
+            if (!try self.read(fd)) break;
+        }
+        try decoder.finish();
+    }
+
     pub fn finish(self: *Response, fd: i32) !void {
         while (try self.read(fd)) {}
     }
@@ -331,16 +347,13 @@ pub const Response = struct {
         if (c.connect(fd, @ptrCast(&address), address.sun_len) != 0) return error.ConnectionFailed;
         const connection: Str = if (expected == 101) "Upgrade\r\nUpgrade: tcp" else "close";
         var header: [@import("compose/wire.zig").query_max + 8704]u8 = undefined;
-        // The native response reader buffers metadata, so ask for the final
-        // digest only. Docker clients get a stream of per-layer updates.
-        const pull_header: Str = if (std.mem.startsWith(u8, route, "/images/create?")) "X-Wick-Pull: digest\r\n" else "";
         const auth = options.auth;
         if (std.mem.indexOfAny(u8, auth, "\r\n") != null) return error.InvalidAuth;
         const message = try std.fmt.bufPrint(
             &header,
             "{s} /v1.52{s} HTTP/1.1\r\nHost: localhost\r\nConnection: {s}\r\n" ++
-                "{s}{s}{s}{s}Content-Type: application/{s}\r\nContent-Length: {d}\r\n\r\n",
-            .{ method, route, connection, pull_header, if (auth.len == 0) "" else "X-Registry-Auth: ", auth, if (auth.len == 0) "" else "\r\n", if (options.tar) "x-tar" else "json", body.len },
+                "{s}{s}{s}Content-Type: application/{s}\r\nContent-Length: {d}\r\n\r\n",
+            .{ method, route, connection, if (auth.len == 0) "" else "X-Registry-Auth: ", auth, if (auth.len == 0) "" else "\r\n", if (options.tar) "x-tar" else "json", body.len },
         );
         try writeAll(fd, message);
         try writeAll(fd, body);
@@ -385,6 +398,8 @@ test {
     _ = @import("monitor/metadata.zig");
     _ = @import("container/secret_source.zig");
     _ = @import("container/runtime_secrets.zig");
+    _ = @import("progress/terminal.zig");
+    _ = @import("progress/pull.zig");
     _ = @import("compose/model.zig");
     _ = @import("compose/develop.zig");
     _ = @import("compose/watch_tree.zig");
@@ -396,4 +411,15 @@ test {
     _ = @import("compose/stream.zig");
     _ = @import("compose/bake.zig");
     _ = @import("compose/build_config.zig");
+}
+
+fn reportsProgress(args: []const [:0]const u8) bool {
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--quiet") or
+            std.mem.eql(u8, std.mem.sliceTo(arg, '='), "--progress")) return false;
+    }
+    const command = args[0];
+    return std.mem.eql(u8, command, "pull") or std.mem.eql(u8, command, "build") or
+        (args.len > 1 and ((std.mem.eql(u8, command, "image") and std.mem.eql(u8, args[1], "pull")) or
+            (std.mem.eql(u8, command, "engine") and (std.mem.eql(u8, args[1], "start") or std.mem.eql(u8, args[1], "restart")))));
 }

@@ -167,7 +167,7 @@ pub fn solve(req: *Request, endpoint: Str, builder: Str) !u.V {
     try status.put(t.StatusRequest.Ref, &ref);
     try ctl.request(5, t.Control.Status, status.data(), "");
     var result: ?u.V = null;
-    var progress = @import("result.zig").Progress{ .a = a };
+    var progress = @import("result.zig").Progress{ .a = a, .target = req.progress_name };
     while (!ctl.streams[1].done or !ctl.streams[2].done) {
         while (try session.pump(&ctl.streams[0].rpc)) try ctl.flush();
         try ctl.flush();

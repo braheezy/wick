@@ -1,5 +1,7 @@
 # Wisp and Wick product roadmap
 
+See [Wick CLI progress](PROGRESS.md) for the terminal design and delivery order.
+
 ## Local runtime
 
 Build the pinned kernels once with `zig build kernel-stream kernel-builder`

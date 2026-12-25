@@ -10,6 +10,7 @@ const Allocator = std.mem.Allocator;
 
 // A read may split the header or body anywhere. Never allocate from the
 // declared frame size. Prefix each logical log line, even across packets.
+const progress = @import("../progress/report.zig");
 const Terminal = @import("../runtime/terminal.zig");
 pub const Decoder = struct {
     raw: bool = false,
@@ -17,6 +18,7 @@ pub const Decoder = struct {
     used: usize = 0,
     remaining: u32 = 0,
     prefix: Str = "",
+    source: ?LogSource = null,
     line_start: [2]bool = .{ true, true },
 
     pub fn feed(self: *Decoder, bytes: Str) !void {
@@ -43,6 +45,7 @@ pub const Decoder = struct {
     }
 
     fn output(self: *Decoder, fd: u8, data: Str) !void {
+        if (self.source) |src| return progress.log(src.service, src.number, fd, data);
         if (self.prefix.len == 0) return client.writeAll(fd, data);
         var rest = data;
         while (rest.len > 0) {
@@ -110,11 +113,13 @@ pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: 
             session.since / second, session.since % second,
         });
     } else "";
+    var width: usize = 0;
+    for (sources) |s| width = @max(width, s.service.len + 1 + std.fmt.count("{d}", .{s.number}));
     for (sources, fds[0..sources.len], decoders) |source, *entry, *decoder| {
         const route = try std.fmt.allocPrint(arena, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}", .{ source.id, opts.follow, opts.timestamps, opts.tail, extra });
         entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
         opened += 1;
-        decoder.* = .{ .prefix = if (opts.prefix) try std.fmt.allocPrint(arena, "{s}-{d} | ", .{ source.service, source.number }) else "" };
+        decoder.* = .{ .prefix = if (opts.prefix) try progress.prefix(arena, source.service, source.number, width) else "", .source = if (progress.json()) source else null };
         try decoder.feed(response.data[0..response.len]);
     }
     try drain(fds, decoders);

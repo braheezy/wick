@@ -101,7 +101,7 @@ const Page = struct {
         }
         if (path.len > 0 and eq(u8, path[0], "compose")) try self.composeOptions(item);
         try self.heading("Global options");
-        try self.option("    --color WHEN", "Color Wick help (auto, always, never)");
+        try self.option("    --color WHEN", "Color help and progress (auto, always, never)");
     }
 
     fn composeOptions(self: Page, item: Row) !void {
@@ -142,6 +142,7 @@ const Page = struct {
         try self.option("-p, --project-name NAME", "Set the project name");
         try self.option("    --env-file FILE", "Load variables from a file");
         try self.option("    --profile NAME", "Enable a service profile");
+        try self.option("    --progress MODE", "Progress output (auto, plain, json, quiet)");
         try self.option("    --parallel N", "Limit concurrent preparations");
         try self.option("    --dry-run", "Preview the plan");
     }
