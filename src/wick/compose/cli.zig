@@ -799,7 +799,7 @@ test "Compose validates only fields needed by the requested operation" {
     var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
     const arena = storage.allocator();
-    const yaml = "services: {es: {image: alpine, container_name: es, ports: ['5000:5000/udp'], privileged: true}}";
+    const yaml = "services: {es: {image: alpine, container_name: es, privileged: true, ports: ['5000:5000/udp']}}";
     for ([_]Args{
         &.{"ps"},   &.{ "logs", "es" },           &.{ "exec", "es", "true" },
         &.{"stop"}, &.{"restart"},                &.{"start"},

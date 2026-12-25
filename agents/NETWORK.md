@@ -17,8 +17,10 @@ Created and running containers reserve their implicit bridge name and
 service DNS aliases. Exited containers can resume only after reacquiring
 compatible reservations. A different project can use the bridge in between.
 The user-created reservation, ID and labels survive engine restarts in
-the local store. The bridge supports one name per VM and one DNS label per
-endpoint. Remove all members, including stopped containers, before running
+the local store. The bridge supports one network per VM. A native Compose
+endpoint keeps its service label. A custom container name that is also a
+valid single DNS label resolves to the same slot. Service labels take
+priority over custom aliases. Remove all members, including stopped containers, before running
 `wick network rm team-dev`. The guest creates the data path on first use.
 
 Run `python3 src/wick/harness/network_test.py zig-out/bin/wick` with Docker

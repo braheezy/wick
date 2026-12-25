@@ -155,8 +155,8 @@ After interpolation, includes and merges, each command validates the fields it u
   dependency ordering and shutdown settings. `down -v` also validates mounts.
 - `build` and `pull` check their image and build inputs independently of
   runtime settings. Config list flags validate the requested resource category.
-- Full `config` preserves valid custom container names and short UDP port
-  mappings. `up`, `run` and `plan` reject both until the engine can honor them.
+- Full `config` preserves short UDP port mappings. `up`, `run` and `plan`
+  reject UDP publishing until the engine can honor it.
 Limits across the project are 16 files, 256 KiB and 8,192 parser events.
 Nesting is limited to 16 levels and the merged project to 128 services.
 The YAML scanner reads a whole file before emitting events. It has a separate
@@ -830,6 +830,15 @@ zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true -Dwick-nat=true \
 ```
 
 ## Replicas and DNS
+
+Set `container_name: es` on a service such as `elasticsearch` to use
+`wick exec es` alongside `wick compose exec elasticsearch`. The service
+and project labels remain unchanged. Changing the name triggers recreation.
+One-off `compose run --rm` containers use generated names. Custom names
+must be 2–64 ASCII letters, digits, dots, underscores or hyphens, starting
+with a letter or digit. Names resembling short or full container IDs are
+reserved. Names are unique across the engine ignoring case, so a named
+service cannot scale above one replica. See the [lifecycle test](../src/wick/compose/container_name_test.py).
 
 Use service `scale` or `deploy.replicas` to set the desired count. If both
 appear they must agree. The default is one. Wick supports replicated mode

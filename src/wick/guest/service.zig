@@ -76,7 +76,7 @@ const Live = struct {
     probe: @import("Probe.zig") = .{},
     ready: i32,
     published: bool,
-    name: [63]u8 = undefined,
+    name: [@import("../network/discovery.zig").labels_max]u8 = undefined,
     name_len: usize = 0,
 
     fn dnsName(live: *const Live) []const u8 {
@@ -85,7 +85,7 @@ const Live = struct {
     }
 
     fn setup(live: *Live, pool: *Pool) !void {
-        var message: [63]u8 = undefined;
+        var message: [@import("../network/discovery.zig").labels_max]u8 = undefined;
         const count = linux.recvfrom(live.ready, &message, message.len, linux.MSG.TRUNC, null, null);
         if (linux.errno(count) == .INTR) return;
         if (count == 0 or linux.errno(count) == .CONNRESET) {
@@ -135,9 +135,9 @@ const Live = struct {
         }
         if (count > live.name.len or live.name_len != 0) return error.BadSetup;
         const isolated = std.mem.eql(u8, message[0..count], @import("../network/bridge.zig").standalone);
-        if (!isolated and !@import("../network/discovery.zig").valid(message[0..count])) return error.BadSetup;
+        if (!isolated and !@import("../network/discovery.zig").validLabels(message[0..count])) return error.BadSetup;
         @memcpy(live.name[0..count], message[0..count]);
-        pool.attach(live, live.name[0..count]) catch |err| {
+        pool.attach(live, std.mem.sliceTo(live.name[0..count], 0)) catch |err| {
             std.debug.print("bridge {s}\n", .{@errorName(err)});
             _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
             return;

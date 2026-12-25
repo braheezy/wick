@@ -412,11 +412,7 @@ fn finishReplacement(self: *Server, fd: i32, path: []const u8) !void {
     return respond(fd, "204 No Content", "");
 }
 
-pub fn reservedName(name: []const u8) bool {
-    if (name.len != 12 and name.len != 64) return false;
-    for (name) |ch| if (!std.ascii.isHex(ch)) return false;
-    return true;
-}
+pub const reservedName = compose.reservedName;
 
 pub fn atLimit(self: *const Server) bool {
     return !self.serving() and self.number >= self.limit();

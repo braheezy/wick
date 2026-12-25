@@ -10,7 +10,7 @@ pub const slots = @import("../transport/slots.zig").max;
 // Per image, two 96-byte components, a colon and a separator.
 // Snapshot includes one owned container and one image per slot plus export path.
 pub const query_max = images_query.len + slots * 194;
-pub const snapshot_max = slots * 1024 + 8192;
+pub const snapshot_max = slots * (1024 + 96) + 8192;
 pub const images_query = route ++ "?images=";
 
 // Wick pool v1. Only running slots appear in this post-start view.
@@ -57,7 +57,26 @@ test "guest PID grants apply only to the selected project unless explicitly glob
     try expect(hostPidAllowed("*", "other"));
 }
 
+// Compose spec 2109aa20513b6aa60c40c994b7b1496911734187,
+// 05-services.md container_name. Wick slots hold up to 64 bytes.
+pub fn validateContainerName(value: Str) !void {
+    if (value.len < 2 or value.len > 64 or !std.ascii.isAlphanumeric(value[0]))
+        return error.InvalidContainerName;
+    for (value) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.')
+            return error.InvalidContainerName;
+    }
+    if (reservedName(value)) return error.ReservedContainerName;
+}
+
+pub fn reservedName(value: Str) bool {
+    if (value.len != 12 and value.len != 64) return false;
+    for (value) |ch| if (!std.ascii.isHex(ch)) return false;
+    return true;
+}
+
 pub const Owner = struct {
+    container_name: ?Str = null,
     network: Str = "",
     project: Str,
     service: Str,
@@ -72,6 +91,15 @@ pub const Owner = struct {
     }
 
     pub fn name(self: Owner, buffer: *[64]u8) !Str {
+        // Identity stores the canonical components even for a custom name.
+        const generated = try self.canonical(buffer);
+        const custom = self.container_name orelse return generated;
+        if (self.number != 1) return error.NamedServiceScale;
+        try validateContainerName(custom);
+        return custom;
+    }
+
+    fn canonical(self: Owner, buffer: *[64]u8) !Str {
         if (self.network.len != 0) try validateNetwork(self.network);
         if (self.project.len == 0 or !std.ascii.isAlphanumeric(self.project[0])) {
             return error.InvalidProject;
@@ -165,6 +193,8 @@ pub const Identity = struct {
     number: u16 = 1,
     network_len: u8 = 0,
     network: [network_max]u8 = undefined,
+    custom_len: u8 = 0,
+    custom: [64]u8 = @splat(0),
     project_len: u8 = 0,
     service_len: u8 = 0,
     bytes: [64]u8 = undefined,
@@ -174,6 +204,10 @@ pub const Identity = struct {
         var id: Identity = .{};
         const expected = try owner.name(&id.bytes);
         if (!std.mem.eql(u8, expected, name)) return error.InvalidComposeName;
+        if (owner.container_name) |custom| {
+            id.custom_len = @intCast(custom.len);
+            @memcpy(id.custom[0..custom.len], custom);
+        }
         id.number = owner.number;
         id.network_len = @intCast(owner.network.len);
         @memcpy(id.network[0..owner.network.len], owner.network);
@@ -187,6 +221,7 @@ pub const Identity = struct {
         if (self.project_len == 0) return null;
         return .{
             .number = self.number,
+            .container_name = if (self.custom_len > 0) self.custom[0..self.custom_len] else null,
             .network = self.network[0..self.network_len],
             .project = self.bytes[0..self.project_len],
             .service = self.bytes[self.project_len + 1 ..][0..self.service_len],
@@ -214,7 +249,7 @@ test "snapshot holds full-length image references and identities at capacity" {
     try std.testing.expect(images_query.len + (image.len + 1) * slots <= query_max);
 
     const hash: [64]u8 = @splat('a');
-    const owner = Owner{ .network = &@as([network_max]u8, @splat('n')), .project = "p", .service = &@as([60]u8, @splat('s')), .hash = &hash };
+    const owner = Owner{ .container_name = &@as([64]u8, @splat('z')), .network = &@as([network_max]u8, @splat('n')), .project = "p", .service = &@as([60]u8, @splat('s')), .hash = &hash };
     var name: [64]u8 = undefined;
     const containers: [slots]Container = @splat(.{
         .id = &hash,
@@ -256,4 +291,22 @@ test "one bridge reserves network names and case insensitive service aliases" {
     try std.testing.expectError(error.InvalidNetworkName, validateNetwork("../bad"));
     const long: [network_max + 1]u8 = @splat('n');
     try std.testing.expectError(error.InvalidNetworkName, validateNetwork(&long));
+}
+
+test "explicit names retain service identity and cannot override the requested route" {
+    const t = std.testing;
+    var owner = Owner{ .project = "demo", .service = "search", .hash = &@as([64]u8, @splat('a')) };
+    try t.expectError(error.InvalidComposeName, Identity.init(owner, "es"));
+    owner.container_name = "es";
+    try t.expectError(error.InvalidComposeName, Identity.init(owner, "demo-search-1"));
+    const id = try Identity.init(owner, "es");
+    const restored = id.get().?;
+    try t.expectEqualStrings("demo", restored.project);
+    try t.expectEqualStrings("search", restored.service);
+    try t.expectEqualStrings("es", restored.container_name.?);
+    owner.number = 2;
+    try t.expectError(error.NamedServiceScale, Identity.init(owner, "es"));
+    for ([_]Str{ "", "-bad", "a/b", "a?b", "a&b", "a%20", &@as([65]u8, @splat('a')) }) |invalid|
+        try t.expectError(error.InvalidContainerName, validateContainerName(invalid));
+    try t.expectError(error.ReservedContainerName, validateContainerName("123456abcdef"));
 }

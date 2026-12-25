@@ -432,6 +432,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
                 (!detached.project or self.project.?.shared()),
             .user = value.User,
             .hostname = detached.hostname[0..detached.hostname_len],
+            .container_alias = if (value.WickCompose) |owner| owner.container_name orelse "" else "",
             .stored_user = &detached.user,
             .stored_command = &detached.command,
             .extra_hosts = host.ExtraHosts orelse &.{},

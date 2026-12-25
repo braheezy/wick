@@ -24,6 +24,34 @@ pub fn valid(name: Str) bool {
 
 // The first matching slot owns the cursor for its group. No names or
 // addresses survive a lookup, so slot reuse can only affect ordering.
+// The private setup datagram carries a service label and an optional
+// NUL-separated container label. Both point to the same slot address.
+pub const labels_max = 63 + 1 + 63;
+
+pub fn validLabels(labels: Str) bool {
+    const service = std.mem.sliceTo(labels, 0);
+    if (!valid(service)) return false;
+    return service.len == labels.len or valid(labels[service.len + 1 ..]);
+}
+
+fn matchingSlots(names: []const Str, query: Str, matches: *[addresses.len]u16) usize {
+    // A custom name must never divert traffic from an existing service.
+    var count: usize = 0;
+    var alias: ?u16 = null;
+    for (names, 0..) |labels, i| {
+        const service = std.mem.sliceTo(labels, 0);
+        if (std.ascii.eqlIgnoreCase(service, query)) {
+            matches[count] = @intCast(i);
+            count += 1;
+        } else if (service.len < labels.len and std.ascii.eqlIgnoreCase(labels[service.len + 1 ..], query)) {
+            alias = @intCast(i);
+        }
+    }
+    if (count != 0) return count;
+    matches[0] = alias orelse return 0;
+    return 1;
+}
+
 pub const Rotation = struct {
     next: [addresses.len]u16 = @splat(0),
 };
@@ -60,13 +88,8 @@ pub fn resolve(
         return packet[0 .. end + 16];
     }
     var matches: [addresses.len]u16 = undefined;
-    var count: usize = 0;
-    for (names, 0..) |name, i| {
-        if (!std.ascii.eqlIgnoreCase(name, packet[13..][0..n])) continue;
-        if (kind != 1) return packet[0..end];
-        matches[count] = @intCast(i);
-        count += 1;
-    }
+    const count = matchingSlots(names, packet[13..][0..n], &matches);
+    if (count != 0 and kind != 1) return packet[0..end];
     if (count == 0) {
         packet[3] = 3;
         return packet[0..end];
@@ -145,4 +168,17 @@ test "DNS rotates each service independently and bounds large groups" {
         try t.expectEqual(30, reply[7]);
         try t.expectEqualSlices(u8, &addresses[slot], reply[query.len + 12 ..][0..4]);
     }
+}
+
+test "custom DNS labels follow slots and cannot shadow services" {
+    const t = std.testing;
+    var matches: [addresses.len]u16 = undefined;
+    try t.expect(validLabels("search\x00es"));
+    for ([_]Str{ "\x00es", "search\x00", "search\x00bad.name", "search\x00es\x00more" }) |labels|
+        try t.expect(!validLabels(labels));
+    try t.expectEqual(1, matchingSlots(&.{ "search\x00es", "other" }, "ES", &matches));
+    try t.expectEqual(0, matches[0]);
+    try t.expectEqual(1, matchingSlots(&.{ "search\x00es", "es" }, "es", &matches));
+    try t.expectEqual(1, matches[0]);
+    try t.expectEqual(0, matchingSlots(&.{ "search", "other" }, "es", &matches));
 }

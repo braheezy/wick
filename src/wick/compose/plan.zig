@@ -286,6 +286,24 @@ pub const Recreate = struct {
     declared: ?Map = null,
 };
 
+// Engine names are case insensitive. Check the complete desired set before
+// stopping any predecessors, including collisions with generated names.
+fn checkNames(arena: Allocator, project: Str, services: Map, temporary: ?Str) !void {
+    var desired: Names = .empty;
+    for (services.keys(), services.values()) |key, value| {
+        if (temporary) |target| if (eq(u8, key, target)) continue;
+        const count = replicas.count(value.object);
+        const custom = value.object.get("container_name");
+        if (custom != null and count > 1) return error.NamedServiceScale;
+        for (0..count) |i| {
+            var buf: [64]u8 = undefined;
+            const name = if (custom) |v| v.string else try std.fmt.bufPrint(&buf, "{s}-{s}-{d}", .{ project, key, i + 1 });
+            const folded = try std.ascii.allocLowerString(arena, name);
+            if ((try desired.getOrPut(arena, folded)).found_existing) return error.NameInUse;
+        }
+    }
+}
+
 pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot, command: Command, policy: Recreate, temporary: ?Str) ![]Step {
     try validate(arena, snapshot);
     const name = project.get("name").?.string;
@@ -307,6 +325,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
             needed += replicas.count(service.object);
             if (needed > snapshot.capacity) return error.InsufficientServiceSlots;
         }
+        try checkNames(arena, name, services, temporary);
     }
 
     var steps: std.ArrayList(Step) = .empty;
@@ -572,6 +591,16 @@ const Template = struct {
     }
 };
 
+fn pidMode(arena: Allocator, in: Input) !Str {
+    const pid = in.service.get("pid") orelse return "";
+    if (eq(u8, pid.string, "private") or eq(u8, pid.string, "host")) return pid.string;
+    const peer = std.mem.cutPrefix(u8, pid.string, "service:") orelse return error.SharedPidNamespaceUnavailable;
+    const target = in.project.get("services").?.object.get(peer) orelse return error.PidOwnerRequired;
+    if (target.object.get("container_name")) |custom|
+        return std.fmt.allocPrint(arena, "container:{s}", .{custom.string});
+    return std.fmt.allocPrint(arena, "container:{s}-{s}-1", .{ in.project.get("name").?.string, peer });
+}
+
 // Engine API v1.52 ContainerCreate. Hash the effective request in fixed field
 // order, excluding dependency order, project metadata and YAML spelling.
 fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
@@ -612,11 +641,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         for (volumes) |v| if (eq(u8, v.Type, "bind") and !in.snapshot.shared_project)
             return error.RestartNeedsLiveProject;
     }
-    const pid_mode: Str = if (service.get("pid")) |pid| blk: {
-        if (eq(u8, pid.string, "private") or eq(u8, pid.string, "host")) break :blk pid.string;
-        const peer = std.mem.cutPrefix(u8, pid.string, "service:") orelse return error.SharedPidNamespaceUnavailable;
-        break :blk try std.fmt.allocPrint(arena, "container:{s}-{s}-1", .{ name, peer });
-    } else "";
+    const pid_mode = try pidMode(arena, in);
     const config = Config{
         .Image = image,
         .Cmd = cmd,
@@ -650,6 +675,11 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(bytes);
     if (custom) hash.update(network_name);
+    const container_name = service.get("container_name");
+    if (container_name) |v| {
+        hash.update("\x00container_name\x00");
+        hash.update(v.string);
+    }
     if (inputs.len != 0) {
         if (!in.snapshot.runtime_secrets) return error.RuntimeSecretsUnavailable;
         if (service.contains("secrets")) {
@@ -660,6 +690,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     }
     hash.final(&digest);
     const owner = wire.Owner{
+        .container_name = if (container_name) |v| v.string else null,
         .network = if (custom) network_name else "",
         .project = name,
         .service = in.key,

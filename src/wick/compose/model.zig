@@ -202,14 +202,7 @@ fn normalizeService(
                 if (scope != .pull and scope != .images)
                     v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars);
             },
-            .container_name => {
-                if (scope != .config) return error.UnsupportedServiceField;
-                const name = try string(v.*);
-                if (name.len < 2 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidContainerName;
-                for (name) |ch| {
-                    if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidContainerName;
-                }
-            },
+            .container_name => try @import("wire.zig").validateContainerName(try string(v.*)),
             .platform => try @import("build_config.zig").platform(v.*),
             .pull_policy => try pullPolicy(service, v.*),
             .image => {
@@ -260,6 +253,10 @@ fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope
     }
     diagnostic.field = if (service.contains("deploy")) "deploy" else "scale";
     try @import("replicas.zig").normalize(arena, service);
+    if (service.contains("container_name") and @import("replicas.zig").count(service.*) > 1) {
+        diagnostic.field = "container_name";
+        return error.NamedServiceScale;
+    }
     diagnostic.field = null;
     if (scope.needsImage() and !service.contains("image") and !service.contains("build")) return error.MissingImage;
     if (!service.contains("command")) try service.put(arena, "command", .null);

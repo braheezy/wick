@@ -787,7 +787,7 @@ fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !vo
     if (settings.service_name.len == 0 and settings.bindings.len == 0)
         return @import("../network/network.zig").configure(.LOC);
     const name = if (settings.service_name.len == 0) bridge.standalone else settings.service_name;
-    try bridge.join(setup orelse return error.NoBridge, name, slot_index);
+    try bridge.join(setup orelse return error.NoBridge, name, settings.container_alias, slot_index);
 }
 
 fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const launch.Settings) !identity.Ids {

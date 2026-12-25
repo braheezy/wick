@@ -22,10 +22,15 @@ pub fn address(index: usize, default_network: bool) [4]u8 {
     return ip;
 }
 
-pub fn join(fd: i32, name: []const u8, slot_index: u16) !void {
+pub fn join(fd: i32, name: []const u8, alias: []const u8, slot_index: u16) !void {
     const isolated = std.mem.eql(u8, name, standalone);
     if (!isolated and !dns.valid(name)) return error.InvalidName;
-    if (linux.sendto(fd, name.ptr, name.len, linux.MSG.NOSIGNAL, null, 0) != name.len) return error.SetupFailed;
+    var buffer: [dns.labels_max]u8 = undefined;
+    const labels = if (!isolated and dns.valid(alias))
+        try std.fmt.bufPrint(&buffer, "{s}\x00{s}", .{ name, alias })
+    else
+        name;
+    if (linux.sendto(fd, labels.ptr, labels.len, linux.MSG.NOSIGNAL, null, 0) != labels.len) return error.SetupFailed;
     var reply: [1]u8 = undefined;
     if (linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.NoLink;
     try net.configure(.LOC);

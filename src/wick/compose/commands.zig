@@ -126,6 +126,7 @@ pub const Options = struct {
         // Compose v5.8.1 cmd/compose/run.go. Only an explicit -P retains
         // the service bindings for normal planner and host preflight checks.
         if (!self.service_ports) _ = service.orderedRemove("ports");
+        _ = service.orderedRemove("container_name");
         _ = service.orderedRemove("deploy");
         _ = service.orderedRemove("healthcheck");
         _ = service.orderedRemove("restart");
