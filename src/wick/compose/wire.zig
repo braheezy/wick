@@ -10,7 +10,7 @@ pub const slots = @import("../transport/slots.zig").max;
 // Per image, two 96-byte components, a colon and a separator.
 // Snapshot includes one owned container and one image per slot plus export path.
 pub const query_max = images_query.len + slots * 194;
-pub const snapshot_max = slots * (1024 + 96) + 8192;
+pub const snapshot_max = slots * (1024 + 96 + layout_max + 32) + 8192;
 pub const images_query = route ++ "?images=";
 
 // Wick pool v1. Only running slots appear in this post-start view.
@@ -22,6 +22,8 @@ pub const Active = struct {
     id: Str,
     bindings: []const @import("../network/publish.zig").Binding,
     network: Str = "",
+    layout: Str = "",
+    membership: u8 = 1,
     first_member: bool = false,
     volumes: []const Volume = &.{},
 };
@@ -76,13 +78,42 @@ pub fn reservedName(value: Str) bool {
     return true;
 }
 
+pub const layout_max = 8 * network_max + 7;
+
 pub const Owner = struct {
+    layout: Str = "",
+    membership: u8 = 1,
+
     container_name: ?Str = null,
     network: Str = "",
     project: Str,
     service: Str,
     number: u16 = 1,
     hash: Str,
+
+    pub fn validateMode(self: Owner, mode: Str, vip: u16) !void {
+        try self.validateLayout();
+        if (self.layout.len != 0 and (vip != 0 or !std.mem.eql(u8, mode, "wick"))) return error.InvalidNetworkName;
+    }
+
+    pub fn validateLayout(self: Owner) !void {
+        if (self.layout.len == 0) {
+            if (self.membership != 1) return error.InvalidNetworkName;
+            return;
+        }
+        if (self.layout.len > layout_max or self.membership == 0) return error.InvalidNetworkName;
+        var names = std.mem.splitScalar(u8, self.layout, ',');
+        var seen: [8]Str = undefined;
+        var count: usize = 0;
+        while (names.next()) |name_| : (count += 1) {
+            if (count >= 8) return error.TooManyNetworks;
+            try validateNetwork(name_);
+            for (seen[0..count]) |previous| if (std.mem.eql(u8, previous, name_)) return error.DuplicateNetworkName;
+            seen[count] = name_;
+            if (count == @ctz(self.membership) and !std.mem.eql(u8, name_, self.network)) return error.InvalidNetworkName;
+        }
+        if (count < 2 or @as(u16, self.membership) >= @as(u16, 1) << @intCast(count)) return error.InvalidNetworkName;
+    }
 
     // Empty on legacy owners and implicit project networks.
     pub fn networkName(self: Owner, buffer: *[network_max]u8) Str {
@@ -101,6 +132,7 @@ pub const Owner = struct {
     }
 
     fn canonical(self: Owner, buffer: *[64]u8) !Str {
+        try self.validateLayout();
         if (self.network.len != 0) try validateNetwork(self.network);
         if (self.project.len == 0 or !std.ascii.isAlphanumeric(self.project[0])) {
             return error.InvalidProject;
@@ -139,7 +171,10 @@ pub fn compatible(left: ?Owner, right: ?Owner) bool {
     const b = right orelse return false;
     var a_buf: [network_max]u8 = undefined;
     var b_buf: [network_max]u8 = undefined;
-    if (!std.mem.eql(u8, a.networkName(&a_buf), b.networkName(&b_buf))) return false;
+    if (a.layout.len != 0 or b.layout.len != 0) {
+        if (!std.mem.eql(u8, a.layout, b.layout) or !std.mem.eql(u8, a.project, b.project)) return false;
+        if (a.membership & b.membership == 0) return true;
+    } else if (!std.mem.eql(u8, a.networkName(&a_buf), b.networkName(&b_buf))) return false;
     if (!std.ascii.eqlIgnoreCase(a.service, b.service)) return true;
     return std.mem.eql(u8, a.project, b.project) and std.mem.eql(u8, a.service, b.service);
 }
@@ -171,6 +206,7 @@ pub const Snapshot = struct {
     stop_signals: bool = false,
     shared_project: bool = false,
     named_networks: bool = false,
+    multi_bridge: bool = false,
     shared_network: ?Str = null,
     extra_hosts: bool = false,
     container_labels: bool = false,
@@ -193,6 +229,9 @@ pub const Snapshot = struct {
 // Stored inline because a detached slot outlives its decoded create request.
 pub const Identity = struct {
     number: u16 = 1,
+    layout: [layout_max]u8 = undefined,
+    layout_len: u16 = 0,
+    membership: u8 = 1,
     network_len: u8 = 0,
     network: [network_max]u8 = undefined,
     custom_len: u8 = 0,
@@ -211,6 +250,9 @@ pub const Identity = struct {
             @memcpy(id.custom[0..custom.len], custom);
         }
         id.number = owner.number;
+        id.membership = owner.membership;
+        id.layout_len = @intCast(owner.layout.len);
+        @memcpy(id.layout[0..owner.layout.len], owner.layout);
         id.network_len = @intCast(owner.network.len);
         @memcpy(id.network[0..owner.network.len], owner.network);
         id.project_len = @intCast(owner.project.len);
@@ -223,6 +265,8 @@ pub const Identity = struct {
         if (self.project_len == 0) return null;
         return .{
             .number = self.number,
+            .layout = self.layout[0..self.layout_len],
+            .membership = self.membership,
             .container_name = if (self.custom_len > 0) self.custom[0..self.custom_len] else null,
             .network = self.network[0..self.network_len],
             .project = self.bytes[0..self.project_len],

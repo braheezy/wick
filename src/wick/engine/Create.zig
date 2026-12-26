@@ -152,6 +152,9 @@ fn network(ctx: *Create) !Progress {
     const net = value.HostConfig.NetworkMode;
     const standard = std.mem.eql(u8, net, "none") or
         (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
+    if (value.WickCompose) |owner| {
+        try owner.validateMode(net, value.WickVIP);
+    }
     const managed = self.pool != null and self.pool.?.bridge.length != 0;
     const external = managed and self.pool.?.bridge.matches(net);
     if (external and !image_run) return error.InvalidNetworkName;
@@ -433,6 +436,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
                 (!detached.project or self.project.?.shared()),
             .user = value.User,
             .hostname = detached.hostname[0..detached.hostname_len],
+            .membership = if (value.WickCompose) |owner| owner.membership else 1,
             .container_alias = if (value.WickCompose) |owner| owner.container_name orelse "" else "",
             .stop_signal = value.StopSignal orelse "",
             .stored_signal = &detached.stop_signal,

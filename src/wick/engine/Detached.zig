@@ -271,7 +271,7 @@ pub fn clearMetadata(self: *Detached) void {
 
 pub fn entryExtra(self: *const Detached) usize {
     // A control byte in Command may expand to a six-byte JSON escape.
-    const endpoint: usize = if (self.private) 320 else 0;
+    const endpoint: usize = if (self.private) 320 * @as(usize, @popCount(self.identity.membership)) else 0;
     return self.labels.json.len + 6 * self.command.len + endpoint;
 }
 
@@ -371,28 +371,52 @@ pub fn networks(self: *const Detached, server: *const Server, buffer: *[network_
     const ip = if (active) @import("../network/discovery.zig").addresses[server.index] else null;
     if (bridge.length != 0) return .{ .name = bridge.name(), .id = &bridge.id, .ip = ip };
     const name = if (self.identity.get()) |owner| owner.networkName(buffer) else "wick";
-    return .{ .name = name, .ip = ip };
+    return .{ .name = name, .ip = ip, .layout = self.identity.layout[0..self.identity.layout_len], .membership = self.identity.membership };
 }
 
 const Networks = struct {
+    layout: []const u8 = "",
+    membership: u8 = 1,
+
     name: []const u8 = "",
     id: []const u8 = "",
     ip: ?[4]u8 = null,
 
+    pub fn contains(self: Networks, key: []const u8) bool {
+        if (std.mem.eql(u8, self.name, key)) return true;
+        var names = std.mem.splitScalar(u8, self.layout, ',');
+        var bits = self.membership;
+        while (names.next()) |name| : (bits >>= 1) {
+            if (bits & 1 != 0 and std.mem.eql(u8, name, key)) return true;
+        }
+        return false;
+    }
+
     pub fn jsonStringify(self: Networks, writer: *std.json.Stringify) !void {
         try writer.beginObject();
-        if (self.name.len != 0) {
-            var bytes: [15]u8 = undefined;
-            const address = if (self.ip) |ip|
-                std.fmt.bufPrint(&bytes, "{d}.{d}.{d}.{d}", .{
-                    ip[0], ip[1], ip[2], ip[3],
-                }) catch unreachable
-            else
-                "";
-            try writer.objectField(self.name);
-            try writer.write(.{ .IPAddress = address, .NetworkID = self.id });
+        if (self.layout.len == 0) {
+            if (self.name.len != 0) try self.writeEndpoint(writer, self.name, 0);
+        } else {
+            var names = std.mem.splitScalar(u8, self.layout, ',');
+            var bits = self.membership;
+            var lane: u8 = 0;
+            while (names.next()) |name| : (lane += 1) {
+                if (bits & 1 != 0) try self.writeEndpoint(writer, name, lane);
+                bits >>= 1;
+            }
         }
         try writer.endObject();
+    }
+    fn writeEndpoint(self: Networks, writer: *std.json.Stringify, name: []const u8, lane: u8) !void {
+        var bytes: [15]u8 = undefined;
+        const address = if (self.ip) |ip|
+            std.fmt.bufPrint(&bytes, "{d}.{d}.{d}.{d}", .{
+                ip[0], @import("../network/discovery.zig").subnet(lane), ip[2], ip[3],
+            }) catch unreachable
+        else
+            "";
+        try writer.objectField(name);
+        try writer.write(.{ .IPAddress = address, .NetworkID = self.id });
     }
 };
 

@@ -465,12 +465,18 @@ ASCII letters, digits, dots, underscores or hyphens and an alphanumeric
 first character. A service without a network entry joins `default`, which
 normally resolves to `<project>_default`. Use `network_mode: none` to opt out.
 
-The [private bridge](NETWORK.md#private-pair-network) has one active network
-name per pool. `config` preserves multiple declarations and memberships.
-Startup rejects a selection that needs multiple networks before pulling
-images or modifying containers. Check `wick compose config --networks`
-for an implicit `default` when using a custom key. Unused definitions do
-not reserve a network.
+Native Wick Compose supports up to eight private Linux bridges in one
+project. Each container gets a veth on each selected bridge. DNS returns
+an address on the first shared bridge in the normalized project order.
+The first attached bridge in that order carries default traffic and
+published ports. Containers reject routes to unattached bridge subnets.
+Inspect NetworkSettings.Networks for each endpoint's address.
+
+A multi-bridge layout reserves the pool for that project. External networks
+and VIP mode still require a single bridge. Stop and remove the previous
+layout before changing the network set. Unused definitions reserve no
+network. Check `wick compose config --networks` for an implicit `default`.
+The disposable macOS test is `python3 src/wick/harness/compose_bridges_test.py /opt/homebrew/bin/wick`.
 
 To use a pre-created network, run `wick network create team.local` and set
 `external: true` alongside `name` under `networks.backend`. An external
@@ -1581,7 +1587,7 @@ Short dependencies imply startup order only.
 
 The [pool](DETACHED.md#configurable-service-pool) supports 1 to 1000 slots,
 up to 128 distinct image bases,
-one private network, [local TCP and UDP ports](#local-tcp-and-udp-ports) and up to eight mounts per service. Projects sharing a bridge must agree on its name and have distinct service aliases. Service names must be DNS labels, container
+up to eight private bridges, [local TCP and UDP ports](#local-tcp-and-udp-ports) and up to eight mounts per service. Projects sharing a bridge must agree on its name and have distinct service aliases. Service names must be DNS labels, container
 names at most 64 bytes and resolved volume names at most 255 bytes. Only the selected local tag is compared. Remote tag
 updates require a separate pull. Pool transfers run on a separate worker. Concurrent image
 mutations can return 409. Managed container identity is session-local. Image and volume

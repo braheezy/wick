@@ -315,9 +315,6 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
     var replacing: [model.services_max]bool = @splat(false);
     const starting = command == .up or command == .plan or command == .run;
     if (starting) {
-        if (project.get("networks")) |networks| {
-            if (networks.object.count() > 1) return error.MultipleBridgeNetworksUnsupported;
-        }
         const host_allowed = wire.hostPidAllowed(snapshot.host_pid, name);
         var needed = budget.count;
         for (services.values()) |service| {
@@ -657,10 +654,10 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         for (volumes) |v| if (@import("../network/extra_hosts.zig").conflicts(v.Target))
             return error.ExtraHostsMountConflict;
     }
-    const network_name = if (private) network.projectName(in.project) else "";
+    const attachment = try network.attachment(arena, in.project, service, in.snapshot.multi_bridge);
+    const network_name = attachment.primary;
     const mode = try network.mode(in.project, in.snapshot, network_name);
-    const custom = private and !(network_name.len == name.len + "_default".len and
-        std.mem.startsWith(u8, network_name, name) and std.mem.endsWith(u8, network_name, "_default"));
+    const custom = private and attachment.custom(name);
     if (custom and !in.snapshot.named_networks) return error.NamedNetworkUnavailable;
     const user = try processOption(service, "user", in.snapshot.image_users, error.ImageUsersUnavailable);
     const Policy = @import("../container/restart.zig");
@@ -705,7 +702,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const inputs = try @import("secrets.zig").runtimeSources(service, definitions.object, &grants);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update(bytes);
-    if (custom) hash.update(network_name);
+    attachment.hashInto(&hash, custom);
     const container_name = service.get("container_name");
     if (container_name) |v| {
         hash.update("\x00container_name\x00");
@@ -723,6 +720,8 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const owner = wire.Owner{
         .container_name = if (container_name) |v| v.string else null,
         .network = if (custom) network_name else "",
+        .layout = attachment.layout,
+        .membership = attachment.membership,
         .project = name,
         .service = in.key,
         .hash = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower)),
@@ -776,6 +775,7 @@ fn endpoint(in: Input, budget: *Budget) !u16 {
     const mode = deploy.object.get("endpoint_mode") orelse return 0;
     if (!eq(u8, mode.string, "vip")) return 0;
     if (!in.snapshot.service_vip or !in.service.contains("networks")) return error.NoServiceVIP;
+    if (in.project.get("networks").?.object.count() > 1) return error.NoServiceVIP;
     if (budget.vip) return error.VIPInUse;
     budget.vip = true;
     var target: u16 = 0;
@@ -1360,4 +1360,45 @@ test "PID sharing requires one live private namespace owner before mutation" {
         const services = project.object.get("services").?.object;
         try std.testing.expectError(case[1], validatePid(services, services.get("app").?.object, true, false));
     }
+}
+
+test "multi-bridge planning requires engine support and retains per-service membership" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(arena,
+        \\services:
+        \\  app: {image: alpine, networks: [cache, storage]}
+        \\  redis: {image: alpine, networks: [cache]}
+        \\  db: {image: alpine, networks: {storage: {}}}
+        \\networks: {cache: {}, storage: {}}
+    , .{ .fallback = "trial" });
+    var images = [_]wire.Image{.{ .name = "alpine", .digest = null }};
+    var snapshot = wire.Snapshot{
+        .capacity = 3,
+        .containers = &.{},
+        .images = &images,
+        .named_networks = true,
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    try t.expectError(error.MultipleBridgeNetworksUnsupported, build(arena, project.object, snapshot, .up));
+    snapshot.multi_bridge = true;
+    const steps = try build(arena, project.object, snapshot, .up);
+    var found: usize = 0;
+    for (steps) |step| {
+        if (step.action != .create) continue;
+        var owner = step.request.?.owner;
+        try owner.validateLayout();
+        try t.expectEqualStrings("trial_cache,trial_storage", owner.layout);
+        const expected: u8 = if (eq(u8, owner.service, "app")) 3 else if (eq(u8, owner.service, "redis")) 1 else 2;
+        try t.expectEqual(expected, owner.membership);
+        owner.membership = 4;
+        try t.expectError(error.InvalidNetworkName, owner.validateLayout());
+        found += 1;
+    }
+    try t.expectEqual(3, found);
 }

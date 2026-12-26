@@ -716,6 +716,7 @@ pub const LaunchRecord = struct {
     ids: identity.Ids,
     accounts: identity.Accounts,
     bindings: @import("../network/publish.zig").Set,
+    membership: u8,
     vip_port: u16,
     timing: ?@import("../container/health.zig").Timing,
     root_fd: i32,
@@ -794,7 +795,7 @@ fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, inde
     if (name.len == 0 and settings.extra_hosts.len == 0) return;
     const hosts = @import("../network/extra_hosts.zig");
     const link = @import("../network/link.zig");
-    const ip = if (nat) link.guest else if (private or settings.egress)
+    const ip = if (nat) link.guest else if (private) @import("../network/discovery.zig").endpoint(index, @ctz(settings.membership)) else if (settings.egress)
         @import("../network/bridge.zig").address(index, !private)
     else
         link.local;
@@ -810,12 +811,13 @@ fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, inde
 // IMG owns a fresh CLONE_NEWNET namespace. Only connected or named
 // services need a veth. Others still need loopback for local IPC.
 fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !void {
+    if (settings.membership == 0) return error.InvalidNetwork;
     const bridge = @import("../network/bridge.zig");
     if (settings.service_name.len == 0 and !settings.egress)
         return @import("../network/network.zig").configure(.LOC);
     const name = if (settings.service_name.len == 0) bridge.standalone else settings.service_name;
-    try bridge.join(setup orelse return error.NoBridge, name, settings.container_alias, slot_index);
-    if (settings.egress) try @import("../network/network.zig").outbound(settings.service_name.len == 0);
+    try bridge.join(setup orelse return error.NoBridge, name, settings.container_alias, slot_index, settings.membership);
+    try @import("../network/network.zig").outbound(settings.service_name.len == 0, settings.membership, settings.egress);
 }
 
 fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const launch.Settings) !identity.Ids {
@@ -852,6 +854,8 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         slot.len = data.len;
         slot.bindings = .{};
         for (settings.bindings) |binding| try slot.bindings.append(binding);
+
+        slot.membership = settings.membership;
         slot.vip_port = settings.vip_port;
     }
     if (settings.layers > 32) return error.TooManyLayers;

@@ -111,6 +111,43 @@ pub fn membership(arena: Allocator, value: Value) !Value {
     return .{ .object = map };
 }
 
+pub const Attachment = struct {
+    primary: Str,
+    layout: Str = "",
+    membership: u8 = 1,
+    pub fn hashInto(self: Attachment, hash: *std.crypto.hash.sha2.Sha256, named: bool) void {
+        if (named) hash.update(self.primary);
+        if (self.layout.len != 0) {
+            hash.update("\x00bridges\x00");
+            hash.update(self.layout);
+            hash.update(&.{self.membership});
+        }
+    }
+
+    pub fn custom(self: Attachment, project: Str) bool {
+        return self.layout.len != 0 or self.primary.len != project.len + "_default".len or
+            !std.mem.startsWith(u8, self.primary, project) or !std.mem.endsWith(u8, self.primary, "_default");
+    }
+};
+
+pub fn attachment(arena: Allocator, project: Map, service: Map, multi_bridge: bool) !Attachment {
+    const members = service.get("networks") orelse return .{ .primary = "" };
+    const networks = project.get("networks").?.object;
+    if (networks.count() == 1) return .{ .primary = projectName(project) };
+    if (!multi_bridge) return error.MultipleBridgeNetworksUnsupported;
+    if (networks.count() > 8) return error.TooManyNetworks;
+    if (external(project)) return error.UnsupportedExternalNetwork;
+    var names: [8]Str = undefined;
+    var bits: u8 = 0;
+    for (networks.keys(), networks.values(), 0..) |key, config, i| {
+        names[i] = config.object.get("name").?.string;
+        for (names[0..i]) |prev| if (std.mem.eql(u8, prev, names[i])) return error.DuplicateNetworkName;
+        if (members.object.contains(key)) bits |= @as(u8, 1) << @intCast(i);
+    }
+    if (bits == 0) return error.UndefinedNetwork;
+    return .{ .primary = names[@ctz(bits)], .membership = bits, .layout = try std.mem.join(arena, ",", names[0..networks.count()]) };
+}
+
 pub fn projectName(project: Map) Str {
     const networks = project.get("networks") orelse return "";
     return networks.object.values()[0].object.get("name").?.string;

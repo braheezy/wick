@@ -596,6 +596,8 @@ fn startupResources(self: *const Server, fd: i32) !void {
             .id = &slot.identity,
             .bindings = slot.bindings.slice(),
             .network = if (d.private) owner.networkName(&network) else "",
+            .layout = owner.layout,
+            .membership = owner.membership,
             .first_member = d.first_member,
             .volumes = d.namedVolumes(&storage),
         }, .{}, &out);
@@ -670,6 +672,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .stop_signals = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
+        .multi_bridge = true,
         .shared_network = if (self.pool.?.bridge.shared()) self.pool.?.bridge.name() else null,
         .extra_hosts = true,
         .container_labels = true,

@@ -17,7 +17,7 @@ const link = @import("link.zig");
 const capacity = publish.per_pool + 1;
 const Datagrams = @import("Datagrams.zig");
 pub const descriptors = capacity + 2 * max_flows + Datagrams.capacity;
-const Route = struct { fd: i32, target: u16, slot: ?u16, protocol: publish.Protocol, isolated: bool = false };
+const Route = struct { fd: i32, target: u16, slot: ?u16, protocol: publish.Protocol, lane: u8 = 0, isolated: bool = false };
 const Mask = std.StaticBitSet(max_flows);
 const flags = linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
 
@@ -75,7 +75,7 @@ fn add(self: *Balancer, ip: [4]u8, port: u16, target: u16, slot: ?u16, protocol:
 
 // Direct routes map a unique published port to a slot and target. Only
 // the two VIP listeners participate in replica selection.
-pub fn attach(self: *Balancer, index: u16, name: []const u8, port: u16, bindings: publish.Set) !void {
+pub fn attach(self: *Balancer, index: u16, name: []const u8, port: u16, bindings: publish.Set, lane: u8) !void {
     const start = self.count;
     errdefer {
         for (self.routes[start..self.count]) |route| close(route.fd);
@@ -84,6 +84,7 @@ pub fn attach(self: *Balancer, index: u16, name: []const u8, port: u16, bindings
     if (port == 0) {
         for (bindings.slice()) |b| {
             try self.add(link.guest, b.host, b.guest, index, b.protocol);
+            self.routes[self.count - 1].lane = lane;
             self.routes[self.count - 1].isolated = std.mem.eql(u8, name, @import("bridge.zig").standalone);
         }
         return;
@@ -260,7 +261,7 @@ fn accept(self: *Balancer, route: Route, backend_slot: ?u16, now: Timestamp) !vo
     const index = unused.next() orelse return error.Full;
     const backend = try socket(.tcp);
     errdefer close(backend);
-    const addr = net.address(@import("bridge.zig").address(slot, route.isolated), route.target);
+    const addr = net.address(if (route.isolated) @import("bridge.zig").address(slot, true) else dns.endpoint(slot, route.lane), route.target);
     const result = linux.connect(backend, &addr, @sizeOf(@TypeOf(addr)));
     if (result != 0 and linux.errno(result) != .INPROGRESS) return error.Connect;
     self.flows[index] = .{
@@ -302,7 +303,7 @@ pub fn step(self: *Balancer, polls: []const linux.pollfd, now: Timestamp, pool: 
     for (self.routes[0..self.count], polls[0..self.count]) |route, p| {
         if (p.revents & linux.POLL.IN == 0) continue;
         if (route.protocol == .udp) {
-            const ip = @import("bridge.zig").address(route.slot.?, route.isolated);
+            const ip = if (route.isolated) @import("bridge.zig").address(route.slot.?, true) else dns.endpoint(route.slot.?, route.lane);
             self.datagrams.forward(route.fd, net.address(ip, route.target), now);
             continue;
         }

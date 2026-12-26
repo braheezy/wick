@@ -273,12 +273,21 @@ pub fn router() !void {
     if (linux.write(fd, "1", 1) != 1) return error.Forwarding;
 }
 
-pub fn outbound(standalone: bool) !void {
+pub fn outbound(standalone: bool, membership: u8, egress: bool) !void {
     // RTF_REJECT keeps the other bridge and the router's relay ports
     // unreachable. The default route is installed last.
-    try addRoute(null, .{ 10, if (standalone) 74 else 75, 0, 0 });
+    const dns = @import("discovery.zig");
+    const gw = [4]u8{ 10, if (standalone) 75 else dns.subnet(@ctz(membership)), 0, 1 };
+    // A host route reaches PID 1's DNS socket even without a wick0 interface.
+    if (!standalone and membership & 1 == 0) try addRoute(gw, dns.gateway);
+    if (!egress) return;
+    if (!standalone) try addRoute(null, .{ 10, 75, 0, 0 });
+    for (0..8) |lane| {
+        if (standalone or membership & (@as(u8, 1) << @intCast(lane)) == 0)
+            try addRoute(null, .{ 10, dns.subnet(@intCast(lane)), 0, 0 });
+    }
     try addRoute(null, link.guest);
-    try addRoute(.{ 10, if (standalone) 75 else 74, 0, 1 }, null);
+    try addRoute(gw, null);
 }
 
 fn addRoute(gateway: ?[4]u8, reject: ?[4]u8) !void {
@@ -297,7 +306,11 @@ fn addRoute(gateway: ?[4]u8, reject: ?[4]u8) !void {
     const fd = try socket();
     defer close(fd);
     var route = Route{ .gateway = address(gateway orelse @splat(0), 0) };
-    if (reject) |ip| {
+    if (gateway != null and reject != null) {
+        route.flags = 7; // RTF_UP | RTF_GATEWAY | RTF_HOST
+        route.dst = address(reject.?, 0);
+        route.mask = address(@splat(255), 0);
+    } else if (reject) |ip| {
         route.flags = if (ip[1] == 73) 0x205 else 0x201;
         route.dst = address(ip, 0);
         route.mask = address(if (ip[1] == 73) @splat(255) else @import("discovery.zig").mask, 0);

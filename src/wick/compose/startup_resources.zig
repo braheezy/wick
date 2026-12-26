@@ -9,7 +9,8 @@ const Resources = @This();
 const Str = []const u8;
 pub const View = std.StringHashMapUnmanaged(wire.Active);
 
-network: Str = "",
+networks: [8]Str = @splat(""),
+used: u8 = 0,
 connected: bool = false,
 volumes: [mounts.volumes_max]wire.Volume = @splat(.{ .name = "", .created = false }),
 count: usize = 0,
@@ -25,6 +26,8 @@ pub fn decode(arena: std.mem.Allocator, bytes: Str) !View {
         for (row.id) |byte| if (!std.ascii.isHex(byte)) return error.InvalidId;
         for (row.bindings) |binding| if (binding.host == 0 or binding.guest == 0) return error.InvalidSnapshot;
         if (row.network.len != 0) try wire.validateNetwork(row.network);
+        const owner = wire.Owner{ .project = "", .service = "", .hash = "", .layout = row.layout, .membership = row.membership, .network = row.network };
+        try owner.validateLayout();
         if (row.first_member and row.network.len == 0) return error.InvalidSnapshot;
         for (row.volumes) |volume| if (!mounts.validName(volume.name)) return error.InvalidVolumeName;
         const item = view.getOrPutAssumeCapacity(row.id);
@@ -36,9 +39,15 @@ pub fn decode(arena: std.mem.Allocator, bytes: Str) !View {
 
 pub fn add(self: *Resources, row: wire.Active, fresh: bool) !void {
     if (row.network.len != 0) {
-        if (self.network.len != 0 and !std.mem.eql(u8, self.network, row.network)) return error.InvalidSnapshot;
-        self.network = row.network;
-        self.connected = self.connected or (fresh and row.first_member);
+        var names = std.mem.splitScalar(u8, if (row.layout.len == 0) row.network else row.layout, ',');
+        var i: usize = 0;
+        while (names.next()) |name| : (i += 1) {
+            if (i >= self.networks.len) return error.InvalidSnapshot;
+            if (self.networks[i].len != 0 and !std.mem.eql(u8, self.networks[i], name)) return error.InvalidSnapshot;
+            self.networks[i] = name;
+        }
+        self.used |= row.membership;
+        self.connected = self.connected or (fresh and (row.first_member or row.layout.len != 0));
     }
     for (row.volumes) |volume| {
         const created = fresh and volume.created;
@@ -55,12 +64,15 @@ pub fn add(self: *Resources, row: wire.Active, fresh: bool) !void {
 }
 
 pub fn emit(self: *const Resources) void {
-    if (self.network.len != 0) report.emit(.{
-        .action = "network",
-        .name = self.network,
-        .phase = .completed,
-        .detail = if (self.connected) "Connected" else "Reused",
-    });
+    for (self.networks, 0..) |name, i| {
+        if (self.used & (@as(u8, 1) << @intCast(i)) == 0) continue;
+        report.emit(.{
+            .action = "network",
+            .name = name,
+            .phase = .completed,
+            .detail = if (self.connected) "Connected" else "Reused",
+        });
+    }
     for (self.volumes[0..self.count]) |volume| report.emit(.{
         .action = "volume",
         .name = volume.name,

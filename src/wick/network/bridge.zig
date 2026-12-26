@@ -11,7 +11,7 @@ const Bridge = @This();
 fd: i32 = -1,
 rotation: dns.Rotation = .{},
 forward: @import("Forward.zig") = .{},
-index: i32 = 0,
+indices: [9]i32 = @splat(0),
 
 // Default published services use a separate /22 with no Compose DNS.
 // The setup marker cannot be a valid service label.
@@ -23,7 +23,7 @@ pub fn address(index: usize, default_network: bool) [4]u8 {
     return ip;
 }
 
-pub fn join(fd: i32, name: []const u8, alias: []const u8, slot_index: u16) !void {
+pub fn join(fd: i32, name: []const u8, alias: []const u8, slot_index: u16, membership: u8) !void {
     const isolated = std.mem.eql(u8, name, standalone);
     if (!isolated and !dns.valid(name)) return error.InvalidName;
     var buffer: [dns.labels_max]u8 = undefined;
@@ -35,29 +35,38 @@ pub fn join(fd: i32, name: []const u8, alias: []const u8, slot_index: u16) !void
     var reply: [1]u8 = undefined;
     if (linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.NoLink;
     try net.configure(.LOC);
-    try net.configureSubnet("svc0", address(slot_index, isolated), dns.mask);
+    if (isolated) return net.configureSubnet("svc0", address(slot_index, true), dns.mask);
+    var bits = membership;
+    while (bits != 0) : (bits &= bits - 1) {
+        const lane: u8 = @ctz(bits);
+        var device = "svc0".*;
+        device[3] += lane;
+        try net.configureSubnet(&device, dns.endpoint(slot_index, lane), dns.mask);
+    }
 }
 
-fn init(self: *Bridge, isolated: bool) !void {
+fn init(self: *Bridge, id: u8) !void {
     const raw = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (raw > std.math.maxInt(i32)) return error.Socket;
     const fd: i32 = @intCast(raw);
     errdefer _ = linux.close(fd);
-    const name: [:0]const u8 = if (isolated) "wick1" else "wick0";
+    var device = "wick0".*;
+    device[4] += id;
+    const name: [:0]const u8 = &device;
     if (linux.ioctl(fd, linux.SIOCBRADDBR, @intFromPtr(name.ptr)) != 0) return error.CreateBridge;
     errdefer _ = linux.ioctl(fd, linux.SIOCBRDELBR, @intFromPtr(name.ptr));
     var req = net.interface(name);
     // A bridge otherwise inherits a port MAC. Replacing that port
     // invalidates the surviving service's cached DNS neighbor.
     if (linux.ioctl(fd, linux.SIOCGIFHWADDR, @intFromPtr(&req)) != 0) return error.BridgeAddress;
-    @memcpy(req.ifru.hwaddr.data[0..6], &[_]u8{ 2, 0, 0, 0, 1, 1 });
+    @memcpy(req.ifru.hwaddr.data[0..6], &[_]u8{ 2, 0, 0, 0, 1, 1 + id });
     if (linux.ioctl(fd, linux.SIOCSIFHWADDR, @intFromPtr(&req)) != 0) return error.BridgeAddress;
     if (linux.ioctl(fd, linux.SIOCGIFINDEX, @intFromPtr(&req)) != 0) return error.BridgeIndex;
     var gateway = dns.gateway;
-    if (isolated) gateway[1] = 75;
+    gateway[1] += id;
     try net.configureSubnet(name, gateway, dns.mask);
-    if (isolated) {
-        self.* = .{ .index = req.ifru.ivalue };
+    if (id != 0) {
+        self.indices[id] = req.ifru.ivalue;
         _ = linux.close(fd);
         return;
     }
@@ -69,16 +78,26 @@ fn init(self: *Bridge, isolated: bool) !void {
     const addr = net.address(dns.gateway, 53);
     if (linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)) != 0) return error.Bind;
     self.fd = fd;
-    self.index = req.ifru.ivalue;
+    self.indices[0] = req.ifru.ivalue;
 }
 
-pub fn respond(self: *Bridge, names: []const []const u8, virtual: []const u8) void {
+pub fn respond(self: *Bridge, names: [][]const u8, memberships: []const u8, virtual: []const u8) void {
     var buf: [512]u8 = undefined;
     var from: linux.sockaddr.in = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     const size = linux.recvfrom(self.fd, &buf, buf.len, linux.MSG.TRUNC, @ptrCast(&from), &len);
     if (size > buf.len or len != @sizeOf(linux.sockaddr.in)) return;
-    const reply = dns.resolve(&self.rotation, &buf, size, names, virtual) orelse {
+    const ip: [4]u8 = @bitCast(from.addr);
+    const host = @as(usize, ip[2]) * 256 + ip[3];
+    if (host < 2 or host - 2 >= names.len) return;
+    const bits = memberships[host - 2];
+    if (bits == 0 or !std.mem.eql(u8, &ip, &dns.endpoint(host - 2, @ctz(bits)))) return;
+    var lanes: [dns.addresses.len]u8 = @splat(0);
+    for (memberships, names, 0..) |other, *name, i| {
+        const shared = other & bits;
+        if (shared == 0) name.* = "" else lanes[i] = @ctz(shared);
+    }
+    const reply = dns.scoped(&self.rotation, &buf, size, names, virtual, lanes[0..names.len]) orelse {
         self.forward.submit(self.fd, from, buf[0..size]);
         return;
     };
@@ -128,11 +147,23 @@ comptime {
     std.debug.assert(@offsetOf(Request, "info") == 44 and @sizeOf(Request) == 112);
 }
 
-pub fn attach(self: *Bridge, pid: i32, slot_index: u16, isolated: bool) !void {
-    if (self.index == 0) try self.init(isolated);
+pub fn attach(self: *Bridge, pid: i32, slot_index: u16, isolated: bool, membership: u8) !void {
+    if (isolated) return self.connect(pid, slot_index, 1, 0);
+    if (self.indices[0] == 0) try self.init(0);
+    var bits = membership;
+    while (bits != 0) : (bits &= bits - 1) {
+        const lane: u8 = @ctz(bits);
+        try self.connect(pid, slot_index, dns.subnet(lane) - 74, lane);
+    }
+}
+
+fn connect(self: *Bridge, pid: i32, slot_index: u16, id: u8, lane: u8) !void {
+    if (self.indices[id] == 0) try self.init(id);
     // Preserve neighbors' ARP entries across slot reuse.
-    const peer = Peer{ .pid = pid, .mac = .{ 2, 0, 0, dns.addresses[slot_index][2], 1, dns.addresses[slot_index][3], 0, 0 } };
-    const request = Request{ .index = self.index, .info = .{ .data = .{ .peer = peer } } };
+    var peer = Peer{ .pid = pid, .mac = .{ 2, 0, 0, dns.addresses[slot_index][2], 1, dns.addresses[slot_index][3], 0, 0 } };
+    peer.name[3] += lane;
+    peer.mac[2] = id;
+    const request = Request{ .index = self.indices[id], .info = .{ .data = .{ .peer = peer } } };
     try submit(std.mem.asBytes(&request));
 }
 

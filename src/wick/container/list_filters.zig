@@ -123,7 +123,7 @@ fn match(rule: *const Rule, slot: *const Server) bool {
 fn network(slot: *const Server, value: Str) bool {
     var buffer: [@import("../compose/wire.zig").network_max]u8 = undefined;
     const net = slot.detached.networks(slot, &buffer);
-    return eq(net.name, value) or std.mem.startsWith(u8, net.id, value);
+    return net.contains(value) or std.mem.startsWith(u8, net.id, value);
 }
 
 fn volume(slot: *const Server, value: Str) bool {

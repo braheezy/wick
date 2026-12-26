@@ -7,6 +7,16 @@ pub const vip = [4]u8{ 10, 74, 3, 254 };
 comptime {
     std.debug.assert(addresses.len + 1 < 1022);
 }
+pub fn subnet(lane: u8) u8 {
+    return if (lane == 0) 74 else 75 + lane;
+}
+
+pub fn endpoint(slot: usize, lane: u8) [4]u8 {
+    var ip = addresses[slot];
+    ip[1] = subnet(lane);
+    return ip;
+}
+
 pub const gateway = [4]u8{ 10, 74, 0, 1 };
 pub const addresses = blk: {
     @setEvalBranchQuota(5000);
@@ -69,6 +79,10 @@ pub fn resolve(
     names: []const Str,
     virtual: Str,
 ) ?Str {
+    return scoped(rotation, packet, size, names, virtual, null);
+}
+
+pub fn scoped(rotation: *Rotation, packet: *[512]u8, size: usize, names: []const Str, virtual: Str, lanes: ?[]const u8) ?Str {
     if (size < 19 or size > packet.len) return null;
     if (packet[2] & 0xfe != 0 or packet[3] & ~@as(u8, 0x30) != 0) return null;
     if (!std.mem.eql(u8, packet[4..10], &.{ 0, 1, 0, 0, 0, 0 })) return null;
@@ -104,7 +118,7 @@ pub fn resolve(
     for (0..records) |i| {
         const at = end + i * 16;
         const slot = matches[(first + i) % count];
-        record(packet, at, addresses[slot]);
+        record(packet, at, endpoint(slot, if (lanes) |ids| ids[slot] else 0));
     }
     return packet[0 .. end + records * 16];
 }

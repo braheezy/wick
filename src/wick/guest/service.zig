@@ -81,6 +81,11 @@ const Live = struct {
     name: [@import("../network/discovery.zig").labels_max]u8 = undefined,
     name_len: usize = 0,
 
+    fn membership(live: *const Live) u8 {
+        if (live.name_len == 0) return 0;
+        return live.service.saved.membership;
+    }
+
     fn dnsName(live: *const Live) []const u8 {
         const name = live.name[0..live.name_len];
         return if (std.mem.eql(u8, name, @import("../network/bridge.zig").standalone)) "" else name;
@@ -905,7 +910,7 @@ const Pool = struct {
         const isolated = std.mem.eql(u8, name, @import("../network/bridge.zig").standalone);
         if (isolated and (!live.published or service.saved.vip_port != 0)) return error.InvalidPublication;
         const bridge = if (isolated) &self.standalone_bridge else &self.bridge;
-        try bridge.attach(service.pid, service.slot_index, isolated);
+        try bridge.attach(service.pid, service.slot_index, isolated, service.saved.membership);
         const port = service.saved.vip_port;
         const bindings = service.saved.bindings;
         if (!live.published and bindings.len != 0) return error.InvalidPublication;
@@ -926,7 +931,7 @@ const Pool = struct {
             relay.destroy();
             self.relay = null;
         };
-        try relay.attach(service.slot_index, name, port, bindings);
+        try relay.attach(service.slot_index, name, port, bindings, @ctz(service.saved.membership));
     }
 
     pub fn routable(self: *Pool, index: usize) bool {
@@ -1235,14 +1240,16 @@ const Pool = struct {
         if (self.relay) |relay| relay.step(polls[flow_start..], now(), self);
         if (polls[1].revents != 0) {
             var names: [limits.max][]const u8 = @splat("");
+            var masks: [limits.max]u8 = @splat(0);
             for (self.slots, 0..) |*slot, i| {
                 const live = if (slot.*) |*live| live else continue;
+                masks[i] = live.membership();
                 if (live.polls[4].fd >= 0 or !live.service.saved.prepared) continue;
                 if (live.service.grace_ms >= 0 or live.polls[3].revents != 0) continue;
                 names[i] = live.dnsName();
             }
             const label = if (self.relay) |relay| relay.label() else "";
-            self.bridge.respond(names[0..self.slots.len], label);
+            self.bridge.respond(names[0..self.slots.len], masks[0..self.slots.len], label);
         }
         var dispatch = batch.iterator(.{});
         while (dispatch.next()) |i| {
