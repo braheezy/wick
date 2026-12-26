@@ -789,20 +789,20 @@ fn replaceFile(io: Io, dir: Io.Dir, path: Str, bytes: Str) !void {
 fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, index: u16) !void {
     const private = settings.service_name.len != 0;
     const name = settings.hostname;
-    if (!nat and !private and settings.extra_hosts.len == 0 and name.len == 0) return;
+    if (!nat and !settings.egress and !private and settings.extra_hosts.len == 0 and name.len == 0) return;
     root.createDir(io, "etc", .default_dir) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
     const etc = try root.openDir(io, "etc", .{ .follow_symlinks = false });
     defer etc.close(io);
-    if (nat or private) {
-        const resolver = if (private) "nameserver 10.74.0.1\noptions attempts:1 timeout:1\n" else "nameserver 10.73.0.3\n";
+    if (nat or settings.egress or private) {
+        const resolver = if (private) "nameserver 10.74.0.1\noptions attempts:2 timeout:3\n" else "nameserver 10.73.0.3\n";
         try replaceFile(io, etc, "resolv.conf", resolver);
     }
     if (name.len == 0 and settings.extra_hosts.len == 0) return;
     const hosts = @import("../network/extra_hosts.zig");
     const link = @import("../network/link.zig");
-    const ip = if (nat) link.guest else if (private or settings.bindings.len != 0)
+    const ip = if (nat) link.guest else if (private or settings.egress)
         @import("../network/bridge.zig").address(index, !private)
     else
         link.local;
@@ -815,14 +815,15 @@ fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, inde
     }
 }
 
-// IMG owns a fresh CLONE_NEWNET namespace. Only published or named
+// IMG owns a fresh CLONE_NEWNET namespace. Only connected or named
 // services need a veth. Others still need loopback for local IPC.
 fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !void {
     const bridge = @import("../network/bridge.zig");
-    if (settings.service_name.len == 0 and settings.bindings.len == 0)
+    if (settings.service_name.len == 0 and !settings.egress)
         return @import("../network/network.zig").configure(.LOC);
     const name = if (settings.service_name.len == 0) bridge.standalone else settings.service_name;
     try bridge.join(setup orelse return error.NoBridge, name, settings.container_alias, slot_index);
+    if (settings.egress) try @import("../network/network.zig").outbound(settings.service_name.len == 0);
 }
 
 fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const launch.Settings) !identity.Ids {

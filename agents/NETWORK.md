@@ -5,7 +5,7 @@
 Run the [pair probe](DETACHED.md#two-detached-services) with the pinned
 kernel. The built-in `wick` network accepts named detached services with
 one DNS label each (1–63 ASCII letters, digits or interior hyphens,
-excluding localhost). Pair mode has no default route or external DNS. Private communication works without libslirp.
+excluding localhost). The isolated pair probe has no default route or external DNS. Private communication works without libslirp.
 
 [Compose](COMPOSE.md#named-default-networks-and-extra-hosts) reserves this
 single bridge by effective network name. Native Compose accepts custom
@@ -139,11 +139,37 @@ stack restart and builder cleanup before and after activation.
 It uses real loopback and Unix sockets without a VM. CI also checks that
 the three installed binaries load only system libraries.
 
-## Single-service checks
+## Managed DNS and outbound traffic
 
-These exercise the single-service VM. In the managed pool, an unpublished
-default-network container currently lacks a default route and resolver.
-This was reproduced with both Homebrew and embedded libslirp.
+The managed runtime enables IPv4 egress even without published ports.
+Each default or Compose container holds a reference to the NAT stack.
+PID 1 routes the two /22 bridges through eth0. The libslirp adapter
+resolves their next hop at 10.73.0.2. Child routes reject the opposite
+bridge and the router's eth0 address before installing the default route.
+Workloads lack NET_ADMIN and NET_RAW. Explicit `--network none` has only
+loopback. As with any outbound access, reachable LAN and VPN destinations
+are in scope for networked workloads.
+
+Compose uses 10.74.0.1 for local service names. Unknown single labels stay
+local. PID 1 relays qualified names through a connected UDP socket, checking
+both the transaction and question before replying. Standalone containers
+use the virtual DNS endpoint 10.73.0.3 directly.
+
+On the Mac, the NAT thread resolves ordinary UDP A, AAAA, TXT and SRV
+queries via the system DNSServiceQueryRecord API. Wick keeps no separate
+DNS cache or snapshot of upstream servers. macOS decides resolver selection
+and caching. No public fallback resolver is configured. Up to 64 questions
+can be pending, with a two-second host deadline and a 2.5-second bridge
+deadline. The NAT worker releases pending queries when the stack stops.
+This path supports one uncompressed IN question and 512-byte UDP replies.
+Large responses, TCP DNS, DNSSEC validation and IPv6 transport remain
+outside this implementation.
+
+Run `python3 src/wick/harness/dns_test.py /path/to/wick postgres:alpine`
+on an idle managed engine with the Alpine image cached. This opt-in check
+uses nslookup and downloads Mojang's version manifest over HTTPS.
+
+## Single-service checks
 
 Use Apple Silicon, the [pinned kernel](KERNEL.md) and Docker CLI 29.10.2. Each run uses
 a private socket and pulls ARM64 Alpine from Docker Hub. Only the egress

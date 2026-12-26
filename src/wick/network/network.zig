@@ -255,6 +255,33 @@ pub fn concurrent(io: std.Io, mode: Mode) ![]const u8 {
 pub fn configureNat() !void {
     try configure(.LOC);
     try configure(.NAT);
+    try addRoute(link.host, null);
+}
+
+// Linux 6.12.121 Documentation/networking/ip-sysctl.rst. Only PID 1
+// enables forwarding. Children have neither NET_ADMIN nor NET_RAW.
+pub fn router() !void {
+    try configureNat();
+    if (linux.mkdirat(linux.AT.FDCWD, "/wickproc", 0o700) != 0) return error.Forwarding;
+    defer _ = linux.unlinkat(linux.AT.FDCWD, "/wickproc", linux.AT.REMOVEDIR);
+    if (linux.mount("proc", "/wickproc", "proc", linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC, 0) != 0) return error.Forwarding;
+    defer _ = linux.umount2("/wickproc", 0);
+    const raw = linux.openat(linux.AT.FDCWD, "/wickproc/sys/net/ipv4/ip_forward", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (raw > std.math.maxInt(i32)) return error.Forwarding;
+    const fd: i32 = @intCast(raw);
+    defer close(fd);
+    if (linux.write(fd, "1", 1) != 1) return error.Forwarding;
+}
+
+pub fn outbound(standalone: bool) !void {
+    // RTF_REJECT keeps the other bridge and the router's relay ports
+    // unreachable. The default route is installed last.
+    try addRoute(null, .{ 10, if (standalone) 74 else 75, 0, 0 });
+    try addRoute(null, link.guest);
+    try addRoute(.{ 10, if (standalone) 75 else 74, 0, 1 }, null);
+}
+
+fn addRoute(gateway: ?[4]u8, reject: ?[4]u8) !void {
     const Route = extern struct {
         pad: usize = 0,
         dst: Address = .{ .port = 0, .addr = 0 },
@@ -269,7 +296,12 @@ pub fn configureNat() !void {
     }
     const fd = try socket();
     defer close(fd);
-    var route = Route{ .gateway = address(link.host, 0) };
+    var route = Route{ .gateway = address(gateway orelse @splat(0), 0) };
+    if (reject) |ip| {
+        route.flags = if (ip[1] == 73) 0x205 else 0x201;
+        route.dst = address(ip, 0);
+        route.mask = address(if (ip[1] == 73) @splat(255) else @import("discovery.zig").mask, 0);
+    }
     const result = linux.ioctl(fd, linux.SIOCADDRT, @intFromPtr(&route));
     if (result != 0 and linux.errno(result) != .EXIST) return error.DefaultRoute;
 }

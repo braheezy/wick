@@ -907,16 +907,17 @@ const Pool = struct {
         try bridge.attach(service.pid, service.slot_index, isolated);
         const port = service.saved.vip_port;
         const bindings = service.saved.bindings;
-        if (live.published != (bindings.len != 0)) return error.InvalidPublication;
-        if (port == 0 and !live.published) return;
+        if (!live.published and bindings.len != 0) return error.InvalidPublication;
+        if (live.published and !self.uplink_configured) {
+            try @import("../network/network.zig").router();
+            try self.bridge.forward.open();
+            self.uplink_configured = true;
+        }
+        if (port == 0 and bindings.len == 0) return;
         const net = @import("../network/network.zig");
         if (port != 0 and !self.vip_configured) {
             try net.configureSubnet("wick0:vip", @import("../network/discovery.zig").vip, @splat(255));
             self.vip_configured = true;
-        }
-        if (live.published and !self.uplink_configured) {
-            try net.configureLink("eth0", @import("../network/link.zig").guest);
-            self.uplink_configured = true;
         }
         if (self.relay == null) self.relay = try Balancer.create();
         const relay = self.relay.?;
@@ -1171,7 +1172,7 @@ const Pool = struct {
         const width = @typeInfo(@FieldType(Live, "polls")).array.len;
         // poll counts disabled entries against RLIMIT_NOFILE. Pack only
         // active descriptors and scatter back before accepting new starts.
-        var storage: [4 + width * limits.max + Balancer.descriptors]linux.pollfd = undefined;
+        var storage: [5 + width * limits.max + Balancer.descriptors]linux.pollfd = undefined;
         var sources: [width * limits.max]*linux.pollfd = undefined;
         for (storage[0..3], [_]i32{ self.fd, self.bridge.fd, self.epoll }) |*item, fd| {
             item.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
@@ -1213,13 +1214,18 @@ const Pool = struct {
             used += 1;
             delay = Channel.minimum(delay, self.monitor.delay(now()));
         }
+        const forward = &self.bridge.forward;
+        const dns_index = used;
+        storage[used] = forward.prepare(&delay);
+        used += 1;
         const flow_start = used;
         if (self.relay) |relay| used += relay.prepare(storage[used..], now(), &delay);
         const polls = storage[0..used];
         const count = linux.poll(polls.ptr, polls.len, delay);
         if (linux.errno(count) == .INTR) return false;
         if (count > polls.len) return error.ServicePoll;
-        if (monitor_index < flow_start) self.monitor.step(polls[monitor_index], now(), self.slots);
+        forward.step(self.bridge.fd, polls[dns_index]);
+        if (monitor_index < dns_index) self.monitor.step(polls[monitor_index], now(), self.slots);
         for (polls[3..monitor_index], sources[0 .. monitor_index - 3]) |event, item| item.revents = event.revents;
         if (polls[2].revents != 0) try self.wakeIdle();
         if (polls[0].revents != 0 and try self.receive(null, ' ')) return true;
@@ -1326,6 +1332,7 @@ pub fn servePool(
     };
     defer pool.monitor.deinit();
     defer if (pool.relay) |relay| relay.destroy();
+    defer if (pool.bridge.forward.fd >= 0) close(pool.bridge.forward.fd);
     defer if (pool.bridge.fd >= 0) close(pool.bridge.fd);
     defer for (pool.slots) |*slot| {
         if (slot.*) |*live| live.deinit();

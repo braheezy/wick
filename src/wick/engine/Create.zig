@@ -179,7 +179,7 @@ fn network(ctx: *Create) !Progress {
     if (!image_run and limits.enabled()) return error.UnsupportedLimits;
     const bindings = publish.parse(value.HostConfig, can_publish) catch
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
-    const online = can_publish and (self.pool == null or bindings.len != 0);
+    const online = can_publish;
     if (value.WickVIP != 0) {
         if (!private or value.WickCompose == null or bindings.contains(0)) return error.InvalidServiceVIP;
         if (bindings.len > 1 or (bindings.len == 1 and (bindings.entries[0].protocol != .tcp or bindings.entries[0].guest != value.WickVIP))) return error.InvalidServiceVIP;
@@ -443,6 +443,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .extra_hosts = host.ExtraHosts orelse &.{},
             .vip_port = value.WickVIP,
             .bindings = routes.slice(),
+            .egress = ctx.online and self.pool != null,
             .probe = value.Healthcheck,
             .resolved = if (self.pool != null) &detached.probe else null,
             .env = value.Env orelse &.{},

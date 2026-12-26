@@ -241,3 +241,16 @@ test "published UDP only replies to a recent sender on this listener" {
     try t.expectEqual(1, c.recv(peers[0].fd, &byte, 1, c.MSG_DONTWAIT));
     try t.expectEqual('u', byte[0]);
 }
+
+test "unpublished egress shares the stack with other slots and survives release" {
+    var context: u8 = 0;
+    var nat = Nat{ .context = &context, .wake = wake };
+    try nat.init();
+    defer nat.deinit();
+    const first = try nat.acquire(.{}, 0, false);
+    const second = try nat.acquire(.{}, 1, false);
+    nat.release(first);
+    try t.expect(nat.thread != null);
+    nat.release(second);
+    try t.expect(nat.thread == null);
+}

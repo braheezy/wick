@@ -10,6 +10,7 @@ const Bridge = @This();
 
 fd: i32 = -1,
 rotation: dns.Rotation = .{},
+forward: @import("Forward.zig") = .{},
 index: i32 = 0,
 
 // Default published services use a separate /22 with no Compose DNS.
@@ -67,7 +68,8 @@ fn init(self: *Bridge, isolated: bool) !void {
     }
     const addr = net.address(dns.gateway, 53);
     if (linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.in)) != 0) return error.Bind;
-    self.* = .{ .fd = fd, .index = req.ifru.ivalue };
+    self.fd = fd;
+    self.index = req.ifru.ivalue;
 }
 
 pub fn respond(self: *Bridge, names: []const []const u8, virtual: []const u8) void {
@@ -76,7 +78,10 @@ pub fn respond(self: *Bridge, names: []const []const u8, virtual: []const u8) vo
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
     const size = linux.recvfrom(self.fd, &buf, buf.len, linux.MSG.TRUNC, @ptrCast(&from), &len);
     if (size > buf.len or len != @sizeOf(linux.sockaddr.in)) return;
-    const reply = dns.resolve(&self.rotation, &buf, size, names, virtual) orelse return;
+    const reply = dns.resolve(&self.rotation, &buf, size, names, virtual) orelse {
+        self.forward.submit(self.fd, from, buf[0..size]);
+        return;
+    };
     _ = linux.sendto(self.fd, reply.ptr, reply.len, 0, @ptrCast(&from), len);
 }
 

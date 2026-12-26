@@ -63,7 +63,7 @@ tx: Queue = .{},
 rx: Queue = .{},
 kick: bool = false,
 signal: bool = false,
-polls: [256]std.c.pollfd = undefined,
+polls: [256 + @import("Resolver.zig").capacity]std.c.pollfd = undefined,
 count: usize = 0,
 
 pub fn init(self: *Nat) !void {
@@ -150,7 +150,7 @@ pub fn acquire(self: *Nat, requested: publish.Set, slot: ?u16, vip: bool) !publi
 
 fn install(self: *Nat, forwards: publish.Set) !void {
     if (self.users == 0) return self.startStack(forwards, null);
-    std.debug.assert(forwards.len > 0);
+    if (forwards.len == 0) return;
     try self.update(forwards, .insert);
 }
 
@@ -158,6 +158,7 @@ pub fn release(self: *Nat, bindings: publish.Set) void {
     std.debug.assert(self.users > 0);
     self.users -= 1;
     if (self.users == 0) return self.stop();
+    if (bindings.len == 0) return;
     self.update(bindings, .remove) catch {
         self.failed.store(true, .release);
         self.wake(self.context);
@@ -390,7 +391,7 @@ fn changed(_: ?*anyopaque) callconv(.c) void {}
 
 fn add(fd: i32, events: i32, ctx: ?*anyopaque) callconv(.c) i32 {
     const self: *Nat = @ptrCast(@alignCast(ctx.?));
-    if (self.count == self.polls.len) {
+    if (self.count == 256) {
         self.failed.store(true, .release);
         return -1;
     }
@@ -442,31 +443,39 @@ test "forwarded hangups are writable only after libslirp disables reads" {
     try t.expect(!disconnectedWriter(poll, &.{14}));
 }
 
+pub fn dnsReply(self: *Nat, bytes: []const u8) void {
+    _ = receive(bytes.ptr, bytes.len, self);
+}
+
 fn run(self: *Nat, stack: *c.Slirp, id: u64) void {
     defer c.slirp_cleanup(stack);
+    var resolver = @import("Resolver.zig"){};
+    defer resolver.deinit();
     self.polls[0] = .{ .fd = self.pair[1], .events = c.POLLIN };
     while (self.active.load(.acquire) == id) {
         self.count = 1;
         var timeout: u32 = std.math.maxInt(u32);
         c.slirp_pollfds_fill_socket(stack, &timeout, add, self);
         if (self.failed.load(.acquire)) break;
+        const extra = resolver.prepare(self.polls[self.count..], clock(null), &timeout);
         const delay: i32 = if (timeout == std.math.maxInt(u32))
             -1
         else
             std.math.lossyCast(i32, timeout);
-        const n = std.c.poll(&self.polls, @intCast(self.count), delay);
+        const n = std.c.poll(&self.polls, @intCast(self.count + extra), delay);
         if (n < 0) {
             if (c.__error().* == c.EINTR) continue;
             break;
         }
         c.slirp_pollfds_poll(stack, 0, ready, self);
+        resolver.step(self, self.polls[self.count..][0..extra], clock(null));
         if (self.polls[0].revents != 0) {
             var byte: u8 = undefined;
             if (c.recv(self.pair[1], &byte, 1, c.MSG_DONTWAIT) != 1) break;
             for (0..self.tx.entries.len) |_| {
                 const frame = self.tx.peek() orelse break;
                 defer self.tx.pop();
-                if (frame.id == id) c.slirp_input(stack, &frame.bytes, @intCast(frame.len));
+                if (frame.id == id and !resolver.input(self, frame.bytes[0..frame.len], clock(null))) c.slirp_input(stack, &frame.bytes, @intCast(frame.len));
             }
         }
         const op = self.change.load(.acquire);

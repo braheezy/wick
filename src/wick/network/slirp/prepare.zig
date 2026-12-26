@@ -39,10 +39,22 @@ fn adapt(a: Allocator, name: Str, file: Str) !Str {
     if (eq(u8, name, "socket.c")) return udpForward(a, file);
     if (eq(u8, name, "socket.h")) return replaceOnce(a, file, "    int32_t so_state;", "#define WICK_UDP_PEERS 64\n    uint16_t wick_port[WICK_UDP_PEERS];\n    int64_t wick_until[WICK_UDP_PEERS];\n    int32_t so_state;");
     if (eq(u8, name, "misc.c")) return selectMisc(a, file);
-    if (eq(u8, name, "slirp.c")) return alignFrames(a, file, &.{ "arp_reply", "arp_req", "buf" });
+    if (eq(u8, name, "slirp.c")) return routeBridge(a, try alignFrames(a, file, &.{ "arp_reply", "arp_req", "buf" }));
     if (eq(u8, name, "ncsi.c")) return alignFrames(a, file, &.{"ncsi_reply"});
     if (eq(u8, name, "tcpip.h")) return alignTcp(a, file);
     return file;
+}
+
+// libslirp 4.9.8 slirp.c if_encap4. Both /22s are behind the
+// virtio router. ARP for the next hop, preserving the IP destination.
+fn routeBridge(a: Allocator, file: Str) !Str {
+    const routed = try replaceOnce(a, file, "rah->ar_tip = iph->ip_dst.s_addr;", "rah->ar_tip = htonl(hop);");
+    return replaceOnce(a, routed, "if (!arp_table_search(slirp, iph->ip_dst.s_addr, ethaddr)) {",
+        \\uint32_t dst = ntohl(iph->ip_dst.s_addr);
+        \\    uint32_t subnet = dst & 0xfffffc00u;
+        \\    uint32_t hop = (subnet == 0x0a4a0000u || subnet == 0x0a4b0000u) ? 0x0a490002u : dst;
+        \\    if (!arp_table_search(slirp, htonl(hop), ethaddr)) {
+    );
 }
 
 // v4.9.8 tcp_input.c AF_INET prepends a pseudoheader and a two-pointer
