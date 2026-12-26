@@ -37,6 +37,7 @@ const Output = enum { json, profiles, services, images, volumes, networks, quiet
 // Complete validation before project discovery, environment reads or I/O.
 const Invocation = struct {
     diagnostic: ?*Diagnostic = null,
+    cat: ?@import("cat.zig").Paging = null,
     files: Files = .{},
     env_files: std.ArrayList(Str) = .empty,
     project: ?Str = null,
@@ -64,6 +65,10 @@ const Invocation = struct {
     fn parse(self: *Invocation, arena: Allocator, args: Args) !void {
         var scanner = Scanner.init(.global, args).reportTo(self.diagnostic);
         const name = try self.global(arena, &scanner);
+        if (eq(u8, name, "cat")) {
+            if (self.diagnostic) |d| d.path = "cat";
+            return self.parseCat(scanner.rest);
+        }
         if (eq(u8, name, "plan")) {
             if (self.diagnostic) |d| d.path = "plan";
             return self.operation(arena, .plan, scanner.rest);
@@ -88,6 +93,32 @@ const Invocation = struct {
             },
             inline else => |handler| try self.operation(arena, @field(plan.Command, @tagName(handler)), flags),
         }
+    }
+
+    fn parseCat(self: *Invocation, args: Args) !void {
+        var page: @import("cat.zig").Paging = .auto;
+        var positional = false;
+        var rest = args;
+        while (rest.len != 0) {
+            const arg = rest[0];
+            rest = rest[1..];
+            if (!positional and eq(u8, arg, "--")) {
+                positional = true;
+            } else if (!positional and (eq(u8, arg, "-p") or eq(u8, arg, "--page"))) {
+                page = .always;
+            } else if (!positional and eq(u8, arg, "--no-page")) {
+                page = .never;
+            } else if (!positional and (eq(u8, arg, "-f") or eq(u8, arg, "--file"))) {
+                if (rest.len == 0) return error.Usage;
+                try self.files.add(rest[0]);
+                rest = rest[1..];
+            } else {
+                if (!positional and arg.len > 1 and arg[0] == '-') return error.Usage;
+                try self.files.add(arg);
+            }
+        }
+        if (self.files.count > 1) return error.Usage;
+        self.cat = page;
     }
 
     fn scope(self: *const Invocation) @import("scope.zig").Scope {
@@ -294,8 +325,11 @@ pub fn run(
     const selection = &options.selection;
     const builds = &options.builds;
     const command = options.command;
-    if (files.count == 0) try files.discover();
+    if (files.count == 0) try files.discover(options.cat == null);
     const inputs = try files.read(arena, diagnostic);
+    if (options.cat) |page| {
+        return @import("cat.zig").show(arena, environ, colors, page, inputs[0], out);
+    }
     const dir = std.fs.path.dirname(files.paths[0]) orelse ".";
     const absolute = c.realpath((try arena.dupeSentinel(u8, dir, 0)).ptr, null) orelse
         return error.ProjectDirectory;
@@ -398,7 +432,7 @@ const Files = struct {
         self.count += 1;
     }
 
-    fn discover(self: *Files) !void {
+    fn discover(self: *Files, include_override: bool) !void {
         const bases = [_][:0]const u8{
             "compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml",
         };
@@ -411,6 +445,7 @@ const Files = struct {
             try self.add(path);
             break;
         } else return error.ProjectNotFound;
+        if (!include_override) return;
         for (overrides) |path| {
             if (c.access(path.ptr, c.F_OK) != 0) continue;
             try self.add(path);
@@ -824,4 +859,18 @@ test "Compose validates only fields needed by the requested operation" {
     try std.testing.expectEqualStrings("es", config.object.get("services").?.object.get("es").?.object.get("container_name").?.string);
     try std.testing.expectError(error.UnknownServiceField, model.normalize(arena, "services: {es: {imag: x}}", .{ .fallback = "demo", .scope = .inspect }));
     try std.testing.expectError(error.UndefinedVolume, model.normalize(arena, "services: {es: {volumes: ['unknown:/data']}}", .{ .fallback = "demo", .scope = .remove_volumes }));
+}
+
+test "cat takes a single source before or after the command" {
+    const t = std.testing;
+    for ([_]Args{ &.{ "-f", "dev.yml", "cat", "--page" }, &.{ "cat", "-p", "dev.yml" } }) |args| {
+        var options = Invocation{};
+        try options.parse(t.allocator, args);
+        try t.expectEqual(.always, options.cat.?);
+        try t.expectEqualStrings("dev.yml", options.files.paths[0]);
+    }
+    for ([_]Args{ &.{ "cat", "-f" }, &.{ "cat", "a", "b" }, &.{ "cat", "--bad" } }) |args| {
+        var options = Invocation{};
+        try t.expectError(error.Usage, options.parse(t.allocator, args));
+    }
 }
