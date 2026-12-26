@@ -35,7 +35,6 @@ pub const Request = struct {
     body: Str,
     owner: wire.Owner,
     dependencies: []const Str,
-    mounted: bool,
     mounts_list: []const mounts.Mount = &.{},
     bindings: []const publish.Binding = &.{},
     secrets: []const @import("../container/secret_source.zig").Source = &.{},
@@ -736,7 +735,6 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .request = .{
             .owner = owner,
             .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
-            .mounted = volumes.len != 0,
             .mounts_list = volumes,
             .bindings = if (bindings) |p| p.bindings else &.{},
             .secrets = try arena.dupe(@import("../container/secret_source.zig").Source, inputs),

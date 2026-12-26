@@ -1704,7 +1704,10 @@ With explicit services, pulls run sequentially, including dependencies.
 On pull failure Wick stops scheduling new pulls and waits for active requests
 before returning, unless `pull --ignore-pull-failures` was requested.
 Container changes wait for successful pulls. Independent create/start pairs
-also respect `--parallel` and the session slot count. Teardown stays serial.
+also respect `--parallel` and the session slot count. Mounted containers
+reserve their resources one at a time, then start while later containers
+are being created. Services using the same named volume or image start in
+separate batches. Dependency and health gates still apply. Teardown stays serial.
 
 The offline benchmark uses a disposable 32-slot VM. It needs an empty
 staging directory and the pinned Linux kernel. The output CSV must be a

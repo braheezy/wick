@@ -86,6 +86,13 @@ const filter = blk: {
         .{ .code = equal, .k = linux.S.IFIFO, .jt = 1 },
         .{ .code = bpf.RET, .k = deny },
         .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
+        // Linux 6.12.121 kernel/sched/syscalls.c sched_setaffinity.
+        // PID zero selects the calling thread, including in shared PID namespaces.
+        .{ .code = equal, .k = @backingInt(Sys.sched_setaffinity), .jf = 4 },
+        .{ .code = load, .k = @offsetOf(seccomp.data, "arg0") },
+        .{ .code = equal, .k = 0, .jt = 1 },
+        .{ .code = bpf.RET, .k = deny },
+        .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
         // Let libc fall back to clone. BPF cannot inspect clone3's pointer.
         .{ .code = equal, .k = @backingInt(Sys.clone3), .jf = 1 },
         .{ .code = bpf.RET, .k = unavailable },
@@ -242,6 +249,12 @@ test "clone permits ordinary forks and threads but rejects namespace creation" {
         clone.NEWPID, clone.NEWNET, clone.NEWCGROUP, clone.NEWTIME,
     };
     for (namespaces) |flag| try t.expectEqual(deny, try evaluate(arch, 220, flag | 17));
+}
+
+test "CoreCLR can set affinity only on the calling thread" {
+    const call = @backingInt(Sys.sched_setaffinity);
+    try std.testing.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, call, 0));
+    for ([_]u32{ 1, 42, 0xffffffff }) |pid| try std.testing.expectEqual(deny, try evaluate(arch, call, pid));
 }
 
 test "image init can drop capabilities without namespace privileges" {

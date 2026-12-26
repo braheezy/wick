@@ -391,7 +391,9 @@ pub const Engine = struct {
     }
 
     fn startContainer(self: *Engine, id: Str, service: Str, number: u16) !void {
-        if (report.rich()) self.response.extraction = .{
+        // The final response follows guest setup. Plain and quiet modes
+        // need the same dependency barrier even when they hide progress.
+        self.response.extraction = .{
             .action = "extract",
             .name = service,
             .replica = number,
@@ -421,7 +423,7 @@ pub const Engine = struct {
 };
 
 // The plan is topologically sorted. Stop before the first dependency on
-// this batch, mount barrier or repeated image (one preparation suffices).
+// this batch, shared volume or repeated image (one preparation suffices).
 fn batchLen(steps: []const plan.Step, limit: usize) usize {
     std.debug.assert(limit > 0 and limit <= wire.parallel_max);
     var n: usize = 0;
@@ -430,10 +432,11 @@ fn batchLen(steps: []const plan.Step, limit: usize) usize {
         if (step.action != .create) break;
         std.debug.assert(steps[2 * n + 1].action == .start);
         const req = step.request.?;
-        if (req.mounted) return @max(n, 1);
+
         for (0..n) |i| {
             const earlier = steps[2 * i];
             if (std.mem.eql(u8, req.image, earlier.request.?.image)) return n;
+            if (sharesVolume(req, earlier.request.?)) return n;
             for (req.dependencies) |dep| {
                 if (std.mem.eql(u8, dep, earlier.service)) return n;
             }
@@ -441,6 +444,18 @@ fn batchLen(steps: []const plan.Step, limit: usize) usize {
     }
     std.debug.assert(n > 0);
     return n;
+}
+
+// First use can seed a volume from the image. Preserve plan order for
+// shared volumes even when their container paths differ.
+fn sharesVolume(a: plan.Request, b: plan.Request) bool {
+    for (a.mounts_list) |left| {
+        if (!std.mem.eql(u8, left.Type, "volume")) continue;
+        for (b.mounts_list) |right| {
+            if (std.mem.eql(u8, right.Type, "volume") and std.mem.eql(u8, left.Source, right.Source)) return true;
+        }
+    }
+    return false;
 }
 
 // Each thread borrows immutable plan bytes until join and uses a private
@@ -452,7 +467,7 @@ const Launch = struct {
     id: ?[64]u8 = null,
     failure: ?anyerror = null,
 
-    fn run(self: *Launch, path: Str) void {
+    fn reserve(self: *Launch, path: Str) void {
         var engine = Engine{ .path = path };
         const owner = self.request.owner;
         const create = report.beginTask(.{ .action = "create", .name = owner.service, .replica = owner.number, .reason = if (self.replacement) |why| @tagName(why) else "" });
@@ -462,6 +477,13 @@ const Launch = struct {
             return;
         };
         create.done();
+    }
+
+    fn run(self: *Launch, path: Str) void {
+        if (self.id == null) self.reserve(path);
+        if (self.failure != null) return;
+        var engine = Engine{ .path = path };
+        const owner = self.request.owner;
         const starting = report.beginTask(.{ .action = "start", .name = owner.service, .replica = owner.number, .reason = if (self.replacement) |why| @tagName(why) else "" });
         engine.startContainer(&self.id.?, owner.service, owner.number) catch |err| {
             starting.fail(err);
@@ -471,6 +493,34 @@ const Launch = struct {
         starting.done();
     }
 };
+
+// A new volume or export requires exclusive create admission. Release it
+// before the next create, while the guest extracts the previous image.
+fn launchBatch(jobs: []Launch, path: Str) void {
+    if (jobs.len == 1) return jobs[0].run(path);
+    for (jobs) |*job| {
+        if (job.request.mounts_list.len == 0) continue;
+        job.reserve(path);
+        if (job.failure != null) return;
+        job.thread = std.Thread.spawn(.{}, Launch.run, .{ job, path }) catch {
+            job.run(path);
+            continue;
+        };
+    }
+    var local: ?*Launch = null;
+    for (jobs) |*job| {
+        if (job.request.mounts_list.len != 0) continue;
+        if (local == null) {
+            local = job;
+            continue;
+        }
+        job.thread = std.Thread.spawn(.{}, Launch.run, .{ job, path }) catch {
+            job.run(path);
+            continue;
+        };
+    }
+    if (local) |job| job.run(path);
+}
 
 // Roll back only IDs returned by this invocation. A failed start can leave
 // a created, running or exited container, so still attempt removal after stop.
@@ -530,13 +580,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: 
         var storage: [wire.parallel_max]Launch = undefined;
         const jobs = storage[0..n];
         for (jobs, 0..) |*job, i| job.* = .{ .request = steps[index + i * 2].request.?, .replacement = steps[index + i * 2].replacement };
-        for (jobs[1..]) |*job| {
-            job.thread = std.Thread.spawn(.{}, Launch.run, .{ job, engine.path }) catch {
-                job.run(engine.path);
-                continue;
-            };
-        }
-        jobs[0].run(engine.path);
+        launchBatch(jobs, engine.path);
         // Join every sibling before propagating any error. Record successful
         // creates in plan order so rollback stays deterministic.
         for (jobs, 0..) |*job, i| {
@@ -584,7 +628,6 @@ test "startup batches respect dependencies, mount barriers, images and host capa
                 .route = "",
                 .body = "",
                 .dependencies = &.{},
-                .mounted = false,
             },
         };
         storage[2 * i + 1] = .{ .action = .start, .service = name };
@@ -595,9 +638,12 @@ test "startup batches respect dependencies, mount barriers, images and host capa
     try t.expectEqual(2, batchLen(&storage, 4));
     try t.expectEqual(2, batchLen(storage[4..], 4));
     storage[4].request.?.dependencies = &.{};
-    storage[4].request.?.mounted = true;
+    storage[0].request.?.mounts_list = &.{.{ .Type = "volume", .Source = "data", .Target = "/data" }};
+    storage[4].request.?.mounts_list = &.{.{ .Type = "volume", .Source = "other", .Target = "/data" }};
+    try t.expectEqual(4, batchLen(&storage, 4));
+    storage[4].request.?.mounts_list = &.{.{ .Type = "volume", .Source = "data", .Target = "/shared" }};
     try t.expectEqual(2, batchLen(&storage, 4));
-    try t.expectEqual(1, batchLen(storage[4..], 4));
+    try t.expectEqual(2, batchLen(storage[4..], 4));
     storage[2].request.?.image = "db";
     try t.expectEqual(1, batchLen(&storage, 4));
 }

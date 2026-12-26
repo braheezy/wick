@@ -626,6 +626,8 @@ The filter permits System V shared memory and semaphore operations, account
 changes subject to Linux credential checks, and FIFO creation through
 `mknodat`. Linux checks `capset` against the task's credentials and bounding
 set. Device creation and namespace changes remain blocked.
+Thread affinity changes via `sched_setaffinity` require PID zero (calling
+thread), including when the PID namespace is shared.
 The launcher mounts a private 64 MiB tmpfs at `/dev/shm` with nodev, nosuid
 and noexec. A fresh writable named volume for image initialization inherits
 the image directory's mode and IDs when both directories are empty.
