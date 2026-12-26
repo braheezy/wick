@@ -264,11 +264,19 @@ pub fn log(service: Str, replica: u16, fd: u8, data: Str) !void {
     }
 }
 
-pub fn running(count: usize, kept: usize, resumed: usize) void {
+pub fn inactive(service: Str, number: u16, state: Str) !void {
+    if (json()) return emit(.{ .action = "state", .name = service, .replica = number, .phase = .completed, .detail = state });
+    var buf: [384]u8 = undefined;
+    try write(1, try std.fmt.bufPrint(&buf, "  · {s}-{d}  {s}\n", .{ service, number, state }));
+}
+
+pub fn running(count: usize, kept: usize, resumed: usize, restarting: usize, exited: usize) void {
     lock();
     defer unlock();
     if (display) |*view| {
         view.running = count;
+        view.restarting = restarting;
+        view.exited = exited;
         view.kept = kept;
         view.resumed = resumed;
     }

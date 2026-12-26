@@ -18,6 +18,7 @@ pub const images_query = route ++ "?images=";
 pub const resources_query = route ++ "?resources=1";
 pub const Volume = struct { name: Str, created: bool };
 pub const Active = struct {
+    state: enum { running, restarting, exited, created } = .running,
     id: Str,
     bindings: []const @import("../network/publish.zig").Binding,
     network: Str = "",

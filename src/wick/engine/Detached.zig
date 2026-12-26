@@ -458,7 +458,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .Privileged = false,
             .ReadonlyRootfs = self.read_only_root,
             .Tmpfs = if (self.private_tmp) .{ .@"/tmp" = "" } else null,
-            .CapDrop = &[_][]const u8{"ALL"},
+            .CapDrop = if (std.mem.eql(u8, self.user.get(), "0:0")) @as([]const []const u8, &.{}) else @as([]const []const u8, &.{"ALL"}),
             .SecurityOpt = &[_][]const u8{"no-new-privileges"},
             .PidsLimit = self.limits.pids,
             .Memory = self.limits.memory_bytes,

@@ -437,6 +437,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .stop_signal = value.StopSignal orelse "",
             .stored_signal = &detached.stop_signal,
             .stored_user = &detached.user,
+            .allow_image_init = self.pool != null and pending == null and (host.CapDrop == null or host.CapDrop.?.len == 0),
             .shared_pid = detached.host_pid or detached.pid_peer != null,
             .stored_command = &detached.command,
             .extra_hosts = host.ExtraHosts orelse &.{},

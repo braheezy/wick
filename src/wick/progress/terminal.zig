@@ -101,6 +101,8 @@ count: usize = 0,
 rows: [16]Row = @splat(.{}),
 completed: usize = 0,
 running: ?usize = null,
+restarting: usize = 0,
+exited: usize = 0,
 kept: usize = 0,
 resumed: usize = 0,
 resources: [4]Resource = @splat(.{}),
@@ -696,7 +698,7 @@ fn heading(self: *Terminal, out: *Writer, width: usize, now: u64, final: bool) !
         } else if (self.running) |n| {
             try out.print("  {d} running", .{n});
             var space = width -| (title.len + 32);
-            for ([_]usize{ self.recreated, self.kept, self.resumed }, [_]Str{ "recreated", "kept", "resumed" }) |count, label| {
+            for ([_]usize{ self.restarting, self.exited, self.recreated, self.kept, self.resumed }, [_]Str{ "restarting", "exited", "recreated", "kept", "resumed" }) |count, label| {
                 if (count == 0 or space < label.len + 9) continue;
                 try out.print(" · {d} {s}", .{ count, label });
                 space -= label.len + 9;
@@ -755,4 +757,13 @@ test "build frame shows observed activity and preserves a cache summary" {
     out = Writer.fixed(&bytes);
     try view.frame(&out, .{ 12, 90 }, 220, true);
     try std.testing.expect(std.mem.find(u8, out.buffered(), "4 build steps, 1 cached") != null);
+}
+
+test "startup summary distinguishes restart backoff and exits from running services" {
+    var view = Terminal{ .project = "demo", .color = false, .start = 0, .running = 0, .restarting = 2, .exited = 1 };
+    view.update(.{ .name = "db", .action = "start", .phase = .completed }, 0);
+    var bytes: [1024]u8 = undefined;
+    var out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 12, 100 }, 100, true);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "0 running · 2 restarting · 1 exited") != null);
 }

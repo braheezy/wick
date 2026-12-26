@@ -142,7 +142,10 @@ services before SIGTERM and the remaining disk checks.
   Docker image copy-up is unsupported. Native [Compose](COMPOSE.md#service-mounts)
   assigns a random local volume name to each anonymous mount. A
   [project bind](PROJECTS.md) can coexist with named and anonymous volumes.
-- New volume roots belong to guest UID and GID 65534. Mounts disable device
+- New volume roots begin with guest UID and GID 65534. For a private image
+  entrypoint, an empty writable volume with the original 0700 permissions
+  inherits the empty target directory’s mode and ownership on first use.
+  Populated volumes retain their metadata. Mounts disable device
   nodes, setuid and execution. Read-only mounts also reject writes.
 - Use `docker volume create`, `ls` with optional label filters, `inspect`
   and `rm`. First use can create a missing volume. Pools allow creation

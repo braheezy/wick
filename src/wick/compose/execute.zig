@@ -625,8 +625,15 @@ fn startupView(arena: std.mem.Allocator, engine: *Engine) !Resources.View {
         const snapshot = try engine.read(arena, wire.route);
         var legacy = Resources.View.empty;
         for (snapshot.containers) |container| {
-            if (container.state != .running or container.restarting) continue;
-            try legacy.put(arena, container.id, .{ .id = container.id, .bindings = container.bindings });
+            try legacy.put(arena, container.id, .{
+                .id = container.id,
+                .bindings = container.bindings,
+                .state = if (container.restarting) .restarting else switch (container.state) {
+                    .running => .running,
+                    .created => .created,
+                    .exited => .exited,
+                },
+            });
         }
         return legacy;
     };
@@ -639,20 +646,32 @@ fn endpoints(arena: std.mem.Allocator, engine: *Engine, active: []const Entry) !
     const view = startupView(arena, engine) catch return;
     var resources = Resources{};
     var running: usize = 0;
+    var restarting: usize = 0;
+    var exited: usize = 0;
     var kept: usize = 0;
     var resumed: usize = 0;
     for (active) |*entry| {
         const row = view.get(&entry.id) orelse continue;
         resources.add(row, entry.origin == .created) catch return;
-        running += 1;
+        switch (row.state) {
+            .restarting => restarting += 1,
+            .exited => exited += 1,
+            .created => {},
+            .running => running += 1,
+        }
+        if (row.state != .running) continue;
         if (entry.origin == .kept) kept += 1;
         if (entry.origin == .resumed) resumed += 1;
     }
     resources.emit();
-    report.running(running, kept, resumed);
+    report.running(running, kept, resumed, restarting, exited);
     report.finish();
     for (active) |*entry| {
         const row = view.get(&entry.id) orelse continue;
+        if (row.state != .running) {
+            try report.inactive(entry.service, entry.number, @tagName(row.state));
+            continue;
+        }
         for (row.bindings) |binding| try report.endpoint(entry.service, entry.number, binding.host, binding.guest, binding.protocol);
     }
 }

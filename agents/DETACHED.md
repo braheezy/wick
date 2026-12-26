@@ -599,10 +599,29 @@ Each image gets a read-only, nosuid, nodev, noexec proc mount with
 to read /proc/self/smaps. Isolated network namespaces bring up loopback
 without an external interface.
 
-The [guest launcher](../src/wick/guest/isolation.zig) applies the same restrictions
-before each image command and each exec. It clears the capability bounding
-and ambient sets, drops supplementary groups, switches to the [resolved IDs](COMPOSE.md#service-users), clears effective, permitted and inheritable capabilities, and sets
-`no_new_privs`. It installs the filter before executing the image program.
+The [guest launcher](../src/wick/guest/isolation.zig) clears ambient and
+inheritable capabilities, drops supplementary groups, switches to the
+[resolved IDs](COMPOSE.md#service-users), sets `no_new_privs` and installs
+the syscall filter. The default capability sets are empty.
+
+A managed image entrypoint with no configured user can start as UID 0 in
+a private PID namespace with only named volumes or no mounts. This requires
+the original entrypoint, no runtime secrets and no explicit capability drop.
+The bounding, permitted and effective sets are limited to CHOWN, DAC_OVERRIDE,
+FOWNER, KILL, SETGID and SETUID. These allow initializing private files,
+supervising children and switching accounts. The entrypoint can stay root
+and can run user-supplied commands with these rights. Exec inherits the
+service identity by default. Explicit exec user overrides get no capabilities.
+Use `--cap-drop=ALL` or an explicit nonzero user to disable this behavior.
+
+Each service has a private IPC namespace. Exec and probes join that namespace.
+The filter permits System V shared memory and semaphore operations, account
+changes subject to Linux credential checks, and FIFO creation through
+`mknodat`. Device creation, namespace changes and `capset` remain blocked.
+The launcher mounts a private 64 MiB tmpfs at `/dev/shm` with nodev, nosuid
+and noexec. A fresh writable named volume for image initialization inherits
+the image directory's mode and IDs when both directories are empty.
+
 A setup error prevents execution. PID 1 and privileged setup helpers remain
 outside the filter.
 
@@ -626,7 +645,8 @@ Run `python3 -B src/wick/harness/image_entrypoints_test.py /path/to/docker.sock`
 against a disposable managed VM with the Docker CLI. It uses WordPress
 and MariaDB without restart policies, checks the first copy and retained
 permissions, and queries MariaDB for native AIO, open files and table cache
-capacity. It publishes no ports and removes its temporary database volume.
+capacity. It also checks Gitea supervision, PostgreSQL checkpoints and
+restart persistence, and explicit capability drops. It publishes no ports and removes its temporary database volume.
 
 Detached processes and noninteractive exec commands inherit a readable
 `/dev/null` on descriptor 0 when no input stream is attached. Programs
@@ -712,7 +732,7 @@ As in [Moby v28.5.1](https://github.com/moby/moby/blob/v28.5.1/daemon/oci_linux.
 the trusted launcher sets `net.ipv4.ip_unprivileged_port_start=0` in
 each new network namespace. It uses a temporary proc mount before entering
 the image. Shared guest networking skips this step. Applications retain
-the read-only PID-only proc view and an empty capability set. Host port
+the read-only PID-only proc view and the image process policy above. Host port
 publication remains a separate operation.
 
 The default hostname is the first 12 container ID characters, following

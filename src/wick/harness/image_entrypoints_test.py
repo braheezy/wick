@@ -1,4 +1,4 @@
-"""Probe stock WordPress and MariaDB entrypoints on a disposable managed Wick socket."""
+"""Probe stock image entrypoints on a disposable managed Wick socket."""
 from contextlib import contextmanager
 import secrets
 import subprocess
@@ -38,7 +38,7 @@ def exercise(socket):
     assert image_owner() == "33:33"
     with running("AH00163", "-e", "WORDPRESS_DB_HOST=db", "wordpress:latest") as wp:
         docker("exec", wp, "sh", "-ec", """
-            test "$(id -u)" = 65534
+            test "$(id -u)" = 0
             test -f wp-config.php
             test -f index.php
             test "$(stat -c %u /tmp)" = 0
@@ -62,7 +62,37 @@ def exercise(socket):
     finally:
         docker("volume", "rm", volume)
 
+    # Named databases dirty pages during bootstrap, exercising the first
+    # shutdown checkpoint as well as SysV IPC and the root-to-postgres switch.
+    volume = "pg-" + secrets.token_hex(6)
+    docker("volume", "create", volume)
+    try:
+        with running("PostgreSQL init process complete", "-v", volume + ":/var/lib/postgresql",
+                     "-e", "POSTGRES_PASSWORD=" + secrets.token_hex(16), "-e", "POSTGRES_DB=demo",
+                     "postgres:alpine") as db:
+            def query(sql):
+                for _ in range(60):
+                    if subprocess.call(["docker", "-H", "unix://" + socket, "exec", db,
+                                        "pg_isready", "-U", "postgres", "-d", "demo"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5) == 0:
+                        return docker("exec", db, "psql", "-U", "postgres", "-d", "demo", "-Atc", sql)
+                    time.sleep(0.2)
+                raise RuntimeError("PostgreSQL did not become ready")
+
+            query("create table probe as select 42 as n; checkpoint")
+            docker("stop", db)
+            docker("start", db)
+            assert query("select n from probe") == "42"
+            docker("exec", db, "sh", "-ec", "grep -q '^Uid:[[:space:]]*[1-9]' /proc/1/status")
+    finally:
+        docker("volume", "rm", volume)
+
+    with running("Listen: http://", "gitea/gitea:latest") as git:
+        docker("exec", git, "sh", "-ec", "test -p /etc/s6/.s6-svscan/control")
+    # An explicit capability drop must keep the same image unprivileged.
+    assert docker("run", "--rm", "--cap-drop=ALL", "postgres:alpine", "id", "-u") == "65534"
+
 
 if __name__ == "__main__":
     exercise(sys.argv[1])
-    print("WordPress first boot, private directory ownership and MariaDB native AIO passed")
+    print("WordPress, MariaDB, PostgreSQL, Gitea and capability drop passed")

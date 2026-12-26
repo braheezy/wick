@@ -60,6 +60,7 @@ pub const Budget = struct {
 pub const Limits = @import("Limits.zig");
 const health = @import("health.zig");
 pub const Settings = struct {
+    image_init: bool = false,
     retain_root: bool = false,
     monitor: ?@import("../monitor/api.zig").Row = null,
     policy: @import("restart.zig") = .{},
@@ -93,6 +94,7 @@ pub const Defaults = struct {
 };
 
 pub const Overrides = struct {
+    allow_image_init: bool = false,
     retain_root: bool = false,
     monitor: ?@import("../monitor/api.zig").Row = null,
     policy: @import("restart.zig") = .{},
@@ -116,6 +118,15 @@ pub const Overrides = struct {
     entrypoint: ?[]const Str = null,
     clear_cmd: bool = false,
 };
+
+// Only the image-provided entrypoint can request the implicit Docker
+// startup identity. Never extend this grant to host or control mounts.
+fn imageInit(override: Overrides, user: Str, entry: []const Str, mounts: []const @import("mount.zig").Named) bool {
+    if (!override.allow_image_init or override.shared_pid or user.len != 0) return false;
+    if (override.entrypoint != null or entry.len == 0) return false;
+    for (mounts) |mount| if (mount.source != .volume) return false;
+    return true;
+}
 
 pub const Builder = struct {
     overrides: Overrides = .{ .cmd = &.{} },
@@ -150,7 +161,8 @@ pub const Builder = struct {
         const user = if (override.user.len == 0) defaults.User else override.user;
         try @import("identity.zig").validateService(user, override.shared_pid);
         if (override.stored_signal) |stored| try stored.set(override.stop_signal, defaults.StopSignal);
-        if (override.stored_user) |stored| stored.save(user);
+        const image_init = imageInit(override, user, entry, self.mounts);
+        if (override.stored_user) |stored| stored.save(if (image_init) "0:0" else user);
         var argv: [32]Str = undefined;
         const count = entry.len + args.len;
         if (count == 0 or count > argv.len or env.len > 64) return error.InvalidArguments;
@@ -163,6 +175,7 @@ pub const Builder = struct {
             null;
         if (probe) |cfg| override.resolved.?.save(cfg);
         const settings = Settings{
+            .image_init = image_init,
             .retain_root = override.retain_root,
             .monitor = override.monitor,
             .policy = override.policy,
@@ -354,4 +367,26 @@ test "WICKIMG2 length is little endian above four GiB" {
     try t.expectEqualStrings("WICKIMG2", magic);
     try t.expectEqualSlices(u8, &.{ 0, 2, 0, 0, 1, 0, 0, 0 }, &recordLength(0x1_0000_0200));
     try t.expectEqual(8 << 30, Budget.disk(8).layer);
+}
+
+test "image startup credentials stay private to entrypoints with volume-only storage" {
+    const t = std.testing;
+    var opts = Overrides{ .cmd = &.{}, .allow_image_init = true };
+    const entry = &[_]Str{"entrypoint"};
+    var mount = @import("mount.zig").Named{ .name = "data", .target = "/data" };
+    try t.expect(imageInit(opts, "", entry, &.{mount}));
+    try t.expect(!imageInit(opts, "1234", entry, &.{mount}));
+    try t.expect(!imageInit(opts, "", &.{}, &.{}));
+    for ([_]@import("mount.zig").Source{ .guest, .live, .replica, .disk, .writeback }) |source| {
+        mount.source = source;
+        try t.expect(!imageInit(opts, "", entry, &.{mount}));
+    }
+    opts.shared_pid = true;
+    try t.expect(!imageInit(opts, "", entry, &.{}));
+    opts.shared_pid = false;
+    opts.entrypoint = entry;
+    try t.expect(!imageInit(opts, "", entry, &.{}));
+    opts.entrypoint = null;
+    opts.allow_image_init = false;
+    try t.expect(!imageInit(opts, "", entry, &.{}));
 }

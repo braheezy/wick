@@ -580,13 +580,19 @@ fn startupResources(self: *const Server, fd: i32) !void {
     var first = true;
     for (self.pool.?.all()) |slot| {
         const d = &slot.detached;
-        if (slot.state != .running or d.restarting) continue;
+        if (slot.state == .empty) continue;
         const owner = d.identity.get() orelse continue;
         if (!first) try out.writeByte(',');
         first = false;
         var network: [compose.network_max]u8 = @splat(0);
         var storage: [@import("container/mount.zig").limit]compose.Volume = @splat(.{ .name = "", .created = false });
         try std.json.Stringify.value(compose.Active{
+            .state = if (d.restarting) .restarting else switch (slot.state) {
+                .running => .running,
+                .exited => .exited,
+                .created => .created,
+                .empty => unreachable,
+            },
             .id = &slot.identity,
             .bindings = slot.bindings.slice(),
             .network = if (d.private) owner.networkName(&network) else "",

@@ -325,7 +325,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, s
         env[settings.env.len] = entry.ptr;
     }
     try outputOwners(ids);
-    try @import("isolation.zig").restrict(ids, override);
+    try @import("isolation.zig").restrict(ids, override, settings.image_init);
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     if (saved) |slot| {
         slot.timing = if (settings.probe) |cfg| try @import("../container/health.zig").Timing.init(cfg) else null;
@@ -378,6 +378,10 @@ fn devices(io: Io, root: Io.Dir) !void {
     const flags = linux.MS.NOSUID | linux.MS.NOEXEC;
     if (linux.mount("tmpfs", "/dev", "tmpfs", flags, @intFromPtr("size=64k,nr_inodes=16,mode=0755")) != 0)
         return error.DeviceMount;
+    // A separate Docker-sized POSIX shared memory filesystem per mount namespace.
+    try root.createDir(io, "dev/shm", .default_dir);
+    if (linux.mount("tmpfs", "/dev/shm", "tmpfs", flags | linux.MS.NODEV, @intFromPtr("size=64m,mode=1777")) != 0)
+        return error.SharedMemoryMount;
     const nodes = [_]struct { path: [:0]const u8, minor: u8 }{
         .{ .path = "/dev/null", .minor = 3 },
         .{ .path = "/dev/zero", .minor = 5 },
@@ -822,13 +826,18 @@ fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !vo
 }
 
 fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const launch.Settings) !identity.Ids {
+    if (settings.image_init) {
+        if (saved == null or saved.?.sharesPid() or settings.user.len != 0 or saved.?.secrets.len != 0)
+            return error.RootIdentity;
+        for (settings.mounts) |mount| if (mount.source != .volume) return error.RootIdentity;
+    }
     const ids = if (saved) |slot| blk: {
         if (slot.root_fd >= 0) return slot.ids;
         slot.accounts.capture(io, root);
-        slot.ids = try slot.accounts.service(settings.user);
+        slot.ids = if (settings.image_init) .{ .uid = 0, .gid = 0 } else try slot.accounts.service(settings.user);
         break :blk slot.ids;
     } else try identity.resolve(io, root, settings.user);
-    if (settings.user.len == 0 and !settings.read_only_root)
+    if (!settings.image_init and settings.user.len == 0 and !settings.read_only_root)
         try workdir.prepare(io, root, settings.cwd, ids, settings.image_workdir);
     return ids;
 }
@@ -912,7 +921,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         }
         const dir = try walkParent(io, root, target, !nested);
         defer dir.close(io);
-        try volumes.attach(io, mount_trees.fds[i], dir, volume, !nested);
+        try volumes.attach(io, mount_trees.fds[i], dir, volume, !nested, settings.image_init);
     }
     mount_trees.close();
     if (settings.private_tmp) {

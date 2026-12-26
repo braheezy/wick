@@ -26,10 +26,14 @@ fn root(io: Io) !Io.Dir {
 
 fn ensure(io: Io, dir: Io.Dir, name: []const u8) !Io.Dir {
     if (!mounts.validName(name)) return error.InvalidVolumeName;
-    dir.createDir(io, name, .fromMode(0o700)) catch |err| if (err != error.PathAlreadyExists) return err;
+    var created = true;
+    dir.createDir(io, name, .fromMode(0o700)) catch |err| {
+        if (err != error.PathAlreadyExists) return err;
+        created = false;
+    };
     const selected = try dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true });
     errdefer selected.close(io);
-    if (linux.fchown(selected.handle, 65534, 65534) != 0) return error.VolumeOwner;
+    if (created and linux.fchown(selected.handle, 65534, 65534) != 0) return error.VolumeOwner;
     return selected;
 }
 
@@ -147,7 +151,29 @@ fn cloneTree(fd: i32) !i32 {
     return @intCast(raw);
 }
 
-pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named, create: bool) !void {
+fn metadata(fd: i32) !linux.Statx {
+    var stat = std.mem.zeroes(linux.Statx);
+    const mask = linux.STATX{ .MODE = true, .UID = true, .GID = true };
+    if (linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &stat) != 0) return error.VolumeOwner;
+    return stat;
+}
+
+// Apply image directory metadata before publishing a fresh named volume.
+// Never walk into a populated tree or modify host paths or a read-only grant.
+fn initializeDirectory(io: Io, fd: i32, dest: Io.Dir) !void {
+    const tree = Io.Dir{ .handle = fd };
+    const dir = try tree.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    const current = try metadata(dir.handle);
+    if (current.uid != 65534 or current.gid != 65534 or current.mode & 0o7777 != 0o700) return;
+    var iter = dir.iterate();
+    if (try iter.next(io) != null) return;
+    const image = try metadata(dest.handle);
+    if (linux.fchown(dir.handle, image.uid, image.gid) != 0) return error.VolumeOwner;
+    if (linux.fchmod(dir.handle, image.mode & 0o1777) != 0) return error.VolumeMode;
+}
+
+pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named, create: bool, image_init: bool) !void {
     const leaf = std.fs.path.basename(volume.target);
     if (volume.file) {
         const dest = parent.openFile(io, leaf, .{ .follow_symlinks = false }) catch |err| blk: {
@@ -166,6 +192,8 @@ pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named, create: boo
     if (!volume.no_copy) {
         var iter = dest.iterate();
         if (try iter.next(io) != null) return error.CopyUpUnsupported;
+        if (image_init and create and volume.source == .volume and !volume.read_only)
+            try initializeDirectory(io, fd, dest);
     }
     try move(fd, dest.handle);
 }

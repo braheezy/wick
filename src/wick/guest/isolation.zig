@@ -17,7 +17,7 @@ const forbidden = clone.NEWNS | clone.NEWUTS | clone.NEWIPC | clone.NEWUSER | cl
     clone.PARENT;
 
 // Keep the ordinary path independent of arguments so Linux can cache
-// unconditional allows. The only argument-dependent operation is clone.
+// unconditional allows. Check arguments for clone and mknodat.
 // zig fmt: off
 const allowed = [_]Sys{
     .read, .write, .close, .openat, .newfstatat, .fstat, .lseek, .readv, .writev,
@@ -26,7 +26,7 @@ const allowed = [_]Sys{
     .getdents64, .readlinkat, .faccessat, .faccessat2, .statx, .statfs, .fstatfs,
     .getcwd, .chdir, .fchdir, .mkdirat, .unlinkat, .linkat, .symlinkat, .renameat,
     .renameat2, .fchmod, .fchmodat, .fchmodat2, .fchown, .fchownat, .utimensat,
-    .umask, .truncate, .ftruncate, .fallocate, .fsync, .fdatasync, .fadvise64,
+    .umask, .truncate, .ftruncate, .fallocate, .fsync, .fdatasync, .sync_file_range, .fadvise64,
     .readahead, .close_range, .openat2, .getxattr, .lgetxattr, .fgetxattr,
     .listxattr, .llistxattr, .flistxattr, .inotify_init1, .inotify_add_watch,
     .inotify_rm_watch, .eventfd2, .epoll_create1, .epoll_ctl, .epoll_pwait,
@@ -34,6 +34,10 @@ const allowed = [_]Sys{
     .timerfd_settime, .timerfd_gettime,
     // Linux 6.12.121 fs/aio.c, legacy native AIO. io_uring stays denied.
     .io_setup, .io_destroy, .io_submit, .io_cancel, .io_getevents, .io_pgetevents,
+    // Linux 6.12.121 ipc/shm.c and ipc/sem.c. The supervisor creates a
+    // private IPC namespace before the image runs. Exec joins that namespace.
+    .shmget, .shmat, .shmdt, .shmctl, .semget, .semctl, .semop, .semtimedop,
+    .setuid, .setgid, .setresuid, .setresgid, .setreuid, .setregid, .setgroups,
     .brk, .mmap, .munmap, .mremap, .mprotect, .msync, .madvise, .mincore,
     .memfd_create, .membarrier, .futex, .futex_waitv, .set_tid_address,
     .set_robust_list, .get_robust_list, .rseq, .sched_getaffinity, .sched_yield,
@@ -74,6 +78,14 @@ const filter = blk: {
         .{ .code = equal, .k = arch, .jt = 1 },
         .{ .code = bpf.RET, .k = seccomp.RET.KILL_PROCESS },
         .{ .code = load, .k = @offsetOf(seccomp.data, "nr") },
+        // Linux 6.12.121 fs/namei.c do_mknodat. mkfifo uses mknodat,
+        // whose third argument is the mode. Never allow device nodes.
+        .{ .code = equal, .k = @backingInt(Sys.mknodat), .jf = 5 },
+        .{ .code = load, .k = @offsetOf(seccomp.data, "arg2") },
+        .{ .code = bpf.ALU | bpf.AND, .k = linux.S.IFMT },
+        .{ .code = equal, .k = linux.S.IFIFO, .jt = 1 },
+        .{ .code = bpf.RET, .k = deny },
+        .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
         // Let libc fall back to clone. BPF cannot inspect clone3's pointer.
         .{ .code = equal, .k = @backingInt(Sys.clone3), .jf = 1 },
         .{ .code = bpf.RET, .k = unavailable },
@@ -107,10 +119,14 @@ comptime {
     std.debug.assert(allowed.len <= std.math.maxInt(u8));
 }
 
-pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool) !void {
-    // Only explicit exec overrides can select UID zero. The capability bounding
-    // set and no-new-privileges restrictions also apply to UID zero.
-    if (!exec_override and ids.uid == 0) return error.RootIdentity;
+// Linux 6.12.121 include/uapi/linux/capability.h. Image init can prepare
+// private data, supervise its children and drop to a service account.
+pub const init_caps: u32 = (1 << linux.CAP.CHOWN) | (1 << linux.CAP.DAC_OVERRIDE) |
+    (1 << linux.CAP.FOWNER) | (1 << linux.CAP.SETGID) | (1 << linux.CAP.SETUID) | (1 << linux.CAP.KILL);
+
+pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool, image_init: bool) !void {
+    if (!exec_override and !image_init and ids.uid == 0) return error.RootIdentity;
+    const mask: u32 = if (image_init and !exec_override and ids.uid == 0) init_caps else 0;
     // Linux 6.12.121 fs/file.c sysctl_nr_open defaults to 1 << 20.
     // Set the workload limits before dropping CAP_SYS_RESOURCE. This
     // changes neither the supervisor's poll budget nor the macOS limits.
@@ -123,6 +139,7 @@ pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bo
     const probe = linux.prctl(@backingInt(pr.CAPBSET_READ), last + 1, 0, 0, 0);
     if (linux.errno(probe) != .INVAL) return error.CapabilityRange;
     for (0..last + 1) |cap| {
+        if (cap < 32 and mask & (@as(u32, 1) << @intCast(cap)) != 0) continue;
         if (linux.prctl(@backingInt(pr.CAPBSET_DROP), cap, 0, 0, 0) != 0) {
             return error.BoundingSet;
         }
@@ -134,8 +151,10 @@ pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bo
         return error.DropPrivileges;
     }
     const header = Header{};
-    const empty = std.mem.zeroes(Caps);
-    if (linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&empty)) != 0) {
+    var caps = std.mem.zeroes(Caps);
+    caps[0].effective = mask;
+    caps[0].permitted = mask;
+    if (linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&caps)) != 0) {
         return error.ClearCapabilities;
     }
     if (linux.prctl(@backingInt(pr.SET_NO_NEW_PRIVS), 1, 0, 0, 0) != 0) {
@@ -157,9 +176,10 @@ fn evaluate(machine: u32, number: u32, flags: u32) !u32 {
             load => accumulator = switch (inst.k) {
                 0 => number,
                 4 => machine,
-                16 => flags,
+                16, 32 => flags,
                 else => return error.InvalidLoad,
             },
+            bpf.ALU | bpf.AND => accumulator &= inst.k,
             equal => pc += if (accumulator == inst.k) inst.jt else inst.jf,
             bits => pc += if (accumulator & inst.k != 0) inst.jt else inst.jf,
             bpf.RET => return inst.k,
@@ -193,6 +213,13 @@ test "arm64 filter checks the ABI first and denies unknown calls" {
     }
 }
 
+test "mknodat permits FIFOs but denies devices" {
+    const nr = @backingInt(Sys.mknodat);
+    try std.testing.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, nr, linux.S.IFIFO | 0o600));
+    for ([_]u32{ linux.S.IFCHR, linux.S.IFBLK, linux.S.IFREG, 0 }) |kind|
+        try std.testing.expectEqual(deny, try evaluate(arch, nr, kind | 0o666));
+}
+
 test "native AIO can create, use and release a context" {
     const calls = [_]Sys{ .io_setup, .io_submit, .io_getevents, .io_pgetevents, .io_cancel, .io_destroy };
     for (calls) |call| {
@@ -213,4 +240,15 @@ test "clone permits ordinary forks and threads but rejects namespace creation" {
         clone.NEWPID, clone.NEWNET, clone.NEWCGROUP, clone.NEWTIME,
     };
     for (namespaces) |flag| try t.expectEqual(deny, try evaluate(arch, 220, flag | 17));
+}
+
+test "private IPC and identity changes do not allow namespace or capability management" {
+    const t = std.testing;
+    for ([_]Sys{ .shmget, .shmat, .shmdt, .shmctl, .semget, .semctl, .semop, .semtimedop, .setuid, .setgid, .setgroups, .sync_file_range }) |call| {
+        try t.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, @intCast(@backingInt(call)), 0));
+    }
+    for ([_]Sys{ .setns, .unshare, .capset, .mount, .ptrace }) |call| {
+        try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
+    }
+    try t.expectEqual(0xeb, init_caps);
 }

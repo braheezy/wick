@@ -347,14 +347,16 @@ services:
 
 `user` accepts a name or decimal UID with an optional group name or GID.
 Quote numeric values. An explicit user overrides the image's `Config.User`.
-When both are empty, Wick uses 65534 for both IDs. A bare UID uses its
+When both are empty, eligible private image entrypoints start as UID and GID
+zero under the [image process policy](DETACHED.md#image-process-policy).
+Other launches use 65534 for both IDs. A bare UID uses its
 image account's primary GID. For an unlisted UID, Wick uses the same number
 as the GID to avoid inheriting group zero. Specify both IDs for portability.
 
 The [guest launcher](../src/wick/container/identity.zig) reads regular `/etc/passwd` and
 `/etc/group` files from the image before mounting project files. Each file
-is limited to 64 KiB. The user specification is limited to 127 bytes. Service startup
-rejects UID zero. A private PID namespace permits explicit group zero
+is limited to 64 KiB. The user specification is limited to 127 bytes. Explicit service user settings
+reject UID zero. A private PID namespace permits explicit group zero
 (e.g. `1000:0` or `1000:root`). This grants group permissions on files
 accessible to the container. Shared PID modes and implicit account lookups
 still reject group zero. Unknown accounts fail during guest setup with
