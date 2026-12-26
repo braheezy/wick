@@ -226,7 +226,9 @@ transport the guest sends the first 4 KiB across both streams and drains
 additional bytes locally. PIPE uses the shared window described below.
 A stop may cross an acknowledgement or natural exit. The run ID keeps a
 late signal from targeting a subsequent child. Stop accepts 0 through 30
-seconds, defaults to 10 and escalates TERM to KILL at the deadline. Zero
+seconds, defaults to 10 and escalates to KILL at the deadline. The initial
+signal comes from the stop or restart request, container configuration,
+image configuration or SIGTERM, in that order. Zero
 and plain kill send KILL immediately. Stop completes after observed exit.
 
 Docker Engine API v1.52 support here covers full IDs and simple names,
@@ -275,6 +277,9 @@ Wick v1 sends `1 L <slot> <code>` and waits for `1 l <slot> +` or
 `1 l <slot> !` before completing the Docker request. The guest waits for
 the usual ACK. Only one lifecycle request can be outstanding per slot.
 The client can disconnect without cancelling an accepted command.
+For a non-default stop signal, append `:<signal number>` to the seconds in
+`1 K <slot> <seconds>` or to the restart code in `1 L <slot> <code>`.
+The session queues the command and signal as one atomic value.
 
 - Codes 1 through 31 follow the Linux arm64 signal table. Docker kill accepts
   decimal numbers or case-insensitive names with an optional SIG prefix.

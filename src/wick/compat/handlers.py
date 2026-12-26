@@ -22,7 +22,7 @@ COMPOSE = {
 
 
 PROCESS = "env interactive tty user workdir"
-CREATE = PROCESS + " entrypoint label name net network pid platform privileged publish rm volume"
+CREATE = PROCESS + " stop-signal entrypoint label name net network pid platform privileged publish rm volume"
 LIST = "all filter format no-trunc quiet"
 DOCKER = {
     "attach": "no-stdin",
@@ -44,7 +44,7 @@ DOCKER = {
     "images": LIST,
     "info": "format",
     "inspect": "format type",
-    "kill": "",
+    "kill": "signal",
     "load": "input",
     "login": "password password-stdin username",
     "logout": "",
@@ -54,14 +54,14 @@ DOCKER = {
     "ps": LIST,
     "pull": "quiet",
     "rename": "",
-    "restart": "time timeout",
+    "restart": "signal time timeout",
     "rm": "force",
     "rmi": "force",
     "run": CREATE + " detach",
     "save": "output",
     "start": "",
     "stats": "format no-stream",
-    "stop": "time timeout",
+    "stop": "signal time timeout",
     "tag": "",
     "top": "",
     "unpause": "",

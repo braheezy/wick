@@ -173,6 +173,18 @@ fn pullPolicy(service: *const Map, value: Value) !void {
     }
 }
 
+fn validateProcessField(field: fields.Service, value: Value) !void {
+    const raw = try string(value);
+    switch (field) {
+        .user => if (raw.len != 0) {
+            _ = try @import("../container/identity.zig").Spec.parse(raw);
+        },
+        .working_dir => if (!std.fs.path.isAbsolute(raw)) return error.InvalidWorkingDirectory,
+        .stop_signal => _ = try @import("../transport/protocol.zig").Lifecycle.parseSignal(raw),
+        else => unreachable,
+    }
+}
+
 fn normalizeService(
     arena: Allocator,
     service: *Map,
@@ -222,13 +234,7 @@ fn normalizeService(
             },
             .pid => _ = try string(v.*),
             .restart => _ = try @import("../container/restart.zig").parse(try string(v.*)),
-            .user => {
-                const user = try string(v.*);
-                if (user.len != 0) _ = try @import("../container/identity.zig").Spec.parse(user);
-            },
-            .working_dir => {
-                if (!std.fs.path.isAbsolute(try string(v.*))) return error.InvalidWorkingDirectory;
-            },
+            .user, .working_dir, .stop_signal => try validateProcessField(field, v.*),
             .expose => try @import("resources.zig").expose(arena, v),
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},

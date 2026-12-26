@@ -22,6 +22,7 @@ ports: std.json.ObjectMap = .empty,
 labels: std.json.ObjectMap = .empty,
 pid: Str = "",
 privileged: bool = false,
+stop_signal: Str = "",
 
 fn publish(o: *Options, a: A, value: Str) !void {
     var parts = std.mem.splitBackwardsScalar(u8, value, ':');
@@ -78,6 +79,9 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         o.name = value;
     } else if (eq(u8, key, "--network") or eq(u8, key, "--net")) {
         o.network = value;
+    } else if (eq(u8, key, "--stop-signal")) {
+        _ = try @import("../transport/protocol.zig").Lifecycle.parseSignal(value);
+        o.stop_signal = value;
     } else if (eq(u8, key, "--entrypoint")) {
         o.entry = try a.dupe(Str, &.{value});
     } else if (eq(u8, key, "-v") or eq(u8, key, "--volume")) {
@@ -143,6 +147,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .Image = target,
         .Cmd = o.opts.argv,
         .User = o.opts.user,
+        .StopSignal = o.stop_signal,
         .WorkingDir = o.opts.directory,
         .Env = o.opts.env.items,
         .Entrypoint = o.entry,

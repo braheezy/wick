@@ -524,14 +524,66 @@ pub const Lifecycle = struct {
         "PROF", "WINCH", "IO",   "PWR",  "SYS",
     };
 
+    // K (stop) and L (restart) carry an optional Linux signal suffix.
+    // Keep the original frame for the default SIGTERM.
+    pub const Command = struct {
+        code: u8,
+        sig: u8 = 15,
+
+        pub fn pack(self: Command) u16 {
+            return self.code | (@as(u16, if (self.sig == 15) 0 else self.sig) << 8);
+        }
+
+        pub fn frame(word: u16, output: []u8, op: u8, id: u8) ![]const u8 {
+            const code = (word & 255) - @as(u16, @intFromBool(op == 'K'));
+            const sig = word >> 8;
+            if (sig == 0) return std.fmt.bufPrint(output, "1 {c} {c} {d}\n", .{ op, id, code });
+            return std.fmt.bufPrint(output, "1 {c} {c} {d}:{d}\n", .{ op, id, code, sig });
+        }
+
+        pub fn parse(bytes: []const u8) !Command {
+            var parts = std.mem.splitScalar(u8, bytes, ':');
+            const number = parts.first();
+            if (number.len == 0 or number.len > 2) return error.BadServiceCommand;
+            for (number) |c| if (!std.ascii.isDigit(c)) return error.BadServiceCommand;
+            const code = try std.fmt.parseInt(u8, number, 10);
+            const sig = if (parts.next()) |value| try parseSignal(value) else 15;
+            if (parts.next() != null) return error.BadServiceCommand;
+            return .{ .code = code, .sig = sig };
+        }
+    };
+
     pub fn valid(code: u8) bool {
         return (code > 0 and code <= unpause) or (code >= restart and code <= restart + grace_max_s);
     }
 
+    // Engine v1.52 ContainerCreate Config.StopSignal overrides OCI
+    // image-spec v1.1.1 config.md StopSignal. Inspect retains the spelling.
+    pub const StoredSignal = struct {
+        bytes: [32]u8 = @splat(0),
+        len: u8 = 0,
+        number: u8 = 15,
+
+        pub fn set(self: *StoredSignal, explicit: []const u8, image: ?[]const u8) !void {
+            const value = if (explicit.len != 0) explicit else image orelse "";
+            if (value.len > self.bytes.len) return error.UnsupportedSignal;
+            self.number = if (value.len == 0) 15 else try parseSignal(value);
+            self.len = @intCast(value.len);
+            @memcpy(self.bytes[0..value.len], value);
+        }
+
+        pub fn get(self: *const StoredSignal) []const u8 {
+            return self.bytes[0..self.len];
+        }
+    };
+
     pub fn signal(query: []const u8) !u8 {
         if (query.len == 0) return 9;
         if (!std.mem.startsWith(u8, query, "?signal=")) return error.UnsupportedSignal;
-        const value = query["?signal=".len..];
+        return parseSignal(query["?signal=".len..]);
+    }
+
+    pub fn parseSignal(value: []const u8) !u8 {
         if (value.len == 0) return error.UnsupportedSignal;
         if (std.ascii.isDigit(value[0])) {
             for (value) |c| if (!std.ascii.isDigit(c)) return error.UnsupportedSignal;
@@ -557,4 +609,27 @@ test "terminal exec stages argv and preserves dimensions and stdin" {
     }
     for ([_][]const u8{ "I00000061", "T001f0000", "I001f006g", "T001f006", "X001f0061" }) |bad|
         try std.testing.expectError(error.BadServiceCommand, InlineExec.decode(bad));
+}
+
+test "stop signal precedence, Linux numbers and lifecycle wire frames" {
+    const t = std.testing;
+    var signal: Lifecycle.StoredSignal = .{};
+    try signal.set("", null);
+    try t.expectEqual(15, signal.number);
+    try signal.set("", "SIGQUIT");
+    try t.expectEqual(3, signal.number);
+    try signal.set("usr1", "SIGQUIT");
+    try t.expectEqual(10, signal.number);
+    try t.expectEqualStrings("usr1", signal.get());
+    try t.expectError(error.UnsupportedSignal, signal.set("0", "SIGQUIT"));
+    var buf: [32]u8 = undefined;
+    const command = Lifecycle.Command{ .code = 31, .sig = signal.number };
+    try t.expectEqualStrings("1 K 2 30:10\n", try Lifecycle.Command.frame(command.pack(), &buf, 'K', '2'));
+    const restart = Lifecycle.Command{ .code = Lifecycle.restart + 30, .sig = 12 };
+    const frame = try Lifecycle.Command.frame(restart.pack(), &buf, 'L', '2');
+    try t.expectEqualStrings("1 L 2 94:12\n", frame);
+    try t.expectEqual(restart, try Lifecycle.Command.parse(frame[6 .. frame.len - 1]));
+    try t.expectEqual(15, (try Lifecycle.Command.parse("10")).sig);
+    try t.expectError(error.BadServiceCommand, Lifecycle.Command.parse("10:2:3"));
+    try t.expectError(error.UnsupportedSignal, Lifecycle.Command.parse("10:0"));
 }

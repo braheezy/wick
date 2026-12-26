@@ -661,6 +661,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .service_pid = true,
         .host_pid = self.pool.?.records[0].host_pid,
         .image_users = true,
+        .stop_signals = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
         .shared_network = if (self.pool.?.bridge.shared()) self.pool.?.bridge.name() else null,

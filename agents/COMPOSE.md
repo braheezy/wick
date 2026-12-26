@@ -944,7 +944,7 @@ New connections to `api:8080` and `127.0.0.1:19080` rotate across healthy
 replicas. Without a health check, successful exec is the readiness signal
 and may precede the application listening. Pausing or losing health
 withdraws a backend from new connections. During stop, active connections
-get up to half the grace period, capped at five seconds, before SIGTERM.
+get up to half the grace period, capped at five seconds, before the configured stop signal.
 The original kill deadline still applies. Zero timeout skips draining.
 [Relay limits](NETWORK.md#service-vip) apply across both listeners.
 
@@ -976,6 +976,7 @@ services:
   api:
     image: alpine
     command: sleep 300
+    stop_signal: SIGINT
     stop_grace_period: 5s
     depends_on:
       migrate:
@@ -987,6 +988,15 @@ order and preserves containers. `wick compose start [SERVICE...]` starts
 existing stopped services in dependency order and skips running services.
 `wick compose restart [SERVICE...]` also restarts running services. Neither
 creates missing containers or applies configuration changes.
+
+`stop_signal` overrides the image's `StopSignal` for graceful stop and
+restart. The fallback is `SIGTERM`. Use standard Linux signal names with or
+without the `SIG` prefix or quoted numbers from 1 through 31. Changing the
+setting takes effect on recreation. A zero timeout skips straight to `SIGKILL`.
+
+`wick run` and `wick create` accept `--stop-signal`. Use `wick stop -s SIGINT`
+or `wick restart --signal SIGINT` with a container name for a one-time
+override. `wick kill --signal USR1` sends a signal without a grace period.
 
 Within one VM session, `up -d` reuses a stopped container's ID, writable
 root and logs when the image and configuration still match and the guest

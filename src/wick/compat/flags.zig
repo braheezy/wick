@@ -1055,7 +1055,7 @@ pub const tables = [_]Table{
             .{ .id = .runtime },
             .{ .id = .@"security-opt", .kind = .many },
             .{ .id = .@"shm-size" },
-            .{ .id = .@"stop-signal" },
+            .{ .id = .@"stop-signal", .handled = true },
             .{ .id = .@"stop-timeout", .kind = .signed },
             .{ .id = .@"storage-opt", .kind = .many },
             .{ .id = .sysctl, .kind = .many },
@@ -1128,7 +1128,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .signal, .short = 's' },
+            .{ .id = .signal, .handled = true, .short = 's' },
         },
     },
     .{
@@ -1208,7 +1208,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .signal, .short = 's' },
+            .{ .id = .signal, .handled = true, .short = 's' },
             .{ .id = .time, .kind = .signed, .handled = true },
             .{ .id = .timeout, .kind = .signed, .handled = true, .short = 't' },
         },
@@ -1323,7 +1323,7 @@ pub const tables = [_]Table{
             .{ .id = .@"security-opt", .kind = .many },
             .{ .id = .@"shm-size" },
             .{ .id = .@"sig-proxy", .kind = .boolean },
-            .{ .id = .@"stop-signal" },
+            .{ .id = .@"stop-signal", .handled = true },
             .{ .id = .@"stop-timeout", .kind = .signed },
             .{ .id = .@"storage-opt", .kind = .many },
             .{ .id = .sysctl, .kind = .many },
@@ -1375,7 +1375,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .signal, .short = 's' },
+            .{ .id = .signal, .handled = true, .short = 's' },
             .{ .id = .time, .kind = .signed, .handled = true },
             .{ .id = .timeout, .kind = .signed, .handled = true, .short = 't' },
         },
@@ -1649,7 +1649,7 @@ pub const tables = [_]Table{
             .{ .id = .runtime },
             .{ .id = .@"security-opt", .kind = .many },
             .{ .id = .@"shm-size" },
-            .{ .id = .@"stop-signal" },
+            .{ .id = .@"stop-signal", .handled = true },
             .{ .id = .@"stop-timeout", .kind = .signed },
             .{ .id = .@"storage-opt", .kind = .many },
             .{ .id = .sysctl, .kind = .many },
@@ -1987,7 +1987,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .signal, .short = 's' },
+            .{ .id = .signal, .handled = true, .short = 's' },
         },
     },
     .{
@@ -2528,7 +2528,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .signal, .short = 's' },
+            .{ .id = .signal, .handled = true, .short = 's' },
             .{ .id = .time, .kind = .signed, .handled = true },
             .{ .id = .timeout, .kind = .signed, .handled = true, .short = 't' },
         },
@@ -2656,7 +2656,7 @@ pub const tables = [_]Table{
             .{ .id = .@"security-opt", .kind = .many },
             .{ .id = .@"shm-size" },
             .{ .id = .@"sig-proxy", .kind = .boolean },
-            .{ .id = .@"stop-signal" },
+            .{ .id = .@"stop-signal", .handled = true },
             .{ .id = .@"stop-timeout", .kind = .signed },
             .{ .id = .@"storage-opt", .kind = .many },
             .{ .id = .sysctl, .kind = .many },
@@ -3184,7 +3184,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .signal, .short = 's' },
+            .{ .id = .signal, .handled = true, .short = 's' },
             .{ .id = .time, .kind = .signed, .handled = true },
             .{ .id = .timeout, .kind = .signed, .handled = true, .short = 't' },
         },

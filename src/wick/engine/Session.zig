@@ -1092,9 +1092,9 @@ const Commands = struct {
     upload: []const u8 = &.{},
     inline_exec: @import("../transport/protocol.zig").InlineExec = .{},
     refresh: std.atomic.Value(bool) = .init(false),
-    lifecycle: std.atomic.Value(u8) = .init(0),
+    lifecycle: std.atomic.Value(u16) = .init(0),
     stats: std.atomic.Value(u8) = .init(0),
-    stop: std.atomic.Value(u8) = .init(0),
+    stop: std.atomic.Value(u16) = .init(0),
 
     fn publish(self: *Commands, record: *Server, stopping: bool, io: std.Io) !bool {
         if (record.drop_root) {
@@ -1135,7 +1135,11 @@ const Commands = struct {
         }
         if (record.detached.pending_control) {
             record.detached.pending_control = false;
-            self.lifecycle.store(record.detached.control, .release);
+            const lifecycle = @import("../transport/protocol.zig").Lifecycle;
+            const code = record.detached.control;
+            const sig = if (code >= lifecycle.restart) record.detached.restart_override orelse record.detached.stop_signal.number else 15;
+            record.detached.restart_override = null;
+            self.lifecycle.store((lifecycle.Command{ .code = code, .sig = sig }).pack(), .release);
             pending = true;
         }
         if (record.detached.stats.pending != 0) {
@@ -1163,7 +1167,12 @@ const Commands = struct {
         if (stopping and record.detached.stop_fd < 0) record.detached.grace = 1;
         if (record.detached.grace) |seconds| {
             record.detached.grace = null;
-            self.stop.store(seconds + 1, .release);
+            const command = @import("../transport/protocol.zig").Lifecycle.Command{
+                .code = seconds + 1,
+                .sig = record.detached.stop_override orelse record.detached.stop_signal.number,
+            };
+            record.detached.stop_override = null;
+            self.stop.store(command.pack(), .release);
             pending = true;
         }
         return pending;
@@ -1246,7 +1255,7 @@ const Commands = struct {
         }
         if (controlling) {
             const code = self.lifecycle.swap(0, .acquire);
-            if (code != 0) return try std.fmt.bufPrint(output, "1 L {c} {d}\n", .{ id, code });
+            if (code != 0) return try @import("../transport/protocol.zig").Lifecycle.Command.frame(code, output, 'L', id);
         }
         if (sampling) {
             const n = self.stats.swap(0, .acquire);
@@ -1256,7 +1265,7 @@ const Commands = struct {
             return try std.fmt.bufPrint(output, "1 R {c}\n", .{id});
         if (stopping) {
             const seconds = self.stop.swap(0, .acquire);
-            if (seconds != 0) return try std.fmt.bufPrint(output, "1 K {c} {d}\n", .{ id, seconds - 1 });
+            if (seconds != 0) return try @import("../transport/protocol.zig").Lifecycle.Command.frame(seconds, output, 'K', id);
         }
         return null;
     }

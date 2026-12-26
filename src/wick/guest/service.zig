@@ -38,6 +38,8 @@ stop_at: std.Io.Timestamp = .zero,
 killed: bool = false,
 draining: bool = false,
 action: u8 = 0,
+restart_signal: u8 = 15,
+stop_signal: linux.SIG = .TERM,
 freezing: ?std.Io.Timestamp = null,
 frozen: bool = false,
 restart_fd: i32 = -1,
@@ -621,12 +623,12 @@ fn timeout(self: *Service) !i32 {
     const remaining = self.grace_ms - self.stop_at.durationTo(now()).toMilliseconds();
     if (self.draining) {
         // Spend at most half the grace period (capped at five seconds)
-        // draining, leaving the application time to handle SIGTERM.
+        // draining, leaving the application time to handle the configured signal.
         const budget = @min(@divTrunc(self.grace_ms, 2), 5000);
         const left = remaining - (self.grace_ms - budget);
         if (left > 0 and self.hasFlows()) return @intCast(left);
         self.draining = false;
-        if (remaining > 0) try self.signal(.TERM);
+        if (remaining > 0) try self.signal(self.stop_signal);
     }
     if (remaining > 0) return @intCast(remaining);
     try self.signal(.KILL);
@@ -668,8 +670,11 @@ fn resize(self: *Service, buf: []const u8) !void {
 
 fn command(self: *Service, buf: []const u8) !void {
     const n = buf.len;
-    if ((n == 8 or n == 9) and std.mem.eql(u8, buf[0..4], "1 L ") and buf[5] == ' ') {
-        const code = try std.fmt.parseInt(u8, buf[6 .. n - 1], 10);
+    if (n >= 8 and n <= 12 and std.mem.eql(u8, buf[0..4], "1 L ") and buf[5] == ' ') {
+        const lifecycle_request = try Lifecycle.Command.parse(buf[6 .. n - 1]);
+        const code = lifecycle_request.code;
+        if (code < Lifecycle.restart and lifecycle_request.sig != 15) return error.BadServiceCommand;
+        self.restart_signal = lifecycle_request.sig;
         if (!Lifecycle.valid(code) or self.action != 0 or self.relaunch) return error.BadServiceCommand;
         self.action = code;
         return;
@@ -693,7 +698,8 @@ fn command(self: *Service, buf: []const u8) !void {
     }
     if (n < 8 or !std.mem.eql(u8, buf[0..4], "1 K ") or buf[5] != ' ')
         return error.BadServiceCommand;
-    const seconds = try std.fmt.parseInt(u8, buf[6 .. n - 1], 10);
+    const request = try Lifecycle.Command.parse(buf[6 .. n - 1]);
+    const seconds = request.code;
     if (seconds > protocol.grace_max_s) return error.BadServiceCommand;
     if (self.waiting != null) {
         if (self.restart_fd >= 0) {
@@ -711,7 +717,7 @@ fn command(self: *Service, buf: []const u8) !void {
         self.freezing = null;
         self.frozen = false;
     }
-    try self.stop(seconds);
+    try self.stop(seconds, request.sig);
 }
 
 fn queueExec(self: *Service, buf: []const u8, upload: bool) !void {
@@ -733,11 +739,12 @@ fn hasFlows(self: *const Service) bool {
     return relay.members.isSet(self.slot_index) and relay.busy(self.slot_index);
 }
 
-fn stop(self: *Service, seconds: u8) !void {
+fn stop(self: *Service, seconds: u8, sig: u8) !void {
+    self.stop_signal = @fromBackingInt(@intCast(sig));
     self.stop_at = now();
     self.grace_ms = @as(i64, seconds) * 1000;
     self.draining = seconds != 0 and self.hasFlows();
-    if (seconds != 0 and !self.draining) try self.signal(.TERM);
+    if (seconds != 0 and !self.draining) try self.signal(self.stop_signal);
     _ = try self.timeout();
 }
 
@@ -758,7 +765,7 @@ fn applyControl(self: *Service) !void {
             return self.ackControl(false);
         };
         self.action = 0;
-        return self.stop(code - Lifecycle.restart);
+        return self.stop(code - Lifecycle.restart, self.restart_signal);
     }
     if (code == Lifecycle.pause or code == Lifecycle.unpause) {
         const pause = code == Lifecycle.pause;

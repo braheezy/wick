@@ -93,6 +93,7 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
 
 fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     var query: Str = "";
+    var signal: ?Str = null;
     var names: std.ArrayList(Str) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -100,6 +101,13 @@ fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
         if (eq(u8, arg, "-f") or eq(u8, arg, "--force")) {
             if (!eq(u8, args[0], "rm")) return error.InvalidOption;
             query = "?force=1";
+            continue;
+        }
+        if (eq(u8, arg, "-s") or eq(u8, arg, "--signal")) {
+            i += 1;
+            if (i == args.len) return error.MissingValue;
+            _ = try @import("../transport/protocol.zig").Lifecycle.parseSignal(args[i]);
+            signal = args[i];
             continue;
         }
         if (eq(u8, arg, "-t") or eq(u8, arg, "--time") or eq(u8, arg, "--timeout")) {
@@ -112,6 +120,7 @@ fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
         try names.append(a, arg);
     }
     if (names.items.len == 0) return error.MissingTarget;
+    if (signal) |value| query = try fmt(a, "{s}{c}signal={s}", .{ query, @as(u8, if (query.len == 0) '?' else '&'), value });
     const rm = eq(u8, args[0], "rm");
     for (names.items) |name| {
         const route = try fmt(a, "/containers/{s}{s}{s}{s}", .{ name, if (rm) "" else "/", if (rm) "" else args[0], query });

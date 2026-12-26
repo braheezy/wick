@@ -141,7 +141,7 @@ pub fn serve(fd: i32, cache: bool, network: bool, balloon: bool, volumes: bool) 
         // One exec, lifecycle request and stop can cross a natural exit.
         if (previous_service) |id| {
             for (0..3) |_| {
-                if (size < 8 or size > frame.len or (size > 9 and frame[2] != 'J') or frame[4] != id or frame[5] != ' ' or
+                if (size < 8 or size > frame.len or (size > 12 and frame[2] != 'J') or frame[4] != id or frame[5] != ' ' or
                     frame[size - 1] != '\n') break;
                 if (!std.mem.startsWith(u8, &frame, "1 K ") and
                     !std.mem.startsWith(u8, &frame, "1 L ") and

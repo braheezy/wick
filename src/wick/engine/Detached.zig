@@ -40,6 +40,9 @@ paused: bool = false,
 control_fd: i32 = -1,
 control: u8 = 0,
 pending_control: bool = false,
+stop_signal: Lifecycle.StoredSignal = .{},
+stop_override: ?u8 = null,
+restart_override: ?u8 = null,
 enabled: bool = false,
 attach: @import("Attach.zig") = .{},
 tty: bool = false,
@@ -442,6 +445,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .Labels = self.labels.view(self.identity),
             .Image = self.image[0..self.image_len],
             .User = self.user.get(),
+            .StopSignal = self.stop_signal.get(),
         },
         .RestartCount = self.restart_count,
         .HostConfig = .{
@@ -523,14 +527,42 @@ pub fn completeControl(self: *Detached, success: bool) void {
     self.pending_control = false;
 }
 
+// Engine API v1.52 ContainerStop and ContainerRestart query parameters.
+const StopOptions = struct {
+    seconds: u8 = 10,
+    signal: ?u8 = null,
+
+    fn parse(path: []const u8) !StopOptions {
+        var result = StopOptions{};
+        const at = std.mem.findScalar(u8, path, '?') orelse return result;
+        var parts = std.mem.splitScalar(u8, path[at + 1 ..], '&');
+        var timeout = false;
+        while (parts.next()) |part| {
+            if (std.mem.cutPrefix(u8, part, "signal=")) |value| {
+                if (result.signal != null) return error.UnsupportedSignal;
+                result.signal = try Lifecycle.parseSignal(value);
+                continue;
+            }
+            const raw = std.mem.cutPrefix(u8, part, "t=") orelse return error.UnsupportedTimeout;
+            if (timeout) return error.UnsupportedTimeout;
+            timeout = true;
+            for (raw) |byte| if (!std.ascii.isDigit(byte)) return error.UnsupportedTimeout;
+            result.seconds = std.fmt.parseInt(u8, raw, 10) catch return error.UnsupportedTimeout;
+            if (result.seconds > protocol.grace_max_s) return error.UnsupportedTimeout;
+        }
+        return result;
+    }
+};
+
 pub fn graceSeconds(path: []const u8) !u8 {
-    const at = std.mem.indexOfScalar(u8, path, '?') orelse return 10;
-    const query = path[at + 1 ..];
-    if (!std.mem.startsWith(u8, query, "t=")) return error.UnsupportedTimeout;
-    for (query[2..]) |byte| if (!std.ascii.isDigit(byte)) return error.UnsupportedTimeout;
-    const seconds = std.fmt.parseInt(u8, query[2..], 10) catch return error.UnsupportedTimeout;
-    if (seconds > protocol.grace_max_s) return error.UnsupportedTimeout;
-    return seconds;
+    return (try StopOptions.parse(path)).seconds;
+}
+
+fn queueStop(self: *Detached, fd: i32, path: []const u8, kill: bool) !void {
+    const options = if (kill) StopOptions{ .seconds = 0 } else try StopOptions.parse(path);
+    self.stop_override = options.signal;
+    self.grace = options.seconds;
+    self.stop_fd = fd;
 }
 
 pub fn handle(
@@ -574,8 +606,7 @@ pub fn handle(
         const query = request.path[std.mem.indexOfScalar(u8, request.path, '?') orelse request.path.len ..];
         const sig = if (kill) try Lifecycle.signal(query) else 0;
         if (sig == 9 or std.mem.eql(u8, action, "/stop")) {
-            self.grace = if (kill) 0 else try graceSeconds(request.path);
-            self.stop_fd = fd;
+            try self.queueStop(fd, request.path, kill);
             return true;
         }
         const restart = std.mem.eql(u8, action, "/restart");
@@ -592,7 +623,9 @@ pub fn handle(
             return true;
         }
         if (!kill and !restart and query.len != 0) return error.UnsupportedQuery;
-        self.control = if (kill) sig else if (restart) Lifecycle.restart + try graceSeconds(request.path) else if (thaw) Lifecycle.unpause else Lifecycle.pause;
+        const options = if (restart) try StopOptions.parse(request.path) else StopOptions{};
+        self.restart_override = options.signal;
+        self.control = if (kill) sig else if (restart) Lifecycle.restart + options.seconds else if (thaw) Lifecycle.unpause else Lifecycle.pause;
         self.pending_control = true;
         self.control_fd = fd;
     } else if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
@@ -867,4 +900,13 @@ test "restart notifications require ordered transitions and an enabled policy" {
     try t.expect(!d.blocksExec());
     try t.expectEqual(0, server.exit_code);
     try t.expectError(error.BadGuestFrame, d.policyFrame(&server, "+"));
+}
+
+test "stop and restart accept signal and timeout in either order" {
+    const t = std.testing;
+    const expected = StopOptions{ .seconds = 2, .signal = 10 };
+    try t.expectEqual(expected, try StopOptions.parse("/stop?signal=SIGUSR1&t=2"));
+    try t.expectEqual(expected, try StopOptions.parse("/restart?t=2&signal=10"));
+    try t.expectError(error.UnsupportedSignal, StopOptions.parse("/stop?signal=bad"));
+    try t.expectError(error.UnsupportedSignal, StopOptions.parse("/stop?signal=2&signal=3"));
 }

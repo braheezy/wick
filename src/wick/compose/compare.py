@@ -273,6 +273,7 @@ services:
   app:
     image: alpine
     stop_grace_period: 10s
+    stop_signal: SIGINT
     depends_on: {job: {condition: service_completed_successfully}}
 """,
     "variables": r"""name: demo

@@ -1,13 +1,15 @@
 # Wick
 
-Wick is a Docker-compatible client for MacOS. It is built on top of Wisp, a highly opinionatated and optimized virtual machine manager for running container workloads.
-
-The priority, in order, is correctness, speed, and compatiblity.
+Wick is a tool that runs containers for MacOS. It is built on top of a custom virtual machine manager, Wisp. The goal is _wickedly_ fast execution.
 
 <benchmark speed table>
 
 ## Install
 
 ## Architecture
+
+I wanted to explore a very fast, yet correct, container runtime on Mac
+
+### Comparison
 
 ## Development

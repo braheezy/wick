@@ -83,6 +83,7 @@ pub const Settings = struct {
     mounts: []const @import("mount.zig").Named = &.{},
 };
 pub const Defaults = struct {
+    StopSignal: ?Str = null,
     Healthcheck: ?health.Config = null,
     Entrypoint: ?[]const Str = null,
     Cmd: ?[]const Str = null,
@@ -104,6 +105,8 @@ pub const Overrides = struct {
     probe: ?health.Config = null,
     stored_command: ?*Str = null,
     shared_pid: bool = false,
+    stop_signal: Str = "",
+    stored_signal: ?*@import("../transport/protocol.zig").Lifecycle.StoredSignal = null,
     stored_user: ?*@import("identity.zig").Stored = null,
     resolved: ?*health.Stored = null,
     read_only_root: bool = false,
@@ -146,6 +149,7 @@ pub const Builder = struct {
         for (args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
         const user = if (override.user.len == 0) defaults.User else override.user;
         try @import("identity.zig").validateService(user, override.shared_pid);
+        if (override.stored_signal) |stored| try stored.set(override.stop_signal, defaults.StopSignal);
         if (override.stored_user) |stored| stored.save(user);
         var argv: [32]Str = undefined;
         const count = entry.len + args.len;
