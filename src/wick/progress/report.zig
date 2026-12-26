@@ -334,6 +334,13 @@ pub const BuildLogs = struct {
     }
 };
 
+const rendered_limit = 16384;
+
+fn highlight(buf: []u8, payload: Str, styled: bool) Str {
+    if (!styled or payload.len == 0) return payload;
+    return @import("highlight.zig").render(buf, payload);
+}
+
 const BuildLine = struct {
     step: ?u32 = null,
     pending: [8192]u8 = @splat(0),
@@ -353,8 +360,10 @@ const BuildLine = struct {
     }
 
     fn flush(self: *BuildLine, target: Str) !void {
-        var buf: [8192 + 256]u8 = undefined;
-        const line_bytes = try buildLine(&buf, target, self.step, self.pending[0..self.used], color);
+        var buf: [rendered_limit + 256]u8 = undefined;
+        var scratch: [rendered_limit]u8 = undefined;
+        const payload = highlight(&scratch, self.pending[0..self.used], color);
+        const line_bytes = try buildLine(&buf, target, self.step, payload, color);
         self.used = 0;
         try diagnostic(2, line_bytes);
     }
@@ -395,4 +404,22 @@ test "interleaved build steps keep partial lines separate" {
     }
     const row = try logs.lineFor("web", 4);
     try std.testing.expectEqualStrings("download", row.pending[0..row.used]);
+}
+
+test "build highlighting preserves opaque text and falls back on overflow" {
+    var buf: [256]u8 = undefined;
+    const sample = "Downloading wheel-1.2.3";
+    try std.testing.expectEqualStrings(
+        "\x1b[36mDownloading\x1b[0m \x1b[1mwheel\x1b[0m-\x1b[35m1.2.3\x1b[0m",
+        highlight(&buf, sample, true),
+    );
+    try std.testing.expectEqualStrings(
+        "\x1b[34mSetting up\x1b[0m \x1b[1mhello\x1b[0m\r",
+        highlight(&buf, "Setting up hello\r", true),
+    );
+    try std.testing.expectEqualStrings(sample, highlight(&buf, sample, false));
+    try std.testing.expectEqualStrings(sample, highlight(buf[0..4], sample, true));
+    for ([_]Str{ "\x1b[33mERROR\x1b[0m", "ERROR\xff", "ERROR\x00", "ERROR\rretry" }) |raw| {
+        try std.testing.expectEqualStrings(raw, highlight(&buf, raw, true));
+    }
 }
