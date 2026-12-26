@@ -24,6 +24,7 @@ labels: std.json.ObjectMap = .empty,
 pid: Str = "",
 privileged: bool = false,
 resources: @import("../container/mount.zig").HostConfig = .{ .NetworkMode = "default" },
+hostname: Str = "",
 stop_signal: Str = "",
 
 fn publish(o: *Options, a: A, value: Str) !void {
@@ -87,6 +88,9 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         o.resources.NanoCpus = @intCast(try Limits.cpus(value));
     } else if (eq(u8, key, "--pids-limit")) {
         o.resources.PidsLimit = try Limits.pidLimit(value);
+    } else if (eq(u8, key, "-h") or eq(u8, key, "--hostname")) {
+        try @import("../network/extra_hosts.zig").validateHostname(value);
+        o.hostname = value;
     } else if (eq(u8, key, "--stop-signal")) {
         _ = try @import("../transport/protocol.zig").Lifecycle.parseSignal(value);
         o.stop_signal = value;
@@ -156,6 +160,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .Image = target,
         .Cmd = o.opts.argv,
         .User = o.opts.user,
+        .Hostname = o.hostname,
         .StopSignal = o.stop_signal,
         .WorkingDir = o.opts.directory,
         .Env = o.opts.env.items,

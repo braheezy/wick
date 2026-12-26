@@ -1006,6 +1006,12 @@ existing stopped services in dependency order and skips running services.
 `wick compose restart [SERVICE...]` also restarts running services. Neither
 creates missing containers or applies configuration changes.
 
+`hostname` sets the container's Linux hostname independently of its service
+name and `container_name`. Wick accepts dot-separated hostname labels up to
+63 bytes each and 64 bytes total. Omitting it uses the short container ID.
+The same setting is available through `wick run` and `wick create` with
+`--hostname` or `-h`.
+
 `stop_signal` overrides the image's `StopSignal` for graceful stop and
 restart. The fallback is `SIGTERM`. Use standard Linux signal names with or
 without the `SIG` prefix or quoted numbers from 1 through 31. Changing the

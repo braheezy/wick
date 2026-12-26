@@ -467,6 +467,20 @@ const Config = struct {
     WorkingDir: Str,
     HostConfig: HostConfig,
     WickCompose: ?wire.Owner = null,
+    Hostname: Str,
+
+    // Preserve existing hashes when the engine chooses the hostname.
+    pub fn jsonStringify(self: @This(), writer: *std.json.Stringify) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!eq(u8, field, "Hostname") or self.Hostname.len != 0) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
     // Preserve the original create bytes and hashes for projects
     // without explicit checks. Health settings participate in both.
     fn encode(self: @This(), allocator: Allocator, probe: ?Str, vip: u16, labels: ?Str, user: Str, stop_signal: Str) !Str {
@@ -624,6 +638,11 @@ fn processOption(service: Map, key: Str, available: bool, failure: anyerror) !St
     return value.string;
 }
 
+fn hostname(service: Map) Str {
+    const value = service.get("hostname") orelse return "";
+    return value.string;
+}
+
 fn workingDirectory(service: Map) !Str {
     const value = service.get("working_dir") orelse return "";
     if (value.string.len > 256) return error.InvalidWorkingDirectory;
@@ -673,6 +692,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Entrypoint = entry,
         .Env = env,
         .WorkingDir = cwd,
+        .Hostname = hostname(service),
         .HostConfig = .{
             .limits = try @import("limits.zig").resolve(service),
             .pid_mode = pid_mode,

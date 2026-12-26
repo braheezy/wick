@@ -232,6 +232,7 @@ services:
   api:
     image: busybox
     container_name: custom-api
+    hostname: api.example
     ports: ["18003:8080", "18003:8080/udp"]
 """,
     "vip": """name: demo

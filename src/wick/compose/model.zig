@@ -179,6 +179,7 @@ fn validateProcessField(field: fields.Service, value: Value) !void {
         .user => if (raw.len != 0) {
             _ = try @import("../container/identity.zig").Spec.parse(raw);
         },
+        .hostname => try @import("../network/extra_hosts.zig").validateHostname(raw),
         .working_dir => if (!std.fs.path.isAbsolute(raw)) return error.InvalidWorkingDirectory,
         .stop_signal => _ = try @import("../transport/protocol.zig").Lifecycle.parseSignal(raw),
         else => unreachable,
@@ -234,7 +235,7 @@ fn normalizeService(
             },
             .pid => _ = try string(v.*),
             .restart => _ = try @import("../container/restart.zig").parse(try string(v.*)),
-            .user, .working_dir, .stop_signal => try validateProcessField(field, v.*),
+            .hostname, .user, .working_dir, .stop_signal => try validateProcessField(field, v.*),
             .expose => try @import("resources.zig").expose(arena, v),
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes => {},
