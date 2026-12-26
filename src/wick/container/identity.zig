@@ -1,5 +1,5 @@
 // Docker Engine API v1.52 Config.User and OCI image-spec v1.1.0
-// config.md User. Service launch requires nonzero IDs and clears supplementary groups.
+// config.md User. Service launch requires a nonzero UID and clears supplementary groups.
 const std = @import("std");
 const Str = []const u8;
 const Io = std.Io;
@@ -56,7 +56,7 @@ pub const Spec = struct {
         if (text.len > max) return error.InvalidUser;
         var parts = std.mem.splitScalar(u8, text, ':');
         const user = try Key.parse(parts.next().?);
-        const group = if (parts.next()) |part| try Key.parse(part) else null;
+        const group = if (parts.next()) |part| try explicitKey(part) else null;
         if (parts.next() != null) return error.InvalidUser;
         return .{ .user = user, .group = group };
     }
@@ -121,16 +121,22 @@ fn lookup(data: Str, key: Key, primary: bool) !?Record {
 pub fn execSpec(text: Str) !Spec {
     if (text.len > max) return error.InvalidUser;
     var parts = std.mem.splitScalar(u8, text, ':');
-    const user = try execKey(parts.first());
-    const group = if (parts.next()) |part| try execKey(part) else null;
+    const user = try explicitKey(parts.first());
+    const group = if (parts.next()) |part| try explicitKey(part) else null;
     if (parts.next() != null) return error.InvalidUser;
     return .{ .user = user, .group = group };
 }
 
-fn execKey(text: Str) !Key {
+fn explicitKey(text: Str) !Key {
     if (std.mem.eql(u8, text, "root") or std.mem.eql(u8, text, "0"))
         return .{ .text = text, .id = 0 };
     return Key.parse(text);
+}
+
+pub fn validateService(text: Str, shared_pid: bool) !void {
+    if (text.len == 0) return;
+    const spec = try Spec.parse(text);
+    if (shared_pid and requiresPrivatePid(spec)) return error.SharedPidIdentity;
 }
 
 pub fn requiresPrivatePid(spec: Spec) bool {
@@ -213,13 +219,25 @@ test "image users resolve nonzero credentials with optional group override" {
     try t.expectEqual(Ids{ .uid = 999, .gid = 999 }, try resolve(t.io, tmp.dir, "999"));
     try t.expectError(error.UnknownImageUser, resolve(t.io, tmp.dir, "missing"));
     try t.expectError(error.UnknownImageGroup, resolve(t.io, tmp.dir, "123:missing"));
-    for ([_]Str{ "0", "root", "00:1", "1:0", "alias", "123:admin" }) |bad|
+    for ([_]Str{ "0", "root", "00:1", "alias", "123:admin" }) |bad|
         try t.expectError(error.RootIdentity, resolve(t.io, tmp.dir, bad));
     for ([_]Str{ "-1", "4294967295", ":", "1:", "1:2:3", "a/b", "a\x00b" }) |bad|
         try t.expectError(error.InvalidUser, Spec.parse(bad));
 }
 
-test "only explicit private exec requests may select zero identities" {
+test "private services can explicitly select group zero while keeping a nonzero uid" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_]Str{ "1000:0", "1000:root" }) |text| {
+        try validateService(text, false);
+        try t.expectEqual(Ids{ .uid = 1000, .gid = 0 }, try resolve(t.io, tmp.dir, text));
+        try t.expectError(error.SharedPidIdentity, validateService(text, true));
+    }
+    try t.expectError(error.RootIdentity, validateService("0:1000", false));
+}
+
+test "only explicit private exec requests may select uid zero" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();

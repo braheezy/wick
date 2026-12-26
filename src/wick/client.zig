@@ -315,6 +315,22 @@ test "interim extraction messages preserve a coalesced final status and reject e
     }
 }
 
+// Only print bounded Wick error identifiers. Arbitrary daemon responses may
+// contain secrets or terminal control sequences.
+fn rejectionReason(body: Str) ?Str {
+    const message = std.mem.cutPrefix(u8, body, "{\"message\":\"request rejected: ") orelse return null;
+    const code = std.mem.cutSuffix(u8, message, "\"}") orelse return null;
+    if (code.len == 0 or code.len > 128) return null;
+    for (code) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') return null;
+    return code;
+}
+
+test "create rejection only exposes the engine error identifier" {
+    try std.testing.expectEqualStrings("RootIdentity", rejectionReason("{\"message\":\"request rejected: RootIdentity\"}").?);
+    try std.testing.expect(rejectionReason("{\"message\":\"request rejected: bad\x1b[2J\"}") == null);
+    try std.testing.expect(rejectionReason("{\"message\":\"sensitive value\"}") == null);
+}
+
 pub const Response = struct {
     extraction: ?report.Event = null,
     health: ?report.Event = null,
@@ -380,6 +396,12 @@ pub const Response = struct {
             if (!try self.read(fd)) break;
         }
         try decoder.finish();
+    }
+
+    fn createRejection(self: *Response, fd: i32, offset: usize) void {
+        self.finish(fd) catch return;
+        const reason = rejectionReason(self.data[offset..self.len]) orelse return;
+        std.log.err("container create rejected by engine: {s}", .{reason});
     }
 
     pub fn finish(self: *Response, fd: i32) !void {
@@ -455,6 +477,8 @@ pub const Response = struct {
         const status = try parseStatus(self.data[0..end]);
         self.status = status;
         self.raw = std.mem.indexOf(u8, self.data[0..end], "application/vnd.docker.raw-stream") != null;
+        if (status == 400 and expected == 201 and std.mem.startsWith(u8, route, "/containers/create"))
+            self.createRejection(fd, end + 4);
         if (status == 404 and expected == 201) return error.MissingImage;
         if (status == 401 and std.mem.startsWith(u8, route, "/images/create?")) return error.RegistryLoginRequired;
         if (status == 409 and std.mem.startsWith(u8, route, "/images/create?")) {

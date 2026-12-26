@@ -434,6 +434,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .hostname = detached.hostname[0..detached.hostname_len],
             .container_alias = if (value.WickCompose) |owner| owner.container_name orelse "" else "",
             .stored_user = &detached.user,
+            .shared_pid = detached.host_pid or detached.pid_peer != null,
             .stored_command = &detached.command,
             .extra_hosts = host.ExtraHosts orelse &.{},
             .vip_port = value.WickVIP,

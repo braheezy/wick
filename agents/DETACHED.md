@@ -64,8 +64,9 @@ Registry pulls stream up to 32 layers independently. Feed zlib at most
 wraps modulo 2^32 (RFC 1952 §2.3.1). Check stream termination, trailer
 and diff ID before publishing the archive.
 The guest accepts ordinary zero-size USTAR hard links to existing regular
-files. Both paths must remain inside the extraction root. Reject symlink
-targets, traversal, forward links and extended hard-link headers.
+files, including a single PAX `linkpath` override up to 1024 bytes. Both paths
+must remain inside the extraction root. Reject symlink targets, traversal,
+forward links and other extended hard-link headers.
 
 ## Image base lifetime
 

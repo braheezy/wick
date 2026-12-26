@@ -1291,7 +1291,9 @@ pub fn dispatch(self: *Server, fd: i32, request: Request) !void {
     self.handle(fd, request) catch |failure| {
         if (failure == error.ClientDisconnected and !self.replay) return;
         std.log.warn("request rejected: {s}", .{@errorName(failure)});
-        respond(fd, "400 Bad Request", "{\"message\":\"invalid request\"}") catch |err| {
+        var buffer: [256]u8 = undefined;
+        const body = std.fmt.bufPrint(&buffer, "{{\"message\":\"request rejected: {s}\"}}", .{@errorName(failure)}) catch "{\"message\":\"invalid request\"}";
+        respond(fd, "400 Bad Request", body) catch |err| {
             if (self.replay) return err;
         };
     };

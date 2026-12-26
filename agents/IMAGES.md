@@ -303,7 +303,7 @@ preserves the original manifest when a single indexed manifest agrees
 with every verified descriptor. Plain Docker save input gets a local OCI
 manifest. Config IDs survive a round trip. Wick save exports one tag and
 can change manifest digests and annotations. Layer filesystem semantics
-are checked at launch. Guest hard links require short regular-file targets
+are checked at launch. Guest hard links require regular-file targets
 already present under the root, with no symlink traversal.
 
 Next compare cold and cached rebuilds with equivalent builders. Keep

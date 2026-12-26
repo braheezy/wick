@@ -108,9 +108,9 @@ comptime {
 }
 
 pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool) !void {
-    // Only explicit exec overrides can select zero. The capability bounding
+    // Only explicit exec overrides can select UID zero. The capability bounding
     // set and no-new-privileges restrictions also apply to UID zero.
-    if (!exec_override and (ids.uid == 0 or ids.gid == 0)) return error.RootIdentity;
+    if (!exec_override and ids.uid == 0) return error.RootIdentity;
     // Linux 6.12.121 fs/file.c sysctl_nr_open defaults to 1 << 20.
     // Set the workload limits before dropping CAP_SYS_RESOURCE. This
     // changes neither the supervisor's poll budget nor the macOS limits.

@@ -83,7 +83,7 @@ pub fn prepare(io: Io, root: Io.Dir, cwd: []const u8, ids: Ids, image_workdir: b
         while (walker.stack.items.len != 0) walker.leave(io);
         walker.deinit();
     }
-    // Same entry and path bounds as the layer extractor.
+    // Bound the optional workdir adoption walk separately from extraction.
     for (0..32 * 16384) |_| {
         const entry = try walker.next(io) orelse return;
         if (entry.kind != .directory) continue;

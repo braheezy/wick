@@ -71,11 +71,12 @@ fn remove(io: Io, root: Io.Dir, path: Str) !void {
 
 // POSIX.1-2017 pax, ustar header typeflag 1. Zig 0.17 tar.Iterator
 // checks the checksum and size before reporting TarUnsupportedHeader.
-// Accept only a bare, zero-length link. Never ignore a PAX/GNU override.
+// Accept only zero-length links with a validated target.
 fn hardLink(
     io: Io,
     root: Io.Dir,
     header: *const [512]u8,
+    extended_target: ?Str,
     whiteouts: bool,
 ) !void {
     if (header[156] != '1' or header[345] != 0) return error.TarUnsupportedHeader;
@@ -83,7 +84,7 @@ fn hardLink(
         if (c != 0 and c != '0' and c != ' ') return error.BadLink;
     }
     const path = linkPath(header[0..100]);
-    const target = linkPath(header[157..257]);
+    const target = extended_target orelse linkPath(header[157..257]);
     try safe(path);
     try safe(target);
     const name = std.fs.path.basename(path);
@@ -175,20 +176,50 @@ const Layer = struct {
     }
 };
 
+// POSIX.1-2017 pax extended header records. Iterator.next validates the
+// headers but discards PAX attributes on unsupported hard links. Recover
+// only a single linkpath record, rejecting stacked or ambiguous overrides.
+fn paxTarget(prefix: Str) !Str {
+    if (prefix.len < 1024 or prefix[156] != 'x') return error.TarUnsupportedHeader;
+    const field = std.mem.trim(u8, prefix[124..136], " \x00");
+    const size = std.fmt.parseInt(usize, field, 8) catch return error.BadLink;
+    if (size == 0 or size > prefix.len - 512 or std.mem.alignForward(usize, size, 512) != prefix.len - 512)
+        return error.BadLink;
+    const attribute = prefix[512..][0..size];
+    const split = std.mem.findScalar(u8, attribute, ' ') orelse return error.BadLink;
+    const length = std.fmt.parseInt(usize, attribute[0..split], 10) catch return error.BadLink;
+    if (length != size or attribute[size - 1] != '\n') return error.BadLink;
+    const value = std.mem.cutPrefix(u8, attribute[split + 1 .. size - 1], "linkpath=") orelse return error.BadLink;
+    if (value.len > 1024 or std.mem.indexOfAny(u8, value, "\x00\n") != null) return error.BadLink;
+    return std.mem.cutPrefix(u8, value, "./") orelse value;
+}
+
+fn applyLink(layer: *Layer, root: Io.Dir, header: *const [512]u8, span: u64, whiteouts: bool) !void {
+    if (span == 512) return hardLink(layer.io, root, header, null, whiteouts);
+    var buffer: [2048]u8 = undefined;
+    if (span < 512 or span > buffer.len + 512 or header[156] != '1') return error.TarUnsupportedHeader;
+    const prefix = buffer[0..@intCast(span - 512)];
+    const end = layer.offset - layer.reader.bufferedLen();
+    if (try layer.file.readPositionalAll(layer.io, prefix, end - span) != prefix.len) return error.ShortRecord;
+    try hardLink(layer.io, root, header, try paxTarget(prefix), whiteouts);
+}
+
 fn apply(io: Io, root: Io.Dir, layer: *Layer, whiteouts: bool) !void {
     var cached: Parent = .{};
     defer cached.close(io);
     var name_buf: [1024]u8 = undefined;
     var link_buf: [1024]u8 = undefined;
     var it = std.tar.Iterator.init(&layer.reader, .{ .file_name_buffer = &name_buf, .link_name_buffer = &link_buf });
-    for (0..16384) |_| {
+    // Every entry consumes at least a 512-byte header. Allow one final EOF read.
+    for (0..layer.remaining() / 512 + 1) |_| {
         const skipped = it.unread_file_bytes +| it.padding;
         const before = layer.remaining();
         const item = (it.next() catch |err| {
             if (err != error.TarUnsupportedHeader) return err;
-            if (before - layer.remaining() != skipped +| 512) return err;
+            const consumed = before - layer.remaining();
+            if (consumed < skipped) return err;
             cached.close(io);
-            try hardLink(io, root, &it.header_buffer, whiteouts);
+            try applyLink(layer, root, &it.header_buffer, consumed - skipped, whiteouts);
             continue;
         }) orelse return;
         var path = std.mem.trimEnd(u8, item.name, "/");
@@ -1030,21 +1061,21 @@ test "hard links require an existing regular file within the extraction root" {
     header[156] = '1';
     @memcpy(header[0..5], "alias");
     @memcpy(header[157..161], "file");
-    try hardLink(t.io, dir, &header, true);
+    try hardLink(t.io, dir, &header, null, true);
     try t.expectError(error.FileNotFound, dir.statFile(t.io, "alias", .{}));
-    try hardLink(t.io, dir, &header, false);
+    try hardLink(t.io, dir, &header, null, false);
     const src = try dir.statFile(t.io, "file", .{});
     const dst = try dir.statFile(t.io, "alias", .{});
     try t.expectEqual(src.inode, dst.inode);
     @memcpy(header[157..161], "link");
-    try t.expectError(error.BadLink, hardLink(t.io, dir, &header, false));
+    try t.expectError(error.BadLink, hardLink(t.io, dir, &header, null, false));
     @memcpy(header[157..161], "../x");
-    try t.expectError(error.BadPath, hardLink(t.io, dir, &header, false));
+    try t.expectError(error.BadPath, hardLink(t.io, dir, &header, null, false));
     @memcpy(header[157..161], "file");
     header[124] = '1';
-    try t.expectError(error.BadLink, hardLink(t.io, dir, &header, false));
+    try t.expectError(error.BadLink, hardLink(t.io, dir, &header, null, false));
     header[156] = '3';
-    try t.expectError(error.TarUnsupportedHeader, hardLink(t.io, dir, &header, false));
+    try t.expectError(error.TarUnsupportedHeader, hardLink(t.io, dir, &header, null, false));
 }
 
 test "sibling walks drop the cached parent before replacing an ancestor" {
@@ -1153,4 +1184,19 @@ test "guest validates v2 record sizes before advancing the cursor" {
     try file.writePositionalAll(t.io, &@as([8]u8, @splat(255)), offset);
     try t.expectError(error.InvalidLength, recordSize(t.io, file, &offset, std.math.maxInt(usize)));
     try t.expectEqual(8, offset);
+}
+
+test "PAX hard links use the complete target and reject ambiguous records" {
+    const t = std.testing;
+    var prefix: [1024]u8 = @splat(0);
+    prefix[156] = 'x';
+    @memcpy(prefix[124..127], "163");
+    const target: [101]u8 = @splat('a');
+    @memcpy(prefix[512..][0..115], "115 linkpath=" ++ target ++ "\n");
+    try t.expectEqualStrings(&target, try paxTarget(&prefix));
+    prefix[513] = '0';
+    try t.expectError(error.BadLink, paxTarget(&prefix));
+    prefix[513] = '1';
+    prefix[540] = '\n';
+    try t.expectError(error.BadLink, paxTarget(&prefix));
 }

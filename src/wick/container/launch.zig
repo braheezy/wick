@@ -103,6 +103,7 @@ pub const Overrides = struct {
     vip_port: u16 = 0,
     probe: ?health.Config = null,
     stored_command: ?*Str = null,
+    shared_pid: bool = false,
     stored_user: ?*@import("identity.zig").Stored = null,
     resolved: ?*health.Stored = null,
     read_only_root: bool = false,
@@ -144,7 +145,7 @@ pub const Builder = struct {
         for (entry) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
         for (args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
         const user = if (override.user.len == 0) defaults.User else override.user;
-        if (user.len != 0) _ = try @import("identity.zig").Spec.parse(user);
+        try @import("identity.zig").validateService(user, override.shared_pid);
         if (override.stored_user) |stored| stored.save(user);
         var argv: [32]Str = undefined;
         const count = entry.len + args.len;
