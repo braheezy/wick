@@ -474,7 +474,7 @@ fn commit(ctx: *Create, next: u8) !void {
     const fd = ctx.fd;
     const value = ctx.value;
     const detached = &ctx.detached;
-    const pending = self.primary().volume_store.mountAll(fd, ctx.selected.slice()) catch |err| {
+    const pending = self.primary().volume_store.mountProject(fd, ctx.selected.slice(), value.WickCompose != null) catch |err| {
         self.clearStage();
         return err;
     };

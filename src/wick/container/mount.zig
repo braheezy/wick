@@ -163,6 +163,11 @@ test "cache requires explicit authorization, the named volume and a read-only so
 // Linux 6.12 include/uapi/linux/limits.h NAME_MAX. Each local
 // volume is a single directory component on the guest ext4 disk.
 pub const name_max = 255;
+pub fn anonymousName(name: []const u8) bool {
+    if (name.len != 24 or !std.mem.startsWith(u8, name, "anon")) return false;
+    for (name[4..]) |ch| if (!std.ascii.isHex(ch)) return false;
+    return true;
+}
 pub fn validName(name: []const u8) bool {
     if (name.len < 2 or name.len > name_max or !std.ascii.isAlphanumeric(name[0])) return false;
     for (name) |ch| {

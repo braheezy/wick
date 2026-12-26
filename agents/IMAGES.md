@@ -112,7 +112,7 @@ require a separate integrity check.
 Both formats use one metadata scan on a cache miss. No layer payload or
 guest tree is read. The image cache key includes the occupied manifest
 IDs and their multiplicity. Wick renders live container and named volume
-counts and links separately. Guest writable and volume bytes are unmeasured.
+counts and links separately. The managed engine adds [volume filesystem capacity](VOLUMES.md#check-disk-pressure-and-clean-up). Per-container writable bytes and individual volume sizes are unmeasured.
 The CLI can display zero totals for these categories. Individual volume
 sizes use -1 for unknown. Build cache is empty. Only the default and
 `verbose=0` or `verbose=1` queries are supported.

@@ -3341,7 +3341,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .verbose, .kind = .boolean, .short = 'v' },
+            .{ .id = .verbose, .kind = .boolean, .handled = true, .short = 'v' },
         },
     },
     .{
@@ -3386,7 +3386,7 @@ pub const tables = [_]Table{
             .{ .id = .filter, .kind = .many, .handled = true },
             .{ .id = .force, .kind = .boolean, .handled = true, .short = 'f' },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .volumes, .kind = .boolean },
+            .{ .id = .volumes, .kind = .boolean, .handled = true },
         },
     },
     .{
@@ -3520,7 +3520,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .all, .kind = .boolean, .short = 'a' },
+            .{ .id = .all, .kind = .boolean, .handled = true, .short = 'a' },
             .{ .id = .filter, .kind = .many, .handled = true },
             .{ .id = .force, .kind = .boolean, .handled = true, .short = 'f' },
             .{ .id = .help, .kind = .boolean, .short = 'h' },

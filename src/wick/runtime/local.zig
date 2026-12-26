@@ -158,7 +158,8 @@ const State = struct {
             try privateDir(store);
             const disk = try s.path("volumes.ext4");
             if (c.access(disk.ptr, c.F_OK) != 0) {
-                try @import("disk.zig").create(s.io, .cwd(), disk, .{});
+                // Use the managed volume device ceiling for new sparse disks.
+                try @import("disk.zig").create(s.io, .cwd(), disk, .{ .size_mib = 8192 });
             }
             try s.clearSocket("docker.sock");
             // A killed helper can leave a stale marker. The launch lock and

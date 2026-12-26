@@ -45,7 +45,8 @@ const View = struct {
 names: [mounts.volumes_max]Name = undefined,
 count: usize = 0,
 slot_index: u16 = 0,
-op: enum { idle, scan, create, mount, remove, initialize, snapshot, apply, archive } = .idle,
+verbose: bool = false,
+op: enum { idle, usage, scan, create, mount, remove, initialize, snapshot, apply, archive } = .idle,
 copy: @import("../copy/Transaction.zig") = .{},
 fd: i32 = -1,
 pending: Name = .{},
@@ -53,7 +54,10 @@ inventory: wire.Packet = .{},
 parts: wire.NameParts = .{},
 name_sent: usize = 0,
 sent: usize = 0,
-remaining: [mounts.limit]Name = undefined,
+remaining: [mounts.volumes_max]Name = undefined,
+prune_count: usize = 0,
+reclaimed: u64 = 0,
+project: bool = false,
 left: usize = 0,
 
 fn index(self: *const Volumes, name: []const u8) ?usize {
@@ -98,6 +102,10 @@ pub fn requiresReservation(self: *const Volumes, entries: []const mounts.Named) 
 // Each positive guest reply advances one name. Confirmed volume data
 // survives a later failure, as it does after container removal.
 pub fn mountAll(self: *Volumes, fd: i32, entries: []const mounts.Named) !bool {
+    return self.mountProject(fd, entries, false);
+}
+
+pub fn mountProject(self: *Volumes, fd: i32, entries: []const mounts.Named, project: bool) !bool {
     if (entries.len > mounts.limit) return error.TooManyMounts;
     var count: usize = 0;
     for (entries) |item| {
@@ -112,7 +120,10 @@ pub fn mountAll(self: *Volumes, fd: i32, entries: []const mounts.Named) !bool {
     if (self.count + count > self.names.len) return error.VolumeLimit;
     if (count == 0) return false;
     self.left = count - 1;
-    return self.mount(fd, self.remaining[self.left].slice());
+    const pending = try self.mount(fd, self.remaining[self.left].slice());
+    self.project = project;
+    if (pending) try self.markAnonymous();
+    return pending;
 }
 
 pub fn mount(self: *Volumes, fd: i32, name: []const u8) !bool {
@@ -120,8 +131,15 @@ pub fn mount(self: *Volumes, fd: i32, name: []const u8) !bool {
     if (self.count == self.names.len) return error.VolumeLimit;
     self.pending = try Name.init(name);
     self.fd = fd;
+    self.project = false;
     self.op = .mount;
     return true;
+}
+
+fn markAnonymous(self: *Volumes) !void {
+    self.sent = 0;
+    if (!self.project or !mounts.anonymousName(self.pending.slice())) return;
+    self.pending.tags.json = try std.heap.smp_allocator.dupe(u8, "{\"com.docker.volume.anonymous\":\"\"}");
 }
 
 fn show(fd: i32, item: *const Name, status: []const u8) !void {
@@ -165,6 +183,8 @@ const Create = struct {
 };
 
 pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, path: []const u8) !void {
+    if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, path, "/volumes/prune"))
+        return self.prune(server, fd, req);
     const get = std.mem.eql(u8, req.method, "GET");
     if (get and std.mem.eql(u8, path, "/volumes")) {
         return self.list(fd, req.path);
@@ -207,6 +227,7 @@ fn busy(fd: i32) !void {
 
 pub fn command(self: *const Volumes, output: []u8) !usize {
     std.debug.assert(self.op != .idle);
+    if (self.op == .usage) return (try std.fmt.bufPrint(output, "1 V S\n", .{})).len;
     if (self.op == .archive) return (try std.fmt.bufPrint(output, "1 V A {d}\n", .{self.slot_index})).len;
     if (self.op == .scan) {
         @memcpy(output[0..6], "1 V L\n");
@@ -222,7 +243,7 @@ pub fn command(self: *const Volumes, output: []u8) !usize {
         return (try std.fmt.bufPrint(output, "1 V W {s}\n", .{verb})).len;
     }
     const data = self.pending.tags.json;
-    if (self.op == .create and self.sent < data.len) {
+    if ((self.op == .create or self.op == .mount) and self.sent < data.len) {
         var encoded: [24]u8 = undefined;
         const text = wire.encode(data[self.sent..], &encoded);
         return (try std.fmt.bufPrint(output, "1 V T {s}\n", .{text})).len;
@@ -230,7 +251,7 @@ pub fn command(self: *const Volumes, output: []u8) !usize {
     const rest = self.pending.slice()[self.name_sent..];
     if (rest.len > wire.tail_max)
         return (try std.fmt.bufPrint(output, "1 V N {s}\n", .{rest[0..wire.name_chunk]})).len;
-    const action: u8 = if (self.op == .remove) 'D' else if (data.len != 0) 'M' else 'C';
+    const action: u8 = if (self.prune_count != 0) 'P' else if (self.op == .remove) 'D' else if (data.len != 0) 'M' else 'C';
     return (try std.fmt.bufPrint(output, "1 V {c} {s}\n", .{ action, rest })).len;
 }
 
@@ -267,6 +288,19 @@ fn scanReply(self: *Volumes, data: []const u8) !void {
 
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     if (self.op == .idle) return error.UnexpectedVolumeReply;
+    if (self.op == .usage) {
+        defer {
+            Server.close(self.fd);
+            self.fd = -1;
+            self.op = .idle;
+        }
+        const usage = @import("../images/disk_usage.zig");
+        const stats = usage.Disk.parse(data) catch null;
+        usage.handle(server, server.image_store.?, self.fd, if (self.verbose) "/system/df?verbose=1" else "/system/df", stats) catch {
+            Server.respond(self.fd, "500 Internal Server Error", "{}") catch return;
+        };
+        return;
+    }
     if (self.op == .archive) {
         const moved = self.copy.finish(server, self.fd, std.mem.eql(u8, data, "+")) catch false;
         self.copy.clear();
@@ -314,7 +348,7 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         self.op = .idle;
         return;
     }
-    if (self.op == .create and self.sent < self.pending.tags.json.len and std.mem.eql(u8, data, "+")) {
+    if ((self.op == .create or self.op == .mount) and self.sent < self.pending.tags.json.len and std.mem.eql(u8, data, "+")) {
         self.sent = @min(self.sent + wire.chunk, self.pending.tags.json.len);
         return;
     }
@@ -323,11 +357,13 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         return;
     }
     self.name_sent = 0;
+    if (self.op == .remove and self.prune_count != 0) return self.pruneReply(data);
     if (self.op == .mount and self.left > 0 and std.mem.eql(u8, data, "+")) {
         try self.add(self.pending);
         server.detached.volumeCreated(self.pending.slice());
         self.left -= 1;
         self.pending = self.remaining[self.left];
+        try self.markAnonymous();
         return;
     }
     defer {
@@ -346,10 +382,7 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     if (!std.mem.eql(u8, data, "+")) return error.BadVolumeReply;
     const name = self.pending.slice();
     if (self.op == .remove) {
-        const i = self.index(name) orelse return error.BadVolumeReply;
-        self.names[i].tags.clear();
-        self.count -= 1;
-        self.names[i] = self.names[self.count];
+        try self.forget(name);
         Server.respond(self.fd, "204 No Content", "") catch return;
     } else {
         try self.add(self.pending);
@@ -496,4 +529,93 @@ test "inventory rejects incomplete or oversized volume names" {
     for (0..mounts.name_max / wire.name_chunk) |_| try catalog.scanReply(part);
     try t.expectError(error.BadVolumeChunk, catalog.scanReply(part));
     try t.expectError(error.InvalidVolumeName, catalog.scanReply("789"));
+}
+
+// Docker Engine v1.52 POST /volumes/prune. Default selection requires
+// the persisted anonymous label. Never infer eligibility from a name.
+fn selection(arena: std.mem.Allocator, path: []const u8) !labels.Query {
+    var query = labels.Query{};
+    var all = false;
+    if (std.mem.indexOfScalar(u8, path, '?')) |at| {
+        const raw = std.mem.cutPrefix(u8, path[at + 1 ..], "filters=") orelse return error.UnsupportedFilter;
+        if (raw.len > labels.bytes_max) return error.UnsupportedFilter;
+        const copy = try arena.dupe(u8, raw);
+        std.mem.replaceScalar(u8, copy, '+', ' ');
+        const obj = try std.json.parseFromSliceLeaky(std.json.Value, arena, std.Uri.percentDecodeInPlace(copy), .{});
+        if (obj != .object) return error.UnsupportedFilter;
+        for (obj.object.keys(), obj.object.values()) |key, values| {
+            if (std.mem.eql(u8, key, "label")) {
+                try query.collect(values, .label);
+            } else if (std.mem.eql(u8, key, "all")) {
+                if (values != .object or values.object.count() != 1) return error.UnsupportedFilter;
+                const val = values.object.values()[0];
+                if (val != .bool or !val.bool) return error.UnsupportedFilter;
+                const flag = values.object.keys()[0];
+                if (std.mem.eql(u8, flag, "true") or std.mem.eql(u8, flag, "1")) all = true else if (!std.mem.eql(u8, flag, "false") and !std.mem.eql(u8, flag, "0")) return error.UnsupportedFilter;
+            } else return error.UnsupportedFilter;
+        }
+    }
+    if (!all) try query.collect(try std.json.parseFromSliceLeaky(std.json.Value, arena, "[\"com.docker.volume.anonymous\"]", .{}), .label);
+    return query;
+}
+
+fn prune(self: *Volumes, server: *Server, fd: i32, req: Server.Request) !void {
+    const pool = server.pool orelse return busy(fd);
+    if (self.op != .idle or pool.preparing() != null or req.body.len != 0) return busy(fd);
+    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    defer arena.deinit();
+    const filter = selection(arena.allocator(), req.path) catch return Server.respond(fd, "400 Bad Request", "{\"message\":\"unsupported volume filters\"}");
+    var n: usize = 0;
+    volumes: for (self.names[0..self.count]) |*item| {
+        for (pool.all()) |slot| {
+            if (slot.state != .empty and slot.detached.usesVolume(item.slice())) continue :volumes;
+        }
+        if (!try filter.matches(item.tags, .{})) continue;
+        self.remaining[n] = try Name.init(item.slice());
+        n += 1;
+    }
+    if (n == 0) return Server.respond(fd, "200 OK", "{\"VolumesDeleted\":[],\"SpaceReclaimed\":0}");
+    self.prune_count = n;
+    self.reclaimed = 0;
+    self.left = n - 1;
+    self.pending = self.remaining[self.left];
+    self.fd = fd;
+    self.op = .remove;
+}
+
+fn forget(self: *Volumes, name: []const u8) !void {
+    const i = self.index(name) orelse return error.BadVolumeReply;
+    self.names[i].tags.clear();
+    self.count -= 1;
+    self.names[i] = self.names[self.count];
+}
+
+fn pruneReply(self: *Volumes, data: []const u8) !void {
+    if (std.mem.cutPrefix(u8, data, "+ ")) |hex| {
+        const blocks = try std.fmt.parseInt(u32, hex, 16);
+        self.reclaimed += @as(u64, blocks) * 4096;
+        try self.forget(self.pending.slice());
+        if (self.left > 0) {
+            self.left -= 1;
+            self.pending = self.remaining[self.left];
+            return;
+        }
+    } else if (!std.mem.eql(u8, data, "!")) return error.BadVolumeReply;
+    defer {
+        Server.close(self.fd);
+        self.fd = -1;
+        self.prune_count = 0;
+        self.left = 0;
+        self.op = .idle;
+    }
+    if (data[0] == '!') {
+        Server.respond(self.fd, "500 Internal Server Error", "{\"message\":\"volume removal failed\"}") catch return;
+        return;
+    }
+    var names: [mounts.volumes_max][]const u8 = undefined;
+    for (self.remaining[0..self.prune_count], 0..) |*item, i| names[i] = item.slice();
+    var bytes: [128 + mounts.volumes_max * (mounts.name_max + 4)]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&bytes);
+    try std.json.Stringify.value(.{ .VolumesDeleted = names[0..self.prune_count], .SpaceReclaimed = self.reclaimed }, .{}, &writer);
+    Server.respond(self.fd, "200 OK", writer.buffered()) catch return;
 }

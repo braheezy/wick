@@ -877,6 +877,7 @@ const Pool = struct {
     volumes: bool,
     network: bool,
     mutation: [32]u8 = undefined,
+    disk_reply: [32]u8 = undefined,
     mutation_len: usize = 0,
     writeback: bool = false,
     bridge: @import("../network/bridge.zig") = .{},
@@ -1144,6 +1145,8 @@ const Pool = struct {
     }
 
     fn mutate(self: *Pool, frame: []const u8) ![]const u8 {
+        if (std.mem.eql(u8, frame, "1 V S\n")) return @import("../volumes/volume_guest.zig").usage(&self.disk_reply) catch "1 V !\n";
+        if (std.mem.startsWith(u8, frame, "1 V P ")) return @import("../volumes/volume_guest.zig").prune(frame, &self.disk_reply) catch "1 V !\n";
         if (std.mem.startsWith(u8, frame, "1 V W ")) return self.checkpoint(frame);
         if (std.mem.startsWith(u8, frame, "1 V A ")) {
             @import("../copy/guest.zig").run(self, frame) catch return "1 V !\n";

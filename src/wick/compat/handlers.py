@@ -70,9 +70,9 @@ DOCKER = {
     "container prune": "filter force",
     "image prune": "all filter force",
     "network prune": "filter force",
-    "system df": "format",
-    "system prune": "all filter force",
-    "volume prune": "filter force",
+    "system df": "format verbose",
+    "system prune": "all filter force volumes",
+    "volume prune": "all filter force",
 }
 for group in ("container", "image", "network", "volume"):
     DOCKER[group + " inspect"] = "format"

@@ -1,4 +1,5 @@
 """Exercise Docker system prune only against a disposable Wick engine."""
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -13,9 +14,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     config.parent.mkdir()
     config.write_text('{"auths":{"unused":{}}}')
 
-    def run(*args, fail=False):
+    def run(*args, fail=False, answer=""):
         result = subprocess.run([binary, *args], cwd=tmp, env=env, timeout=45,
-                                capture_output=True, text=True)
+                                input=answer, capture_output=True, text=True)
         if (result.returncode == 0) == fail:
             raise RuntimeError((args, result.returncode, result.stdout, result.stderr))
         return result.stdout
@@ -56,7 +57,20 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         run("network", "inspect", "team-dev", fail=True)
         run("volume", "inspect", "data")
         prune("0s")
-        run("system", "prune", "-f")
+        assert "Named volumes kept" in run("system", "prune", "-f")
+        assert "Volume disk" in run("system", "df")
+        assert "data" in run("system", "df", "-v")
+        disk = json.loads(run("system", "df", "--format", "json"))["VolumeDisk"]
+        assert disk["Capacity"] >= disk["Available"] > 0
+        assert "Cancelled" in run("volume", "prune", "-a", answer="n\n")
+        run("volume", "inspect", "data")
+        run("volume", "prune", "-f", "--filter", "all=true", fail=True)
+        run("system", "prune", "--volumes", "-f")
+        run("volume", "inspect", "data")
+        run("volume", "prune", "-f")
+        run("volume", "inspect", "data")
+        assert "Removed volume  data" in run("volume", "prune", "-a", answer="yes\n")
+        run("volume", "inspect", "data", fail=True)
     except Exception:
         print(run("engine", "logs")[-1200:])
         raise

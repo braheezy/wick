@@ -248,6 +248,28 @@ fn grant(fd: i32) !void {
 // Wick v1 volume exchange. L grants one inventory entry. '-' ends the
 // scan. T stages labels, M creates with labels, C creates without them.
 // D removes an unreferenced tree. Each mutation returns '+' or '!'.
+// Wick volume v1 S reports Linux 6.12 statfs counts in 4 KiB
+// blocks. Never scan a live container tree or trust its pathnames.
+fn diskStats() !@import("guest_abi").struct_statfs {
+    var stats = @import("guest_abi").struct_statfs{};
+    if (linux.syscall2(.statfs, @intFromPtr(path), @intFromPtr(&stats)) != 0 or stats.f_bsize != 4096) return error.VolumeStats;
+    return stats;
+}
+
+pub fn usage(buf: *[32]u8) ![]const u8 {
+    const stats = try diskStats();
+    return std.fmt.bufPrint(buf, "1 V S {x} {x} {x}\n", .{ stats.f_blocks, stats.f_bavail, stats.f_ffree });
+}
+
+// P removes one unreferenced volume. Measure the net change on the
+// shared filesystem, including metadata released by directory removal.
+pub fn prune(frame: []const u8, buf: *[32]u8) ![]const u8 {
+    const before = try diskStats();
+    if (!try change(frame)) return "1 V !\n";
+    const after = diskStats() catch return "1 V + 0\n";
+    return std.fmt.bufPrint(buf, "1 V + {x}\n", .{after.f_bavail -| before.f_bavail});
+}
+
 pub fn control(fd: i32, frame: []const u8) !void {
     if (std.mem.eql(u8, frame, "1 V L\n")) {
         const io = Io.Threaded.global_single_threaded.io();
@@ -315,7 +337,7 @@ fn mutate(io: Io, dir: Io.Dir, action: u8, name: []const u8) !void {
             defer selected.close(io);
             if (linux.fsync(selected.handle) != 0) return error.VolumeSync;
         },
-        'D' => try dir.deleteTree(io, name),
+        'D', 'P' => try dir.deleteTree(io, name),
         else => return error.InvalidVolumeRequest,
     }
     if (linux.fsync(dir.handle) != 0) return error.VolumeSync;

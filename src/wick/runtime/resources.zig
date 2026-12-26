@@ -10,6 +10,9 @@ const fmt = u.fmt;
 const client = @import("../client.zig");
 const archive = @import("archive.zig");
 const Options = @This();
+const cleanup = @import("cleanup.zig");
+verbose: bool = false,
+volumes: bool = false,
 a: A,
 path: Str,
 r: *client.Response,
@@ -42,7 +45,11 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
     const base = try fmt(a, "/{s}s", .{if (o.group.len == 0) "image" else o.group});
     if (eq(u8, o.cmd, "prune")) return o.prune(base);
     if (eq(u8, o.cmd, "ls")) return o.list(base);
-    if (eq(u8, o.cmd, "df")) return o.render(try o.call("GET", "/system/df", ""));
+    if (eq(u8, o.cmd, "df")) {
+        const data = try o.call("GET", if (o.verbose) "/system/df?verbose=1" else "/system/df", "");
+        if (o.template != null) return o.render(data);
+        return cleanup.disk(a, data, o.verbose);
+    }
     if (eq(u8, o.cmd, "events")) return archive.stream(io, path, "/events", "-", r);
     if (eq(u8, o.cmd, "load")) return archive.load(io, path, o.file);
     if (names.len == 0) return error.MissingTarget;
@@ -97,6 +104,10 @@ fn parse(o: *Options, args: *u.Args) !void {
             const pair = try args.value(arg);
             const key = u.key(pair);
             try u.put(a, &o.labels, key, .{ .string = if (key.len == pair.len) "" else pair[key.len + 1 ..] });
+        } else if (u.is(arg, "-v", "--verbose")) {
+            o.verbose = true;
+        } else if (eq(u8, arg, "--volumes")) {
+            o.volumes = true;
         } else if (u.is(arg, "-af", "-fa")) {
             o.force = true;
             o.all = true;
@@ -129,22 +140,39 @@ fn list(o: Options, base: Str) !void {
     const data = try o.call("GET", try o.query(if (eq(u8, o.group, "image")) "/images/json" else base, o.filters), "");
     const rows = u.get(data, "Volumes") orelse data;
     if (rows == .null) return;
+    if (eq(u8, o.group, "volume") and !o.quiet and o.template == null) {
+        try u.line(o.a, "DRIVER    VOLUME NAME");
+        for (try u.items(rows)) |row| try u.line(o.a, try fmt(o.a, "{s:<10}{s}", .{ try u.field(row, "Driver"), try u.field(row, "Name") }));
+        return;
+    }
     for (try u.items(rows)) |row| {
         if (o.quiet) try u.line(o.a, u.field(row, "Name") catch try u.field(row, "Id")) else try o.render(row);
     }
 }
 fn prune(o: Options, base: Str) !void {
-    if (!o.force or o.names.items.len != 0) return error.PruneRequiresForce;
-    const groups: []const Str = if (eq(u8, o.group, "system")) &.{ "/containers", "/networks", "/images", "/build" } else &.{base};
+    if (o.names.items.len != 0) return error.InvalidArguments;
+    if (eq(u8, o.group, "volume") and o.filters.object.contains("all")) return error.UnsupportedFilter;
+    if (o.volumes and o.filters.object.count() != 0) return error.UnsupportedFilter;
+    if (!o.force and !try cleanup.confirm(o.group, o.all, o.volumes)) return u.line(o.a, "Cancelled. Nothing removed.");
+    var summary = cleanup.Summary{};
+    const system = [_]Str{ "/containers", "/networks", "/images", "/build", "/volumes" };
+    const groups: []const Str = if (eq(u8, o.group, "system")) system[0..if (o.volumes) @as(usize, 5) else 4] else &.{base};
     for (groups) |group| {
         var filters = o.filters;
         if (eq(u8, group, "/images")) {
             filters = try u.parse(o.a, try u.json(o.a, filters));
             try u.put(o.a, &filters, "dangling", try u.parse(o.a, if (o.all) "{\"false\":true}" else "{\"true\":true}"));
         }
+        if (eq(u8, o.group, "volume") and o.all) {
+            filters = try u.parse(o.a, try u.json(o.a, filters));
+            try u.put(o.a, &filters, "all", try u.parse(o.a, "{\"true\":true}"));
+        }
         const route = try fmt(o.a, "{s}/prune", .{group});
-        try o.render(try o.call("POST", try o.query(route, filters), ""));
+        try summary.add(o.a, try o.call("POST", try o.query(route, filters), ""));
     }
+    try summary.finish(o.a, o.group);
+    if (eq(u8, o.group, "volume") and !o.all)
+        try u.line(o.a, "Named volumes kept. Use wick volume prune -a to include unreferenced named volumes.");
 }
 fn container(o: Options, names: []const Str) !void {
     const cmd = std.meta.stringToEnum(enum { top, stats, wait, diff, port, rename }, o.cmd) orelse return error.UnsupportedOperation;

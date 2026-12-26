@@ -522,6 +522,21 @@ fn negotiate(self: *Session, incoming: []const u8) []const u8 {
     return line;
 }
 
+// Wick v1. Payload checks run on the session worker after matching the
+// outstanding operation. The VM thread only classifies the frame.
+fn volumeResponse(line: []const u8) bool {
+    const value = std.mem.cutPrefix(u8, line, "1 V ") orelse return false;
+    return std.mem.eql(u8, value, "+") or std.mem.eql(u8, value, "!") or
+        std.mem.eql(u8, value, "C") or std.mem.startsWith(u8, value, "S ") or std.mem.startsWith(u8, value, "+ ");
+}
+
+test "running pool admits volume capacity and prune acknowledgements" {
+    try std.testing.expect(volumeResponse("1 V S 40000 2 8888"));
+    try std.testing.expect(volumeResponse("1 V + 10"));
+    try std.testing.expect(!volumeResponse("1 V D data"));
+    try std.testing.expect(!volumeResponse("1 V S"));
+}
+
 pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
     const self: *Session = @ptrCast(@alignCast(context));
     const line = self.negotiate(incoming);
@@ -530,9 +545,7 @@ pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
         .volume => if (!std.mem.startsWith(u8, line, "1 V ")) return error.BadGuestFrame,
         .opening => if (!std.mem.eql(u8, line, "1 HELLO")) return error.ExpectedHello,
         .running => if (self.overlap == null) frames: {
-            if (self.server.pool != null and self.server.volumes and
-                (std.mem.eql(u8, line, "1 V +") or std.mem.eql(u8, line, "1 V !") or
-                    std.mem.eql(u8, line, "1 V C"))) break :frames;
+            if (self.server.pool != null and self.server.volumes and volumeResponse(line)) break :frames;
             if (self.memory == .ready and std.mem.eql(u8, line, "1 IDLE")) {
                 self.memory = .idle;
                 return 0;

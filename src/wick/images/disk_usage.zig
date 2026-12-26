@@ -178,7 +178,33 @@ fn images(server: *Server, store: image.Store, records: []const *Server, verbose
     }
 }
 
-pub fn handle(server: *Server, store: image.Store, fd: i32, path: Str) !void {
+pub const Disk = struct {
+    Capacity: u64,
+    Available: u64,
+    FreeInodes: u32,
+    pub fn parse(data: Str) !Disk {
+        const payload = std.mem.cutPrefix(u8, data, "S ") orelse return error.BadDiskStats;
+        var fields = std.mem.splitScalar(u8, payload, ' ');
+        const total = try std.fmt.parseInt(u32, fields.next() orelse return error.BadDiskStats, 16);
+        const free = try std.fmt.parseInt(u32, fields.next() orelse return error.BadDiskStats, 16);
+        const inodes = try std.fmt.parseInt(u32, fields.next() orelse return error.BadDiskStats, 16);
+        if (fields.next() != null or free > total or total == 0 or total > 8 * 1024 * 256) return error.BadDiskStats;
+        return .{ .Capacity = @as(u64, total) * 4096, .Available = @as(u64, free) * 4096, .FreeInodes = inodes };
+    }
+};
+
+pub fn request(server: *Server, store: image.Store, fd: i32, path: Str) !void {
+    const verbose = std.mem.eql(u8, path, "/system/df?verbose=1");
+    if (server.pool == null or !server.volumes or (!verbose and !std.mem.eql(u8, path, "/system/df") and !std.mem.eql(u8, path, "/system/df?verbose=0")))
+        return handle(server, store, fd, path, null);
+    const catalog_state = &server.volume_store;
+    if (catalog_state.op != .idle) return Server.respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
+    catalog_state.verbose = verbose;
+    catalog_state.fd = fd;
+    catalog_state.op = .usage;
+}
+
+pub fn handle(server: *Server, store: image.Store, fd: i32, path: Str, disk: ?Disk) !void {
     const verbose = std.mem.eql(u8, path, "/system/df?verbose=1");
     if (!verbose and !std.mem.eql(u8, path, "/system/df") and !std.mem.eql(u8, path, "/system/df?verbose=0"))
         return Server.respond(fd, "400 Bad Request", "{\"message\":\"unsupported disk usage query\"}");
@@ -190,7 +216,13 @@ pub fn handle(server: *Server, store: image.Store, fd: i32, path: Str) !void {
     const bytes = try pages.allocPages(size);
     defer pages.freePages(bytes);
     var out = Writer.fixed(bytes);
-    try out.writeAll("{\"ImageUsage\":");
+    try out.writeByte('{');
+    if (disk) |stats| {
+        try out.writeAll("\"VolumeDisk\":");
+        try std.json.Stringify.value(stats, .{}, &out);
+        try out.writeByte(',');
+    }
+    try out.writeAll("\"ImageUsage\":");
     try images(server, store, records, verbose, &out);
     try out.writeAll(",\"ContainerUsage\":{\"Items\":[");
     var count: usize = 0;
@@ -254,4 +286,13 @@ test "disk usage counts repeated and shared layers once and protects active cont
     for (rows) |row| try t.expectEqual(42, row.SharedSize);
     unique.size += 1;
     try t.expectError(error.InvalidSize, graph.add(1, unique));
+}
+
+test "volume disk status distinguishes low capacity from malformed counters" {
+    const t = std.testing;
+    const disk = try Disk.parse("S 40000 2 8888");
+    try t.expectEqual(1024 * 1024 * 1024, disk.Capacity);
+    try t.expectEqual(8192, disk.Available);
+    for ([_][]const u8{ "!", "S 0 0 0", "S 1 2 3", "S 200001 0 0", "S 1 0", "S 1 0 1 1" }) |bad|
+        try t.expectError(error.BadDiskStats, Disk.parse(bad));
 }

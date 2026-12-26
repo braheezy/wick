@@ -19,9 +19,7 @@ const Inspect = struct {
 };
 
 fn generated(name: Str) bool {
-    if (name.len != anonymous_len or !std.mem.startsWith(u8, name, prefix)) return false;
-    for (name[prefix.len..]) |byte| if (!std.ascii.isHex(byte)) return false;
-    return true;
+    return mounts.anonymousName(name);
 }
 
 fn fresh(arena: Allocator) !Str {

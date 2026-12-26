@@ -32,9 +32,33 @@ inventory grants. Names longer than 24 bytes use acknowledged `1 V N`\nframes of
 The host validates guest JSON before serving list and inspect results.
 Only metadata uses these frames. Container data stays on guest ext4.
 
+## Check disk pressure and clean up
+
+Use `wick system df` for live free bytes and inodes on the shared volume
+filesystem. `wick system df -v` adds volume reference counts, images and
+containers. `--format json` retains the engine response. The managed
+engine adds `VolumeDisk` using the guest's statfs result (Wick control
+frame `1 V S`). Individual volume sizes remain unknown.
+
+`wick system prune` prompts before removing stopped containers, unused
+networks and dangling images. `-f` bypasses the prompt. `-a` expands
+image selection. Image cleanup cannot free this filesystem. For volumes:
+
+- `wick volume rm NAME` removes one unreferenced volume.
+- `wick volume prune` and `wick system prune --volumes` remove unreferenced
+  volumes marked anonymous. Older unmarked volumes are retained.
+- `wick volume prune -a` also permanently deletes unreferenced named
+  volumes, including database data. Stopped containers still count as
+  references. Use `--filter label=KEY=VALUE` on volume prune to narrow scope.
+
+The engine serializes the selection and removals, waiting for each guest
+acknowledgment. A `1 V P` request reports the net increase in available
+4 KiB blocks during removal. Concurrent writes may affect the measurement.
+Fresh managed disks are sparse. Existing files are never auto-resized.
+
 ## Creating disks
 
-Wick uses a [Zig formatter](../src/wick/runtime/ext4.zig) for the managed 1 GiB
+Wick uses a [Zig formatter](../src/wick/runtime/ext4.zig) for the managed 8 GiB
 volume disk, preloaded builder disks and disposable test seeds. It writes
 4 KiB blocks, 256-byte inodes, extents, metadata checksums, sparse backup
 superblocks and an internal JBD2 journal. Linux owns the filesystem once
