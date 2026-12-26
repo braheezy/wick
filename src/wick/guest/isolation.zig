@@ -46,7 +46,7 @@ const allowed = [_]Sys{
     .getpid, .getppid, .gettid, .getpgid, .setpgid, .getsid, .setsid,
     .getuid, .geteuid, .getgid, .getegid, .getgroups, .getresuid, .getresgid,
     .getrlimit, .setrlimit, .prlimit64, .getrusage, .uname, .sysinfo, .getrandom,
-    .prctl, .capget, .kill, .tkill, .tgkill, .sigaltstack, .rt_sigsuspend,
+    .prctl, .capget, .capset, .kill, .tkill, .tgkill, .sigaltstack, .rt_sigsuspend,
     .rt_sigaction, .rt_sigprocmask, .rt_sigpending, .rt_sigtimedwait,
     .rt_sigqueueinfo, .rt_tgsigqueueinfo, .rt_sigreturn,
     .times, .gettimeofday, .clock_gettime, .clock_getres, .clock_nanosleep,
@@ -121,8 +121,11 @@ comptime {
 
 // Linux 6.12.121 include/uapi/linux/capability.h. Image init can prepare
 // private data, supervise its children and drop to a service account.
+// Linux 6.12.121 security/commoncap.c cap_capset and cap_task_prctl.
+// setpriv needs SETPCAP for PR_CAPBSET_DROP. The kernel still enforces
+// the launcher-installed ceiling for inheritable and permitted sets.
 pub const init_caps: u32 = (1 << linux.CAP.CHOWN) | (1 << linux.CAP.DAC_OVERRIDE) |
-    (1 << linux.CAP.FOWNER) | (1 << linux.CAP.SETGID) | (1 << linux.CAP.SETUID) | (1 << linux.CAP.KILL);
+    (1 << linux.CAP.FOWNER) | (1 << linux.CAP.SETGID) | (1 << linux.CAP.SETUID) | (1 << linux.CAP.KILL) | (1 << linux.CAP.SETPCAP);
 
 pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool, image_init: bool) !void {
     if (!exec_override and !image_init and ids.uid == 0) return error.RootIdentity;
@@ -202,7 +205,6 @@ test "arm64 filter checks the ABI first and denies unknown calls" {
         .setns,
         .unshare,
         .bpf,
-        .capset,
         .seccomp,
         .io_uring_setup,
         .io_uring_enter,
@@ -242,13 +244,13 @@ test "clone permits ordinary forks and threads but rejects namespace creation" {
     for (namespaces) |flag| try t.expectEqual(deny, try evaluate(arch, 220, flag | 17));
 }
 
-test "private IPC and identity changes do not allow namespace or capability management" {
+test "image init can drop capabilities without namespace privileges" {
     const t = std.testing;
-    for ([_]Sys{ .shmget, .shmat, .shmdt, .shmctl, .semget, .semctl, .semop, .semtimedop, .setuid, .setgid, .setgroups, .sync_file_range }) |call| {
+    for ([_]Sys{ .shmget, .shmat, .shmdt, .shmctl, .semget, .semctl, .semop, .semtimedop, .setuid, .setgid, .setgroups, .capset, .sync_file_range }) |call| {
         try t.expectEqual(seccomp.RET.ALLOW, try evaluate(arch, @intCast(@backingInt(call)), 0));
     }
-    for ([_]Sys{ .setns, .unshare, .capset, .mount, .ptrace }) |call| {
+    for ([_]Sys{ .setns, .unshare, .mount, .ptrace }) |call| {
         try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
     }
-    try t.expectEqual(0xeb, init_caps);
+    try t.expectEqual(0x1eb, init_caps);
 }

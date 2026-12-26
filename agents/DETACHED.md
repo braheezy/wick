@@ -613,8 +613,10 @@ A managed image entrypoint with no configured user can start as UID 0 in
 a private PID namespace with only named volumes or no mounts. This requires
 the original entrypoint, no runtime secrets and no explicit capability drop.
 The bounding, permitted and effective sets are limited to CHOWN, DAC_OVERRIDE,
-FOWNER, KILL, SETGID and SETUID. These allow initializing private files,
-supervising children and switching accounts. The entrypoint can stay root
+FOWNER, KILL, SETGID, SETUID and SETPCAP. These allow initializing private
+files, supervising children, switching accounts and reducing the bounding
+set with tools such as setpriv. SETPCAP also permits changing securebits
+and adding bounded capabilities to the inheritable set. The entrypoint can stay root
 and can run user-supplied commands with these rights. Exec inherits the
 service identity by default. Explicit exec user overrides get no capabilities.
 Use `--cap-drop=ALL` or an explicit nonzero user to disable this behavior.
@@ -622,7 +624,8 @@ Use `--cap-drop=ALL` or an explicit nonzero user to disable this behavior.
 Each service has a private IPC namespace. Exec and probes join that namespace.
 The filter permits System V shared memory and semaphore operations, account
 changes subject to Linux credential checks, and FIFO creation through
-`mknodat`. Device creation, namespace changes and `capset` remain blocked.
+`mknodat`. Linux checks `capset` against the task's credentials and bounding
+set. Device creation and namespace changes remain blocked.
 The launcher mounts a private 64 MiB tmpfs at `/dev/shm` with nodev, nosuid
 and noexec. A fresh writable named volume for image initialization inherits
 the image directory's mode and IDs when both directories are empty.
