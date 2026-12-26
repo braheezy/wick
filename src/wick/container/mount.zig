@@ -159,8 +159,10 @@ test "cache requires explicit authorization, the named volume and a read-only so
 }
 
 // Docker Engine v1.52 ContainerCreate. Only named local volumes, never
-// arbitrary host paths. A name fits in one bounded Wick control frame.
-pub const name_max = 24;
+// arbitrary host paths. Long names span bounded Wick control frames.
+// Linux 6.12 include/uapi/linux/limits.h NAME_MAX. Each local
+// volume is a single directory component on the guest ext4 disk.
+pub const name_max = 255;
 pub fn validName(name: []const u8) bool {
     if (name.len < 2 or name.len > name_max or !std.ascii.isAlphanumeric(name[0])) return false;
     for (name) |ch| {
@@ -453,9 +455,9 @@ pub const volumes_max = 64;
 
 test "image volumes reject host paths, traversal, multiple mounts and unsupported options" {
     const invalid = [_][]const u8{
-        "/tmp:/data",     "../host:/data", "ok:relative",                         "ok:/",       "ok:/a/../b",
-        "ok:/a//b",       "ok:/a/.",       "ok:/a/",                              "ok:/a\x00b", "ok:/data:cached",
-        "ok:/data:ro:rw", "-bad:/data",    "more-than-twenty-four-letters:/data",
+        "/tmp:/data",     "../host:/data", "ok:relative",                                     "ok:/",       "ok:/a/../b",
+        "ok:/a//b",       "ok:/a/.",       "ok:/a/",                                          "ok:/a\x00b", "ok:/data:cached",
+        "ok:/data:ro:rw", "-bad:/data",    (&@as([name_max + 1]u8, @splat('a'))) ++ ":/data",
     };
     const t = std.testing;
     for (invalid) |bind| {

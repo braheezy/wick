@@ -344,10 +344,9 @@ fn process(self: *Session) !usize {
                     try catalog.reply(target, line[4..]);
                     if (catalog.op == .apply) return catalog.command(&self.response);
                     if (self.volume_pending) {
-                        // A create can require several new volumes. Queue the
-                        // next mutation behind this ACK before sleeping for
-                        // client work. The create client is awaiting our reply.
-                        if (catalog.op == .mount or catalog.op == .create) {
+                        // Stage the next name or label fragment behind the
+                        // ACK. The client waits for the entire operation.
+                        if (catalog.op != .idle and catalog.op != .scan) {
                             const len = try catalog.command(&self.volume_command);
                             self.volume_len.store(len, .release);
                             @memcpy(self.response[0..6], "1 A V\n");

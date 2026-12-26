@@ -296,7 +296,7 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     if (server.pool) |pool| {
         for (pool.extra) |*peer| extra += peer.detached.entryExtra();
     }
-    const bytes = try std.heap.page_allocator.alloc(u8, count * (1024 + 64 * mounts_api.limit) + extra);
+    const bytes = try std.heap.page_allocator.alloc(u8, count * (1024 + (64 + mounts_api.name_max) * mounts_api.limit) + extra);
     defer std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');

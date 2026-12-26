@@ -211,6 +211,7 @@ fn move(fd: i32, target: i32) !void {
 const wire = @import("volume_wire.zig");
 const attribute = "trusted.wick.labels";
 var incoming: wire.Packet = .{};
+var name_parts: wire.NameParts = .{};
 
 fn inventory(fd: i32, io: Io, dir: Io.Dir, name: []const u8) !void {
     const selected = try dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true });
@@ -228,7 +229,13 @@ fn inventory(fd: i32, io: Io, dir: Io.Dir, name: []const u8) !void {
             try grant(fd);
         }
     }
-    try send(fd, name);
+    var rest = name;
+    while (rest.len > wire.tail_max) : (rest = rest[wire.name_chunk..]) {
+        var line: [2 + wire.name_chunk]u8 = undefined;
+        try send(fd, try std.fmt.bufPrint(&line, "N {s}", .{rest[0..wire.name_chunk]}));
+        try grant(fd);
+    }
+    try send(fd, rest);
     try grant(fd);
 }
 
@@ -265,16 +272,19 @@ pub fn change(frame: []const u8) !bool {
         return error.InvalidVolumeRequest;
     // A single supervisor serializes complete requests for this disk.
     const value = frame[6 .. frame.len - 1];
-    if (frame[4] == 'T') {
-        incoming.append(value) catch {
+    if (frame[4] == 'N' or frame[4] == 'T') {
+        const result = if (frame[4] == 'N') name_parts.append(value) else if (name_parts.len == 0) incoming.append(value) else error.BadVolumeChunk;
+        result catch {
             incoming.len = 0;
+            name_parts.len = 0;
             return false;
         };
         return true;
     }
     defer incoming.len = 0;
+    const name = name_parts.finish(value) catch return false;
     if ((frame[4] == 'M') != (incoming.len > 0)) return false;
-    mutate(io, dir, frame[4], value) catch return false;
+    mutate(io, dir, frame[4], name) catch return false;
     return true;
 }
 

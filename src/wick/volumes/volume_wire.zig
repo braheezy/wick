@@ -2,6 +2,35 @@
 // chunk before a labeled create (M) or before one inventory name.
 // 18 bytes expand to 24, leaving room for "1 V T " and LF in 32 bytes.
 const std = @import("std");
+// Wick volume protocol v1 extension. N stages exactly 23 name bytes.
+// This leaves a 2..24 byte suffix in the original command or inventory
+// record, so even a trailing "-" cannot be mistaken for end of inventory.
+const mounts = @import("../container/mount.zig");
+pub const name_chunk = 23;
+pub const tail_max = 24;
+pub const NameParts = struct {
+    bytes: [mounts.name_max]u8 = undefined,
+    len: usize = 0,
+
+    pub fn append(self: *NameParts, part: []const u8) !void {
+        if (part.len != name_chunk or self.len + name_chunk + 2 > self.bytes.len)
+            return error.BadVolumeChunk;
+        @memcpy(self.bytes[self.len..][0..part.len], part);
+        self.len += part.len;
+    }
+
+    // The returned slice is borrowed until the next append or finish.
+    pub fn finish(self: *NameParts, tail: []const u8) ![]const u8 {
+        defer self.len = 0;
+        if (tail.len < 2 or tail.len > tail_max or self.len + tail.len > self.bytes.len)
+            return error.InvalidVolumeName;
+        @memcpy(self.bytes[self.len..][0..tail.len], tail);
+        const name = self.bytes[0 .. self.len + tail.len];
+        if (!mounts.validName(name)) return error.InvalidVolumeName;
+        return name;
+    }
+};
+
 pub const maximum = 2048;
 pub const chunk = 18;
 const encoded = std.base64.standard.Encoder.calcSize(chunk);

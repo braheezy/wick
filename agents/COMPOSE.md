@@ -1582,7 +1582,7 @@ Short dependencies imply startup order only.
 The [pool](DETACHED.md#configurable-service-pool) supports 1 to 1000 slots,
 up to 128 distinct image bases,
 one private network, [local TCP and UDP ports](#local-tcp-and-udp-ports) and up to eight mounts per service. Projects sharing a bridge must agree on its name and have distinct service aliases. Service names must be DNS labels, container
-names at most 64 bytes and resolved volume names at most 24 bytes. Only the selected local tag is compared. Remote tag
+names at most 64 bytes and resolved volume names at most 255 bytes. Only the selected local tag is compared. Remote tag
 updates require a separate pull. Pool transfers run on a separate worker. Concurrent image
 mutations can return 409. Managed container identity is session-local. Image and volume
 stores persist when the same paths are reused.

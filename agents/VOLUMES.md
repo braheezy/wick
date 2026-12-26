@@ -28,7 +28,7 @@ The [control protocol](../src/wick/volumes/volume_wire.zig) sends 18-byte chunks
 base64 in `1 V T` frames. Each chunk requires a guest acknowledgement
 before the next chunk or the final `1 V M <name>` request. The boot scan
 sends the same chunks before the associated volume name under individual
-inventory grants. Unlabeled volumes retain the original wire format.
+inventory grants. Names longer than 24 bytes use acknowledged `1 V N`\nframes of 23 bytes each after any labels. The final 2–24 bytes use the\noriginal create, delete or inventory record. Short names keep the original wire format.
 The host validates guest JSON before serving list and inspect results.
 Only metadata uses these frames. Container data stays on guest ext4.
 
@@ -135,7 +135,7 @@ services before SIGTERM and the remaining disk checks.
   requesting directory creation. The guest confirms each name separately.
   A failure cancels the container create and preserves confirmed volumes.
   Use trusted images while isolation work is pending.
-- Names are 2–24 ASCII characters starting with an alphanumeric character.
+- Names are 2–255 ASCII characters starting with an alphanumeric character.
   Subsequent characters can also include dot, underscore and hyphen.
 - Targets are absolute directory paths up to 256 bytes and 16 components.
   Symlinks are rejected. Nonempty targets require explicit `volume-nocopy`.

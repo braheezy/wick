@@ -10,15 +10,16 @@ const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
 // Project-scoped named volumes always contain an underscore. Keep the
-// opaque ID disjoint from those names and within the existing wire limit.
+// opaque ID disjoint from those names and stable across volume protocol changes.
 const prefix = "anon";
+const anonymous_len = prefix.len + 2 * 10;
 const Inspect = struct {
     Id: Str,
     Mounts: []const struct { Type: Str, Name: Str, Destination: Str },
 };
 
 fn generated(name: Str) bool {
-    if (name.len != mounts.name_max or !std.mem.startsWith(u8, name, prefix)) return false;
+    if (name.len != anonymous_len or !std.mem.startsWith(u8, name, prefix)) return false;
     for (name[prefix.len..]) |byte| if (!std.ascii.isHex(byte)) return false;
     return true;
 }
@@ -27,7 +28,7 @@ fn fresh(arena: Allocator) !Str {
     var random: [10]u8 = undefined;
     std.c.arc4random_buf(&random, random.len);
     const hex = std.fmt.bytesToHex(random, .lower);
-    comptime std.debug.assert(prefix.len + hex.len == mounts.name_max);
+    comptime std.debug.assert(prefix.len + hex.len == anonymous_len);
     return arena.dupe(u8, prefix ++ hex);
 }
 

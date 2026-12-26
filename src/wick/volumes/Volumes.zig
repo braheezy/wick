@@ -30,7 +30,7 @@ const View = struct {
 
     pub fn jsonStringify(self: View, writer: *std.json.Stringify) !void {
         const name = self.item.slice();
-        var buf: [64]u8 = undefined;
+        var buf: ["/image/cache/wick-volumes/".len + mounts.name_max]u8 = undefined;
         const path = std.fmt.bufPrint(&buf, "/image/cache/wick-volumes/{s}", .{name}) catch unreachable;
         try writer.write(.{
             .Name = name,
@@ -50,6 +50,8 @@ copy: @import("../copy/Transaction.zig") = .{},
 fd: i32 = -1,
 pending: Name = .{},
 inventory: wire.Packet = .{},
+parts: wire.NameParts = .{},
+name_sent: usize = 0,
 sent: usize = 0,
 remaining: [mounts.limit]Name = undefined,
 left: usize = 0,
@@ -123,7 +125,7 @@ pub fn mount(self: *Volumes, fd: i32, name: []const u8) !bool {
 }
 
 fn show(fd: i32, item: *const Name, status: []const u8) !void {
-    var buf: [256 + wire.maximum]u8 = undefined;
+    var buf: [256 + 2 * mounts.name_max + wire.maximum]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buf);
     try std.json.Stringify.value(View{ .item = item }, .{}, &writer);
     try Server.respond(fd, status, writer.buffered());
@@ -141,7 +143,7 @@ fn list(self: *const Volumes, fd: i32, path: []const u8) !void {
         if (!try query.matches(item.tags, .{})) continue;
         views[count] = .{ .item = item };
         count += 1;
-        size += 256 + item.tags.json.len;
+        size += 256 + 2 * item.len + item.tags.json.len;
     }
     const buf = try arena.allocator().alloc(u8, size);
     var writer = std.Io.Writer.fixed(buf);
@@ -225,8 +227,11 @@ pub fn command(self: *const Volumes, output: []u8) !usize {
         const text = wire.encode(data[self.sent..], &encoded);
         return (try std.fmt.bufPrint(output, "1 V T {s}\n", .{text})).len;
     }
+    const rest = self.pending.slice()[self.name_sent..];
+    if (rest.len > wire.tail_max)
+        return (try std.fmt.bufPrint(output, "1 V N {s}\n", .{rest[0..wire.name_chunk]})).len;
     const action: u8 = if (self.op == .remove) 'D' else if (data.len != 0) 'M' else 'C';
-    return (try std.fmt.bufPrint(output, "1 V {c} {s}\n", .{ action, self.pending.slice() })).len;
+    return (try std.fmt.bufPrint(output, "1 V {c} {s}\n", .{ action, rest })).len;
 }
 
 fn finishCheckpoint(wb: *Server.Writeback, applying: bool) !void {
@@ -235,6 +240,29 @@ fn finishCheckpoint(wb: *Server.Writeback, applying: bool) !void {
         if (wb.apply_required) return;
     }
     try wb.commit();
+}
+
+fn scanReply(self: *Volumes, data: []const u8) !void {
+    if (std.mem.cutPrefix(u8, data, "N ")) |text| return self.parts.append(text);
+    if (std.mem.cutPrefix(u8, data, "T ")) |text| {
+        if (self.parts.len != 0) return error.BadVolumeInventory;
+        return self.inventory.append(text);
+    }
+    if (std.mem.eql(u8, data, "-")) {
+        if (self.inventory.len != 0 or self.parts.len != 0) return error.BadVolumeInventory;
+        self.op = .idle;
+        return;
+    }
+    var item = try Name.init(try self.parts.finish(data));
+    errdefer item.tags.clear();
+    if (self.inventory.len != 0) {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.heap.smp_allocator, self.inventory.bytes[0..self.inventory.len], .{});
+        defer parsed.deinit();
+        item.tags = try labels.Stored.volume(parsed.value);
+        self.inventory.len = 0;
+    }
+    try self.add(item);
+    return;
 }
 
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
@@ -248,24 +276,7 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         self.op = .idle;
         return;
     }
-    if (self.op == .scan) {
-        if (std.mem.cutPrefix(u8, data, "T ")) |text| return self.inventory.append(text);
-        if (std.mem.eql(u8, data, "-")) {
-            if (self.inventory.len != 0) return error.BadVolumeInventory;
-            self.op = .idle;
-            return;
-        }
-        var item = try Name.init(data);
-        errdefer item.tags.clear();
-        if (self.inventory.len != 0) {
-            const parsed = try std.json.parseFromSlice(std.json.Value, std.heap.smp_allocator, self.inventory.bytes[0..self.inventory.len], .{});
-            defer parsed.deinit();
-            item.tags = try labels.Stored.volume(parsed.value);
-            self.inventory.len = 0;
-        }
-        try self.add(item);
-        return;
-    }
+    if (self.op == .scan) return self.scanReply(data);
     if (self.op == .initialize or self.op == .snapshot or self.op == .apply) {
         const wb = server.writeback orelse return error.UnexpectedVolumeReply;
         wb.access.store(0, .release);
@@ -307,6 +318,11 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         self.sent = @min(self.sent + wire.chunk, self.pending.tags.json.len);
         return;
     }
+    if (self.pending.len - self.name_sent > wire.tail_max and std.mem.eql(u8, data, "+")) {
+        self.name_sent += wire.name_chunk;
+        return;
+    }
+    self.name_sent = 0;
     if (self.op == .mount and self.left > 0 and std.mem.eql(u8, data, "+")) {
         try self.add(self.pending);
         server.detached.volumeCreated(self.pending.slice());
@@ -437,4 +453,47 @@ test "labeled create holds its response until the guest commits the directory" {
     try catalog.reply(&server, "!");
     try t.expect(catalog.op == .idle and catalog.count == 0);
     try t.expectEqual(0, catalog.pending.tags.json.len);
+}
+
+test "long names survive command acknowledgements and restart inventory" {
+    const t = std.testing;
+    var server = Server{ .listener = -1 };
+    var catalog = &server.volume_store;
+    defer catalog.clear();
+    const bytes: [mounts.name_max]u8 = @splat('a');
+    for ([_][]const u8{ "nextcloud-postgres_nc_data", "nextcloud-postgres_db_data", bytes[0..24], bytes[0..25], bytes[0..47], &bytes }) |name| {
+        catalog.begin();
+        try catalog.reply(&server, "-");
+        try t.expect(try catalog.mount(-1, name));
+        var frame: [32]u8 = undefined;
+        var restored = Volumes{ .op = .scan };
+        defer restored.clear();
+        while (true) {
+            const line = frame[0..try catalog.command(&frame)];
+            try t.expectEqual('\n', line[line.len - 1]);
+            if (line[4] == 'C') {
+                try restored.scanReply(line[6 .. line.len - 1]);
+                break;
+            }
+            try t.expectEqual('N', line[4]);
+            try restored.scanReply(line[4 .. line.len - 1]);
+            try catalog.reply(&server, "+");
+        }
+        try restored.scanReply("-");
+        try t.expectEqualStrings(name, restored.names[0].slice());
+    }
+}
+
+test "inventory rejects incomplete or oversized volume names" {
+    const t = std.testing;
+    var catalog = Volumes{ .op = .scan };
+    try t.expectError(error.BadVolumeChunk, catalog.scanReply("N partial"));
+    const part = "N abcdefghijklmnopqrstuvw";
+    try catalog.scanReply(part);
+    try t.expectError(error.BadVolumeInventory, catalog.scanReply("-"));
+    try t.expectError(error.BadVolumeInventory, catalog.scanReply("T e30="));
+    try t.expectError(error.InvalidVolumeName, catalog.scanReply("../bad"));
+    for (0..mounts.name_max / wire.name_chunk) |_| try catalog.scanReply(part);
+    try t.expectError(error.BadVolumeChunk, catalog.scanReply(part));
+    try t.expectError(error.InvalidVolumeName, catalog.scanReply("789"));
 }
