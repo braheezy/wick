@@ -84,7 +84,8 @@ docker run --rm --mount "type=bind,source=$PWD,target=/workspace,readonly" \
   under a temporary name at the pinned root, then renames it beneath that
   root without following symlinks or replacing an existing name. Guest
   ownership is synthetic. chmod, timestamp updates, links and executable
-  mappings are unsupported.
+  mappings are unsupported. Filesystem capacity and available space come
+  from the mounted Mac filesystem via FUSE STATFS.
   Name matching within a directory follows the host filesystem.
 - Path walks reject symlinks. Project lookups reject multiply linked files.
   An already open file remains pinned across replacement. Avoid moving

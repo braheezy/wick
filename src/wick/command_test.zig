@@ -17,7 +17,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (std.os.linux.getrandom(&bytes, bytes.len, 1) != bytes.len) return error.RandomNotReady;
         const maps = try cwd.openFile(io, "/proc/self/smaps", .{});
         defer maps.close(io);
-        if (cwd.statFile(io, "/proc/sys", .{})) |_| {
+        if (cwd.statFile(io, "/proc/sys/kernel", .{})) |_| {
             return error.GlobalProcVisible;
         } else |err| if (err != error.FileNotFound) return err;
         if (std.os.linux.getpid() != 1) return error.MissingPidNamespace;

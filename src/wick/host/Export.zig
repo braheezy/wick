@@ -665,7 +665,7 @@ fn guardedRequest(context: *anyopaque, header: fs.Input, body: []const u8, reply
         switch (header.opcode) {
             abi.FUSE_LOOKUP => if (body.len != tree.single_len + 1 or body[tree.single_len] != 0 or
                 !std.mem.eql(u8, body[0..tree.single_len], tree.single[0..tree.single_len])) return reply.fail(.NOENT),
-            abi.FUSE_GETATTR, abi.FUSE_FORGET => {},
+            abi.FUSE_GETATTR, abi.FUSE_FORGET, abi.FUSE_STATFS => {},
             else => return reply.fail(.ACCES),
         }
     }
@@ -734,26 +734,8 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
             if (body.len != @sizeOf(abi.fuse_forget_in)) return;
             self.forget(node.id, fs.decode(abi.fuse_forget_in, body).nlookup);
         },
-        abi.FUSE_GETATTR => {
-            if (body.len != @sizeOf(abi.fuse_getattr_in)) return reply.fail(.INVAL);
-            if (self.cache != null and !node.directory and node.opens == 0) {
-                const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
-                return reply.put(abi.fuse_attr_out{ .attr = self.attr(node.id, stat) });
-            }
-            if (!self.requireFd(node, reply)) return;
-            var stat: c.Stat = undefined;
-            if (self.changes) |changes| {
-                if (!node.directory and node.opens != 0) changes.requestPolls();
-            }
-            const started = self.begin();
-            const result = c.fstat(node.fd, &stat);
-            self.end(.getattr, started);
-            if (result != 0) return reply.fail(.IO);
-            reply.put(abi.fuse_attr_out{
-                .attr_valid_nsec = self.attr_ns,
-                .attr = self.attr(node.id, stat),
-            });
-        },
+        abi.FUSE_STATFS => self.statfs(node, body, reply),
+        abi.FUSE_GETATTR => self.getattr(node, body, reply),
         abi.FUSE_OPEN, abi.FUSE_OPENDIR => {
             if (body.len != @sizeOf(abi.fuse_open_in)) return reply.fail(.INVAL);
             if (reply.capacity < @sizeOf(abi.fuse_open_out)) return reply.fail(.INVAL);
@@ -863,6 +845,46 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
         abi.FUSE_RELEASE, abi.FUSE_RELEASEDIR => self.release(node, header.opcode, body, reply),
         else => reply.fail(.NOSYS),
     }
+}
+
+fn getattr(self: *Export, node: *Node, body: []const u8, reply: *Reply) void {
+    if (body.len != @sizeOf(abi.fuse_getattr_in)) return reply.fail(.INVAL);
+    if (self.cache != null and !node.directory and node.opens == 0) {
+        const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
+        return reply.put(abi.fuse_attr_out{ .attr = self.attr(node.id, stat) });
+    }
+    if (!self.requireFd(node, reply)) return;
+    var stat: c.Stat = undefined;
+    if (self.changes) |changes| {
+        if (!node.directory and node.opens != 0) changes.requestPolls();
+    }
+    const started = self.begin();
+    const result = c.fstat(node.fd, &stat);
+    self.end(.getattr, started);
+    if (result != 0) return reply.fail(.IO);
+    reply.put(abi.fuse_attr_out{
+        .attr_valid_nsec = self.attr_ns,
+        .attr = self.attr(node.id, stat),
+    });
+}
+
+// Linux v6.8 include/uapi/linux/fuse.h fuse_statfs_out and macOS
+// sys/mount.h statfs. Expose counts only, never Mac paths or volume IDs.
+fn statfs(self: *Export, node: *Node, body: []const u8, reply: *Reply) void {
+    if (body.len != 0 or reply.capacity < @sizeOf(abi.fuse_statfs_out)) return reply.fail(.INVAL);
+    if (!self.requireFd(node, reply)) return;
+    var disk = sdk.struct_statfs{};
+    if (sdk.fstatfs(node.fd, &disk) != 0) return reply.fail(.IO);
+    reply.put(abi.fuse_statfs_out{ .st = .{
+        .blocks = disk.f_blocks,
+        .bfree = disk.f_bfree,
+        .bavail = disk.f_bavail,
+        .files = disk.f_files,
+        .ffree = disk.f_ffree,
+        .bsize = disk.f_bsize,
+        .frsize = disk.f_bsize,
+        .namelen = sdk.NAME_MAX,
+    } });
 }
 
 fn attr(self: *const Export, id: u64, stat: c.Stat) abi.fuse_attr {
@@ -2528,4 +2550,34 @@ test "writable project directories reject traversal, stale parents and nonempty 
     request(&tree, child, prefix ++ "escape\x00", &reply);
     try t.expectEqual(-@as(i32, @backingInt(std.os.linux.E.STALE)), reply.status);
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside/escape", .{}));
+}
+
+test "STATFS returns filesystem counts from the pinned bind and validates frames" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var tree = Export{};
+    try tree.adoptProject(try pin(path));
+    defer tree.deinit();
+    tree.access.store(1, .release);
+    const input = fs.Input{ .nodeid = project_id, .opcode = abi.FUSE_STATFS };
+    var reply = Reply{};
+    request(&tree, input, "", &reply);
+    try t.expectEqual(0, reply.status);
+    // Linux v6.8 include/uapi/linux/fuse.h fuse_kstatfs, FUSE 7.31.
+    const data = reply.payload();
+    try t.expectEqual(80, reply.len - Reply.header_size);
+    var disk = sdk.struct_statfs{};
+    try t.expectEqual(0, sdk.fstatfs(tmp.dir.handle, &disk));
+    try t.expectEqual(disk.f_blocks, std.mem.readInt(u64, data[0..8], .little));
+    try t.expectEqual(disk.f_bsize, std.mem.readInt(u32, data[40..44], .little));
+    try t.expectEqual(disk.f_bsize, std.mem.readInt(u32, data[48..52], .little));
+    reply = .{ .capacity = 79 };
+    request(&tree, input, "", &reply);
+    try t.expect(reply.status < 0);
+    reply = .{};
+    request(&tree, input, "x", &reply);
+    try t.expect(reply.status < 0);
 }

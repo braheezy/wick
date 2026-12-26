@@ -46,7 +46,11 @@ def exercise(home):
                 assert run("exec", name, "hostname") == hostname
                 assert run("exec", name, "cat", "/etc/hostname") == hostname
                 assert run("exec", name, "sh", "-ec",
-                           'echo "$HOSTNAME" >/dev/stdout; test ! -e /proc/sys') == hostname
+                           'echo "$HOSTNAME" >/dev/stdout; test ! -e /proc/sys/kernel; '
+                           'test ! -e /sys/kernel; test ! -w /sys/devices/system/cpu/online; '
+                           'grep -q "^cpu " /proc/stat; grep -q "^MemTotal" /proc/meminfo; '
+                           'grep -q "^processor" /proc/cpuinfo; grep -q " /proc proc ro," /proc/mounts; '
+                           'grep -q "^0" /sys/devices/system/cpu/online') == hostname
                 assert run("exec", name, "id", "-u") == "65534"
                 return port
             except OSError:

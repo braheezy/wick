@@ -593,9 +593,14 @@ together with network publication, data persistence and clean restart.
 
 ## Image process policy
 
-Each image gets a read-only, nosuid, nodev, noexec proc mount with
-`subset=pid` in its PID and mount namespaces. Mount targets at or below
-/proc are reserved. Redis uses [its ARM64 copy-on-write check](https://github.com/redis/redis/blob/unstable/src/syscheck.c)
+Each image gets a read-only, nosuid, nodev, noexec proc mount in its
+PID and mount namespaces. The launcher keeps process entries, kernel
+symlinks (including /proc/mounts), stat, cpuinfo, meminfo, uptime and
+loadavg. Other global files and directories are covered with empty
+read-only mounts before the entrypoint runs. The /sys view includes
+only the CPU subtree. These counters describe the Linux VM and may
+include other workloads. They do not describe macOS or enforce container
+resource limits. Mount targets at or below /proc are reserved. Redis uses [its ARM64 copy-on-write check](https://github.com/redis/redis/blob/unstable/src/syscheck.c)
 to read /proc/self/smaps. Isolated network namespaces bring up loopback
 without an external interface.
 

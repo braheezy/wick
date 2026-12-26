@@ -352,18 +352,10 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, s
     std.process.exit(127);
 }
 
-// Linux 6.12.121 fs/proc/root.c, subset=pid. Mount only after clone
-// created the container PID and mount namespaces. Hide global proc files
-// and keep the per-process view read-only, including during later execs.
+// Linux 6.12.121 fs/proc/root.c. Mount only after clone created the
+// container PID and mount namespaces. No image code runs before masking.
 fn processes(io: Io, root: Io.Dir) !void {
-    root.createDir(io, "proc", .default_dir) catch |err| {
-        if (err != error.PathAlreadyExists) return err;
-    };
-    const target = try root.openDir(io, "proc", .{ .follow_symlinks = false, .iterate = true });
-    target.close(io);
-    const flags = linux.MS.NOSUID | linux.MS.NODEV | linux.MS.NOEXEC | linux.MS.RDONLY;
-    if (linux.mount("proc", "/proc", "proc", flags, @intFromPtr("subset=pid")) != 0)
-        return error.ProcessMount;
+    try @import("system_view.zig").mount(io, root);
 }
 
 // Linux v6.12 Documentation/admin-guide/devices.txt, character major 1.
@@ -767,7 +759,7 @@ pub const LaunchRecord = struct {
 // Documentation/networking/ip-sysctl.rst, ip_unprivileged_port_start.
 // Only IMG creates a fresh netns. Temporarily mount proc on the trusted
 // staging mountpoint before entering the image. The image still gets
-// read-only subset=pid procfs and an empty capability set.
+// filtered read-only procfs and an empty capability set.
 fn privatePorts() !void {
     const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
     if (linux.mount("proc", "/mnt", "proc", flags, 0) != 0) return error.NetworkProcMount;
