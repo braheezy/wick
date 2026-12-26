@@ -25,7 +25,7 @@ EXCEPTIONS = {
     "fixture.zig:main": (66, 120),
     "guest/rootfs.zig:run": (67, 120),
     "guest/service.zig:receive": (68, 120),
-    "host/Export.zig:request": (109, 190),
+    "host/Export.zig:request": (104, 182),
     "host/launcher.zig:main": (323, 491),
     "host/launcher.zig:bootGuest": (118, 220),
     "host/launcher.zig:run": (157, 265),

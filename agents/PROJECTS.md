@@ -78,10 +78,13 @@ docker run --rm --mount "type=bind,source=$PWD,target=/workspace,readonly" \
   The worker checks the active grant on each mutation. The guest clones
   the selected tree before chroot and attaches it through directory handles
   with device nodes, setuid and execution disabled.
-- Use regular files and existing directories. Guest operations include
-  create, truncate, positional writes, fsync, rename and unlink. New files
-  use host mode 0600. Guest ownership is synthetic. Directory creation,
-  chmod, timestamp updates, links and executable mappings are unsupported.
+- Writable binds support file creation, truncation, positional writes,
+  fsync, rename, unlink, mkdir and rmdir. New files use host mode 0600
+  and new directories use 0700. For nested mkdir, Wick stages a directory
+  under a temporary name at the pinned root, then renames it beneath that
+  root without following symlinks or replacing an existing name. Guest
+  ownership is synthetic. chmod, timestamp updates, links and executable
+  mappings are unsupported.
   Name matching within a directory follows the host filesystem.
 - Path walks reject symlinks. Project lookups reject multiply linked files.
   An already open file remains pinned across replacement. Avoid moving

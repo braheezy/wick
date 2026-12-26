@@ -724,15 +724,7 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
     const node = self.find(header.nodeid) orelse return reply.fail(.NOENT);
     switch (header.opcode) {
         abi.FUSE_LOOKUP => self.lookup(node, body, reply),
-        abi.FUSE_WRITE, abi.FUSE_SETATTR, abi.FUSE_CREATE, abi.FUSE_RENAME, abi.FUSE_RENAME2, abi.FUSE_UNLINK => {
-            if (!self.writable()) return reply.fail(.ROFS);
-            switch (header.opcode) {
-                abi.FUSE_WRITE => self.writeData(node, body, reply),
-                abi.FUSE_SETATTR => self.resize(node, body, reply),
-                abi.FUSE_CREATE => self.create(node, body, reply),
-                else => self.changeName(node, header.opcode, body, reply),
-            }
-        },
+        abi.FUSE_WRITE, abi.FUSE_SETATTR, abi.FUSE_CREATE, abi.FUSE_RENAME, abi.FUSE_RENAME2, abi.FUSE_UNLINK, abi.FUSE_MKDIR, abi.FUSE_RMDIR => self.mutate(node, header.opcode, body, reply),
         abi.FUSE_FSYNC => {
             if (body.len != @sizeOf(abi.fuse_fsync_in)) return reply.fail(.INVAL);
             if (!validHandle(node, fs.decode(abi.fuse_fsync_in, body).fh)) return reply.fail(.BADF);
@@ -2053,6 +2045,82 @@ fn resize(self: *Export, node: *Node, body: []const u8, reply: *Reply) void {
     reply.put(abi.fuse_attr_out{ .attr = self.attr(node.id, stat) });
 }
 
+fn mutate(self: *Export, node: *Node, opcode: u32, body: []const u8, reply: *Reply) void {
+    if (!self.writable()) return reply.fail(.ROFS);
+    switch (opcode) {
+        abi.FUSE_WRITE => self.writeData(node, body, reply),
+        abi.FUSE_SETATTR => self.resize(node, body, reply),
+        abi.FUSE_CREATE => self.create(node, body, reply),
+        abi.FUSE_MKDIR, abi.FUSE_RMDIR => self.directoryChange(node, opcode, body, reply),
+        else => self.changeName(node, opcode, body, reply),
+    }
+}
+
+// Linux v6.8 include/uapi/linux/fuse.h, FUSE_MKDIR and FUSE_RMDIR.
+// As for CREATE, guest mode bits do not grant access to other Mac users.
+fn directoryChange(self: *Export, parent: *Node, opcode: u32, body: []const u8, reply: *Reply) void {
+    const create_dir = opcode == abi.FUSE_MKDIR;
+    const prefix: usize = if (create_dir) @sizeOf(abi.fuse_mkdir_in) else 0;
+    if (body.len <= prefix or body[body.len - 1] != 0) return reply.fail(.INVAL);
+    var buffer: PathPool.Buffer = undefined;
+    const path = self.childPath(parent, body[prefix .. body.len - 1], &buffer) catch return reply.fail(.INVAL);
+    const root = self.nodes[0].fd;
+    if (parent != &self.nodes[0]) {
+        var parent_buffer: PathPool.Buffer = undefined;
+        const relative = self.paths.load(parent.path, &parent_buffer);
+        const fd = sdk.openat(root, relative.ptr, confined | sdk.O_DIRECTORY);
+        if (fd < 0) return reply.fail(.STALE);
+        defer close(fd);
+        if (!parent.identity.matches(fd)) return reply.fail(.STALE);
+    }
+    if (!create_dir) {
+        if (sdk.unlinkat(root, path.ptr, sdk.AT_RESOLVE_BENEATH | sdk.AT_SYMLINK_NOFOLLOW_ANY | sdk.AT_REMOVEDIR) != 0)
+            return reply.fail(directoryError());
+        return;
+    }
+    if (reply.capacity < @sizeOf(abi.fuse_entry_out)) return reply.fail(.INVAL);
+    if (self.live >= cache_limit or self.paths.pressured(reserve)) return reply.fail(.MFILE);
+    if (makeDirectory(root, path)) |err| return reply.fail(err);
+    const entry = self.resolvePath(path, false) catch return reply.fail(.IO);
+    if (!self.find(entry.nodeid).?.directory) {
+        self.forget(entry.nodeid, 1);
+        return reply.fail(.STALE);
+    }
+    reply.put(entry);
+}
+
+// macOS SDK sys/stat.h mkdirat has no RESOLVE_BENEATH. Create a single
+// component at the pinned root, then install nested directories with the
+// same atomic, symlink-free path walk as rename. Never use a moved parent.
+fn makeDirectory(root: c_int, path: [:0]const u8) ?std.os.linux.E {
+    if (std.mem.indexOfScalar(u8, path, '/') == null) {
+        if (sdk.mkdirat(root, path.ptr, 0o700) != 0) return directoryError();
+        return null;
+    }
+    var nonce: [16]u8 = undefined;
+    sdk.arc4random_buf(&nonce, nonce.len);
+    const temp = ".wick-mkdir-" ++ std.fmt.bytesToHex(nonce, .lower) ++ "\x00";
+    if (sdk.mkdirat(root, temp, 0o700) != 0) return directoryError();
+    const flags = sdk.RENAME_RESOLVE_BENEATH | sdk.RENAME_NOFOLLOW_ANY | sdk.RENAME_EXCL;
+    if (sdk.renameatx_np(root, temp, root, path.ptr, flags) == 0) return null;
+    const err = directoryError();
+    _ = sdk.unlinkat(root, temp, sdk.AT_REMOVEDIR);
+    return err;
+}
+
+fn directoryError() std.os.linux.E {
+    return switch (c._errno().*) {
+        sdk.EEXIST => .EXIST,
+        sdk.ENOENT => .NOENT,
+        sdk.ENOTDIR => .NOTDIR,
+        sdk.ENOTEMPTY => .NOTEMPTY,
+        sdk.ENOSPC => .NOSPC,
+        sdk.EROFS => .ROFS,
+        sdk.ENAMETOOLONG => .NAMETOOLONG,
+        else => .ACCES,
+    };
+}
+
 fn create(self: *Export, parent: *Node, body: []const u8, reply: *Reply) void {
     const prefix = @sizeOf(abi.fuse_create_in);
     if (reply.capacity < @sizeOf(Created) or body.len <= prefix or body[body.len - 1] != 0)
@@ -2410,4 +2478,54 @@ test "managed tree IDs separate mounts and reject stale lookups after slot reuse
     try table.install(255, &tree);
     try std.testing.expect(tree.find(old) == null);
     try std.testing.expect(tree.find(nodes[0].id) == &nodes[0]);
+}
+
+test "writable project directories reject traversal, stale parents and nonempty removal" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "root", .default_dir);
+    const path = try tmp.dir.realPathFileAlloc(t.io, "root", t.allocator);
+    defer t.allocator.free(path);
+    var tree = Export{};
+    try tree.adoptProject(try pin(path));
+    defer tree.deinit();
+    const make = fs.Input{ .nodeid = project_id, .opcode = abi.FUSE_MKDIR };
+    const remove = fs.Input{ .nodeid = project_id, .opcode = abi.FUSE_RMDIR };
+    const prefix = "\xED\x01\x00\x00\x12\x00\x00\x00";
+    const body = prefix ++ "versions\x00";
+    var reply = Reply{};
+    tree.access.store(1, .release);
+    request(&tree, make, body, &reply);
+    try t.expectEqual(-@as(i32, @backingInt(std.os.linux.E.ROFS)), reply.status);
+    tree.access.store(2, .release);
+    for ([_][]const u8{ prefix, prefix ++ "../escape\x00", prefix ++ "a\x00b\x00", prefix ++ "bad" }) |bad| {
+        reply = .{};
+        request(&tree, make, bad, &reply);
+        try t.expectEqual(-@as(i32, @backingInt(std.os.linux.E.INVAL)), reply.status);
+    }
+    reply = .{};
+    request(&tree, make, body, &reply);
+    try t.expectEqual(0, reply.status);
+    const id = std.mem.readInt(u64, reply.payload()[0..8], .little);
+    try t.expectEqual(id, try tree.testLookup(project_id, "versions"));
+    const child = fs.Input{ .nodeid = id, .opcode = abi.FUSE_MKDIR };
+    reply = .{};
+    request(&tree, child, prefix ++ "nested\x00", &reply);
+    try t.expectEqual(0, reply.status);
+    reply = .{};
+    request(&tree, child, prefix ++ "nested\x00", &reply);
+    try t.expectEqual(-@as(i32, @backingInt(std.os.linux.E.EXIST)), reply.status);
+    reply = .{};
+    request(&tree, remove, "versions\x00", &reply);
+    try t.expectEqual(-@as(i32, @backingInt(std.os.linux.E.NOTEMPTY)), reply.status);
+    reply = .{};
+    request(&tree, .{ .nodeid = id, .opcode = abi.FUSE_RMDIR }, "nested\x00", &reply);
+    try t.expectEqual(0, reply.status);
+    try tmp.dir.rename("root/versions", tmp.dir, "outside", t.io);
+    try tmp.dir.symLink(t.io, "../outside", "root/versions", .{});
+    reply = .{};
+    request(&tree, child, prefix ++ "escape\x00", &reply);
+    try t.expectEqual(-@as(i32, @backingInt(std.os.linux.E.STALE)), reply.status);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside/escape", .{}));
 }

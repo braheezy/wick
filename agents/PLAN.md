@@ -295,7 +295,7 @@ docker run --rm -v "$PWD:/workspace" -w /workspace alpine ls
 
 **Developer workloads verified.** [Git status and incremental C builds](PROJECTS.md#git-status-and-incremental-c-builds) matched native Git and clean ARM64 builds. In 20 warm rounds, clean status took 62.71 ms median on the bind and 15.68 ms locally. A guest-private index reduced the bind median to 41.05 ms in the probe. Rebuilding one changed translation unit took 20.52 ms on the bind and 18.79 ms locally.
 
-**Remaining scope.** Git metadata overhead is still significant. The private index is a benchmark experiment. Keep outputs guest-local and preserve host edit visibility. Guest directory creation, link semantics, multiple simultaneous mounts and broader toolchains remain open.
+**Remaining scope.** Git metadata overhead is still significant. The private index is a benchmark experiment. Keep outputs guest-local and preserve host edit visibility. Writable binds support directory creation and removal. Link semantics, multiple simultaneous mounts and broader toolchains remain open.
 
 **Done when** both sides observe creates, same-size edits, atomic replacements, renames and deletions without editor cooperation. Test symlink escapes, denied writes and concurrent changes. Verify Git status and incremental build output against clean references. Measure latency against guest-local storage before adopting caching or synchronization changes.
 
