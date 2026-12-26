@@ -40,7 +40,10 @@ pub const Progress = struct {
         while (try rows.next()) |row| {
             switch (row.tag) {
                 t.StatusResponse.vertexes => try self.vertex(row.data),
-                t.StatusResponse.logs => try self.logs.push(self.target, try p.get(row.data, t.VertexLog.msg)),
+                t.StatusResponse.logs => {
+                    const step = self.build.stepFor(try p.get(row.data, t.VertexLog.vertex));
+                    try self.logs.push(self.target, step, try p.get(row.data, t.VertexLog.msg));
+                },
                 t.StatusResponse.warnings => try write(2, try p.get(row.data, t.VertexWarning.short)),
                 else => {},
             }

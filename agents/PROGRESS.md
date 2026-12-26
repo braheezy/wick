@@ -164,7 +164,12 @@ The tracker stores up to 16,384 vertices per solve. Later updates to tracked
 vertices set `limited` if additional vertices were skipped. Operation labels
 come from a fixed vocabulary to avoid exposing Dockerfile arguments.
 Build logs and diagnostics go to stderr. With interactive progress and a
-terminal on stderr, build lines carry a colored target and dimmed output.
+terminal on stderr, build lines show the target and solve-local step number
+(e.g. `web #4  Downloading`). The target uses a different color from its
+runtime logs. The step color matches the live detail row. Two spaces separate
+the prefix from normal-brightness output. An unknown step appears as `#?`.
+Each solve buffers up to eight partial lines of 8 KiB by step. A ninth
+active step flushes a fragment before reusing its buffer.
 Plain and redirected logs retain the original bytes. Redirected
 `wick compose build --progress=layers` prints individual step transitions.
 

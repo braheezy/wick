@@ -55,6 +55,15 @@ fn phase(data: Str) !Phase {
     return .pending;
 }
 
+// VertexLog.vertex uses the same digest as Vertex.digest. Keep the
+// solve-local number stable even when several operations run at once.
+pub fn stepFor(self: *const Build, digest: Str) ?u32 {
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(digest, &hash, .{});
+    const state = self.seen.get(hash) orelse return null;
+    return state.number;
+}
+
 pub fn observe(self: *Build, arena: std.mem.Allocator, data: Str) !?Sample {
     const digest = try p.get(data, Vertex.digest);
     if (digest.len == 0) return null;
@@ -107,6 +116,9 @@ test "BuildKit tracks parallel steps, replays and late cache hits without comman
     try second.put(Vertex.digest, "b");
     try second.put(Vertex.started, "");
     try t.expectEqual(2, (try build.observe(a, second.data())).?.running);
+    try t.expectEqual(1, build.stepFor("a").?);
+    try t.expectEqual(2, build.stepFor("b").?);
+    try t.expect(build.stepFor("other") == null);
     try first.put(Vertex.completed, "");
     try t.expectEqual(1, (try build.observe(a, first.data())).?.completed);
     try first.num(Vertex.cached, 1);

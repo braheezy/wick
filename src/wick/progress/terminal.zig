@@ -53,6 +53,7 @@ const Resource = struct {
 const Row = struct {
     group: Group = .Services,
     build: ?Build = null,
+    building: bool = false,
     waiting: bool = false,
     recreated: bool = false,
     label: [200]u8 = @splat(0),
@@ -75,6 +76,13 @@ const Row = struct {
 pub const palette = [_]Str{ "\x1b[96m", "\x1b[95m", "\x1b[94m", "\x1b[93m", "\x1b[92m", "\x1b[36m" };
 pub fn tint(name: Str) Str {
     return palette[std.hash.Wyhash.hash(0, name) % palette.len];
+}
+// Reserve the service color for runtime logs. Build targets and their
+// numbered steps use the remaining colors even for a single-service build.
+pub fn buildTint(name: Str, step: ?u32) Str {
+    const base = std.hash.Wyhash.hash(0, name) % palette.len;
+    const offset = if (step) |number| 2 + (number - 1) % (palette.len - 2) else 1;
+    return palette[(base + offset) % palette.len];
 }
 project: Str,
 expanded: bool = false,
@@ -204,6 +212,7 @@ pub fn update(self: *Terminal, e: Event, now: u64) void {
         r.* = .{ .start = now, .group = group };
         copy(&r.label, label);
     }
+    r.building = eq(u8, e.action, "build");
     if (e.build) |sample| r.build = sample;
     if (e.phase == .completed and eq(u8, e.action, "build")) {
         if (r.build) |sample| {
@@ -280,7 +289,7 @@ fn row(self: *const Terminal, out: *Writer, r: *const Row, width: usize, now: u6
     const reset = self.paint("\x1b[0m");
     // The replica suffix is display-only. Logs use the service as the color key.
     const key = if (r.group == .Services) std.mem.sliceTo(r.name(), '[') else r.name();
-    try out.print("  {s}{s} {s}{s}{s}", .{ self.paint(color), mark, self.paint(tint(key)), label, reset });
+    try out.print("  {s}{s} {s}{s}{s}", .{ self.paint(color), mark, self.paint(if (r.building) buildTint(key, null) else tint(key)), label, reset });
     try out.splatByteAll(' ', n - label.len + 2);
     const status = std.mem.sliceTo(&r.status, 0);
     const span = width - n - 8;
@@ -456,7 +465,9 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
                 const sample = r.build.?;
                 var buf: [96]u8 = undefined;
                 const text = try std.fmt.bufPrint(&buf, "    #{d} {s} {s}  ({d} observed)", .{ sample.step, sample.operation, @tagName(sample.state), sample.observed });
-                try out.print("{s}\n", .{text[0..@min(text.len, width - 1)]});
+                const shown = text[0..@min(text.len, width - 1)];
+                const end = std.mem.findScalar(u8, shown[4..], ' ') orelse (shown.len - 4);
+                try out.print("{s}{s}{s}{s}\n", .{ self.paint(buildTint(r.name(), sample.step)), shown[0 .. 4 + end], self.paint("\x1b[0m"), shown[4 + end ..] });
                 self.lines += 1;
                 detail_lines -= 1;
             }

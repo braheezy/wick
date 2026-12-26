@@ -301,13 +301,45 @@ test "endpoint hyperlink closes before the service label and keeps plain text fa
     try std.testing.expectEqualStrings("  → " ++ url ++ "  api-2\n", try endpointLine(&buf, url, "api", 2, false));
 }
 
-// One buffer per solve. A frame redraw must never land inside a log line.
+// A solve can interleave chunks from several vertices. Bound partial
+// lines per solve and emit a fragment before recycling a busy slot.
 pub const BuildLogs = struct {
+    lines: [8]BuildLine = @splat(.{}),
+    next: usize = 0,
+
+    fn lineFor(self: *BuildLogs, target: Str, step: ?u32) !*BuildLine {
+        for (&self.lines) |*row| {
+            if (row.used != 0 and row.step == step) return row;
+        }
+        for (&self.lines) |*row| {
+            if (row.used == 0) return row;
+        }
+        const row = &self.lines[self.next];
+        self.next = (self.next + 1) % self.lines.len;
+        try row.flush(target);
+        return row;
+    }
+
+    pub fn push(self: *BuildLogs, target: Str, step: ?u32, bytes: Str) !void {
+        if (display == null or isatty(2) != 1) return diagnostic(2, bytes);
+        const row = try self.lineFor(target, step);
+        row.step = step;
+        try row.append(target, bytes);
+    }
+
+    pub fn finish(self: *BuildLogs, target: Str) !void {
+        for (&self.lines) |*row| {
+            if (row.used > 0) try row.flush(target);
+        }
+    }
+};
+
+const BuildLine = struct {
+    step: ?u32 = null,
     pending: [8192]u8 = @splat(0),
     used: usize = 0,
 
-    pub fn push(self: *BuildLogs, target: Str, bytes: Str) !void {
-        if (display == null or isatty(2) != 1) return diagnostic(2, bytes);
+    fn append(self: *BuildLine, target: Str, bytes: Str) !void {
         var rest = bytes;
         while (rest.len > 0) {
             const part = rest[0..@min(rest.len, self.pending.len - self.used)];
@@ -320,29 +352,47 @@ pub const BuildLogs = struct {
         }
     }
 
-    pub fn finish(self: *BuildLogs, target: Str) !void {
-        if (self.used > 0) try self.flush(target);
-    }
-
-    fn flush(self: *BuildLogs, target: Str) !void {
+    fn flush(self: *BuildLine, target: Str) !void {
         var buf: [8192 + 256]u8 = undefined;
-        const line_bytes = try buildLine(&buf, target, self.pending[0..self.used], color);
+        const line_bytes = try buildLine(&buf, target, self.step, self.pending[0..self.used], color);
         self.used = 0;
         try diagnostic(2, line_bytes);
     }
 };
 
-fn buildLine(buf: []u8, target: Str, payload: Str, styled: bool) !Str {
+fn buildLine(buf: []u8, target: Str, step: ?u32, payload: Str, styled: bool) !Str {
     const label = target[0..@min(target.len, 128)];
+    var number: [12]u8 = undefined;
+    const tag = if (step) |n| try std.fmt.bufPrint(&number, "#{d}", .{n}) else @as(Str, "#?");
     const reset: Str = if (styled) "\x1b[0m" else "";
-    return std.fmt.bufPrint(buf, "  {s}{s}{s}{s} build │ {s}{s}\n", .{
-        if (styled) terminal.tint(target) else "", label,   reset,
-        if (styled) @as(Str, "\x1b[2m") else "",   payload, reset,
+    const bold: Str = if (styled) "\x1b[1m" else "";
+    const name_color: Str = if (styled) terminal.buildTint(target, null) else "";
+    const step_color: Str = if (styled) terminal.buildTint(target, step) else "";
+    return std.fmt.bufPrint(buf, "  {s}{s}{s} {s}{s}{s}  {s}{s}\n", .{
+        bold, name_color, label, step_color, tag, reset, payload, reset,
     });
 }
 
-test "build lines retain indentation and reset dim styling" {
+test "build prefixes distinguish runtime, target and step without dimming output" {
+    const t = std.testing;
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("  web build │   Downloading\n", try buildLine(&buf, "web", "  Downloading", false));
-    try std.testing.expect(std.mem.endsWith(u8, try buildLine(&buf, "web", "ok", true), "\x1b[2m build │ ok\x1b[0m\n"));
+    try t.expectEqualStrings("  web #4    Downloading\n", try buildLine(&buf, "web", 4, "  Downloading", false));
+    try t.expectEqualStrings("  web #?  ok\n", try buildLine(&buf, "web", null, "ok", false));
+    const row = try buildLine(&buf, "web", 4, "ok", true);
+    try t.expect(std.mem.find(u8, row, terminal.tint("web")) == null);
+    try t.expect(std.mem.find(u8, row, terminal.buildTint("web", null)) != null);
+    try t.expect(std.mem.find(u8, row, terminal.buildTint("web", 4)) != null);
+    try t.expect(!std.mem.eql(u8, terminal.buildTint("web", 4), terminal.buildTint("web", 5)));
+    try t.expect(std.mem.endsWith(u8, row, "#4\x1b[0m  ok\x1b[0m\n"));
+}
+
+test "interleaved build steps keep partial lines separate" {
+    var logs = BuildLogs{};
+    for ([_]u32{ 4, 5, 4 }, [_]Str{ "down", "other", "load" }) |step, part| {
+        const row = try logs.lineFor("web", step);
+        row.step = step;
+        try row.append("web", part);
+    }
+    const row = try logs.lineFor("web", 4);
+    try std.testing.expectEqualStrings("download", row.pending[0..row.used]);
 }
