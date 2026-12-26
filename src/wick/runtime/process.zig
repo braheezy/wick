@@ -8,6 +8,7 @@ const Str = []const u8;
 const A = std.mem.Allocator;
 const fmt = std.fmt.allocPrint;
 const Options = @This();
+const Limits = @import("../container/Limits.zig");
 const eq = std.mem.eql;
 opts: @import("../compose/commands.zig").Options = .{},
 tty: bool = false,
@@ -22,6 +23,7 @@ ports: std.json.ObjectMap = .empty,
 labels: std.json.ObjectMap = .empty,
 pid: Str = "",
 privileged: bool = false,
+resources: @import("../container/mount.zig").HostConfig = .{ .NetworkMode = "default" },
 stop_signal: Str = "",
 
 fn publish(o: *Options, a: A, value: Str) !void {
@@ -79,6 +81,12 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         o.name = value;
     } else if (eq(u8, key, "--network") or eq(u8, key, "--net")) {
         o.network = value;
+    } else if (eq(u8, key, "--memory")) {
+        o.resources.Memory = @intCast(try Limits.memory(value));
+    } else if (eq(u8, key, "--cpus")) {
+        o.resources.NanoCpus = @intCast(try Limits.cpus(value));
+    } else if (eq(u8, key, "--pids-limit")) {
+        o.resources.PidsLimit = try Limits.pidLimit(value);
     } else if (eq(u8, key, "--stop-signal")) {
         _ = try @import("../transport/protocol.zig").Lifecycle.parseSignal(value);
         o.stop_signal = value;
@@ -142,6 +150,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             if (eq(u8, std.mem.sliceTo(entry, '='), "TERM")) break;
         } else try o.opts.env.append(a, "TERM=xterm");
     }
+    _ = try Limits.parse(o.resources);
     const route = if (o.name.len == 0) "/create" else try fmt(a, "/create?name={s}", .{o.name});
     const body = try std.json.Stringify.valueAlloc(a, .{
         .Image = target,
@@ -158,6 +167,9 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .AttachStdout = !o.detach,
         .AttachStderr = !o.detach,
         .HostConfig = .{
+            .Memory = o.resources.Memory,
+            .NanoCpus = o.resources.NanoCpus,
+            .PidsLimit = o.resources.PidsLimit,
             .NetworkMode = o.network,
             .AutoRemove = o.remove,
             .Binds = o.binds.items,

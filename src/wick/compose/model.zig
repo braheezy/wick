@@ -129,7 +129,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     _ = try order(selected);
     if (selection.needsBuildGraph()) try @import("build_config.zig").validateGraph(selected);
     try @import("secrets.zig").normalize(arena, &project, options.directory);
-    try @import("resources.zig").normalize(arena, &project, options.directory, diagnostic);
+    try @import("resources.zig").normalize(arena, &project, options.directory, vars.host, diagnostic);
     if (networks.count() != 0) try project.put(arena, "networks", .{ .object = networks });
     return .{ .object = project };
 }
@@ -242,7 +242,7 @@ fn normalizeService(
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
-            .labels, .label_file, .profiles, .environment, .env_file, .deploy, .scale => {},
+            .labels, .label_file, .profiles, .environment, .env_file, .deploy, .scale, .mem_limit, .cpus, .pids_limit => {},
             else => return error.UnsupportedServiceField,
         }
     }
@@ -259,6 +259,7 @@ fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope
     }
     diagnostic.field = if (service.contains("deploy")) "deploy" else "scale";
     try @import("replicas.zig").normalize(arena, service);
+    try @import("limits.zig").normalize(arena, service, diagnostic);
     if (service.contains("container_name") and @import("replicas.zig").count(service.*) > 1) {
         diagnostic.field = "container_name";
         return error.NamedServiceScale;

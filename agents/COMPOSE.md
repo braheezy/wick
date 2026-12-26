@@ -860,6 +860,15 @@ with a letter or digit. Names resembling short or full container IDs are
 reserved. Names are unique across the engine ignoring case, so a named
 service cannot scale above one replica. See the [lifecycle test](../src/wick/compose/container_name_test.py).
 
+Set `deploy.resources.limits.memory`, `cpus` and `pids` to constrain each
+container, including one-off runs. The service fields `mem_limit`, `cpus`
+and `pids_limit` must agree with any corresponding deploy limits.
+For example, `memory: 1.5G` sets a ceiling of 1,610,612,736 bytes.
+Available memory still depends on VM capacity. See the
+[controller ranges](DETACHED.md) for Wick's CPU and process limits.
+Resource reservations remain unsupported. Bind sources beginning with
+`~/` resolve against the invoking user's HOME and must already exist.
+
 Use service `scale` or `deploy.replicas` to set the desired count. If both
 appear they must agree. The default is one. Wick supports replicated mode
 and uses [private DNS round robin](NETWORK.md#private-pair-network) for

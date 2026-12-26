@@ -37,8 +37,7 @@ pub fn validate(self: Limits) !void {
         if (count == 0 or count > 4096) return error.InvalidLimits;
     }
     const bytes = self.memory_bytes;
-    if (bytes != 0 and (bytes < 6 * 1024 * 1024 or bytes > 128 * 1024 * 1024 or
-        bytes % 4096 != 0)) return error.InvalidLimits;
+    if (bytes != 0 and (bytes < 6 * 1024 * 1024 or bytes > std.math.maxInt(i64))) return error.InvalidLimits;
     // The Wick probe runs on one vCPU. Reject sub-microsecond quota fractions.
     const cpu = self.nano_cpus;
     if (cpu != 0 and (cpu < 10_000_000 or cpu > 1_000_000_000 or
@@ -77,7 +76,7 @@ test "reject invalid signed Docker limits before narrowing or staging" {
         try t.expectError(error.InvalidLimits, parse(host));
     }
     host.PidsLimit = null;
-    for ([_]i64{ -1, 1, 6 * 1024 * 1024 + 1, 129 << 20 }) |bytes| {
+    for ([_]i64{ -1, 1, 6 * 1024 * 1024 - 1 }) |bytes| {
         host.Memory = bytes;
         try t.expectError(error.InvalidLimits, parse(host));
     }
@@ -86,4 +85,64 @@ test "reject invalid signed Docker limits before narrowing or staging" {
         host.NanoCpus = cpu;
         try t.expectError(error.InvalidLimits, parse(host));
     }
+}
+
+// Docker CLI v29.10.2 opts/opts.go MemBytes and Compose v5.8.1
+// config --format json use binary units, truncating fractional bytes.
+pub fn memory(raw: []const u8) !u64 {
+    const text = std.mem.trim(u8, raw, " ");
+    const split = std.mem.indexOfNone(u8, text, "0123456789.") orelse text.len;
+    const unit = std.mem.trimStart(u8, text[split..], " ");
+    const scale = try multiplier(unit);
+    return scaled(text[0..split], scale, false);
+}
+
+fn multiplier(unit: []const u8) !u64 {
+    if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "b")) return 1;
+    const suffix = unit[1..];
+    if (suffix.len != 0 and !std.ascii.eqlIgnoreCase(suffix, "b") and !std.ascii.eqlIgnoreCase(suffix, "ib"))
+        return error.InvalidLimits;
+    const index = std.mem.findScalar(u8, "kmgtp", std.ascii.toLower(unit[0])) orelse return error.InvalidLimits;
+    return @as(u64, 1) << @intCast(10 * (index + 1));
+}
+
+fn scaled(text: []const u8, scale: u64, exact: bool) !u64 {
+    var parts = std.mem.splitScalar(u8, text, '.');
+    const whole = parts.first();
+    const fraction = parts.next() orelse "";
+    if (parts.next() != null or whole.len + fraction.len == 0 or fraction.len > 18) return error.InvalidLimits;
+    for (whole) |c| if (!std.ascii.isDigit(c)) return error.InvalidLimits;
+    const integer = if (whole.len == 0) 0 else std.fmt.parseInt(u64, whole, 10) catch return error.InvalidLimits;
+    var numerator: u128 = 0;
+    var denominator: u128 = 1;
+    for (fraction) |c| {
+        if (!std.ascii.isDigit(c)) return error.InvalidLimits;
+        numerator = numerator * 10 + (c - '0');
+        denominator *= 10;
+    }
+    if (exact and numerator * scale % denominator != 0) return error.InvalidLimits;
+    const result = @as(u128, integer) * scale + numerator * scale / denominator;
+    if (result > std.math.maxInt(i64)) return error.InvalidLimits;
+    return @intCast(result);
+}
+
+pub fn cpus(raw: []const u8) !u64 {
+    return scaled(raw, 1_000_000_000, true);
+}
+
+pub fn pidLimit(raw: []const u8) !i64 {
+    if (std.mem.eql(u8, raw, "-1")) return -1;
+    for (raw) |c| if (!std.ascii.isDigit(c)) return error.InvalidLimits;
+    return std.fmt.parseInt(i64, raw, 10) catch error.InvalidLimits;
+}
+
+test "resource flags use binary memory units and precise nano CPUs" {
+    const t = std.testing;
+    for ([_][]const u8{ "1.5G", "1.5GiB", "1536mb", "1610612736" }) |raw|
+        try t.expectEqual(1610612736, try memory(raw));
+    try t.expectEqual(1181116006, try memory("1.1g"));
+    try t.expectEqual(500000000, try cpus("0.5"));
+    for ([_][]const u8{ "-1G", "1..2M", "1e9", "1.5GBB", "9223372036854775808", "1_2m", "" }) |bad|
+        try t.expectError(error.InvalidLimits, memory(bad));
+    try (Limits{ .memory_bytes = 1610612736 }).validate();
 }

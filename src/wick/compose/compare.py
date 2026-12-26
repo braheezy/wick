@@ -398,6 +398,21 @@ services:
         COPY data /data
       no_cache: false
 """,
+    "deployment-limits": """name: limits
+services:
+  app:
+    image: alpine
+    volumes: ["~/minecraft_data:/data"]
+    deploy:
+      replicas: 2
+      resources:
+        limits: {memory: 1.5G, cpus: "0.5", pids: 64}
+  worker:
+    image: alpine
+    mem_limit: 256MiB
+    cpus: "0.25"
+    pids_limit: 32
+""",
     "resources": """name: trial
 services:
   web:

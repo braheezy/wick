@@ -54,7 +54,13 @@ pub fn main(init: std.process.Init) !void {
     try out.writeAll("};\npub const Healthcheck = enum {\n");
     try properties(out, defs.get("healthcheck").?.object);
     try out.writeAll("};\npub const Deployment = enum {\n");
-    try properties(out, defs.get("deployment").?.object);
+    const deployment = defs.get("deployment").?.object;
+    try properties(out, deployment);
+    const resources = deployment.get("properties").?.object.get("resources").?.object;
+    try out.writeAll("};\npub const DeployResources = enum {\n");
+    try properties(out, resources);
+    try out.writeAll("};\npub const DeployLimits = enum {\n");
+    try properties(out, resources.get("properties").?.object.get("limits").?.object);
     const container = defs.get("container_spec").?.object.get("properties").?.object;
     const volumes = container.get("volumes").?.object.get("items").?.object;
     try out.writeAll("};\npub const ServiceMount = enum {\n");

@@ -554,7 +554,7 @@ docker rm svc
 
 | Docker option | Supported positive values | Guest setting |
 | --- | --- | --- |
-| `--memory` | 6–128 MiB in 4 KiB increments | `memory.max` in bytes |
+| `--memory` | at least 6 MiB, up to signed 64-bit bytes | `memory.max` in bytes |
 | `--cpus` | 0.01–1 in 0.00001 increments | `cpu.max` with a 100,000 µs period |
 | `--pids-limit` | 1–4096 tasks including threads | `pids.max` |
 

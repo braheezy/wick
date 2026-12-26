@@ -247,7 +247,7 @@ def resource_runs(docker, env, stage, live):
         return result.stdout, result.stderr
 
     service = ("alpine", "sleep", "60") if live else ("wick-test", "service")
-    for option in ("--cpu-shares=256", "--cpus=2", "--memory=129m"):
+    for option in ("--cpu-shares=256", "--cpus=2"):
         _, error = cli("run", "-d", option, *service, status=125)
         if b"unsupported limits" not in error or (Path(stage) / "launch").exists():
             raise RuntimeError(("unverified rejection", option, error))

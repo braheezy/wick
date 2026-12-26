@@ -411,6 +411,7 @@ fn uniqueAlias(arena: Allocator) !Str {
 }
 
 const HostConfig = struct {
+    limits: @import("../container/Limits.zig") = .{},
     NetworkMode: Str,
     pid_mode: Str = "",
     PortBindings: ?publish.Ports,
@@ -435,6 +436,18 @@ const HostConfig = struct {
         if (!self.AutoRemove or self.PortBindings != null) {
             try writer.objectField("PortBindings");
             try writer.write(self.PortBindings);
+        }
+        if (self.limits.memory_bytes != 0) {
+            try writer.objectField("Memory");
+            try writer.write(self.limits.memory_bytes);
+        }
+        if (self.limits.nano_cpus != 0) {
+            try writer.objectField("NanoCpus");
+            try writer.write(self.limits.nano_cpus);
+        }
+        if (self.limits.pids) |count| {
+            try writer.objectField("PidsLimit");
+            try writer.write(count);
         }
         try writer.objectField("Mounts");
         try writer.write(self.Mounts);
@@ -615,14 +628,19 @@ fn processOption(service: Map, key: Str, available: bool, failure: anyerror) !St
     return value.string;
 }
 
+fn workingDirectory(service: Map) !Str {
+    const value = service.get("working_dir") orelse return "";
+    if (value.string.len > 256) return error.InvalidWorkingDirectory;
+    return value.string;
+}
+
 fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const service = in.service;
     const name = in.project.get("name").?.string;
     const image = try model.imageName(arena, in.project, in.key);
     const private = service.contains("networks");
     if (private and budget.foreign_network) return error.NetworkInUse;
-    const cwd = if (service.get("working_dir")) |v| v.string else "";
-    if (cwd.len > 256) return error.InvalidWorkingDirectory;
+    const cwd = try workingDirectory(service);
     const cmd = service.get("command").?;
     const entry = service.get("entrypoint").?;
     const argc = if (cmd == .array) cmd.array.items.len else 0;
@@ -660,6 +678,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Env = env,
         .WorkingDir = cwd,
         .HostConfig = .{
+            .limits = try @import("limits.zig").resolve(service),
             .pid_mode = pid_mode,
             .policy = policy,
             .ExtraHosts = extra_hosts,

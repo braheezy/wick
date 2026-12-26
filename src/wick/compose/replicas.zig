@@ -26,6 +26,7 @@ pub fn normalize(arena: std.mem.Allocator, service: *Map) !void {
     for (deploy.object.keys(), deploy.object.values()) |key, *v| {
         const field = std.meta.stringToEnum(Deployment, key) orelse return error.UnknownDeployField;
         switch (field) {
+            .resources => {},
             .mode => {
                 if (v.* != .string or !std.mem.eql(u8, v.string, "replicated"))
                     return error.UnsupportedDeployMode;
@@ -46,7 +47,7 @@ pub fn normalize(arena: std.mem.Allocator, service: *Map) !void {
             else => return error.UnsupportedDeployField,
         }
     }
-    try deploy.object.put(arena, "resources", .{ .object = .empty });
+    if (!deploy.object.contains("resources")) try deploy.object.put(arena, "resources", .{ .object = .empty });
     try deploy.object.put(arena, "placement", .{ .object = .empty });
 }
 

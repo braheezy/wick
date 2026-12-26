@@ -7,7 +7,7 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub fn normalize(arena: Allocator, project: *Map, directory: Str, diagnostic: *@import("model.zig").Diagnostic) !void {
+pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.process.Environ, diagnostic: *@import("model.zig").Diagnostic) !void {
     diagnostic.* = .{ .field = "volumes" };
     const declared = project.get("volumes") orelse Value{ .object = .empty };
     if (declared != .object) return error.InvalidVolumes;
@@ -37,7 +37,7 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, diagnostic: *@
             const bind = spec.bind;
             const kind: Str = if (bind) "bind" else "volume";
             const path = if (bind)
-                try std.fs.path.resolveAlloc(arena, &.{ directory, source })
+                try bindSource(arena, directory, source, host)
             else
                 source;
             if (!bind and spec.source != null and !used.contains(source)) {
@@ -66,6 +66,15 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, diagnostic: *@
 
 pub fn mountTarget(arena: Allocator, value: Value) !Str {
     return (try Mount.parse(arena, value)).target;
+}
+
+fn bindSource(arena: Allocator, directory: Str, source: Str, host: ?std.process.Environ) !Str {
+    if (std.mem.cutPrefix(u8, source, "~/")) |relative| {
+        const home = (host orelse return error.MissingHome).getPosix("HOME") orelse return error.MissingHome;
+        if (!std.fs.path.isAbsolute(home)) return error.MissingHome;
+        return std.fs.path.resolveAlloc(arena, &.{ home, std.mem.trimStart(u8, relative, "/") });
+    }
+    return std.fs.path.resolveAlloc(arena, &.{ directory, source });
 }
 
 const Mount = struct {
@@ -151,7 +160,7 @@ const Mount = struct {
             .source = source,
             .target = target,
             .ro = ro,
-            .bind = std.mem.startsWith(u8, source, "/") or std.mem.startsWith(u8, source, "."),
+            .bind = std.mem.startsWith(u8, source, "/") or std.mem.startsWith(u8, source, ".") or std.mem.startsWith(u8, source, "~/"),
             .options = .empty,
         };
     }
