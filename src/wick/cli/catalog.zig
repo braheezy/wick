@@ -50,6 +50,7 @@ pub const compose = [_]Row{
     .{ .name = "Project", .summary = "" },
     .{ .name = "version", .summary = "Show Wick Compose version without starting the engine", .syntax = "[--short] [-f pretty|json]" },
     .{ .name = "pull", .summary = "Pull service images without starting containers", .syntax = "[--include-deps] [--ignore-buildable] [--ignore-pull-failures] [--policy missing|always] [-q] [SERVICE...]" },
+    .{ .name = "cat", .summary = "Show Compose source with terminal highlighting", .syntax = "[-p | --no-page] [FILE]" },
     .{ .name = "config", .summary = "Validate or render the project", .syntax = "[--no-env-resolution] [--format json | --services | --images | --profiles | -q]" },
     .{ .name = "plan", .summary = "Preview startup", .syntax = "[--remove-orphans] [SERVICE...]" },
     .{ .name = "build", .summary = "Build service images", .syntax = "[--builder NAME] [--with-dependencies] [--print] [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]" },

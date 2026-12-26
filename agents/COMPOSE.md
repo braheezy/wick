@@ -5,6 +5,21 @@ protocol. Configuration runs locally
 without a Docker plugin, engine socket, VM or image pull. Docker Compose is the
 reference implementation for differential tests.
 
+Use `wick compose cat` to see the first base file in the current directory
+without loading overrides, expanding variables or validating the project.
+Pass a path, `-f FILE` or `-` for standard input. Pipes and redirects receive
+the original bytes, including line endings, even with `--page`.
+
+In a terminal, service names and their `depends_on` references share an
+accent. Network names appear in bold teal, environment keys in gold,
+options in soft blue and comments in italic gray. Short port and mount mappings use amber for the host side and teal
+for the container side. Highlighting follows indentation and works on
+unfinished files. Set `NO_COLOR` to disable it. Wick pages output that exceeds
+the terminal height, including wrapped lines. Use `wick compose cat -p`
+(or `--page`) to force paging or `--no-page` to disable it. The default pager
+is `less -R`. Set `PAGER` to a program with space-separated arguments to change it.
+Wick runs the pager directly without shell expansion.
+
 Run `wick compose up` to follow output from the selected services. Ctrl+C
 or SIGTERM stops those containers in reverse dependency order. Check the
 stopped containers with `wick compose ps -a`. Use `up -d` to detach or

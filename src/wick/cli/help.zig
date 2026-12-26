@@ -101,10 +101,17 @@ const Page = struct {
         }
         if (path.len > 0 and eq(u8, path[0], "compose")) try self.composeOptions(item);
         try self.heading("Global options");
-        try self.option("    --color WHEN", "Color help and progress (auto, always, never)");
+        try self.option("    --color WHEN", "Color terminal output (auto, always, never)");
+    }
+
+    fn catOptions(self: Page) !void {
+        try self.option("-f, --file FILE", "Read one file or - for stdin (default is the base file)");
+        try self.option("-p, --page", "Always page in a terminal via $PAGER or less -R");
+        try self.option("    --no-page", "Disable automatic paging for files taller than the terminal");
     }
 
     fn composeOptions(self: Page, item: Row) !void {
+        if (eq(u8, item.name, "cat")) return self.catOptions();
         if (eq(u8, item.name, "exec"))
             try self.option("-T, --no-TTY", "Disable automatic terminal allocation");
         if (eq(u8, item.name, "down")) {
