@@ -178,20 +178,39 @@ const Layer = struct {
 
 // POSIX.1-2017 pax extended header records. Iterator.next validates the
 // headers but discards PAX attributes on unsupported hard links. Recover
-// only a single linkpath record, rejecting stacked or ambiguous overrides.
-fn paxTarget(prefix: Str) !Str {
+// the optional linkpath alongside timestamps. Reject unhandled overrides.
+fn paxTarget(prefix: Str) !?Str {
     if (prefix.len < 1024 or prefix[156] != 'x') return error.TarUnsupportedHeader;
     const field = std.mem.trim(u8, prefix[124..136], " \x00");
     const size = std.fmt.parseInt(usize, field, 8) catch return error.BadLink;
     if (size == 0 or size > prefix.len - 512 or std.mem.alignForward(usize, size, 512) != prefix.len - 512)
         return error.BadLink;
-    const attribute = prefix[512..][0..size];
-    const split = std.mem.findScalar(u8, attribute, ' ') orelse return error.BadLink;
-    const length = std.fmt.parseInt(usize, attribute[0..split], 10) catch return error.BadLink;
-    if (length != size or attribute[size - 1] != '\n') return error.BadLink;
-    const value = std.mem.cutPrefix(u8, attribute[split + 1 .. size - 1], "linkpath=") orelse return error.BadLink;
-    if (value.len > 1024 or std.mem.indexOfAny(u8, value, "\x00\n") != null) return error.BadLink;
-    return std.mem.cutPrefix(u8, value, "./") orelse value;
+    return linkAttributes(prefix[512..][0..size]);
+}
+
+fn linkAttributes(data: Str) !?Str {
+    var remaining = data;
+    var target: ?Str = null;
+    while (remaining.len != 0) {
+        const split = std.mem.findScalar(u8, remaining, ' ') orelse return error.BadLink;
+        const length = std.fmt.parseInt(usize, remaining[0..split], 10) catch return error.BadLink;
+        if (length <= split + 2 or length > remaining.len or remaining[length - 1] != '\n')
+            return error.BadLink;
+        const attribute = remaining[split + 1 .. length - 1];
+        remaining = remaining[length..];
+        if (std.mem.indexOfAny(u8, attribute, "\x00\n") != null) return error.BadLink;
+        if (std.mem.cutPrefix(u8, attribute, "linkpath=")) |value| {
+            if (target != null or value.len == 0 or value.len > 1024) return error.BadLink;
+            target = std.mem.cutPrefix(u8, value, "./") orelse value;
+            continue;
+        }
+        // Wick does not restore timestamps. Keep using the tar header's
+        // link name when these are the only extended attributes.
+        if (!std.mem.startsWith(u8, attribute, "mtime=") and
+            !std.mem.startsWith(u8, attribute, "atime=") and
+            !std.mem.startsWith(u8, attribute, "ctime=")) return error.BadLink;
+    }
+    return target;
 }
 
 fn applyLink(layer: *Layer, root: Io.Dir, header: *const [512]u8, span: u64, whiteouts: bool) !void {
@@ -1283,10 +1302,21 @@ test "PAX hard links use the complete target and reject ambiguous records" {
     @memcpy(prefix[124..127], "163");
     const target: [101]u8 = @splat('a');
     @memcpy(prefix[512..][0..115], "115 linkpath=" ++ target ++ "\n");
-    try t.expectEqualStrings(&target, try paxTarget(&prefix));
+    try t.expectEqualStrings(&target, (try paxTarget(&prefix)).?);
     prefix[513] = '0';
     try t.expectError(error.BadLink, paxTarget(&prefix));
     prefix[513] = '1';
     prefix[540] = '\n';
     try t.expectError(error.BadLink, paxTarget(&prefix));
+}
+
+test "PAX timestamps preserve the hard link header or explicit target" {
+    const t = std.testing;
+    const timestamp = "22 mtime=1793854365.0\n";
+    const link = "17 linkpath=./ab\n";
+    try t.expectEqual(null, try linkAttributes(timestamp));
+    try t.expectEqualStrings("ab", (try linkAttributes(timestamp ++ link ++ timestamp)).?);
+    try t.expectError(error.BadLink, linkAttributes(link ++ timestamp ++ link));
+    try t.expectError(error.BadLink, linkAttributes(timestamp ++ "12 path=foo\n"));
+    try t.expectError(error.BadLink, linkAttributes(timestamp ++ "99 mtime=0\n"));
 }
