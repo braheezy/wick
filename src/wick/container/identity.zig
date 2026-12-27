@@ -68,7 +68,7 @@ pub fn resolve(io: Io, root: Io.Dir, text: Str) !Ids {
     if (text.len == 0) return .{ .uid = 65534, .gid = 65534 };
     var accounts: Accounts = undefined;
     accounts.capture(io, root);
-    return accounts.service(text);
+    return accounts.service(text, false);
 }
 
 fn read(io: Io, root: Io.Dir, name: Str, storage: []u8) !Str {
@@ -96,7 +96,13 @@ fn read(io: Io, root: Io.Dir, name: Str, storage: []u8) !Str {
 
 const Record = struct { uid: u32, gid: ?u32 };
 
-fn lookup(data: Str, key: Key, primary: bool) !?Record {
+fn primaryGroup(raw: Str, shared_pid: bool) !u32 {
+    if (!std.mem.eql(u8, raw, "0")) return number(raw);
+    if (shared_pid) return error.SharedPidIdentity;
+    return 0;
+}
+
+fn lookup(data: Str, key: Key, primary: bool, shared_pid: bool) !?Record {
     var lines = std.mem.splitScalar(u8, data, '\n');
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;
@@ -110,14 +116,14 @@ fn lookup(data: Str, key: Key, primary: bool) !?Record {
         }
         return .{
             .uid = try number(raw),
-            .gid = if (primary) try number(fields.next() orelse return error.InvalidAccountFile) else null,
+            .gid = if (primary) try primaryGroup(fields.next() orelse return error.InvalidAccountFile, shared_pid) else null,
         };
     }
     return null;
 }
 
 // Docker Engine v1.52 ExecConfig.User. Zero must be requested explicitly.
-// Image aliases cannot confer uid or gid zero through account lookup.
+// UID zero and named aliases for group zero still require explicit selection.
 pub fn execSpec(text: Str) !Spec {
     if (text.len > max) return error.InvalidUser;
     var parts = std.mem.splitScalar(u8, text, ':');
@@ -172,32 +178,34 @@ pub const Accounts = struct {
         self.groups.capture(io, root, "group");
     }
 
-    pub fn service(self: *const Accounts, text: Str) !Ids {
+    pub fn service(self: *const Accounts, text: Str, shared_pid: bool) !Ids {
         if (text.len == 0) return .{ .uid = 65534, .gid = 65534 };
-        return self.lookupIds(try Spec.parse(text));
+        const spec = try Spec.parse(text);
+        if (shared_pid and requiresPrivatePid(spec)) return error.SharedPidIdentity;
+        return self.lookupIds(spec, shared_pid);
     }
 
     pub fn exec(self: *const Accounts, text: Str, shared_pid: bool) !Ids {
         const spec = try execSpec(text);
         if (shared_pid and requiresPrivatePid(spec)) return error.SharedPidIdentity;
-        return self.lookupIds(spec);
+        return self.lookupIds(spec, shared_pid);
     }
 
-    fn lookupIds(self: *const Accounts, spec: Spec) !Ids {
+    fn lookupIds(self: *const Accounts, spec: Spec, shared_pid: bool) !Ids {
         var uid = spec.user.id;
         var gid: ?u32 = null;
         if (uid == 0) {
             gid = 0;
         } else if (uid == null or spec.group == null) {
             const data = try self.passwd.dataSlice();
-            if (try lookup(data, spec.user, spec.group == null)) |entry| {
+            if (try lookup(data, spec.user, spec.group == null, shared_pid)) |entry| {
                 uid = entry.uid;
                 gid = entry.gid;
             } else if (uid == null) return error.UnknownImageUser;
         }
         if (spec.group) |group| {
             gid = group.id orelse blk: {
-                const entry = try lookup(try self.groups.dataSlice(), group, false) orelse
+                const entry = try lookup(try self.groups.dataSlice(), group, false, shared_pid) orelse
                     return error.UnknownImageGroup;
                 break :blk entry.uid;
             };
@@ -237,6 +245,24 @@ test "private services can explicitly select group zero while keeping a nonzero 
     try t.expectError(error.RootIdentity, validateService("0:1000", false));
 }
 
+test "primary group zero does not confer uid zero and requires private PID" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "etc", .default_dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "etc/passwd", .data = "app:x:5050:0::/:\n" });
+    var accounts: Accounts = undefined;
+    accounts.capture(t.io, tmp.dir);
+    const ids = Ids{ .uid = 5050, .gid = 0 };
+    for ([_]Str{ "5050", "app" }) |text| {
+        try t.expectEqual(ids, try accounts.service(text, false));
+        try t.expectEqual(ids, try accounts.exec(text, false));
+        try t.expectError(error.SharedPidIdentity, accounts.service(text, true));
+        try t.expectError(error.SharedPidIdentity, accounts.exec(text, true));
+    }
+    try t.expectEqual(Ids{ .uid = 5050, .gid = 42 }, try accounts.service("app:42", true));
+}
+
 test "only explicit private exec requests may select uid zero" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
@@ -252,7 +278,7 @@ test "only explicit private exec requests may select uid zero" {
     try t.expectEqual(Ids{ .uid = 123, .gid = 0 }, try accounts.exec("app:0", false));
     for ([_]Str{ "root", "root:root", "0", "0:0" }) |text| {
         try t.expectEqual(Ids{ .uid = 0, .gid = 0 }, try accounts.exec(text, false));
-        try t.expectError(error.RootIdentity, accounts.service(text));
+        try t.expectError(error.RootIdentity, accounts.service(text, false));
     }
     for ([_]Str{ "root", "0:123", "app:root", "1:0" }) |text|
         try t.expectError(error.SharedPidIdentity, accounts.exec(text, true));

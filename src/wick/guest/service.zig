@@ -107,7 +107,7 @@ const Live = struct {
             live.polls[4].fd = -1;
             const saved = live.service.saved;
             if (saved.extraction) {
-                const end = [_]u8{ '1', ' ', 'g', ' ', live.service.id, ' ', '+', '\n' };
+                const end = [_]u8{ '1', ' ', 'g', ' ', live.service.id, ' ', if (saved.prepared) '+' else '!', '\n' };
                 try live.service.send(&end);
             }
             if (pool.host_pid and saved.prepared) {

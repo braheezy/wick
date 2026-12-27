@@ -848,7 +848,7 @@ fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const
     const ids = if (saved) |slot| blk: {
         if (slot.root_fd >= 0) return slot.ids;
         slot.accounts.capture(io, root);
-        slot.ids = if (settings.image_init) .{ .uid = 0, .gid = 0 } else try slot.accounts.service(settings.user);
+        slot.ids = if (settings.image_init) .{ .uid = 0, .gid = 0 } else try slot.accounts.service(settings.user, slot.sharesPid());
         break :blk slot.ids;
     } else try identity.resolve(io, root, settings.user);
     if (!settings.image_init and settings.user.len == 0 and !settings.read_only_root)

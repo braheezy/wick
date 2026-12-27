@@ -456,6 +456,16 @@ fn checkSlot(mode: Mode, cache: bool) !void {
     if (volume and !cache) return error.NoCache;
 }
 
+fn setupReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.RootIdentity => "the image or requested account resolves to a disallowed root identity",
+        error.SharedPidIdentity => "UID or GID 0 requires a private PID namespace",
+        error.UnknownImageUser => "user not found in the image's /etc/passwd",
+        error.UnknownImageGroup => "group not found in the image's /etc/group",
+        else => @errorName(err),
+    };
+}
+
 pub fn spawnSlot(
     fd: i32,
     mode: Mode,
@@ -529,7 +539,7 @@ pub fn spawnSlot(
                 if (setup) |ends| ends[1] else null,
                 saved,
             ) catch |err| {
-                std.debug.print("{s}\n", .{@errorName(err)});
+                std.debug.print("container setup failed: {s}\n", .{setupReason(err)});
                 std.process.exit(126);
             };
         }

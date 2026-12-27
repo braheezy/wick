@@ -376,10 +376,9 @@ as the GID to avoid inheriting group zero. Specify both IDs for portability.
 The [guest launcher](../src/wick/container/identity.zig) reads regular `/etc/passwd` and
 `/etc/group` files from the image before mounting project files. Each file
 is limited to 64 KiB. The user specification is limited to 127 bytes. Explicit service user settings
-reject UID zero. A private PID namespace permits explicit group zero
-(e.g. `1000:0` or `1000:root`). This grants group permissions on files
-accessible to the container. Shared PID modes and implicit account lookups
-still reject group zero. Unknown accounts fail during guest setup with
+reject UID zero. A private PID namespace permits primary group zero from the image account
+or an explicit group zero (e.g. `1000:0` or `1000:root`). This grants group permissions on files
+accessible to the container. Shared PID modes still reject group zero, as do named aliases for GID zero. Unknown accounts fail during guest setup with
 exit 126. Probes and restarts reuse the resolved service IDs.
 
 Wick reads numeric ustar directory owners from image layers. Some images

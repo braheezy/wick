@@ -428,6 +428,24 @@ pub const Response = struct {
     pub fn open(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16) !i32 {
         return self.openWith(path, method, route, body, expected, .{});
     }
+    fn checkStatus(self: *Response, fd: i32, end: usize, route: Str, expected: u16) !void {
+        const status = self.status;
+        if (status == 400 and expected == 201 and std.mem.startsWith(u8, route, "/containers/create"))
+            self.createRejection(fd, end + 4);
+        if (status == 500 and self.extraction != null) {
+            try self.finish(fd);
+            if (std.mem.eql(u8, self.data[end + 4 .. self.len], @import("transport/extraction.zig").setup_failure))
+                return error.ContainerSetupFailed;
+        }
+        if (status == 404 and expected == 201) return error.MissingImage;
+        if (status == 401 and std.mem.startsWith(u8, route, "/images/create?")) return error.RegistryLoginRequired;
+        if (status == 409 and std.mem.startsWith(u8, route, "/images/create?")) {
+            try self.finish(fd);
+            if (std.mem.eql(u8, self.data[end + 4 .. self.len], "{\"message\":\"image transfer busy\"}")) return error.ImageTransferBusy;
+        }
+        if (if (expected == 0) status < 200 or status >= 300 else status != expected) return error.RequestRejected;
+    }
+
     pub fn openWith(self: *Response, path: Str, method: Str, route: Str, body: Str, expected: u16, options: struct { tar: bool = false, auth: Str = "", archive: ?*std.Io.Reader = null }) !i32 {
         self.status = 0;
         for (route) |byte| if (byte <= 32 or byte == 127) return error.InvalidRoute;
@@ -477,15 +495,7 @@ pub const Response = struct {
         const status = try parseStatus(self.data[0..end]);
         self.status = status;
         self.raw = std.mem.indexOf(u8, self.data[0..end], "application/vnd.docker.raw-stream") != null;
-        if (status == 400 and expected == 201 and std.mem.startsWith(u8, route, "/containers/create"))
-            self.createRejection(fd, end + 4);
-        if (status == 404 and expected == 201) return error.MissingImage;
-        if (status == 401 and std.mem.startsWith(u8, route, "/images/create?")) return error.RegistryLoginRequired;
-        if (status == 409 and std.mem.startsWith(u8, route, "/images/create?")) {
-            try self.finish(fd);
-            if (std.mem.eql(u8, self.data[end + 4 .. self.len], "{\"message\":\"image transfer busy\"}")) return error.ImageTransferBusy;
-        }
-        if (if (expected == 0) status < 200 or status >= 300 else status != expected) return error.RequestRejected;
+        try self.checkStatus(fd, end, route, expected);
         if (std.mem.eql(u8, method, "HEAD")) self.archive_directory = try @import("runtime/archive.zig").directory(self.data[0..end]);
         self.len -= end + 4;
         std.mem.copyForwards(u8, self.data[0..self.len], self.data[end + 4 ..][0..self.len]);

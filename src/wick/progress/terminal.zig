@@ -198,7 +198,7 @@ fn replacement(e: Event) Str {
     if (eq(u8, e.reason, "image")) return "image changed";
     if (eq(u8, e.reason, "pid_peer")) return "PID service replaced";
     if (eq(u8, e.reason, "forced")) return "forced";
-    return "cannot resume";
+    return "previous filesystem unavailable";
 }
 
 fn resource(self: *Terminal, e: Event) void {

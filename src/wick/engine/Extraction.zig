@@ -11,6 +11,19 @@ sequence: Sequence = .{},
 
 pub fn frame(self: *Extraction, data: []const u8) !void {
     if (!self.pending) return error.BadGuestFrame;
+    // PID 1 reports setup failure before the normal exit frame arrives.
+    // Base preparation deliberately exits without executing an entrypoint.
+    if (std.mem.eql(u8, data, "!")) {
+        if (self.wait_exit) return;
+        if (self.fd >= 0) {
+            Server.respond(self.fd, "500 Internal Server Error", Sequence.setup_failure) catch |err| {
+                if (err != error.ClientDisconnected) std.log.warn("setup reply failed: {t}", .{err});
+            };
+            Server.close(self.fd);
+        }
+        self.* = .{};
+        return;
+    }
     if (std.mem.eql(u8, data, "+")) {
         if (!self.wait_exit) self.finish();
         return;

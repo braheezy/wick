@@ -2,6 +2,7 @@
 // room for slot addressing and LF in the 32-byte console frame.
 const std = @import("std");
 const Sequence = @This();
+pub const setup_failure = "{\"message\":\"container setup failed before exec\"}";
 pub const request = "X-Wick-Extract: 1";
 // RFC 9110 section 15.2, RFC 2518 section 10.1. Only negotiated clients
 // receive these informational responses before the final ContainerStart.

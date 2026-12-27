@@ -109,6 +109,7 @@ fn failure(out: *std.Io.Writer, err: anyerror) !void {
         error.DockerControlSocketUnavailable => " needs a managed engine with stream support to mount /var/run/docker.sock for engine control.",
         error.MonitorUnavailable => " cannot mount guest monitoring resources. This engine has no read-only monitoring grant for this project.",
         error.ReadOnlyMonitor => " requires read-only guest monitoring mounts. Use :ro on the mount.",
+        error.ContainerSetupFailed => " failed before the container command could start. Check wick compose logs for the affected service.",
         error.NoExport => " cannot access the Mac bind mount. Share its directory with --project-ro or --project-rw when starting the engine.",
         error.AutomaticSharingUnavailable => " needs a shared Mac directory. Start the updated local Wick engine to enable automatic sharing.",
         error.OutsideSharedDirectories => " cannot share this Mac path. Use a path under your home directory, /Volumes or /tmp, or start the engine with an explicit project directory.",
