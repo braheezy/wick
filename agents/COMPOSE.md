@@ -849,10 +849,11 @@ an installed Wick engine to exercise this lifecycle in a temporary home.
 
 Wick accepts up to eight mounts per container, including multiple views of
 the same volume. Mount targets must be distinct absolute paths. Parents
-attach before children. Nested targets must already exist inside their
-parent. The example hides the host dependency directory and writes only
-to guest ext4 there. Without `nocopy: true`, volume targets must be
-empty. Wick does not copy image data or create host paths.
+attach before children. Beneath a writable bind, Wick can create missing directories
+for a nested volume mount. A read-only bind requires an existing target.
+An empty volume receives the image directory contents before binds attach
+unless `nocopy: true` is set. Dependencies stay on guest ext4. An empty
+mountpoint directory can remain on the Mac.
 
 Multiple live services and replicas can share the authorized [project](PROJECTS.md) directory
 and its existing descendants. A read-only export requires every bind to

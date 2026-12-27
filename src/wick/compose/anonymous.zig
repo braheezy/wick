@@ -69,7 +69,7 @@ pub fn cleanup(engine: *Engine, list: []const mounts.Mount) void {
     for (list) |item| {
         if (!eq(u8, item.Type, "volume") or !generated(item.Source)) continue;
         const path = "/volumes/";
-        var route: [path.len + mounts.name_max]u8 = undefined;
+        var route: [path.len + anonymous_len]u8 = undefined;
         @memcpy(route[0..path.len], path);
         @memcpy(route[path.len..], item.Source);
         _ = engine.response.request(engine.path, "DELETE", &route, 204) catch |err| {

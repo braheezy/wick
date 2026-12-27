@@ -877,6 +877,50 @@ fn socketRequest(entry: @import("../container/mount.zig").Named) [1]u8 {
     return .{if (entry.control()) 'D' else '?'};
 }
 
+const NamedMount = @import("../container/mount.zig").Named;
+
+const TargetPolicy = struct { create: bool, init_uid: ?u32 };
+
+fn targetPolicy(previous: []const NamedMount, volume: NamedMount, uid: ?u32) TargetPolicy {
+    // Longest matching parent controls access. Only create directory
+    // mountpoints for volumes beneath an explicitly writable bind.
+    var i = previous.len;
+    while (i > 0) {
+        i -= 1;
+        const outer = previous[i];
+        const suffix = std.mem.cutPrefix(u8, volume.target, outer.target) orelse continue;
+        if (!std.mem.startsWith(u8, suffix, "/")) continue;
+        return .{
+            .create = volume.source == .volume and !outer.read_only and
+                (outer.source == .live or outer.source.localBind()),
+            .init_uid = null,
+        };
+    }
+    return .{ .create = true, .init_uid = uid };
+}
+
+fn prepareVolumes(io: Io, root: Io.Dir, selected: *@import("../volumes/volume_guest.zig").Trees, fresh: bool) !void {
+    for (selected.list.slice(), 0..) |entry, i| {
+        if (entry.source != .volume) continue;
+        if (fresh and !entry.no_copy) try seedVolume(io, root, entry.target[1..], selected.fds[i]);
+        try selected.finishVolume(i, entry.read_only);
+    }
+}
+
+fn seedVolume(io: Io, root: Io.Dir, target: Str, fd: i32) !void {
+    const parent_dir = walkParent(io, root, target, false) catch |err| {
+        if (err == error.FileNotFound) return;
+        return err;
+    };
+    defer parent_dir.close(io);
+    const src = parent_dir.openDir(io, std.fs.path.basename(target), .{ .iterate = true, .follow_symlinks = false }) catch |err| {
+        if (err == error.FileNotFound) return;
+        return err;
+    };
+    defer src.close(io);
+    try @import("../volumes/populate.zig").seed(io, fd, src);
+}
+
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
@@ -926,6 +970,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     const root = Io.Dir.cwd();
     file.close(io);
     const ids = try prepareIdentity(io, root, saved, &settings);
+    try prepareVolumes(io, root, &mount_trees, saved == null or saved.?.root_fd < 0);
     try devices(io, root);
     try processes(io, root);
     if (!nat) try configureNetwork(settings, setup, slot_index);
@@ -940,11 +985,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         }
     }
     for (mount_trees.list.slice(), 0..) |volume, i| {
-        // Never create mountpoints in a host export or persistent volume.
-        const nested = for (mount_trees.list.slice()[0..i]) |outer| {
-            const suffix = std.mem.cutPrefix(u8, volume.target, outer.target) orelse continue;
-            if (std.mem.startsWith(u8, suffix, "/")) break true;
-        } else false;
+        const policy = targetPolicy(mount_trees.list.slice()[0..i], volume, volumeInitUid(&settings, ids.uid));
         // Many images make /var/run a link to /run. Recognize only
         // those exact spellings and walk the new parent without links.
         var target = volume.target[1..];
@@ -959,9 +1000,9 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
                 target = "run/docker.sock";
             }
         }
-        const dir = try walkParent(io, root, target, !nested);
+        const dir = try walkParent(io, root, target, policy.create);
         defer dir.close(io);
-        try volumes.attach(io, mount_trees.fds[i], dir, volume, !nested, volumeInitUid(&settings, ids.uid));
+        try volumes.attach(io, mount_trees.fds[i], dir, volume, policy.create, policy.init_uid);
     }
     mount_trees.close();
     if (settings.private_tmp) {

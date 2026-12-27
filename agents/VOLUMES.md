@@ -162,15 +162,18 @@ services before SIGTERM and the remaining disk checks.
 - Names are 2–255 ASCII characters starting with an alphanumeric character.
   Subsequent characters can also include dot, underscore and hyphen.
 - Targets are absolute directory paths up to 256 bytes and 16 components.
-  Symlinks are rejected. Nonempty targets require explicit `volume-nocopy`.
-  Docker image copy-up is unsupported. Native [Compose](COMPOSE.md#service-mounts)
+  Target paths cannot traverse symlinks. Before attaching binds, Wick
+  copies regular files, directories and symlinks from an image directory
+  into an empty volume unless `volume-nocopy` is set. The copy supports
+  64 directory levels including the root. A failed copy marks the volume
+  incomplete. Recreate the affected volume before retrying. Native [Compose](COMPOSE.md#service-mounts)
   assigns a random local volume name to each anonymous mount. A
   [project bind](PROJECTS.md) can coexist with named and anonymous volumes.
 - New volume roots begin with guest UID and GID 65534. For a private image
   entrypoint, an empty writable volume with the original 0700 permissions
   inherits the empty target directory’s mode and ownership on first use.
-  Populated volumes retain their metadata. Mounts disable device
-  nodes, setuid and execution. Read-only mounts also reject writes.
+  Populated volumes retain their metadata. Docker volumes allow execution and disable
+  device nodes and setuid. Host binds keep their execution restrictions. Read-only mounts also reject writes.
 - Use `docker volume create`, `ls` with optional label filters, `inspect`
   and `rm`. First use can create a missing volume. Pools allow creation
   and removal while unrelated services run. Remove all referencing

@@ -1255,6 +1255,17 @@ def multi_mount(root, config, compose, invoke, inspect):
            "alpine", "sh", "-ec", "test -f /etc/app.ini; touch /app/node_modules/cli")
     assert not (deps / "cli").exists()
     invoke("docker", "volume", "rm", "cli_cache")
+    # Alpine ships /usr/bin/env as a BusyBox link. Hide /usr behind a
+    # writable host bind and mount a volume at its missing bin directory.
+    tool_dir = src / "tools"
+    tool_dir.mkdir()
+    invoke("docker", "run", "--rm", "-v", f"{tool_dir}:/usr",
+           "-v", "cli_tools:/usr/bin", "alpine", "/bin/sh", "-ec", "/usr/bin/env /bin/true")
+    # A second target must not merge additional image files into the volume.
+    invoke("docker", "run", "--rm", "-v", "cli_tools:/usr/sbin:ro", "alpine",
+           "/bin/sh", "-ec", "test -L /usr/sbin/env; test ! -L /usr/sbin/crond")
+    assert not list((tool_dir / "bin").iterdir())
+    invoke("docker", "volume", "rm", "cli_tools")
     print("Verified nested mounts, file edits, permissions, restart, partial setup and cleanup")
 
 

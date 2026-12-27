@@ -86,8 +86,17 @@ pub const Trees = struct {
                 const stat = try metadata(fd);
                 self.list.entries[self.count - 1].file = linux.S.ISREG(stat.mode);
             }
-            if (entry.read_only) try protect(fd);
+            if (entry.read_only and entry.source != .volume) try protect(fd);
         }
+    }
+
+    // Linux v6.12.121 include/uapi/linux/mount.h. Allow executables
+    // only on detached Docker volume clones. Keep NODEV and NOSUID.
+    pub fn finishVolume(self: *Trees, i: usize, read_only: bool) !void {
+        std.debug.assert(self.list.slice()[i].source == .volume);
+        const attrs = [4]u64{ 2 | 4 | @as(u64, @intFromBool(read_only)), 8, 0, 0 };
+        if (linux.syscall5(.mount_setattr, @intCast(self.fds[i]), @intFromPtr(""), linux.AT.EMPTY_PATH, @intFromPtr(&attrs), @sizeOf(@TypeOf(attrs))) != 0)
+            return error.VolumeMountFlags;
     }
 
     pub fn close(self: *Trees) void {
@@ -267,8 +276,6 @@ pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named, create: boo
     const dest = try parent.openDir(io, leaf, .{ .follow_symlinks = false, .iterate = true });
     defer dest.close(io);
     if (!volume.no_copy) {
-        var iter = dest.iterate();
-        if (try iter.next(io) != null) return error.CopyUpUnsupported;
         if (init_uid != null and create and volume.source == .volume and !volume.read_only)
             try initializeDirectory(io, fd, dest, init_uid.?);
     }
