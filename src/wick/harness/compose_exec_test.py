@@ -23,6 +23,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     (home / "Dockerfile").write_text("""FROM alpine:3.22
 RUN apk add --no-cache bash curl busybox-extras
 COPY entrypoint.sh /entrypoint.sh
+COPY --chown=123:456 entrypoint.sh /owned
+RUN touch /pid && chown 123:456 /pid && chmod 0644 /pid
+USER 123:456
 """)
     entry = home / "entrypoint.sh"
     entry.write_text("#!/bin/bash\necho script-ok\n")
@@ -39,6 +42,9 @@ services:
         run("build", "-t", "exec-test:local", ".")
         run(*stack, "up", "-d")
         cmd = (*stack, "exec", "-T", "web-blue")
+        assert run(*cmd, "stat", "-c", "%u:%g", "/owned", "/pid", "/entrypoint.sh").splitlines() == [
+            "123:456", "123:456", "0:0"]
+        run(*cmd, "sh", "-ec", "echo updated >/owned; echo $$ >/pid; test ! -w /entrypoint.sh")
         assert run(*cmd, "bash", "-c", 'echo "$1"', "bash", "two words") == "two words\n"
         result = subprocess.run([binary, *cmd, "bash"], cwd=tmp, env=env, timeout=10,
                                 capture_output=True, text=True, input="echo stdin-ok\n")

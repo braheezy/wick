@@ -1,5 +1,5 @@
 // OCI Image Spec v1.1.1 layer.md, File Attributes. Retain the numeric
-// owner of each layer directory in the base, independent of which
+// owner of each regular file and directory in the base, independent of which
 // container first populates it. Ordinary root-owned /tmp stays root-owned.
 const std = @import("std");
 const linux = std.os.linux;
@@ -15,16 +15,15 @@ fn ownerId(raw: *const [8]u8) ?u32 {
     return std.fmt.parseInt(u32, digits, 8) catch null;
 }
 
-pub fn directoryOwner(fd: i32, header: *const [512]u8) !void {
-    // A later layer can change both ownership and the sticky bit. Apply
-    // the pair together so stale permissions never grant ownership.
+pub fn layerOwner(fd: i32, header: *const [512]u8) !void {
+    // Apply ownership before the final mode, using only the opened inode.
     const uid = ownerId(header[108..116]);
     const gid = ownerId(header[116..124]);
     const owner: Ids = if (uid != null and gid != null)
         .{ .uid = uid.?, .gid = gid.? }
     else
         .{ .uid = 0, .gid = 0 };
-    if (linux.fchown(fd, owner.uid, owner.gid) != 0) return error.DirectoryOwnership;
+    if (linux.fchown(fd, owner.uid, owner.gid) != 0) return error.LayerOwnership;
 }
 
 fn eligible(owner: Ids, mode: u16) bool {

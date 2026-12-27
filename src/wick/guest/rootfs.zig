@@ -239,7 +239,7 @@ fn apply(io: Io, root: Io.Dir, layer: *Layer, whiteouts: bool) !void {
             dir.createDir(io, name, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
             const child = try dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = true });
             defer child.close(io);
-            try workdir.directoryOwner(child.handle, &it.header_buffer);
+            try workdir.layerOwner(child.handle, &it.header_buffer);
             try child.setPermissions(io, perms);
             continue;
         }
@@ -261,6 +261,7 @@ fn apply(io: Io, root: Io.Dir, layer: *Layer, whiteouts: bool) !void {
         var writer = file.writer(io, &.{});
         try it.streamRemaining(item, &writer.interface);
         try writer.interface.flush();
+        try workdir.layerOwner(file.handle, &it.header_buffer);
         try file.setPermissions(io, perms);
     }
     return error.TooManyEntries;
