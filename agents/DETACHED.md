@@ -625,10 +625,12 @@ drops supplementary groups, switches to the
 [resolved IDs](COMPOSE.md#service-users), sets `no_new_privs` and installs
 the syscall filter. The default capability sets are empty.
 
-A managed image entrypoint with no configured user can start as UID 0 in
+A managed image with no configured user can start as UID 0 in
 a private PID namespace when every mount is a named or anonymous volume
 or a VM-local or live VirtioFS bind. An empty mount list also qualifies. This requires
-the original entrypoint, no runtime secrets and no explicit capability drop.
+no runtime secrets, no explicit capability drop and either the original
+`ENTRYPOINT` or, for images without one, the original `CMD`. Replacing
+the entrypoint or overriding a CMD-only image's command disables the grant.
 Without explicit additions the bounding, permitted and effective sets are limited to CHOWN, DAC_OVERRIDE,
 FOWNER, KILL, SETGID, SETUID, SETPCAP and SETFCAP. The startup filter
 allows setxattr and fsetxattr so libcap can write file capabilities on

@@ -129,11 +129,13 @@ pub const Overrides = struct {
     clear_cmd: bool = false,
 };
 
-// Only the image-provided entrypoint can request the implicit Docker
-// startup identity. Live binds use reduced capabilities in the guest.
+// A configured image ENTRYPOINT remains the executable even when arguments
+// change. Without one, only the unmodified image CMD is image-provided.
+// Live binds use reduced capabilities in the guest.
 fn imageInit(override: Overrides, user: Str, entry: []const Str, mounts: []const @import("mount.zig").Named) bool {
     if (!override.allow_image_init or override.shared_pid or user.len != 0) return false;
-    if (override.entrypoint != null or entry.len == 0) return false;
+    if (override.entrypoint != null) return false;
+    if (entry.len == 0 and (override.clear_cmd or override.cmd.len != 0)) return false;
     return @import("mount.zig").initStorage(mounts) != .denied;
 }
 
@@ -390,13 +392,23 @@ test "entrypoint initialization checks every mount and identity override" {
     var mount = @import("mount.zig").Named{ .name = "data", .target = "/data" };
     try t.expect(imageInit(opts, "", entry, &.{mount}));
     try t.expect(!imageInit(opts, "1234", entry, &.{mount}));
+    // Builder.start rejects an empty final argv independently.
+    try t.expect(imageInit(opts, "", &.{}, &.{}));
+    opts.cmd = &.{"sh"};
     try t.expect(!imageInit(opts, "", &.{}, &.{}));
+    try t.expect(imageInit(opts, "", entry, &.{}));
+    opts.cmd = &.{};
+    opts.clear_cmd = true;
+    try t.expect(!imageInit(opts, "", &.{}, &.{}));
+    opts.clear_cmd = false;
     for ([_]@import("mount.zig").Source{ .local, .local_create }) |source| {
         mount.source = source;
         try t.expect(imageInit(opts, "", entry, &.{mount}));
     }
     mount.source = .live;
     try t.expect(imageInit(opts, "", entry, &.{mount}));
+    try t.expect(imageInit(opts, "", &.{}, &.{mount}));
+    try t.expect(!imageInit(opts, "1000", &.{}, &.{mount}));
     const live = mount;
     for ([_]@import("mount.zig").Source{ .guest, .replica, .disk, .writeback }) |source| {
         mount.source = source;
@@ -407,11 +419,15 @@ test "entrypoint initialization checks every mount and identity override" {
         try t.expect(!imageInit(opts, "", entry, &.{ local, mount }));
     }
     opts.shared_pid = true;
+    try t.expect(!imageInit(opts, "", &.{}, &.{}));
     try t.expect(!imageInit(opts, "", entry, &.{}));
     opts.shared_pid = false;
     opts.entrypoint = entry;
     try t.expect(!imageInit(opts, "", entry, &.{}));
+    opts.entrypoint = &.{};
+    try t.expect(!imageInit(opts, "", &.{}, &.{}));
     opts.entrypoint = null;
     opts.allow_image_init = false;
+    try t.expect(!imageInit(opts, "", &.{}, &.{}));
     try t.expect(!imageInit(opts, "", entry, &.{}));
 }

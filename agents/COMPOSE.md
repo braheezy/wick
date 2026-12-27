@@ -367,8 +367,10 @@ services:
 
 `user` accepts a name or decimal UID with an optional group name or GID.
 Quote numeric values. An explicit user overrides the image's `Config.User`.
-When both are empty, eligible private image entrypoints start as UID and GID
+When both are empty, eligible private containers start as UID and GID
 zero under the [image process policy](DETACHED.md#image-process-policy).
+This applies to the image entrypoint or, if absent, its unmodified default
+command. Overriding a CMD-only image's command disables this grant.
 Other launches use 65534 for both IDs. A bare UID uses its
 image account's primary GID. For an unlisted UID, Wick uses the same number
 as the GID to avoid inheriting group zero. Specify both IDs for portability.
