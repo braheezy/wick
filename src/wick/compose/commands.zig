@@ -185,7 +185,7 @@ pub const Options = struct {
                     try out.print("{s}\t{s}\t{s}\t", .{ record.name, owner.service, state });
                     if (record.state == .running) for (record.bindings, 0..) |b, i| {
                         if (i != 0) try out.writeAll(", ");
-                        try out.print("127.0.0.1:{d}->{d}/{s}", .{ b.host, b.guest, @tagName(b.protocol) });
+                        try out.print("{s}:{d}->{d}/{s}", .{ b.address.text(), b.host, b.guest, @tagName(b.protocol) });
                     };
                     try out.writeByte('\n');
                 },

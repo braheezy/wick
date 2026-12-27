@@ -81,10 +81,11 @@ def exercise(args, root):
         actual = before["NetworkSettings"]["Ports"]
         assert before["HostConfig"]["PortBindings"] == actual
         assert [int(b["HostPort"]) for b in actual["8080/tcp"]] == [api, alias]
-        assert actual["8081/tcp"] == [dict(HostIp="127.0.0.1", HostPort=str(admin))]
+        assert actual["8081/tcp"] == [dict(HostIp="0.0.0.0", HostPort=str(admin))]
         for reported in (call("docker", "ps"), call(*client, "ps")):
             for port in ports[:5]:
-                assert f"127.0.0.1:{port}->" in reported, reported
+                address = "127.0.0.1" if port == api else "0.0.0.0"
+                assert f"{address}:{port}->" in reported, reported
         for port, error in ((web, "publisher in use"), (extra, "already in use")):
             with socket.socket() as busy:
                 if port == extra:
@@ -95,7 +96,7 @@ def exercise(args, root):
                 message = call(*client, "up", "-d", fail=True)
                 assert error in message, message
                 if port == extra:
-                    assert f"127.0.0.1:{extra}" in message and "services.api.ports" in message, message
+                    assert f"0.0.0.0:{extra}" in message and "services.api.ports" in message, message
                 assert inspect("api")["Id"] == before["Id"]
                 fetch(api, "api")
         with socket.create_connection(("127.0.0.1", web), timeout=5) as held:

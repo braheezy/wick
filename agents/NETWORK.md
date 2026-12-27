@@ -48,8 +48,10 @@ occupant of that slot. The live test exercises both directions on port
 
 With `-Dwick-nat=true`, default and `--network wick` services can publish up
 to eight TCP or UDP mappings, with 32 host ports per pool. Stock Docker CLI
-requests use `-p 127.0.0.1:HOST:TARGET` or `-p 127.0.0.1::TARGET`.
-For an omitted or zero host port, Wick asks macOS for a loopback candidate
+and Wick CLI requests use `-p HOST:TARGET` for all IPv4 interfaces or
+`-p 127.0.0.1:HOST:TARGET` for Mac-only access. An empty or omitted
+HostIp selects `0.0.0.0`. Explicit loopback stays local.
+For an omitted or zero host port, Wick asks macOS for a candidate on the selected address
 at start. libslirp binds the port after the probe closes. Retry a lost
 bind race up to four total attempts. Inspect reports the active mapping
 until stop. A subsequent start may pick a different port. Default-network
@@ -58,7 +60,7 @@ Run `python3 src/wick/harness/ephemeral_test.py /path/to/wick` with an installed
 runtime to check concurrent HTTP listeners and restart. [Native Compose](COMPOSE.md#local-tcp-and-udp-ports)
 also accepts `HOST:TARGET`. Each protocol reserves its host port independently.
 
-For UDP, libslirp forwards datagrams from Mac loopback to an IPv4 guest
+For UDP, libslirp forwards datagrams from the published address to an IPv4 guest
 listener. Guest PID 1 uses a connected nonblocking socket per listener and
 source address pair. A shared buffer preserves datagram boundaries. The
 relay retains up to 64 peers across the VM, expires idle peers after two
@@ -66,7 +68,9 @@ minutes, and closes the least recently used peer at capacity. Removing a
 listener retires its peers before descriptor reuse.
 
 The private libslirp v4.9.8 adapter records up to 64 recently observed
-source ports per UDP forward. Replies may reach only those loopback ports
+source IP and port pairs per UDP forward. Each gets a distinct virtual
+gateway port so peers using the same source port stay separate. Replies
+may reach only those observed endpoints
 for two minutes after receipt. General host loopback access remains disabled.
 The adapter also defers fragment queue pointer arithmetic until a queue
 exists in `ip_input.c`. Run `zig build wick-nat-test` and

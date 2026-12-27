@@ -743,7 +743,7 @@ test "Compose run only rebuilds and publishes when requested before the service"
         if (i == 1) {
             try t.expectEqual(18080, request.bindings[0].host);
             try t.expectEqual(80, request.bindings[0].guest);
-            try t.expect(std.mem.indexOf(u8, request.body, "\"HostIp\":\"127.0.0.1\"") != null);
+            try t.expect(std.mem.indexOf(u8, request.body, "\"HostIp\":\"0.0.0.0\"") != null);
         }
     }
 }

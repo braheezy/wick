@@ -224,7 +224,8 @@ pub fn ports(arena: Allocator, value: Value) !void {
         _ = try port(host);
         var map: Map = .empty;
         if (parts.next()) |ip| {
-            if (!eq(u8, ip, "127.0.0.1") or parts.next() != null) return error.UnsupportedIP;
+            if (parts.next() != null) return error.UnsupportedIP;
+            _ = try @import("../network/publish.zig").Address.parseIp(ip);
             try map.put(arena, "host_ip", .{ .string = ip });
         }
         try map.put(arena, "mode", .{ .string = "ingress" });

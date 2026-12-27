@@ -331,7 +331,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
     const publish = @import("../network/publish.zig");
     var ports: [publish.per_service]publish.ListPort = undefined;
     for (server.bindings.slice(), 0..) |binding, i| {
-        ports[i] = .{ .Type = @tagName(binding.protocol), .PublicPort = binding.host, .PrivatePort = binding.guest };
+        ports[i] = .{ .Type = @tagName(binding.protocol), .IP = binding.address.text(), .PublicPort = binding.host, .PrivatePort = binding.guest };
     }
     try std.json.Stringify.value(.{
         .Mounts = volumes[0..self.mount_count],

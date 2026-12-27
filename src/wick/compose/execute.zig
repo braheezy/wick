@@ -278,7 +278,7 @@ fn checkResources(arena: std.mem.Allocator, snapshot: wire.Snapshot, steps: []co
     }
 }
 
-// The client and engine share a Mac. Probe new loopback addresses before
+// The client and engine share a Mac. Probe new host addresses before
 // teardown. The engine still owns the authoritative bind and rollback if
 // another process races this check. macOS sys/socket.h and netinet/in.h.
 fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
@@ -299,7 +299,7 @@ fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@
             var addr = std.mem.zeroes(c.struct_sockaddr_in);
             addr.sin_family = c.AF_INET;
             addr.sin_len = @sizeOf(@TypeOf(addr));
-            addr.sin_addr.s_addr = @bitCast(@import("../network/link.zig").local);
+            addr.sin_addr.s_addr = @bitCast(b.address.bytes());
             addr.sin_port = std.mem.nativeToBig(u16, b.host);
             const one: c_int = 1;
             if (b.protocol == .tcp and c.setsockopt(fd, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int)) != 0)
@@ -309,6 +309,7 @@ fn checkPorts(snapshot: wire.Snapshot, steps: []const plan.Step, diagnostic: ?*@
                 if (diagnostic) |d| {
                     d.location = .{ .service = step.service, .field = "ports" };
                     d.host_port = b.host;
+                    d.host_ip = b.address.text();
                 }
                 return switch (reason) {
                     .ACCES, .PERM => error.PortPermissionDenied,

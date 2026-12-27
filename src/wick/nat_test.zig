@@ -181,9 +181,9 @@ fn udpReply(destination: u16) [43]u8 {
 }
 
 const UdpGuest = struct {
-    received: bool = false,
+    source_port: u16 = 0,
     pub fn inject(self: *UdpGuest, bytes: []const u8) !void {
-        if (bytes.len >= 43 and bytes[23] == 17 and bytes[42] == 'q') self.received = true;
+        if (bytes.len >= 43 and bytes[23] == 17 and bytes[42] == 'q') self.source_port = std.mem.readInt(u16, bytes[34..36], .big);
     }
 };
 
@@ -225,13 +225,14 @@ test "published UDP only replies to a recent sender on this listener" {
     for (0..100) |_| {
         try t.expect(Nat.transmit(&nat, &arp));
         try nat.service(&guest);
-        if (guest.received) break;
+        if (guest.source_port != 0) break;
         try t.expectEqual(1, c.send(peers[0].fd, "q", 1, 0));
         try std.Io.sleep(t.io, .fromMilliseconds(5), .awake);
     }
-    try t.expect(guest.received);
-    var unsolicited = udpReply(ports[1]);
-    var allowed = udpReply(ports[0]);
+    try t.expect(guest.source_port != 0);
+    // The virtual gateway translates the peer tuple. Reply to the observed UDP source.
+    var unsolicited = udpReply(if (guest.source_port == ports[1]) ports[0] else ports[1]);
+    var allowed = udpReply(guest.source_port);
     try t.expect(Nat.transmit(&nat, &unsolicited));
     try t.expect(Nat.transmit(&nat, &allowed));
     try nat.service(&guest);

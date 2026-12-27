@@ -814,8 +814,11 @@ exited container or use `compose down`. Named volumes survive removal.
 
 ## Local TCP and UDP ports
 
-Use short syntax. The default protocol is TCP. Wick maps an omitted host address to `127.0.0.1`
-at launch. The normalized config preserves the omitted field for Compose
+Use short syntax. The default protocol is TCP. Wick maps an omitted host address to `0.0.0.0`
+at launch. This publishes on all IPv4 interfaces, including the LAN.
+Use `127.0.0.1:8080:80` to restrict access to the Mac. Explicit loopback
+requests never fall back to a wildcard if macOS denies a low port.
+The normalized config preserves the omitted field for Compose
 comparison. Each host port and protocol pair must be unique across the pool. A container port
 may be reused by other services or reached through multiple host ports.
 
@@ -831,13 +834,13 @@ services:
 
 With `-Dwick-nat=true` the [pool relay](NETWORK.md#publish-local-services)
 supports eight mappings per service and 32 across the pool. VIP services
-still have one TCP target. Compose rejects wildcard addresses and dynamic
+still have one TCP target. Compose rejects other host addresses and dynamic
 port allocation. To publish both protocols on one number use
 `ports: ["5000:5000/tcp", "5000:5000/udp"]`. `wick compose ps`, `docker ps`, `docker port` and inspect
 report active bindings. Rebuild the Wick client and engine together.
 
 Planning detects duplicate assignments and accounts for retained services
-outside the file. Before applying a plan, `up` probes new loopback ports on
+outside the file. Before applying a plan, `up` probes new host ports on
 the Mac. A different process can acquire a port between preflight and start.
 The engine rolls back any listeners it added for the failed start. A
 previous container already removed for replacement cannot be restored.

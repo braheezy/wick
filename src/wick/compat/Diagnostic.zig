@@ -25,6 +25,7 @@ pub const Location = struct {
 
 file: ?Str = null,
 bind_path: ?Str = null,
+host_ip: []const u8 = "127.0.0.1",
 host_port: ?u16 = null,
 location: Location = .{},
 reason: ?anyerror = null,
@@ -157,7 +158,7 @@ pub fn render(self: Diagnostic, out: *std.Io.Writer, color: bool, unsupported: b
         try out.print("\n       Mac path {f}", .{std.zig.fmtString(path[0..@min(path.len, 256)])});
         if (path.len > 256) try out.writeAll("...");
     }
-    if (self.host_port) |port| try out.print("\n       Host address 127.0.0.1:{d}", .{port});
+    if (self.host_port) |port| try out.print("\n       Host address {s}:{d}", .{ self.host_ip, port });
     try self.location.render(out);
     const topic = self.helpPath();
     try out.print("\n       See {s}wick{s}", .{

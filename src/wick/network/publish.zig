@@ -2,7 +2,27 @@
 const std = @import("std");
 const HostConfig = @import("../container/mount.zig").HostConfig;
 pub const Protocol = enum { tcp, udp };
+pub const Address = enum {
+    loopback,
+    wildcard,
+
+    pub fn parseIp(value: []const u8) !Address {
+        if (value.len == 0 or std.mem.eql(u8, value, "0.0.0.0")) return .wildcard;
+        if (std.mem.eql(u8, value, "127.0.0.1")) return .loopback;
+        return error.UnsupportedIP;
+    }
+
+    pub fn text(self: Address) []const u8 {
+        return if (self == .loopback) "127.0.0.1" else "0.0.0.0";
+    }
+
+    pub fn bytes(self: Address) [4]u8 {
+        return if (self == .loopback) .{ 127, 0, 0, 1 } else @splat(0);
+    }
+};
+
 pub const Binding = struct {
+    address: Address = .loopback,
     host: u16,
     guest: u16,
     protocol: Protocol = .tcp,
@@ -90,13 +110,13 @@ pub fn parse(host: HostConfig, allowed: bool) !Set {
         if (parts.next() != null) return error.UnsupportedProtocol;
         if (list != .array or list.array.items.len == 0) return error.InvalidBindings;
         for (list.array.items) |entry| {
-            if (entry != .object or entry.object.count() != 2) return error.InvalidBindings;
-            const ip = entry.object.get("HostIp") orelse return error.MissingAddress;
+            if (entry != .object or entry.object.count() != 1 + @as(usize, @intFromBool(entry.object.contains("HostIp")))) return error.InvalidBindings;
+            const ip = entry.object.get("HostIp") orelse std.json.Value{ .string = "" };
             const number = entry.object.get("HostPort") orelse return error.MissingPort;
-            if (ip != .string or !std.mem.eql(u8, ip.string, "127.0.0.1")) return error.NotLoopback;
+            if (ip != .string) return error.UnsupportedIP;
             if (number != .string) return error.InvalidPort;
             const dynamic = number.string.len == 0 or std.mem.eql(u8, number.string, "0");
-            try result.request(.{ .protocol = protocol, .guest = target, .host = if (dynamic) 0 else try port(number.string) });
+            try result.request(.{ .address = try Address.parseIp(ip.string), .protocol = protocol, .guest = target, .host = if (dynamic) 0 else try port(number.string) });
         }
     }
     return result;
@@ -126,7 +146,7 @@ pub const Ports = struct {
                 for (self.bindings[i..]) |other| {
                     if (other.guest != b.guest or other.protocol != b.protocol) continue;
                     const number: []const u8 = if (other.host == 0) "" else std.fmt.bufPrint(&port_text, "{d}", .{other.host}) catch unreachable;
-                    try writer.write(.{ .HostIp = "127.0.0.1", .HostPort = number });
+                    try writer.write(.{ .HostIp = other.address.text(), .HostPort = number });
                 }
                 try writer.endArray();
             }
@@ -135,7 +155,7 @@ pub const Ports = struct {
     }
 };
 
-test "only explicit loopback TCP and UDP publishing is accepted on a networked image" {
+test "explicit loopback stays local and invalid publish requests fail" {
     const allocator = std.testing.allocator;
     const config = try std.json.parseFromSlice(HostConfig, allocator,
         \\{"NetworkMode":"default","PortBindings":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}
@@ -148,7 +168,7 @@ test "only explicit loopback TCP and UDP publishing is accepted on a networked i
         try std.testing.expectError(error.InvalidPort, port(text));
     }
     const bad = [_][]const u8{
-        \\{"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"}]}
+        \\{"80/tcp":[{"HostIp":"192.0.2.1","HostPort":"8080"}]}
         ,
         \\{"80/sctp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}
         ,
@@ -231,4 +251,16 @@ test "TCP and UDP with identical numbers are distinct mappings" {
     defer parsed.deinit();
     const decoded = try parse(.{ .NetworkMode = "wick", .PortBindings = parsed.value }, true);
     try t.expectEqualSlices(Binding, tcp.slice(), decoded.slice());
+}
+
+test "Docker default and explicit wildcard bind all IPv4 interfaces" {
+    for ([_][]const u8{ "{\"HostPort\":\"80\"}", "{\"HostIp\":\"\",\"HostPort\":\"80\"}", "{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"80\"}" }) |item| {
+        const a = std.testing.allocator;
+        const json = try std.fmt.allocPrint(a, "{{\"80/tcp\":[{s}]}}", .{item});
+        defer a.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        const set = try parse(.{ .NetworkMode = "default", .PortBindings = parsed.value }, true);
+        try std.testing.expectEqual(Address.wildcard, set.entries[0].address);
+    }
 }

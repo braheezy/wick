@@ -823,12 +823,12 @@ fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?publish.Ports
     if (items.len > publish.per_service) return error.TooManyPorts;
     const bindings = try arena.alloc(publish.Binding, items.len);
     for (items, bindings) |item, *binding| {
-        // Short syntax with an omitted address is always local in Wick.
         const port = item.object;
         const host = try @import("resources.zig").port(port.get("published").?.string);
         const protocol = std.meta.stringToEnum(publish.Protocol, port.get("protocol").?.string) orelse return error.UnsupportedProtocol;
         if (vip != 0 and protocol == .udp) return error.UnsupportedServiceVIPProtocol;
-        binding.* = .{ .host = host, .guest = @intCast(port.get("target").?.integer), .protocol = protocol };
+        const ip = if (port.get("host_ip")) |addr| addr.string else "";
+        binding.* = .{ .address = try publish.Address.parseIp(ip), .host = host, .guest = @intCast(port.get("target").?.integer), .protocol = protocol };
         try budget.reserve(binding.key());
     }
     return .{ .bindings = bindings };
@@ -1273,7 +1273,7 @@ test "exposed ports are independent of host publishing and VIPs" {
     try t.expectError(error.InvalidPort, model.normalize(arena, db ++ "['90-80']}}", .{ .fallback = "test" }));
 }
 
-test "short ports default to loopback and reserve hosts independently of targets" {
+test "short ports default to wildcard and reserve hosts independently of targets" {
     const t = std.testing;
     var storage = std.heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
@@ -1296,7 +1296,7 @@ test "short ports default to loopback and reserve hosts independently of targets
     try t.expectEqual(4, actions.len);
     for ([_]usize{ 0, 2 }) |i| {
         const body = actions[i].request.?.body;
-        try t.expect(std.mem.indexOf(u8, body, "\"HostIp\":\"127.0.0.1\"") != null);
+        try t.expect(std.mem.indexOf(u8, body, "\"HostIp\":\"0.0.0.0\"") != null);
     }
     const conflict = try model.normalize(arena, yaml ++ "'127.0.0.1:8001:80']}}", .{ .fallback = "test" });
     try t.expectError(error.PublisherInUse, build(arena, conflict.object, snapshot, .up));
