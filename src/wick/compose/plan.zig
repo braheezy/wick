@@ -907,6 +907,11 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
             .ReadOnly = ro,
             .Type = m.get("type").?.string,
         };
+        if (bind and @import("sharing.zig").creates(m)) {
+            var opts: Map = .empty;
+            try opts.put(arena, "CreateMountpoint", .{ .bool = true });
+            out.BindOptions = .{ .object = opts };
+        }
         if (m.get("volume")) |options| {
             if (options.object.contains("nocopy")) {
                 var opts: Map = .empty;

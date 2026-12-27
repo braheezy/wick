@@ -27,7 +27,7 @@ pub fn main() void {
                 std.debug.print("image disk: {s}\n", .{@errorName(err)});
                 std.process.exit(65);
             } else "/dev/vda";
-            if (linux.mount(device, disk_path, "ext4", flags, 0) != 0) std.process.exit(60);
+            if (linux.mount(device, disk_path, "ext4", flags, if (volume_disk and @import("options").managed) @intFromPtr("discard") else 0) != 0) std.process.exit(60);
             if (volume_disk) @import("agent").initVolumes() catch std.process.exit(63);
         }
         if (@import("options").uio_modules) {

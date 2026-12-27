@@ -441,7 +441,7 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: {a: {image: x, volumes: [{type: bind, target: /app}]}}", error.MissingMountField },
         .{ "services: {a: {image: x, volumes: [{type: bind, source: ./a, target: /app, read_only: maybe}]}}", error.InvalidMountFlag },
         .{ "services: {a: {image: x, volumes: [{type: bind, source: ./a, target: /app, volume: {}}]}}", error.UnsupportedMount },
-        .{ "services: {a: {image: x, volumes: [{type: bind, source: ./a, target: /app, bind: {create_host_path: true}}]}}", error.HostCreationUnsupported },
+        .{ "services: {a: {image: x, volumes: [{type: bind, source: ./a, target: /app, bind: {create_host_path: maybe}}]}}", error.InvalidMountFlag },
         .{ "services: {a: {image: '$VAR'}}", error.InvalidImage },
         .{ "services: {a: {image: x, command: 'echo ${VAR?missing}'}}", error.RequiredVariable },
         .{ "services: {a: {image: x, healthcheck: {test: [CMD]}}}", error.InvalidHealthTest },

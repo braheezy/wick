@@ -48,6 +48,8 @@ bindings: publish.Set = .{},
 requested_bindings: publish.Set = .{},
 vip_port: u16 = 0,
 volumes: bool = false,
+// Borrowed from the locked managed session, closed after server teardown.
+volume_fd: ?i32 = null,
 sharing: ?Sharing = null,
 project: ?mounts.Project = null,
 project_users: ProjectUsers = .{},
@@ -944,6 +946,17 @@ fn handleSlot(self: *Server, fd: i32, request: Request, path: []const u8, post: 
     }
     if (std.mem.eql(u8, path, "/version") and std.mem.eql(u8, request.method, "GET")) return @import("engine/system.zig").version(fd);
     if (std.mem.eql(u8, path, "/_ping")) return respond(fd, "200 OK", "");
+    if (post and self.volume_fd != null and self.pool != null) {
+        if (std.mem.cutPrefix(u8, path, "/wick/storage/grow/")) |size| {
+            const gib = std.fmt.parseInt(u8, size, 10) catch 0;
+            if (gib == 0 or gib > 128) return respond(fd, "400 Bad Request", "{}");
+            if (self.volume_store.op != .idle) return respond(fd, "409 Conflict", "{}");
+            self.volume_store.grow_gib = gib;
+            self.volume_store.fd = fd;
+            self.volume_store.op = .grow;
+            return;
+        }
+    }
     if (self.volumes and (std.mem.eql(u8, path, "/volumes") or
         std.mem.startsWith(u8, path, "/volumes/")))
         return self.volume_store.handle(self, fd, request, path);

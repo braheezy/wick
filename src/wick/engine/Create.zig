@@ -269,7 +269,7 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
             value.OpenStdin or value.AttachStdin)
             return reject(ctx.fd, "400 Bad Request", "{\"message\":\"restart requires a pool container without auto-remove, TTY or stdin\"}");
         for (ctx.selected.slice()) |v| {
-            if (v.source != .guest and v.source != .volume and v.source != .live) return error.RestartNeedsLiveProject;
+            if (v.source.projectBind() and v.source != .live) return error.RestartNeedsLiveProject;
         }
     }
     detached.tty = value.Tty;

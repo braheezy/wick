@@ -92,8 +92,24 @@ before formatting it. Its descriptor outlives both block workers and
 closes after VM stop. A crash releases the file. The guest distinguishes
 the new device from the persistent named-volume disk using the Wick root
 disk v1 header in ext4's reserved boot area (ASCII `WICKROOT1` followed by
-capacity in GiB as u8). Duplicate or missing identifiers on a two-device
-boot fail before mounting either disk. The named-volume disk stays separate.
+root capacity and persistent volume target in GiB, each a u8). Duplicate or missing identifiers on a two-device
+boot fail before mounting either disk. The persistent disk stays separate.
+
+The managed engine locks `volumes.ext4` for the session. Its 128 GiB sparse
+logical capacity lets Linux grow the mounted filesystem without replacing
+the block device. The guest uses EXT4_IOC_RESIZE_FS at boot or on a
+serialized `1 V G <GiB>` request. Never shrink or reformat a prior disk.
+Older runtime versions that enforce the 8 GiB backing file limit cannot
+open this disk after upgrade. The file descriptor outlives the server and
+block worker. Virtio discard sends one validated range at a time to macOS
+F_PUNCHHOLE. Allocation also includes ext4 metadata and journal activity.
+
+Named volume inventory and prune operations stay under
+`/image/cache/wick-volumes`. Guest-local bind sources use the sibling
+`wick-binds` tree. Only the selected subtree crosses into a container.
+Each lookup pins a single component without following symlinks and only
+directories and regular files qualify. Monitor sources still require their
+dedicated grants. A denied host path cannot fall back to guest storage.
 
 The managed [archive budget](../src/wick/container/launch.zig) tracks disk
 capacity. Launch files begin with `WICKIMG2` and a settings record.

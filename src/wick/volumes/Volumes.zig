@@ -46,7 +46,8 @@ names: [mounts.volumes_max]Name = undefined,
 count: usize = 0,
 slot_index: u16 = 0,
 verbose: bool = false,
-op: enum { idle, usage, scan, create, mount, remove, initialize, snapshot, apply, archive } = .idle,
+grow_gib: u8 = 0,
+op: enum { idle, usage, grow, scan, create, mount, remove, initialize, snapshot, apply, archive } = .idle,
 copy: @import("../copy/Transaction.zig") = .{},
 fd: i32 = -1,
 pending: Name = .{},
@@ -227,6 +228,7 @@ fn busy(fd: i32) !void {
 
 pub fn command(self: *const Volumes, output: []u8) !usize {
     std.debug.assert(self.op != .idle);
+    if (self.op == .grow) return (try std.fmt.bufPrint(output, "1 V G {d}\n", .{self.grow_gib})).len;
     if (self.op == .usage) return (try std.fmt.bufPrint(output, "1 V S\n", .{})).len;
     if (self.op == .archive) return (try std.fmt.bufPrint(output, "1 V A {d}\n", .{self.slot_index})).len;
     if (self.op == .scan) {
@@ -288,6 +290,15 @@ fn scanReply(self: *Volumes, data: []const u8) !void {
 
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     if (self.op == .idle) return error.UnexpectedVolumeReply;
+    if (self.op == .grow) {
+        defer {
+            Server.close(self.fd);
+            self.fd = -1;
+            self.op = .idle;
+        }
+        if (std.mem.eql(u8, data, "+")) return Server.respond(self.fd, "200 OK", "{}");
+        return Server.respond(self.fd, "409 Conflict", "{\"message\":\"cannot grow volume disk, shrinking is unsupported\"}");
+    }
     if (self.op == .usage) {
         defer {
             Server.close(self.fd);

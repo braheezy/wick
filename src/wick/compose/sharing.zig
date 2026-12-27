@@ -6,6 +6,12 @@ const execute = @import("execute.zig");
 const Str = []const u8;
 const Map = std.json.ObjectMap;
 
+pub fn creates(item: Map) bool {
+    const bind = item.get("bind") orelse return false;
+    const flag = bind.object.get("create_host_path") orelse return true;
+    return flag.bool;
+}
+
 pub fn report(diagnostic: ?*Diagnostic, service: Str, index: usize, source: Str) void {
     const d = diagnostic orelse return;
     d.location = .{ .service = service, .field = "volumes", .index = index };
@@ -25,7 +31,9 @@ pub fn prepare(services: Map, options: execute.Options, snapshot: wire.Snapshot)
             if (mounts.Guest.parse(source) != null) continue;
             errdefer report(options.diagnostic, name, index, source);
             if (snapshot.bind_home) |home| {
-                _ = try @import("../container/shared_paths.zig").isFile(home, source);
+                const paths = @import("../container/shared_paths.zig");
+                if (try paths.local(home, source)) continue;
+                _ = try paths.inspect(home, source, if (creates(item)) .preview else .existing);
             }
             const root = snapshot.export_path orelse return error.AutomaticSharingUnavailable;
             _ = try mounts.relativeSource(root, source);

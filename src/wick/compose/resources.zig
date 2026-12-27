@@ -122,7 +122,6 @@ const Mount = struct {
             for (nested.object.keys(), nested.object.values()) |key, v| {
                 if (!eq(u8, key, expected)) return error.UnsupportedMount;
                 const yes = try flag(v);
-                if (bind and yes) return error.HostCreationUnsupported;
                 if (bind or yes) try fields.put(arena, key, .{ .bool = yes });
             }
             options = fields;

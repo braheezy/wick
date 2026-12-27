@@ -182,13 +182,24 @@ pub const Disk = struct {
     Capacity: u64,
     Available: u64,
     FreeInodes: u32,
+    HostAllocated: ?u64 = null,
+
+    fn withAllocation(self: Disk, fd: ?i32) Disk {
+        var result = self;
+        // macOS 26 SDK sys/stat.h, st_blocks counts allocated 512-byte units.
+        // SAFETY: only a successful fstat exposes initialized fields.
+        var stat: std.c.Stat = undefined;
+        if (std.c.fstat(fd orelse return self, &stat) == 0 and stat.blocks >= 0)
+            result.HostAllocated = std.math.mul(u64, @intCast(stat.blocks), 512) catch null;
+        return result;
+    }
     pub fn parse(data: Str) !Disk {
         const payload = std.mem.cutPrefix(u8, data, "S ") orelse return error.BadDiskStats;
         var fields = std.mem.splitScalar(u8, payload, ' ');
         const total = try std.fmt.parseInt(u32, fields.next() orelse return error.BadDiskStats, 16);
         const free = try std.fmt.parseInt(u32, fields.next() orelse return error.BadDiskStats, 16);
         const inodes = try std.fmt.parseInt(u32, fields.next() orelse return error.BadDiskStats, 16);
-        if (fields.next() != null or free > total or total == 0 or total > 8 * 1024 * 256) return error.BadDiskStats;
+        if (fields.next() != null or free > total or total == 0 or total > 128 * 1024 * 256) return error.BadDiskStats;
         return .{ .Capacity = @as(u64, total) * 4096, .Available = @as(u64, free) * 4096, .FreeInodes = inodes };
     }
 };
@@ -219,7 +230,7 @@ pub fn handle(server: *Server, store: image.Store, fd: i32, path: Str, disk: ?Di
     try out.writeByte('{');
     if (disk) |stats| {
         try out.writeAll("\"VolumeDisk\":");
-        try std.json.Stringify.value(stats, .{}, &out);
+        try std.json.Stringify.value(stats.withAllocation(server.volume_fd), .{}, &out);
         try out.writeByte(',');
     }
     try out.writeAll("\"ImageUsage\":");
@@ -293,6 +304,6 @@ test "volume disk status distinguishes low capacity from malformed counters" {
     const disk = try Disk.parse("S 40000 2 8888");
     try t.expectEqual(1024 * 1024 * 1024, disk.Capacity);
     try t.expectEqual(8192, disk.Available);
-    for ([_][]const u8{ "!", "S 0 0 0", "S 1 2 3", "S 200001 0 0", "S 1 0", "S 1 0 1 1" }) |bad|
+    for ([_][]const u8{ "!", "S 0 0 0", "S 1 2 3", "S 2000001 0 0", "S 1 0", "S 1 0 1 1" }) |bad|
         try t.expectError(error.BadDiskStats, Disk.parse(bad));
 }

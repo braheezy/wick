@@ -96,8 +96,8 @@ Use a temporary HOME for isolated tests.
 ### Local runtime
 
 `wick run --rm alpine echo hello` starts one engine under `~/.wick` and
-creates a private socket, a persistent image store and a sparse 1 GiB
-volume disk. No login agent or environment export is required. Native
+creates a private socket, a persistent image store and a sparse 32 GiB
+volume filesystem. No login agent or environment export is required. Native
 Compose uses the same engine. An explicit DOCKER_HOST selects a separate
 endpoint. `wick docker setup` creates a context without switching to it.
 After idle shutdown, `docker --context wick ps` or Compose wakes the VM
@@ -132,7 +132,12 @@ interoperability tests. Engine API support still determines which requests work.
   Only empty pools can stop automatically. The helper retains the socket,
   kernel and pinned project grant while idle. Each wake reads the latest
   settings and mounts the volume disk again. Stopping the engine discards
-  live container state. Images and named volumes survive.
+  live container state. Images, named volumes and guest-local binds survive.
+- Run `python3 -B src/wick/harness/local_binds_test.py zig-out/bin/wick`
+  with a complete managed runtime and registry access. This uses a disposable
+  home, checks live growth with a running container, tests bind persistence
+  across pruning and restart, and measures Mac block reclamation before
+  growth to isolate deletion from ext4 background inode initialization.
 - `wick engine restart --project-ro "$PWD"` grants a single project root
   for that session. Use `--project-rw` only for intentional writable access.
 - `wick engine autostart on` opts in to startup at the next login for Homebrew

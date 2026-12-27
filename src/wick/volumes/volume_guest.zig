@@ -11,9 +11,42 @@ const path = "/image/cache/wick-volumes";
 // always empty and never mounted. A crash before rename may leave it behind.
 const pending = ".creating";
 
+// WICKROOT1 byte 10 carries the managed volume target. Zero on legacy boots.
+pub var target_gib: u8 = 0;
+var current_blocks: u64 = 0;
+
+// Linux 6.12.121 fs/ext4/ext4.h, s_blocks_count_lo. Managed disks have
+// 4 KiB blocks and at most 128 GiB. Read before mounting the volume disk.
+pub fn readSize(device: [*:0]const u8) !void {
+    const fd = linux.openat(linux.AT.FDCWD, device, .{ .ACCMODE = .RDONLY }, 0);
+    if (fd > std.math.maxInt(i32)) return error.OpenVolumeDevice;
+    defer _ = linux.close(@intCast(fd));
+    var data: [2048]u8 = undefined;
+    if (linux.read(@intCast(fd), &data, data.len) != data.len) return error.ReadVolumeDevice;
+    current_blocks = std.mem.readInt(u32, data[1028..1032], .little);
+}
+
+// Linux 6.12.121 fs/ext4/ext4.h EXT4_IOC_RESIZE_FS, _IOW('f',16,__u64).
+pub fn grow(gib: u8) !void {
+    if (current_blocks == 0 or gib == 0 or gib > 128) return error.InvalidDiskSize;
+    const blocks = @as(u64, gib) << 18;
+    if (blocks < current_blocks) return error.VolumeDiskCannotShrink;
+    if (blocks == current_blocks) return;
+    const io = Io.Threaded.global_single_threaded.io();
+    const dir = try root(io);
+    defer dir.close(io);
+    if (linux.ioctl(dir.handle, 0x40086610, @intFromPtr(&blocks)) != 0) return error.VolumeResizeFailed;
+    current_blocks = blocks;
+}
+
 pub fn init() !void {
+    const made = linux.mkdirat(linux.AT.FDCWD, binds, 0o700);
+    if (made != 0 and linux.errno(made) != .EXIST) return error.VolumeRoot;
     const result = linux.mkdirat(linux.AT.FDCWD, path, 0o700);
     if (result != 0 and linux.errno(result) != .EXIST) return error.VolumeRoot;
+    if (@as(u64, target_gib) << 18 > current_blocks) {
+        grow(target_gib) catch |err| std.log.warn("volume growth failed {s}", .{@errorName(err)});
+    }
     const io = Io.Threaded.global_single_threaded.io();
     const dir = try root(io);
     defer dir.close(io);
@@ -49,6 +82,10 @@ pub const Trees = struct {
             const fd = if (entry.source == .guest) try guestTree(mounts.Guest.parse(entry.name).?, slot) else try prepare(io, entry);
             self.fds[self.count] = fd;
             self.count += 1;
+            if (entry.source.localBind()) {
+                const stat = try metadata(fd);
+                self.list.entries[self.count - 1].file = linux.S.ISREG(stat.mode);
+            }
             if (entry.read_only) try protect(fd);
         }
     }
@@ -92,8 +129,44 @@ fn liveTree(io: Io, volume: mounts.Named) !i32 {
     return cloneTree(dir.handle);
 }
 
+// Sibling of the inventory root. No name in a volume request can reach it.
+const binds = "/image/cache/wick-binds";
+
+fn localTree(io: Io, volume: mounts.Named) !i32 {
+    var dir = try Io.Dir.openDirAbsolute(io, binds, .{ .follow_symlinks = false });
+    defer dir.close(io);
+    var parts = std.mem.splitScalar(u8, volume.name[1..], '/');
+    while (parts.next()) |part| {
+        var created = false;
+        if (volume.source == .local_create) {
+            created = true;
+            dir.createDir(io, part, .fromMode(0o755)) catch |err| {
+                if (err != error.PathAlreadyExists) return err;
+                created = false;
+            };
+        }
+        const next = dir.openDir(io, part, .{ .follow_symlinks = false, .iterate = true }) catch |err| {
+            if (err != error.NotDir or parts.peek() != null) return err;
+            // O_PATH pins special files without activating them. Check the pinned inode.
+            var buf: [257]u8 = undefined;
+            const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{part}, 0);
+            const raw = linux.openat(dir.handle, name.ptr, .{ .PATH = true, .NOFOLLOW = true, .CLOEXEC = true }, 0);
+            if (raw > std.math.maxInt(i32)) return error.InvalidBindSource;
+            const fd: i32 = @intCast(raw);
+            defer _ = linux.close(fd);
+            if (!linux.S.ISREG((try metadata(fd)).mode)) return error.InvalidBindSource;
+            return cloneTree(fd);
+        };
+        dir.close(io);
+        dir = next;
+        if (created and linux.fchown(dir.handle, 65534, 65534) != 0) return error.VolumeOwner;
+    }
+    return cloneTree(dir.handle);
+}
+
 pub fn prepare(io: Io, volume: mounts.Named) !i32 {
     try volume.validate();
+    if (volume.source.localBind()) return localTree(io, volume);
     if (volume.source == .writeback) {
         const tree = try @import("../workspace/writeback_guest.zig").prepare(io);
         defer tree.close(io);
@@ -153,7 +226,7 @@ fn cloneTree(fd: i32) !i32 {
 
 fn metadata(fd: i32) !linux.Statx {
     var stat = std.mem.zeroes(linux.Statx);
-    const mask = linux.STATX{ .MODE = true, .UID = true, .GID = true };
+    const mask = linux.STATX{ .TYPE = true, .MODE = true, .UID = true, .GID = true };
     if (linux.statx(fd, "", linux.AT.EMPTY_PATH, mask, &stat) != 0) return error.VolumeOwner;
     return stat;
 }

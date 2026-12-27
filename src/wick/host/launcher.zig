@@ -517,6 +517,15 @@ fn treeVisits() u64 {
     return @import("tree").visits * (if (@import("options").tree_parallel) 2 else 1);
 }
 
+// macOS 26 SDK sys/fcntl.h, F_PUNCHHOLE. Only the block worker issues
+// operations on this exclusively locked sparse file during a session.
+fn discardVolume(file: std.Io.File, offset: u64, length: u64) !void {
+    var hole = std.mem.zeroes(hvf.fpunchhole_t);
+    hole.fp_offset = @intCast(offset);
+    hole.fp_length = @intCast(length);
+    if (hvf.fcntl(file.handle, hvf.F_PUNCHHOLE, &hole) != 0) return error.DiscardFailed;
+}
+
 fn syncDisk(disk: []u8) !void {
     if (hvf.msync(disk.ptr, disk.len, hvf.MS_SYNC) != 0) return error.DiskFlushFailed;
 }
@@ -574,12 +583,21 @@ fn volumeSession(
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file or stat.size < 16 * 1024 * 1024 or
-        stat.size > 8 * 1024 * 1024 * 1024 or stat.size % 4096 != 0)
+        stat.size > 128 * 1024 * 1024 * 1024 or stat.size % 4096 != 0)
         return error.InvalidVolumeDisk;
     // Linux 6.12.121 fs/ext4/ext4.h, s_magic at byte 56 of the superblock.
     var magic: [2]u8 = undefined;
     if (try file.readPositionalAll(io, &magic, 1024 + 56) != 2 or
         std.mem.readInt(u16, &magic, .little) != 0xef53) return error.InvalidVolumeDisk;
+    if (trial.managed) {
+        // Reserve logical sectors once. Only written blocks consume host storage.
+        try file.setLength(io, 128 << 30);
+        var managed = trial;
+        managed.volume_file = file;
+        const session = imageSession(io, image, root, managed, lose_exit, &.{});
+        try file.sync(io);
+        return session;
+    }
     const flags = hvf.PROT_READ | hvf.PROT_WRITE;
     if (trial.writeback) |wb| try wb.bind(stat.inode);
     const mapped = hvf.mmap(null, stat.size, flags, hvf.MAP_SHARED, file.handle, 0);
@@ -670,6 +688,7 @@ fn imageSession(
     server.host_pid = trial.host_pid;
     server.prepared.overlay = trial.overlay;
     server.volumes = volumes_enabled;
+    if (trial.volume_file) |file| server.volume_fd = file.handle;
     var pool: @import("wick").Pool = undefined;
     if (trial.slot_count) |count| try pool.admit(std.heap.page_allocator, &server, count, trial.ram_mib);
     defer if (trial.slot_count != null) pool.deinit(std.heap.page_allocator);
@@ -697,6 +716,7 @@ fn imageSession(
 const Trial = struct {
     fn configure(self: *Trial, settings: @import("wick").Settings) void {
         self.root_disk_gib = settings.root_disk_gib;
+        self.volume_disk_gib = settings.volume_disk_gib;
         self.cpus = settings.cpus;
         self.ram_mib = @as(u16, settings.memory_gib) * 1024;
         self.idle_seconds = settings.idle_seconds;
@@ -705,6 +725,8 @@ const Trial = struct {
     activation: ?*@import("wick").Activation = null,
     managed: bool = false,
     root_disk_gib: u8 = 0,
+    volume_disk_gib: u8 = 32,
+    volume_file: ?std.Io.File = null,
     cpus: u8 = @import("options").cpus,
     ram_mib: u16 = @import("options").ram_mib,
     idle_seconds: u32 = 0,
@@ -826,6 +848,19 @@ fn bootOnce(
     std.log.info("guest powered off and VM resources released", .{});
 }
 
+fn volumeDevice(io: std.Io, trial: Trial, ram: []u8, disk: []u8) !Block {
+    var device = if (trial.volume_file) |file|
+        try Block.initFile(ram, ram_base, io, file)
+    else
+        Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
+    if (trial.volume_file != null) device.enableDiscard(discardVolume);
+    if (block_enabled and !trial.reset_overlap) {
+        device.sync = syncDisk;
+        device.sync_granularity = std.heap.pageSize();
+    }
+    return device;
+}
+
 fn bootGuest(
     io: std.Io,
     vm: *Vm,
@@ -844,14 +879,10 @@ fn bootGuest(
     if (!trial.serve) _ = hvf.alarm(if (wick_enabled) 120 else 30);
     defer _ = hvf.alarm(0);
 
-    const roots = if (trial.managed) try @import("wick").createRootDisk(io, .cwd(), trial.root_disk_gib) else null;
+    const roots = if (trial.managed) try @import("wick").createRootDisk(io, .cwd(), trial.root_disk_gib, trial.volume_disk_gib) else null;
     defer if (roots) |file| file.close(io);
     var second = if (roots) |file| try Block.initFile(ram, ram_base, io, file) else null;
-    var device = Block.init(.{ .ram = ram, .base = ram_base, .disk = disk });
-    if (block_enabled and !trial.reset_overlap) {
-        device.sync = syncDisk;
-        device.sync_granularity = std.heap.pageSize();
-    }
+    var device = try volumeDevice(io, trial, ram, disk);
     var peer = Echo.Peer{
         .windowed = trial.windowed,
         .broker = if (proxy) &broker else null,

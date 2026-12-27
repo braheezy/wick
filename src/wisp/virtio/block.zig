@@ -5,6 +5,9 @@ const mmio = @import("mmio.zig");
 // Virtio 1.3 §5.2.4 and §5.2.6. The caller owns the disk backing.
 pub const sector_bytes = 512;
 const feature_flush = 1 << 9;
+// Virtio 1.3 §5.2.3–5.2.6, VIRTIO_BLK_F_DISCARD. One range per request.
+const feature_discard = 1 << 13;
+const max_discard_sectors = 32768;
 
 // Single writer (the FIFO block worker or the synchronous owner).
 // Track a bounded union of dirty byte ranges. Fragmentation falls back
@@ -47,10 +50,20 @@ pub const Device = struct {
     // report ENOSPC as VIRTIO_BLK_S_IOERR instead of faulting a mapping.
     backing: ?struct { io: std.Io, file: std.Io.File, bytes: usize } = null,
 
+    discard: ?Discard = null,
+
     sync: ?*const fn ([]u8) anyerror!void = null,
     flush_count: u64 = 0,
     sync_granularity: usize = 0,
     dirty: Dirty = .{},
+
+    const Discard = *const fn (std.Io.File, u64, u64) anyerror!void;
+
+    pub fn enableDiscard(self: *Device, callback: Discard) void {
+        std.debug.assert(self.backing != null);
+        self.discard = callback;
+        self.transport.device_features |= feature_discard;
+    }
 
     pub fn initFile(ram: []u8, base: u64, io: std.Io, file: std.Io.File) !Device {
         const stat = try file.stat(io);
@@ -109,6 +122,9 @@ pub const Device = struct {
         return switch (offset) {
             0x100 => @truncate(capacity),
             0x104 => @truncate(capacity >> 32),
+            0x124 => if (self.discard != null) max_discard_sectors else 0,
+            0x128 => if (self.discard != null) 1 else 0,
+            0x12c => if (self.discard != null) 8 else 0,
             else => self.transport.read(@fromBackingInt(offset)),
         };
     }
@@ -124,6 +140,22 @@ pub const Device = struct {
         };
         status.bytes[0] = 0;
         return written + 1;
+    }
+
+    fn trim(self: *Device, data: []const split.Buffer, features: u64) !u32 {
+        const callback = self.discard orelse return error.UnsupportedRequest;
+        if (features & feature_discard == 0) return error.UnsupportedRequest;
+        if (data.len != 1 or data[0].writable or data[0].bytes.len != 16) return error.InvalidDiscard;
+        const record = data[0].bytes[0..16].*;
+        const first = std.mem.readInt(u64, record[0..8], .little);
+        const count = std.mem.readInt(u32, record[8..12], .little);
+        if (std.mem.readInt(u32, record[12..16], .little) != 0) return error.UnsupportedRequest;
+        const backing = self.backing orelse return error.UnsupportedRequest;
+        const sectors = backing.bytes / sector_bytes;
+        if (count == 0 or count > max_discard_sectors or first >= sectors or count > sectors - first)
+            return error.InvalidSector;
+        try callback(backing.file, first * sector_bytes, @as(u64, count) * sector_bytes);
+        return 0;
     }
 
     fn transfer(
@@ -144,6 +176,7 @@ pub const Device = struct {
             self.flush_count += 1;
             return 0;
         }
+        if (operation == 11) return self.trim(buffers, features);
         if (operation > 1) return error.UnsupportedRequest;
         const reading = operation == 0;
         if (sector >= self.capacityBytes() / sector_bytes) return error.InvalidSector;
@@ -270,4 +303,36 @@ test "file backing reads the last sector and rejects a crossing write before I/O
     try t.expectEqual(513, try device.process(&chain, 0));
     try t.expectEqual(0, status[0]);
     try t.expectEqualSlices(u8, &@as([512]u8, @splat(42)), data[0..512]);
+}
+
+test "discard validates the complete range before invoking the backing callback" {
+    const t = std.testing;
+    const Probe = struct {
+        var calls: usize = 0;
+        fn punch(_: std.Io.File, offset: u64, length: u64) !void {
+            try t.expectEqual(4096, offset);
+            try t.expectEqual(4096, length);
+            calls += 1;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "disk", .{});
+    defer file.close(t.io);
+    try file.setLength(t.io, 8192);
+    var device = try Device.initFile(&.{}, 0, t.io, file);
+    device.enableDiscard(Probe.punch);
+    var record: [16]u8 = @splat(0);
+    record[0] = 8;
+    record[8] = 8;
+    var data = [_]split.Buffer{.{ .bytes = &record, .writable = false }};
+    try t.expectError(error.UnsupportedRequest, device.trim(&data, 0));
+    try t.expectEqual(0, try device.trim(&data, feature_discard));
+    record[8] = 9;
+    try t.expectError(error.InvalidSector, device.trim(&data, feature_discard));
+    @memset(record[0..8], 255);
+    try t.expectError(error.InvalidSector, device.trim(&data, feature_discard));
+    data[0].writable = true;
+    try t.expectError(error.InvalidDiscard, device.trim(&data, feature_discard));
+    try t.expectEqual(1, Probe.calls);
 }

@@ -428,6 +428,7 @@ fn rootDiskSize(path: [*:0]const u8) !u8 {
     if (!std.mem.startsWith(u8, &bytes, launch.root_disk_magic)) return 0;
     const gib = bytes[launch.root_disk_magic.len];
     if (gib == 0 or gib > launch.root_disk_max_gib) return error.InvalidRootDisk;
+    @import("../volumes/volume_guest.zig").target_gib = bytes[launch.root_disk_magic.len + 1];
     return gib;
 }
 
@@ -447,6 +448,7 @@ pub fn mountRoots() ![*:0]const u8 {
     if (linux.mkdirat(linux.AT.FDCWD, "/bases", 0o700) != 0) return error.BaseDirectory;
     if (linux.mount(if (a != 0) first else second, "/bases", "ext4", flags_root, 0) != 0)
         return error.RootDiskMount;
+    try @import("../volumes/volume_guest.zig").readSize(if (a != 0) second else first);
     disk_roots = true;
     return if (a != 0) second else first;
 }

@@ -202,7 +202,23 @@ pub const Guest = enum {
     }
 };
 
-pub const Source = enum { guest, volume, live, replica, disk, writeback };
+pub const Source = enum {
+    guest,
+    volume,
+    live,
+    replica,
+    disk,
+    writeback,
+    local,
+    local_create,
+
+    pub fn localBind(self: Source) bool {
+        return self == .local or self == .local_create;
+    }
+    pub fn projectBind(self: Source) bool {
+        return self != .volume and self != .guest and !self.localBind();
+    }
+};
 
 pub const Named = struct {
     name: []const u8,
@@ -220,7 +236,11 @@ pub const Named = struct {
             if (self.relative.len != 0 or !self.no_copy or self.file != (kind == .socket)) return error.UnsupportedMount;
             return kind.check(self.target, self.read_only);
         }
-        if (self.source != .volume and !std.mem.eql(u8, self.name, "project") and
+        if (self.source.localBind()) {
+            if (self.name.len > 256 or !std.mem.startsWith(u8, self.name, "/") or
+                self.relative.len != 0 or self.file or !self.no_copy) return error.InvalidBindSource;
+            try validateRelative(self.name[1..]);
+        } else if (self.source != .volume and !std.mem.eql(u8, self.name, "project") and
             !(self.source == .live and tagIndex(self.name) != null))
             return error.InvalidProject;
         if ((self.source == .replica or self.source == .disk) and !self.read_only) return error.ReadOnlyProject;
@@ -228,7 +248,7 @@ pub const Named = struct {
             if (self.source != .live) return error.NoExport;
             try validateRelative(self.relative);
         } else if (self.file) return error.InvalidProject;
-        if (!validName(self.name)) return error.InvalidVolumeName;
+        if (!self.source.localBind() and !validName(self.name)) return error.InvalidVolumeName;
         if (self.target.len < 2 or self.target.len > 256 or self.target[0] != '/')
             return error.InvalidVolumeTarget;
         var parts = std.mem.splitScalar(u8, self.target[1..], '/');
@@ -243,7 +263,7 @@ pub const Named = struct {
     }
 };
 
-// Managed pools have 32 slots with eight mounts each. Only the opaque
+// Managed pools have 32 slots with eight mounts each. For host shares only the opaque
 // slot/mount key and optional file basename cross the guest boundary.
 pub const trees = 32 * limit;
 pub fn tag(index: usize, buf: *[10]u8) []const u8 {
@@ -364,7 +384,7 @@ pub fn imageMounts(host: HostConfig, project: ?Project, volumes: bool) !List {
     }
     var workspace = false;
     for (result.slice()) |m| {
-        if (m.source == .guest or m.source == .volume or m.source == .live) continue;
+        if (!m.source.projectBind() or m.source == .live) continue;
         if (workspace) return error.ConflictingMounts;
         workspace = true;
     }
@@ -382,6 +402,7 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
         return error.UnsupportedMount;
     if (binds.len + mounts.len == 0) return null;
     if (binds.len + mounts.len != 1) return error.ConflictingMounts;
+    var create = binds.len == 1;
     var result: Named = undefined;
     if (binds.len == 1) {
         var fields = std.mem.splitScalar(u8, binds[0], ':');
@@ -403,7 +424,12 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
         if (!bind and !std.mem.eql(u8, m.Type, "volume")) return error.UnsupportedMount;
         if (m.TmpfsOptions != null or m.Consistency.len != 0) return error.UnsupportedMount;
         if (m.BindOptions) |opts| {
-            if (!bind or opts != .object or opts.object.count() != 0) return error.UnsupportedMount;
+            if (!bind or opts != .object) return error.UnsupportedMount;
+            if (opts.object.count() != 0) {
+                const flag = opts.object.get("CreateMountpoint") orelse return error.UnsupportedMount;
+                if (opts.object.count() != 1 or flag != .bool) return error.UnsupportedMount;
+                create = flag.bool;
+            }
         }
         if (bind and m.VolumeOptions != null) return error.UnsupportedMount;
         result = .{
@@ -422,6 +448,7 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
         }
     }
     if (result.source == .live) {
+        result.name = std.mem.trimEnd(u8, result.name, "/");
         if (Guest.parse(result.name)) |kind| {
             result.source = .guest;
             result.name = kind.path();
@@ -430,16 +457,25 @@ pub fn imageMount(host: HostConfig, project: ?Project, volumes: bool) !?Named {
             try result.validate();
             return result;
         }
-        try liveSource(&result, project orelse return error.UnsupportedMount, volumes);
+        try liveSource(&result, project orelse return error.UnsupportedMount, volumes, create);
     } else if (!volumes) return error.UnsupportedMount;
     try result.validate();
     return result;
 }
-fn liveSource(result: *Named, allowed: Project, volumes: bool) !void {
+fn liveSource(result: *Named, allowed: Project, volumes: bool, create: bool) !void {
     if (!std.fs.path.isAbsolute(result.name)) return error.UnsupportedMount;
     result.relative = try relativeSource(allowed.path, result.name);
     if (allowed.managed_home) |home| {
-        result.file = try @import("shared_paths.zig").isFile(home, result.name);
+        const paths = @import("shared_paths.zig");
+        if (!result.read_only and !allowed.writable) return error.ReadOnlyProject;
+        if (try paths.local(home, result.name)) {
+            if (!volumes) return error.NoVolumeDisk;
+            result.source = if (create) .local_create else .local;
+            result.relative = "";
+            result.no_copy = true;
+            return;
+        }
+        result.file = try paths.inspect(home, result.name, if (create) .create else .existing);
     } else if (result.relative.len != 0) {
         if (allowed.replica or allowed.writeback) return error.NoExport;
         result.file = try isFile(allowed.root_fd orelse return error.NoExport, result.relative);
@@ -608,4 +644,22 @@ test "monitor binds require fixed read-only views and no project export" {
     try t.expectError(error.UnsupportedMount, imageMounts(host, null, false));
     host.Binds = &.{ "/proc:/host/proc:ro", "cache:/host" };
     try t.expectError(error.ConflictingMounts, imageMounts(host, null, true));
+}
+
+test "managed local binds stay separate from host grants and named volumes" {
+    const t = std.testing;
+    var access = std.atomic.Value(u8).init(2);
+    const project = Project{ .access = &access, .path = "", .managed_home = "/Users/test", .writable = true };
+    var host = HostConfig{ .NetworkMode = "none", .Binds = &.{"/etc/pihole/:/data:ro"} };
+    const item = (try imageMount(host, project, true)).?;
+    try t.expect(item.source == .local_create and item.read_only and item.no_copy);
+    try t.expectEqualStrings("/etc/pihole", item.name);
+    try t.expectError(error.NoVolumeDisk, imageMount(host, project, false));
+    host.Binds = &.{"/Users/test/.wick:/state"};
+    try t.expectError(error.PrivateRuntimeDirectory, imageMount(host, project, true));
+    host.Binds = &.{"/etc/../escape:/state"};
+    try t.expectError(error.NoExport, imageMount(host, project, true));
+    host.Binds = null;
+    host.Mounts = &.{.{ .Type = "bind", .Source = "/opt/data", .Target = "/data" }};
+    try t.expect((try imageMount(host, project, true)).?.source == .local);
 }

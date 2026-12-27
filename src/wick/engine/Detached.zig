@@ -117,11 +117,11 @@ pub fn setMounts(self: *Detached, entries: []const mounts_api.Named) void {
         entry.created = false;
         entry.live = item.source == .live;
         entry.file = item.file;
-        if (entry.bind and item.source != .guest) {
+        if (item.source.projectBind()) {
             self.project = true;
             self.read_only = self.read_only and item.read_only;
         }
-        const src = if (entry.bind and item.source != .guest) item.relative else item.name;
+        const src = if (item.source.projectBind()) item.relative else item.name;
         entry.source_len = @intCast(src.len);
         entry.target_len = @intCast(item.target.len);
         @memcpy(entry.source[0..src.len], src);

@@ -21,6 +21,7 @@ network: Str = "default",
 address: ?Str = null,
 entry: ?[]const Str = null,
 binds: std.ArrayList(Str) = .empty,
+mounts: std.ArrayList(@import("../container/mount.zig").Mount) = .empty,
 ports: std.json.ObjectMap = .empty,
 labels: std.json.ObjectMap = .empty,
 pid: Str = "",
@@ -118,6 +119,8 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         o.stop_signal = value;
     } else if (eq(u8, key, "--entrypoint")) {
         o.entry = try a.dupe(Str, &.{value});
+    } else if (eq(u8, key, "--mount")) {
+        try o.mounts.append(a, try parseMount(a, value));
     } else if (eq(u8, key, "-v") or eq(u8, key, "--volume")) {
         try o.binds.append(a, value);
     } else if (eq(u8, key, "-p") or eq(u8, key, "--publish")) {
@@ -128,6 +131,31 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         const k = std.mem.sliceTo(value, '=');
         try o.labels.put(a, k, .{ .string = if (k.len == value.len) "" else value[k.len + 1 ..] });
     } else if (!eq(u8, key, "--platform") or !eq(u8, value, "linux/arm64")) return error.InvalidRunOption;
+}
+
+// docker/cli v29.10.2 opts/mount.go, bind and named volume options.
+fn parseMount(a: A, spec: Str) !@import("../container/mount.zig").Mount {
+    var result = @import("../container/mount.zig").Mount{ .Type = "volume", .Source = "", .Target = "" };
+    var parts = std.mem.splitScalar(u8, spec, ',');
+    while (parts.next()) |part| {
+        const key = std.mem.sliceTo(part, '=');
+        const value = if (key.len == part.len) "" else part[key.len + 1 ..];
+        if (eq(u8, key, "type")) {
+            result.Type = value;
+        } else if (eq(u8, key, "source") or eq(u8, key, "src")) {
+            result.Source = value;
+        } else if (eq(u8, key, "target") or eq(u8, key, "dst") or eq(u8, key, "destination")) {
+            result.Target = value;
+        } else if (eq(u8, part, "readonly") or eq(u8, part, "ro")) {
+            result.ReadOnly = true;
+        } else if (eq(u8, part, "bind-create-src")) {
+            result.BindOptions = try u.parse(a, "{\"CreateMountpoint\":true}");
+        } else return error.UnsupportedMount;
+    }
+    if (result.Target.len == 0 or result.Source.len == 0) return error.UnsupportedMount;
+    if (!eq(u8, result.Type, "bind") and !eq(u8, result.Type, "volume")) return error.UnsupportedMount;
+    if (result.BindOptions != null and !eq(u8, result.Type, "bind")) return error.UnsupportedMount;
+    return result;
 }
 
 pub fn attach(a: A, path: Str, args: []const Str, r: *client.Response) !u8 {
@@ -203,6 +231,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .CapDrop = o.drops.items,
             .AutoRemove = o.remove,
             .Binds = o.binds.items,
+            .Mounts = o.mounts.items,
             .PortBindings = std.json.Value{ .object = o.ports },
             .PidMode = o.pid,
             .Privileged = o.privileged,

@@ -42,7 +42,7 @@ fn attach(context: *anyopaque, key: usize, source: []const u8, file: bool, read_
     const path = try std.fmt.bufPrint(&buf, "/{s}", .{source});
     var canonical: [1024]u8 = undefined;
     const full = try paths.canonical(path, &canonical);
-    if (try paths.isFile(self.home, full) != file) return error.InvalidBindSource;
+    if (try paths.inspect(self.home, full, .existing) != file) return error.InvalidBindSource;
     const directory = if (file) std.fs.path.dirname(full) orelse return error.InvalidBindSource else full;
     const tree = try allocator.create(Export);
     errdefer allocator.destroy(tree);

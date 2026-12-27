@@ -31,7 +31,19 @@ pub fn canonical(path: Str, buf: *[1024]u8) ![:0]const u8 {
 
 // macOS SDK sys/fcntl.h. Repeated by the host against its pinned source at
 // start, so validation during planning never authorizes a subsequent open.
-pub fn isFile(home: Str, source: Str) !bool {
+pub fn local(home: Str, source: Str) !bool {
+    var buf: [1024]u8 = undefined;
+    const path = try canonical(source, &buf);
+    check(home, path) catch |err| {
+        if (err != error.OutsideSharedDirectories) return err;
+        return true;
+    };
+    return false;
+}
+
+const Policy = enum { existing, preview, create };
+
+pub fn inspect(home: Str, source: Str, policy: Policy) !bool {
     const c = std.c;
     const sdk = @import("c");
     var buf: [1024]u8 = undefined;
@@ -39,7 +51,11 @@ pub fn isFile(home: Str, source: Str) !bool {
     try check(home, path);
     const flags: u32 = sdk.O_NOFOLLOW_ANY | sdk.O_NONBLOCK | sdk.O_CLOEXEC | sdk.O_NOCTTY;
     const fd = c.openat(c.AT.FDCWD, path.ptr, @bitCast(flags));
-    if (fd < 0) return error.InvalidBindSource;
+    if (fd < 0) {
+        if (policy == .existing or c._errno().* != sdk.ENOENT) return error.InvalidBindSource;
+        if (policy == .create) try makeDirs(path);
+        return false;
+    }
     defer _ = c.close(fd);
     // SAFETY: fstat initializes the metadata on success.
     var stat: c.Stat = undefined;
@@ -48,6 +64,30 @@ pub fn isFile(home: Str, source: Str) !bool {
     if (!c.S.ISREG(stat.mode) or stat.nlink != 1) return error.InvalidBindSource;
     return true;
 }
+
+// Pin each parent before mkdirat. Never follow a substituted symlink.
+fn makeDirs(path: Str) !void {
+    const c = @import("c");
+    const flags = c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW | c.O_CLOEXEC;
+    var parent = c.open("/", flags);
+    if (parent < 0) return error.InvalidBindSource;
+    defer _ = c.close(parent);
+    var parts = std.mem.splitScalar(u8, path[1..], '/');
+    while (parts.next()) |part| {
+        var buf: [257]u8 = undefined;
+        const name = try std.fmt.bufPrintSentinel(&buf, "{s}", .{part}, 0);
+        var next = c.openat(parent, name.ptr, flags);
+        if (next < 0 and std.c._errno().* == c.ENOENT) {
+            if (mkdirat(parent, name.ptr, 0o755) != 0 and std.c._errno().* != c.EEXIST)
+                return error.InvalidBindSource;
+            next = c.openat(parent, name.ptr, flags);
+        }
+        if (next < 0) return error.InvalidBindSource;
+        _ = c.close(parent);
+        parent = next;
+    }
+}
+extern "c" fn mkdirat(fd: c_int, name: [*:0]const u8, mode: u16) c_int;
 
 test "managed roots have component boundaries and exclude runtime state" {
     const home = "/Users/test";

@@ -22,7 +22,7 @@ pub fn create(io: Io, dir: Io.Dir, name: []const u8, options: Options) !void {
 
 // Only format a newly created, unlinked file. The VM borrows the handle
 // through worker shutdown. Crashes leave no stage or volume to recover.
-pub fn roots(io: Io, dir: Io.Dir, gib: u8) !Io.File {
+pub fn roots(io: Io, dir: Io.Dir, gib: u8, volume_gib: u8) !Io.File {
     const launch = @import("../container/launch.zig");
     if (gib == 0 or gib > launch.root_disk_max_gib) return error.InvalidDiskSize;
     var nonce: [16]u8 = undefined;
@@ -32,7 +32,7 @@ pub fn roots(io: Io, dir: Io.Dir, gib: u8) !Io.File {
     errdefer file.close(io);
     try dir.deleteFile(io, &name);
     try ext4.format(io, file, @as(u32, gib) * 1024, &.{});
-    const header = launch.root_disk_magic.* ++ [_]u8{gib};
+    const header = launch.root_disk_magic.* ++ [_]u8{ gib, volume_gib };
     try file.writePositionalAll(io, &header, 0);
     return file;
 }
@@ -141,7 +141,7 @@ test "image disk is unlinked before format and leaves named volumes alone" {
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "volumes.ext4", .data = "original" });
-    const disk = try roots(t.io, tmp.dir, 2);
+    const disk = try roots(t.io, tmp.dir, 2, 32);
     defer disk.close(t.io);
     const stat = try disk.stat(t.io);
     try t.expectEqual(0, stat.nlink);

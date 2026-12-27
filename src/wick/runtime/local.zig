@@ -143,6 +143,11 @@ const State = struct {
         return c.access((try s.path("engine.idle")).ptr, c.F_OK) == 0;
     }
 
+    fn configureEngine(s: State, args: []const Z) !void {
+        const running = try s.helper("wick-engine") != null;
+        try @import("Settings.zig").configure(s.io, s.root, args, if (running) s.host[7..] else null);
+    }
+
     fn engine(s: State) !void {
         const running = try s.helper("wick-engine") != null;
         if (running and s.project != null) return error.RestartForProjectChange;
@@ -158,8 +163,10 @@ const State = struct {
             try privateDir(store);
             const disk = try s.path("volumes.ext4");
             if (c.access(disk.ptr, c.F_OK) != 0) {
-                // Use the managed volume device ceiling for new sparse disks.
-                try @import("disk.zig").create(s.io, .cwd(), disk, .{ .size_mib = 8192 });
+                const dir = try std.Io.Dir.openDirAbsolute(s.io, s.root, .{ .follow_symlinks = false });
+                defer dir.close(s.io);
+                const settings = try @import("Settings.zig").read(s.io, dir);
+                try @import("disk.zig").create(s.io, .cwd(), disk, .{ .size_mib = @as(u32, settings.volume_disk_gib) * 1024 });
             }
             try s.clearSocket("docker.sock");
             // A killed helper can leave a stale marker. The launch lock and
@@ -279,7 +286,7 @@ pub fn command(a: Allocator, env: std.process.Environ, cmd: Command, args: []con
         try std.Io.sleep(io, .fromMilliseconds(50), .awake);
     } else return error.EngineBusy;
     if (cmd == .config) {
-        try @import("Settings.zig").configure(io, root, args);
+        try s.configureEngine(args);
         return host;
     }
     if (cmd == .restart or cmd == .stop) {

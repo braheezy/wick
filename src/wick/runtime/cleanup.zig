@@ -31,8 +31,11 @@ pub fn disk(a: A, report: V, verbose: bool) !void {
         const free = try number(stats, "Available");
         const total = try number(stats, "Capacity");
         const inodes = try number(stats, "FreeInodes");
-        try u.line(a, try u.fmt(a, "Volume disk   {s} free of {s}   {d} free inodes", .{ try size(a, free), try size(a, total), inodes }));
-        if (free < total / 20 or inodes == 0) try u.line(a, "Low volume space. Image and container pruning cannot free this disk.");
+        try u.line(a, try u.fmt(a, "Volume disk   {s} free of {s}   {d} free inodes   (volumes and VM-local binds)", .{ try size(a, free), try size(a, total), inodes }));
+        if (u.get(stats, "HostAllocated")) |allocated| {
+            if (allocated == .integer) try u.line(a, try u.fmt(a, "Mac storage   {s} allocated to the sparse volume disk", .{try size(a, try number(stats, "HostAllocated"))}));
+        }
+        if (free < total / 20 or inodes == 0) try u.line(a, "Low volume space. Remove unused volumes or grow with wick engine config --volume-disk <size>G.");
     } else try u.line(a, "Volume disk   capacity unavailable");
     try u.line(a, try u.fmt(a, "Volumes       {d} total, {d} referenced", .{ try number(volumes, "TotalCount"), try number(volumes, "ActiveCount") }));
     try u.line(a, try u.fmt(a, "Containers    {d} total, {d} running", .{ try number(containers, "TotalCount"), try number(containers, "ActiveCount") }));

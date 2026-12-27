@@ -1156,6 +1156,12 @@ const Pool = struct {
     }
 
     fn mutate(self: *Pool, frame: []const u8) ![]const u8 {
+        if (std.mem.startsWith(u8, frame, "1 V G ")) {
+            if (frame.len < 8 or frame.len > 10) return "1 V !\n";
+            const gib = std.fmt.parseInt(u8, frame[6 .. frame.len - 1], 10) catch return "1 V !\n";
+            @import("../volumes/volume_guest.zig").grow(gib) catch return "1 V !\n";
+            return "1 V +\n";
+        }
         if (std.mem.eql(u8, frame, "1 V S\n")) return @import("../volumes/volume_guest.zig").usage(&self.disk_reply) catch "1 V !\n";
         if (std.mem.startsWith(u8, frame, "1 V P ")) return @import("../volumes/volume_guest.zig").prune(frame, &self.disk_reply) catch "1 V !\n";
         if (std.mem.startsWith(u8, frame, "1 V W ")) return self.checkpoint(frame);
