@@ -9,12 +9,16 @@ const write = output.diagnostic;
 const Request = @import("request.zig");
 pub const Progress = struct {
     a: u.A,
+    registry: *@import("RegistryRetry.zig"),
+    quiet: bool,
     logs: output.BuildLogs = .{},
     target: u.Str = "build",
     build: @import("../progress/build.zig") = .{},
 
     fn vertex(self: *Progress, data: u.Str) !void {
         const err = try p.get(data, t.Vertex.@"error");
+        self.registry.vertex(try p.get(data, t.Vertex.name), err);
+        if (self.quiet) return;
         if (err.len != 0) {
             try self.logs.finish(self.target);
             try write(2, "ERROR ");
@@ -38,6 +42,7 @@ pub const Progress = struct {
     pub fn report(self: *Progress, bytes: u.Str) !void {
         var rows = p.Decode{ .rest = bytes };
         while (try rows.next()) |row| {
+            if (self.quiet and row.tag != t.StatusResponse.vertexes) continue;
             switch (row.tag) {
                 t.StatusResponse.vertexes => try self.vertex(row.data),
                 t.StatusResponse.logs => {

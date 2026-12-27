@@ -504,6 +504,7 @@ pub const Response = struct {
 };
 
 test {
+    _ = @import("buildkit/RegistryRetry.zig");
     _ = @import("buildkit/filter.zig");
     _ = @import("buildkit/request.zig");
     _ = @import("buildkit/session.zig");

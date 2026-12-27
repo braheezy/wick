@@ -128,6 +128,7 @@ fn verb(e: Event) Str {
     if (e.phase == .failed) {
         if (eq(u8, e.detail, "DependencyNotHealthy")) return "Health check failed";
         if (eq(u8, e.detail, "DependencyFailed")) return "Exited unsuccessfully";
+        if (eq(u8, e.detail, "RegistryManifestUnavailable")) return "Registry unavailable";
         if (eq(u8, e.detail, "RequestTimeout")) return "Timed out";
         if (e.detail.len > 0) return e.detail;
     }

@@ -8,6 +8,20 @@ BuildKit owns snapshots and build cache. Wick owns the images loaded into
 the [service pool](IMAGES.md#live-acceptance). Application VMs use their
 existing kernel and resource limits.
 
+## Registry retries
+
+Wick retries a failed BuildKit solve twice by default, after one and two
+seconds. Set `WICK_BUILD_RETRIES` in the calling shell to a number from
+0 to 5. Zero disables retries. Each additional delay doubles. For example,
+`WICK_BUILD_RETRIES=3 wick compose up -d` allows four attempts per target.
+
+Retries apply to GET and HEAD manifest requests reporting HTTP 500, 502,
+503 or 504 during metadata resolution. Wick starts a fresh BuildKit session
+for the failed target. It stops retrying once it observes a build step or
+export, and skips authentication failures, missing tags and rate limits.
+This setting covers builds, including Compose and Buildx. Standalone image
+pulls use a separate transport.
+
 ## Native protocol
 
 Wick and the kernel bootstrap tool use [the same client](../src/wick/buildkit/control.zig)

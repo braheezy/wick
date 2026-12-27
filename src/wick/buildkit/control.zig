@@ -11,11 +11,13 @@ const t = p.tags;
 const H2 = @import("http2.zig");
 const client = @import("../client.zig");
 const Control = @This();
+const RegistryRetry = @import("RegistryRetry.zig");
 const Stream = struct { rpc: H2.Rpc = .{}, done: bool = false };
 fd: i32,
 h: H2 = .{},
 streams: [3]Stream = @splat(.{}),
 a: A,
+registry: RegistryRetry = .{},
 fn open(a: A, endpoint: Str) !Control {
     const path = std.mem.cutPrefix(u8, endpoint, "unix://") orelse return error.ExpectedBuildKitUnixSocket;
     const fd = try connect(path, 120);
@@ -93,6 +95,13 @@ fn accept(ctl: *Control, raw: H2.Frame) !?*Stream {
     if (f.flags & 1 != 0) {
         const code = h.get("grpc-status") orelse return error.MissingStatus;
         if (!u.eq(u8, code, "0")) {
+            if (f.id == 3 and (u.eq(u8, code, "2") or u.eq(u8, code, "13") or u.eq(u8, code, "14"))) {
+                const message = h.get("grpc-message") orelse "";
+                if (ctl.registry.transientStatus(message)) |status| {
+                    ctl.registry.status = status;
+                    return error.RegistryManifestUnavailable;
+                }
+            }
             try client.writeAll(2, try u.fmt(ctl.a, "BuildKit RPC {d} failed ({s}) {s}\n", .{ f.id, code, h.get("grpc-message") orelse "" }));
             return error.BuildKitRejected;
         }
@@ -139,6 +148,32 @@ fn interrupt(_: std.posix.SIG) callconv(.c) void {
 const Request = @import("request.zig");
 const Session = @import("session.zig");
 pub fn solve(req: *Request, endpoint: Str, builder: Str) !u.V {
+    const retries = try RegistryRetry.limit(req.env.getPosix("WICK_BUILD_RETRIES"));
+    for (0..@as(usize, retries) + 1) |attempt| {
+        var status: u16 = 0;
+        const result = solveOnce(req, endpoint, builder, &status) catch |err| {
+            if (err != error.RegistryManifestUnavailable) return err;
+            if (attempt == retries) {
+                var final: [96]u8 = undefined;
+                const reason = try std.fmt.bufPrint(&final, "Registry manifest HTTP {d} after {d} attempt(s)\n", .{ status, attempt + 1 });
+                try @import("../progress/report.zig").diagnostic(2, reason);
+                return err;
+            }
+            const delay = @as(u32, 1) << @intCast(attempt);
+            if (!req.quiet) {
+                var buf: [128]u8 = undefined;
+                const message = try std.fmt.bufPrint(&buf, "Registry manifest HTTP {d}. Retrying build in {d}s ({d}/{d})\n", .{ status, delay, attempt + 1, retries });
+                try @import("../progress/report.zig").diagnostic(2, message);
+            }
+            try std.Io.sleep(req.io, .fromSeconds(delay), .awake);
+            continue;
+        };
+        return result;
+    }
+    unreachable;
+}
+
+fn solveOnce(req: *Request, endpoint: Str, builder: Str, status_code: *u16) !u.V {
     const a = req.a;
     var random: [32]u8 = undefined;
     req.io.random(&random);
@@ -147,7 +182,9 @@ pub fn solve(req: *Request, endpoint: Str, builder: Str) !u.V {
     const body = try req.encode(&ref, &id);
     var session = Session{ .req = req };
     defer session.deinit();
-    var ctl = try open(a, endpoint);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    var ctl = try open(scratch.allocator(), endpoint);
     defer ctl.close();
     const posix = std.posix;
     const handler = posix.Sigaction{ .handler = .{ .handler = interrupt }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART };
@@ -167,7 +204,13 @@ pub fn solve(req: *Request, endpoint: Str, builder: Str) !u.V {
     try status.put(t.StatusRequest.Ref, &ref);
     try ctl.request(5, t.Control.Status, status.data(), "");
     var result: ?u.V = null;
-    var progress = @import("result.zig").Progress{ .a = a, .target = req.progress_name };
+    var progress = @import("result.zig").Progress{
+        .a = scratch.allocator(),
+        .target = req.progress_name,
+        .registry = &ctl.registry,
+        .quiet = req.quiet,
+    };
+    errdefer status_code.* = ctl.registry.status orelse 0;
     errdefer progress.logs.finish(progress.target) catch {};
     while (!ctl.streams[1].done or !ctl.streams[2].done) {
         while (try session.pump(&ctl.streams[0].rpc)) try ctl.flush();
@@ -184,7 +227,7 @@ pub fn solve(req: *Request, endpoint: Str, builder: Str) !u.V {
                         if (result != null) return error.DuplicateSolveResponse;
                         result = try @import("result.zig").metadata(req, data);
                     },
-                    5 => if (!req.quiet) try progress.report(data),
+                    5 => try progress.report(data),
                     else => return error.InvalidStream,
                 }
             }
