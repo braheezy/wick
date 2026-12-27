@@ -196,6 +196,13 @@ pub fn setNameAndImage(self: *Detached, path: []const u8, image: []const u8) !vo
 
 // Docker Engine API v1.52 ContainerAttach, non-TTY multiplexed streams.
 // Subscribe before start. The worker owns the upgraded socket until exit.
+pub fn streamMode(self: *const Detached, attached: bool) @import("../transport/stream_wire.zig").Mode {
+    if (self.tty) return if (self.attach_stdin) .interactive else .tty;
+    if (!attached) return .detached(self.open_stdin);
+    if (self.attach_stdin) return .duplex;
+    return if (self.open_stdin) .output_open else .output;
+}
+
 pub fn selectStreams(self: *Detached, path: []const u8) !void {
     const at = std.mem.indexOfScalar(u8, path, '?') orelse return error.MissingStream;
     var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');

@@ -491,11 +491,15 @@ const Config = struct {
     WickCompose: ?wire.Owner = null,
     Hostname: Str,
 
-    // Preserve existing hashes when the engine chooses the hostname.
+    OpenStdin: bool = false,
+
+    // Omit defaults so existing project hashes remain stable.
     pub fn jsonStringify(self: @This(), writer: *std.json.Stringify) !void {
         try writer.beginObject();
         inline for (@typeInfo(@This()).@"struct".field_names) |field| {
-            if (!eq(u8, field, "Hostname") or self.Hostname.len != 0) {
+            const omit = (eq(u8, field, "Hostname") and self.Hostname.len == 0) or
+                (eq(u8, field, "OpenStdin") and !self.OpenStdin);
+            if (!omit) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
             }
@@ -663,6 +667,11 @@ fn processOption(service: Map, key: Str, available: bool, failure: anyerror) !St
     return value.string;
 }
 
+fn openStdin(service: Map) bool {
+    const value = service.get("stdin_open") orelse return false;
+    return value.bool;
+}
+
 fn hostname(service: Map) Str {
     const value = service.get("hostname") orelse return "";
     return value.string;
@@ -722,6 +731,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Env = env,
         .WorkingDir = cwd,
         .Hostname = hostname(service),
+        .OpenStdin = openStdin(service),
         .HostConfig = .{
             .limits = try @import("limits.zig").resolve(service),
             .security = try Security.parse(service, in.snapshot),
@@ -929,6 +939,32 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
     if (guest_count != 0 and guest_count != items.len) return error.ConflictingMounts;
     if (owns_export) budget.bound = true;
     return result;
+}
+
+test "stdin_open changes the create request only when enabled" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    var defaults: ?Str = null;
+    for ([_]Str{ "", ", stdin_open: false", ", stdin_open: true", ", stdin_open: 'true'" }, 0..) |field, i| {
+        const yaml = try std.fmt.allocPrint(arena, "services: {{app: {{image: alpine{s}}}}}", .{field});
+        const project = try model.normalize(arena, yaml, .{ .fallback = "test" });
+        const steps = try build(arena, project.object, snapshot, .up);
+        const body = steps[1].request.?.body;
+        if (i == 0) defaults = body;
+        if (i == 1) try t.expectEqualStrings(defaults.?, body);
+        try t.expectEqual(i >= 2, std.mem.find(u8, body, "\"OpenStdin\":true") != null);
+    }
+    try t.expectError(error.InvalidStdinOpen, model.normalize(arena, "services: {app: {image: alpine, stdin_open: invalid}}", .{ .fallback = "test" }));
 }
 
 test "plan deduplicates pulls, retains equivalent settings and detects changed image contents" {

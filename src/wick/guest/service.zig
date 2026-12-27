@@ -420,7 +420,7 @@ const Live = struct {
         live.releaseChild();
         // The attach socket expires with the old process. Its replacement
         // sends logs without depending on a reader or keeping the slot active.
-        s.channel.mode = if (mode == .output) .logs else mode;
+        s.channel.mode = mode.afterRetry();
         s.execution = null;
         s.restart_fd = root;
         s.waiting = code;
@@ -1069,8 +1069,7 @@ const Pool = struct {
             if (self.pages == null and (options.secret or buf[25] != '0')) return error.BadServiceCommand;
             options.mode = switch (buf[25]) {
                 '0' => if (options.secret or options.extraction or options.host_network or options.pid != .private) .none else return error.BadServiceCommand,
-                '1'...'4' => @fromBackingInt(@intCast(buf[25])),
-                @backingInt(stream.Mode.logs) => .logs,
+                '1'...@backingInt(stream.Mode.output_open) => @fromBackingInt(buf[25]),
                 else => return error.BadServiceCommand,
             };
             buf[24] = '\n';
@@ -1127,7 +1126,7 @@ const Pool = struct {
         if (n == 10 and std.mem.startsWith(u8, line, "1 U ")) {
             if (line[5] != ' ' or line[7] != ' ') return error.BadServiceCommand;
             const i = try limits.resolve(tag, line[4], self.slots.len);
-            if (line[6] < '0' or line[6] > '5') return error.BadServiceCommand;
+            if (line[6] < '0' or line[6] > @backingInt(stream.Mode.output_open)) return error.BadServiceCommand;
             const mode: stream.Mode = @fromBackingInt(line[6]);
             if (mode != .none and self.pages == null) return error.BadServiceCommand;
             const published = switch (line[8]) {

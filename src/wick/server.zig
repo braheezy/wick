@@ -1061,7 +1061,7 @@ fn canAttach(self: *const Server) bool {
 
 fn attachClient(self: *Server, fd: i32, request: Request) !void {
     // Engine API v1.52 ContainerAttach. Policy containers can subscribe
-    // to stdout and stderr. Create excludes stdin and TTY for retries.
+    // to streams before start. Retries keep open stdin without an attach client.
     if (self.primary().streams) {
         // Darwin sys/socket.h (macOS 27.2 SDK). Absorb several
         // transfers while the peer drains a previous packet.
@@ -1219,14 +1219,8 @@ fn startContainer(self: *Server, fd: i32, resume_root: bool, extract: bool) !voi
         self.execution.last_started = 0;
         self.exit_code = 0;
     }
-    if (self.primary().streams and (self.attached >= 0 or self.detached.tty)) {
-        const input = self.detached.attach_stdin;
-        self.detached.attach.mode = if (self.detached.tty)
-            (if (input) .interactive else .tty)
-        else if (input) .duplex else .output;
-    }
-    if (self.primary().streams and self.detached.attach.mode == .none)
-        self.detached.attach.mode = .logs;
+    if (self.primary().streams)
+        self.detached.attach.mode = self.detached.streamMode(self.attached >= 0);
     self.detached.started_ns = c.clock_gettime_nsec_np(c.CLOCK_REALTIME);
     self.start_pending = self.pool != null;
     self.detached.enabled = supervised;
@@ -1851,7 +1845,7 @@ fn policyChange(self: *Server, data: []const u8) !void {
         const streams = self.detached.attach.mode != .none;
         self.endOutput();
         self.detached.logs.retry();
-        if (streams) self.detached.attach.mode = .logs;
+        if (streams) self.detached.attach.mode = .detached(self.detached.open_stdin);
     }
     self.pool.?.events.policy(self);
 }

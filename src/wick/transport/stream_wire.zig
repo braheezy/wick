@@ -18,8 +18,26 @@ pub const Mode = enum(u8) {
     tty = '3',
     interactive = '4',
     logs = '5', // Detached output, no attach backpressure or stdin.
+    // PIPE v1: an unconnected pipe writer keeps stdin open without
+    // polling the host or allocating an input buffer.
+    logs_open = '6',
+    output_open = '7',
+
+    pub fn held(self: Mode) bool {
+        return self == .logs_open or self == .output_open;
+    }
+
+    pub fn detached(open: bool) Mode {
+        return if (open) .logs_open else .logs;
+    }
+
+    pub fn afterRetry(self: Mode) Mode {
+        if (self == .none) return .none;
+        return detached(self.held() or self.input());
+    }
+
     pub fn attached(self: Mode) bool {
-        return self != .none and self != .logs;
+        return self != .none and self != .logs and self != .logs_open;
     }
     pub fn input(self: Mode) bool {
         return self == .duplex or self == .interactive;

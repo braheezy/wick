@@ -708,10 +708,14 @@ permissions, and queries MariaDB for native AIO, open files and table cache
 capacity. It also checks Gitea supervision, PostgreSQL checkpoints and
 restart persistence, and explicit capability drops. It publishes no ports and removes its temporary database volume.
 
-Detached processes and noninteractive exec commands inherit a readable
+By default, detached processes and noninteractive exec commands inherit a readable
 `/dev/null` on descriptor 0 when no input stream is attached. Programs
 can check whether stdin is a terminal and receive immediate EOF on read.
-Attached pipes and terminals keep their normal input streams.
+For `OpenStdin` without an attached input client, PIPE modes 6 (logs)
+and 7 (attached output) let PID 1 retain the pipe writer until child
+cleanup. No input buffer or host polling is needed. Attached pipes and
+terminals keep their normal input streams. Live attachment after start
+remains unsupported.
 
 Docker inspection reports the configured user, capability additions, drops and no-new-privileges
 setting. The [create policy](../src/wick/container/policy.zig) accepts explicit

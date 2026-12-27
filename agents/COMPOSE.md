@@ -1129,12 +1129,22 @@ VM shutdown cancel the pending retry.
 Manual restart of a running service resets the retry budget without
 incrementing the automatic restart count. Changing the policy causes
 replacement on the next `up`. One-off `run --rm` drops the policy. Automatic
-restart requires a pool container without auto-remove, a TTY, stdin or a
+restart requires a pool container without auto-remove, a TTY or a
 synchronized workspace. Foreground Compose can attach stdout and stderr
 before a first start or a start from a stopped root. On an automatic retry,
 Wick closes the old process streams before publishing the exit. Compose
 5.8.1 follows the next process through the logs endpoint. Dependency restart
 propagation (`depends_on.*.restart: true`) remains unsupported.
+
+## Open stdin
+
+Compose spec 2109aa20513b6aa60c40c994b7b1496911734187, 05-services.md
+`stdin_open`, maps to Docker Engine v1.52 `Config.OpenStdin`. With
+`stdin_open: true`, detached services keep an open input pipe even when
+no client is attached. An automatic retry or a stopped service start
+creates a fresh pipe. This setting neither allocates a TTY nor routes
+Compose terminal shortcuts into the service. False and omitted values
+share the previous default and configuration hash.
 
 ## Health checks
 

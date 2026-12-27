@@ -284,9 +284,8 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     detached.policy = Policy.fromWire(host.RestartPolicy orelse .{}) catch
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"invalid restart policy\"}");
     if (detached.policy.mode != .no) {
-        if (self.pool == null or !image_run or host.AutoRemove or value.Tty or
-            value.OpenStdin or value.AttachStdin)
-            return reject(ctx.fd, "400 Bad Request", "{\"message\":\"restart requires a pool container without auto-remove, TTY or stdin\"}");
+        if (self.pool == null or !image_run or host.AutoRemove or value.Tty)
+            return reject(ctx.fd, "400 Bad Request", "{\"message\":\"restart requires a pool container without auto-remove or TTY\"}");
         for (ctx.selected.slice()) |v| {
             if (v.source.projectBind() and v.source != .live) return error.RestartNeedsLiveProject;
         }

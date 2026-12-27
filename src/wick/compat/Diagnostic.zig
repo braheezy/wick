@@ -91,6 +91,7 @@ pub fn isCompatibilityError(err: anyerror) bool {
 
 fn failure(out: *std.Io.Writer, err: anyerror) !void {
     const reason: ?Str = switch (err) {
+        error.InvalidStdinOpen => " requires stdin_open to be true or false.",
         error.InvalidSubnet => " needs an aligned IPv4 subnet with a prefix from /8 to /30.",
         error.DuplicateIPAddress => " cannot assign the same IPv4 address to multiple containers.",
         error.NetworkOverlap => " cannot use a subnet overlapping loopback or Wick’s internal networks.",

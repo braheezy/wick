@@ -218,12 +218,7 @@ fn normalizeService(
             .container_name => try @import("wire.zig").validateContainerName(try string(v.*)),
             .platform => try @import("build_config.zig").platform(v.*),
             .pull_policy => try pullPolicy(service, v.*),
-            .image => {
-                const image = try string(v.*);
-                if (image.len == 0 or std.mem.findAny(u8, image, " \r\n\t") != null) {
-                    return error.InvalidImage;
-                }
-            },
+            .image => try validateImage(v.*),
             .command, .entrypoint => v.* = try @import("command.zig").normalize(arena, v.*),
             .extra_hosts => v.* = try @import("network.zig").normalize(arena, v.*),
             .networks => {
@@ -231,6 +226,10 @@ fn normalizeService(
                 v.* = try @import("network.zig").membership(arena, v.*);
             },
             .network_mode, .cap_add, .cap_drop => try securityOption(field, v.*),
+            .stdin_open => {
+                const enabled = try stdinOpen(v.*);
+                v.* = .{ .bool = enabled };
+            },
             .pid => _ = try string(v.*),
             .restart => _ = try @import("../container/restart.zig").parse(try string(v.*)),
             .hostname, .user, .working_dir, .stop_signal => try validateProcessField(field, v.*),
@@ -246,6 +245,20 @@ fn normalizeService(
         }
     }
     try finishService(arena, service, diagnostic, scope);
+}
+
+fn validateImage(value: Value) !void {
+    const image = try string(value);
+    if (image.len == 0 or std.mem.findAny(u8, image, " \r\n\t") != null) return error.InvalidImage;
+}
+
+fn stdinOpen(value: Value) !bool {
+    if (value == .bool) return value.bool;
+    if (value != .string) return error.InvalidStdinOpen;
+    const raw = value.string;
+    if (std.ascii.eqlIgnoreCase(raw, "true") or std.mem.eql(u8, raw, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "false") or std.mem.eql(u8, raw, "0")) return false;
+    return error.InvalidStdinOpen;
 }
 
 fn securityOption(field: fields.Service, value: Value) !void {

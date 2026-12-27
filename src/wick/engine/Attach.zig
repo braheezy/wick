@@ -98,7 +98,7 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
     const d = &server.detached;
     const data = transfer.packet[8..][0..frame.size];
     d.logs.append(frame.kind, data);
-    if (self.mode == .logs) return 1;
+    if (!self.mode.attached()) return 1;
     if (self.truncated) return 1;
     if (!self.mode.terminal()) {
         if (frame.kind == 'O' and !d.attach_stdout) return 1;
