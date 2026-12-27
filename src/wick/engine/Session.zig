@@ -569,7 +569,7 @@ pub fn exchange(context: *anyopaque, incoming: []const u8, _: []u8) !usize {
                     @memcpy(self.transfer.packet[8..][0..frame.size], pages[0..frame.size]);
                 },
                 'X', 'O', 'E' => {},
-                'x', 'o', 'e', 'r', 's', 'l', 'h', 'i', 'P', 'g' => if (!self.detached) return error.BadGuestFrame,
+                'x', 'o', 'e', 'r', 's', 'l', 'h', 'i', 'P', 'g', 'n' => if (!self.detached) return error.BadGuestFrame,
                 else => return error.BadGuestFrame,
             }
         },
@@ -1087,6 +1087,7 @@ test "detached stop survives backpressure and is delivered once to the current r
 const Commands = struct {
     stream_mode: stream_wire.Mode = .none,
     host_pid: bool = false,
+    host_network: bool = false,
     extraction: bool = false,
     resume_root: bool = false,
     discard: std.atomic.Value(bool) = .init(false),
@@ -1127,6 +1128,7 @@ const Commands = struct {
             self.stream_mode = record.detached.attach.mode;
             self.peer = record.detached.pid_peer;
             self.host_pid = record.detached.host_pid;
+            self.host_network = record.detached.host_network;
             self.extraction = record.extraction.fd >= 0;
             self.next_id = record.identity;
             // Release transfers sole packet ownership to the VM owner.
@@ -1228,10 +1230,13 @@ const Commands = struct {
             }
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
             const n = try request.encode(output);
-            if (self.stream_mode == .none and !secret and !self.host_pid and !self.extraction) return output[0..n];
+            if (self.stream_mode == .none and !secret and !self.host_pid and !self.host_network and !self.extraction) return output[0..n];
             std.debug.assert(n == 25);
             // Wick pool v1 G replaces the separator to keep PID joins within 31 bytes.
-            output[24..26].* = .{ if (self.extraction) 'G' else ' ', @backingInt(self.stream_mode) };
+            const marker: u8 = if (self.host_network)
+                (if (self.extraction) 'B' else 'N')
+            else if (self.extraction) 'G' else ' ';
+            output[24..26].* = .{ marker, @backingInt(self.stream_mode) };
             var end: usize = 26;
             if (secret) {
                 output[end] = 'S';

@@ -69,7 +69,10 @@ pub fn serve(fd: i32, id: u8, connected: bool) !u8 {
 }
 
 const Observer = @import("../monitor/observer.zig");
+const host_ports = @import("../network/host_ports.zig");
 const Live = struct {
+    observed: @import("../network/publish.zig").Set = .{},
+    scan_ticks: u8 = 0,
     member: ?*Observer.Member = null,
     joiner_exited: bool = false,
     service: Service,
@@ -173,6 +176,16 @@ const Live = struct {
             else => try @import("rootfs.zig").LaunchRecord.create(),
         };
         errdefer saved.destroy();
+        if (options.host_network) saved.host_network = true;
+        if (saved.host_network) {
+            if (!connected or pool == null) return error.InvalidNetwork;
+            try pool.?.uplink();
+            if (!pool.?.listeners_mounted) {
+                try host_ports.mount();
+                pool.?.listeners_mounted = true;
+            }
+            pool.?.scan_at = .zero;
+        }
         if (options.pid == .host) saved.host_pid = true;
         if (options.pid == .service) {
             const index = options.pid.service;
@@ -910,6 +923,43 @@ const Pool = struct {
     active: std.StaticBitSet(limits.max) = .empty,
     received_work: bool = false,
 
+    listeners_mounted: bool = false,
+    scan_at: ?std.Io.Timestamp = null,
+
+    fn listenerDelay(self: *Pool) !i32 {
+        const last = self.scan_at orelse return -1;
+        const elapsed = last.durationTo(now()).toMilliseconds();
+        if (elapsed < 500) return @intCast(500 - elapsed);
+        self.scan_at = null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var scan = host_ports.Scan{};
+        scan.read(io);
+        for (self.slots, 0..) |*slot, i| {
+            const live = if (slot.*) |*v| v else continue;
+            const s = &live.service;
+            if (!s.saved.host_network) continue;
+            self.scan_at = now();
+            if (s.waiting != null or live.polls[4].fd >= 0 or !s.saved.prepared) continue;
+            const set = scan.owned(io, i);
+            live.scan_ticks += 1;
+            if (live.scan_ticks < 10 and std.meta.eql(set, live.observed)) continue;
+            live.observed = set;
+            live.scan_ticks = 0;
+            var buf: [24]u8 = undefined;
+            var frame: [32]u8 = undefined;
+            try s.send(try std.fmt.bufPrint(&frame, "1 n {c} .{s}\n", .{ s.id, host_ports.encode(&set, &buf) }));
+            if (self.received_work) return 0;
+        }
+        return if (self.scan_at != null) 500 else -1;
+    }
+
+    fn uplink(self: *Pool) !void {
+        if (self.uplink_configured) return;
+        try @import("../network/network.zig").router();
+        try self.bridge.forward.open();
+        self.uplink_configured = true;
+    }
+
     fn attach(self: *Pool, live: *Live, name: []const u8) !void {
         const service = &live.service;
         const isolated = std.mem.eql(u8, name, @import("../network/bridge.zig").standalone);
@@ -920,11 +970,7 @@ const Pool = struct {
         const port = service.saved.vip_port;
         const bindings = service.saved.bindings;
         if (!live.published and bindings.len != 0) return error.InvalidPublication;
-        if (live.published and !self.uplink_configured) {
-            try @import("../network/network.zig").router();
-            try self.bridge.forward.open();
-            self.uplink_configured = true;
-        }
+        if (live.published) try self.uplink();
         if (port == 0 and bindings.len == 0) return;
         const net = @import("../network/network.zig");
         if (port != 0 and !self.vip_configured) {
@@ -1013,12 +1059,13 @@ const Pool = struct {
         const n = buf.len;
         var options = protocol.StartOptions{};
         if (n != 25) {
-            if (n < 27 or n > 31 or (buf[24] != ' ' and buf[24] != 'G')) return error.BadServiceCommand;
+            if (n < 27 or n > 31 or std.mem.indexOfScalar(u8, " GNB", buf[24]) == null) return error.BadServiceCommand;
             options = try protocol.StartOptions.decode(buf[26 .. n - 1], self.slots.len, self.host_pid);
-            options.extraction = buf[24] == 'G';
+            options.extraction = buf[24] == 'G' or buf[24] == 'B';
+            options.host_network = buf[24] == 'N' or buf[24] == 'B';
             if (self.pages == null and (options.secret or buf[25] != '0')) return error.BadServiceCommand;
             options.mode = switch (buf[25]) {
-                '0' => if (options.secret or options.extraction or options.pid != .private) .none else return error.BadServiceCommand,
+                '0' => if (options.secret or options.extraction or options.host_network or options.pid != .private) .none else return error.BadServiceCommand,
                 '1'...'4' => @fromBackingInt(@intCast(buf[25])),
                 @backingInt(stream.Mode.logs) => .logs,
                 else => return error.BadServiceCommand,
@@ -1182,13 +1229,34 @@ const Pool = struct {
         return live.polls[4].fd < 0;
     }
 
-    fn cycle(self: *Pool) !bool {
+    fn applyMutation(self: *Pool) !?bool {
         if (self.mutationReady()) {
             const reply = try self.mutate(self.mutation[0..self.mutation_len]);
             self.mutation_len = 0;
             try self.send('V', 0, reply);
             return self.done;
         }
+        return null;
+    }
+
+    fn respondDns(self: *Pool) void {
+        var names: [limits.max][]const u8 = @splat("");
+        var resolved: [limits.max][4]u8 = @splat(@splat(0));
+        var masks: [limits.max]u8 = @splat(0);
+        for (self.slots, 0..) |*slot, i| {
+            const live = if (slot.*) |*live| live else continue;
+            masks[i] = live.membership();
+            resolved[i] = live.address();
+            if (live.polls[4].fd >= 0 or !live.service.saved.prepared) continue;
+            if (live.service.grace_ms >= 0 or live.polls[3].revents != 0) continue;
+            names[i] = live.dnsName();
+        }
+        const label = if (self.relay) |relay| relay.label() else "";
+        self.bridge.respond(names[0..self.slots.len], masks[0..self.slots.len], resolved[0..self.slots.len], label);
+    }
+
+    fn cycle(self: *Pool) !bool {
+        if (try self.applyMutation()) |done| return done;
         const width = @typeInfo(@FieldType(Live, "polls")).array.len;
         // poll counts disabled entries against RLIMIT_NOFILE. Pack only
         // active descriptors and scatter back before accepting new starts.
@@ -1198,8 +1266,9 @@ const Pool = struct {
             item.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
         }
         var used: usize = 3;
-        var delay: i32 = -1;
         self.received_work = false;
+        var delay = try self.listenerDelay();
+        if (self.received_work) return false;
         const batch = self.active;
         var prepare = batch.iterator(.{});
         while (prepare.next()) |i| {
@@ -1250,21 +1319,7 @@ const Pool = struct {
         if (polls[2].revents != 0) try self.wakeIdle();
         if (polls[0].revents != 0 and try self.receive(null, ' ')) return true;
         if (self.relay) |relay| relay.step(polls[flow_start..], now(), self);
-        if (polls[1].revents != 0) {
-            var names: [limits.max][]const u8 = @splat("");
-            var resolved: [limits.max][4]u8 = @splat(@splat(0));
-            var masks: [limits.max]u8 = @splat(0);
-            for (self.slots, 0..) |*slot, i| {
-                const live = if (slot.*) |*live| live else continue;
-                masks[i] = live.membership();
-                resolved[i] = live.address();
-                if (live.polls[4].fd >= 0 or !live.service.saved.prepared) continue;
-                if (live.service.grace_ms >= 0 or live.polls[3].revents != 0) continue;
-                names[i] = live.dnsName();
-            }
-            const label = if (self.relay) |relay| relay.label() else "";
-            self.bridge.respond(names[0..self.slots.len], masks[0..self.slots.len], resolved[0..self.slots.len], label);
-        }
+        if (polls[1].revents != 0) self.respondDns();
         var dispatch = batch.iterator(.{});
         while (dispatch.next()) |i| {
             const slot = &self.slots[i];

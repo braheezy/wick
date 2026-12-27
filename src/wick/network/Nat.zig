@@ -165,6 +165,30 @@ pub fn release(self: *Nat, bindings: publish.Set) void {
     };
 }
 
+pub fn reconcile(self: *Nat, active: *publish.Set, desired: publish.Set, budget: usize) !void {
+    var i = active.len;
+    while (i > 0) {
+        i -= 1;
+        const b = active.entries[i];
+        if (desired.containsBinding(b)) continue;
+        var one = publish.Set{};
+        try one.append(b);
+        try self.update(one, .remove);
+        active.len -= 1;
+        active.entries[i] = active.entries[active.len];
+    }
+    for (desired.slice()) |b| {
+        if (active.len >= budget or active.containsBinding(b)) continue;
+        var one = publish.Set{};
+        try one.append(b);
+        self.update(one, .insert) catch |err| {
+            if (err == error.PortUnavailable) continue;
+            return err;
+        };
+        try active.append(b);
+    }
+}
+
 fn update(self: *Nat, bindings: publish.Set, op: Change) !void {
     self.requested = bindings;
     if (self.change.cmpxchgStrong(.idle, op, .release, .monotonic) != null)

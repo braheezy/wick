@@ -1409,6 +1409,12 @@ fn refreshReply(self: *Server, data: []const u8) !void {
     self.refresh = .idle;
 }
 
+fn controlReply(self: *Server, data: []const u8) !void {
+    if (self.detached.control_fd < 0 or self.detached.pending_control or data.len != 1 or
+        (data[0] != '+' and data[0] != '!')) return error.BadGuestFrame;
+    self.detached.completeControl(data[0] == '+');
+}
+
 pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
     const self: *Server = @ptrCast(@alignCast(context));
     if (std.mem.eql(u8, line, "1 HELLO")) {
@@ -1425,15 +1431,13 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
         const data = line[6..];
         switch (line[2]) {
             'l' => {
-                if (self.detached.control_fd < 0 or self.detached.pending_control or data.len != 1 or
-                    (data[0] != '+' and data[0] != '!')) return error.BadGuestFrame;
-                self.detached.completeControl(data[0] == '+');
+                try self.controlReply(data);
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
-            'P' => {
+            'P', 'n' => {
                 if (self.pool == null) return error.BadGuestFrame;
-                try self.policyChange(data);
+                if (line[2] == 'n') try self.listeners(data) else try self.policyChange(data);
                 output[0..6].* = .{ '1', ' ', 'A', ' ', self.number, '\n' };
                 return 6;
             },
@@ -1823,10 +1827,21 @@ fn finishClients(self: *Server) !void {
     }
 }
 
+fn listeners(self: *Server, data: []const u8) !void {
+    if (Nat == void or !self.online or !self.detached.host_network or data.len == 0 or data[0] != '.') return error.BadGuestFrame;
+    const desired = try @import("network/host_ports.zig").decode(data[1..]);
+    var budget: usize = publish.per_pool;
+    for (self.pool.?.all()) |other| {
+        if (other != self and other.state == .running) budget -|= other.bindings.len;
+    }
+    try self.nat.?.reconcile(&self.bindings, desired, budget);
+}
+
 fn policyChange(self: *Server, data: []const u8) !void {
     try self.detached.policyFrame(self, data);
     self.extraction.finish();
     if (self.detached.restarting) {
+        if (self.detached.host_network) try self.listeners(".");
         // Compose 5.8.1 follows ContainerLogs from the next
         // start event. End the previous process's subscription
         // before publishing die or it receives output twice.
@@ -2091,6 +2106,7 @@ test "Docker CLI create accepts empty Volumes and keeps rejected requests statel
 }
 
 test {
+    _ = @import("network/host_ports.zig");
     _ = Detached;
     _ = @import("network/Nat.zig");
     _ = @import("pull.zig");

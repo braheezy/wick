@@ -703,7 +703,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     }
     const attachment = try network.attachment(arena, in.project, service, in.snapshot.multi_bridge);
     const network_name = attachment.primary;
-    const mode = try network.mode(in.project, in.snapshot, network_name);
+    const mode = try network.mode(in.project, in.snapshot, network_name, service);
     const custom = private and attachment.custom(name);
     try attachment.validate(in.snapshot, vip, custom);
     const user = try processOption(service, "user", in.snapshot.image_users, error.ImageUsersUnavailable);

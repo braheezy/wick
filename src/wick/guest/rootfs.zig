@@ -712,6 +712,7 @@ fn restoreRoot(fd: i32, read_only: bool) !void {
 pub const LaunchRecord = struct {
     retain_root: bool,
     host_pid: bool,
+    host_network: bool,
     // The supervisor owns this duplicate across retained-root restarts.
     pid_owner: ?i32,
     monitored: bool,
@@ -745,6 +746,7 @@ pub const LaunchRecord = struct {
         mapping.retain_root = false;
         mapping.pid_owner = null;
         mapping.host_pid = false;
+        mapping.host_network = false;
         return mapping;
     }
 
@@ -862,6 +864,14 @@ fn prepareImage(io: Io, settings: *const launch.Settings, saved: ?*LaunchRecord,
     std.process.exit(0);
 }
 
+fn validateHost(nat: bool, saved: ?*LaunchRecord, settings: launch.Settings) !void {
+    if (!nat) return privatePorts();
+    if (saved != null and saved.?.host_network) {
+        if (settings.cap_add & (1 << linux.CAP.NET_ADMIN) != 0 or settings.service_name.len != 0 or
+            settings.endpoint != null or settings.bindings.len != 0) return error.InvalidNetwork;
+    }
+}
+
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
@@ -885,7 +895,8 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         slot.vip_port = settings.vip_port;
     }
     try prepareImage(io, &settings, saved, setup);
-    if (!nat) try privatePorts();
+    try validateHost(nat, saved, settings);
+
     const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup != null, saved != null);
     // Pin every source before entering the image. Keep descriptors owned
     // here through partial setup, then release them before execve.

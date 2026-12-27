@@ -87,7 +87,8 @@ pub fn collect(arena: Allocator, used: *Map, definitions: Definitions, project: 
     }
 }
 
-pub fn mode(project: Map, snapshot: wire.Snapshot, name: Str) !Str {
+pub fn mode(project: Map, snapshot: wire.Snapshot, name: Str, service: Map) !Str {
+    if (service.get("network_mode")) |explicit| return explicit.string;
     if (name.len == 0) return "none";
     if (snapshot.shared_network) |shared| {
         if (std.mem.eql(u8, name, shared)) return shared;

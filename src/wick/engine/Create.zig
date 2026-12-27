@@ -145,17 +145,33 @@ fn authorize(ctx: *Create) !Progress {
     return .proceed;
 }
 
+fn hostMode(ctx: *Create, net: []const u8) !?Progress {
+    const self = ctx.slot;
+    const image_run = ctx.image_run;
+    if (std.mem.eql(u8, net, "host")) {
+        if (!image_run or self.pool == null or self.nat == null)
+            return try reject(ctx.fd, "400 Bad Request", "{\"message\":\"host networking requires a managed VM\"}");
+        if (ctx.detached.added.mask & (1 << std.os.linux.CAP.NET_ADMIN) != 0)
+            return try reject(ctx.fd, "400 Bad Request", "{\"message\":\"NET_ADMIN requires a private network namespace\"}");
+        ctx.detached.host_network = true;
+    }
+    return null;
+}
+
+fn hasVolumes(ctx: *Create) bool {
+    const volumes = ctx.value.Volumes orelse return false;
+    return volumes != .object or volumes.object.count() != 0;
+}
+
 fn network(ctx: *Create) !Progress {
     const self = ctx.slot;
     const value = ctx.value;
     const image_run = ctx.image_run;
     const args = value.Cmd orelse &.{};
-    const has_volumes = if (value.Volumes) |volumes|
-        volumes != .object or volumes.object.count() != 0
-    else
-        false;
+    const has_volumes = ctx.hasVolumes();
     const net = value.HostConfig.NetworkMode;
-    const standard = std.mem.eql(u8, net, "none") or
+    if (try hostMode(ctx, net)) |reply| return reply;
+    const standard = ctx.detached.host_network or std.mem.eql(u8, net, "none") or
         (image_run and (net.len == 0 or std.mem.eql(u8, net, "default")));
     if (value.WickCompose) |owner| {
         try owner.validateMode(net, value.WickVIP);
@@ -187,7 +203,7 @@ fn network(ctx: *Create) !Progress {
     if (!image_run and limits.enabled()) return error.UnsupportedLimits;
     const bindings = publish.parse(value.HostConfig, can_publish) catch
         return reject(ctx.fd, "400 Bad Request", "{\"message\":\"unsupported port mapping\"}");
-    const online = can_publish;
+    const online = can_publish or ctx.detached.host_network;
     if (value.WickVIP != 0) {
         if (!private or value.WickCompose == null or bindings.contains(0)) return error.InvalidServiceVIP;
         if (bindings.len > 1 or (bindings.len == 1 and (bindings.entries[0].protocol != .tcp or bindings.entries[0].guest != value.WickVIP))) return error.InvalidServiceVIP;

@@ -250,7 +250,8 @@ fn normalizeService(
 
 fn securityOption(field: fields.Service, value: Value) !void {
     if (field == .network_mode) {
-        if (!std.mem.eql(u8, try string(value), "none")) return error.UnsupportedNetworkMode;
+        const mode = try string(value);
+        if (!std.mem.eql(u8, mode, "none") and !std.mem.eql(u8, mode, "host")) return error.UnsupportedNetworkMode;
         return;
     }
     if (value != .array or value.array.items.len > 64) return error.InvalidCapabilities;

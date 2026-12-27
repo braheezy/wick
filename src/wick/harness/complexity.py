@@ -23,14 +23,14 @@ EXCEPTIONS = {
     "engine/Detached.zig:handle": (68, 120),
     "engine/Session.zig:process": (57, 120),
     "fixture.zig:main": (66, 120),
-    "guest/rootfs.zig:run": (67, 120),
+    "guest/rootfs.zig:run": (66, 120),
     "guest/service.zig:receive": (68, 120),
     "host/Export.zig:request": (95, 164),
     "host/launcher.zig:main": (323, 491),
     "host/launcher.zig:bootGuest": (117, 216),
     "host/launcher.zig:run": (157, 265),
     "replay/Bulk.zig:advance": (59, 120),
-    "server.zig:exchange": (72, 120),
+    "server.zig:exchange": (70, 120),
     "workspace/disk_guest.zig:reconcile": (52, 120),
 }
 

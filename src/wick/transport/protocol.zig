@@ -381,6 +381,7 @@ const slots = @import("slots.zig");
 // Wick pool v1 DET/PUB suffix after the stream digit. H selects
 // the guest's initial namespace. P names a private owner by bank and ID.
 pub const StartOptions = struct {
+    host_network: bool = false,
     extraction: bool = false,
     mode: @import("stream_wire.zig").Mode = .none,
     secret: bool = false,

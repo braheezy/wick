@@ -450,6 +450,12 @@ fn cloneService(flags: u32, owner: ?i32) usize {
     return child;
 }
 
+fn checkSlot(mode: Mode, cache: bool) !void {
+    if (shared_source and !mode.image()) return error.UnsupportedSession;
+    const volume = mode.volume();
+    if (volume and !cache) return error.NoCache;
+}
+
 pub fn spawnSlot(
     fd: i32,
     mode: Mode,
@@ -461,10 +467,9 @@ pub fn spawnSlot(
     saved: ?*@import("guest/rootfs.zig").LaunchRecord,
     terminal: bool,
 ) !Child {
+    try checkSlot(mode, cache);
     const mounted = mode != .RUN;
-    if (shared_source and !mode.image()) return error.UnsupportedSession;
     const volume = mode.volume();
-    if (volume and !cache) return error.NoCache;
     var output: [2]i32 = undefined;
     var diagnostic: [2]i32 = undefined;
     if (linux.pipe2(&output, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
@@ -478,7 +483,8 @@ pub fn spawnSlot(
     const started = std.Io.Clock.awake.now(io);
     // Linux 6.8 arm64 clone(2), with a private address space and SIGCHLD.
     // Only explicit connected workloads share the dedicated VM's eth0.
-    const network_flags: u32 = if (mode.host()) 0 else linux.CLONE.NEWNET;
+    const host_network = saved != null and saved.?.host_network;
+    const network_flags: u32 = if (mode.host() or host_network) 0 else linux.CLONE.NEWNET;
     const flags = linux.CLONE.NEWNS | linux.CLONE.NEWUTS |
         linux.CLONE.NEWIPC | network_flags | @as(u32, @backingInt(linux.SIG.CHLD));
     const pid = if (saved != null and saved.?.host_pid)
@@ -518,7 +524,7 @@ pub fn spawnSlot(
             if (mode == .NAT) @import("network/network.zig").configureNat() catch std.process.exit(40);
             @import("guest/rootfs.zig").run(
                 io,
-                mode == .NAT,
+                mode == .NAT or host_network,
                 slot_index,
                 if (setup) |ends| ends[1] else null,
                 saved,
