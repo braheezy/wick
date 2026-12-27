@@ -672,6 +672,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .host_pid = self.pool.?.records[0].host_pid,
         .image_users = true,
         .stop_signals = true,
+        .capabilities = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
         .eager_images = self.guest_progress and self.prepared.overlay,

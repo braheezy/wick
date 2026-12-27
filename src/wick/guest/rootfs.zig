@@ -326,7 +326,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, s
         env[settings.env.len] = entry.ptr;
     }
     try outputOwners(ids);
-    try @import("isolation.zig").restrict(ids, override, settings.image_init);
+    try @import("isolation.zig").restrict(ids, override, settings.image_init, settings.cap_add);
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     if (saved) |slot| {
         slot.timing = if (settings.probe) |cfg| try @import("../container/health.zig").Timing.init(cfg) else null;
@@ -834,6 +834,7 @@ fn volumeInitUid(settings: *const launch.Settings, uid: u32) ?u32 {
 }
 
 fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const launch.Settings) !identity.Ids {
+    if (settings.cap_add != 0 and (saved == null or saved.?.sharesPid())) return error.InvalidCapabilities;
     if (settings.image_init) {
         if (saved == null or saved.?.sharesPid() or settings.user.len != 0 or saved.?.secrets.len != 0)
             return error.RootIdentity;

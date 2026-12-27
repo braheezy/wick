@@ -230,9 +230,7 @@ fn normalizeService(
                 if (service.contains("network_mode")) return error.ConflictingNetworks;
                 v.* = try @import("network.zig").membership(arena, v.*);
             },
-            .network_mode => {
-                if (!std.mem.eql(u8, try string(v.*), "none")) return error.UnsupportedNetworkMode;
-            },
+            .network_mode, .cap_add, .cap_drop => try securityOption(field, v.*),
             .pid => _ = try string(v.*),
             .restart => _ = try @import("../container/restart.zig").parse(try string(v.*)),
             .hostname, .user, .working_dir, .stop_signal => try validateProcessField(field, v.*),
@@ -248,6 +246,19 @@ fn normalizeService(
         }
     }
     try finishService(arena, service, diagnostic, scope);
+}
+
+fn securityOption(field: fields.Service, value: Value) !void {
+    if (field == .network_mode) {
+        if (!std.mem.eql(u8, try string(value), "none")) return error.UnsupportedNetworkMode;
+        return;
+    }
+    if (value != .array or value.array.items.len > 64) return error.InvalidCapabilities;
+    var added = @import("../container/capabilities.zig"){};
+    for (value.array.items) |item| {
+        const name = try string(item);
+        if (field == .cap_add) try added.add(name) else if (!std.ascii.eqlIgnoreCase(name, "ALL")) return error.UnsupportedCapabilityDrop;
+    }
 }
 
 fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope: Scope) !void {

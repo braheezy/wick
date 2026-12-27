@@ -61,6 +61,7 @@ pub const Limits = @import("Limits.zig");
 const health = @import("health.zig");
 pub const Settings = struct {
     image_init: bool = false,
+    cap_add: u32 = 0,
     prepare_only: bool = false,
     retain_root: bool = false,
     monitor: ?@import("../monitor/api.zig").Row = null,
@@ -99,6 +100,7 @@ pub const Defaults = struct {
 
 pub const Overrides = struct {
     allow_image_init: bool = false,
+    cap_add: u32 = 0,
     prepare_only: bool = false,
     retain_root: bool = false,
     monitor: ?@import("../monitor/api.zig").Row = null,
@@ -184,6 +186,7 @@ pub const Builder = struct {
         if (probe) |cfg| override.resolved.?.save(cfg);
         const settings = Settings{
             .image_init = image_init,
+            .cap_add = override.cap_add,
             .prepare_only = override.prepare_only,
             .retain_root = override.retain_root,
             .monitor = override.monitor,

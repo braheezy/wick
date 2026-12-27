@@ -406,7 +406,21 @@ fn uniqueAlias(arena: Allocator) !Str {
     return std.fmt.allocPrint(arena, "run-{s}", .{std.fmt.bytesToHex(random, .lower)});
 }
 
+const Security = struct {
+    added: @import("../container/capabilities.zig") = .{},
+    drop: bool = false,
+    fn parse(service: Map, snapshot: wire.Snapshot) !Security {
+        var result = Security{};
+        if (service.get("cap_add")) |caps| for (caps.array.items) |item| {
+            try result.added.add(item.string);
+        };
+        if (service.get("cap_drop")) |caps| result.drop = caps.array.items.len != 0;
+        if ((result.added.mask != 0 or result.drop) and !snapshot.capabilities) return error.CapabilitiesUnavailable;
+        return result;
+    }
+};
 const HostConfig = struct {
+    security: Security = .{},
     limits: @import("../container/Limits.zig") = .{},
     NetworkMode: Str,
     pid_mode: Str = "",
@@ -418,6 +432,14 @@ const HostConfig = struct {
 
     pub fn jsonStringify(self: HostConfig, writer: *std.json.Stringify) !void {
         try writer.beginObject();
+        if (self.security.added.mask != 0) {
+            try writer.objectField("CapAdd");
+            try writer.write(self.security.added);
+        }
+        if (self.security.drop) {
+            try writer.objectField("CapDrop");
+            try writer.write(&[_]Str{"ALL"});
+        }
         try writer.objectField("NetworkMode");
         try writer.write(self.NetworkMode);
         if (self.pid_mode.len != 0) {
@@ -652,6 +674,13 @@ fn workingDirectory(service: Map) !Str {
     return value.string;
 }
 
+fn validateCommand(cmd: Value, entry: Value) !void {
+    const argc = if (cmd == .array) cmd.array.items.len else 0;
+    const prefix = if (entry == .array) entry.array.items.len else 0;
+    if (argc + prefix > 32) return error.TooManyArguments;
+    if (argc + prefix == 0 and entry != .null) return error.EmptyCommand;
+}
+
 fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const service = in.service;
     const name = in.project.get("name").?.string;
@@ -661,10 +690,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const cwd = try workingDirectory(service);
     const cmd = service.get("command").?;
     const entry = service.get("entrypoint").?;
-    const argc = if (cmd == .array) cmd.array.items.len else 0;
-    const prefix = if (entry == .array) entry.array.items.len else 0;
-    if (argc + prefix > 32) return error.TooManyArguments;
-    if (argc + prefix == 0 and entry != .null) return error.EmptyCommand;
+    try validateCommand(cmd, entry);
     const env = try environment(arena, service.get("environment"));
     const vip = try endpoint(in, budget);
     const bindings = try ports(arena, in, budget, vip);
@@ -698,6 +724,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Hostname = hostname(service),
         .HostConfig = .{
             .limits = try @import("limits.zig").resolve(service),
+            .security = try Security.parse(service, in.snapshot),
             .pid_mode = pid_mode,
             .policy = policy,
             .ExtraHosts = extra_hosts,

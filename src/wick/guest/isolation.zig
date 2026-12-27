@@ -72,6 +72,35 @@ const load = bpf.LD | bpf.W | bpf.ABS;
 const equal = bpf.JMP | bpf.JEQ;
 const bits = bpf.JMP | bpf.JSET;
 
+// Linux 6.12.121 net/ipv4/fib_frontend.c and include/uapi/linux/sockios.h.
+// NET_ADMIN may configure the private interface. Preserve the launcher's
+// reject routes by denying route netlink sockets and legacy route writes.
+// The remaining syscall checks reload nr after inspecting arguments.
+const protect_routes = [_]Instruction{
+    .{ .code = equal, .k = @backingInt(Sys.socket), .jf = 5 },
+    .{ .code = load, .k = @offsetOf(seccomp.data, "arg0") },
+    .{ .code = equal, .k = linux.AF.NETLINK, .jf = 3 },
+    .{ .code = load, .k = @offsetOf(seccomp.data, "arg2") },
+    .{ .code = equal, .k = linux.NETLINK.ROUTE, .jf = 1 },
+    .{ .code = bpf.RET, .k = deny },
+    .{ .code = load, .k = @offsetOf(seccomp.data, "nr") },
+    .{ .code = equal, .k = @backingInt(Sys.ioctl), .jf = 4 },
+    .{ .code = load, .k = @offsetOf(seccomp.data, "arg1") },
+    .{ .code = equal, .k = linux.SIOCADDRT, .jt = 1 },
+    .{ .code = equal, .k = linux.SIOCDELRT, .jf = 1 },
+    .{ .code = bpf.RET, .k = deny },
+    .{ .code = load, .k = @offsetOf(seccomp.data, "nr") },
+};
+// Linux v6.12.121 kernel/sys.c setpriority(PRIO_PROCESS, 0, nice).
+const self_nice = [_]Instruction{
+    .{ .code = equal, .k = @backingInt(Sys.setpriority), .jf = 6 },
+    .{ .code = load, .k = @offsetOf(seccomp.data, "arg0") },
+    .{ .code = equal, .k = 0, .jf = 2 },
+    .{ .code = load, .k = @offsetOf(seccomp.data, "arg1") },
+    .{ .code = equal, .k = 0, .jt = 1 },
+    .{ .code = bpf.RET, .k = deny },
+    .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
+};
 const filter = blk: {
     const prefix = [_]Instruction{
         .{ .code = load, .k = @offsetOf(seccomp.data, "arch") },
@@ -112,6 +141,17 @@ const filter = blk: {
     };
 };
 
+const admin_filter = filter[0..4].* ++ protect_routes ++ filter[4..].*;
+const nice_filter = filter[0..4].* ++ self_nice ++ filter[4..].*;
+const both_filter = filter[0..4].* ++ protect_routes ++ self_nice ++ filter[4..].*;
+
+fn programFor(mask: u32) []const Instruction {
+    const admin = mask & (1 << linux.CAP.NET_ADMIN) != 0;
+    const nice = mask & (1 << linux.CAP.SYS_NICE) != 0;
+    if (admin) return if (nice) &both_filter else &admin_filter;
+    return if (nice) &nice_filter else &filter;
+}
+
 // Linux 6.12.121 include/uapi/linux/{capability,prctl}.h, version 3.
 // The ABI's pid is a signed 32-bit value, even on a 64-bit guest.
 pub const Header = extern struct { version: u32 = 0x20080522, pid: i32 = 0 };
@@ -134,9 +174,12 @@ comptime {
 pub const init_caps: u32 = (1 << linux.CAP.CHOWN) | (1 << linux.CAP.DAC_OVERRIDE) |
     (1 << linux.CAP.FOWNER) | (1 << linux.CAP.SETGID) | (1 << linux.CAP.SETUID) | (1 << linux.CAP.KILL) | (1 << linux.CAP.SETPCAP);
 
-pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool, image_init: bool) !void {
+pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool, image_init: bool, requested: u32) !void {
     if (!exec_override and !image_init and ids.uid == 0) return error.RootIdentity;
-    const mask: u32 = if (image_init and !exec_override and ids.uid == 0) init_caps else 0;
+    if (requested & ~@import("../container/capabilities.zig").supported != 0) return error.InvalidCapabilities;
+    const additions = if (exec_override) 0 else requested;
+    const mask: u32 = if (image_init and !exec_override and ids.uid == 0) init_caps | additions else additions;
+    const ambient: u32 = if (ids.uid != 0) additions else 0;
     // Linux 6.12.121 fs/file.c sysctl_nr_open defaults to 1 << 20.
     // Set the workload limits before dropping CAP_SYS_RESOURCE. This
     // changes neither the supervisor's poll budget nor the macOS limits.
@@ -157,36 +200,51 @@ pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bo
     if (linux.prctl(@backingInt(pr.CAP_AMBIENT), pr.CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) {
         return error.AmbientSet;
     }
+    // Wick's default unprivileged UID needs the explicit additions across
+    // execve. Keep only those bits, never the image-init set, in ambient.
+    if (ambient != 0 and linux.prctl(@backingInt(pr.SET_KEEPCAPS), 1, 0, 0, 0) != 0) return error.KeepCapabilities;
     if (linux.setgroups(0, &.{}) != 0 or linux.setgid(ids.gid) != 0 or linux.setuid(ids.uid) != 0) {
         return error.DropPrivileges;
     }
+    if (ambient != 0 and linux.prctl(@backingInt(pr.SET_KEEPCAPS), 0, 0, 0, 0) != 0) return error.KeepCapabilities;
     const header = Header{};
     var caps = std.mem.zeroes(Caps);
     caps[0].effective = mask;
     caps[0].permitted = mask;
+    caps[0].inheritable = ambient;
     if (linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&caps)) != 0) {
         return error.ClearCapabilities;
+    }
+    var bits_left = ambient;
+    while (bits_left != 0) : (bits_left &= bits_left - 1) {
+        if (linux.prctl(@backingInt(pr.CAP_AMBIENT), pr.CAP_AMBIENT_RAISE, @ctz(bits_left), 0, 0) != 0) return error.AmbientSet;
     }
     if (linux.prctl(@backingInt(pr.SET_NO_NEW_PRIVS), 1, 0, 0, 0) != 0) {
         return error.NoNewPrivileges;
     }
-    const program = Program{ .len = filter.len, .filter = &filter };
+    const code = programFor(mask);
+    const program = Program{ .len = @intCast(code.len), .filter = code.ptr };
     if (linux.seccomp(seccomp.SET_MODE_FILTER, 0, &program) != 0) return error.Seccomp;
 }
 
 // Evaluate the emitted bytecode without a guest. Use fixed UAPI offsets to
 // catch bad field selection and conditional offsets in the generated filter.
 fn evaluate(machine: u32, number: u32, flags: u32) !u32 {
+    return evaluateArgs(&filter, machine, number, .{ flags, 0, flags });
+}
+fn evaluateArgs(code: []const Instruction, machine: u32, number: u32, args: [3]u32) !u32 {
     var accumulator: u32 = 0;
     var pc: usize = 0;
-    while (pc < filter.len) {
-        const inst = filter[pc];
+    while (pc < code.len) {
+        const inst = code[pc];
         pc += 1;
         switch (inst.code) {
             load => accumulator = switch (inst.k) {
                 0 => number,
                 4 => machine,
-                16, 32 => flags,
+                16 => args[0],
+                24 => args[1],
+                32 => args[2],
                 else => return error.InvalidLoad,
             },
             bpf.ALU | bpf.AND => accumulator &= inst.k,
@@ -266,4 +324,18 @@ test "image init can drop capabilities without namespace privileges" {
         try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
     }
     try t.expectEqual(0x1eb, init_caps);
+}
+
+test "capability filters preserve routes, shared clock and self-only nice" {
+    const t = std.testing;
+    const code = programFor(@import("../container/capabilities.zig").supported);
+    for ([_]Sys{ .adjtimex, .clock_adjtime, .clock_settime, .settimeofday, .sched_setscheduler }) |call|
+        try t.expectEqual(deny, try evaluateArgs(code, arch, @intCast(@backingInt(call)), @splat(0)));
+    try t.expectEqual(deny, try evaluateArgs(code, arch, @backingInt(Sys.socket), .{ linux.AF.NETLINK, 0, linux.NETLINK.ROUTE }));
+    try t.expectEqual(seccomp.RET.ALLOW, try evaluateArgs(code, arch, @backingInt(Sys.socket), .{ linux.AF.INET, 0, 0 }));
+    for ([_]u32{ linux.SIOCADDRT, linux.SIOCDELRT }) |op| try t.expectEqual(deny, try evaluateArgs(code, arch, @backingInt(Sys.ioctl), .{ 0, op, 0 }));
+    try t.expectEqual(seccomp.RET.ALLOW, try evaluateArgs(code, arch, @backingInt(Sys.setpriority), @splat(0)));
+    try t.expectEqual(deny, try evaluateArgs(code, arch, @backingInt(Sys.setpriority), .{ 0, 1, 0 }));
+    try t.expectEqual(deny, try evaluateArgs(code, arch, @backingInt(Sys.setpriority), .{ 1, 0, 0 }));
+    try t.expectEqual(deny, try evaluate(arch, @backingInt(Sys.setpriority), 0));
 }

@@ -331,6 +331,25 @@ zero after exit and during retry backoff. The [stack test](../src/wick/compose/s
 accepts `--pid-host` before the kernel and disk arguments to check denied,
 project and wildcard configurations in separate VMs.
 
+## Linux capabilities
+
+```yaml
+services:
+  app:
+    image: busybox:1.37
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SYS_NICE]
+    command: ["sleep", "300"]
+```
+
+Wick supports NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME in
+`cap_add`. Only ALL is supported in `cap_drop`. Capability names are
+case-insensitive and accept the CAP_ prefix. Duplicate additions are
+merged. Changes participate in the service configuration hash.
+The [guest policy](DETACHED.md#image-process-policy) requires private
+PIDs, limits network administration and priority changes, and keeps
+VM clock changes blocked even with SYS_TIME.
+
 ## Service users
 
 ```yaml

@@ -170,7 +170,7 @@ fn sequence(
 ) !Value {
     var items = base;
     const unique = (scope == .service and (eq(key, "ports") or eq(key, "volumes") or
-        eq(key, "extra_hosts") or eq(key, "expose") or eq(key, "secrets"))) or
+        eq(key, "cap_add") or eq(key, "cap_drop") or eq(key, "extra_hosts") or eq(key, "expose") or eq(key, "secrets"))) or
         (scope == .build and (eq(key, "secrets") or eq(key, "tags") or eq(key, "platforms")));
     if (!unique) {
         try items.appendSlice(layer.items);

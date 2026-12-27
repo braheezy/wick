@@ -604,15 +604,15 @@ resource limits. Mount targets at or below /proc are reserved. Redis uses [its A
 to read /proc/self/smaps. Isolated network namespaces bring up loopback
 without an external interface.
 
-The [guest launcher](../src/wick/guest/isolation.zig) clears ambient and
-inheritable capabilities, drops supplementary groups, switches to the
+The [guest launcher](../src/wick/guest/isolation.zig) resets capability sets,
+drops supplementary groups, switches to the
 [resolved IDs](COMPOSE.md#service-users), sets `no_new_privs` and installs
 the syscall filter. The default capability sets are empty.
 
 A managed image entrypoint with no configured user can start as UID 0 in
 a private PID namespace with only named volumes or no mounts. This requires
 the original entrypoint, no runtime secrets and no explicit capability drop.
-The bounding, permitted and effective sets are limited to CHOWN, DAC_OVERRIDE,
+Without explicit additions the bounding, permitted and effective sets are limited to CHOWN, DAC_OVERRIDE,
 FOWNER, KILL, SETGID, SETUID and SETPCAP. These allow initializing private
 files, supervising children, switching accounts and reducing the bounding
 set with tools such as setpriv. SETPCAP also permits changing securebits
@@ -620,6 +620,28 @@ and adding bounded capabilities to the inheritable set. The entrypoint can stay 
 and can run user-supplied commands with these rights. Exec inherits the
 service identity by default. Explicit exec user overrides get no capabilities.
 Use `--cap-drop=ALL` or an explicit nonzero user to disable this behavior.
+
+Managed image containers with private PID namespaces can request
+`--cap-add` repeatedly. The [allowlist](../src/wick/container/capabilities.zig)
+accepts NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME, case-insensitively,
+with an optional CAP_ prefix. `--cap-drop ALL` removes the automatic image
+init grant. The explicit additions still apply. The engine validates the
+names and the guest validates the mask again. Wick carries the additions
+through execve for non-root processes using the inheritable and ambient
+sets. This applies to a configured non-root image user as well. Default
+exec inherits the service policy. Explicit exec user overrides get no grants.
+
+The existing seccomp policy still applies. NET_ADMIN allows private
+interface operations but denies NETLINK_ROUTE sockets and legacy route
+writes to protect the bridge isolation rules. This also prevents reading
+routes via netlink. SYS_NICE enables setpriority for the caller only.
+SYS_TIME is visible in the capability sets but cannot change the shared
+VM wall clock. Linux time namespaces do not isolate CLOCK_REALTIME.
+Clock adjustment, time setting and real-time scheduling calls stay blocked.
+No capability implies privileged mode, a writable /proc or a device grant.
+
+Run `python3 -B src/wick/harness/capabilities_test.py /opt/homebrew/bin/wick`
+for disposable guest checks, including stock Docker when installed.
 
 Each service has a private IPC namespace. Exec and probes join that namespace.
 The filter permits System V shared memory and semaphore operations, account
@@ -666,10 +688,10 @@ Detached processes and noninteractive exec commands inherit a readable
 can check whether stdin is a terminal and receive immediate EOF on read.
 Attached pipes and terminals keep their normal input streams.
 
-Docker inspection reports the configured user, capability drop and no-new-privileges
+Docker inspection reports the configured user, capability additions, drops and no-new-privileges
 setting. The [create policy](../src/wick/container/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
-It rejects privileged mode, added capabilities, host IPC/UTS sharing,
+It rejects privileged mode, unlisted capabilities, host IPC/UTS sharing,
 custom seccomp profiles, devices and additional groups. Exec rejects
 privileged mode and zero IDs for host PID mode and PID namespace joiners.
 

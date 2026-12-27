@@ -28,6 +28,8 @@ privileged: bool = false,
 resources: @import("../container/mount.zig").HostConfig = .{ .NetworkMode = "default" },
 hostname: Str = "",
 stop_signal: Str = "",
+added: @import("../container/capabilities.zig") = .{},
+drops: std.ArrayList(Str) = .empty,
 
 fn publish(o: *Options, a: A, value: Str) !void {
     var parts = std.mem.splitBackwardsScalar(u8, value, ':');
@@ -106,6 +108,11 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
     } else if (eq(u8, key, "-h") or eq(u8, key, "--hostname")) {
         try @import("../network/extra_hosts.zig").validateHostname(value);
         o.hostname = value;
+    } else if (eq(u8, key, "--cap-add")) {
+        try o.added.add(value);
+    } else if (eq(u8, key, "--cap-drop")) {
+        if (!std.ascii.eqlIgnoreCase(value, "ALL")) return error.UnsupportedCapabilityDrop;
+        if (o.drops.items.len == 0) try o.drops.append(a, "ALL");
     } else if (eq(u8, key, "--stop-signal")) {
         _ = try @import("../transport/protocol.zig").Lifecycle.parseSignal(value);
         o.stop_signal = value;
@@ -192,6 +199,8 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .NanoCpus = o.resources.NanoCpus,
             .PidsLimit = o.resources.PidsLimit,
             .NetworkMode = o.network,
+            .CapAdd = o.added,
+            .CapDrop = o.drops.items,
             .AutoRemove = o.remove,
             .Binds = o.binds.items,
             .PortBindings = std.json.Value{ .object = o.ports },

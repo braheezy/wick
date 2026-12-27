@@ -206,6 +206,7 @@ pub const Snapshot = struct {
     host_pid: ?Str = null,
     image_users: bool = false,
     stop_signals: bool = false,
+    capabilities: bool = false,
     shared_project: bool = false,
     named_networks: bool = false,
     eager_images: bool = false,

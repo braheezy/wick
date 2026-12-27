@@ -133,6 +133,10 @@ fn authorize(ctx: *Create) !Progress {
         const message = "{\"message\":\"unsupported container security options\"}";
         return reject(ctx.fd, "400 Bad Request", message);
     }
+    const caps = try @import("../container/capabilities.zig").parse(security.CapAdd orelse &.{});
+    if (caps.mask != 0 and (self.pool == null or host_pid or peer != null))
+        return reject(ctx.fd, "400 Bad Request", "{\"message\":\"capabilities require a managed container with a private PID namespace\"}");
+    ctx.detached.added = caps;
     if (image_run and self.image_stage == null) {
         return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
     }
@@ -312,7 +316,7 @@ fn assignment(ctx: *Create) !?ipv4.Request {
         if (bridge.subnet) |range| return .{ .pool = range, .ip = ip };
         return null;
     }
-    if (!@import("../network/ComposeNetwork.zig").standalone(ctx.value.NetworkingConfig)) return error.UnsupportedEndpoint;
+    try @import("../network/ComposeNetwork.zig").validateImplicit(ctx.value.HostConfig.NetworkMode, ctx.value.NetworkingConfig);
     if (native != null and (!ctx.private or ctx.value.WickCompose.?.layout.len != 0)) return error.UnsupportedIPAM;
     return native;
 }
@@ -490,6 +494,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .stop_signal = value.StopSignal orelse "",
             .stored_signal = &detached.stop_signal,
             .stored_user = &detached.user,
+            .cap_add = detached.added.mask,
             .allow_image_init = self.pool != null and pending == null and (host.CapDrop == null or host.CapDrop.?.len == 0),
             .shared_pid = detached.host_pid or detached.pid_peer != null,
             .stored_command = &detached.command,

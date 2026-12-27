@@ -11,8 +11,11 @@ fn defaultsOnly(mode: Str) bool {
 
 pub fn accepts(host: Host, identity: Str, image: bool) bool {
     if (host.Privileged or (host.ReadonlyRootfs and !image)) return false;
+    if (host.CapAdd) |items| {
+        if (items.len != 0 and !image) return false;
+        _ = @import("capabilities.zig").parse(items) catch return false;
+    }
     const lists = .{
-        host.CapAdd,
         host.GroupAdd,
         host.Devices,
         host.DeviceRequests,

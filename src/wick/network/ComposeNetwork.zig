@@ -122,7 +122,7 @@ pub fn service(self: *const Bridge, input: ?std.json.Value, config: ?std.json.Va
     const project = try label(value.object, prefix ++ "project");
     if (!self.shared() and !eql(u8, project, self.project[0..self.project_len])) return error.ForeignNetwork;
     const alias = try label(value.object, prefix ++ "service");
-    const endpoint = try self.single(config);
+    const endpoint = try single(self.name(), config);
     const aliases = endpoint.object.get("Aliases") orelse return error.MissingEndpoint;
     if (aliases != .array or aliases.array.items.len != 2) return error.UnsupportedAlias;
     for (aliases.array.items, [_]Str{ container, alias }) |item, expected| {
@@ -132,12 +132,12 @@ pub fn service(self: *const Bridge, input: ?std.json.Value, config: ?std.json.Va
     return alias;
 }
 
-fn single(self: *const Bridge, config: ?std.json.Value) !std.json.Value {
+fn single(key: Str, config: ?std.json.Value) !std.json.Value {
     const settings = config orelse return error.MissingEndpoint;
     if (settings != .object or settings.object.count() != 1) return error.InvalidEndpoint;
     const endpoints = settings.object.get("EndpointsConfig") orelse return error.MissingEndpoint;
     if (endpoints != .object or endpoints.object.count() != 1) return error.InvalidEndpoint;
-    const endpoint = endpoints.object.get(self.name()) orelse return error.MissingEndpoint;
+    const endpoint = endpoints.object.get(key) orelse return error.MissingEndpoint;
     if (endpoint != .object) return error.InvalidEndpoint;
     return endpoint;
 }
@@ -160,7 +160,7 @@ pub fn endpointAlias(self: *const Bridge, direct: bool, input: ?std.json.Value, 
     if (!direct) return self.service(input, config, container);
     if (!self.shared()) return error.UnsupportedEndpoint;
     if (!standalone(config)) {
-        const ep = try self.single(config);
+        const ep = try single(self.name(), config);
         try checkFields(ep, false);
     }
     return container;
@@ -168,7 +168,7 @@ pub fn endpointAlias(self: *const Bridge, direct: bool, input: ?std.json.Value, 
 
 pub fn requested(self: *const Bridge, config: ?std.json.Value) !u32 {
     if (standalone(config)) return 0;
-    const ep = try self.single(config);
+    const ep = try single(self.name(), config);
     const info = ep.object.get("IPAMConfig") orelse return 0;
     if (info == .null) return 0;
     if (info != .object or info.object.count() != 1) return error.UnsupportedIPAM;
@@ -177,7 +177,15 @@ pub fn requested(self: *const Bridge, config: ?std.json.Value) !u32 {
     return ipv4.parse(ip.string);
 }
 
-pub fn standalone(config: ?std.json.Value) bool {
+// Docker CLI 29.10.2 may include an empty endpoint for the default mode.
+pub fn validateImplicit(mode: Str, config: ?std.json.Value) !void {
+    if (standalone(config)) return;
+    const ep = try single(if (mode.len == 0) "default" else mode, config);
+    try checkFields(ep, false);
+    if (ep.object.get("IPAMConfig")) |info| if (info != .null) return error.StaticAddressNeedsSubnet;
+}
+
+fn standalone(config: ?std.json.Value) bool {
     const value = config orelse return true;
     if (value != .object or value.object.count() != 1) return false;
     const endpoints = value.object.get("EndpointsConfig") orelse return false;
@@ -450,4 +458,19 @@ test "network list filters combine labels, IDs and names without accepting conta
     try t.expectError(error.UnknownField, labels.Query.parseFor(arena.allocator(),
         \\?filters={"status":["running"]}
     , .networks));
+}
+
+test "implicit Docker endpoint admits defaults but no static address" {
+    const t = std.testing;
+    const empty = try std.json.parseFromSlice(std.json.Value, t.allocator,
+        \\{"EndpointsConfig":{"default":{"IPAMConfig":null,"Links":null,"Aliases":null,"GwPriority":0,"IPAddress":""}}}
+    , .{});
+    defer empty.deinit();
+    try validateImplicit("default", empty.value);
+    try t.expectError(error.MissingEndpoint, validateImplicit("none", empty.value));
+    const fixed = try std.json.parseFromSlice(std.json.Value, t.allocator,
+        \\{"EndpointsConfig":{"default":{"IPAMConfig":{"IPv4Address":"172.20.0.2"}}}}
+    , .{});
+    defer fixed.deinit();
+    try t.expectError(error.StaticAddressNeedsSubnet, validateImplicit("default", fixed.value));
 }
