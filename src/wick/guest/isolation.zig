@@ -183,11 +183,28 @@ comptime {
 pub const init_caps: u32 = (1 << linux.CAP.CHOWN) | (1 << linux.CAP.DAC_OVERRIDE) |
     (1 << linux.CAP.FOWNER) | (1 << linux.CAP.SETGID) | (1 << linux.CAP.SETUID) | (1 << linux.CAP.KILL) | (1 << linux.CAP.SETPCAP) | (1 << linux.CAP.SETFCAP);
 
-pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool, image_init: bool, requested: u32) !void {
+const InitStorage = @import("../container/mount.zig").InitStorage;
+
+fn startupCaps(storage: InitStorage) !u32 {
+    return switch (storage) {
+        .private => init_caps,
+        // Keep file capability writes and their seccomp exceptions guest-local.
+        .live => init_caps & ~@as(u32, 1 << linux.CAP.SETFCAP),
+        .denied => error.RootIdentity,
+    };
+}
+
+pub fn restrict(
+    ids: @import("../container/identity.zig").Ids,
+    exec_override: bool,
+    image_init: bool,
+    requested: u32,
+    storage: InitStorage,
+) !void {
     if (!exec_override and !image_init and ids.uid == 0) return error.RootIdentity;
     if (requested & ~@import("../container/capabilities.zig").supported != 0) return error.InvalidCapabilities;
     const additions = if (exec_override) 0 else requested;
-    const mask: u32 = if (image_init and !exec_override and ids.uid == 0) init_caps | additions else additions;
+    const mask: u32 = if (image_init and !exec_override and ids.uid == 0) (try startupCaps(storage)) | additions else additions;
     const ambient: u32 = if (ids.uid != 0) additions else 0;
     // Linux 6.12.121 fs/file.c sysctl_nr_open defaults to 1 << 20.
     // Set the workload limits before dropping CAP_SYS_RESOURCE. This
@@ -334,7 +351,9 @@ test "image init can drop capabilities without namespace privileges" {
     for ([_]Sys{ .setns, .unshare, .mount, .ptrace }) |call| {
         try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
     }
-    try t.expectEqual(0x800001eb, init_caps);
+    try t.expectEqual(0x800001eb, try startupCaps(.private));
+    try t.expectEqual(0x1eb, try startupCaps(.live));
+    try t.expectError(error.RootIdentity, startupCaps(.denied));
     for ([_]Sys{ .setxattr, .fsetxattr }) |call| {
         try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
         try t.expectEqual(seccomp.RET.ALLOW, try evaluateArgs(programFor(init_caps), arch, @intCast(@backingInt(call)), @splat(0)));

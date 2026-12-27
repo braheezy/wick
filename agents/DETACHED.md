@@ -627,13 +627,17 @@ the syscall filter. The default capability sets are empty.
 
 A managed image entrypoint with no configured user can start as UID 0 in
 a private PID namespace when every mount is a named or anonymous volume
-or VM-local bind. An empty mount list also qualifies. This requires
+or a VM-local or live VirtioFS bind. An empty mount list also qualifies. This requires
 the original entrypoint, no runtime secrets and no explicit capability drop.
 Without explicit additions the bounding, permitted and effective sets are limited to CHOWN, DAC_OVERRIDE,
 FOWNER, KILL, SETGID, SETUID, SETPCAP and SETFCAP. The startup filter
 allows setxattr and fsetxattr so libcap can write file capabilities on
-guest storage. Linux still enforces no_new_privs on exec. Host shares and
-monitor mounts exclude the entire startup grant. These rights allow initializing private
+guest storage. Linux still enforces no_new_privs on exec. With any live bind, Wick
+removes SETFCAP and the corresponding extended attribute syscalls. The
+Mac export still enforces its path and write grants and denies ownership
+changes. A writable bind allows the entrypoint to modify exported files
+with the Mac engine user's access. Monitor mounts and replica, disk and
+writeback workspaces exclude the entire startup grant. These rights allow initializing private
 files, supervising children, switching accounts and reducing the bounding
 set with tools such as setpriv. SETPCAP also permits changing securebits
 and adding bounded capabilities to the inheritable set. The entrypoint can stay root

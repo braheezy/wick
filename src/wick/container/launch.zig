@@ -130,12 +130,11 @@ pub const Overrides = struct {
 };
 
 // Only the image-provided entrypoint can request the implicit Docker
-// startup identity. Never extend this grant to host or control mounts.
+// startup identity. Live binds use reduced capabilities in the guest.
 fn imageInit(override: Overrides, user: Str, entry: []const Str, mounts: []const @import("mount.zig").Named) bool {
     if (!override.allow_image_init or override.shared_pid or user.len != 0) return false;
     if (override.entrypoint != null or entry.len == 0) return false;
-    for (mounts) |mount| if (!mount.source.privateStorage()) return false;
-    return true;
+    return @import("mount.zig").initStorage(mounts) != .denied;
 }
 
 pub const Builder = struct {
@@ -384,7 +383,7 @@ test "WICKIMG2 length is little endian above four GiB" {
     try t.expectEqual(8 << 30, Budget.disk(8).layer);
 }
 
-test "image startup credentials stay private to entrypoints with guest-local storage" {
+test "entrypoint initialization checks every mount and identity override" {
     const t = std.testing;
     var opts = Overrides{ .cmd = &.{}, .allow_image_init = true };
     const entry = &[_]Str{"entrypoint"};
@@ -396,8 +395,12 @@ test "image startup credentials stay private to entrypoints with guest-local sto
         mount.source = source;
         try t.expect(imageInit(opts, "", entry, &.{mount}));
     }
-    for ([_]@import("mount.zig").Source{ .guest, .live, .replica, .disk, .writeback }) |source| {
+    mount.source = .live;
+    try t.expect(imageInit(opts, "", entry, &.{mount}));
+    const live = mount;
+    for ([_]@import("mount.zig").Source{ .guest, .replica, .disk, .writeback }) |source| {
         mount.source = source;
+        try t.expect(!imageInit(opts, "", entry, &.{ live, mount }));
         try t.expect(!imageInit(opts, "", entry, &.{mount}));
         var local = mount;
         local.source = .local;

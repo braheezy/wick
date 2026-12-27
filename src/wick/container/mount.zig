@@ -223,6 +223,18 @@ pub const Source = enum {
     }
 };
 
+pub const InitStorage = enum { private, live, denied };
+
+pub fn initStorage(mounts: []const Named) InitStorage {
+    var storage: InitStorage = .private;
+    for (mounts) |mount| {
+        if (mount.source.privateStorage()) continue;
+        if (mount.source != .live) return .denied;
+        storage = .live;
+    }
+    return storage;
+}
+
 pub const Named = struct {
     name: []const u8,
     target: []const u8,
