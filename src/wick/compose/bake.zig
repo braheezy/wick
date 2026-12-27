@@ -268,6 +268,7 @@ const Groups = struct {
 };
 
 pub const Solve = struct {
+    eager: ?*@import("eager.zig") = null,
     environ: std.process.Environ,
     host: Str,
     opts: Options,
@@ -304,6 +305,7 @@ pub const Solve = struct {
 
     fn invoke(self: Solve, bytes: Str, jobs_flag: bool, targets: []const Str) !void {
         const builder = @import("../builder/buildx.zig"){
+            .eager = self.eager,
             .environ = self.environ,
             .host = self.host,
             .builder = self.opts.builder,

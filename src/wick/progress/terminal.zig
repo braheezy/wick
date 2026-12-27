@@ -134,13 +134,21 @@ fn verb(e: Event) Str {
     if (e.detail.len > 0 and e.phase == .progress) return e.detail;
     const done = e.phase == .completed;
     const words = [_][3]Str{
-        .{ "engine", "Starting VM", "Ready" },           .{ "build", "Building", "Built" },
-        .{ "create", "Preparing container", "Created" }, .{ "start", "Starting", "Started" },
-        .{ "pull", "Pulling image", "Pulled" },          .{ "image", "Pulling image", "Pulled" },
-        .{ "healthy", "Waiting for health", "Healthy" }, .{ "ready", "Waiting for readiness", "Ready" },
-        .{ "wait", "Waiting for exit", "Finished" },     .{ "keep", "Checking", "Already running" },
-        .{ "stop", "Stopping", "Stopped" },              .{ "remove", "Removing", "Removed" },
-        .{ "restart", "Restarting", "Restarted" },       .{ "cache", "Checking", "Cached" },
+        .{ "prepare", "Extracting", "Image ready" },
+        .{ "engine", "Starting VM", "Ready" },
+        .{ "build", "Building", "Built" },
+        .{ "create", "Preparing container", "Created" },
+        .{ "start", "Starting", "Started" },
+        .{ "pull", "Pulling image", "Pulled" },
+        .{ "image", "Pulling image", "Pulled" },
+        .{ "healthy", "Waiting for health", "Healthy" },
+        .{ "ready", "Waiting for readiness", "Ready" },
+        .{ "wait", "Waiting for exit", "Finished" },
+        .{ "keep", "Checking", "Already running" },
+        .{ "stop", "Stopping", "Stopped" },
+        .{ "remove", "Removing", "Removed" },
+        .{ "restart", "Restarting", "Restarted" },
+        .{ "cache", "Checking", "Cached" },
     };
     for (words) |word| if (std.mem.eql(u8, e.action, word[0])) return word[if (done) @as(usize, 2) else 1];
     return e.action;

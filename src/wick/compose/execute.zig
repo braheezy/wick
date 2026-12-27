@@ -8,6 +8,7 @@ const plan = @import("plan.zig");
 const wire = @import("wire.zig");
 const anonymous = @import("anonymous.zig");
 const report = @import("../progress/report.zig");
+const Eager = @import("eager.zig");
 const pulls = @import("pulls.zig");
 const Limits = struct { startup: usize, images: usize };
 const Str = []const u8;
@@ -38,6 +39,14 @@ pub const Options = struct {
     }
 };
 
+fn enablePreparation(options: Options, snapshot: wire.Snapshot, eager: *Eager, engine: *Engine, solve: *bake.Solve) void {
+    if (options.command == .up and snapshot.eager_images and options.parallel > 1 and !options.dry) {
+        eager.width = @min(options.parallel, snapshot.parallelism, snapshot.capacity -| snapshot.containers.len, wire.parallel_max);
+        engine.eager = eager;
+        solve.eager = eager;
+    }
+}
+
 pub fn run(
     arena: std.mem.Allocator,
     build_project: std.json.ObjectMap,
@@ -45,7 +54,7 @@ pub fn run(
     out: *std.Io.Writer,
 ) !void {
     const build_services = build_project.get("services").?.object;
-    const solve = bake.Solve{
+    var solve = bake.Solve{
         .host = options.host,
         .environ = options.environ,
         .opts = options.builds,
@@ -78,6 +87,9 @@ pub fn run(
     try @import("sharing.zig").prepare(services, options, snapshot);
     // Preflight capacity, mounts and conflicts before touching any image.
     var steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
+    var eager = Eager{ .path = engine.path, .steps = steps, .width = 0 };
+    defer eager.finish();
+    enablePreparation(options, snapshot, &eager, &engine, &solve);
     if (startup) {
         const selection = try bake.Selection.startupFor(build_services, services, snapshot.images, options.builds);
         if (selection.any()) {
@@ -324,6 +336,7 @@ pub fn supportsSecrets(host: Str) !bool {
 pub const Engine = struct {
     path: Str,
     response: client.Response = .{},
+    eager: ?*Eager = null,
 
     env: ?std.process.Environ = null,
     pub fn init(host: Str, env: ?std.process.Environ) !Engine {
@@ -501,8 +514,8 @@ const Launch = struct {
 
 // A new volume or export requires exclusive create admission. Release it
 // before the next create, while the guest extracts the previous image.
-fn launchBatch(jobs: []Launch, path: Str) void {
-    if (jobs.len == 1) return jobs[0].run(path);
+fn launchBatch(jobs: []Launch, engine: *Engine, later: []const plan.Step) void {
+    const path = engine.path;
     for (jobs) |*job| {
         if (job.request.mounts_list.len == 0) continue;
         job.reserve(path);
@@ -512,6 +525,7 @@ fn launchBatch(jobs: []Launch, path: Str) void {
             continue;
         };
     }
+    if (engine.eager) |eager| eager.fill(later, jobs.len);
     var local: ?*Launch = null;
     for (jobs) |*job| {
         if (job.request.mounts_list.len != 0) continue;
@@ -547,10 +561,12 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: 
             };
         }
     }
+    defer if (engine.eager) |eager| eager.finish();
     var index = try pulls.prefix(steps, engine, limits.images);
     while (index < steps.len) {
         const step = steps[index];
         if (step.action == .wait or step.action == .healthy) {
+            if (engine.eager) |eager| eager.fill(steps[index + 1 ..], 0);
             try gate(engine, step, started[0..count]);
             index += 1;
             continue;
@@ -585,7 +601,8 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: 
         var storage: [wire.parallel_max]Launch = undefined;
         const jobs = storage[0..n];
         for (jobs, 0..) |*job, i| job.* = .{ .request = steps[index + i * 2].request.?, .replacement = steps[index + i * 2].replacement };
-        launchBatch(jobs, engine.path);
+        if (engine.eager) |eager| eager.before(steps[index..], n);
+        launchBatch(jobs, engine, steps[index + n * 2 ..]);
         // Join every sibling before propagating any error. Record successful
         // creates in plan order so rollback stays deterministic.
         for (jobs, 0..) |*job, i| {

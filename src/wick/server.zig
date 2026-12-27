@@ -98,6 +98,7 @@ activation: ?*Activation = null,
 stopping: bool = false,
 identity: [64]u8 = @splat('0'),
 exit_code: u8 = 0,
+warming: bool = false,
 automatic: bool = false,
 source: ?[]const u8 = null,
 plan: mounts.Plan = .empty,
@@ -457,7 +458,7 @@ pub fn removeStopped(self: *Server) !void {
 fn releaseSlot(self: *Server) void {
     // A canceled create was never visible. Explicit removal goes through
     // markExited even for a container which has never run.
-    if (self.state != .created) {
+    if (!self.warming and self.state != .created) {
         if (self.pool) |pool| pool.events.lifecycle(self, .destroy);
     }
     if (self.root_saved) {
@@ -466,6 +467,7 @@ fn releaseSlot(self: *Server) void {
         self.clearStage();
     }
     self.detached.clearMetadata();
+    self.warming = false;
     self.state = .empty;
 }
 
@@ -485,7 +487,7 @@ fn owns(self: *Server, path: []const u8) bool {
 // Engine v1.52 container routes accept one complete ID or name component.
 // Borrow the remaining path so lookup and dispatch use the same boundary.
 fn containerAction(self: *const Server, path: []const u8) ?[]const u8 {
-    if (self.state == .empty) return null;
+    if (self.warming or self.state == .empty) return null;
     const rest = std.mem.cutPrefix(u8, path, "/containers/") orelse return null;
     const key = std.mem.sliceTo(rest, '/');
     if (std.mem.eql(u8, key, &self.identity)) return rest[key.len..];
@@ -580,7 +582,7 @@ fn startupResources(self: *const Server, fd: i32) !void {
     var first = true;
     for (self.pool.?.all()) |slot| {
         const d = &slot.detached;
-        if (slot.state == .empty) continue;
+        if (slot.warming or slot.state == .empty) continue;
         const owner = d.identity.get() orelse continue;
         if (!first) try out.writeByte(',');
         first = false;
@@ -628,7 +630,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
     var containers: [compose.slots]compose.Container = undefined;
     var count: usize = 0;
     for (self.pool.?.all()) |slot| {
-        if (slot.state == .empty) continue;
+        if (slot.warming or slot.state == .empty) continue;
         const d = &slot.detached;
         containers[count] = .{
             .id = &slot.identity,
@@ -672,6 +674,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .stop_signals = true,
         .shared_project = if (self.project) |project| project.shared() else false,
         .named_networks = true,
+        .eager_images = self.guest_progress and self.prepared.overlay,
         .multi_bridge = true,
         .shared_network = if (self.pool.?.bridge.shared()) self.pool.?.bridge.name() else null,
         .extra_hosts = true,
@@ -693,6 +696,10 @@ fn handlePoolRequest(self: *Server, fd: i32, request: Request, path: []const u8,
         if (std.mem.eql(u8, request.path, compose.resources_query)) {
             try self.startupResources(fd);
         } else try self.snapshot(fd, request.path);
+        return true;
+    }
+    if (post and std.mem.eql(u8, request.path, compose.prepare_route)) {
+        try @import("engine/warm.zig").begin(self, fd, request);
         return true;
     }
     if (post and try @import("engine/prune.zig").handle(self, fd, request, path)) return true;
@@ -806,6 +813,7 @@ pub fn resumeCreate(self: *Server, request: Request) !void {
     const job = self.preparation.?;
     std.debug.assert(self.state == .empty);
     std.debug.assert(self.imageBase().matches(job.digest.?));
+    if (std.mem.eql(u8, request.path, compose.prepare_route)) return @import("engine/warm.zig").launch(self, job.fd, request.body);
     try self.handleSlot(job.fd, request, "/containers/create", true);
 }
 
@@ -1823,6 +1831,11 @@ fn endOutput(self: *Server) void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    if (self.warming and code != 0 and self.extraction.fd >= 0) {
+        respond(self.extraction.fd, "500 Internal Server Error", "{}") catch {};
+        close(self.extraction.fd);
+        self.extraction.fd = -1;
+    }
     self.extraction.finish();
     self.endOutput();
     self.detached.logs.finish();
@@ -1849,7 +1862,7 @@ pub fn markExited(self: *Server, code: u8) void {
     self.connected = false;
     const running = self.state == .running;
     self.state = .exited;
-    if (running) {
+    if (running and !self.warming) {
         if (self.pool) |pool| pool.events.lifecycle(self, .die);
     }
 }

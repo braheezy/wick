@@ -27,6 +27,9 @@ pub fn prefix(steps: []const @import("plan.zig").Step, engine: *Engine, width: u
         jobs[count] = .{ .image = step.request.?.image, .service = step.service };
         count += 1;
     }
+    if (count != 0) if (engine.eager) |eager| {
+        eager.reserve(@min(count, width));
+    };
     try run(engine, jobs[0..count], width, false);
     return count;
 }
@@ -34,7 +37,7 @@ pub fn prefix(steps: []const @import("plan.zig").Step, engine: *Engine, width: u
 pub fn run(engine: *Engine, jobs: []Job, width: usize, ignore_errors: bool) !void {
     if (jobs.len == 0) return;
     std.debug.assert(width > 0 and width <= wire.parallel_max);
-    var queue = Queue{ .jobs = jobs, .ignore_errors = ignore_errors };
+    var queue = Queue{ .eager = engine.eager, .jobs = jobs, .ignore_errors = ignore_errors };
     var threads: [wire.parallel_max - 1]std.Thread = undefined;
     var count: usize = 0;
     while (count + 1 < @min(width, jobs.len)) : (count += 1) {
@@ -51,6 +54,7 @@ pub fn run(engine: *Engine, jobs: []Job, width: usize, ignore_errors: bool) !voi
 }
 
 const Queue = struct {
+    eager: ?*@import("eager.zig") = null,
     jobs: []Job,
     ignore_errors: bool,
     next: std.atomic.Value(usize) = .init(0),
@@ -75,6 +79,9 @@ const Queue = struct {
                 continue;
             };
             task.done();
+            if (self.next.load(.monotonic) >= self.jobs.len) {
+                if (self.eager) |eager| eager.pulled(job.image, job.service orelse job.image);
+            }
         }
     }
 };

@@ -354,7 +354,7 @@ const Client = struct {
             const path = std.mem.sliceTo(req.path, '?');
             const prune = Prune.matches(req);
             const images = std.mem.startsWith(u8, path, "/images/");
-            if (host.transfer.pruning and (images or prune or std.mem.eql(u8, path, "/system/df") or
+            if (host.transfer.pruning and (images or prune or std.mem.eql(u8, path, @import("../compose/wire.zig").prepare_route) or std.mem.eql(u8, path, "/system/df") or
                 std.mem.eql(u8, path, "/info") or
                 std.mem.eql(u8, path, "/containers/create") or
                 std.mem.eql(u8, path, @import("../compose/wire.zig").route)))

@@ -14,6 +14,7 @@ const fmt = u.fmt;
 const eq = u.eq;
 const empty = V{ .object = .empty };
 const Solve = @This();
+eager: ?*@import("../compose/eager.zig") = null,
 a: A,
 worker: Worker,
 opts: Options,
@@ -59,7 +60,7 @@ pub fn run(a: A, config: Buildx, cmd: profiles.Command, argv: []const Str, input
     const builder = try worker.select(cmd, preferred, argv);
     if (!building) return;
     const engine = std.mem.cutPrefix(u8, config.host, "unix://") orelse return error.ExpectedWickSocket;
-    var s = Solve{ .a = a, .worker = worker, .opts = opts, .builder = builder, .engine = engine, .env = config.environ, .dir = config.directory };
+    var s = Solve{ .eager = config.eager, .a = a, .worker = worker, .opts = opts, .builder = builder, .engine = engine, .env = config.environ, .dir = config.directory };
     try s.execute(targets);
     if (opts.@"metadata-file") |path| {
         const result = if (cmd == .build) u.get(s.results, "build") orelse return error.MissingResult else s.results;
@@ -98,6 +99,7 @@ fn execute(s: *Solve, targets: V) !void {
             return err;
         };
         if (task) |t| t.done();
+        if (s.eager) |eager| eager.built(job.req.progress_name);
         try u.put(s.a, &s.results, name, data);
         if (layout) |path| try u.put(s.a, &s.layouts, name, .{ .string = path });
     }

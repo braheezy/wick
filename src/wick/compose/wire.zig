@@ -3,6 +3,7 @@
 const std = @import("std");
 const Str = []const u8;
 
+pub const prepare_route = "/wick/prepare";
 pub const route = "/wick/compose/v1";
 pub const parallel_max = 8;
 pub const parallel_default = 4;
@@ -206,6 +207,7 @@ pub const Snapshot = struct {
     stop_signals: bool = false,
     shared_project: bool = false,
     named_networks: bool = false,
+    eager_images: bool = false,
     multi_bridge: bool = false,
     shared_network: ?Str = null,
     extra_hosts: bool = false,

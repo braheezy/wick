@@ -841,6 +841,15 @@ fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const
     return ids;
 }
 
+fn prepareImage(io: Io, settings: *const launch.Settings, saved: ?*LaunchRecord, setup: ?i32) !void {
+    if (settings.layers > 32) return error.TooManyLayers;
+    if (!settings.prepare_only) return;
+    const base = settings.base orelse return error.InvalidBase;
+    if (!base.overlay or base.index >= base_count or base.manifest.len != 64 or base.diff_ids.len != settings.layers) return error.InvalidBase;
+    try ensureBase(io, base.index, settings.*, Meter.socket(saved, setup));
+    std.process.exit(0);
+}
+
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
@@ -862,7 +871,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         slot.membership = settings.membership;
         slot.vip_port = settings.vip_port;
     }
-    if (settings.layers > 32) return error.TooManyLayers;
+    try prepareImage(io, &settings, saved, setup);
     if (!nat) try privatePorts();
     const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup != null, saved != null);
     // Pin every source before entering the image. Keep descriptors owned

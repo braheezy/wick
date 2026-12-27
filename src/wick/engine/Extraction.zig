@@ -6,11 +6,15 @@ const Sequence = @import("../transport/extraction.zig");
 const Extraction = @This();
 fd: i32 = -1,
 pending: bool = false,
+wait_exit: bool = false,
 sequence: Sequence = .{},
 
 pub fn frame(self: *Extraction, data: []const u8) !void {
     if (!self.pending) return error.BadGuestFrame;
-    if (std.mem.eql(u8, data, "+")) return self.finish();
+    if (std.mem.eql(u8, data, "+")) {
+        if (!self.wait_exit) self.finish();
+        return;
+    }
     try self.sequence.accept(data);
     if (self.fd < 0) return;
     var bytes: [96]u8 = @splat(0);

@@ -1714,6 +1714,17 @@ limit concurrency to two or `--parallel -1` for the maximum of eight.
 With explicit services, pulls run sequentially, including dependencies.
 On pull failure Wick stops scheduling new pulls and waits for active requests
 before returning, unless `pull --ignore-pull-failures` was requested.
+During `up`, engines advertising `eager_images` can prepare verified image
+bases after a build or pull and while other services start or wait for health.
+The client uses spare parallel lanes and free slots, deduplicates references,
+and joins workers before exclusive mount reservations and rollback.
+`--parallel 1`, dry runs and older engines skip this optimization.
+The internal `POST /wick/prepare` accepts a local image reference only.
+A hidden slot pins the digest during extraction, using the same guest lock
+and completion marker as startup. It never runs an image command or mounts
+service volumes. The engine limits concurrent preparation by guest CPU count.
+Busy or failed attempts fall back to normal startup.
+
 Container changes wait for successful pulls. Independent create/start pairs
 also respect `--parallel` and the session slot count. Mounted containers
 reserve their resources one at a time, then start while later containers

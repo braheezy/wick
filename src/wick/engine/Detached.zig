@@ -303,7 +303,7 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');
     for (slots) |slot| {
-        if (slot.state == .empty) continue;
+        if (slot.warming or slot.state == .empty) continue;
         const d = &slot.detached;
         if (!query.includes(d.listState(slot), slot.state == .running)) continue;
         if (!query.extra.matches(slot)) continue;

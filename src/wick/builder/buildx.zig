@@ -8,6 +8,7 @@ const Buildx = @This();
 
 host: Str,
 environ: std.process.Environ,
+eager: ?*@import("../compose/eager.zig") = null,
 builder: ?Str = null,
 directory: ?Str = null,
 

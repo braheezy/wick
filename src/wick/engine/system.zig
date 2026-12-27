@@ -39,6 +39,7 @@ const Info = struct {
     ContainersPaused: usize = 0,
 
     fn record(self: *Info, slot: *const Server) void {
+        if (slot.warming) return;
         switch (slot.state) {
             .empty => return,
             .created, .exited => self.ContainersStopped += 1,
