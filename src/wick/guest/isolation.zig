@@ -73,17 +73,9 @@ const equal = bpf.JMP | bpf.JEQ;
 const bits = bpf.JMP | bpf.JSET;
 
 // Linux 6.12.121 net/ipv4/fib_frontend.c and include/uapi/linux/sockios.h.
-// NET_ADMIN may configure the private interface. Preserve the launcher's
-// reject routes by denying route netlink sockets and legacy route writes.
-// The remaining syscall checks reload nr after inspecting arguments.
+// The pinned stream kernel guards rtnetlink writes after no_new_privs.
+// Keep legacy route mutation ioctls blocked independently.
 const protect_routes = [_]Instruction{
-    .{ .code = equal, .k = @backingInt(Sys.socket), .jf = 5 },
-    .{ .code = load, .k = @offsetOf(seccomp.data, "arg0") },
-    .{ .code = equal, .k = linux.AF.NETLINK, .jf = 3 },
-    .{ .code = load, .k = @offsetOf(seccomp.data, "arg2") },
-    .{ .code = equal, .k = linux.NETLINK.ROUTE, .jf = 1 },
-    .{ .code = bpf.RET, .k = deny },
-    .{ .code = load, .k = @offsetOf(seccomp.data, "nr") },
     .{ .code = equal, .k = @backingInt(Sys.ioctl), .jf = 4 },
     .{ .code = load, .k = @offsetOf(seccomp.data, "arg1") },
     .{ .code = equal, .k = linux.SIOCADDRT, .jt = 1 },
@@ -145,9 +137,26 @@ const admin_filter = filter[0..4].* ++ protect_routes ++ filter[4..].*;
 const nice_filter = filter[0..4].* ++ self_nice ++ filter[4..].*;
 const both_filter = filter[0..4].* ++ protect_routes ++ self_nice ++ filter[4..].*;
 
+// Linux 6.12.121 security/commoncap.c cap_convert_nscap. Permit libcap
+// file operations only under the private image startup policy. All execs
+// retain no_new_privs and the kernel checks the caller's current caps.
+const file_caps = [_]Instruction{
+    .{ .code = equal, .k = @backingInt(Sys.setxattr), .jt = 1 },
+    .{ .code = equal, .k = @backingInt(Sys.fsetxattr), .jf = 1 },
+    .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
+};
+
+fn withFileCaps(comptime base: []const Instruction) []const Instruction {
+    return comptime &(base[0..4].* ++ file_caps ++ base[4..base.len].*);
+}
+
 fn programFor(mask: u32) []const Instruction {
     const admin = mask & (1 << linux.CAP.NET_ADMIN) != 0;
     const nice = mask & (1 << linux.CAP.SYS_NICE) != 0;
+    if (mask & (1 << linux.CAP.SETFCAP) != 0) {
+        if (admin) return if (nice) withFileCaps(&both_filter) else withFileCaps(&admin_filter);
+        return if (nice) withFileCaps(&nice_filter) else withFileCaps(&filter);
+    }
     if (admin) return if (nice) &both_filter else &admin_filter;
     return if (nice) &nice_filter else &filter;
 }
@@ -172,7 +181,7 @@ comptime {
 // setpriv needs SETPCAP for PR_CAPBSET_DROP. The kernel still enforces
 // the launcher-installed ceiling for inheritable and permitted sets.
 pub const init_caps: u32 = (1 << linux.CAP.CHOWN) | (1 << linux.CAP.DAC_OVERRIDE) |
-    (1 << linux.CAP.FOWNER) | (1 << linux.CAP.SETGID) | (1 << linux.CAP.SETUID) | (1 << linux.CAP.KILL) | (1 << linux.CAP.SETPCAP);
+    (1 << linux.CAP.FOWNER) | (1 << linux.CAP.SETGID) | (1 << linux.CAP.SETUID) | (1 << linux.CAP.KILL) | (1 << linux.CAP.SETPCAP) | (1 << linux.CAP.SETFCAP);
 
 pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bool, image_init: bool, requested: u32) !void {
     if (!exec_override and !image_init and ids.uid == 0) return error.RootIdentity;
@@ -222,6 +231,8 @@ pub fn restrict(ids: @import("../container/identity.zig").Ids, exec_override: bo
     if (linux.prctl(@backingInt(pr.SET_NO_NEW_PRIVS), 1, 0, 0, 0) != 0) {
         return error.NoNewPrivileges;
     }
+    if (mask & (1 << linux.CAP.NET_ADMIN) != 0)
+        try @import("../network/bridge.zig").requireRouteGuard();
     const code = programFor(mask);
     const program = Program{ .len = @intCast(code.len), .filter = code.ptr };
     if (linux.seccomp(seccomp.SET_MODE_FILTER, 0, &program) != 0) return error.Seccomp;
@@ -323,15 +334,19 @@ test "image init can drop capabilities without namespace privileges" {
     for ([_]Sys{ .setns, .unshare, .mount, .ptrace }) |call| {
         try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
     }
-    try t.expectEqual(0x1eb, init_caps);
+    try t.expectEqual(0x800001eb, init_caps);
+    for ([_]Sys{ .setxattr, .fsetxattr }) |call| {
+        try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
+        try t.expectEqual(seccomp.RET.ALLOW, try evaluateArgs(programFor(init_caps), arch, @intCast(@backingInt(call)), @splat(0)));
+    }
 }
 
 test "capability filters preserve routes, shared clock and self-only nice" {
     const t = std.testing;
-    const code = programFor(@import("../container/capabilities.zig").supported);
+    const code = programFor(init_caps | @import("../container/capabilities.zig").supported);
     for ([_]Sys{ .adjtimex, .clock_adjtime, .clock_settime, .settimeofday, .sched_setscheduler }) |call|
         try t.expectEqual(deny, try evaluateArgs(code, arch, @intCast(@backingInt(call)), @splat(0)));
-    try t.expectEqual(deny, try evaluateArgs(code, arch, @backingInt(Sys.socket), .{ linux.AF.NETLINK, 0, linux.NETLINK.ROUTE }));
+    try t.expectEqual(seccomp.RET.ALLOW, try evaluateArgs(code, arch, @backingInt(Sys.socket), .{ linux.AF.NETLINK, 0, linux.NETLINK.ROUTE }));
     try t.expectEqual(seccomp.RET.ALLOW, try evaluateArgs(code, arch, @backingInt(Sys.socket), .{ linux.AF.INET, 0, 0 }));
     for ([_]u32{ linux.SIOCADDRT, linux.SIOCDELRT }) |op| try t.expectEqual(deny, try evaluateArgs(code, arch, @backingInt(Sys.ioctl), .{ 0, op, 0 }));
     try t.expectEqual(seccomp.RET.ALLOW, try evaluateArgs(code, arch, @backingInt(Sys.setpriority), @splat(0)));

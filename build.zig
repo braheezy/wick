@@ -1044,7 +1044,7 @@ fn addKernelTarget(b: *std.Build, driver: *std.Build.Step.Compile, context: ?[]c
                 @embedFile("guest/kernel/builder.config"));
         } else if (kind == .stream and std.mem.eql(u8, file, "wisp.config")) {
             _ = inputs.add(file, @embedFile("guest/kernel/wisp.config") ++
-                "\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n");
+                "\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\nCONFIG_EXT4_FS_SECURITY=y\n");
         } else _ = inputs.addCopyFile(b.path(b.pathJoin(&.{ "guest/kernel", file })), file);
     }
     const compile = b.addRunArtifact(driver);
@@ -1052,7 +1052,8 @@ fn addKernelTarget(b: *std.Build, driver: *std.Build.Step.Compile, context: ?[]c
     compile.addDirectoryArg(inputs.getDirectory());
     const output = compile.addOutputDirectoryArg("kernel");
     compile.addArg(switch (kind) {
-        .stock, .stream, .builder => "",
+        .stock, .builder => "",
+        .stream => "stream-runtime",
         .ctime => "cache-test",
         .generation => "generation-test",
         .pipeline => "pipeline-test",

@@ -203,7 +203,25 @@ pub fn defaultRoute(router: [4]u8, source: [4]u8) !void {
     try submit(std.mem.asBytes(&req));
 }
 
+// The stream kernel denies every non-GET rtnetlink message from tasks
+// with no_new_privs before dispatch. This incomplete RTM_NEWROUTE has
+// only a family byte, no rtmsg and no create flag. It cannot add a route.
+// Require the guard's EACCES before allowing NET_ADMIN workloads to run.
+pub fn requireRouteGuard() !void {
+    const probe = extern struct {
+        header: abi.struct_nlmsghdr = .{ .nlmsg_len = 17, .nlmsg_type = abi.RTM_NEWROUTE, .nlmsg_flags = linux.NLM_F_REQUEST | linux.NLM_F_ACK, .nlmsg_seq = 1 },
+        family: u8 = linux.AF.INET,
+        padding: [3]u8 = @splat(0),
+    }{};
+    if (try exchange(std.mem.asBytes(&probe)) != -@as(i32, @backingInt(linux.E.ACCES)))
+        return error.MissingRouteGuard;
+}
+
 fn submit(bytes: []const u8) !void {
+    if (try exchange(bytes) != 0) return error.LinkRejected;
+}
+
+fn exchange(bytes: []const u8) !i32 {
     const raw = linux.socket(linux.AF.NETLINK, linux.SOCK.RAW | linux.SOCK.CLOEXEC, linux.NETLINK.ROUTE);
     if (raw > std.math.maxInt(i32)) return error.Netlink;
     const fd: i32 = @intCast(raw);
@@ -216,6 +234,6 @@ fn submit(bytes: []const u8) !void {
     var ack: [256]u8 = undefined;
     const size = linux.recvfrom(fd, &ack, ack.len, linux.MSG.DONTWAIT, null, null);
     if (size < 20 or size > ack.len or std.mem.readInt(u16, ack[4..6], .little) != abi.NLMSG_ERROR or
-        std.mem.readInt(u32, ack[8..12], .little) != 1 or std.mem.readInt(i32, ack[16..20], .little) != 0)
-        return error.LinkRejected;
+        std.mem.readInt(u32, ack[8..12], .little) != 1) return error.LinkRejected;
+    return std.mem.readInt(i32, ack[16..20], .little);
 }

@@ -10,7 +10,14 @@ invoke Docker to build a kernel.
 
 For [Wick streaming and PTYs](DETACHED.md#streaming-and-terminals),
 `zig build kernel-stream` uses the same locked inputs with `CONFIG_UIO=y`
-and `CONFIG_UIO_PDRV_GENIRQ=y`. It verifies [both hashes](../guest/kernel/stream.sha256)
+plus `CONFIG_UIO_PDRV_GENIRQ=y` and `CONFIG_EXT4_FS_SECURITY=y`. The
+last option lets ext4 store file capabilities copied up through OverlayFS.
+The `stream-runtime` target also checks the input and output hashes of
+Linux 6.12.121 `net/core/rtnetlink.c` around an edit to `rtnetlink_rcv_msg`.
+It returns EACCES for non-GET requests from tasks with no_new_privs,
+which includes every container workload. The launcher retains its ability
+to configure bridges before setting that flag. The guest probes this
+guard before permitting NET_ADMIN. Zig verifies [both hashes](../guest/kernel/stream.sha256)
 before installing `zig-out/kernel-stream/{Image,config}`. The stock kernel
 and its lock remain unchanged.
 

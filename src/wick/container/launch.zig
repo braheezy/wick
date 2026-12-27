@@ -134,7 +134,7 @@ pub const Overrides = struct {
 fn imageInit(override: Overrides, user: Str, entry: []const Str, mounts: []const @import("mount.zig").Named) bool {
     if (!override.allow_image_init or override.shared_pid or user.len != 0) return false;
     if (override.entrypoint != null or entry.len == 0) return false;
-    for (mounts) |mount| if (mount.source != .volume) return false;
+    for (mounts) |mount| if (!mount.source.privateStorage()) return false;
     return true;
 }
 
@@ -384,7 +384,7 @@ test "WICKIMG2 length is little endian above four GiB" {
     try t.expectEqual(8 << 30, Budget.disk(8).layer);
 }
 
-test "image startup credentials stay private to entrypoints with volume-only storage" {
+test "image startup credentials stay private to entrypoints with guest-local storage" {
     const t = std.testing;
     var opts = Overrides{ .cmd = &.{}, .allow_image_init = true };
     const entry = &[_]Str{"entrypoint"};
@@ -392,9 +392,16 @@ test "image startup credentials stay private to entrypoints with volume-only sto
     try t.expect(imageInit(opts, "", entry, &.{mount}));
     try t.expect(!imageInit(opts, "1234", entry, &.{mount}));
     try t.expect(!imageInit(opts, "", &.{}, &.{}));
+    for ([_]@import("mount.zig").Source{ .local, .local_create }) |source| {
+        mount.source = source;
+        try t.expect(imageInit(opts, "", entry, &.{mount}));
+    }
     for ([_]@import("mount.zig").Source{ .guest, .live, .replica, .disk, .writeback }) |source| {
         mount.source = source;
         try t.expect(!imageInit(opts, "", entry, &.{mount}));
+        var local = mount;
+        local.source = .local;
+        try t.expect(!imageInit(opts, "", entry, &.{ local, mount }));
     }
     opts.shared_pid = true;
     try t.expect(!imageInit(opts, "", entry, &.{}));

@@ -840,7 +840,7 @@ fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const
     if (settings.image_init) {
         if (saved == null or saved.?.sharesPid() or settings.user.len != 0 or saved.?.secrets.len != 0)
             return error.RootIdentity;
-        for (settings.mounts) |mount| if (mount.source != .volume) return error.RootIdentity;
+        for (settings.mounts) |mount| if (!mount.source.privateStorage()) return error.RootIdentity;
     }
     const ids = if (saved) |slot| blk: {
         if (slot.root_fd >= 0) return slot.ids;

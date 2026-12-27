@@ -626,10 +626,14 @@ drops supplementary groups, switches to the
 the syscall filter. The default capability sets are empty.
 
 A managed image entrypoint with no configured user can start as UID 0 in
-a private PID namespace with only named volumes or no mounts. This requires
+a private PID namespace when every mount is a named or anonymous volume
+or VM-local bind. An empty mount list also qualifies. This requires
 the original entrypoint, no runtime secrets and no explicit capability drop.
 Without explicit additions the bounding, permitted and effective sets are limited to CHOWN, DAC_OVERRIDE,
-FOWNER, KILL, SETGID, SETUID and SETPCAP. These allow initializing private
+FOWNER, KILL, SETGID, SETUID, SETPCAP and SETFCAP. The startup filter
+allows setxattr and fsetxattr so libcap can write file capabilities on
+guest storage. Linux still enforces no_new_privs on exec. Host shares and
+monitor mounts exclude the entire startup grant. These rights allow initializing private
 files, supervising children, switching accounts and reducing the bounding
 set with tools such as setpriv. SETPCAP also permits changing securebits
 and adding bounded capabilities to the inheritable set. The entrypoint can stay root
@@ -648,9 +652,10 @@ sets. This applies to a configured non-root image user as well. Default
 exec inherits the service policy. Explicit exec user overrides get no grants.
 
 The existing seccomp policy still applies. NET_ADMIN allows private
-interface operations but denies NETLINK_ROUTE sockets and legacy route
-writes to protect the bridge isolation rules. This also prevents reading
-routes via netlink. SYS_NICE enables setpriority for the caller only.
+interface operations and NETLINK_ROUTE queries. The stream kernel rejects
+non-GET rtnetlink requests from tasks with no_new_privs. Wick checks the
+guard before launching processes with NET_ADMIN and blocks legacy route
+write ioctls with seccomp. SYS_NICE enables setpriority for the caller only.
 SYS_TIME is visible in the capability sets but cannot change the shared
 VM wall clock. Linux time namespaces do not isolate CLOCK_REALTIME.
 Clock adjustment, time setting and real-time scheduling calls stay blocked.

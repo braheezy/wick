@@ -215,6 +215,9 @@ pub const Source = enum {
     pub fn localBind(self: Source) bool {
         return self == .local or self == .local_create;
     }
+    pub fn privateStorage(self: Source) bool {
+        return self == .volume or self.localBind();
+    }
     pub fn projectBind(self: Source) bool {
         return self != .volume and self != .guest and !self.localBind();
     }

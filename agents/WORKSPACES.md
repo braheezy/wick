@@ -476,17 +476,17 @@ separately before changing the default.
 ## Workspace transport
 
 Use the stage and 768 MiB ext4 seed from [the disk probes](#run-the-disk-probes).
-The benchmark uses the pinned Linux 6.12.121 build with two extra options.
+The benchmark uses the pinned Linux 6.12.121 build with three extra options.
 Run with an ARM64 BuildKit builder. The normal kernel stays unchanged.
 
 ```sh
 mkdir "$work/input"
 cp guest/kernel/Dockerfile guest/kernel/packages.sha256 guest/kernel/wisp.config "$work/input/"
-printf '\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\n' >>"$work/input/wisp.config"
-docker buildx build --platform linux/arm64 --output "type=local,dest=$work/uio" "$work/input"
+printf '\nCONFIG_UIO=y\nCONFIG_UIO_PDRV_GENIRQ=y\nCONFIG_EXT4_FS_SECURITY=y\n' >>"$work/input/wisp.config"
+docker buildx build --target stream-runtime --platform linux/arm64 --output "type=local,dest=$work/uio" "$work/input"
 (cd "$work/uio" && shasum -a 256 -c <<'SUMS'
-a4d15915e09cfd977f45958e5a8887099b92f4f43f65fb146a02aa118da037e2  Image
-a738c02997b324b260cdf1534f70695737325697c4a63b5457425cc1ea2185a3  config
+e24875561e8e24bef79c9238531d771783c46b7f77ccaf7df3084ec3068eec73  Image
+be0fff5390feea62f443d8987f64efa74febe94533709519518be5eb58fbaece  config
 SUMS
 )
 for mode in --workspace-transport --workspace-transport-large; do
