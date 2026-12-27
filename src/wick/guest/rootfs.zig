@@ -873,6 +873,10 @@ fn validateHost(nat: bool, saved: ?*LaunchRecord, settings: launch.Settings) !vo
     }
 }
 
+fn socketRequest(entry: @import("../container/mount.zig").Named) [1]u8 {
+    return .{if (entry.control()) 'D' else '?'};
+}
+
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
     var magic: [launch.magic.len]u8 = undefined;
@@ -908,7 +912,8 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         if (entry.source != .guest or !entry.file) continue;
         const fd = setup orelse return error.MonitorNeedsPool;
         var reply: [1]u8 = undefined;
-        if (linux.sendto(fd, "?", 1, linux.MSG.NOSIGNAL, null, 0) != 1 or
+        const request = socketRequest(entry);
+        if (linux.sendto(fd, &request, 1, linux.MSG.NOSIGNAL, null, 0) != 1 or
             linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.MonitorSetup;
     }
     try mount_trees.prepareAll(io, settings.mounts, slot_index);

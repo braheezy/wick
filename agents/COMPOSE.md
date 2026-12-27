@@ -243,7 +243,8 @@ offline probes against Docker Compose 5.8.1 and Wick cover these gaps.
 | `pid` | Private by default. [Service PID sharing](#service-pid-sharing) runs in a pool. [Guest-wide access](#guest-host-pid-namespace) requires a pool grant. |
 | Service `restart` | [Automatic restart policies](#restart-policies) apply within the current VM session. |
 | `networks.default.name`, `extra_hosts` | [One shared bridge and guest hosts files](#named-default-networks-and-extra-hosts). Mac loopback stays private. |
-| `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Opt in per pool with `monitor=PROJECT`. Fixed read-only binds expose [guest monitoring views](MONITORING.md) and a scoped socket. Process visibility follows the service PID namespace. |
+| Writable `/var/run/docker.sock:/var/run/docker.sock` | Grants access to the managed engine across projects. Can coexist with data volumes and ordinary binds. See [socket access](MONITORING.md#engine-control). |
+| Read-only `/proc`, `/sys`, `/var/run/docker.sock` as bind sources | Opt in per pool with `monitor=PROJECT`. Fixed read-only binds expose [guest monitoring views](MONITORING.md) and a scoped socket. Process visibility follows the service PID namespace. |
 | Guest identity and process visibility | [Guest process policy](DETACHED.md#image-process-policy) supports [non-root service users](#service-users), private PID namespaces and a restricted proc mount. |
 
 The [application profile test](../src/wick/compose/stack.py) runs as part of

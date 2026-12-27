@@ -235,7 +235,10 @@ fn mountsPlan(ctx: *Create) !void {
     var observer = false;
     var secret_conflict: ?[]const u8 = null;
     for (selected.slice()) |v| {
-        if (v.source == .guest) {
+        if (v.control()) {
+            if (self.pool == null or !self.primary().streams) return error.DockerControlSocketUnavailable;
+            ctx.detached.control_socket = true;
+        } else if (v.source == .guest) {
             if (!monitored) return error.MonitorUnavailable;
             if (v.file) observer = true;
         }

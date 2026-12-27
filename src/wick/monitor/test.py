@@ -53,7 +53,7 @@ def exercise(root, host, wick, vm_pid):
     try:
         compose("-p", "unrelated", "up", "-d")
     except RuntimeError as exc:
-        assert "MonitorUnavailable" in str(exc), exc
+        assert "no read-only monitoring grant" in str(exc), exc
     else:
         raise AssertionError("unrelated project accepted")
     bad = dict(observer, volumes=["/proc:/host/proc"])
@@ -61,7 +61,7 @@ def exercise(root, host, wick, vm_pid):
     try:
         compose("up", "-d")
     except RuntimeError as exc:
-        assert "ReadOnlyMonitor" in str(exc), exc
+        assert "requires read-only guest monitoring mounts" in str(exc), exc
     else:
         raise AssertionError("writable procfs accepted")
     assert "trial-api" not in compose("ps")

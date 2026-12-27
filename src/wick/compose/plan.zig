@@ -865,6 +865,13 @@ fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?publish.Ports
     return .{ .bindings = bindings };
 }
 
+fn observerMount(kind: mounts.Guest, ro: bool, in: Input) !bool {
+    if (kind == .socket and !ro) return false;
+    const project = in.snapshot.monitor orelse return error.MonitorUnavailable;
+    if (!eq(u8, project, in.project.get("name").?.string)) return error.MonitorUnavailable;
+    return true;
+}
+
 fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
     const values = in.service.get("volumes") orelse return &.{};
     const items = values.array.items;
@@ -882,8 +889,7 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
         const bind = eq(u8, m.get("type").?.string, "bind");
         const guest = if (bind) mounts.Guest.parse(source) else null;
         if (guest) |kind| {
-            guest_count += 1;
-            if (!eq(u8, in.snapshot.monitor orelse return error.MonitorUnavailable, in.project.get("name").?.string)) return error.MonitorUnavailable;
+            if (try observerMount(kind, ro, in)) guest_count += 1;
             try kind.check(m.get("target").?.string, ro);
         } else if (bind) {
             const path = in.snapshot.export_path orelse return error.NoExport;
@@ -1071,6 +1077,8 @@ test "reject invalid capabilities and untrusted IDs before any mutations" {
         .{ "scale: 2, volumes: ['/safe:/data:ro']", error.ProjectInUse },
         .{ "volumes: ['/safe:/data']", error.ReadOnlyProject },
         .{ "volumes: ['/other:/data:ro']", error.NoExport },
+        .{ "volumes: ['/var/run/docker.sock:/wrong']", error.InvalidVolumeTarget },
+        .{ "volumes: ['/var/run/docker.sock:/var/run/docker.sock:ro']", error.MonitorUnavailable },
         .{ "volumes: ['/safe:/../data:ro']", error.InvalidVolumeTarget },
     };
     for (cases) |case| {

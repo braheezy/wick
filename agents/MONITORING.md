@@ -1,4 +1,6 @@
-# Project monitoring
+# Project monitoring and engine control
+
+## Read-only monitoring
 
 Wick's guest supervisor owns the monitoring socket. To grant monitoring
 to one trusted Compose project, put `monitor=trial` immediately before
@@ -71,3 +73,26 @@ returning zero samples gets up to five retries.
 uses broader namespace visibility. Stock image startup, continuous
 event discovery, host processes, I/O, OOM events and telemetry remain
 unverified. Unsupported counters may appear as zero.
+
+## Engine control
+
+A writable Docker socket bind explicitly grants the service access to the
+same engine API as a Mac client, including mutations across projects.
+Treat all processes in that service as engine administrators. No monitor
+grant is required. The special mount keeps the image initialization
+capability grant disabled. Mixing it with observer mounts is rejected.
+
+The guest supervisor creates a private Unix listener per granted slot
+and pins it through the socket bind. Wick PIPE D carries a channel byte,
+one of O (open), W (write), R (read), H (half-close), X (close), and up to
+16 KiB of write data. The host checks the running slot and mount grant on
+each frame and connects only to the primary engine socket. A b reply
+returns a count, zero for EOF, or a dash to retry. Only reads return data.
+There are 16 listeners and 16 concurrent clients per guest. Each client
+buffers at most 16 KiB per direction. Retirement drops the listener and
+clients, and host exit or restart clears the matching descriptors.
+
+Run `python3 src/wick/harness/control_socket_test.py /path/to/wick` with
+a managed runtime. It uses a temporary VM, local Portainer account and
+loopback-only UI. It checks authenticated discovery, cross-project
+control and socket remount after a restart.

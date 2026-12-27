@@ -289,7 +289,9 @@ fn takeJoin(self: *Session, i: usize, peer: @import("Detached.zig").PidPeer) !?[
 
 fn exchangePage(self: *Session, server: *Server, slot: u16) !usize {
     const kind = self.transfer.frame.kind;
-    const result = if (kind == 'C' or kind == 'T') blk: {
+    const result = if (kind == 'D')
+        try server.control_proxy.exchange(server, &self.transfer)
+    else if (kind == 'C' or kind == 'T') blk: {
         const store = &self.server.volume_store;
         if (store.op != .archive or store.slot_index != slot or !self.volume_pending) return error.BadCopyFrame;
         break :blk try store.copy.exchange(&self.transfer);

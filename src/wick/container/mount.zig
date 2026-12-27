@@ -196,7 +196,7 @@ pub const Guest = enum {
         return null;
     }
     pub fn check(self: Guest, target: []const u8, ro: bool) !void {
-        if (!ro) return error.ReadOnlyMonitor;
+        if (!ro and self != .socket) return error.ReadOnlyMonitor;
         const dest = if (self == .socket) target else std.mem.cutPrefix(u8, target, "/host") orelse return error.InvalidVolumeTarget;
         if (!std.mem.eql(u8, dest, self.path())) return error.InvalidVolumeTarget;
     }
@@ -243,6 +243,14 @@ pub const Named = struct {
     source: Source = .volume,
     relative: []const u8 = "",
     file: bool = false,
+
+    pub fn control(self: Named) bool {
+        return self.source == .guest and self.file and !self.read_only;
+    }
+
+    fn observer(self: Named) bool {
+        return self.source == .guest and !self.control();
+    }
 
     pub fn validate(self: Named) !void {
         if (self.source == .guest) {
@@ -370,7 +378,7 @@ pub const List = struct {
         try entry.validate();
         var at = self.len;
         for (self.slice(), 0..) |other, i| {
-            if ((other.source == .guest) != (entry.source == .guest)) return error.ConflictingMounts;
+            if (other.observer() != entry.observer()) return error.ConflictingMounts;
             if (std.mem.eql(u8, other.target, entry.target)) return error.ConflictingMounts;
             if (other.target.len > entry.target.len) at = @min(at, i);
         }
@@ -635,6 +643,17 @@ test "bind descendants require a complete prefix and normal relative components"
     for ([_][]const u8{ "/work2/x", "/work/", "/work/.", "/work/../etc", "/work/a//b", "/work/a/..", "/work/\x00" }) |bad| {
         try t.expectError(error.NoExport, relativeSource("/work", bad));
     }
+}
+
+test "explicit control socket mixes with volumes but never observer mounts" {
+    const t = std.testing;
+    var host = HostConfig{ .NetworkMode = "none", .Binds = &.{ "/var/run/docker.sock:/var/run/docker.sock", "data:/data" } };
+    const list = try imageMounts(host, null, true);
+    try t.expectEqual(2, list.len);
+    try t.expect(list.slice()[1].control());
+    try t.expectEqual(InitStorage.denied, initStorage(list.slice()));
+    host.Binds = &.{ "/var/run/docker.sock:/var/run/docker.sock", "/proc:/host/proc:ro" };
+    try t.expectError(error.ConflictingMounts, imageMounts(host, null, true));
 }
 
 test "monitor binds require fixed read-only views and no project export" {

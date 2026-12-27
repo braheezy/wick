@@ -79,7 +79,7 @@ pub const Trees = struct {
         std.debug.assert(self.count == 0);
         for (entries) |entry| try self.list.insert(entry);
         for (self.list.slice()) |entry| {
-            const fd = if (entry.source == .guest) try guestTree(mounts.Guest.parse(entry.name).?, slot) else try prepare(io, entry);
+            const fd = if (entry.source == .guest) try guestTree(entry, slot) else try prepare(io, entry);
             self.fds[self.count] = fd;
             self.count += 1;
             if (entry.source.localBind()) {
@@ -194,9 +194,10 @@ pub fn prepare(io: Io, volume: mounts.Named) !i32 {
 // Linux v6.12.121 fs/namespace.c open_tree(OPEN_TREE_CLONE).
 // The launcher owns a private mount namespace. Pin a single filesystem
 // before chroot, without recursively importing any guest submounts.
-fn guestTree(kind: mounts.Guest, slot: u16) !i32 {
+fn guestTree(entry: mounts.Named, slot: u16) !i32 {
+    const kind = mounts.Guest.parse(entry.name).?;
     const source_path: [*:0]const u8 = switch (kind) {
-        .socket => @import("../monitor/observer.zig").path,
+        .socket => if (entry.control()) @import("../guest/Control.zig").paths[slot].ptr else @import("../monitor/observer.zig").path,
         .cgroup => @import("../guest/cgroup.zig").groups[slot].ptr,
         .proc, .sys => "/mnt",
     };

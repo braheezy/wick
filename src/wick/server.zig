@@ -27,6 +27,7 @@ const Detached = @import("engine/Detached.zig");
 pub const Fixture = enum { silent, pause_out, pause_err, delayed, inspect, build, edits, relay };
 
 listener: i32,
+control_proxy: @import("engine/ControlProxy.zig") = .{},
 writeback: ?*Writeback = null,
 pool: ?*Pool = null,
 streams: bool = false,
@@ -169,6 +170,7 @@ pub fn imageBase(self: *Server) *@import("images/image.zig").Prepared {
 }
 
 pub fn deinit(self: *Server) void {
+    self.control_proxy.clear();
     self.catalog.clear();
     self.registry.deinit();
     self.execution.finish(self, 125);
@@ -1841,6 +1843,7 @@ fn policyChange(self: *Server, data: []const u8) !void {
     try self.detached.policyFrame(self, data);
     self.extraction.finish();
     if (self.detached.restarting) {
+        self.control_proxy.clear();
         if (self.detached.host_network) try self.listeners(".");
         // Compose 5.8.1 follows ContainerLogs from the next
         // start event. End the previous process's subscription
@@ -1867,6 +1870,7 @@ fn endOutput(self: *Server) void {
 }
 
 pub fn markExited(self: *Server, code: u8) void {
+    self.control_proxy.clear();
     if (self.warming and code != 0 and self.extraction.fd >= 0) {
         respond(self.extraction.fd, "500 Internal Server Error", "{}") catch {};
         close(self.extraction.fd);

@@ -129,8 +129,9 @@ const Live = struct {
             try live.service.send(try std.fmt.bufPrint(&frame, "1 g {c} {s}\n", .{ live.service.id, message[1..25] }));
             return;
         }
-        if (count == 1 and message[0] == '?') {
-            pool.monitor.open() catch {
+        if (count == 1 and (message[0] == '?' or message[0] == 'D')) {
+            const opened = if (message[0] == '?') pool.monitor.open() else pool.control.open(live.service.slot_index);
+            opened catch {
                 _ = linux.sendto(live.ready, "-", 1, linux.MSG.NOSIGNAL, null, 0);
                 return;
             };
@@ -897,6 +898,7 @@ const Pool = struct {
     stopped: []?Stopped,
     host_pid: bool,
     monitor: Observer = .{},
+    control: @import("Control.zig") = .{},
     volumes: bool,
     network: bool,
     mutation: [32]u8 = undefined,
@@ -996,6 +998,7 @@ const Pool = struct {
     }
 
     fn retireBackend(self: *Pool, index: usize) void {
+        self.control.retire(index);
         const relay = self.relay orelse return;
         relay.remove(index);
         if (relay.count == 0) {
@@ -1260,14 +1263,14 @@ const Pool = struct {
         const width = @typeInfo(@FieldType(Live, "polls")).array.len;
         // poll counts disabled entries against RLIMIT_NOFILE. Pack only
         // active descriptors and scatter back before accepting new starts.
-        var storage: [5 + width * limits.max + Balancer.descriptors]linux.pollfd = undefined;
+        var storage: [5 + width * limits.max + Balancer.descriptors + @import("Control.zig").limit]linux.pollfd = undefined;
         var sources: [width * limits.max]*linux.pollfd = undefined;
         for (storage[0..3], [_]i32{ self.fd, self.bridge.fd, self.epoll }) |*item, fd| {
             item.* = .{ .fd = fd, .events = linux.POLL.IN, .revents = 0 };
         }
         var used: usize = 3;
         self.received_work = false;
-        var delay = try self.listenerDelay();
+        var delay = Channel.minimum(try self.listenerDelay(), try self.control.step(self, now()));
         if (self.received_work) return false;
         const batch = self.active;
         var prepare = batch.iterator(.{});
@@ -1307,6 +1310,7 @@ const Pool = struct {
         const dns_index = used;
         storage[used] = forward.prepare(&delay);
         used += 1;
+        used += self.control.watch(storage[used..]);
         const flow_start = used;
         if (self.relay) |relay| used += relay.prepare(storage[used..], now(), &delay);
         const polls = storage[0..used];
