@@ -200,6 +200,7 @@ pub const Task = struct {
             if (e.probe) |sample| {
                 std.log.err("{s}[{d}] not ready - {f}", .{ e.name, e.replica, sample });
             } else std.log.err("{s}[{d}] not ready", .{ e.name, e.replica });
+            if (e.retained) std.debug.print("See wick compose logs {s}\n", .{e.name});
         }
         emit(e);
     }

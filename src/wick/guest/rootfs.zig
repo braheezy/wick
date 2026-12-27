@@ -820,6 +820,10 @@ fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !vo
     try @import("../network/network.zig").outbound(settings.service_name.len == 0, settings.membership, settings.egress);
 }
 
+fn volumeInitUid(settings: *const launch.Settings, uid: u32) ?u32 {
+    return if (settings.image_init or settings.user.len != 0) uid else null;
+}
+
 fn prepareIdentity(io: Io, root: Io.Dir, saved: ?*LaunchRecord, settings: *const launch.Settings) !identity.Ids {
     if (settings.image_init) {
         if (saved == null or saved.?.sharesPid() or settings.user.len != 0 or saved.?.secrets.len != 0)
@@ -918,7 +922,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         }
         const dir = try walkParent(io, root, target, !nested);
         defer dir.close(io);
-        try volumes.attach(io, mount_trees.fds[i], dir, volume, !nested, settings.image_init);
+        try volumes.attach(io, mount_trees.fds[i], dir, volume, !nested, volumeInitUid(&settings, ids.uid));
     }
     mount_trees.close();
     if (settings.private_tmp) {

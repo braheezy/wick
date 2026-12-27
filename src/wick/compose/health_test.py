@@ -67,10 +67,11 @@ def exercise(args, directory):
         assert state(project + "-app-1")["Running"]
         call("docker", "exec", db, "rm", "/tmp/ready")
         assert wait("unhealthy") >= 2
-        assert "DependencyNotHealthy" in call(*compose, "up", "-d", fail=True)
+        failure = call(*compose, "up", "-d", fail=True)
+        assert "dependency not healthy" in failure, failure
         retained = subprocess.run([*compose, "up", "--wait", "--progress=json", "db"],
                                   env=env, capture_output=True, text=True, timeout=30)
-        assert retained.returncode and "DependencyNotHealthy" in retained.stderr, retained
+        assert retained.returncode and "dependency not healthy" in retained.stderr, retained
         ready = [json.loads(line) for line in retained.stdout.splitlines()]
         failed, = [r for r in ready if r["action"] == "ready" and r["phase"] == "failed"]
         assert failed["retained"] and failed["probe"]["exit_code"] == 1, failed
@@ -96,7 +97,7 @@ def exercise(args, directory):
                             .replace("start_period: 2s", "start_period: 0s"))
             result = subprocess.run([*compose, "up", "-d", "-t", "0", "--progress=json"],
                                     env=env, capture_output=True, text=True, timeout=30)
-            assert result.returncode and "DependencyNotHealthy" in result.stderr, result
+            assert result.returncode and "dependency not healthy" in result.stderr, result
             assert "private-probe-output" not in result.stdout + result.stderr
             rows = [json.loads(line) for line in result.stdout.splitlines()]
             checks = [r for r in rows if r["action"] == "healthy" and r.get("probe")]
@@ -107,7 +108,18 @@ def exercise(args, directory):
                 assert sample["retries"] == 2 and sample["failures"] == 2
                 assert checks[0]["phase"] == "progress" and checks[0]["probe"]["failures"] == 1
             assert any(r["phase"] == "failed" and r["dependency"] == "db" for r in rows)
+            assert checks[-1]["retained"]
             assert len(call(*compose, "ps").splitlines()) == 1
+            assert state()["Status"] == "exited"
+            call(*compose, "down", "-t", "0")
+        file.write_text(definition.replace("sleep 0.5; touch /tmp/ready; exec sleep 300",
+                                           "echo startup-failed; exit 17")
+                        .replace("    healthcheck:", "    restart: always\n    healthcheck:")
+                        .replace("interval: 100ms", "interval: 10s"))
+        error = call(*compose, "up", "-d", "--progress=plain", fail=True)
+        assert "last exit 17" in error and "wick compose logs db" in error, error
+        assert state()["Status"] == "exited"
+        assert "startup-failed" in call(*compose, "logs", "db")
     finally:
         if events.poll() is None:
             events.terminate()

@@ -160,7 +160,7 @@ fn metadata(fd: i32) !linux.Statx {
 
 // Apply image directory metadata before publishing a fresh named volume.
 // Never walk into a populated tree or modify host paths or a read-only grant.
-fn initializeDirectory(io: Io, fd: i32, dest: Io.Dir) !void {
+fn initializeDirectory(io: Io, fd: i32, dest: Io.Dir, uid: u32) !void {
     const tree = Io.Dir{ .handle = fd };
     const dir = try tree.openDir(io, ".", .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
@@ -169,11 +169,14 @@ fn initializeDirectory(io: Io, fd: i32, dest: Io.Dir) !void {
     var iter = dir.iterate();
     if (try iter.next(io) != null) return;
     const image = try metadata(dest.handle);
+    // Explicit service accounts may inherit directories the image assigned
+    // to them. Keep the existing fallback for unrelated or missing paths.
+    if (uid != 0 and uid != image.uid) return;
     if (linux.fchown(dir.handle, image.uid, image.gid) != 0) return error.VolumeOwner;
     if (linux.fchmod(dir.handle, image.mode & 0o1777) != 0) return error.VolumeMode;
 }
 
-pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named, create: bool, image_init: bool) !void {
+pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named, create: bool, init_uid: ?u32) !void {
     const leaf = std.fs.path.basename(volume.target);
     if (volume.file) {
         const dest = parent.openFile(io, leaf, .{ .follow_symlinks = false }) catch |err| blk: {
@@ -192,8 +195,8 @@ pub fn attach(io: Io, fd: i32, parent: Io.Dir, volume: mounts.Named, create: boo
     if (!volume.no_copy) {
         var iter = dest.iterate();
         if (try iter.next(io) != null) return error.CopyUpUnsupported;
-        if (image_init and create and volume.source == .volume and !volume.read_only)
-            try initializeDirectory(io, fd, dest);
+        if (init_uid != null and create and volume.source == .volume and !volume.read_only)
+            try initializeDirectory(io, fd, dest, init_uid.?);
     }
     try move(fd, dest.handle);
 }

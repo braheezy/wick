@@ -174,6 +174,7 @@ const Entry = struct {
     grace_s: u8,
     origin: enum { kept, resumed, created } = .created,
     completed: bool = false,
+    preserve: bool = false,
 };
 
 // Retain the exact IDs from apply, including kept replicas. A replacement
@@ -383,7 +384,11 @@ pub const Engine = struct {
         defer self.response.receive_timeout_s = previous;
         self.response.receive_timeout_s = 300;
         _ = self.response.request(self.path, "POST", route, 204) catch |err| {
-            const failure = if (err == error.RequestRejected) error.DependencyNotHealthy else err;
+            const failure = switch (err) {
+                error.RequestRejected => error.DependencyNotHealthy,
+                error.RequestTimeout => error.ReadinessTimeout,
+                else => err,
+            };
             const failed = report.Task{ .event = self.response.health.? };
             failed.fail(failure);
             return failure;
@@ -523,7 +528,7 @@ fn launchBatch(jobs: []Launch, path: Str) void {
 }
 
 // Roll back only IDs returned by this invocation. A failed start can leave
-// a created, running or exited container, so still attempt removal after stop.
+// a running container. Stop it but preserve the failing ID and logs.
 fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: bool, started: *[wire.slots]Entry) ![]Entry {
     var count: usize = 0;
     errdefer {
@@ -536,7 +541,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: 
                 if (err != error.RequestRejected) std.log.warn("rollback stop: {t}", .{err});
             };
             // Roll back a resumed service to stopped without deleting its root.
-            if (started[count].origin == .resumed) continue;
+            if (started[count].origin == .resumed or started[count].preserve) continue;
             engine.mutate(.remove, id, 0) catch |err| {
                 std.log.warn("rollback remove {s}: {t}", .{ id, err });
             };
@@ -591,6 +596,7 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: 
                     .id = id,
                     .service = job.request.owner.service,
                     .number = job.request.owner.number,
+                    .preserve = job.failure != null,
                     .grace_s = steps[index + i * 2].grace_s,
                 };
                 count += 1;
@@ -609,7 +615,10 @@ fn apply(steps: []const plan.Step, engine: *Engine, limits: Limits, wait_ready: 
     if (wait_ready) for (started[0..count]) |*entry| {
         if (entry.completed) continue;
         const ready = readiness(entry, "ready", true);
-        try engine.healthy(&entry.id, true, ready);
+        engine.healthy(&entry.id, true, ready) catch |err| {
+            entry.preserve = true;
+            return err;
+        };
         ready.done();
     };
     return started[0..count];
@@ -755,7 +764,7 @@ fn dependencies(step: plan.Step, phase: report.Phase) void {
 // Rollback deletes newly created containers. Only suggest inspecting
 // services whose logs remain accessible after a failed readiness check.
 fn readiness(entry: *const Entry, action: Str, announce: bool) report.Task {
-    const event = report.Event{ .action = action, .name = entry.service, .replica = entry.number, .retained = entry.origin != .created };
+    const event = report.Event{ .action = action, .name = entry.service, .replica = entry.number, .retained = true };
     if (announce) report.emit(event);
     return .{ .event = event };
 }
@@ -770,6 +779,7 @@ fn gate(engine: *Engine, step: plan.Step, active: []Entry) !void {
         matched = true;
         const result = if (step.action == .healthy) engine.healthy(&entry.id, false, task) else engine.wait(&entry.id, step.service);
         result catch |err| {
+            entry.preserve = true;
             if (step.action == .wait) task.fail(err);
             dependencies(step, .failed);
             if (step.action == .wait and !report.rich()) std.log.err("{t} {s}[{d}] failed", .{ step.action, step.service, entry.number });

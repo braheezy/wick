@@ -31,6 +31,8 @@ const health = @import("../container/health.zig");
 policy: @import("../container/restart.zig") = .{},
 restarting: bool = false,
 restart_count: u32 = 0,
+startup_exits: u32 = 0,
+last_startup_exit: u8 = 0,
 probe: health.Stored = .{},
 health_state: health.State = .{},
 health_fd: i32 = -1,
@@ -523,7 +525,13 @@ pub fn policyFrame(self: *Detached, server: *Server, data: []const u8) !void {
         self.restarting = true;
         self.restart_count +|= 1;
         server.exit_code = code;
-        self.resetHealth();
+        self.health_state = .{};
+        self.last_failure = null;
+        if (self.probe.len != 0) {
+            self.startup_exits +|= 1;
+            self.last_startup_exit = code;
+            if (try self.restartFailure()) |sample| self.endHealth(sample);
+        }
         self.paused = false;
     }
 }
@@ -774,7 +782,15 @@ test "terminal dimensions require two distinct nonzero u16 fields" {
         try t.expectError(error.BadSize, terminalSize(path));
 }
 
+fn restartFailure(self: *const Detached) !?Probe {
+    if (self.startup_exits == 0) return null;
+    const timing = try health.Timing.init(self.probe.config);
+    if (self.startup_exits < timing.retries) return null;
+    return .{ .reason = .restarting, .failures = self.startup_exits, .retries = timing.retries, .exit_code = self.last_startup_exit };
+}
+
 pub fn resetHealth(self: *Detached) void {
+    self.startup_exits = 0;
     self.health_state = .{};
     self.last_failure = null;
 }
@@ -801,6 +817,7 @@ pub fn waitHealthy(self: *Detached, fd: i32, details: bool) !void {
         .unhealthy => return rejectHealth(fd, details, self.last_failure.?),
         .starting => {},
     }
+    if (try self.restartFailure()) |sample| return rejectHealth(fd, details, sample);
     if (self.health_fd >= 0) {
         if (!@import("HealthEvents.zig").disconnected(self.health_fd))
             return rejectHealth(fd, details, .{ .reason = .busy });
@@ -863,7 +880,10 @@ pub fn healthFrame(self: *Detached, data: []const u8) !void {
     self.health_state = .{ .Status = status, .FailingStreak = streak };
     self.last_failure = if (streak > 0) sample else null;
     switch (status) {
-        .healthy => self.endHealth(null),
+        .healthy => {
+            self.startup_exits = 0;
+            self.endHealth(null);
+        },
         .unhealthy => self.endHealth(sample),
         .starting => if (self.health_details and streak > 0) {
             sendProbe(self.health_fd, sample) catch self.closeHealth();
@@ -933,4 +953,27 @@ test "stop and restart accept signal and timeout in either order" {
     try t.expectEqual(expected, try StopOptions.parse("/restart?t=2&signal=10"));
     try t.expectError(error.UnsupportedSignal, StopOptions.parse("/stop?signal=bad"));
     try t.expectError(error.UnsupportedSignal, StopOptions.parse("/stop?signal=2&signal=3"));
+}
+
+test "automatic restarts count toward readiness until recovery or manual reset" {
+    const t = std.testing;
+    var server = Server{ .listener = -1 };
+    const d = &server.detached;
+    d.policy = try @import("../container/restart.zig").parse("always");
+    d.probe.save(.{ .Test = &.{ "CMD", "true" }, .Retries = 2 });
+    try d.policyFrame(&server, "1");
+    try t.expect(try d.restartFailure() == null);
+    try d.policyFrame(&server, "+");
+    try d.policyFrame(&server, "17");
+    const failure = (try d.restartFailure()).?;
+    try t.expectEqual(17, failure.exit_code.?);
+    try t.expectEqual(2, failure.failures);
+    try d.policyFrame(&server, "+");
+    try d.healthFrame("1 0 0");
+    try t.expect(try d.restartFailure() == null);
+    try d.policyFrame(&server, "1");
+    try t.expectEqual(1, d.startup_exits);
+    d.resetHealth();
+    try t.expectEqual(0, d.startup_exits);
+    try t.expectEqual(3, d.restart_count);
 }

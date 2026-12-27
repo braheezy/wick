@@ -1113,7 +1113,12 @@ The client waits once per prerequisite replica ID using Wick's pool extension
 `POST /containers/{id}/wick-health`. The worker holds one subscriber per
 container while starting. Healthy returns 204. Missing checks, failure after
 retries, exit or a second subscriber return 409. The receive timeout is
-300 seconds. Startup errors use the usual rollback. This barrier applies
+300 seconds of inactivity. Automatic restarts before readiness count
+separately from failed probes. At the configured retry count the engine
+reports the exit count and last exit code. A healthy probe or manual restart
+clears that count. On failed startup Wick stops and retains the failing
+container for `wick compose logs SERVICE`. Other newly created containers
+roll back and pre-existing running services stay running. This barrier applies
 during reconciliation only. Losing readiness later leaves dependents running.
 
 Native Compose requests [probe diagnostics](PROGRESS.md) on both

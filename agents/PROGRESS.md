@@ -59,7 +59,7 @@ Compose records the consumers of each shared health or completion check.
 The terminal shows up to three of them and a count of additional services.
 When a check fails the affected services say which dependency blocked them.
 The CLI suggests a log command only for a retained container. Rollback
-removes newly created containers and their logs. The service row shows
+stops the failing container and keeps its logs for inspection. The service row shows
 the last failed attempt and the retry threshold while waiting. On failure
 the reason remains visible after rollback, for example
 

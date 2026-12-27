@@ -6,7 +6,7 @@ const health = @import("../container/health.zig");
 const Sample = @This();
 pub const request = "X-Wick-Health: 1";
 pub const header = "HTTP/1.1 102 Processing\r\nX-Wick-Health: ";
-pub const Reason = enum { probe, disabled, stopped, busy };
+pub const Reason = enum { probe, disabled, stopped, busy, restarting };
 reason: Reason = .probe,
 failures: u32 = 0,
 retries: u16 = 0,
@@ -22,7 +22,9 @@ pub fn decode(bytes: []const u8) !Sample {
     var scratch: [1024]u8 = @splat(0);
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const sample = std.json.parseFromSliceLeaky(Sample, fixed.allocator(), bytes, .{}) catch return error.BadHealthMessage;
-    if (sample.reason != .probe) {
+    if (sample.reason == .restarting) {
+        if (sample.retries == 0 or sample.failures < sample.retries or sample.exit_code == null or sample.timeout_ms != null) return error.BadHealthMessage;
+    } else if (sample.reason != .probe) {
         if (!std.meta.eql(sample, Sample{ .reason = sample.reason })) return error.BadHealthMessage;
     } else {
         if (sample.failures == 0 or sample.retries == 0 or sample.exit_code == 0) return error.BadHealthMessage;
@@ -35,6 +37,7 @@ pub fn decode(bytes: []const u8) !Sample {
 
 pub fn format(self: Sample, out: *std.Io.Writer) !void {
     switch (self.reason) {
+        .restarting => return out.print("Exited {d} times before readiness (last exit {d})", .{ self.failures, self.exit_code.? }),
         .disabled => return out.writeAll("No health check configured"),
         .stopped => return out.writeAll("Container stopped before readiness"),
         .busy => return out.writeAll("Another client is waiting for health"),

@@ -631,6 +631,9 @@ thread), including when the PID namespace is shared.
 The launcher mounts a private 64 MiB tmpfs at `/dev/shm` with nodev, nosuid
 and noexec. A fresh writable named volume for image initialization inherits
 the image directory's mode and IDs when both directories are empty.
+An explicit service user can also inherit this metadata when the image
+directory belongs to its resolved UID. Only default, empty writable volumes
+qualify, including ones left empty by an earlier failed startup.
 
 A setup error prevents execution. PID 1 and privileged setup helpers remain
 outside the filter.
