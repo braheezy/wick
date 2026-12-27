@@ -718,6 +718,7 @@ pub const LaunchRecord = struct {
     accounts: identity.Accounts,
     bindings: @import("../network/publish.zig").Set,
     membership: u8,
+    endpoint: ?@import("../network/ipam.zig").Endpoint = null,
     vip_port: u16,
     timing: ?@import("../container/health.zig").Timing,
     root_fd: i32,
@@ -796,12 +797,13 @@ fn networkFiles(io: Io, root: Io.Dir, settings: launch.Settings, nat: bool, inde
     if (name.len == 0 and settings.extra_hosts.len == 0) return;
     const hosts = @import("../network/extra_hosts.zig");
     const link = @import("../network/link.zig");
-    const ip = if (nat) link.guest else if (private) @import("../network/discovery.zig").endpoint(index, @ctz(settings.membership)) else if (settings.egress)
+    const ip = if (nat) link.guest else if (settings.endpoint) |ep| @import("../network/ipam.zig").bytes(ep.ip) else if (private) @import("../network/discovery.zig").endpoint(index, @ctz(settings.membership)) else if (settings.egress)
         @import("../network/bridge.zig").address(index, !private)
     else
         link.local;
     var buffer: hosts.File = @splat(0);
-    try replaceFile(io, etc, "hosts", try hosts.renderFile(settings.extra_hosts, private, name, ip, &buffer));
+    const gateway = if (settings.endpoint) |ep| @import("../network/ipam.zig").bytes(ep.pool.gateway) else null;
+    try replaceFile(io, etc, "hosts", try hosts.renderFile(settings.extra_hosts, private, name, ip, gateway, &buffer));
     if (name.len != 0) {
         // Linux 6.12.121 kernel/sys.c sethostname, in the new UTS namespace.
         if (linux.syscall2(.sethostname, @intFromPtr(name.ptr), name.len) != 0) return error.SetHostname;
@@ -818,7 +820,13 @@ fn configureNetwork(settings: launch.Settings, setup: ?i32, slot_index: u16) !vo
         return @import("../network/network.zig").configure(.LOC);
     const name = if (settings.service_name.len == 0) bridge.standalone else settings.service_name;
     try bridge.join(setup orelse return error.NoBridge, name, settings.container_alias, slot_index, settings.membership);
-    try @import("../network/network.zig").outbound(settings.service_name.len == 0, settings.membership, settings.egress);
+    if (settings.endpoint) |ep| {
+        try ep.pool.validate();
+        try ep.pool.check(ep.ip);
+        const addr = @import("../network/ipam.zig").bytes;
+        try @import("../network/network.zig").configureSubnet("svc0:ipam", addr(ep.ip), addr(ep.pool.mask()));
+    }
+    try @import("../network/network.zig").outbound(settings.service_name.len == 0, settings.membership, settings.egress, settings.endpoint, slot_index);
 }
 
 fn volumeInitUid(settings: *const launch.Settings, uid: u32) ?u32 {
@@ -870,6 +878,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         for (settings.bindings) |binding| try slot.bindings.append(binding);
 
         slot.membership = settings.membership;
+        slot.endpoint = settings.endpoint;
         slot.vip_port = settings.vip_port;
     }
     try prepareImage(io, &settings, saved, setup);

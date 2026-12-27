@@ -44,6 +44,24 @@ excludes stopping slots. Reaping retires the name before slot reuse. Clients ret
 occupant of that slot. The live test exercises both directions on port
 8080, isolated access denial and replacement under a new name.
 
+### IPv4 IPAM and transport addresses
+
+The host lifecycle worker allocates each endpoint before committing the
+container. After asynchronous image preparation it rechecks reservations
+against the current slots. The launch record carries the subnet, address
+and gateway across retained-root restarts. Native Compose reserves the
+project's static addresses before allocating dynamic addresses. A named
+Docker bridge stores its IPAM configuration in the existing network record.
+
+Linux configures the project address on the service veth alongside its
+internal transport address. The project subnet is connected in the service
+namespace. PID 1 holds only the gateway /32 on the bridge, avoiding an
+additional forwarded route from unrelated networks. The default route uses
+the custom gateway and a preferred source on Wick's internal /22 for
+libslirp return traffic. The internal address remains visible in the guest
+and carries port relays and resolver traffic. Service DNS answers, hosts
+files and inspect use the project address.
+
 ### Publish local services
 
 With `-Dwick-nat=true`, default and `--network wick` services can publish up

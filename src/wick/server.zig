@@ -676,6 +676,7 @@ fn snapshot(self: *const Server, fd: i32, path: []const u8) !void {
         .named_networks = true,
         .eager_images = self.guest_progress and self.prepared.overlay,
         .multi_bridge = true,
+        .ipv4_ipam = true,
         .shared_network = if (self.pool.?.bridge.shared()) self.pool.?.bridge.name() else null,
         .extra_hosts = true,
         .container_labels = true,
@@ -1124,6 +1125,12 @@ pub fn networkAdmission(self: *const Server, candidate: *const Detached, predece
         if (slot == self or slot.state == .empty or slot.state == .exited) continue;
         const other = &slot.detached;
         if (!other.private) continue;
+        if (slot != predecessor) {
+            if ((other.endpoint == null) != (candidate.endpoint == null)) return error.NetworkOverlap;
+            if (candidate.endpoint) |ep| {
+                if (!std.meta.eql(ep.pool, other.endpoint.?.pool) or ep.ip == other.endpoint.?.ip) return error.NetworkOverlap;
+            }
+        }
         first = false;
         if (shared) {
             if (slot == predecessor) continue;

@@ -439,6 +439,45 @@ Use `docker compose down` to release both. A conflicting bridge or raw
 only. Additional aliases, custom IPAM, IPv6 and multiple networks remain
 unsupported. Native Compose coverage below is independent.
 
+## IPv4 address management
+
+A single Compose bridge accepts one IPv4 subnet with the default IPAM
+driver. Set a static address on a service or let Wick choose an unused one.
+
+```yaml
+services:
+  proxy:
+    image: busybox:1.37
+    command: ["sleep", "300"]
+    networks:
+      dns-net:
+        ipv4_address: 172.20.0.2
+  client:
+    image: busybox:1.37
+    command: ["sleep", "300"]
+    networks: [dns-net]
+networks:
+  dns-net:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/24
+          gateway: 172.20.0.1
+```
+
+The gateway defaults to the first usable address. The allocator excludes the
+network, gateway, broadcast, static requests and existing allocations.
+A stopped container retains its address until removal. Remove the project
+before changing the subnet. IPv4 prefixes /8 through /30 are supported.
+Wick rejects loopback, its internal routing range, multicast and reserved
+high addresses. Multiple subnets, custom IPAM drivers, IP ranges, auxiliary
+addresses, service VIPs and multiple bridges with IPAM remain unsupported.
+
+For a persistent user-created bridge use `wick network create --subnet
+172.20.0.0/24 --gateway 172.20.0.1 lab`, then `wick run --rm --name demo
+--network lab --ip 172.20.0.2 busybox:1.37 ip addr`. Inspect addresses with
+`wick network inspect lab` and remove the unused bridge with `wick network rm lab`.
+The disposable test is `python3 src/wick/harness/ipam_test.py /opt/homebrew/bin/wick`.
+
 ## Named default networks and extra hosts
 
 ```yaml
@@ -498,7 +537,7 @@ effective name and the running container's private IPv4 address.
 Wick writes up to 64 entries into a 4096-byte guest `/etc/hosts` including
 localhost records on each launch. Mounts masking this file are rejected.
 IPv6 entries provide name lookup only. The private bridge routes IPv4.
-`host-gateway` requires that bridge and resolves to 10.74.0.1. A live Alpine
+`host-gateway` requires that bridge and resolves to its gateway (normally 10.74.0.1). A live Alpine
 probe could reach the other project's HTTP service but could not reach a
 listener bound to 127.0.0.1 on the Mac. Mac loopback forwarding remains disabled.
 

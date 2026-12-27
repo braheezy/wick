@@ -95,6 +95,7 @@ pub fn handle(self: *Server, fd: i32, request: Server.Request) !void {
     try create.mountsPlan();
     if (try create.metadata(request.path) != .proceed) return;
     if (try create.endpoints() != .proceed) return;
+
     const next = if (self.pool != null)
         slots.id(self.index)
     else if (self.number == '9') '1' else self.number + 1;
@@ -301,6 +302,46 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     return .proceed;
 }
 
+const ipv4 = @import("../network/ipam.zig");
+fn assignment(ctx: *Create) !?ipv4.Request {
+    const native = if (ctx.value.WickCompose) |owner| owner.allocation else null;
+    if (ctx.external) {
+        if (native != null) return error.UnsupportedIPAM;
+        const bridge = &ctx.slot.pool.?.bridge;
+        const ip = try bridge.requested(ctx.value.NetworkingConfig);
+        if (bridge.subnet) |range| return .{ .pool = range, .ip = ip };
+        return null;
+    }
+    if (!@import("../network/ComposeNetwork.zig").standalone(ctx.value.NetworkingConfig)) return error.UnsupportedEndpoint;
+    if (native != null and (!ctx.private or ctx.value.WickCompose.?.layout.len != 0)) return error.UnsupportedIPAM;
+    return native;
+}
+
+fn assignAddress(ctx: *Create) !void {
+    const req = try ctx.assignment() orelse return;
+    if (ctx.value.WickVIP != 0 or req.reserved.len > 128) return error.UnsupportedIPAM;
+    try req.pool.validate();
+    var used: [slots.max + 128]u32 = undefined;
+    var count: usize = 0;
+    for (req.reserved) |ip| {
+        try req.pool.check(ip);
+        used[count] = ip;
+        count += 1;
+    }
+    const old = try ctx.slot.replacedService(&ctx.detached);
+    for (ctx.slot.pool.?.all()) |slot| {
+        if (slot == ctx.slot or slot == old or slot.state == .empty or !slot.detached.private) continue;
+        const ep = slot.detached.endpoint orelse return error.NetworkOverlap;
+        if (!std.meta.eql(ep.pool, req.pool)) return error.NetworkOverlap;
+        if (ep.ip == req.ip) return error.DuplicateIPAddress;
+        used[count] = ep.ip;
+        count += 1;
+    }
+    const ip = if (req.ip != 0) req.ip else try req.pool.next(used[0..count]);
+    try req.pool.check(ip);
+    ctx.detached.endpoint = .{ .ip = ip, .pool = req.pool };
+}
+
 fn endpoints(ctx: *Create) !Progress {
     const self = ctx.slot;
     const value = ctx.value;
@@ -342,6 +383,13 @@ fn endpoints(ctx: *Create) !Progress {
     @memcpy(detached.alias[0..service_name.len], service_name);
     detached.alias_len = service_name.len;
     detached.private = private;
+    ctx.assignAddress() catch |err| return reject(ctx.fd, "400 Bad Request", switch (err) {
+        error.AddressOutsidePool => "{\"message\":\"IPv4 address is outside the subnet or reserved\"}",
+        error.DuplicateIPAddress => "{\"message\":\"IPv4 address already in use\"}",
+        error.AddressPoolExhausted => "{\"message\":\"IPv4 address pool exhausted\"}",
+        error.NetworkOverlap => "{\"message\":\"Incompatible bridge subnet\"}",
+        else => "{\"message\":\"Invalid network endpoint or missing subnet\"}",
+    });
     if (private) {
         detached.first_member = self.networkAdmission(detached, predecessor) catch
             return reject(ctx.fd, "409 Conflict", "{\"message\":\"network in use or alias taken\"}");
@@ -436,6 +484,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
                 (!detached.project or self.project.?.shared()),
             .user = value.User,
             .hostname = detached.hostname[0..detached.hostname_len],
+            .endpoint = detached.endpoint,
             .membership = if (value.WickCompose) |owner| owner.membership else 1,
             .container_alias = if (value.WickCompose) |owner| owner.container_name orelse "" else "",
             .stop_signal = value.StopSignal orelse "",

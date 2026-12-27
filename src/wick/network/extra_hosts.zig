@@ -57,8 +57,8 @@ pub fn validateHostname(name: Str) !void {
 // Keep the existing ExtraHosts budget independent of the container record.
 pub const File = [bytes_max + 96]u8;
 
-pub fn renderFile(entries: []const Str, private: bool, name: Str, ip: [4]u8, buffer: *File) !Str {
-    const base = try render(entries, private, buffer[0..bytes_max]);
+pub fn renderFile(entries: []const Str, private: bool, name: Str, ip: [4]u8, gateway: ?[4]u8, buffer: *File) !Str {
+    const base = try renderInto(entries, private, gateway, buffer[0..bytes_max]);
     if (name.len == 0) return base;
     try validateHostname(name);
     const line = try std.fmt.bufPrint(buffer[base.len..], "{d}.{d}.{d}.{d}\t{s}\n", .{
@@ -68,7 +68,7 @@ pub fn renderFile(entries: []const Str, private: bool, name: Str, ip: [4]u8, buf
 }
 
 pub fn render(entries: []const Str, private: bool, buffer: *[bytes_max]u8) !Str {
-    return renderInto(entries, private, buffer) catch |err| switch (err) {
+    return renderInto(entries, private, null, buffer) catch |err| switch (err) {
         error.WriteFailed => error.ExtraHostsTooLarge,
         else => return err,
     };
@@ -79,7 +79,7 @@ pub fn conflicts(target: Str) bool {
         std.mem.startsWith(u8, target, "/etc/hosts/");
 }
 
-fn renderInto(entries: []const Str, private: bool, buffer: *[bytes_max]u8) !Str {
+fn renderInto(entries: []const Str, private: bool, gateway: ?[4]u8, buffer: *[bytes_max]u8) !Str {
     if (entries.len > count_max) return error.TooManyExtraHosts;
     var writer = std.Io.Writer.fixed(buffer);
     try writer.writeAll("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost\n");
@@ -87,7 +87,7 @@ fn renderInto(entries: []const Str, private: bool, buffer: *[bytes_max]u8) !Str 
         const entry = try Entry.parse(text);
         if (std.mem.eql(u8, entry.address, gateway_token)) {
             if (!private) return error.NoHostGateway;
-            const ip = @import("discovery.zig").gateway;
+            const ip = gateway orelse @import("discovery.zig").gateway;
             try writer.print("{d}.{d}.{d}.{d}", .{ ip[0], ip[1], ip[2], ip[3] });
         } else try writer.writeAll(entry.address);
         try writer.print("\t{s}\n", .{entry.name});
@@ -139,9 +139,9 @@ test "container hosts record uses the local slot address and preserves extra hos
     const t = std.testing;
     var buffer: File = @splat(0);
     const ip = [4]u8{ 10, 74, 0, 2 };
-    const data = try renderFile(&.{"gateway:host-gateway"}, true, "web.test", ip, &buffer);
+    const data = try renderFile(&.{"gateway:host-gateway"}, true, "web.test", ip, null, &buffer);
     try t.expect(std.mem.endsWith(u8, data, "10.74.0.1\tgateway\n10.74.0.2\tweb.test\n"));
     for ([_]Str{ "a..b", "a.", "-x", "x-", "a b", "a\nb", "bad\x00name", &@as([65]u8, @splat('a')) }) |name| {
-        try t.expectError(error.InvalidHostName, renderFile(&.{}, true, name, ip, &buffer));
+        try t.expectError(error.InvalidHostName, renderFile(&.{}, true, name, ip, null, &buffer));
     }
 }

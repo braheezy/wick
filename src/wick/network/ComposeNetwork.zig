@@ -9,10 +9,12 @@ const labels = @import("../container/labels.zig");
 const wire = @import("../compose/wire.zig");
 const discovery = @import("discovery.zig");
 const Bridge = @This();
+const ipv4 = @import("ipam.zig");
 const Str = []const u8;
 const eql = std.mem.eql;
 const prefix = "com.docker.compose.";
 
+subnet: ?ipv4.Pool = null,
 created_ns: i96 = 0,
 id: [64]u8 = undefined,
 network: [wire.network_max]u8 = undefined,
@@ -73,9 +75,13 @@ fn configure(request: Create, nonce: [32]u8) !Bridge {
         request.ConfigOnly or request.ConfigFrom != null or !emptyOptions(request.Options) or
         (request.EnableIPv6 orelse false) or !(request.EnableIPv4 orelse true))
         return error.UnsupportedNetwork;
+    var subnet: ?ipv4.Pool = null;
     if (request.IPAM) |ipam| {
-        if (!eql(u8, ipam.Driver, "default") or !emptyOptions(ipam.Options)) return error.UnsupportedNetwork;
-        if (ipam.Config) |config| if (config.len != 0) return error.UnsupportedNetwork;
+        if ((ipam.Driver.len != 0 and !eql(u8, ipam.Driver, "default")) or !emptyOptions(ipam.Options)) return error.UnsupportedNetwork;
+        if (ipam.Config) |config| {
+            if (config.len > 1) return error.UnsupportedIPAM;
+            if (config.len == 1) subnet = try ipv4.config(config[0], false);
+        }
     }
     try wire.validateNetwork(request.Name);
     for ([_]Str{ "none", "host", "default", "bridge", "wick", "wick-local", "create" }) |reserved| {
@@ -95,9 +101,9 @@ fn configure(request: Create, nonce: [32]u8) !Bridge {
     const project = if (map.contains(prefix ++ "project")) try label(map, prefix ++ "project") else "";
     if (project.len == 0) {
         try labels.validate(map);
-    } else if (project.len > 63 or !eql(u8, try label(map, prefix ++ "network"), "default"))
+    } else if (project.len > 63 or (try label(map, prefix ++ "network")).len == 0)
         return error.UnsupportedNetwork;
-    var result = Bridge{ .id = std.fmt.bytesToHex(nonce, .lower) };
+    var result = Bridge{ .subnet = subnet, .id = std.fmt.bytesToHex(nonce, .lower) };
     var out = std.Io.Writer.fixed(&result.metadata);
     try std.json.Stringify.value(std.json.Value{ .object = map }, .{}, &out);
     result.metadata_len = out.buffered().len;
@@ -116,19 +122,30 @@ pub fn service(self: *const Bridge, input: ?std.json.Value, config: ?std.json.Va
     const project = try label(value.object, prefix ++ "project");
     if (!self.shared() and !eql(u8, project, self.project[0..self.project_len])) return error.ForeignNetwork;
     const alias = try label(value.object, prefix ++ "service");
+    const endpoint = try self.single(config);
+    const aliases = endpoint.object.get("Aliases") orelse return error.MissingEndpoint;
+    if (aliases != .array or aliases.array.items.len != 2) return error.UnsupportedAlias;
+    for (aliases.array.items, [_]Str{ container, alias }) |item, expected| {
+        if (item != .string or !eql(u8, item.string, expected)) return error.UnsupportedAlias;
+    }
+    try checkFields(endpoint, true);
+    return alias;
+}
+
+fn single(self: *const Bridge, config: ?std.json.Value) !std.json.Value {
     const settings = config orelse return error.MissingEndpoint;
     if (settings != .object or settings.object.count() != 1) return error.InvalidEndpoint;
     const endpoints = settings.object.get("EndpointsConfig") orelse return error.MissingEndpoint;
     if (endpoints != .object or endpoints.object.count() != 1) return error.InvalidEndpoint;
     const endpoint = endpoints.object.get(self.name()) orelse return error.MissingEndpoint;
     if (endpoint != .object) return error.InvalidEndpoint;
-    const aliases = endpoint.object.get("Aliases") orelse return error.MissingEndpoint;
-    if (aliases != .array or aliases.array.items.len != 2) return error.UnsupportedAlias;
-    for (aliases.array.items, [_]Str{ container, alias }) |item, expected| {
-        if (item != .string or !eql(u8, item.string, expected)) return error.UnsupportedAlias;
-    }
+    return endpoint;
+}
+
+// Docker CLI 29.10.2 emits null, empty and zero defaults beside IPAMConfig.
+fn checkFields(endpoint: std.json.Value, aliases: bool) !void {
     for (endpoint.object.keys(), endpoint.object.values()) |key, field| {
-        if (eql(u8, key, "Aliases")) continue;
+        if ((aliases and eql(u8, key, "Aliases")) or eql(u8, key, "IPAMConfig")) continue;
         switch (field) {
             .null => {},
             .string => if (field.string.len != 0) return error.UnsupportedEndpoint,
@@ -136,17 +153,31 @@ pub fn service(self: *const Bridge, input: ?std.json.Value, config: ?std.json.Va
             else => return error.UnsupportedEndpoint,
         }
     }
-    return alias;
 }
 
 // Docker CLI 29.10.2 sends an empty EndpointsConfig for --network NAME.
 pub fn endpointAlias(self: *const Bridge, direct: bool, input: ?std.json.Value, config: ?std.json.Value, container: Str) !Str {
     if (!direct) return self.service(input, config, container);
-    if (!self.shared() or !standalone(config)) return error.UnsupportedEndpoint;
+    if (!self.shared()) return error.UnsupportedEndpoint;
+    if (!standalone(config)) {
+        const ep = try self.single(config);
+        try checkFields(ep, false);
+    }
     return container;
 }
 
-fn standalone(config: ?std.json.Value) bool {
+pub fn requested(self: *const Bridge, config: ?std.json.Value) !u32 {
+    if (standalone(config)) return 0;
+    const ep = try self.single(config);
+    const info = ep.object.get("IPAMConfig") orelse return 0;
+    if (info == .null) return 0;
+    if (info != .object or info.object.count() != 1) return error.UnsupportedIPAM;
+    const ip = info.object.get("IPv4Address") orelse return error.InvalidIPv4Address;
+    if (ip != .string or self.subnet == null) return error.StaticAddressNeedsSubnet;
+    return ipv4.parse(ip.string);
+}
+
+pub fn standalone(config: ?std.json.Value) bool {
     const value = config orelse return true;
     if (value != .object or value.object.count() != 1) return false;
     const endpoints = value.object.get("EndpointsConfig") orelse return false;
@@ -197,7 +228,35 @@ fn busy(pool: *const Pool) bool {
     return false;
 }
 
+// A native Compose bridge is scoped to its containers. Expose a read-only
+// network view without creating a persistent Docker bridge reservation.
+fn nativeView(pool: *const Pool) ?Bridge {
+    for (pool.all()) |slot| {
+        if (slot.state == .empty or !slot.detached.private) continue;
+        const ep = slot.detached.endpoint orelse continue;
+        const owner = slot.detached.identity.get() orelse continue;
+        var buf: [wire.network_max]u8 = undefined;
+        const key = owner.networkName(&buf);
+        var view = Bridge{ .subnet = ep.pool, .id = ipv4.networkId(key, ep.pool), .length = key.len, .metadata_len = 2 };
+        @memcpy(view.network[0..key.len], key);
+        @memcpy(view.metadata[0..2], "{}");
+        return view;
+    }
+    return null;
+}
+
 pub fn handle(self: *Bridge, server: *Server, request: Server.Request, fd: i32, path: Str) !void {
+    const pool = server.pool.?;
+    if (eql(u8, request.method, "GET") and self.length == 0) {
+        if (nativeView(pool)) |view| {
+            var active = view;
+            return active.dispatch(server, request, fd, path);
+        }
+    }
+    return self.dispatch(server, request, fd, path);
+}
+
+fn dispatch(self: *Bridge, server: *Server, request: Server.Request, fd: i32, path: Str) !void {
     const pool = server.pool.?;
     const get = eql(u8, request.method, "GET");
     if (get and eql(u8, path, "/networks")) {
@@ -259,9 +318,9 @@ const Members = struct {
         try writer.beginObject();
         for (self.pool.all()) |slot| {
             if (slot.state != .running or !slot.detached.private) continue;
-            const ip = discovery.addresses[slot.index];
+            const ip = if (slot.detached.endpoint) |ep| ipv4.bytes(ep.ip) else discovery.addresses[slot.index];
             var buffer: [18]u8 = undefined;
-            const address = std.fmt.bufPrint(&buffer, "{d}.{d}.{d}.{d}/22", .{ ip[0], ip[1], ip[2], ip[3] }) catch unreachable;
+            const address = std.fmt.bufPrint(&buffer, "{d}.{d}.{d}.{d}/{d}", .{ ip[0], ip[1], ip[2], ip[3], if (slot.detached.endpoint) |ep| ep.pool.prefix else @as(u8, 22) }) catch unreachable;
             try writer.objectField(&slot.identity);
             try writer.write(.{
                 .Name = slot.detached.name[0..slot.detached.name_len],
@@ -277,6 +336,8 @@ fn describe(self: *const Bridge, pool: *const Pool, fd: i32, list: bool) !void {
     defer std.heap.smp_allocator.free(bytes);
     var out = std.Io.Writer.fixed(bytes);
     const stored = labels.Stored{ .json = self.metadata[0..self.metadata_len] };
+    var cidr: [18]u8 = undefined;
+    var gateway: [15]u8 = undefined;
     if (list) try out.writeByte('[');
     try std.json.Stringify.value(.{
         .Id = &self.id,
@@ -286,7 +347,7 @@ fn describe(self: *const Bridge, pool: *const Pool, fd: i32, list: bool) !void {
         .EnableIPv4 = true,
         .EnableIPv6 = false,
         .Labels = stored.view(.{}),
-        .IPAM = .{ .Driver = "default", .Config = .{.{ .Subnet = "10.74.0.0/22", .Gateway = "10.74.0.1" }} },
+        .IPAM = .{ .Driver = "default", .Config = .{.{ .Subnet = if (self.subnet) |s| s.cidrText(&cidr) else @as(Str, "10.74.0.0/22"), .Gateway = if (self.subnet) |s| ipv4.text(&gateway, s.gateway) else @as(Str, "10.74.0.1") }} },
         .Containers = Members{ .pool = pool },
     }, .{}, &out);
     if (list) try out.writeByte(']');

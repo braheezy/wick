@@ -75,6 +75,7 @@ private: bool = false,
 first_member: bool = false,
 alias: [63]u8 = undefined,
 alias_len: usize = 0,
+endpoint: ?@import("../network/ipam.zig").Endpoint = null,
 hostname: [64]u8 = @splat(0),
 hostname_len: usize = 0,
 name: [64]u8 = undefined,
@@ -371,12 +372,13 @@ pub fn networks(self: *const Detached, server: *const Server, buffer: *[network_
     const bridge = &server.pool.?.bridge;
     const active = server.state == .running;
     const ip = if (active) @import("../network/discovery.zig").addresses[server.index] else null;
-    if (bridge.length != 0) return .{ .name = bridge.name(), .id = &bridge.id, .ip = ip };
+    if (bridge.length != 0) return .{ .name = bridge.name(), .id = &bridge.id, .ip = ip, .endpoint = self.endpoint };
     const name = if (self.identity.get()) |owner| owner.networkName(buffer) else "wick";
-    return .{ .name = name, .ip = ip, .layout = self.identity.layout[0..self.identity.layout_len], .membership = self.identity.membership };
+    return .{ .name = name, .ip = ip, .endpoint = self.endpoint, .layout = self.identity.layout[0..self.identity.layout_len], .membership = self.identity.membership };
 }
 
 const Networks = struct {
+    endpoint: ?@import("../network/ipam.zig").Endpoint = null,
     layout: []const u8 = "",
     membership: u8 = 1,
 
@@ -418,7 +420,11 @@ const Networks = struct {
         else
             "";
         try writer.objectField(name);
-        try writer.write(.{ .IPAddress = address, .NetworkID = self.id });
+        if (self.endpoint) |ep| {
+            const ipam = @import("../network/ipam.zig");
+            var gw: [15]u8 = undefined;
+            try writer.write(.{ .IPAddress = if (self.ip != null) ipam.text(&bytes, ep.ip) else @as([]const u8, ""), .IPPrefixLen = ep.pool.prefix, .Gateway = ipam.text(&gw, ep.pool.gateway), .NetworkID = if (self.id.len != 0) self.id else @as([]const u8, &ipam.networkId(name, ep.pool)) });
+        } else try writer.write(.{ .IPAddress = address, .NetworkID = self.id });
     }
 };
 

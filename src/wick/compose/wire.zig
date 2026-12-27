@@ -82,6 +82,7 @@ pub fn reservedName(value: Str) bool {
 pub const layout_max = 8 * network_max + 7;
 
 pub const Owner = struct {
+    allocation: ?@import("../network/ipam.zig").Request = null,
     layout: Str = "",
     membership: u8 = 1,
 
@@ -209,6 +210,7 @@ pub const Snapshot = struct {
     named_networks: bool = false,
     eager_images: bool = false,
     multi_bridge: bool = false,
+    ipv4_ipam: bool = false,
     shared_network: ?Str = null,
     extra_hosts: bool = false,
     container_labels: bool = false,

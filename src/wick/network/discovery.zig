@@ -82,7 +82,7 @@ pub fn resolve(
     return scoped(rotation, packet, size, names, virtual, null);
 }
 
-pub fn scoped(rotation: *Rotation, packet: *[512]u8, size: usize, names: []const Str, virtual: Str, lanes: ?[]const u8) ?Str {
+pub fn scoped(rotation: *Rotation, packet: *[512]u8, size: usize, names: []const Str, virtual: Str, resolved: ?[]const [4]u8) ?Str {
     if (size < 19 or size > packet.len) return null;
     if (packet[2] & 0xfe != 0 or packet[3] & ~@as(u8, 0x30) != 0) return null;
     if (!std.mem.eql(u8, packet[4..10], &.{ 0, 1, 0, 0, 0, 0 })) return null;
@@ -118,7 +118,7 @@ pub fn scoped(rotation: *Rotation, packet: *[512]u8, size: usize, names: []const
     for (0..records) |i| {
         const at = end + i * 16;
         const slot = matches[(first + i) % count];
-        record(packet, at, endpoint(slot, if (lanes) |ids| ids[slot] else 0));
+        record(packet, at, if (resolved) |ips| ips[slot] else endpoint(slot, 0));
     }
     return packet[0 .. end + records * 16];
 }

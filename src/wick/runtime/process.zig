@@ -1,6 +1,7 @@
 // Docker Engine API v1.52 ContainerCreate, ContainerAttach, ContainerWait and ExecCreate.
 const std = @import("std");
 const c = @import("c");
+const u = @import("util.zig");
 const client = @import("../client.zig");
 const stream = @import("../compose/stream.zig");
 const Terminal = @import("terminal.zig");
@@ -17,6 +18,7 @@ detach: bool = false,
 remove: bool = false,
 name: Str = "",
 network: Str = "default",
+address: ?Str = null,
 entry: ?[]const Str = null,
 binds: std.ArrayList(Str) = .empty,
 ports: std.json.ObjectMap = .empty,
@@ -77,11 +79,24 @@ fn option(o: *Options, a: A, key: Str, value: Str, exec: bool, env: std.process.
     } else try o.createOption(a, key, value);
 }
 
+fn networking(o: *const Options, a: A) !?std.json.Value {
+    const ip = o.address orelse return null;
+    var endpoints: std.json.Value = .{ .object = .empty };
+    try u.put(a, &endpoints, o.network, try u.parse(a, try u.json(a, .{ .IPAMConfig = .{ .IPv4Address = ip } })));
+    var cfg: std.json.Value = .{ .object = .empty };
+    try u.put(a, &cfg, "EndpointsConfig", endpoints);
+    return cfg;
+}
+
 fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
     if (eq(u8, key, "--name")) {
         o.name = value;
     } else if (eq(u8, key, "--network") or eq(u8, key, "--net")) {
         o.network = value;
+    } else if (eq(u8, key, "--ip")) {
+        if (o.address != null) return error.DuplicateIPAddress;
+        _ = try @import("../network/ipam.zig").parse(value);
+        o.address = value;
     } else if (eq(u8, key, "--memory")) {
         o.resources.Memory = @intCast(try Limits.memory(value));
     } else if (eq(u8, key, "--cpus")) {
@@ -157,6 +172,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
     _ = try Limits.parse(o.resources);
     const route = if (o.name.len == 0) "/create" else try fmt(a, "/create?name={s}", .{o.name});
     const body = try std.json.Stringify.valueAlloc(a, .{
+        .NetworkingConfig = try o.networking(a),
         .Image = target,
         .Cmd = o.opts.argv,
         .User = o.opts.user,

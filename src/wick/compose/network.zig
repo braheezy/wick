@@ -10,7 +10,19 @@ const Allocator = std.mem.Allocator;
 
 const Diagnostic = @import("../compat/Diagnostic.zig").Location;
 pub const Definitions = std.StringHashMapUnmanaged(Declaration);
-const Declaration = struct { name: ?Str = null, external: bool = false, driver: ?Str = null };
+const ipam = @import("../network/ipam.zig");
+fn pool(value: Value) !?ipam.Pool {
+    if (value != .object) return error.UnsupportedIPAM;
+    for (value.object.keys(), value.object.values()) |key, v| {
+        if (std.mem.eql(u8, key, "config")) continue;
+        if (std.mem.eql(u8, key, "driver") and v == .string and std.mem.eql(u8, v.string, "default")) continue;
+        return error.UnsupportedIPAM;
+    }
+    const rows = value.object.get("config") orelse return null;
+    if (rows != .array or rows.array.items.len != 1) return error.UnsupportedIPAM;
+    return try ipam.config(rows.array.items[0], true);
+}
+const Declaration = struct { ipam_value: ?Value = null, name: ?Str = null, external: bool = false, driver: ?Str = null };
 
 fn declaration(network: Value, field_name: *Str) !Declaration {
     if (network == .null) return .{};
@@ -27,6 +39,9 @@ fn declaration(network: Value, field_name: *Str) !Declaration {
             if (std.ascii.eqlIgnoreCase(field.string, "true")) {
                 result.external = true;
             } else if (!std.ascii.eqlIgnoreCase(field.string, "false")) return error.InvalidExternalNetwork;
+        } else if (std.mem.eql(u8, key, "ipam")) {
+            _ = try pool(field);
+            result.ipam_value = field;
         } else if (std.mem.eql(u8, key, "driver")) {
             if (field != .string or !std.mem.eql(u8, field.string, "bridge")) return error.UnsupportedNetworkDriver;
             result.driver = field.string;
@@ -58,7 +73,8 @@ fn definition(arena: Allocator, project: Str, key: Str, spec: Declaration) !Valu
     try config.put(arena, "name", .{ .string = id });
     if (spec.driver) |driver| try config.put(arena, "driver", .{ .string = driver });
     if (spec.external) try config.put(arena, "external", .{ .bool = true });
-    try config.put(arena, "ipam", .{ .object = .empty });
+    if (spec.external and spec.ipam_value != null) return error.UnsupportedIPAM;
+    try config.put(arena, "ipam", spec.ipam_value orelse .{ .object = .empty });
     return .{ .object = config };
 }
 
@@ -100,8 +116,7 @@ pub fn membership(arena: Allocator, value: Value) !Value {
         .object => |obj| {
             for (obj.keys(), obj.values()) |key, item| {
                 try wire.validateNetwork(key);
-                if (item != .null and (item != .object or item.object.count() != 0))
-                    return error.UnsupportedNetworkAttachmentOptions;
+                _ = try requestedAddress(item);
             }
             map = obj;
         },
@@ -111,12 +126,47 @@ pub fn membership(arena: Allocator, value: Value) !Value {
     return .{ .object = map };
 }
 
+fn requestedAddress(item: Value) !u32 {
+    if (item == .null or (item == .object and item.object.count() == 0)) return 0;
+    if (item != .object or item.object.count() != 1) return error.UnsupportedNetworkAttachmentOptions;
+    const ip = item.object.get("ipv4_address") orelse return error.UnsupportedNetworkAttachmentOptions;
+    if (ip != .string) return error.InvalidIPv4Address;
+    return ipam.parse(ip.string);
+}
+
+fn assignment(arena: Allocator, project: Map, key: Str, service: Map, config: Value) !?ipam.Request {
+    const subnet = try pool(config.object.get("ipam").?);
+    const wanted = try requestedAddress(service.get("networks").?.object.get(key) orelse return error.UndefinedNetwork);
+    const range = subnet orelse {
+        if (wanted != 0) return error.StaticAddressNeedsSubnet;
+        return null;
+    };
+    var reserved: std.ArrayList(u32) = .empty;
+    for (project.get("services").?.object.values()) |svc| {
+        const nets = svc.object.get("networks") orelse continue;
+        const ip = try requestedAddress(nets.object.get(key) orelse continue);
+        if (ip == 0) continue;
+        try range.check(ip);
+        if (std.mem.indexOfScalar(u32, reserved.items, ip) != null) return error.DuplicateIPAddress;
+        try reserved.append(arena, ip);
+    }
+    return .{ .pool = range, .ip = wanted, .reserved = reserved.items };
+}
+
 pub const Attachment = struct {
+    allocation: ?ipam.Request = null,
     primary: Str,
     layout: Str = "",
     membership: u8 = 1,
     pub fn hashInto(self: Attachment, hash: *std.crypto.hash.sha2.Sha256, named: bool) void {
         if (named) hash.update(self.primary);
+        if (self.allocation) |req| {
+            hash.update("ipam-v1");
+            hash.update(&ipam.bytes(req.pool.network));
+            hash.update(&.{req.pool.prefix});
+            hash.update(&ipam.bytes(req.pool.gateway));
+            hash.update(&ipam.bytes(req.ip));
+        }
         if (self.layout.len != 0) {
             hash.update("\x00bridges\x00");
             hash.update(self.layout);
@@ -124,6 +174,10 @@ pub const Attachment = struct {
         }
     }
 
+    pub fn validate(self: Attachment, snapshot: wire.Snapshot, vip: u16, named: bool) !void {
+        if (named and !snapshot.named_networks) return error.NamedNetworkUnavailable;
+        if (self.allocation != null and (!snapshot.ipv4_ipam or vip != 0)) return error.UnsupportedIPAM;
+    }
     pub fn custom(self: Attachment, project: Str) bool {
         return self.layout.len != 0 or self.primary.len != project.len + "_default".len or
             !std.mem.startsWith(u8, self.primary, project) or !std.mem.endsWith(u8, self.primary, "_default");
@@ -133,13 +187,14 @@ pub const Attachment = struct {
 pub fn attachment(arena: Allocator, project: Map, service: Map, multi_bridge: bool) !Attachment {
     const members = service.get("networks") orelse return .{ .primary = "" };
     const networks = project.get("networks").?.object;
-    if (networks.count() == 1) return .{ .primary = projectName(project) };
+    if (networks.count() == 1) return .{ .primary = projectName(project), .allocation = try assignment(arena, project, networks.keys()[0], service, networks.values()[0]) };
     if (!multi_bridge) return error.MultipleBridgeNetworksUnsupported;
     if (networks.count() > 8) return error.TooManyNetworks;
     if (external(project)) return error.UnsupportedExternalNetwork;
     var names: [8]Str = undefined;
     var bits: u8 = 0;
     for (networks.keys(), networks.values(), 0..) |key, config, i| {
+        if (try pool(config.object.get("ipam").?) != null or try requestedAddress(members.object.get(key) orelse .null) != 0) return error.UnsupportedIPAM;
         names[i] = config.object.get("name").?.string;
         for (names[0..i]) |prev| if (std.mem.eql(u8, prev, names[i])) return error.DuplicateNetworkName;
         if (members.object.contains(key)) bits |= @as(u8, 1) << @intCast(i);

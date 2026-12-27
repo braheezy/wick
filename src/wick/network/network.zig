@@ -273,7 +273,7 @@ pub fn router() !void {
     if (linux.write(fd, "1", 1) != 1) return error.Forwarding;
 }
 
-pub fn outbound(standalone: bool, membership: u8, egress: bool) !void {
+pub fn outbound(standalone: bool, membership: u8, egress: bool, endpoint: ?@import("ipam.zig").Endpoint, slot: u16) !void {
     // RTF_REJECT keeps the other bridge and the router's relay ports
     // unreachable. The default route is installed last.
     const dns = @import("discovery.zig");
@@ -287,6 +287,7 @@ pub fn outbound(standalone: bool, membership: u8, egress: bool) !void {
             try addRoute(null, .{ 10, dns.subnet(@intCast(lane)), 0, 0 });
     }
     try addRoute(null, link.guest);
+    if (endpoint) |ep| return @import("bridge.zig").defaultRoute(@import("ipam.zig").bytes(ep.pool.gateway), dns.addresses[slot]);
     try addRoute(gw, null);
 }
 

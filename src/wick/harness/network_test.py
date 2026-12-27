@@ -82,12 +82,18 @@ networks:
 """)
         (home / "split.yaml").write_text("""
 services:
-  router: {image: busybox:1.37, networks: [front, back]}
+  router: {image: busybox:1.37, command: ["sleep", "120"], networks: [front, back]}
 networks:
   front: {}
   back: {}
 """)
         assert set(stack("split", "config", "--networks").splitlines()) == {"front", "back"}
+        stack("split", "up", "-d")
+        info = json.loads(run("inspect", "split-router-1"))[0]
+        assert set(info["NetworkSettings"]["Networks"]) == {"split_front", "split_back"}
+        stack("split", "down", "-t", "0")
+        split = home / "split.yaml"
+        split.write_text(split.read_text().replace("front: {}", "front: {ipam: {config: [{subnet: 172.20.0.0/24}]}}"))
         stack("split", "up", "-d", fail=True)
         assert not stack("split", "ps", "-q").strip()
         stack("private", "up", "-d")

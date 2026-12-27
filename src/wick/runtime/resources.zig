@@ -20,6 +20,8 @@ group: Str = "",
 cmd: Str,
 names: std.ArrayList(Str) = .empty,
 driver: ?Str = null,
+subnet: ?Str = null,
+gateway: ?Str = null,
 file: Str = "-",
 template: ?Str = null,
 all: bool = false,
@@ -73,11 +75,21 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
     if (eq(u8, o.cmd, "create")) {
         if (names.len != 1) return error.InvalidArguments;
         const driver = o.driver orelse if (eq(u8, o.group, "network")) @as(Str, "bridge") else "local";
-        const data = try o.call("POST", try fmt(a, "{s}/create", .{base}), try u.json(a, .{ .Name = names[0], .Driver = driver, .Labels = o.labels }));
+        const data = try o.call("POST", try fmt(a, "{s}/create", .{base}), try o.createBody(names[0], driver));
         return u.line(a, u.field(data, "Id") catch names[0]);
     }
     if (eq(u8, o.cmd, "history")) return o.render(try o.call("GET", try fmt(a, "/images/{s}/history", .{names[0]}), ""));
     try o.container(names);
+}
+fn createBody(o: *Options, name: Str, driver: Str) !Str {
+    if (o.subnet) |subnet| {
+        const ipam = @import("../network/ipam.zig");
+        const range = try ipam.Pool.init(subnet, o.gateway);
+        var buf: [15]u8 = undefined;
+        return u.json(o.a, .{ .Name = name, .Driver = driver, .Labels = o.labels, .IPAM = .{ .Driver = "default", .Config = .{.{ .Subnet = subnet, .Gateway = ipam.text(&buf, range.gateway) }} } });
+    }
+    if (o.gateway != null) return error.InvalidSubnet;
+    return u.json(o.a, .{ .Name = name, .Driver = driver, .Labels = o.labels });
 }
 fn parse(o: *Options, args: *u.Args) !void {
     const a = o.a;
@@ -91,6 +103,10 @@ fn parse(o: *Options, args: *u.Args) !void {
             o.template = try args.value(arg);
         } else if (u.is(k, "-d", "--driver")) {
             o.driver = try args.value(arg);
+        } else if (u.is(k, "--subnet", "--gateway")) {
+            const dest = if (eq(u8, k, "--subnet")) &o.subnet else &o.gateway;
+            if (dest.* != null) return error.UnsupportedIPAM;
+            dest.* = try args.value(arg);
         } else if (u.is(k, "-o", "--output") or u.is(k, "-i", "--input")) {
             o.file = try args.value(arg);
         } else if (eq(u8, k, "--filter") or (eq(u8, k, "-f") and eq(u8, o.cmd, "ls"))) {

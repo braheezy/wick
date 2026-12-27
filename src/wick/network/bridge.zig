@@ -11,6 +11,7 @@ const Bridge = @This();
 fd: i32 = -1,
 rotation: dns.Rotation = .{},
 forward: @import("Forward.zig") = .{},
+custom_gateway: u32 = 0,
 indices: [9]i32 = @splat(0),
 
 // Default published services use a separate /22 with no Compose DNS.
@@ -62,9 +63,9 @@ fn init(self: *Bridge, id: u8) !void {
     @memcpy(req.ifru.hwaddr.data[0..6], &[_]u8{ 2, 0, 0, 0, 1, 1 + id });
     if (linux.ioctl(fd, linux.SIOCSIFHWADDR, @intFromPtr(&req)) != 0) return error.BridgeAddress;
     if (linux.ioctl(fd, linux.SIOCGIFINDEX, @intFromPtr(&req)) != 0) return error.BridgeIndex;
-    var gateway = dns.gateway;
-    gateway[1] += id;
-    try net.configureSubnet(name, gateway, dns.mask);
+    var router = dns.gateway;
+    router[1] += id;
+    try net.configureSubnet(name, router, dns.mask);
     if (id != 0) {
         self.indices[id] = req.ifru.ivalue;
         _ = linux.close(fd);
@@ -81,7 +82,7 @@ fn init(self: *Bridge, id: u8) !void {
     self.indices[0] = req.ifru.ivalue;
 }
 
-pub fn respond(self: *Bridge, names: [][]const u8, memberships: []const u8, virtual: []const u8) void {
+pub fn respond(self: *Bridge, names: [][]const u8, memberships: []const u8, resolved: [][4]u8, virtual: []const u8) void {
     var buf: [512]u8 = undefined;
     var from: linux.sockaddr.in = undefined;
     var len: linux.socklen_t = @sizeOf(linux.sockaddr.in);
@@ -92,12 +93,14 @@ pub fn respond(self: *Bridge, names: [][]const u8, memberships: []const u8, virt
     if (host < 2 or host - 2 >= names.len) return;
     const bits = memberships[host - 2];
     if (bits == 0 or !std.mem.eql(u8, &ip, &dns.endpoint(host - 2, @ctz(bits)))) return;
-    var lanes: [dns.addresses.len]u8 = @splat(0);
+
     for (memberships, names, 0..) |other, *name, i| {
         const shared = other & bits;
-        if (shared == 0) name.* = "" else lanes[i] = @ctz(shared);
+        if (shared == 0) {
+            name.* = "";
+        } else if (resolved[i][0] == 0) resolved[i] = dns.endpoint(i, @ctz(shared));
     }
-    const reply = dns.scoped(&self.rotation, &buf, size, names, virtual, lanes[0..names.len]) orelse {
+    const reply = dns.scoped(&self.rotation, &buf, size, names, virtual, resolved) orelse {
         self.forward.submit(self.fd, from, buf[0..size]);
         return;
     };
@@ -147,6 +150,22 @@ comptime {
     std.debug.assert(@offsetOf(Request, "info") == 44 and @sizeOf(Request) == 112);
 }
 
+// The per-slot /22 stays the transport for the resolver, egress and port
+// relays. Only the service namespaces install connected IPAM subnet routes.
+// Linux v6.12.121 net/ipv4/devinet.c devinet_ioctl, SIOCSIFADDR aliases.
+pub fn gateway(self: *Bridge, ip: u32) !void {
+    if (self.custom_gateway == ip) return;
+    if (self.custom_gateway != 0) {
+        var req = net.interface("wick0:ipam");
+        if (linux.ioctl(self.fd, linux.SIOCSIFFLAGS, @intFromPtr(&req)) != 0) return error.GatewayRemoval;
+        self.custom_gateway = 0;
+    }
+    if (ip != 0) {
+        try net.configureSubnet("wick0:ipam", @import("ipam.zig").bytes(ip), @splat(255));
+        self.custom_gateway = ip;
+    }
+}
+
 pub fn attach(self: *Bridge, pid: i32, slot_index: u16, isolated: bool, membership: u8) !void {
     if (isolated) return self.connect(pid, slot_index, 1, 0);
     if (self.indices[0] == 0) try self.init(0);
@@ -165,6 +184,23 @@ fn connect(self: *Bridge, pid: i32, slot_index: u16, id: u8, lane: u8) !void {
     peer.mac[2] = id;
     const request = Request{ .index = self.indices[id], .info = .{ .data = .{ .peer = peer } } };
     try submit(std.mem.asBytes(&request));
+}
+
+// Linux v6.12.121 include/uapi/linux/rtnetlink.h, RTM_NEWROUTE.
+// Use the configured gateway for the default route. RTA_PREFSRC keeps
+// replies on the slot transport that libslirp routes back to the VM.
+pub fn defaultRoute(router: [4]u8, source: [4]u8) !void {
+    const Route = extern struct {
+        header: abi.struct_nlmsghdr = .{ .nlmsg_len = @sizeOf(@This()), .nlmsg_type = abi.RTM_NEWROUTE, .nlmsg_flags = linux.NLM_F_REQUEST | linux.NLM_F_CREATE | linux.NLM_F_EXCL | linux.NLM_F_ACK, .nlmsg_seq = 1 },
+        route: abi.struct_rtmsg = .{ .rtm_family = linux.AF.INET, .rtm_table = abi.RT_TABLE_MAIN, .rtm_protocol = abi.RTPROT_BOOT, .rtm_scope = abi.RT_SCOPE_UNIVERSE, .rtm_type = abi.RTN_UNICAST },
+        via: abi.struct_rtattr = attr(abi.RTA_GATEWAY, 4),
+        gateway_ip: [4]u8,
+        preferred: abi.struct_rtattr = attr(abi.RTA_PREFSRC, 4),
+        ip: [4]u8,
+    };
+    comptime std.debug.assert(@sizeOf(Route) == 44 and @offsetOf(Route, "via") == 28);
+    const req = Route{ .gateway_ip = router, .ip = source };
+    try submit(std.mem.asBytes(&req));
 }
 
 fn submit(bytes: []const u8) !void {

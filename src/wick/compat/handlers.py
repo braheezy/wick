@@ -22,7 +22,7 @@ COMPOSE = {
 
 
 PROCESS = "env interactive tty user workdir"
-CREATE = PROCESS + " memory cpus pids-limit hostname stop-signal entrypoint label name net network pid platform privileged publish rm volume"
+CREATE = PROCESS + " memory cpus pids-limit hostname ip stop-signal entrypoint label name net network pid platform privileged publish rm volume"
 LIST = "all filter format no-trunc quiet"
 DOCKER = {
     "attach": "no-stdin",
@@ -80,6 +80,8 @@ for group in ("network", "volume"):
     DOCKER[group + " create"] = "driver label"
     DOCKER[group + " ls"] = "filter format quiet"
     DOCKER[group + " rm"] = "force"
+
+DOCKER["network create"] += " subnet gateway"
 
 # Equivalent entry points use a single handler and flag policy.
 REDIRECT = {"container ls": "ps", "image ls": "images", "image rm": "rmi",

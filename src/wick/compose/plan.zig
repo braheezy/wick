@@ -595,6 +595,9 @@ const Template = struct {
 
     fn create(self: *const Template, arena: Allocator, number: u16, reserved: Names, alias: ?Str) !Request {
         var owner = self.request.owner;
+        if (owner.allocation) |req| {
+            if (req.ip != 0 and (number != 1 or alias != null)) return error.DuplicateIPAddress;
+        }
         owner.number = number;
         if (alias) |key| owner.service = key;
         var result = self.request;
@@ -676,7 +679,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const network_name = attachment.primary;
     const mode = try network.mode(in.project, in.snapshot, network_name);
     const custom = private and attachment.custom(name);
-    if (custom and !in.snapshot.named_networks) return error.NamedNetworkUnavailable;
+    try attachment.validate(in.snapshot, vip, custom);
     const user = try processOption(service, "user", in.snapshot.image_users, error.ImageUsersUnavailable);
     const Policy = @import("../container/restart.zig");
     const policy = if (service.get("restart")) |v| try Policy.parse(v.string) else Policy{};
@@ -739,6 +742,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const owner = wire.Owner{
         .container_name = if (container_name) |v| v.string else null,
         .network = if (custom) network_name else "",
+        .allocation = attachment.allocation,
         .layout = attachment.layout,
         .membership = attachment.membership,
         .project = name,

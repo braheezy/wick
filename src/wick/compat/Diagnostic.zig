@@ -91,6 +91,13 @@ pub fn isCompatibilityError(err: anyerror) bool {
 
 fn failure(out: *std.Io.Writer, err: anyerror) !void {
     const reason: ?Str = switch (err) {
+        error.InvalidSubnet => " needs an aligned IPv4 subnet with a prefix from /8 to /30.",
+        error.DuplicateIPAddress => " cannot assign the same IPv4 address to multiple containers.",
+        error.NetworkOverlap => " cannot use a subnet overlapping loopback or Wick’s internal networks.",
+        error.InvalidGateway => " needs a usable gateway address within the subnet.",
+        error.AddressOutsidePool => " needs a service IPv4 address inside the subnet, excluding the network, gateway and broadcast addresses.",
+        error.StaticAddressNeedsSubnet => " needs a network with an IPv4 subnet to assign a static address.",
+        error.UnsupportedIPAM => " supports one IPv4 subnet on a single bridge with the default IPAM driver and no service VIP.",
         error.NetworkInUse => " cannot use a second private network. Wick currently supports one active Compose bridge.",
         error.InvalidVolumeTarget => " cannot mount at this container path. Use an absolute path outside /proc with no empty, '.' or '..' components below the root.",
         error.PortPermissionDenied => " cannot publish this port because macOS denied permission. Choose a host port above 1023 and keep the container port unchanged.",
