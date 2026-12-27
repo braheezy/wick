@@ -133,7 +133,9 @@ fn line(e: Event, out: *std.Io.Writer) !void {
     }
     if (mode == .layers and e.build != null) {
         const b = e.build.?;
-        return out.print("build {s} #{d} {s} {s}  {f}\n", .{ e.name, b.step, b.operation, @tagName(b.state), b });
+        try out.print("build {s} ", .{e.name});
+        try b.writeStep(out);
+        return out.print("  {f}\n", .{b});
     }
     if (mode == .layers and e.resource())
         return out.print("{s} {s} {s}\n", .{ e.action, e.name, e.detail });

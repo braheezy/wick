@@ -6,10 +6,15 @@ const Vertex = p.tags.Vertex;
 const Str = []const u8;
 const Build = @This();
 const Phase = enum { pending, running, done, cached, failed };
-const State = struct { number: u32, phase: Phase, operation: Str };
+const State = struct { number: u32, phase: Phase, operation: Str, task: Str, position: Position };
 const limit = 16384;
 
+const Position = struct { index: u16 = 0, total: u16 = 0 };
+
 pub const Sample = struct {
+    task: Str = "",
+    position: Position = .{},
+
     step: u32,
     state: Phase,
     operation: Str,
@@ -20,6 +25,19 @@ pub const Sample = struct {
     cached: u32,
     failed: u32,
     limited: bool,
+
+    pub fn writeStep(self: Sample, out: *std.Io.Writer) !void {
+        const status: Str = switch (self.state) {
+            .pending => "Queued",
+            .running => "Running",
+            .cached => "Cached",
+            .done => "Done",
+            .failed => "Failed",
+        };
+        try out.print("#{d} {s}  ", .{ self.step, status });
+        if (self.position.total != 0) try out.print("[{d}/{d}] ", .{ self.position.index, self.position.total });
+        try out.writeAll(if (self.task.len != 0) self.task else self.operation);
+    }
 
     pub fn format(self: Sample, out: *std.Io.Writer) !void {
         try out.print("{d} done, {d} active, {d} cached", .{ self.completed, self.running, self.cached });
@@ -35,9 +53,59 @@ cached: u32 = 0,
 failed: u32 = 0,
 limited: bool = false,
 
-// Return static labels only. Never copy stage names, image references or commands.
-fn operation(name: Str) Str {
-    const text = if (std.mem.findScalar(u8, name, ']')) |i| std.mem.trimStart(u8, name[i + 1 ..], " ") else name;
+// BuildKit may include expanded arguments and credentials. Extract only
+// numeric stage progress and known, static descriptions from vertex names.
+fn position(prefix: Str) Position {
+    const last = std.mem.lastIndexOfScalar(u8, prefix, ' ') orelse return .{};
+    const counts = prefix[last + 1 ..];
+    const slash = std.mem.findScalar(u8, counts, '/') orelse return .{};
+    const index = std.fmt.parseInt(u16, counts[0..slash], 10) catch return .{};
+    const total = std.fmt.parseInt(u16, counts[slash + 1 ..], 10) catch return .{};
+    if (index == 0 or index > total) return .{};
+    return .{ .index = index, .total = total };
+}
+
+fn describe(text: Str) Str {
+    const tasks = [_][2]Str{
+        .{ "RUN npm ci", "Install locked dependencies (npm ci)" },
+        .{ "RUN npm install", "Install dependencies (npm install)" },
+        .{ "RUN npm run build", "Build application (npm run build)" },
+        .{ "RUN yarn install", "Install dependencies (yarn install)" },
+        .{ "RUN pnpm install", "Install dependencies (pnpm install)" },
+        .{ "RUN pip install", "Install Python packages (pip)" },
+        .{ "RUN pip3 install", "Install Python packages (pip3)" },
+        .{ "RUN apt-get update", "Refresh package index (apt-get)" },
+        .{ "RUN apt-get install", "Install system packages (apt-get)" },
+        .{ "RUN apk add", "Install Alpine packages (apk)" },
+        .{ "RUN dotnet restore", "Restore .NET dependencies" },
+        .{ "RUN dotnet publish", "Publish .NET application" },
+        .{ "RUN dotnet build", "Build .NET application" },
+        .{ "RUN go mod download", "Download Go modules" },
+        .{ "RUN go build", "Compile Go application" },
+        .{ "RUN cargo build", "Compile Rust application" },
+        .{ "RUN", "Run Dockerfile command" },
+        .{ "COPY --from", "Copy from another stage or image" },
+        .{ "COPY", "Copy files into image" },
+        .{ "ADD", "Add files to image" },
+        .{ "FROM", "Prepare base image" },
+        .{ "WORKDIR", "Set working directory" },
+        .{ "load metadata", "Resolve image metadata" },
+        .{ "load build context", "Load build context" },
+        .{ "load build definition", "Read Dockerfile" },
+        .{ "load .dockerignore", "Read .dockerignore" },
+        .{ "exporting layers", "Export image layers" },
+        .{ "exporting", "Export image" },
+        .{ "writing image", "Write image" },
+        .{ "naming to", "Tag image" },
+    };
+    for (tasks) |pair| {
+        const rest = std.mem.cutPrefix(u8, text, pair[0]) orelse continue;
+        if (rest.len == 0 or rest[0] == ' ' or rest[0] == '=') return pair[1];
+    }
+    return "BuildKit step";
+}
+
+fn operation(text: Str) Str {
     for ([_]Str{ "RUN", "COPY", "ADD", "FROM", "WORKDIR" }) |key| {
         if (std.mem.eql(u8, std.mem.sliceTo(text, ' '), key)) return key;
     }
@@ -77,9 +145,12 @@ pub fn observe(self: *Build, arena: std.mem.Allocator, data: Str) !?Sample {
     }
     const state = existing orelse blk: {
         const number = self.seen.count() + 1;
-        const label = operation(try p.get(data, Vertex.name));
+        const name = try p.get(data, Vertex.name);
+        const end = if (std.mem.startsWith(u8, name, "[")) std.mem.findScalar(u8, name, ']') else null;
+        const text = if (end) |i| std.mem.trimStart(u8, name[i + 1 ..], " ") else name;
+        const pos: Position = if (end) |i| position(name[0..i]) else .{};
         const value = try self.seen.getOrPut(arena, hash);
-        value.value_ptr.* = .{ .number = number, .phase = .pending, .operation = label };
+        value.value_ptr.* = .{ .number = number, .phase = .pending, .operation = operation(text), .task = describe(text), .position = pos };
         break :blk value.value_ptr;
     };
     // Ignore replayed snapshots and late starts. A final cache hit can
@@ -93,7 +164,7 @@ pub fn observe(self: *Build, arena: std.mem.Allocator, data: Str) !?Sample {
     if (next == .cached) self.cached += 1;
     if (next == .cached or next == .done) self.completed += 1;
     if (next == .failed) self.failed += 1;
-    return .{ .step = state.number, .state = next, .operation = state.operation, .discovered = existing == null, .observed = self.seen.count(), .running = self.running, .completed = self.completed, .cached = self.cached, .failed = self.failed, .limited = self.limited };
+    return .{ .step = state.number, .state = next, .operation = state.operation, .task = state.task, .position = state.position, .discovered = existing == null, .observed = self.seen.count(), .running = self.running, .completed = self.completed, .cached = self.cached, .failed = self.failed, .limited = self.limited };
 }
 
 test "BuildKit tracks parallel steps, replays and late cache hits without command text" {
@@ -107,6 +178,10 @@ test "BuildKit tracks parallel steps, replays and late cache hits without comman
     try first.put(Vertex.name, "[secret-stage 1/2] RUN echo secret");
     const pending = (try build.observe(a, first.data())).?;
     try t.expectEqualStrings("RUN", pending.operation);
+    try t.expectEqual(1, pending.position.index);
+    try t.expectEqual(2, pending.position.total);
+    try t.expectEqualStrings("Install dependencies (npm install)", describe("RUN npm install --token=secret"));
+    try t.expectEqualStrings("Prepare base image", describe("FROM registry/private@sha256:abc"));
     try t.expectEqual(0, pending.running);
     try t.expect(std.mem.find(u8, try std.json.Stringify.valueAlloc(a, pending, .{}), "secret") == null);
     try first.put(Vertex.started, "");

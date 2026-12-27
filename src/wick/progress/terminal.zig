@@ -466,7 +466,10 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
             if (r.build != null and r.phase == .progress and detail_lines > 0) {
                 const sample = r.build.?;
                 var buf: [96]u8 = undefined;
-                const text = try std.fmt.bufPrint(&buf, "    #{d} {s} {s}  ({d} observed)", .{ sample.step, sample.operation, @tagName(sample.state), sample.observed });
+                var line = Writer.fixed(&buf);
+                try line.writeAll("    ");
+                try sample.writeStep(&line);
+                const text = line.buffered();
                 const shown = text[0..@min(text.len, width - 1)];
                 const end = std.mem.findScalar(u8, shown[4..], ' ') orelse (shown.len - 4);
                 try out.print("{s}{s}{s}{s}\n", .{ self.paint(buildTint(r.name(), sample.step)), shown[0 .. 4 + end], self.paint("\x1b[0m"), shown[4 + end ..] });
@@ -735,6 +738,8 @@ test "build frame shows observed activity and preserves a cache summary" {
         .step = 3,
         .state = .running,
         .operation = "COPY",
+        .task = "Copy files into image",
+        .position = .{ .index = 2, .total = 5 },
         .observed = 4,
         .running = 1,
         .completed = 2,
@@ -751,7 +756,7 @@ test "build frame shows observed activity and preserves a cache summary" {
     var bytes: [1024]u8 = undefined;
     var out = Writer.fixed(&bytes);
     try view.frame(&out, .{ 12, 90 }, 100, false);
-    for ([_]Str{ "2 done, 1 active, 1 cached", "#3 COPY running", "4 observed" }) |text|
+    for ([_]Str{ "2 done, 1 active, 1 cached", "#3 Running  [2/5] Copy files into image" }) |text|
         try std.testing.expect(std.mem.find(u8, out.buffered(), text) != null);
     view.update(.{ .action = "build", .name = "api", .phase = .completed }, 200);
     out = Writer.fixed(&bytes);

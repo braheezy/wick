@@ -154,12 +154,15 @@ both registry traffic and disk usage. Reusable guest bases skip the bar.
 
 Wick counts distinct BuildKit vertices per target. The live row shows
 completed, active and cached steps. A second line, when space permits,
-shows the latest transition and how many steps have been observed.
+shows the step number, state and task, e.g. `#6 Running  [3/5] Install
+locked dependencies (npm ci)`. The fraction comes from BuildKit's stage
+position and is omitted when unavailable.
 More steps may appear during a build, so the display omits a percentage.
 The final summary retains the observed step and cache counts.
 
 JSON build progress adds a `build` object with a solve-local step number,
-state, operation and counts. Cached steps count toward completion.
+state, operation, task, position and counts. A zero position means BuildKit
+provided no usable stage fraction. Cached steps count toward completion.
 The tracker stores up to 16,384 vertices per solve. Later updates to tracked
 vertices set `limited` if additional vertices were skipped. Operation labels
 come from a fixed vocabulary to avoid exposing Dockerfile arguments.
