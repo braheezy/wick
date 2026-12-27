@@ -6,13 +6,14 @@ const Vertex = p.tags.Vertex;
 const Str = []const u8;
 const Build = @This();
 const Phase = enum { pending, running, done, cached, failed };
-const State = struct { number: u32, phase: Phase, operation: Str, task: Str, position: Position };
+const State = struct { number: u32, phase: Phase, operation: Str, task: Str, command: Str, position: Position };
 const limit = 16384;
 
 const Position = struct { index: u16 = 0, total: u16 = 0 };
 
 pub const Sample = struct {
     task: Str = "",
+    command: Str = "",
     position: Position = .{},
 
     step: u32,
@@ -65,8 +66,13 @@ fn position(prefix: Str) Position {
     return .{ .index = index, .total = total };
 }
 
-fn describe(text: Str) Str {
+// Only display known command prefixes. BuildKit names can contain
+// expanded credentials, build arguments and arbitrary terminal controls.
+fn description(text: Str) [2]Str {
     const tasks = [_][2]Str{
+        .{ "RUN mvn dependency:go-offline", "Download Maven dependencies" },
+        .{ "RUN mvn install", "Install Maven project" },
+        .{ "RUN mvn package", "Package Maven project" },
         .{ "RUN npm ci", "Install locked dependencies (npm ci)" },
         .{ "RUN npm install", "Install dependencies (npm install)" },
         .{ "RUN npm run build", "Build application (npm run build)" },
@@ -100,9 +106,20 @@ fn describe(text: Str) Str {
     };
     for (tasks) |pair| {
         const rest = std.mem.cutPrefix(u8, text, pair[0]) orelse continue;
-        if (rest.len == 0 or rest[0] == ' ' or rest[0] == '=') return pair[1];
+        if (rest.len == 0 or rest[0] == ' ' or rest[0] == '=') return pair;
     }
-    return "BuildKit step";
+    return .{ "", "BuildKit step" };
+}
+
+fn commandLabel(text: Str, prefix: Str) Str {
+    if (std.mem.startsWith(u8, prefix, "RUN ")) return prefix;
+    if (!std.mem.eql(u8, prefix, "RUN")) return "";
+    // Never echo arbitrary executables, flags or environment assignments.
+    const tool = std.mem.sliceTo(std.mem.trimStart(u8, text[3..], " "), ' ');
+    inline for (.{ "sh", "bash", "for", "if", "set", "echo", "curl", "wget", "chmod", "mkdir", "cp", "make", "cmake", "mvn", "./mvnw", "gradle", "./gradlew", "npm", "yarn", "pnpm", "node", "pip", "python", "python3", "cargo", "go", "dotnet", "apt-get", "apk" }) |name| {
+        if (std.mem.eql(u8, tool, name)) return "RUN " ++ name ++ " ...";
+    }
+    return "RUN ...";
 }
 
 fn operation(text: Str) Str {
@@ -149,8 +166,9 @@ pub fn observe(self: *Build, arena: std.mem.Allocator, data: Str) !?Sample {
         const end = if (std.mem.startsWith(u8, name, "[")) std.mem.findScalar(u8, name, ']') else null;
         const text = if (end) |i| std.mem.trimStart(u8, name[i + 1 ..], " ") else name;
         const pos: Position = if (end) |i| position(name[0..i]) else .{};
+        const task = description(text);
         const value = try self.seen.getOrPut(arena, hash);
-        value.value_ptr.* = .{ .number = number, .phase = .pending, .operation = operation(text), .task = describe(text), .position = pos };
+        value.value_ptr.* = .{ .number = number, .phase = .pending, .operation = operation(text), .task = task[1], .command = commandLabel(text, task[0]), .position = pos };
         break :blk value.value_ptr;
     };
     // Ignore replayed snapshots and late starts. A final cache hit can
@@ -164,7 +182,7 @@ pub fn observe(self: *Build, arena: std.mem.Allocator, data: Str) !?Sample {
     if (next == .cached) self.cached += 1;
     if (next == .cached or next == .done) self.completed += 1;
     if (next == .failed) self.failed += 1;
-    return .{ .step = state.number, .state = next, .operation = state.operation, .task = state.task, .position = state.position, .discovered = existing == null, .observed = self.seen.count(), .running = self.running, .completed = self.completed, .cached = self.cached, .failed = self.failed, .limited = self.limited };
+    return .{ .step = state.number, .state = next, .operation = state.operation, .task = state.task, .command = state.command, .position = state.position, .discovered = existing == null, .observed = self.seen.count(), .running = self.running, .completed = self.completed, .cached = self.cached, .failed = self.failed, .limited = self.limited };
 }
 
 test "BuildKit tracks parallel steps, replays and late cache hits without command text" {
@@ -180,8 +198,10 @@ test "BuildKit tracks parallel steps, replays and late cache hits without comman
     try t.expectEqualStrings("RUN", pending.operation);
     try t.expectEqual(1, pending.position.index);
     try t.expectEqual(2, pending.position.total);
-    try t.expectEqualStrings("Install dependencies (npm install)", describe("RUN npm install --token=secret"));
-    try t.expectEqualStrings("Prepare base image", describe("FROM registry/private@sha256:abc"));
+    try t.expectEqualStrings("Install dependencies (npm install)", description("RUN npm install --token=secret")[1]);
+    try t.expectEqualStrings("Prepare base image", description("FROM registry/private@sha256:abc")[1]);
+    try t.expectEqualStrings("RUN npm ci", description("RUN npm ci --token=secret")[0]);
+    try t.expectEqualStrings("RUN echo ...", pending.command);
     try t.expectEqual(0, pending.running);
     try t.expect(std.mem.find(u8, try std.json.Stringify.valueAlloc(a, pending, .{}), "secret") == null);
     try first.put(Vertex.started, "");

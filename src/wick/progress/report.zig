@@ -69,7 +69,8 @@ fn draw(ms: u64, final: bool) void {
     if (display) |*view| {
         if (!final and ms -| last_ms < 90) return;
         last_ms = ms;
-        var buf: [8192]u8 = @splat(0);
+        // SAFETY: Only the prefix produced by the fixed writer reaches stdout.
+        var buf: [65536]u8 = undefined;
         var out = std.Io.Writer.fixed(&buf);
         view.frame(&out, @import("../runtime/terminal.zig").size(), ms, final) catch {
             broken = true;
@@ -371,6 +372,17 @@ const BuildLine = struct {
     }
 
     fn flush(self: *BuildLine, target: Str) !void {
+        if (self.step) |number| {
+            lock();
+            defer unlock();
+            if (display) |*view| {
+                if (!broken and view.buildLog(target, number, self.pending[0..self.used])) {
+                    self.used = 0;
+                    if (thread == null) draw(now(), false);
+                    return;
+                }
+            }
+        }
         var buf: [rendered_limit + 256]u8 = undefined;
         var scratch: [rendered_limit]u8 = undefined;
         const payload = highlight(&scratch, self.pending[0..self.used], color);

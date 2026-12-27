@@ -142,6 +142,11 @@ details first. Use `--progress=layers` to see the active layer's position,
 short digest, status and available byte counts. Redirecting that mode emits
 plain layer records. Older engines fall back to per-layer bars.
 
+When space permits, a second row tracks manifest order independently
+of byte progress. In `2/4 layers  [◆█◒─]`, the first layer was cached,
+the second pulled, the third is active and the last is waiting. Long
+manifests use a sliding window with arrows at clipped ends.
+
 Container creation shows elapsed time during host preparation. During
 start, the service row shows **Extracting** with uncompressed tar bytes
 processed, total bytes and average rate. The guest counts the apply pass
@@ -153,9 +158,10 @@ both registry traffic and disk usage. Reusable guest bases skip the bar.
 ### BuildKit steps
 
 Wick counts distinct BuildKit vertices per target. The live row shows
-completed, active and cached steps. A second line, when space permits,
-shows the step number, state and task, e.g. `#6 Running  [3/5] Install
-locked dependencies (npm ci)`. The fraction comes from BuildKit's stage
+completed, active and cached steps. When space permits, each active step has a
+header such as `#6 Running  [3/5] RUN npm ci`. Known commands use a
+fixed prefix. Other steps show a task description to keep expanded
+arguments out of the header. The fraction comes from BuildKit's stage
 position and is omitted when unavailable.
 More steps may appear during a build, so the display omits a percentage.
 The final summary retains the observed step and cache counts.
@@ -166,11 +172,11 @@ provided no usable stage fraction. Cached steps count toward completion.
 The tracker stores up to 16,384 vertices per solve. Later updates to tracked
 vertices set `limited` if additional vertices were skipped. Operation labels
 come from a fixed vocabulary to avoid exposing Dockerfile arguments.
-Build logs and diagnostics go to stderr. With interactive progress and a
-terminal on stderr, build lines show the target and solve-local step number
-(e.g. `web #4  Downloading`). The target uses a different color from its
-runtime logs. The step color matches the live detail row. Two spaces separate
-the prefix from normal-brightness output. An unknown step appears as `#?`.
+When stdout and stderr are interactive, up to four concurrent steps
+per target each retain three recent lines in the live frame. The timer
+refreshes the frame independently of log volume. Successful steps collapse
+and failed steps keep their tail when space permits. Unmatched logs and
+diagnostics still go to stderr. Use `--progress=plain` for full logs.
 Each solve buffers up to eight partial lines of 8 KiB by step. A ninth
 active step flushes a fragment before reusing its buffer.
 Plain and redirected logs retain the original bytes. Redirected

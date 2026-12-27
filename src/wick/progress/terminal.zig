@@ -50,7 +50,31 @@ const Resource = struct {
     status: [10]u8 = @splat(0),
 };
 
+const Step = struct {
+    sample: ?Build = null,
+    tail: [3][112]u8 = @splat(@splat(0)),
+    count: usize = 0,
+
+    fn append(self: *Step, payload: Str) void {
+        const body = std.mem.trimEnd(u8, payload, "\r");
+        const line = if (std.mem.lastIndexOfScalar(u8, body, '\r')) |i| body[i + 1 ..] else body;
+        if (line.len == 0) return;
+        if (self.count == self.tail.len) {
+            self.tail[0] = self.tail[1];
+            self.tail[1] = self.tail[2];
+            self.count -= 1;
+        }
+        copy(&self.tail[self.count], line);
+        self.count += 1;
+    }
+};
+
+const LayerState = enum { waiting, active, pulled, cached };
+
 const Row = struct {
+    layers: [255]LayerState = @splat(.waiting),
+    steps: [4]Step = @splat(.{}),
+
     group: Group = .Services,
     build: ?Build = null,
     building: bool = false,
@@ -69,6 +93,24 @@ const Row = struct {
     phase: Phase = .started,
     current: u64 = 0,
     total: u64 = 0,
+    fn observe(self: *Row, sample: Build) void {
+        self.build = sample;
+        var free: ?*Step = null;
+        for (&self.steps) |*step| {
+            if (step.sample) |old| {
+                if (old.step != sample.step) continue;
+                if (sample.state == .done or sample.state == .cached) {
+                    step.* = .{};
+                } else step.sample = sample;
+                return;
+            }
+            if (free == null) free = step;
+        }
+        if (sample.state == .running or sample.state == .failed) {
+            if (free) |step| step.sample = sample;
+        }
+    }
+
     fn name(self: *const Row) Str {
         return std.mem.sliceTo(&self.label, 0);
     }
@@ -224,7 +266,7 @@ pub fn update(self: *Terminal, e: Event, now: u64) void {
         copy(&r.label, label);
     }
     r.building = eq(u8, e.action, "build");
-    if (e.build) |sample| r.build = sample;
+    if (e.build) |sample| r.observe(sample);
     if (e.phase == .completed and eq(u8, e.action, "build")) {
         if (r.build) |sample| {
             self.build_steps += sample.observed;
@@ -243,6 +285,9 @@ pub fn update(self: *Terminal, e: Event, now: u64) void {
     }
     if (e.transfer) |sample| {
         r.transfer = sample;
+        if (sample.layer > 0) r.layers[sample.layer - 1] = if (eq(u8, e.detail, "Already exists"))
+            .cached
+        else if (eq(u8, e.detail, "Pull complete")) .pulled else .active;
         if (r.first_ms == null and sample.total > 0 and !eq(u8, e.detail, "Already exists")) r.first_ms = now;
     }
     if (e.reason.len != 0 and e.phase != .failed) {
@@ -425,6 +470,92 @@ fn finalSummary(self: *Terminal, out: *Writer, width: usize, height: usize, now:
     try self.resourceSummary(out, width, height);
 }
 
+pub fn buildLog(self: *Terminal, target: Str, number: u32, payload: Str) bool {
+    for (self.rows[0..self.count]) |*r| {
+        if (!r.building or !eq(u8, r.name(), target)) continue;
+        for (&r.steps) |*step| {
+            const sample = step.sample orelse continue;
+            if (sample.step != number) continue;
+            step.append(payload);
+            return true;
+        }
+        // Late chunks from a completed vertex must not reopen its tail.
+        return number <= (if (r.build) |b| b.observed else 0);
+    }
+    return false;
+}
+
+fn stepDetail(self: *Terminal, out: *Writer, r: *const Row, width: usize, budget: *usize) !void {
+    for (&r.steps) |*step| {
+        const sample = step.sample orelse continue;
+        if (budget.* == 0) return;
+        var buf: [128]u8 = @splat(0);
+        var line = Writer.fixed(&buf);
+        var header = sample;
+        if (header.command.len != 0) header.task = header.command;
+        try header.writeStep(&line);
+        const text = line.buffered();
+        const shown = text[0..@min(text.len, width - 5)];
+        const tint_step = self.paint(buildTint(r.name(), sample.step));
+        const reset = self.paint("\x1b[0m");
+        try out.print("    {s}{s}{s}\n", .{ tint_step, shown, reset });
+        self.lines += 1;
+        budget.* -= 1;
+        const count = @min(budget.*, step.count);
+        for (step.tail[step.count - count .. step.count]) |*raw| {
+            const payload = std.mem.sliceTo(raw, 0);
+            const visible = payload[0..@min(payload.len, width - 9)];
+            var styled: [512]u8 = @splat(0);
+            const content = if (self.color) @import("highlight.zig").render(&styled, visible) else visible;
+            try out.print("      {s}│{s} {s}\n", .{ tint_step, reset, content });
+            self.lines += 1;
+            budget.* -= 1;
+        }
+    }
+}
+
+fn layerMap(self: *Terminal, out: *Writer, r: *const Row, width: usize, now: u64) !void {
+    const cycle = [_]Str{ "◒", "◐", "◓", "◑" };
+    const sample = r.transfer.?;
+    const layers = r.layers[0..sample.layers];
+    var ready: usize = 0;
+    for (layers) |state| {
+        if (state == .pulled or state == .cached) ready += 1;
+    }
+    const cells = @min(layers.len, width - 23, 40);
+    const first: usize = @min(sample.layer -| (cells / 2 + 1), layers.len - cells);
+    try out.print("    {d}/{d} layers  {s}", .{ ready, layers.len, if (first > 0) @as(Str, "‹") else "[" });
+    for (layers[first..][0..cells]) |state| {
+        const glyph: Str = switch (state) {
+            .waiting => "─",
+            .active => cycle[now / 200 % cycle.len],
+            .pulled => "█",
+            .cached => "◆",
+        };
+        const style: Str = switch (state) {
+            .waiting => "\x1b[2m",
+            .active => "\x1b[96m",
+            .pulled => "\x1b[92m",
+            .cached => "\x1b[95m",
+        };
+        try out.print("{s}{s}", .{ self.paint(style), glyph });
+    }
+    try out.print("{s}{s}\n", .{ self.paint("\x1b[0m"), if (first + cells < layers.len) @as(Str, "›") else "]" });
+    self.lines += 1;
+}
+
+fn details(self: *Terminal, out: *Writer, r: *const Row, width: usize, budget: *usize, now: u64) !void {
+    if (r.building) try self.stepDetail(out, r, width, budget);
+    if (r.transfer != null and budget.* > @as(usize, @intFromBool(self.expanded)) and width >= 32) {
+        try self.layerMap(out, r, width, now);
+        budget.* -= 1;
+    }
+    if (self.expanded and r.ordinal != 0 and budget.* > 0) {
+        try self.layerDetail(out, r, width);
+        budget.* -= 1;
+    }
+}
+
 pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool) !void {
     try self.clear(out, size[0]);
     if (self.count == 0) return;
@@ -443,6 +574,10 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
             for (self.rows[0..self.count]) |*r| {
                 if (r.phase != phase or self.lines >= height) continue;
                 try self.render(out, r, width, now);
+                if (phase == .failed and r.building) {
+                    var budget = height -| self.lines;
+                    try self.stepDetail(out, r, width, &budget);
+                }
                 if (phase == .failed and self.lines < height and r.diagnostic[0] != 0) {
                     const reason = std.mem.sliceTo(&r.diagnostic, 0);
                     try out.print("    └─ {s}\n", .{reason[0..@min(width - 8, reason.len)]});
@@ -472,23 +607,7 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
                 labeled = true;
             }
             try self.render(out, r, width, now);
-            if (r.build != null and r.phase == .progress and detail_lines > 0) {
-                const sample = r.build.?;
-                var buf: [96]u8 = undefined;
-                var line = Writer.fixed(&buf);
-                try line.writeAll("    ");
-                try sample.writeStep(&line);
-                const text = line.buffered();
-                const shown = text[0..@min(text.len, width - 1)];
-                const end = std.mem.findScalar(u8, shown[4..], ' ') orelse (shown.len - 4);
-                try out.print("{s}{s}{s}{s}\n", .{ self.paint(buildTint(r.name(), sample.step)), shown[0 .. 4 + end], self.paint("\x1b[0m"), shown[4 + end ..] });
-                self.lines += 1;
-                detail_lines -= 1;
-            }
-            if (self.expanded and r.phase == .progress and r.ordinal != 0 and detail_lines > 0) {
-                try self.layerDetail(out, r, width);
-                detail_lines -= 1;
-            }
+            if (r.phase == .progress) try self.details(out, r, width, &detail_lines, now);
         }
     }
     try self.dependents(out, width, height, now);
@@ -743,7 +862,7 @@ test "build frame shows observed activity and preserves a cache summary" {
     var view = Terminal{ .project = "demo", .color = false, .start = 0 };
     var event = Event{ .action = "build", .name = "api" };
     view.update(event, 0);
-    const sample = Build{
+    var sample = Build{
         .step = 3,
         .state = .running,
         .operation = "COPY",
@@ -767,6 +886,23 @@ test "build frame shows observed activity and preserves a cache summary" {
     try view.frame(&out, .{ 12, 90 }, 100, false);
     for ([_]Str{ "2 done, 1 active, 1 cached", "#3 Running  [2/5] Copy files into image" }) |text|
         try std.testing.expect(std.mem.find(u8, out.buffered(), text) != null);
+    for ([_]Str{ "oldest", "first", "second", "third" }) |line| try std.testing.expect(view.buildLog("api", 3, line));
+    sample.step = 4;
+    sample.command = "RUN npm ci";
+    event.build = sample;
+    view.update(event, 110);
+    try std.testing.expect(view.buildLog("api", 4, "10%\r20%\r"));
+    out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 20, 90 }, 120, false);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "oldest") == null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "│ first\n      │ second\n      │ third\n    #4 Running  [2/5] RUN npm ci\n      │ 20%") != null);
+    sample.state = .done;
+    event.build = sample;
+    view.update(event, 130);
+    out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 20, 90 }, 140, false);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "20%") == null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "third") != null);
     view.update(.{ .action = "build", .name = "api", .phase = .completed }, 200);
     out = Writer.fixed(&bytes);
     try view.frame(&out, .{ 12, 90 }, 220, true);
@@ -780,4 +916,24 @@ test "startup summary distinguishes restart backoff and exits from running servi
     var out = Writer.fixed(&bytes);
     try view.frame(&out, .{ 12, 100 }, 100, true);
     try std.testing.expect(std.mem.find(u8, out.buffered(), "0 running · 2 restarting · 1 exited") != null);
+}
+
+test "layer strip distinguishes cache hits, pulled, active and queued layers" {
+    var view = Terminal{ .project = "demo", .color = false, .start = 0 };
+    for ([_]Str{ "Already exists", "Pull complete", "Downloading" }, 1..) |status, i| {
+        view.update(.{
+            .name = "db",
+            .action = "layer",
+            .phase = .progress,
+            .detail = status,
+            .transfer = .{ .downloaded = 5, .total = 10, .layer = @intCast(i), .layers = 4, .cached = 1 },
+        }, 10);
+    }
+    var bytes: [1024]u8 = @splat(0);
+    var out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 12, 90 }, 100, false);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "2/4 layers  [◆█◒─]") != null);
+    out = Writer.fixed(&bytes);
+    try view.frame(&out, .{ 12, 90 }, 300, false);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "2/4 layers  [◆█◐─]") != null);
 }
