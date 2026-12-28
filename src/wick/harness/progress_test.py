@@ -42,8 +42,8 @@ def exercise(binary, cwd, listener, mode, color=False, fail=False, aggregate=Fal
     if mode:
         command += ["--progress", mode]
     master, slave = pty.openpty()
-    resize(slave, 90)
-    output = slave if mode in (None, "layers") else subprocess.PIPE
+    resize(slave, 110 if aggregate else 90)
+    output = slave if mode in (None, "auto") else subprocess.PIPE
     with subprocess.Popen(command, env=env, cwd=cwd, stdout=output, stderr=subprocess.PIPE) as proc:
         os.close(slave)
         try:
@@ -70,9 +70,8 @@ def exercise(binary, cwd, listener, mode, color=False, fail=False, aggregate=Fal
                     if aggregate:
                         assert b"25%" in before and b"1.5 MiB left" in before, before
                         assert b"/s" in before and b"ETA " in before, before
-                        assert (b"Layer 2/4" in before) == (mode == "layers"), before
-                        if mode == "layers":
-                            assert b"1 cached" in before, before
+                        assert b"2/4 layers" in before and b"1 cached" in before, before
+                        assert "25% [·▄··]".encode() in before, before
                     else:
                         assert b"50%" in before and b"Layer 1" in before, before
                     assert bool(re.search(rb"\x1b\[[0-9;]+m", before)) == color
@@ -233,7 +232,7 @@ if __name__ == "__main__":
             exercise(binary_path, home, server, progress)
         exercise(binary_path, home, server, "json", fail=True)
         exercise(binary_path, home, server, None, color=True)
-        for progress in (None, "layers", "json"):
+        for progress in (None, "auto", "json"):
             exercise(binary_path, home, server, progress, aggregate=True)
         (home / "compose.yaml").write_text("services: {db: {image: alpine}, web: {image: alpine}}\n")
         exercise_logs(binary_path, home, server)

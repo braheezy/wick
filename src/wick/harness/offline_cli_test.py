@@ -37,6 +37,24 @@ with tempfile.TemporaryDirectory() as home:
     def run(*args):
         return subprocess.check_output([wick, *args], cwd=home, env=env, text=True)
 
+    pull = ("compose", "pull", "--preview")
+    assert "--preview" not in run("compose", "pull", "--help")
+    records = run(*pull)
+    assert records == run(*pull, "--progress=auto") == run(*pull, "--progress=plain")
+    assert records.count("Pulled ") == 2 and "\033[" not in records
+    for mode in ("layer", "layers"):
+        invalid = subprocess.run([wick, *pull, f"--progress={mode}"], cwd=home, env=env,
+                                 capture_output=True, text=True)
+        assert invalid.returncode and not invalid.stdout, invalid
+    events = [json.loads(line) for line in run(*pull, "--progress=json").splitlines()]
+    completed = [e["name"] for e in events if e["phase"] == "completed"]
+    assert len(set(completed)) == 2
+    for image in completed:
+        samples = [e["transfer"] for e in events if e["name"] == image and e["transfer"]]
+        assert samples[-1]["downloaded"] == samples[-1]["total"] > 0
+        assert samples[-1]["layer"] == samples[-1]["layers"]
+        assert samples[-1]["cached"] > 0
+
     preview = Path(home) / "preview.yaml"
     preview.write_text("""services:
   app:

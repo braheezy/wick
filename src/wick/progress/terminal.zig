@@ -69,7 +69,18 @@ const Step = struct {
     }
 };
 
-const LayerState = enum { waiting, active, pulled, cached };
+const LayerState = union(enum) {
+    waiting,
+    active: u8,
+    pulled,
+    cached,
+
+    fn progress(current: u64, total: u64) LayerState {
+        // Reserve the solid block for a verified Pull complete event.
+        const level = (@as(u128, current) * 8 + (total -| 1)) / @max(total, 1);
+        return .{ .active = @intCast(@min(level -| 1, 6)) };
+    }
+};
 
 const Row = struct {
     layers: [255]LayerState = @splat(.waiting),
@@ -127,7 +138,7 @@ pub fn buildTint(name: Str, step: ?u32) Str {
     return palette[(base + offset) % palette.len];
 }
 project: Str,
-expanded: bool = false,
+palette256: bool = false,
 build_steps: u64 = 0,
 build_cached: u64 = 0,
 build_partial: bool = false,
@@ -287,7 +298,7 @@ pub fn update(self: *Terminal, e: Event, now: u64) void {
         r.transfer = sample;
         if (sample.layer > 0) r.layers[sample.layer - 1] = if (eq(u8, e.detail, "Already exists"))
             .cached
-        else if (eq(u8, e.detail, "Pull complete")) .pulled else .active;
+        else if (eq(u8, e.detail, "Pull complete")) .pulled else LayerState.progress(e.current, e.total);
         if (r.first_ms == null and sample.total > 0 and !eq(u8, e.detail, "Already exists")) r.first_ms = now;
     }
     if (e.reason.len != 0 and e.phase != .failed) {
@@ -514,46 +525,40 @@ fn stepDetail(self: *Terminal, out: *Writer, r: *const Row, width: usize, budget
     }
 }
 
-fn layerMap(self: *Terminal, out: *Writer, r: *const Row, width: usize, now: u64) !void {
-    const cycle = [_]Str{ "◒", "◐", "◓", "◑" };
-    const sample = r.transfer.?;
-    const layers = r.layers[0..sample.layers];
-    var ready: usize = 0;
-    for (layers) |state| {
-        if (state == .pulled or state == .cached) ready += 1;
-    }
-    const cells = @min(layers.len, width - 23, 40);
-    const first: usize = @min(sample.layer -| (cells / 2 + 1), layers.len - cells);
-    try out.print("    {d}/{d} layers  {s}", .{ ready, layers.len, if (first > 0) @as(Str, "‹") else "[" });
-    for (layers[first..][0..cells]) |state| {
-        const glyph: Str = switch (state) {
-            .waiting => "─",
-            .active => cycle[now / 200 % cycle.len],
-            .pulled => "█",
-            .cached => "◆",
-        };
-        const style: Str = switch (state) {
-            .waiting => "\x1b[2m",
-            .active => "\x1b[96m",
-            .pulled => "\x1b[92m",
-            .cached => "\x1b[95m",
-        };
-        try out.print("{s}{s}", .{ self.paint(style), glyph });
-    }
-    try out.print("{s}{s}\n", .{ self.paint("\x1b[0m"), if (first + cells < layers.len) @as(Str, "›") else "]" });
-    self.lines += 1;
+fn layerStyle(self: *const Terminal, state: LayerState) Str {
+    if (!self.color) return "";
+    return switch (state) {
+        .waiting => if (self.palette256) "\x1b[38;5;244m" else "\x1b[2m",
+        .active => if (self.palette256) "\x1b[38;5;214m" else "\x1b[93m",
+        .pulled => if (self.palette256) "\x1b[38;5;36m" else "\x1b[32m",
+        .cached => if (self.palette256) "\x1b[38;5;67m" else "\x1b[34m",
+    };
 }
 
-fn details(self: *Terminal, out: *Writer, r: *const Row, width: usize, budget: *usize, now: u64) !void {
-    if (r.building) try self.stepDetail(out, r, width, budget);
-    if (r.transfer != null and budget.* > @as(usize, @intFromBool(self.expanded)) and width >= 32) {
-        try self.layerMap(out, r, width, now);
-        budget.* -= 1;
+fn layerMap(self: *const Terminal, out: *Writer, r: *const Row, cells: usize) !void {
+    const sample = r.transfer.?;
+    const layers = r.layers[0..sample.layers];
+    const first: usize = @min(sample.layer -| (cells / 2 + 1), layers.len - cells);
+    try out.writeAll(if (first > 0) "‹" else "[");
+    var previous: Str = "";
+    for (layers[first..][0..cells]) |state| {
+        const blocks = [_]Str{ "▁", "▂", "▃", "▄", "▅", "▆", "▇" };
+        const glyph: Str = switch (state) {
+            .waiting => "·",
+            .active => |level| blocks[level],
+            .pulled => "█",
+            .cached => "▒",
+        };
+        const style = self.layerStyle(state);
+        if (!eq(u8, previous, style)) {
+            if (previous.len != 0) try out.writeAll(self.paint("\x1b[0m"));
+            try out.writeAll(style);
+            previous = style;
+        }
+        try out.writeAll(glyph);
     }
-    if (self.expanded and r.ordinal != 0 and budget.* > 0) {
-        try self.layerDetail(out, r, width);
-        budget.* -= 1;
-    }
+    try out.writeAll(self.paint("\x1b[0m"));
+    try out.writeAll(if (first + cells < layers.len) "›" else "]");
 }
 
 pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool) !void {
@@ -607,7 +612,7 @@ pub fn frame(self: *Terminal, out: *Writer, size: [2]u16, now: u64, final: bool)
                 labeled = true;
             }
             try self.render(out, r, width, now);
-            if (r.phase == .progress) try self.details(out, r, width, &detail_lines, now);
+            if (r.phase == .progress and r.building) try self.stepDetail(out, r, width, &detail_lines);
         }
     }
     try self.dependents(out, width, height, now);
@@ -649,8 +654,8 @@ test "resources stay separate from service rows and collapse on short displays" 
     try t.expect(std.mem.indexOf(u8, out.buffered(), "…o_default") != null);
 }
 
-test "expanded details leave space for active services on a short display" {
-    var view = Terminal{ .project = "demo", .color = false, .start = 0, .expanded = true };
+test "inline layers leave space for active services on a short display" {
+    var view = Terminal{ .project = "demo", .color = false, .start = 0 };
     var buf: [4096]u8 = @splat(0);
     var out = Writer.fixed(&buf);
     view.update(.{ .name = "wick", .action = "engine" }, 0);
@@ -667,7 +672,7 @@ test "expanded details leave space for active services on a short display" {
     try view.frame(&out, .{ 11, 90 }, 500, false);
     try std.testing.expect(view.lines <= 10);
     try std.testing.expect(std.mem.indexOf(u8, out.buffered(), "web") != null);
-    try std.testing.expectEqual(1, std.mem.count(u8, out.buffered(), "Layer 1/2"));
+    try std.testing.expectEqual(3, std.mem.count(u8, out.buffered(), "[▁·]"));
 }
 
 test "guest extraction reuses the service row and clears its bar at start" {
@@ -781,9 +786,11 @@ fn aggregate(self: *const Terminal, out: *Writer, r: *const Row, span: usize, no
     const percent: usize = @intCast(@as(u128, sample.downloaded) * 100 / sample.total);
     const elapsed = now -| (r.first_ms orelse now);
     const estimate = sample.estimate(elapsed);
-    try out.writeAll(self.paint("\x1b[96m"));
-    for (0..10) |i| try out.writeAll(if (i < percent / 10) "━" else "─");
-    try out.print("{s} {d:>3}%", .{ self.paint("\x1b[0m"), percent });
+    // One cell per manifest entry. The percentage weights bytes, not layers.
+    const cells = @min(sample.layers, span - 7, 40);
+    const remaining = span - cells - 7;
+    try out.print("{d:>3}% ", .{percent});
+    try self.layerMap(out, r, cells);
     var buf: [128]u8 = @splat(0);
     var text = Writer.fixed(&buf);
     if (estimate.remaining == 0) {
@@ -791,31 +798,27 @@ fn aggregate(self: *const Terminal, out: *Writer, r: *const Row, span: usize, no
     } else {
         try text.print("  {f} left", .{sizeOf(estimate.remaining)});
     }
-    if (text.buffered().len + 15 > span) return;
+    if (text.buffered().len > remaining) return;
     var used = text.buffered().len;
     if (estimate.bytes_per_second) |rate| {
         try text.print("  {f}/s", .{sizeOf(rate)});
-        if (text.buffered().len + 15 <= span) used = text.buffered().len;
-        if (estimate.remaining != 0) {
-            const seconds = estimate.eta_seconds.?;
-            try text.print("  ETA {d}s", .{seconds});
-            if (text.buffered().len + 15 <= span) used = text.buffered().len;
+        if (text.buffered().len <= remaining) used = text.buffered().len;
+        if (estimate.eta_seconds) |seconds| {
+            if (seconds != 0) try text.print("  ETA {d}s", .{seconds});
+            if (text.buffered().len <= remaining) used = text.buffered().len;
         }
     }
     try out.writeAll(text.buffered()[0..used]);
-}
-
-fn layerDetail(self: *Terminal, out: *Writer, r: *const Row, width: usize) !void {
-    if (width < 46) return;
-    const sample = r.transfer orelse return;
-    var buf: [256]u8 = @splat(0);
-    var text = Writer.fixed(&buf);
-    try text.print("Layer {d}/{d}  {s}  {s}", .{ sample.layer, sample.layers, &r.layer, std.mem.sliceTo(&r.status, 0) });
-    if (r.total != 0) try text.print("  {f} / {f}", .{ sizeOf(r.current), sizeOf(r.total) });
-    if (sample.cached != 0) try text.print("  {d} cached", .{sample.cached});
-    const content = text.buffered();
-    try out.print("    {s}└─ {s}{s}\n", .{ self.paint("\x1b[2m"), content[0..@min(content.len, width - 8)], self.paint("\x1b[0m") });
-    self.lines += 1;
+    const stats = used;
+    try text.print("  {d}/{d} layers", .{ sample.layer, sample.layers });
+    if (text.buffered().len <= remaining) used = text.buffered().len;
+    if (sample.cached != 0) {
+        try text.print("  {d} cached", .{sample.cached});
+        if (text.buffered().len <= remaining) used = text.buffered().len;
+    }
+    if (used > stats) {
+        try out.print("{s}{s}{s}", .{ self.paint("\x1b[2m"), text.buffered()[stats..used], self.paint("\x1b[0m") });
+    }
 }
 
 fn heading(self: *Terminal, out: *Writer, width: usize, now: u64, final: bool) !void {
@@ -932,8 +935,17 @@ test "layer strip distinguishes cache hits, pulled, active and queued layers" {
     var bytes: [1024]u8 = @splat(0);
     var out = Writer.fixed(&bytes);
     try view.frame(&out, .{ 12, 90 }, 100, false);
-    try std.testing.expect(std.mem.find(u8, out.buffered(), "2/4 layers  [◆█◒─]") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "50% [▒█▁·]") != null);
     out = Writer.fixed(&bytes);
+    view.update(.{
+        .name = "db",
+        .action = "layer",
+        .phase = .progress,
+        .detail = "Downloading",
+        .current = 5,
+        .total = 10,
+        .transfer = .{ .downloaded = 8, .total = 10, .layer = 3, .layers = 4, .cached = 1 },
+    }, 300);
     try view.frame(&out, .{ 12, 90 }, 300, false);
-    try std.testing.expect(std.mem.find(u8, out.buffered(), "2/4 layers  [◆█◐─]") != null);
+    try std.testing.expect(std.mem.find(u8, out.buffered(), "80% [▒█▄·]") != null);
 }

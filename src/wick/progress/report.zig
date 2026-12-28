@@ -8,7 +8,7 @@ const write = @import("../client.zig").writeAll;
 const Str = []const u8;
 pub const Event = terminal.Event;
 pub const Phase = terminal.Phase;
-pub const Mode = enum { auto, plain, quiet, json, layers };
+pub const Mode = enum { auto, plain, quiet, json };
 const Color = @import("../cli/help.zig").Color;
 extern "c" fn isatty(fd: c_int) c_int;
 var mode: Mode = .auto;
@@ -40,16 +40,21 @@ pub fn begin(request: Mode, project: Str, env: std.process.Environ, colors: Colo
     stopping = false;
     color = false;
     links = false;
-    if (request != .auto and request != .layers) return;
-    mode = .auto;
+    if (request != .auto) return;
     if (isatty(1) != 1 or std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb")) {
-        mode = if (request == .layers) .layers else .plain;
+        mode = .plain;
         return;
     }
     color = colors == .always or (colors == .auto and env.getPosix("NO_COLOR") == null);
     links = color and supportsLinks(env);
     last_ms = 0;
-    display = .{ .expanded = request == .layers, .project = project, .color = color, .start = now() };
+    const term = env.getPosix("TERM") orelse "";
+    display = .{
+        .palette256 = std.mem.endsWith(u8, term, "256color") or env.getPosix("COLORTERM") != null,
+        .project = project,
+        .color = color,
+        .start = now(),
+    };
     thread = std.Thread.spawn(.{}, tick, .{}) catch null;
 }
 
@@ -96,8 +101,11 @@ pub fn finish() void {
 pub fn check() !void {
     if (broken) return error.WriteFailed;
 }
+pub fn animated() bool {
+    return display != null;
+}
 pub fn rich() bool {
-    return display != null or mode == .json or mode == .layers;
+    return display != null or mode == .json;
 }
 pub fn json() bool {
     return mode == .json;
@@ -109,7 +117,7 @@ pub const LogStyle = enum { plain, aligned, colored };
 // Select once per destination so a redirected stream stays script-friendly.
 pub fn logStyles(request: Mode, env: std.process.Environ, colors: Color) [2]LogStyle {
     var styles: [2]LogStyle = @splat(.plain);
-    if (request != .auto and request != .layers) return styles;
+    if (request != .auto) return styles;
     if (std.mem.eql(u8, env.getPosix("TERM") orelse "", "dumb")) return styles;
     for (&styles, 1..) |*style, fd| {
         if (isatty(@intCast(fd)) != 1) continue;
@@ -130,27 +138,6 @@ pub fn prefix(a: std.mem.Allocator, service: Str, replica: u16, width: usize, st
 fn line(e: Event, out: *std.Io.Writer) !void {
     if (mode == .json) {
         try std.json.Stringify.value(e, .{}, out);
-        return out.writeByte('\n');
-    }
-    if (mode == .layers and e.build != null) {
-        const b = e.build.?;
-        try out.print("build {s} ", .{e.name});
-        try b.writeStep(out);
-        return out.print("  {f}\n", .{b});
-    }
-    if (mode == .layers and e.resource())
-        return out.print("{s} {s} {s}\n", .{ e.action, e.name, e.detail });
-    if (mode == .layers and e.phase == .progress and e.probe != null)
-        return out.print("{s}-{d} Retrying - {f}\n", .{ e.name, e.replica, e.probe.? });
-    if (mode == .layers and std.mem.eql(u8, e.action, "extract"))
-        return out.print("{s}-{d} Extracting {d}/{d} B\n", .{ e.name, e.replica, e.current, e.total });
-    if (mode == .layers and e.layer.len != 0) {
-        try out.print("{s} {s} {s}", .{ e.name, e.layer, e.detail });
-        if (e.total > 0) try out.print(" {d}/{d} B", .{ e.current, e.total });
-        if (e.transfer) |sample| {
-            try out.print("  layer {d}/{d}", .{ sample.layer, sample.layers });
-            if (sample.total > 0) try out.print("  image {d}/{d} B", .{ sample.downloaded, sample.total });
-        }
         return out.writeByte('\n');
     }
     if (std.mem.eql(u8, e.action, "engine") or std.mem.eql(u8, e.action, "ready") or std.mem.eql(u8, e.action, "cache")) return;

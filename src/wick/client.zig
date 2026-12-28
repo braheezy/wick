@@ -49,9 +49,8 @@ fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const [:0]cons
         std.process.exit(code);
     }
     const command = args[0];
-    const layers = layerDetails(args);
-    const progress = layers or reportsProgress(args);
-    if (progress) report.begin(if (layers) .layers else .auto, "wick", env, mode);
+    const progress = reportsProgress(args);
+    if (progress) report.begin(.auto, "wick", env, mode);
     defer if (progress) report.finish();
     if (std.mem.eql(u8, command, "buildx")) {
         diagnostic.path = "buildx";
@@ -542,17 +541,6 @@ test {
     _ = @import("compose/stream.zig");
     _ = @import("compose/bake.zig");
     _ = @import("compose/build_config.zig");
-}
-
-fn layerDetails(args: []const [:0]const u8) bool {
-    const index: usize = if (std.mem.eql(u8, args[0], "image")) 1 else 0;
-    if (args.len <= index or !std.mem.eql(u8, args[index], "pull")) return false;
-    var expanded = false;
-    for (args[index + 1 ..]) |arg| {
-        if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--quiet")) return false;
-        if (std.mem.eql(u8, arg, "--progress=layers")) expanded = true;
-    }
-    return expanded;
 }
 
 fn reportsProgress(args: []const [:0]const u8) bool {

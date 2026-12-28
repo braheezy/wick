@@ -72,7 +72,6 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
         .pull => {
             var count: usize = 0;
             for (list[1..]) |image| {
-                if (eq(u8, image, "--progress=layers")) continue;
                 if (eq(u8, image, "-q") or eq(u8, image, "--quiet")) continue;
                 if (std.mem.startsWith(u8, image, "-")) return error.InvalidPullOption;
                 const progress = @import("../progress/report.zig");

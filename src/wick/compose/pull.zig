@@ -10,6 +10,7 @@ const eq = std.mem.eql;
 const Policy = enum { always, missing };
 
 pub const Options = struct {
+    preview: bool = false,
     quiet: bool = false,
     progress_mode: ?[]const u8 = null,
     skip_build: bool = false,
@@ -27,6 +28,7 @@ pub const Options = struct {
                 continue;
             };
             switch (flag) {
+                .preview => self.preview = true,
                 .progress => {
                     if (self.progress_mode != null) return error.Usage;
                     self.progress_mode = token.value;

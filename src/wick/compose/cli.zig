@@ -315,6 +315,18 @@ fn validateFilter(options: *const Invocation) !void {
     if (!@import("LogFilter.zig").available()) return error.InteractiveTerminalRequired;
 }
 
+fn runWithoutProject(options: *const Invocation, environ: std.process.Environ, colors: @import("../cli/help.zig").Color, out: *std.Io.Writer) !bool {
+    if (options.version) |format| {
+        try @import("version.zig").write(out, format);
+        return true;
+    }
+    const pull = options.pull orelse return false;
+    if (!pull.preview) return false;
+    const mode = if (pull.quiet) report.Mode.quiet else options.progress orelse .auto;
+    try @import("../progress/preview.zig").run(mode, environ, colors);
+    return true;
+}
+
 pub fn run(
     arena: std.mem.Allocator,
     args: []const [:0]const u8,
@@ -328,7 +340,7 @@ pub fn run(
     var options = Invocation{ .diagnostic = diagnostic };
     try options.parse(arena, args);
     try validateFilter(&options);
-    if (options.version) |format| return @import("version.zig").write(out, format);
+    if (try runWithoutProject(&options, environ, colors, out)) return;
     const files = &options.files;
     const selection = &options.selection;
     const builds = &options.builds;

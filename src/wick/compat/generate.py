@@ -79,6 +79,8 @@ def tree(compose):
 
 def extensions(rows, compose):
     if compose:
+        rows["pull"]["flags"]["preview"] = dict(type="bool", short="", implicit="true")
+        rows["pull"]["handled"].add("preview")
         for name in ("up", "logs"):
             rows[name]["flags"]["log-filter"] = dict(type="bool", short="", implicit="true")
             rows[name]["handled"].add("log-filter")
