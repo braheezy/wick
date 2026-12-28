@@ -64,8 +64,8 @@ class Reports(unittest.TestCase):
     def test_nested_keys(self):
         model = self.data["model"]
         nested = model["nested"]
-        self.assertEqual(nested["deployment.resources.limits.memory"], "partial")
-        self.assertEqual(nested["deployment.resources.reservations.memory"], "unclassified")
+        self.assertEqual(nested["deployment.resources.limits.memory"], "excluded")
+        self.assertEqual(nested["deployment.resources.reservations.memory"], "excluded")
         self.assertEqual(nested["workload_spec.ports.protocol"], "partial")
         self.assertNotIn("service.deploy", nested)
         self.assertFalse(any("^x-" in key for key in nested))

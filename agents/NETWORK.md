@@ -116,8 +116,8 @@ Run the [port regression](COMPOSE.md#local-tcp-and-udp-ports) and the
 
 ### Service VIP
 
-For [explicit Compose VIPs](COMPOSE.md#tcp-service-vip), the same relay
-chooses a ready member for each new connection.
+The internal Engine relay can select a ready member for each new
+connection. Native Compose no longer requests VIPs.
 The service name resolves to one zero-TTL A record at 10.74.3.254, reserved
 outside the slot range. Private-only services need no host listener.
 Published replicas share one libslirp forward until the last member exits.

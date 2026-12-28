@@ -88,7 +88,9 @@ def nested_fields(inventory):
         name = ".".join(key for kind, key in zip(parts, parts[1:]) if kind in ("$defs", "properties"))
         if name in result:
             raise ValueError(f"Ambiguous Compose field: {path}")
-        if name in reviewed:
+        if name.startswith("deployment."):
+            row["status"] = "excluded"
+        elif name in reviewed:
             row["status"] = "partial"
         result[name] = row["status"]
     if reviewed - result.keys():

@@ -85,27 +85,6 @@
         "-q"
       ]
     },
-    "deployment-limits": {
-      "fields": [
-        "command",
-        "cpus",
-        "deploy",
-        "entrypoint",
-        "image",
-        "mem_limit",
-        "networks",
-        "pids_limit",
-        "volumes"
-      ],
-      "modes": [
-        "--format json",
-        "--services",
-        "--images",
-        "--volumes",
-        "--networks",
-        "-q"
-      ]
-    },
     "develop": {
       "fields": [
         "command",
@@ -508,7 +487,6 @@
     "replicas": {
       "fields": [
         "command",
-        "deploy",
         "entrypoint",
         "image",
         "networks",
@@ -629,6 +607,27 @@
         "-q"
       ]
     },
+    "service-limits": {
+      "fields": [
+        "command",
+        "cpus",
+        "entrypoint",
+        "image",
+        "mem_limit",
+        "networks",
+        "pids_limit",
+        "scale",
+        "volumes"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q"
+      ]
+    },
     "service-users": {
       "fields": [
         "command",
@@ -663,25 +662,6 @@
         "--networks",
         "-q",
         "--format json --no-env-resolution"
-      ]
-    },
-    "vip": {
-      "fields": [
-        "command",
-        "deploy",
-        "entrypoint",
-        "expose",
-        "image",
-        "networks",
-        "ports"
-      ],
-      "modes": [
-        "--format json",
-        "--services",
-        "--images",
-        "--volumes",
-        "--networks",
-        "-q"
       ]
     },
     "yaml-scalars": {
@@ -740,5 +720,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "c71f6b765a7997ca42a0eb5a72b32910aea15aa52f7a8c1d6829c41ae8842202"
+  "suite_sha256": "742fd1b01a0c9148a2904775f094eec10b7eaed47ad9034afc3693a361cc6e86"
 }

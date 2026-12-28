@@ -175,9 +175,9 @@ pub const Attachment = struct {
         }
     }
 
-    pub fn validate(self: Attachment, snapshot: wire.Snapshot, vip: u16, named: bool) !void {
+    pub fn validate(self: Attachment, snapshot: wire.Snapshot, named: bool) !void {
         if (named and !snapshot.named_networks) return error.NamedNetworkUnavailable;
-        if (self.allocation != null and (!snapshot.ipv4_ipam or vip != 0)) return error.UnsupportedIPAM;
+        if (self.allocation != null and !snapshot.ipv4_ipam) return error.UnsupportedIPAM;
     }
     pub fn custom(self: Attachment, project: Str) bool {
         return self.layout.len != 0 or self.primary.len != project.len + "_default".len or

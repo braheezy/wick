@@ -182,9 +182,9 @@ Registry and CLI results below describe earlier probes.
 
 Optimize for a developer opening a repository on an Apple Silicon Mac,
 starting the stack, editing code, running tests and inspecting failures.
-Keep production orchestration outside Wick's roadmap. Maintain existing
-[replica and DNS](COMPOSE.md#replicas-and-dns) and [TCP VIP](COMPOSE.md#tcp-service-vip)
-behavior as regression coverage. Stop expanding the Deploy Specification.
+Keep production orchestration outside Wick's roadmap. Maintain
+[service scaling and DNS](COMPOSE.md#replicas-and-dns) as regression
+coverage. Native Compose rejects the Deploy Specification.
 
 [Native Compose](COMPOSE.md) already handles commands, entrypoints,
 [environment files and interpolation](COMPOSE.md#environment-files-and-interpolation),

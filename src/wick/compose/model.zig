@@ -240,7 +240,7 @@ fn normalizeService(
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
-            .labels, .label_file, .profiles, .environment, .env_file, .deploy, .scale, .mem_limit, .cpus, .pids_limit => {},
+            .labels, .label_file, .profiles, .environment, .env_file, .scale, .mem_limit, .cpus, .pids_limit => {},
             else => return error.UnsupportedServiceField,
         }
     }
@@ -283,8 +283,8 @@ fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope
         diagnostic.field = "pid";
         try normalizePid(arena, service, pid.string);
     }
-    diagnostic.field = if (service.contains("deploy")) "deploy" else "scale";
-    try @import("replicas.zig").normalize(arena, service);
+    diagnostic.field = "scale";
+    try @import("replicas.zig").normalize(service);
     try @import("limits.zig").normalize(arena, service, diagnostic);
     if (service.contains("container_name") and @import("replicas.zig").count(service.*) > 1) {
         diagnostic.field = "container_name";
@@ -463,11 +463,11 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: {a: {image: x, healthcheck: {timeout: 25h}}}", error.InvalidHealthDuration },
         .{ "services: {a: {image: x, healthcheck: {interval: 0s}}}", error.InvalidHealthDuration },
         .{ "services: {a: {image: x, healthcheck: {retries: -1}}}", error.InvalidHealthNumber },
-        .{ "services: {a: {image: x, deploy: {mode: global}}}", error.UnsupportedDeployMode },
-        .{ "services: {a: {image: x, deploy: {replicas: 1001}}}", error.InvalidReplicaCount },
+        .{ "services: {a: {image: x, deploy: {resources: {limits: {memory: 128M}}}}}", error.UnsupportedServiceField },
+        .{ "services: {a: {image: x, scale: 1001}}", error.InvalidReplicaCount },
         .{ "services: {a: {image: x, scale: -1}}", error.InvalidReplicaCount },
-        .{ "services: {a: {image: x, scale: 1, deploy: {replicas: 2}}}", error.ConflictingReplicaCount },
-        .{ "services: {a: {image: x, deploy: {endpoint_mode: unknown}}}", error.UnsupportedEndpointMode },
+        .{ "services: {a: {image: x, scale: 1, deploy: {replicas: 2}}}", error.UnsupportedServiceField },
+        .{ "services: {a: {image: x, deploy: {endpoint_mode: vip}}}", error.UnsupportedServiceField },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_unknown}}}}", error.UnsupportedDependencyCondition },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, restart: true}}}}", error.UnsupportedDependencyRestart },
         .{ "services: {a: {image: x, depends_on: {b: {condition: service_started, required: false}}}}", error.UnsupportedDependencyRequired },

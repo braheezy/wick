@@ -235,21 +235,13 @@ services:
     hostname: api.example
     ports: ["18003:8080", "18003:8080/udp"]
 """,
-    "vip": """name: demo
-services:
-  api:
-    image: alpine
-    deploy: {replicas: 3, endpoint_mode: vip}
-    ports: ["127.0.0.1:19080:8080"]
-    expose: ["8080/tcp"]
-""",
     "replicas": """name: demo
 services:
   api:
     image: alpine
-    deploy: {mode: replicated, replicas: 3, endpoint_mode: dnsrr}
+    scale: 3
   worker: {image: alpine, scale: 2}
-  idle: {image: alpine, deploy: {replicas: 0}}
+  idle: {image: alpine, scale: 0}
 """,
     "health": """name: demo
 services:
@@ -399,15 +391,15 @@ services:
         COPY data /data
       no_cache: false
 """,
-    "deployment-limits": """name: limits
+    "service-limits": """name: limits
 services:
   app:
     image: alpine
     volumes: ["~/minecraft_data:/data"]
-    deploy:
-      replicas: 2
-      resources:
-        limits: {memory: 1.5G, cpus: "0.5", pids: 64}
+    scale: 2
+    mem_limit: 1.5G
+    cpus: "0.5"
+    pids_limit: 64
   worker:
     image: alpine
     mem_limit: 256MiB

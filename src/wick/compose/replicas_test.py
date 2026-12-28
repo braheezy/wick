@@ -52,7 +52,7 @@ def exercise(args, root):
         file.write_text(f"""services:
   api:
     image: alpine
-    deploy: {{mode: replicated, replicas: {n}, endpoint_mode: dnsrr}}
+    scale: {n}
     command: sleep 300
     healthcheck:
       test: "test ! -e /tmp/fail"

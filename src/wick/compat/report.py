@@ -123,6 +123,7 @@ def details(data):
         "Entries marked **excluded** remain in the totals and receive no credit.",
         "Skip them when choosing compatibility work. Other gaps have no implied delivery date.", "",
         "- Swarm cluster management is outside the local runtime. Local Compose secrets and configs are separate.",
+        "- Native Compose rejects `deploy`. Set `scale`, `mem_limit`, `cpus` and `pids_limit` directly on services.",
         "- Windows CPU and I/O controls and Windows credential specs do not apply to Linux containers.",
         "- Wick manages the container runtime and offers no GPU passthrough or physical disk controls.",
         "  Compose blkio_config is excluded as a whole for now. Guest resource limits remain relevant.", "",
@@ -144,6 +145,7 @@ def details(data):
     ])
     lines += fold("Nested Compose keys (schema paths)", [
         "**Partial support**", "", names(group(model["nested"], "partial")), "",
+        "**Outside Wick’s scope**", "", names(group(model["nested"], "excluded")), "",
         "**Unclassified**", "", names(group(model["nested"], "unclassified")),
     ])
     lines += ["## Command reference", "", "Counts include inherited options in each command scope.",

@@ -60,16 +60,14 @@
 <p>Use <code>service_healthy</code> to wait for a dependency's configured health check.</p>
 
 <h2 id="deploy"><code>deploy</code></h2>
-<p>Wick reads local resource limits from the deploy section. Distributed scheduling and other deploy settings are outside the supported subset.</p>
+<p>Wick rejects <code>deploy</code>. Set the replica count and resource limits directly on the service.</p>
 <pre class="yaml">services:
   app:
     image: alpine
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 256M
-          pids: 64</pre>
+    scale: 2
+    cpus: "1.0"
+    mem_limit: 256M
+    pids_limit: 64</pre>
 
 <h2 id="develop"><code>develop</code></h2>
 <p>Watch local files and update running services. Wick supports rebuild, restart, sync, sync+restart and sync+exec. Symlinks and empty directories are skipped.</p>

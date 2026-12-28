@@ -47,7 +47,7 @@ pub const Request = struct {
         const pending = self.pending_mounts.?;
         var config = pending.config;
         config.HostConfig.Mounts = list;
-        self.body = try config.encode(arena, pending.probe, pending.vip, pending.labels, pending.user, pending.stop_signal);
+        self.body = try config.encode(arena, pending.probe, pending.labels, pending.user, pending.stop_signal);
         self.mounts_list = list;
         self.pending_mounts = null;
     }
@@ -509,7 +509,7 @@ const Config = struct {
 
     // Preserve the original create bytes and hashes for projects
     // without explicit checks. Health settings participate in both.
-    fn encode(self: @This(), allocator: Allocator, probe: ?Str, vip: u16, labels: ?Str, user: Str, stop_signal: Str) !Str {
+    fn encode(self: @This(), allocator: Allocator, probe: ?Str, labels: ?Str, user: Str, stop_signal: Str) !Str {
         var body: Str = try std.json.Stringify.valueAlloc(allocator, self, .{});
         if (user.len != 0) {
             const json = try std.json.Stringify.valueAlloc(allocator, user, .{});
@@ -520,11 +520,6 @@ const Config = struct {
             body = try std.fmt.allocPrint(allocator, "{s},\"StopSignal\":{s}}}", .{ body[0 .. body.len - 1], json });
         }
         body = try withLabels(allocator, body, labels);
-        if (vip != 0) {
-            body = try std.fmt.allocPrint(allocator, "{s},\"WickVIP\":{d}}}", .{
-                body[0 .. body.len - 1], vip,
-            });
-        }
         const json = probe orelse return body;
         std.debug.assert(body[body.len - 1] == '}');
         return std.fmt.allocPrint(allocator, "{s},\"Healthcheck\":{s}}}", .{ body[0 .. body.len - 1], json });
@@ -540,7 +535,6 @@ fn withLabels(arena: Allocator, body: Str, labels: ?Str) !Str {
 const Pending = struct {
     config: Config,
     probe: ?Str,
-    vip: u16,
     labels: ?Str,
     user: Str,
     stop_signal: Str,
@@ -555,7 +549,6 @@ const Template = struct {
     request: Request,
     config: Config,
     probe: ?Str,
-    vip: u16,
 
     const Target = struct {
         desired: u16,
@@ -640,11 +633,11 @@ const Template = struct {
         for (result.mounts_list) |entry| {
             if (entry.Source.len != 0) continue;
             const pending = try arena.create(Pending);
-            pending.* = .{ .config = config, .probe = self.probe, .vip = self.vip, .labels = self.labels, .user = self.user, .stop_signal = self.stop_signal };
+            pending.* = .{ .config = config, .probe = self.probe, .labels = self.labels, .user = self.user, .stop_signal = self.stop_signal };
             result.pending_mounts = pending;
             return result;
         }
-        result.body = try config.encode(arena, self.probe, self.vip, self.labels, self.user, self.stop_signal);
+        result.body = try config.encode(arena, self.probe, self.labels, self.user, self.stop_signal);
         return result;
     }
 };
@@ -701,8 +694,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const entry = service.get("entrypoint").?;
     try validateCommand(cmd, entry);
     const env = try environment(arena, service.get("environment"));
-    const vip = try endpoint(in, budget);
-    const bindings = try ports(arena, in, budget, vip);
+    const bindings = try ports(arena, in, budget);
     const volumes = try mount(arena, in, budget);
     const extra_hosts = try network.engineHosts(arena, service);
     if (extra_hosts.len != 0 and !in.snapshot.extra_hosts) return error.ExtraHostsUnavailable;
@@ -714,7 +706,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const network_name = attachment.primary;
     const mode = try network.mode(in.project, in.snapshot, network_name, service);
     const custom = private and attachment.custom(name);
-    try attachment.validate(in.snapshot, vip, custom);
+    try attachment.validate(in.snapshot, custom);
     const user = try processOption(service, "user", in.snapshot.image_users, error.ImageUsersUnavailable);
     const Policy = @import("../container/restart.zig");
     const policy = if (service.get("restart")) |v| try Policy.parse(v.string) else Policy{};
@@ -752,7 +744,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         break :blk try std.json.Stringify.valueAlloc(arena, value, .{});
     } else null;
     const stop_signal = try processOption(service, "stop_signal", in.snapshot.stop_signals, error.StopSignalsUnavailable);
-    const bytes = try config.encode(arena, probe, vip, labels, user, stop_signal);
+    const bytes = try config.encode(arena, probe, labels, user, stop_signal);
     if (bytes.len > 8192) return error.ServiceTooLarge;
     var digest: [32]u8 = undefined;
     const runtime = @import("../container/runtime_secrets.zig");
@@ -792,7 +784,6 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .stop_signal = stop_signal,
         .labels = labels,
         .probe = probe,
-        .vip = vip,
         .request = .{
             .owner = owner,
             .dependencies = if (service.get("depends_on")) |deps| deps.object.keys() else &.{},
@@ -827,36 +818,10 @@ fn environment(arena: Allocator, value: ?Value) ![]const Str {
     return env;
 }
 
-// compose-spec 2109aa20513b6aa60c40c994b7b1496911734187 deploy.md
-// endpoint_mode. One explicit TCP destination per virtual service.
-fn endpoint(in: Input, budget: *Budget) !u16 {
-    const deploy = in.service.get("deploy") orelse return 0;
-    const mode = deploy.object.get("endpoint_mode") orelse return 0;
-    if (!eq(u8, mode.string, "vip")) return 0;
-    if (!in.snapshot.service_vip or !in.service.contains("networks")) return error.NoServiceVIP;
-    if (in.project.get("networks").?.object.count() > 1) return error.NoServiceVIP;
-    if (budget.vip) return error.VIPInUse;
-    budget.vip = true;
-    var target: u16 = 0;
-    if (in.service.get("ports")) |list| {
-        if (list.array.items.len != 1) return error.ExpectedSinglePort;
-        target = @intCast(list.array.items[0].object.get("target").?.integer);
-    }
-    if (in.service.get("expose")) |list| {
-        if (list.array.items.len != 1) return error.ExpectedSinglePort;
-        const raw = list.array.items[0].string;
-        const port = try @import("resources.zig").port(std.mem.cutSuffix(u8, raw, "/tcp") orelse raw);
-        if (target != 0 and target != port) return error.ConflictingServicePort;
-        target = port;
-    }
-    if (target == 0) return error.MissingServicePort;
-    return target;
-}
-
-fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?publish.Ports {
+fn ports(arena: Allocator, in: Input, budget: *Budget) !?publish.Ports {
     const values = in.service.get("ports") orelse return null;
     if (!in.snapshot.publish or !in.service.contains("networks")) return error.NoPublisher;
-    if (vip == 0 and replicas.count(in.service) > 1) return error.PublisherInUse;
+    if (replicas.count(in.service) > 1) return error.PublisherInUse;
     const items = values.array.items;
     if (budget.legacy_publisher) return error.PublisherInUse;
     if (!in.snapshot.multiple_ports and (budget.host_count != 0 or items.len != 1))
@@ -867,7 +832,6 @@ fn ports(arena: Allocator, in: Input, budget: *Budget, vip: u16) !?publish.Ports
         const port = item.object;
         const host = try @import("resources.zig").port(port.get("published").?.string);
         const protocol = std.meta.stringToEnum(publish.Protocol, port.get("protocol").?.string) orelse return error.UnsupportedProtocol;
-        if (vip != 0 and protocol == .udp) return error.UnsupportedServiceVIPProtocol;
         const ip = if (port.get("host_ip")) |addr| addr.string else "";
         binding.* = .{ .address = try publish.Address.parseIp(ip), .host = host, .guest = @intCast(port.get("target").?.integer), .protocol = protocol };
         try budget.reserve(binding.key());
@@ -1219,7 +1183,7 @@ test "replica planning fills holes, rejects collisions and removes highest numbe
     const arena = storage.allocator();
     const project = try model.normalize(arena,
         \\services:
-        \\  api: {image: alpine, deploy: {replicas: 3}}
+        \\  api: {image: alpine, scale: 3}
     , .{ .fallback = "test" });
     const digest: [64]u8 = @splat('d');
     var snapshot = wire.Snapshot{
@@ -1292,46 +1256,14 @@ test "one service can consume the entire pool with one pull and one settings has
     try t.expectEqualStrings(steps[1].request.?.owner.hash, last.owner.hash);
 }
 
-test "VIP admission reserves one target and hashes the endpoint into every replica" {
-    const t = std.testing;
-    var storage = std.heap.ArenaAllocator.init(t.allocator);
+test "reject deploy VIP before planning a published endpoint" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer storage.deinit();
-    const arena = storage.allocator();
-    const digest: [64]u8 = @splat('d');
-    var snapshot = wire.Snapshot{
-        .capacity = 4,
-        .containers = &.{},
-        .images = &.{.{ .name = "alpine", .digest = &digest }},
-        .volumes = false,
-        .publish = true,
-        .export_path = null,
-        .writable = false,
-    };
-    const api = "services: {api: {image: alpine, deploy: {replicas: 2, endpoint_mode: vip}";
-    const valid = try model.normalize(arena, api ++ ", expose: ['80/tcp']}}", .{ .fallback = "test" });
-    try t.expectError(error.NoServiceVIP, build(arena, valid.object, snapshot, .up));
-    snapshot.service_vip = true;
-    const actions = try build(arena, valid.object, snapshot, .up);
-    for ([_]usize{ 0, 2 }) |i| {
-        try t.expect(std.mem.indexOf(u8, actions[i].request.?.body, "\"WickVIP\":80") != null);
-    }
-    const changed = try model.normalize(arena, api ++ ", expose: ['81']}}", .{ .fallback = "test" });
-    const results = try build(arena, changed.object, snapshot, .up);
-    try t.expect(!eq(u8, actions[0].request.?.owner.hash, results[0].request.?.owner.hash));
-    const cases = [_]struct { Str, anyerror }{
-        .{ api ++ "}}", error.MissingServicePort },
-        .{ api ++ ", expose: [80, 81]}}", error.ExpectedSinglePort },
-        .{ api ++ ", network_mode: none, expose: ['80']}}", error.NoServiceVIP },
-        .{ api ++ ", expose: ['81'], ports: ['127.0.0.1:8000:80']}}", error.ConflictingServicePort },
-        .{ api ++ ", expose: ['80']}, db: {image: alpine, deploy: {endpoint_mode: vip}, expose: ['81']}}", error.VIPInUse },
-    };
-    for (cases) |case| {
-        const project = try model.normalize(arena, case[0], .{ .fallback = "test" });
-        try t.expectError(case[1], build(arena, project.object, snapshot, .up));
-    }
+    const api = "services: {api: {image: alpine, deploy: {replicas: 2, endpoint_mode: vip}, expose: ['80/tcp']}}";
+    try std.testing.expectError(error.UnsupportedServiceField, model.normalize(storage.allocator(), api, .{ .fallback = "test" }));
 }
 
-test "exposed ports are independent of host publishing and VIPs" {
+test "exposed ports are independent of host publishing" {
     const t = std.testing;
     var storage = std.heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();

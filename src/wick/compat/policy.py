@@ -16,7 +16,7 @@ PROJECT = {
 }
 SERVICE = {
     "partial": """
-        build cap_add cap_drop command container_name cpus depends_on deploy develop
+        build cap_add cap_drop command container_name cpus depends_on develop
         entrypoint env_file environment expose extends extra_hosts healthcheck
         hostname image label_file labels mem_limit network_mode networks pid
         pids_limit platform ports profiles pull_policy restart scale secrets
@@ -31,7 +31,7 @@ SERVICE = {
         read_only security_opt shm_size storage_opt sysctls tmpfs tty ulimits
         umask use_api_socket userns_mode uts volumes_from
     """,
-    "excluded": "blkio_config cpu_count cpu_percent credential_spec gpus runtime",
+    "excluded": "blkio_config cpu_count cpu_percent credential_spec deploy gpus runtime",
 }
 LIMITS = {
     "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",
@@ -112,9 +112,6 @@ NESTED = {
     "healthcheck": "disable interval retries test timeout start_period start_interval",
     "development": "watch",
     "development.watch": "ignore include path action target exec initial_sync",
-    "deployment": "resources",
-    "deployment.resources": "limits",
-    "deployment.resources.limits": "memory cpus pids",
     "network": "name driver ipam external",
     "network.ipam": "driver config",
     "network.ipam.config": "subnet gateway",

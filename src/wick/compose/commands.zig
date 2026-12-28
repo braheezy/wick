@@ -127,10 +127,6 @@ pub const Options = struct {
         // the service bindings for normal planner and host preflight checks.
         if (!self.service_ports) _ = service.orderedRemove("ports");
         _ = service.orderedRemove("container_name");
-        if (service.getPtr("deploy")) |deploy| {
-            _ = deploy.object.orderedRemove("replicas");
-            _ = deploy.object.orderedRemove("endpoint_mode");
-        }
         _ = service.orderedRemove("healthcheck");
         _ = service.orderedRemove("restart");
         try service.put(arena, "scale", .{ .integer = 1 });
