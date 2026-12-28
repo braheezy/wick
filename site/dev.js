@@ -5,7 +5,8 @@
   const style = document.createElement('style')
   style.textContent = `
     #editor { position:fixed; right:1rem; bottom:1rem; z-index:10; max-width:calc(100% - 2rem);
-      display:flex; align-items:center; background:var(--ink); color:white; font-size:.95rem }
+      display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:.4rem;
+      background:var(--ink); color:white; font: .85rem/1.4 system-ui,sans-serif; padding:.4rem }
     #editor [role=status]:not(:empty) { padding:.4rem .7rem }
     #editor button { background:var(--wax); color:var(--ink); padding:.6rem 1rem;
       white-space:nowrap; font-weight:bold }
@@ -28,6 +29,7 @@
   document.body.append(tools)
   const status = tools.firstChild
   const toggle = tools.lastChild
+  toggle.hidden = !revision
   const fields = [...document.querySelectorAll('[data-copy]')]
   const saved = new Map(fields.map(field => [field, field.textContent]))
   let editing = false

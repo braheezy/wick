@@ -1,7 +1,7 @@
 <h1>Wisp</h1>
 <p class="lead">Wisp is a virtual machine monitor (VMM) written in Zig for Apple Silicon Macs.</p>
-<p>Programs in Linux container images make system calls to the Linux kernel. macOS uses a different kernel, so Wick boots an ARM64 Linux virtual machine (VM) with Wisp. Containers run as Linux processes inside that VM.</p>
-<p>Wisp runs the VM. Wick’s engine manages images, containers and the Docker API. You can <a href="$repo/blob/main/agents/EMBED.md">embed Wisp in a Zig application</a> without using Wick.</p>
+<p>Programs in Linux container images make system calls to the Linux kernel. Seeing that macOS uses a different kernel, all tools boot some type of Linux virtual machine (VM) and so does Wick via Wisp. Containers run as Linux processes inside that VM.</p>
+<p>Wisp runs the VM. Wick’s engine manages images, containers, and the Docker API. You can <a href="$repo/blob/main/agents/EMBED.md">embed Wisp in a Zig application</a> without using Wick.</p>
 
 <nav class="architecture-index" aria-label="On this page">
   <ul>
@@ -55,7 +55,7 @@
 <p>The program mounts the guest filesystems, opens the control channel to the host, and runs the Wick guest agent. The agent manages the pool of running containers. It receives requests to create, start, stop or inspect a container, and streams output back to macOS.</p>
 <p>To launch a container, Wick prepares an image root with a writable layer. Linux namespaces give the container a separate view of resources such as process IDs, mounts and networking. Linux control groups (cgroups) track resource use and enforce CPU, memory and process limits. Wick sets up these resources and runs the image's command using Linux system calls.</p>
 <p>PID 1 also adopts and reaps orphaned processes. When a container can see the VM’s process IDs, a separate supervisor tracks workload exits. This keeps the exit status associated with the right container.</p>
-<p>Wick does not need Docker Engine, containerd or runc in the application VM. Its guest agent and container launchers perform that work. The builder VM, described below, is separate.</p>
+<p>Wick does not need Docker Engine, containerd, or runc in the application VM. Its guest agent and container launchers perform that work. The builder VM, described below, is separate.</p>
 <p>Read the <a href="$repo/blob/main/guest/init.zig">init program</a>, the <a href="$repo/blob/main/src/wick/agent.zig">guest agent</a> and the <a href="$repo/blob/main/agents/DETACHED.md">container lifecycle notes</a> for implementation details.</p>
 
 <h2 id="comparison">How the stacks compare</h2>

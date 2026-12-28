@@ -1,8 +1,8 @@
 const referenceLink = document.querySelector('.reference-nav a[aria-current="location"]')
 if (referenceLink && matchMedia('(min-width: 821px)').matches) {
-  const nav = document.querySelector('#nav')
-  const hiddenBelow = referenceLink.getBoundingClientRect().bottom - nav.getBoundingClientRect().bottom
-  if (hiddenBelow > 0) nav.scrollTop += hiddenBelow + 12
+  const branch = referenceLink.closest('.reference-nav')
+  const hiddenBelow = referenceLink.getBoundingClientRect().bottom - branch.getBoundingClientRect().bottom
+  if (hiddenBelow > 0) branch.scrollTop += hiddenBelow + 12
 }
 
 const menu = document.querySelector('.menu')

@@ -82,7 +82,8 @@ def page(slug, values):
         return build.render(slug, "", values)
     source = path.read_text()
     html = build.render(slug, Copy(source).annotate(), values)
-    script = f'<script src="/_copy.js" data-page="{slug}" data-revision="{revision(source)}"></script>'
+    version = revision(source)
+    script = f'<script src="/_copy.js" data-page="{slug}" data-revision="{version}"></script>'
     return html.replace("</body>", script + "</body>")
 
 

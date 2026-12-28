@@ -1,8 +1,8 @@
-/* @fontsource/archivo-black 5.2.8, Latin, SIL OFL 1.1 (archivo-license.txt). */
+/* @fontsource-variable/bricolage-grotesque 6.0.1, Latin, SIL OFL 1.1 (bricolage-grotesque-license.txt). */
 @font-face {
-  font-family: Archivo;
-  src: url("archivo.woff2") format("woff2");
-  font-weight: 900;
+  font-family: "Bricolage Grotesque";
+  src: url("bricolage-grotesque.woff2") format("woff2");
+  font-weight: 200 800;
   font-display: swap;
 }
 
@@ -14,12 +14,13 @@
   --quiet: #574f4d;
   --line: #d6d1cd;
   --block: #f1efed;
-  --heavy: Archivo, "Arial Black", sans-serif;
+  --heavy: "Bricolage Grotesque", "Arial Black", sans-serif;
+  --body-font: "Avenir Next", system-ui, sans-serif;
   --rail: clamp(16rem, 27vw, 24rem);
   --gutter: clamp(2rem, 5vw, 6rem);
   color: var(--ink);
   background: white;
-  font: 100%/1.5 "Avenir Next", system-ui, sans-serif;
+  font: 100%/1.5 var(--body-font);
   accent-color: var(--red);
 }
 * { box-sizing: border-box }
@@ -58,7 +59,7 @@ header nav {
   display: grid;
   gap: clamp(.2rem, .9vh, .8rem);
   margin-top: clamp(1.25rem, 4vh, 3rem);
-  font: 900 clamp(1.28rem, 2.15vw, 1.93rem)/1.16 var(--heavy);
+  font: 800 calc(clamp(1.28rem, 2.15vw, 1.93rem) + 2pt)/1.16 var(--heavy);
   letter-spacing: -.014em;
 }
 header nav a { padding: .17em .38em; color: white; text-decoration: none }
@@ -78,7 +79,7 @@ header nav [aria-current], .menu { background: var(--wax); color: var(--ink) }
 main > :first-child { margin-top: 0 }
 h1, h2, h3 {
   margin: 1.12em 0 .42em;
-  font: 900 clamp(2rem, 3.45vw, 3.15rem)/1.1 var(--heavy);
+  font: 800 clamp(2rem, 3.45vw, 3.15rem)/1.1 var(--heavy);
   letter-spacing: -.022em;
   text-wrap: balance;
 }
@@ -121,7 +122,7 @@ pre { padding: .86em 1em; white-space: pre-wrap; font-size: 1.04em; tab-size: 2 
 }
 .flow { padding-left: 1.5em }
 .flow li { padding-left: .35em; margin: 1em 0 }
-.flow li::marker { font: 900 1em var(--heavy); color: var(--link) }
+.flow li::marker { font: 800 1em var(--heavy); color: var(--link) }
 .flow p { margin: .1em 0 }
 dl { display: grid; grid-template-columns: auto 1fr; gap: .3em 1em }
 dd { margin: 0 }
@@ -178,7 +179,7 @@ summary:hover { color: var(--link) }
 fieldset { padding: 0; margin: 0; border: 0 }
 label { gap: .35em; cursor: pointer }
 input[type=radio] { margin: 0; width: 1em; height: 1em }
-small { font: 500 1.12rem/1.5 "Avenir Next", system-ui, sans-serif; color: var(--quiet); letter-spacing: -.01em }
+small { font: 500 1.12rem/1.5 var(--body-font); color: var(--quiet); letter-spacing: -.01em }
 small { display: block; margin-top: .35em }
 table { width: 100%; border-collapse: collapse; font-size: .91em; font-variant-numeric: tabular-nums }
 caption { text-align: left }
@@ -188,6 +189,7 @@ th, td { text-align: right; border-bottom: 1px solid var(--line); padding: .6em 
 tbody th { font-weight: 500 }
 [data-stat] td:nth-child(2) { padding-inline: 1em }
 [data-stat] td:nth-last-child(-n+3) { width: 7em }
+[data-stat] td.winner { background: var(--wax); font-weight: 700; padding-inline: .3em }
 td.missing { font-size: .88em; color: var(--quiet) }
 i { display: block; height: .46em; background: var(--red) }
 i + i { margin-top: 4px; background: var(--ink) }
@@ -209,7 +211,7 @@ i + i { margin-top: 4px; background: var(--ink) }
 @media (max-height: 710px) and (min-width: 821px) {
   .home img:first-child { max-width: 32vh; margin: auto }
   .home img + img { width: 15vh }
-  header nav { font-size: 1.3rem; gap: .25rem }
+  header nav { font-size: calc(1.3rem + 2pt); gap: .25rem }
 }
 @media (max-width: 820px) {
   body { display: block }
@@ -225,7 +227,7 @@ i + i { margin-top: 4px; background: var(--ink) }
   .home { display: flex; gap: .8rem; align-items: center }
   .home img:first-child { width: 7rem }
   .home img + img { width: 2.8rem; margin: 0 }
-  .menu { display: block; font: 900 1rem var(--heavy); padding: .75rem }
+  .menu { display: block; font: 800 1rem var(--heavy); padding: .75rem }
   .menu:not([hidden])[aria-expanded=false] + nav { display: none }
   header nav { width: 100%; margin: 1em 0 0; gap: 0 }
   header nav a { padding: .5em }
@@ -284,7 +286,7 @@ i + i { margin-top: 4px; background: var(--ink) }
   margin: -.1em 0 .45em .8em;
   padding-left: .7rem;
   border-left: 1px solid #ffffff75;
-  font: 600 1rem/1.4 "Avenir Next", system-ui, sans-serif;
+  font: 600 .8em/1.3 var(--body-font);
   letter-spacing: 0;
 }
 header nav > a[aria-current]:has(+ .reference-nav a[aria-current]) {
@@ -305,7 +307,7 @@ header nav > a[aria-current]:has(+ .reference-nav a[aria-current]) {
 .manual-article > h1 { font-size: clamp(2.5rem, 4vw, 4rem); overflow-wrap: anywhere; text-wrap: wrap }
 .manual-description { font-size: 1.16em; color: var(--quiet); margin-top: 0 }
 .manual-article h2 { font-size: clamp(1.6rem, 2.5vw, 2.2rem) }
-.manual-article h3 { font: 700 1.12em/1.35 "Avenir Next", system-ui, sans-serif; border: 0; padding-top: 0; margin-top: 1.3em }
+.manual-article h3 { font: 700 1.12em/1.35 var(--body-font); border: 0; padding-top: 0; margin-top: 1.3em }
 .manual-article .upstream { margin-top: 2rem; font-size: .9em }
 .manual-article .field-table th:first-child { width: 31% }
 .manual-article .field-table th:nth-child(2) { width: 22% }
@@ -314,7 +316,26 @@ header nav > a[aria-current]:has(+ .reference-nav a[aria-current]) {
 @media (min-width: 821px) {
   header { display: flex; flex-direction: column; overflow: hidden }
   header .home { flex: 0 0 auto }
-  header nav { min-height: 0; overflow-y: auto; align-content: start }
+  header nav {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+  }
+  header nav > a { flex: 0 0 auto }
+  .reference-nav {
+    flex: 0 0 auto;
+    max-height: min(21rem, 35vh);
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: #ffffff75 transparent;
+  }
+  .manual-group[open] > summary {
+    position: sticky;
+    top: 0;
+    background: var(--red);
+    z-index: 1;
+  }
 }
 @media (max-width: 820px) {
   .manual-article > h1 { font-size: clamp(2.1rem, 6vw, 3.2rem) }
@@ -406,7 +427,7 @@ figcaption { margin-top: .65rem; font-size: .85em; line-height: 1.5; color: var(
 }
 .manual-article .attribute-index { margin: 1.5rem 0; border-block: 1px solid var(--line); padding: .7rem 0 }
 .attribute-index summary { font-weight: 700 }
-.manual-group .field-links { font-size: .88em; margin-left: .3em; border-left: 1px solid #ffffff75 }
+.manual-group .field-links { font-size: .94em; margin-left: .3em; border-left: 1px solid #ffffff75 }
 .manual-article pre.yaml { white-space: pre; overflow-x: auto; overflow-wrap: normal }
 .architecture-index ul { padding-left: 1.25em; columns: 2; column-gap: 1.7em }
 .architecture-index li { break-inside: avoid; margin: .25em 0 }

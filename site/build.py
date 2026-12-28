@@ -95,11 +95,20 @@ def charts():
                 if measure != unit:
                     continue
                 values = [pair[idx] for pair in results]
-                maximum = max((n for n in values if isinstance(n, float)), default=1)
+                measured = [n for n in values if isinstance(n, float)]
+                maximum = max(measured, default=1)
+                best = (min if unit == "ms" else max)(measured, default=None)
                 bars = "".join(f'<i style="width:{100*n/maximum:.2f}%"></i>'
                                if isinstance(n, float) else '<i style="width:0"></i>' for n in values)
-                cells = "".join(f"<td>{n:,.{1 if n >= 100 else 3}f}</td>" if isinstance(n, float)
-                                else f'<td class="missing">{n}</td>' for n in values)
+                cells = []
+                for n in values:
+                    if isinstance(n, str):
+                        cells.append(f'<td class="missing">{n}</td>')
+                    else:
+                        mark = ' class="winner"' if n == best else ""
+                        annotation = '<span class="sr">Best result: </span>' if n == best else ""
+                        cells.append(f'<td{mark}>{annotation}{n:,.{1 if n >= 100 else 3}f}</td>')
+                cells = "".join(cells)
                 html.append(f'<tr><th scope="row">{label}</th><td aria-hidden="true">{bars}</td>{cells}</tr>')
             html.append("</tbody></table>")
     return "\n".join(html)
@@ -216,7 +225,7 @@ def build():
     OUT.mkdir(parents=True, exist_ok=True)
     data = inventory()
     (OUT / "compatibility.json").write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
-    for asset in ("wick.css", "wick.js", "wordmark.svg", "candle.svg", "archivo.woff2", "archivo-license.txt"):
+    for asset in ("wick.css", "wick.js", "wordmark.svg", "candle.svg", "bricolage-grotesque.woff2", "bricolage-grotesque-license.txt"):
         (OUT / asset).write_bytes((SITE / asset).read_bytes())
     values = reference_values(data)
     values.update(provenance(), tables=charts())
