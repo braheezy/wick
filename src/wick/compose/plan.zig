@@ -430,9 +430,14 @@ const HostConfig = struct {
     policy: @import("../container/restart.zig"),
     AutoRemove: bool = false,
     ReadonlyRootfs: bool = false,
+    private_tmp: bool = false,
 
     pub fn jsonStringify(self: HostConfig, writer: *std.json.Stringify) !void {
         try writer.beginObject();
+        if (self.private_tmp) {
+            try writer.objectField("Tmpfs");
+            try writer.write(.{ .@"/tmp" = "" });
+        }
         if (self.ReadonlyRootfs) {
             try writer.objectField("ReadonlyRootfs");
             try writer.write(true);
@@ -731,6 +736,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .OpenStdin = openStdin(service),
         .HostConfig = .{
             .ReadonlyRootfs = service.contains("read_only"),
+            .private_tmp = service.contains("tmpfs"),
             .limits = try @import("limits.zig").resolve(service),
             .security = try Security.parse(service, in.snapshot),
             .pid_mode = pid_mode,

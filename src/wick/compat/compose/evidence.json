@@ -248,7 +248,8 @@
         "image",
         "networks",
         "ports",
-        "read_only"
+        "read_only",
+        "tmpfs"
       ],
       "modes": [
         "--format json",
@@ -722,5 +723,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "9b71028a2858ca880ed820377c54f6779e55052ca8264975118e1070a91c42ff"
+  "suite_sha256": "92a3efc6766fddf110eef58b4cfcec0dc636b442051dec33a12522999d70f487"
 }

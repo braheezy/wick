@@ -1,4 +1,4 @@
-"""Exercise Docker API v1.52 HostConfig.ReadonlyRootfs on a disposable Wick engine."""
+"""Exercise Docker API v1.52 HostConfig.ReadonlyRootfs and Tmpfs on a disposable Wick engine."""
 import json
 import os
 from pathlib import Path
@@ -48,14 +48,32 @@ echo "$msg" | grep -i 'read-only file system'"""
         run("exec", app, "sh", "-ec", denied + "; echo saved >/data/check")
         run(*stack, "up", "-d")
         assert inspect(app)["Id"] == first["Id"]
-        (home / "compose.override.yaml").write_text("services: {app: {read_only: false}}\n")
+        override = home / "compose.override.yaml"
+        override.write_text("services: {app: {tmpfs: /tmp}}\n")
+        run(*stack, "up", "-d")
+        scratch = inspect(app)
+        assert scratch["Id"] != first["Id"] and inspect(peer)["Id"] == stable
+        assert scratch["HostConfig"]["Tmpfs"] == {"/tmp": ""}
+        assert scratch["HostConfig"]["ReadonlyRootfs"] is True
+        run("exec", app, "sh", "-ec", "touch /tmp/check && grep -q saved /data/check")
+        override.write_text("services: {app: {tmpfs: [/tmp]}}\n")
+        run(*stack, "up", "-d")
+        assert inspect(app)["Id"] == scratch["Id"]
+        run("exec", app, "test", "-f", "/tmp/check")
+        override.write_text("services: {app: {read_only: false}}\n")
         run(*stack, "up", "-d")
         changed = inspect(app)
-        assert changed["Id"] != first["Id"] and inspect(peer)["Id"] == stable
+        assert changed["Id"] != scratch["Id"] and inspect(peer)["Id"] == stable
         assert changed["HostConfig"]["ReadonlyRootfs"] is False
-        run("exec", app, "sh", "-ec", "touch /tmp/root-test && grep -q saved /data/check")
+        run("exec", app, "sh", "-ec", "test ! -e /tmp/check && touch /tmp/root-test && grep -q saved /data/check")
         run(*stack, "down", "-v")
         run("run", "--rm", "--read-only", image, "sh", "-ec", denied)
+        run("run", "--rm", "--read-only", "--tmpfs", "/tmp", image, "touch", "/tmp/check")
+        run("create", "--name", "scratch", "--tmpfs=/tmp", image, "sleep", "60")
+        assert inspect("scratch")["HostConfig"]["Tmpfs"] == {"/tmp": ""}
+        run("start", "scratch")
+        run("exec", "scratch", "test", "!", "-e", "/tmp/check")
+        run("rm", "-f", "scratch")
         run("run", "--rm", "--read-only=false", image, "touch", "/tmp/root-test")
         run("create", "--name", "checkroot", "--read-only", image, "sleep", "60")
         assert inspect("checkroot")["HostConfig"]["ReadonlyRootfs"] is True
@@ -64,7 +82,7 @@ echo "$msg" | grep -i 'read-only file system'"""
         run("rm", "-f", "checkroot")
     finally:
         run("engine", "stop")
-    print("Verified root protection, volume writes, selective recreation, run and create")
+    print("Verified private tmpfs, root protection, volume writes, selective recreation, run and create")
 
 
 if __name__ == "__main__":

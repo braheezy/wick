@@ -20,7 +20,7 @@ SERVICE = {
         entrypoint env_file environment expose extends extra_hosts healthcheck
         hostname image label_file labels mem_limit network_mode networks pid
         pids_limit platform ports profiles pull_policy restart scale secrets
-        read_only stdin_open stop_grace_period stop_signal user volumes working_dir
+        read_only tmpfs stdin_open stop_grace_period stop_signal user volumes working_dir
     """,
     "unsupported": """
         annotations attach cgroup cgroup_parent configs cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
@@ -28,12 +28,13 @@ SERVICE = {
         domainname external_links group_add init ipc isolation links logging
         mac_address mem_reservation mem_swappiness memswap_limit models oom_kill_disable
         oom_score_adj post_start pre_start pre_stop privileged provider pull_refresh_after
-        security_opt shm_size storage_opt sysctls tmpfs tty ulimits
+        security_opt shm_size storage_opt sysctls tty ulimits
         umask use_api_socket userns_mode uts volumes_from
     """,
     "excluded": "blkio_config cpu_count cpu_percent credential_spec deploy gpus runtime",
 }
 LIMITS = {
+    "tmpfs": "Only /tmp without options, limited to 16 MiB per container.",
     "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",
     "cap_drop": "Only ALL.",
     "network_mode": "Only host and none.",

@@ -233,6 +233,7 @@ services:
     image: busybox
     container_name: custom-api
     hostname: api.example
+    tmpfs: /tmp
     read_only: true
     ports: ["18003:8080", "18003:8080/udp"]
 """,
@@ -511,6 +512,7 @@ services:
   app:
     image: alpine
     command: [echo, original]
+    tmpfs: /tmp
     read_only: true
     entrypoint: [sh, -c]
     environment: [A=base, KEEP=$WICK_TEST_SHELL, PROJECT=$COMPOSE_PROJECT_NAME]
@@ -531,6 +533,7 @@ services:
     command: [echo, "$$USER", "$WICK_TEST_SHELL"]
     entrypoint: []
     environment: {A: local, B: added}
+    tmpfs: [/tmp]
     read_only: false
     env_file: [last.env]
     volumes: [{type: bind, source: ./new, target: /work, read_only: true}]

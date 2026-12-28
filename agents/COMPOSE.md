@@ -826,6 +826,28 @@ use `:ro` to protect that mount too. The root defaults to writable.
 An override with `read_only: false` restores that default. Changing the
 effective setting replaces the affected service on the next `up`.
 
+## Private temporary storage
+
+Use `tmpfs: /tmp` or `tmpfs: [/tmp]` to give each container a writable
+scratch directory, including when `read_only: true`. Wick sends Docker
+Engine v1.52 ContainerCreate `HostConfig.Tmpfs` with `{"/tmp": ""}`.
+The equivalent CLI option is `--tmpfs /tmp` on `wick run` and `wick create`.
+
+```yaml
+services:
+  app:
+    image: busybox:1.37
+    read_only: true
+    tmpfs: /tmp
+    command: ["sh", "-ec", "echo ready >/tmp/status && cat /tmp/status"]
+```
+
+Each mount is limited to 16 MiB and 4,096 inodes. Execution from the
+mount is disabled. Files disappear on container replacement. Use a named
+volume for persistent data. Wick rejects other targets, mount options
+and volumes mounted at or below `/tmp`. Long-form `volumes` entries with
+`type: tmpfs` remain unsupported.
+
 ## Service mounts
 
 Combine live source, a nested dependency volume and a separate config file

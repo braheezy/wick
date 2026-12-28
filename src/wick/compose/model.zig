@@ -235,7 +235,7 @@ fn normalizeService(
             .hostname, .user, .working_dir, .stop_signal => try validateProcessField(field, v.*),
             .expose => try @import("resources.zig").expose(arena, v),
             .ports => try @import("resources.zig").ports(arena, v.*),
-            .volumes => {},
+            .volumes, .tmpfs => {},
             .develop => try @import("develop.zig").normalize(arena, directory, v, vars),
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
@@ -281,6 +281,11 @@ fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope
     // Compose v5.8.1 config omits the writable default after merging overrides.
     if (service.get("read_only")) |value| {
         if (!value.bool) _ = service.orderedRemove("read_only");
+    }
+    if (service.getPtr("tmpfs")) |value| {
+        diagnostic.field = "tmpfs";
+        try @import("resources.zig").tmpfs(arena, value);
+        if (value.array.items.len == 0) _ = service.orderedRemove("tmpfs");
     }
     if (service.get("expose")) |list| {
         if (list.array.items.len == 0) _ = service.orderedRemove("expose");
@@ -471,6 +476,10 @@ test "reject malformed, ambiguous and unsupported Compose inputs" {
         .{ "services: {a: {image: x, healthcheck: {retries: -1}}}", error.InvalidHealthNumber },
         .{ "services: {a: {image: x, deploy: {resources: {limits: {memory: 128M}}}}}", error.UnsupportedServiceField },
         .{ "services: {a: {image: x, scale: 1001}}", error.InvalidReplicaCount },
+        .{ "services: {a: {image: x, tmpfs: /tmp:exec}}", error.UnsupportedTmpfs },
+        .{ "services: {a: {image: x, tmpfs: [/tmp, /run]}}", error.UnsupportedTmpfs },
+        .{ "services: {a: {image: x, tmpfs: [{}]}}", error.UnsupportedTmpfs },
+        .{ "services: {a: {image: x, tmpfs: /tmp, volumes: [/tmp/nested]}}", error.ConflictingMounts },
         .{ "services: {a: {image: x, scale: -1}}", error.InvalidReplicaCount },
         .{ "services: {a: {image: x, scale: 1, deploy: {replicas: 2}}}", error.UnsupportedServiceField },
         .{ "services: {a: {image: x, deploy: {endpoint_mode: vip}}}", error.UnsupportedServiceField },

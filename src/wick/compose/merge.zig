@@ -132,7 +132,7 @@ fn canonical(arena: Allocator, scope: Scope, key: Str, value: Value) !Value {
         return @import("network.zig").membership(arena, value);
     } else if (scope == .service and eq(key, "build") and value == .string) {
         try map.put(arena, "context", value);
-    } else if (scope == .service and (eq(key, "env_file") or eq(key, "label_file")) and
+    } else if (scope == .service and (eq(key, "env_file") or eq(key, "label_file") or eq(key, "tmpfs")) and
         value == .string)
     {
         var items = std.json.Array.init(arena);

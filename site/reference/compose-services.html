@@ -255,6 +255,14 @@ secrets:
     image: alpine
     stop_grace_period: 5s</pre>
 
+<h2 id="tmpfs"><code>tmpfs</code></h2>
+<p>Give each container a private, writable <code>/tmp</code> on a read-only root. Wick supports only <code>/tmp</code> without options. The mount holds up to 16 MiB and disappears when the container is replaced.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    read_only: true
+    tmpfs: /tmp</pre>
+
 <h2 id="user"><code>user</code></h2>
 <p>Select the process identity. Wick rejects an explicitly configured UID of zero.</p>
 <pre class="yaml">services:
