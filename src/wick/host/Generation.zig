@@ -1,4 +1,4 @@
-// Private Linux 6.12.121 probe ABI with guest/kernel/generation.h.
+// Private Linux 7.4 probe ABI with guest/kernel/generation.h.
 // The page lives in the smoke process until HVF destroys the VM. It is
 // outside guest RAM and never backs a queue. Only the host can write it.
 const Generation = @This();

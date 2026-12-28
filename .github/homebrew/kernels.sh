@@ -8,7 +8,7 @@ for kind in stream builder; do
   cp "zig-out/kernel-$kind/config" "$inputs/$kind.config"
 done
 # Ship the exact corresponding upstream source alongside the configs.
-curl -fsSL --retry 3 -o "$inputs/linux-6.12.121.tar.xz" https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.121.tar.xz
-echo "7b2d2012e6ec4014dd5c4762100e110bc48ee03852ca687afde8a21e85d62608  $inputs/linux-6.12.121.tar.xz" | sha256sum -c -
-tar -xOf "$inputs/linux-6.12.121.tar.xz" linux-6.12.121/LICENSES/preferred/GPL-2.0 > "$inputs/LICENSE.linux"
+curl -fsSL --retry 3 -o "$inputs/linux-7.4.tar.xz" https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz
+echo "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6  $inputs/linux-7.4.tar.xz" | sha256sum -c -
+tar -xOf "$inputs/linux-7.4.tar.xz" linux-7.4/LICENSES/preferred/GPL-2.0 > "$inputs/LICENSE.linux"
 python3 -I .github/homebrew/bundle.py "$inputs" dist

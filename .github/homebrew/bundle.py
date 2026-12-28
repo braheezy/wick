@@ -23,7 +23,7 @@ if __name__ == "__main__":
     pin = Path("guest/kernel/bundle.sha256").read_text().split()[0]
     if hashlib.sha256(kernels.read_bytes()).hexdigest() != pin:
         raise ValueError("Kernel bundle differs from guest/kernel/bundle.sha256")
-    sources = ["linux-6.12.121.tar.xz", "LICENSE.linux", "stream.config", "builder.config"]
+    sources = ["linux-7.4.tar.xz", "LICENSE.linux", "stream.config", "builder.config"]
     files = [(inputs / name, name) for name in sources]
     for name in ("Dockerfile", "packages.sha256", "wisp.config", "builder.config",
                  "ctime.sed", "generation.h", "generation.sed",

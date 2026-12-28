@@ -220,6 +220,184 @@ python3 "$probe" "$out/kiri2.jsonl" --kiri-hvf
 python3 "$probe" "$out/wick2.jsonl" --wick zig-out/bin/wick
 ```
 
+### Isolating buffered reads
+
+December 27–28, 2026. Apple M3 Pro, 2 vCPUs and 8 GiB per VM, Docker
+29.10.2 and the Alpine image above. Managed Wick `31b6233` ReleaseSafe
+used Linux 6.12.121. Kiri 0.3.4 with HVF reported Linux 6.18.58. Both
+reported 4 KiB pages and ARM atomics. The tests keep the default bind
+freshness policies, including Wick's one-second expiry.
+
+Use the [managed runner](../src/wick/harness/managed_bench.py) with
+`--read-paths` to separate work inside Linux from the cost of launching a
+container. Use fresh output paths and repeat in reverse order.
+
+```sh
+out=$(mktemp -d)
+probe=src/wick/harness/managed_bench.py
+python3 "$probe" "$out/wick.jsonl" --read-paths --wick zig-out/bin/wick
+python3 "$probe" "$out/kiri.jsonl" --read-paths --kiri-hvf
+```
+
+Each VM creates a 1 GiB file with fsync on a named volume, then repeats
+on a Mac bind. Inside a running container, BusyBox `dd` times 1 MiB reads
+to /dev/null. The runner checks the byte count on every transfer. It
+records the first three passes as warmups and includes all 30 subsequent
+passes, including any refills. The /dev/zero control fills the same size
+buffer without reading a file. It measures a different operation from
+copying cached file data. Separate Docker exec and run probes time five
+reads and five empty commands per mount after three warmups each.
+The tables pool the timed samples across two fresh VMs per configuration.
+
+| Median ms per GiB | Wick | Kiri HVF |
+| --- | ---: | ---: |
+| Volume, guest | 31.05 | 26.44 |
+| Volume, exec | 46.56 | 41.30 |
+| Volume, run | 48.38 | 43.49 |
+| Bind, guest | 35.10 | 31.34 |
+| Bind, exec | 52.84 | 46.32 |
+| Bind, run | 53.00 | 48.23 |
+| /dev/zero, guest | 39.92 | 42.83 |
+
+The volume and bind differences were already present inside the guest.
+Both [ext4](https://github.com/gregkh/linux/blob/v6.12.121/fs/ext4/file.c)
+and the [generation reader](../guest/kernel/generation.h) reach
+`generic_file_read_iter` for buffered reads. The shared path includes
+page-cache lookup, reference counting and copying to userspace.
+The benchmark does not attribute all of the difference to any one of them.
+
+| Linux 6.12.121 experiment | Volume before → after (ms) | Bind before → after (ms) |
+| --- | ---: | ---: |
+| ARM64 LSE atomics | 31.05 → 30.72 | 35.10 → 34.49 |
+| Prefetch next page's contents | 30.41 → 35.76 | 33.23 → 39.53 |
+| Prefetch page metadata | 30.23 → 29.76 | 33.28 → 32.87 |
+
+The first series ran baseline, LSE, Kiri, Kiri, LSE, baseline. Each
+subsequent series ran candidate, baseline, baseline, candidate with the
+original kernel config. Compare within a row as host performance varied.
+LSE enabled `CONFIG_ARM64_USE_LSE_ATOMICS` in the streaming image. The
+[page-cache trials](https://github.com/gregkh/linux/blob/v6.12.121/mm/filemap.c)
+tested CPU hints only. The first prefetched every 128 bytes of the
+next referenced page before `copy_folio_to_iter`. The second issued a
+write hint for a folio pointer eight entries ahead in the same XArray
+leaf under RCU before `folio_try_get`. Neither changed a lookup, disk
+request or validation. The largest credible reduction was under 2%.
+None of these hints went into the shipping kernel.
+
+#### Volume cache fill control
+
+In a separate ARM64 probe on the same two engines, a warm 1 GiB private
+mapping copied through the same static musl memcpy to a reused 1 MiB
+destination in 19.97 ms on Wick and 20.09 ms on Kiri. Ordinary reads
+took 30.44 and 26.03 ms. Shifting the destination by 16 bytes changed
+both by under 0.1 ms. Sending the file to /dev/null with sendfile took
+6.11 and 3.05 ms. Each VM rotated the four operations for three warmups
+and 20 measurements. The difference persists without delivering file
+bytes to userspace. The syscall paths differ, so their times cannot be
+subtracted to calculate an exact copy cost.
+
+The [volume probe](../src/wick/harness/volume_cache.zig) tests how the
+guest populated its cache. Use Zig 0.17.0 on PATH. The runner builds a
+static ARM64 binary and executes it in an isolated Alpine container.
+
+```sh
+out=$(mktemp -d)
+probe=src/wick/harness/managed_bench.py
+python3 "$probe" "$out/wick.jsonl" --volume-cache --wick zig-out/bin/wick
+python3 "$probe" "$out/kiri.jsonl" --volume-cache --kiri-hvf
+```
+
+The test times a 128 MiB volume file after a synced write, a series of
+4 KiB reads with POSIX_FADV_RANDOM to suppress readahead, and 1 MiB
+reads with POSIX_FADV_SEQUENTIAL. Both refills start from zero resident
+pages. mincore must report all 32,768 pages resident before timing.
+Each row pools two VMs, three warmups then 20 paired reads and sendfile
+operations per VM. The order was Wick, Kiri, Kiri, Wick. Both engines
+used 4 KiB guest pages throughout.
+
+| Cache fill | Wick read ms | Kiri read ms | Wick sendfile ms | Kiri sendfile ms |
+| --- | ---: | ---: | ---: | ---: |
+| Synced write | 3.713 | 3.153 | 0.763 | 0.362 |
+| 4 KiB with readahead suppressed | 3.676 | 3.744 | 0.761 | 0.732 |
+| Sequential 1 MiB | 3.901 | 3.194 | 0.746 | 0.379 |
+
+After each row, the guest requested eviction of one 4 KiB page per MiB.
+Wick dropped 128 pages every time. Kiri dropped 0, 128 and 2 respectively
+in both runs. Its advantage largely disappeared when both guests could
+evict individual pages.
+
+This is consistent with [Linux 6.18 ext4 large folios](https://github.com/torvalds/linux/blob/v6.18/fs/ext4/inode.c#L4824-L4854),
+which let the kernel manage multiple base pages as a unit. Eviction
+advice is best effort. The test cannot directly measure folio order or
+isolate kernel version from filesystem configuration.
+
+#### Linux 7.4 guest upgrade
+
+December 28, 2026. On the same Mac, repeat the read-path probe with
+Wick 6.12.121, Wick 7.4.0 and Kiri 0.3.4 HVF, then repeat in reverse.
+All six VMs used the same ARM64 Alpine manifest, 2 vCPUs, 8 GiB and
+4 KiB pages. Kiri reported index `deacde40308b` and Wick reported its
+ARM64 entry `b5ac4df5e996`.
+Wick used ReleaseSafe and the default generation checks on both kernels.
+The [7.4 build](KERNEL.md) enables large file-cache folios. This comparison
+includes the kernel upgrade and config change together.
+
+| Median ms per GiB | Wick 6.12 | Wick 7.4 | Kiri HVF |
+| --- | ---: | ---: | ---: |
+| Volume, guest | 30.54 | 27.67 | 26.52 |
+| Volume, exec | 46.55 | 43.01 | 41.22 |
+| Volume, run | 47.68 | 46.86 | 43.43 |
+| Bind, guest | 34.43 | 32.70 | 32.59 |
+| Bind, exec | 55.98 | 48.86 | 47.01 |
+| Bind, run | 52.46 | 50.67 | 49.02 |
+| /dev/zero, guest | 37.96 | 37.23 | 40.71 |
+
+Guest time fell 9.4% on volumes and 5.0% on binds. The 0.11 ms bind
+difference between Wick and Kiri is too small to rank them confidently.
+Kiri retained a lead on the volume and container-launch medians.
+These timings preceded the serial-console fix in PID 1.
+
+The 128 MiB volume probe ran in order 6.12, 7.4, 7.4, 6.12. Medians
+pool 40 timed pairs per fill and kernel. Both repetitions agreed on
+the number of 4 KiB pages evicted.
+
+| Cache fill | Read ms, 6.12 → 7.4 | Sendfile ms, 6.12 → 7.4 | Pages evicted, 6.12 → 7.4 |
+| --- | ---: | ---: | ---: |
+| Synced write | 3.784 → 3.498 | 0.772 → 0.386 | 128 → 0 |
+| 4 KiB with readahead suppressed | 3.846 → 3.906 | 0.763 → 0.781 | 128 → 128 |
+| Sequential 1 MiB | 4.132 → 3.468 | 0.769 → 0.386 | 128 → 2 |
+
+The 7.4 eviction pattern matched Kiri's. The sendfile gain disappeared
+with readahead suppressed. This supports the large-folio explanation
+for volumes. The eviction test covers ext4 only.
+
+#### Managed storage after the 7.4 upgrade
+
+After the serial fix, ran the full managed runner in Wick, Kiri HVF,
+Kiri HVF, Wick order with the same guest resources and Alpine image.
+Each median pools five timed transfers per VM after three warmups.
+Bind and volume rows include a fresh container per GiB. The direct
+tests use 256 MiB inside a running container and bypass the guest
+page cache. The runner also checked random data after unaligned and
+direct copies.
+
+| Throughput (MiB/s) | Wick 7.4 | Kiri 0.3.4 HVF |
+| --- | ---: | ---: |
+| Bind read | 20,381 | 20,935 |
+| Bind read via exec | 21,052 | 21,750 |
+| Bind write with fsync | 2,075 | 1,805 |
+| Volume read | 22,754 | 22,970 |
+| Volume write with fsync | 1,882 | 1,907 |
+| Volume direct read | 4,936 | 3,701 |
+| Volume direct write with fsync | 1,237 | 152 |
+
+Kiri led the short volume and bind read medians by about 1% and 3%.
+Over two sets of 60 consecutive bind launches, Wick averaged 18,302
+MiB/s and Kiri 20,773 MiB/s. The pooled p95 took 91.43 ms on Wick
+and 50.80 ms on Kiri. The longer test includes periodic cache expiry.
+Write throughput varied substantially. For example, Kiri's bind write
+medians were 1,968 and 1,122 MiB/s. Treat those rankings as provisional.
+
 ### Refresh locally
 
 Run `task benchmarks` on Apple Silicon with the managed Wick build prerequisites,

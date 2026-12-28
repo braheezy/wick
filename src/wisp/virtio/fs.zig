@@ -21,10 +21,11 @@ comptime {
     std.debug.assert(@import("builtin").cpu.arch.endian() == .little);
 }
 
-// Linux v6.12 fs/fuse/{inode.c:process_init_reply,file.c:fuse_direct_io}.
+// Linux v7.4 fs/fuse/{inode.c:process_init_reply,file.c:fuse_do_direct_io}.
 // The pinned ARM64 guest uses 4 KiB pages. Reserve descriptors for the
 // request and reply headers. Writes retain their separate snapshot bound.
-// Linux 6.12 fs/fuse/fuse_i.h caps negotiation at 256 pages.
+// Linux 7.4 fs/fuse/inode.c defaults to 256 pages. virtio_fs.c also
+// limits max_pages by the virtqueue size minus FUSE_HEADER_OVERHEAD.
 const read_pages = if (@import("transfer").wide) 256 else 128;
 comptime {
     std.debug.assert(read_pages + 4 <= split.size_max);
@@ -171,14 +172,14 @@ pub const Device = struct {
             if (body.len != @sizeOf(abi.fuse_init_in)) return reply.fail(.INVAL);
             const request = decode(abi.fuse_init_in, body);
             if (request.major != 7 or request.minor < 31) return reply.fail(.PROTO);
-            // Linux v6.12 fs/fuse/file.c fuse_readahead. Linux may queue
+            // Linux v7.4 fs/fuse/file.c fuse_readahead. Linux may queue
             // ahead while the worker still owns only one staged request.
             const buffered = self.backend != null and self.backend.?.buffered_reads;
             var supported: u32 = abi.FUSE_BIG_WRITES | abi.FUSE_MAX_PAGES;
             if (self.backend != null and self.backend.?.plus) supported |= abi.FUSE_DO_READDIRPLUS;
             if (buffered) {
                 supported |= abi.FUSE_ASYNC_READ;
-                // Linux v6.12 fs/fuse/file.c fuse_cache_read_iter and
+                // Linux v7.4 fs/fuse/file.c fuse_cache_read_iter and
                 // inode.c fuse_change_attributes compare size and mtime.
                 if (self.backend.?.auto_invalidate) supported |= abi.FUSE_AUTO_INVAL_DATA;
             }

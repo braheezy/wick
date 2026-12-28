@@ -292,7 +292,9 @@ Run `zig build wick-cli -Dwick=true -Dtree=true -Dfs-root=/absolute/scratch -Dfs
 
 **Multi-vCPU verification.** Standalone Linux booted with one through four CPUs. PID 1 ran on each CPU before issuing I/O and powering off from the last CPU. A four-CPU run recovered from partial startup and shutdown with pending disk I/O, then completed 20 file-backed lifecycles in one process. Post-teardown virtual size stayed constant. See [EMBED.md](EMBED.md) for timing, resident memory and the synchronization cost.
 
-**Pinned guest.** [Linux 6.12.121-wisp](KERNEL.md) and its expanded configuration matched their SHA-256 locks across independent compilations. The kernel passed one through four vCPUs, live I/O shutdown, rollback, disk restart, VirtioFS and a 100-boot stress run. With four CPUs and 256 MiB the median creation-to-teardown time was 17 ms across 20 boots. Wick passed the live Alpine pull, warm repeat and guest-loss replacement checks on this kernel.
+**Pinned guest.** [Linux 7.4.0-wisp](KERNEL.md#verification-on-apple-silicon) keeps 4 KiB pages and enables large file-cache folios. The stock guest passed 20 four-vCPU boots, startup rollback, shutdown with disk I/O in flight, disk restart and VirtioFS.
+
+**Earlier guest.** Linux 6.12.121-wisp and its expanded configuration matched their SHA-256 locks across independent compilations. The kernel passed one through four vCPUs, live I/O shutdown, rollback, disk restart, VirtioFS and a 100-boot stress run. With four CPUs and 256 MiB the median creation-to-teardown time was 17 ms across 20 boots. Wick passed the live Alpine pull, warm repeat and guest-loss replacement checks on this kernel.
 
 **Done when** a standalone caller boots Linux without Wick on one and multiple vCPUs, persists disk writes across restart, recovers from partial startup and shuts down with I/O pending. Verify resource release over repeated cycles.
 

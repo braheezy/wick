@@ -5,11 +5,21 @@ pub fn main() void {
     if (@import("options").fs) checkFs();
     if (@import("options").wick and @import("options").fill_guest)
         @import("agent").pressure(1536) catch std.process.exit(41);
-    // Keep the complete line within the polling UART's 16-byte transmit FIFO.
+    // Linux 7.4 drivers/tty/n_tty.c:process_output_block splits the LF
+    // from the marker under ONLCR. A printk can land between those writes.
+    // Keep the full line in one 16-byte UART FIFO load on /dev/console.
+    // SAFETY: TCGETS initializes the terminal settings before use.
+    var console: linux.termios = undefined;
+    if (linux.ioctl(1, linux.T.CGETS, @intFromPtr(&console)) != 0) std.process.exit(5);
+    console.oflag.ONLCR = false;
+    if (linux.ioctl(1, linux.T.CSETS, @intFromPtr(&console)) != 0) std.process.exit(6);
+    const ready = "WISP_PID1_READY\n";
+    const disk_ok = "WISP_DISK_OK\n";
+    comptime std.debug.assert(@max(ready.len, disk_ok.len) <= 16);
     const marker: []const u8 = if (@import("options").block and !@import("options").wick and checkDisk())
-        "WISP_DISK_OK\n"
+        disk_ok
     else
-        "WISP_PID1_READY\n";
+        ready;
     if (linux.write(1, marker.ptr, marker.len) != marker.len) std.process.exit(2);
     if (@import("options").idle_sample) {
         if (linux.nanosleep(&.{ .sec = 0, .nsec = 250 * std.time.ns_per_ms }, null) != 0)
@@ -38,8 +48,7 @@ pub fn main() void {
         if (@import("options").cache or volume_disk) {
             if (volume_disk) @import("agent").unmountRoots() catch std.process.exit(66);
             if (linux.umount2(disk_path, 0) != 0) std.process.exit(61);
-            const done = "WISP_DISK_OK\n";
-            if (linux.write(1, done.ptr, done.len) != done.len) std.process.exit(62);
+            if (linux.write(1, disk_ok.ptr, disk_ok.len) != disk_ok.len) std.process.exit(62);
         }
     }
     const result = linux.reboot(.MAGIC1, .MAGIC2, .POWER_OFF, null);

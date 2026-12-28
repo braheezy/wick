@@ -1,6 +1,6 @@
-1580a\
+1709a\
 #include "pipeline.h"
-1647c\
+1776c\
 			if (fopen_direct_io && !cuse && !io->async &&\
 			    is_sync_kiocb(io->iocb) && iter_is_ubuf(iter) &&\
 			    fc->use_pages_for_kvec_io && nbytes &&\

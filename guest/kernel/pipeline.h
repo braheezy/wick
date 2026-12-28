@@ -1,8 +1,8 @@
-/* Linux 6.12.121 fs/fuse/file.c, included immediately before fuse_direct_io.
+/* Linux 7.4 fs/fuse/file.c, included immediately before fuse_do_direct_io.
  * Test only. One synchronous caller owns at most two pinned chunks, with
  * exactly one request outstanding. No lookahead data enters the guest.
  */
-static void wisp_read_done(struct fuse_mount *fm, struct fuse_args *args, int err)
+static void wisp_read_done(struct fuse_args *args, int err)
 {
 	struct fuse_io_args *ia = container_of(args, struct fuse_io_args, ap.args);
 	struct fuse_io_priv *io = ia->io;
@@ -68,7 +68,7 @@ static struct fuse_io_args *wisp_prepare(struct fuse_io_priv *io,
 	return next;
 }
 
-/* Return the final slot to fuse_direct_io for normal release. Its usual
+/* Return the final slot to fuse_do_direct_io for normal release. Its usual
  * revert consumes only the successful prefix, even on second-half error.
  */
 static ssize_t wisp_pair(struct fuse_io_args **slot, struct iov_iter *iter,

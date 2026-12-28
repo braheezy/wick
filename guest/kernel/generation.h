@@ -1,4 +1,4 @@
-// Linux 6.12.121 fs/fuse/file.c. Private test ABI with src/wick/host/Generation.zig.
+// Linux 7.4 fs/fuse/file.c. Private test ABI with src/wick/host/Generation.zig.
 // Only the paired Wisp guest may interpret these private flags on a buffered OPEN.
 #include <linux/io.h>
 
@@ -79,7 +79,7 @@ static bool wisp_expired(struct fuse_inode *fi, u64 epoch, bool balanced)
 	       (balanced && ktime_get_ns() >= smp_load_acquire(&fi->wisp_until_ns));
 }
 
-/* Linux 6.12.121 fuse_file_open stores the FUSE node ID in ff->nodeid.
+/* Linux 7.4 fuse_file_open stores the FUSE node ID in ff->nodeid.
  * Aliases in the fixed table invalidate together. Global zero still
  * disables all buckets. Managed publishers always cover the whole tree. */
 static u64 wisp_epoch(struct fuse_file *ff)

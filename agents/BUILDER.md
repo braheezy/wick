@@ -131,7 +131,7 @@ their own acceptance tests.
 
 Use the repository Zig toolchain and dtc. Zig builds the
 [network library](NETWORK.md#building-with-libslirp) from pinned source.
-Building the pinned Linux 6.12.121 kernel from source uses an existing ARM64 BuildKit
+Building the pinned Linux 7.4 kernel from source uses an existing ARM64 BuildKit
 worker. Skip that step if the verified builder Image is already available.
 The running builder needs no external Docker daemon.
 

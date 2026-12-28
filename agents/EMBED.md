@@ -18,7 +18,7 @@ app.addImport("wisp", wick.module("wisp"));
 Then use `const wisp = @import("wisp");` in the application. The module
 provides the generated device and host bindings and links Hypervisor.framework.
 
-Use [the pinned kernel build](KERNEL.md) for Linux 6.12.121-wisp or supply
+Use [the pinned kernel build](KERNEL.md) for Linux 7.4.0-wisp or supply
 a trusted uncompressed ARM64 Linux Image with initramfs, PSCI, GICv3 and
 8250 console support. Multiple CPUs require SMP support. Disk mode also
 needs devtmpfs, Virtio MMIO and Virtio block built in. The alternate Ubuntu

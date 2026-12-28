@@ -1,9 +1,11 @@
 """Launch, fork and storage probes with a fresh HOME and one engine at a time."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import tempfile
@@ -85,6 +87,87 @@ def direct_volume(bench):
         execute('test "$(stat -c %s /d/f)" = 268435456; sha256sum -c /d/expected')
 
 
+def guest_reads(bench, name, source):
+    # Alpine BusyBox dd reports the transfer time inside the guest. Check
+    # every byte count since a short read at EOF can still exit successfully.
+    count = SAMPLES + WARMUPS
+    cmd = (f"for i in $(seq 1 {count}); do "
+           f"dd if={source} of=/dev/null bs=1M count=1024 2>&1; done")
+    output = bench.cli("exec", bench.holder, "sh", "-ec", cmd)
+    times = re.findall(rb"^1073741824 bytes .* copied, ([0-9.]+) seconds,", output, re.M)
+    if len(times) != count:
+        raise ValueError(f"{name}: expected {count} full 1 GiB transfers, got {len(times)}")
+    ms = [1000 * float(t) for t in times]
+    if min(ms) <= 0:
+        raise ValueError(f"{name}: invalid guest timer")
+    for i, value in enumerate(ms, -WARMUPS):
+        bench.emit(name=name, sample=i, unit="ms", value=value, warmup=i < 0)
+    print(name, "ms", SAMPLES, round(statistics.median(ms[WARMUPS:]), 3),
+          round(slow_tail(ms[WARMUPS:], "ms"), 3), flush=True)
+
+
+def read_path(bench, kind, source):
+    launch = ("--network", "none", "-v", source + ":/d", "alpine")
+    read = ('test "$(stat -c %s /d/f)" = 1073741824; '
+            'dd if=/d/f of=/dev/null bs=1M 2>/dev/null')
+    with bench.service(bench.holder, *launch, "sleep", "300"):
+        def execute(cmd):
+            return bench.cli("exec", bench.holder, "sh", "-ec", cmd)
+
+        execute('dd if=/dev/zero of=/d/f bs=1M count=1024 conv=fsync; '
+                'test "$(stat -c %s /d/f)" = 1073741824')
+        if kind == "volume":
+            guest_reads(bench, "zero.guest", "/dev/zero")
+        elif (bench.project / "f").stat().st_size != 1024**3:
+            raise ValueError("Bind write did not reach the host")
+        guest_reads(bench, kind + ".guest", "/d/f")
+        bench.measure(kind + ".exec.empty", lambda: execute("true"))
+        bench.measure(kind + ".exec.read", lambda: execute(read))
+
+    def run(cmd):
+        return bench.cli("run", "--rm", *launch, "sh", "-ec", cmd)
+
+    bench.measure(kind + ".run.empty", lambda: run("true"))
+    bench.measure(kind + ".run.read", lambda: run(read))
+
+
+def volume_cache(bench, probe):
+    with bench.service(bench.holder, "--network", "none", "-v", bench.prefix + ":/d",
+                       "alpine", "sleep", "300"):
+        bench.cli("exec", "-i", bench.holder, "sh", "-ec",
+                  'test "$(getconf PAGESIZE)" = 4096; cat >/tmp/cache; chmod 700 /tmp/cache; '
+                  'dd if=/dev/zero of=/d/f bs=1M count=128 conv=fsync', data=probe.read_bytes())
+        rows = bench.cli("exec", bench.holder, "/tmp/cache").splitlines()
+        fills = ("written", "small", "sequential")
+        if len(rows) != len(fills):
+            raise ValueError("Incomplete cache probe output")
+        for expected, line in zip(fills, rows):
+            row = json.loads(line)
+            pairs = row["pairs_ns"]
+            if row["fill"] != expected or len(pairs) != 23:
+                raise ValueError("Invalid cache probe output")
+            if any(len(pair) != 2 or min(pair) <= 0 for pair in pairs):
+                raise ValueError("Invalid read or sendfile timing")
+            bench.emit(name="cache." + expected, warmups=3, **row)
+            ms = [round(statistics.median(column) / 1e6, 3) for column in zip(*pairs[3:])]
+            print(expected, "read/sendfile ms", *ms, "pages dropped", row["dropped"], flush=True)
+
+
+def read_paths(bench, probe):
+    info = bench.cli("run", "--rm", "--network", "none", "alpine", "sh", "-ec",
+                     "uname -r; getconf PAGESIZE; grep -m1 '^Features' /proc/cpuinfo")
+    bench.emit(name="guest", details=info.decode().splitlines())
+    bench.cli("volume", "create", bench.prefix)
+    try:
+        if probe:
+            volume_cache(bench, probe)
+        else:
+            read_path(bench, "volume", bench.prefix)
+            read_path(bench, "bind", str(bench.project))
+    finally:
+        bench.cli("volume", "rm", bench.prefix)
+
+
 def workloads(bench):
     bench.measure("cli.run", bench.attached)
     bench.measure("cli.parallel", bench.parallel, "containers/s", 4)
@@ -114,6 +197,11 @@ def workloads(bench):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--read-paths", action="store_true",
+                          help="isolate 1 GiB guest, exec and run read times")
+    workload.add_argument("--volume-cache", action="store_true",
+                          help="compare 128 MiB cached reads after different fills (requires Zig)")
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--wick", type=Path)
     choice.add_argument("--kiri-hvf", action="store_true")
@@ -122,6 +210,12 @@ def main():
     log = args.output.with_suffix(".daemon.log")
     with tempfile.TemporaryDirectory(dir=Path.home(), prefix="wb-") as tmp:
         home = Path(tmp)
+        probe = None
+        if args.volume_cache:
+            probe = home / "cache-probe"
+            subprocess.run(["zig", "build-exe", Path(__file__).with_name("volume_cache.zig"),
+                            "-target", "aarch64-linux", "-OReleaseSafe", "-fstrip",
+                            f"-femit-bin={probe}"], check=True, timeout=180)
         (home / "project").mkdir()
         (home / "project").chmod(0o777)
         vm = kiri_hvf(home, log) if args.kiri_hvf else engine(name, home, args.wick.resolve())
@@ -138,7 +232,13 @@ def main():
             bench.emit(name="profile", docker=bench.cli("--version").decode().strip(),
                        cpus=info["NCPU"], memory=info["MemTotal"],
                        image=digest.decode().strip(), engine="kiri-hvf" if args.kiri_hvf else "wick")
-            workloads(bench)
+            if args.read_paths or args.volume_cache:
+                if args.wick:
+                    kernel = args.wick.resolve().parents[1] / "share/wick/Image"
+                    bench.emit(name="kernel", sha256=hashlib.sha256(kernel.read_bytes()).hexdigest())
+                read_paths(bench, probe)
+            else:
+                workloads(bench)
     # Bench.measure records per-row failures so later probes can still run.
     with args.output.open() as samples:
         failed = {row["name"] for row in map(json.loads, samples)

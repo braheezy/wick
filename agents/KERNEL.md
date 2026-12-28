@@ -8,6 +8,15 @@ object files and builder layers. The compile uses six jobs. Wisp itself only
 needs the uncompressed Image. Normal builds, pure tests and VM launches never
 invoke Docker to build a kernel.
 
+The Linux 7.4 profile keeps 4 KiB guest pages. It enables
+`CONFIG_TRANSPARENT_HUGEPAGE` so the [page cache](https://github.com/torvalds/linux/blob/v7.4/include/linux/pagemap.h)
+can group adjacent pages into large folios. Anonymous huge pages use the
+`madvise` policy. [FUSE](https://github.com/torvalds/linux/blob/v7.4/fs/fuse/file.c)
+limits a folio to a single request in `fuse_init_file_inode`. Wisp's
+128 KiB maximum write bounds the folio size even when a read request
+can carry more data. The generation checks and one-second expiry still
+apply to buffered Mac binds.
+
 For [Wick streaming and PTYs](DETACHED.md#streaming-and-terminals),
 `zig build kernel-stream` uses the same locked inputs with `CONFIG_UIO=y`
 plus `CONFIG_UIO_PDRV_GENIRQ=y` and `CONFIG_EXT4_FS_SECURITY=y`. The
@@ -15,13 +24,13 @@ last option lets ext4 store file capabilities copied up through OverlayFS.
 The streaming kernel includes the [generation reader](#shared-generation-experiment)
 and change-time comparison for [managed Mac binds](NOTES.md#balanced-live-binds).
 The `stream-runtime` target also checks the input and output hashes of
-Linux 6.12.121 `net/core/rtnetlink.c` around an edit to `rtnetlink_rcv_msg`.
+Linux 7.4 `net/core/rtnetlink.c` around an edit to `rtnetlink_rcv_msg`.
 It returns EACCES for non-GET requests from tasks with no_new_privs,
 which includes every container workload. The launcher retains its ability
 to configure bridges before setting that flag. The guest probes this
 guard before permitting NET_ADMIN. Zig verifies [both hashes](../guest/kernel/stream.sha256)
-before installing `zig-out/kernel-stream/{Image,config}`. The stock kernel
-and its lock remain unchanged.
+before installing `zig-out/kernel-stream/{Image,config}`. The stock target
+omits these edits and has a separate lock.
 
 Use `BUILDKIT_HOST` or `-Dkernel-builder=unix:///path/to/buildkit.sock`
 to select a worker. For a machine with Wick already installed, start its
@@ -42,11 +51,10 @@ match [both locked outputs](../guest/kernel/artifacts.sha256).
 `zig build kernel-ctime` installs
 a separate image and config under `zig-out/kernel-ctime/`. The
 [BuildKit target](../guest/kernel/Dockerfile) checks the input and
-output hashes of the [Linux 6.12.121 edit](../guest/kernel/ctime.sed)
+output hashes of the [Linux 7.4 edit](../guest/kernel/ctime.sed)
 and Zig verifies [both artifacts](../guest/kernel/ctime.sha256).
 The edit includes inode change time in the FUSE automatic invalidation
-decision for regular files without writeback caching. The stock target
-keeps its original locks and skips this stage. Use only for the
+decision for regular files without writeback caching. Use only for the
 [held descriptor probe](BENCHMARKS.md#held-descriptor-invalidation).
 
 ## Boot entropy
@@ -54,8 +62,8 @@ keeps its original locks and skips this stage. Use only for the
 The smoke loader fills a private 32-byte property in each VM's copy of
 the device tree using Zig Io.randomSecure. Only after success does it
 rename the property to rng-seed. The source template carries no trusted
-seed. Linux 6.12.121 [drivers/of/fdt.c](https://github.com/torvalds/linux/blob/v6.12/drivers/of/fdt.c)
-passes this to [drivers/char/random.c](https://github.com/torvalds/linux/blob/v6.12/drivers/char/random.c).
+seed. Linux 7.4 [drivers/of/fdt.c](https://github.com/torvalds/linux/blob/v7.4/drivers/of/fdt.c)
+passes this to [drivers/char/random.c](https://github.com/torvalds/linux/blob/v7.4/drivers/char/random.c).
 Embedders still supply their own DTB. The [image check](DETACHED.md#docker-hub-image-compatibility)
 requires nonblocking random bytes before any registry work.
 
@@ -63,8 +71,8 @@ requires nonblocking random bytes before any registry work.
 
 Build with `zig build kernel-generation`.
 This target inherits the change-time edit and adds a private read path
-to Linux 6.12.121. BuildKit verifies the source hashes of `fs/fuse/file.c`
-and `fs/fuse/fuse_i.h` before applying [the hooks](../guest/kernel/generation.sed)
+to Linux 7.4. BuildKit verifies the input and output hashes of `fs/fuse/file.c`
+and `fs/fuse/fuse_i.h` when applying [the hooks](../guest/kernel/generation.sed)
 and [reader](../guest/kernel/generation.h). Zig checks the [separate locks](../guest/kernel/generation.sha256).
 Use only with the paired smoke host. See the [private ABI](NOTES.md#shared-read-validation)
 and [reproduction commands](BENCHMARKS.md#shared-read-validation).
@@ -81,12 +89,11 @@ by default on serial `project-ro` and `project-rw` exports. Its shared table sta
 40 and spans multiple guest pages. Map the full structure when changing
 the private ABI and update the host and Image lock together. Use
 `project-direct` or `project-rw-direct` for strict reads.
-The stock and change-time image hashes are unchanged.
 
 ## Paired direct read experiment
 
 Run `zig build kernel-pipeline`.
-This target starts from the stock Linux 6.12.121 build, verifies
+This target starts from the stock Linux 7.4 build, verifies
 `fs/fuse/file.c` before and after [the edit](../guest/kernel/pipeline.sed),
 and includes [the paired reader](../guest/kernel/pipeline.h).
 Zig verifies the [separate artifact locks](../guest/kernel/pipeline.sha256)
@@ -121,6 +128,31 @@ and the caller's responsibilities.
 
 ## Verification on Apple Silicon
 
+### Linux 7.4.0-wisp
+
+The 8,583,176-byte stock Image passed 20 four-vCPU boots with 256 MiB,
+startup rollback, device reset, shutdown with pending disk writes and
+persistence after restart. Separate single-vCPU tests passed the block
+and VirtioFS smoke checks. All six images, their expanded configs and
+the [release bundle](../guest/kernel/bundle.sha256) matched across
+independent builds. The builder passed native ARM64 and emulated AMD64
+Alpine builds and cache reuse after restart.
+
+In 60 two-vCPU boots of the change-time guest, two ready lines and
+three disk completion lines ran into kernel log messages. The Linux 7.4
+[TTY output path](https://github.com/torvalds/linux/blob/v7.4/drivers/tty/n_tty.c)
+splits the final newline from its text when ONLCR expands LF to CRLF.
+[PID 1](../guest/init.zig) now clears ONLCR on the serial console.
+All 60 repeat boots had both complete lines and a clean shutdown with
+the same host checks.
+
+The managed guest passed Mac bind validation after host and container
+edits, route restrictions with NET_ADMIN, volume growth, persistence,
+space reclamation and cgroup resource limits. See the [read comparison
+with 6.12 and Kiri](BENCHMARKS.md#linux-74-guest-upgrade).
+
+### Earlier Linux 6.12 results
+
 The 7,333,896-byte Image includes cgroup v2 memory, PID and CPU bandwidth
 controllers for [Wick resource limits](DETACHED.md#resource-limits). The Image
 and expanded config matched across two independent builds and the Zig lock
@@ -143,10 +175,10 @@ reset during an active foreground run follows Wick's guest-loss path.
 
 ## Inputs and updates
 
-- [Dockerfile](../guest/kernel/Dockerfile) pins the Linux 6.12.121 tarball
-  from [kernel.org](https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc)
+- [Dockerfile](../guest/kernel/Dockerfile) pins the Linux 7.4 tarball
+  from [kernel.org](https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc)
   and the Alpine 3.22.2 base image. The toolchain uses GCC 14.2 and binutils
-  2.44. The fixed build date and identity follow Linux 6.12.121
+  2.44. The fixed build date and identity follow Linux 7.4
   `Documentation/kbuild/reproducible-builds.rst`. The displayed build date
   is synthetic.
 - [packages.sha256](../guest/kernel/packages.sha256) locks ARM64 APK filenames
@@ -159,7 +191,7 @@ reset during an active foreground run follows Wick's guest-loss path.
   is absent from the expanded configuration. The board supports four CPUs
   and uses built-in drivers. This profile targets the tested Wisp and Wick
   workflows. It lacks loadable modules and the optional UIO benchmark path.
-- The host passes only these three inputs to BuildKit. Source extraction,
+- The host also passes the patches required for the selected target. Source extraction,
   configuration and compilation run with networking disabled.
 
 For an intentional upgrade, verify the new upstream release and review its

@@ -21,7 +21,7 @@
 <p>Wisp uses the C interface of <a href="https://developer.apple.com/documentation/hypervisor">Hypervisor.framework</a> to create virtual CPUs and map guest memory. Apple Silicon runs the guest instructions directly on the processor. When Linux needs a virtual device or performs an operation that requires the host, control returns to Wisp. This is called a VM exit.</p>
 <p>Apple’s higher-level Virtualization.framework includes virtual devices. Wisp implements its virtual devices in Zig, so it can control how data moves between Linux and macOS.</p>
 <p>Wisp loads the Linux kernel, a small initial filesystem in memory (initramfs), and a device tree into guest memory. The device tree tells Linux where the CPUs, memory and devices are. Wisp sets the boot registers and starts the kernel directly. There is no firmware or bootloader in this path.</p>
-<p>Wick ships a Linux 6.12.121 kernel built with a fixed configuration for the guest. The repository pins the kernel source, configuration and build inputs, and checks the resulting artifacts against recorded SHA-256 hashes. See the <a href="$repo/blob/main/agents/KERNEL.md">kernel build instructions</a> for details.</p>
+<p>Wick ships a Linux 7.4 kernel built with a fixed configuration for the guest. The repository pins the kernel source, configuration and build inputs, and checks the resulting artifacts against recorded SHA-256 hashes. See the <a href="$repo/blob/main/agents/KERNEL.md">kernel build instructions</a> for details.</p>
 
 <h2 id="container-start">Starting a container</h2>
 <p>When you run this command, Wick uses the same Engine API that Docker clients use.</p>

@@ -651,7 +651,7 @@ a concurrent write, and a delayed suffix can hold up a short prefix.
 
 The [experimental kernel](KERNEL.md#paired-direct-read-experiment) changes
 only blocking direct reads into a linear user buffer on the pinned
-VirtioFS path. Linux 6.12.121 `fs/fuse/file.c:fuse_direct_io` has already
+VirtioFS path. Linux 7.4 `fs/fuse/file.c:fuse_do_direct_io` has already
 prepared the first request. Require a full page-aligned chunk and at
 least one more complete chunk within the same syscall. Keep writes,
 vectored I/O, async callers, splice and short requests on their usual path.
@@ -819,7 +819,7 @@ enforce participation by arbitrary editors. Use direct reads for strict visibili
   to a reader. One blocking worker advances the shared export generation
   before acknowledging. No watcher, polling, timestamp checks or MMIO
   validation on hits. Shutdown interrupts the socket and joins the worker.
-- Linux 6.12.121 fs/fuse/inode.c fuse_alloc_inode zeroes the private
+- Linux 7.4 fs/fuse/inode.c fuse_alloc_inode zeroes the private
   inode epoch. The first reader of a new generation takes the inode lock,
   resamples the generation, refreshes attributes and calls
   invalidate_inode_pages2 even on equal timestamps. Publish the sampled
