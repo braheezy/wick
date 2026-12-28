@@ -1,6 +1,14 @@
 """Offline invariants for the inventory and its two presentations."""
 import json
 import unittest
+from pathlib import Path
+import tempfile
+from unittest.mock import patch
+
+from diff import changes
+from discover import latest
+from engine_snapshot import project
+from refresh import fetch
 
 from catalog import classify, fields, inventory
 from report import START, END, cli_scores, field_score, replace_summary, summary
@@ -35,6 +43,52 @@ class Reports(unittest.TestCase):
         self.assertIn("jobs", buildx["commands"]["bake"]["unsupported"])
         self.assertEqual(buildx["targets"]["inherits"], "partial")
         self.assertEqual(buildx["targets"]["attest"], "unsupported")
+
+    def test_nested_keys(self):
+        model = self.data["model"]
+        nested = model["nested"]
+        self.assertEqual(nested["deployment.resources.limits.memory"], "partial")
+        self.assertEqual(nested["deployment.resources.reservations.memory"], "unclassified")
+        self.assertEqual(nested["workload_spec.ports.protocol"], "partial")
+        self.assertNotIn("service.deploy", nested)
+        self.assertFalse(any("^x-" in key for key in nested))
+        declared = sum(path.split("/")[-2] == "properties" for path in model["fields"])
+        self.assertEqual(declared, sum(len(model[k]) for k in ("project", "service", "nested")))
+
+    def test_inventory_diff(self):
+        before = {"docker run": {"flags": {"a": {}, "b": {}}}}
+        after = {"docker run": {"flags": {"b": {"type": "bool"}, "c": {}}}}
+        self.assertEqual(list(changes("docker", before, after)), [
+            "- flag docker run --a", "~ flag docker run --b", "+ flag docker run --c"])
+        self.assertEqual(list(changes("schema", {}, {"properties": {"key": {}}})),
+                         ["+ field /properties/key"])
+
+    def test_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("discover.download"):
+            path = Path(tmp) / "meta"
+            path.write_text('[{"name":"v2.9.0"},{"name":"v2.10.0"},{"name":"v3.0.0-rc1"}]')
+            self.assertEqual(latest("docker", path), "2.10.0")
+            path.write_text("/reference/api/engine/version/v1.9 /reference/api/engine/version/v1.57")
+            self.assertEqual(latest("engine", path), "1.57")
+            path.write_text('{"tag_name":"../../unsafe"}')
+            with self.assertRaises(ValueError):
+                latest("compose", path)
+
+    def test_bad_download(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("refresh.download", return_value="bad"):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                fetch("docker", Path(tmp))
+
+    def test_engine_openapi(self):
+        body = {"content": {"application/json": {"schema": {"type": "string"}}}}
+        spec = {"openapi": "3.2.0", "info": {"version": "1.57"}, "servers": [{"url": "/v1.57"}],
+                "components": {"schemas": {}}, "paths": {"/x": {"post": {
+                    "operationId": "X", "requestBody": body, "responses": {"200": body}}}}}
+        op = project(spec, "1.57")["operations"]["X"]
+        self.assertEqual(op["requestBody"], body)
+        self.assertEqual(op["responses"]["200"], body)
+        with self.assertRaises(ValueError):
+            project(spec, "1.52")
 
     def test_classifications(self):
         for policy in ({}, {"partial": "a b"}, {"partial": "a", "ignored": "a"}):

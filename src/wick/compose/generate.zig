@@ -1,4 +1,4 @@
-// compose-spec/compose-spec 2109aa20513b6aa60c40c994b7b1496911734187,
+// compose-spec/compose-spec revision in compat/pins.json,
 // schema/compose-spec.json, root properties and $defs/service including allOf.
 const std = @import("std");
 const schema = @embedFile("compose-spec.json");
@@ -6,7 +6,14 @@ const schema = @embedFile("compose-spec.json");
 pub fn main(init: std.process.Init) !void {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(schema, &digest, .{});
-    const pin = "49eb9a1e1de41315949f302f8e6221bb42acd6038977f7c0974e38596ec4cdf6";
+    const Pins = struct { schema: struct { sha256: []const u8 } };
+    const pins = try std.json.parseFromSliceLeaky(
+        Pins,
+        init.arena.allocator(),
+        @embedFile("compat_pins"),
+        .{ .ignore_unknown_fields = true },
+    );
+    const pin = pins.schema.sha256;
     if (!std.mem.eql(u8, &std.fmt.bytesToHex(digest, .lower), pin)) return error.SchemaDrift;
 
     const arena = init.arena.allocator();

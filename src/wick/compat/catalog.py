@@ -4,18 +4,25 @@ import json
 from pathlib import Path
 
 import engine_snapshot
+from pins import PINS, version
 from generate import tree
 import policy
 from verify import BASELINE, COMPARE
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-ENGINE_DIGEST = "4399edc4814298fa2842bcc6b68f068b800a953c1821b929ae0c9d0e15af1aa3"
-COMPOSE_REVISION = "2109aa20513b6aa60c40c994b7b1496911734187"
+
+
+def checked_snapshot(path, key):
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != PINS[key]["snapshot"]:
+        raise ValueError(f"{key} snapshot drift")
+    return json.loads(raw)
 
 
 def cli(compose):
     directory, rows = tree(compose)
+    checked_snapshot(directory / "commands.json", "compose" if compose else "docker")
     commands = {}
     for path, row in rows.items():
         flags = set(row["flags"])
@@ -26,7 +33,7 @@ def cli(compose):
                               accepted=sorted(row["handled"]),
                               unsupported=[] if delegated else sorted(flags - row["handled"]),
                               delegated=sorted(flags) if delegated else [])
-    return dict(version="5.8.1" if compose else "29.10.2", commands=commands,
+    return dict(version=version("compose" if compose else "docker"), commands=commands,
                 snapshot=str(directory.relative_to(ROOT) / "commands.json"))
 
 
@@ -59,8 +66,30 @@ def fields(node, path=""):
             yield from fields(child, pointer)
 
 
+def nested_fields(inventory):
+    reviewed = {prefix + "." + key for prefix, keys in policy.NESTED.items() for key in keys.split()}
+    result = {}
+    for path, row in inventory.items():
+        parts = path.split("/")
+        if parts[-2] != "properties" or row["status"] != "unclassified":
+            continue
+        # Keep definition names and literal property names, skipping schema plumbing.
+        name = ".".join(key for kind, key in zip(parts, parts[1:]) if kind in ("$defs", "properties"))
+        if name in result:
+            raise ValueError(f"Ambiguous Compose field: {path}")
+        if name in reviewed:
+            row["status"] = "partial"
+        result[name] = row["status"]
+    if reviewed - result.keys():
+        raise ValueError(f"Obsolete nested keys: {sorted(reviewed - result.keys())}")
+    return result
+
+
 def compose_model(evidence):
-    schema = json.loads((HERE.parent / "compose/compose-spec.json").read_text())
+    raw = (HERE.parent / "compose/compose-spec.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != PINS["schema"]["sha256"]:
+        raise ValueError("Compose schema digest mismatch")
+    schema = json.loads(raw)
     service = schema["$defs"]["service"]
     keys = set(service["properties"])
     for part in service["allOf"]:
@@ -76,11 +105,12 @@ def compose_model(evidence):
             row["status"] = project[name]
         elif path in (f"/$defs/{base}/properties/{name}" for base in ("service", "container_spec", "workload_spec")):
             row["status"] = services[name]
+    nested = nested_fields(inventory)
     for name, fixture in evidence["projects"].items():
         for field in fixture["fields"]:
             if services.get(field) != "partial":
                 raise ValueError(f"Review {field} in {name}")
-    return dict(revision=COMPOSE_REVISION, project=project,
+    return dict(revision=version("schema"), nested=nested, project=project,
                 service=services, limitations=policy.LIMITS, fields=inventory)
 
 
@@ -99,10 +129,7 @@ def create_fields(definitions):
 
 
 def engine():
-    raw = engine_snapshot.SNAPSHOT.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != ENGINE_DIGEST:
-        raise ValueError("Review and repin Engine snapshot")
-    spec = json.loads(raw)
+    spec = checked_snapshot(engine_snapshot.SNAPSHOT, "engine")
     if spec["sha256"] != engine_snapshot.SHA256 or spec["source"] != engine_snapshot.SOURCE:
         raise ValueError("Engine provenance mismatch")
     operations = spec["operations"]
@@ -126,11 +153,19 @@ def engine():
 
 def buildx():
     source = HERE / "buildx.json"
-    snapshot = json.loads(source.read_text())
-    if policy.BUILDX.keys() - snapshot["commands"].keys():
+    snapshot = checked_snapshot(source, "buildx")
+    if snapshot["version"] != version("buildx"):
+        raise ValueError("Buildx version mismatch")
+    scopes = {}
+    inherited = {}
+    for path, row in sorted(snapshot["commands"].items()):
+        flags = {**inherited.get(path.rpartition(" ")[0], {}), **row["flags"]}
+        inherited[path] = {k: v for k, v in flags.items() if v["persistent"]}
+        scopes[path.removeprefix("docker buildx ").strip() if path != "docker buildx" else "global"] = flags
+    if policy.BUILDX.keys() - scopes.keys():
         raise ValueError("Unknown Buildx command")
     commands = {}
-    for path, flags in snapshot["commands"].items():
+    for path, flags in scopes.items():
         accepted = set(policy.BUILDX.get(path, "").split())
         if accepted.difference(flags):
             raise ValueError((path, accepted.difference(flags)))
@@ -144,6 +179,8 @@ def buildx():
 
 def inventory():
     evidence = json.loads(BASELINE.read_text())
+    if evidence["reference"] != version("compose"):
+        raise ValueError("Refresh Compose evidence with verify.py --record")
     if evidence["suite_sha256"] != hashlib.sha256(COMPARE.read_bytes()).hexdigest():
         raise ValueError("Comparison suite changed. Refresh its evidence with verify.py --record.")
     return dict(format_version=1, docker=cli(False), compose=cli(True),

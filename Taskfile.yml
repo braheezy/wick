@@ -2,14 +2,26 @@ version: '3'
 
 tasks:
   site:
-    desc: Build and preview the Wick site on localhost
+    desc: Preview Wick with local copy editing
     vars:
       PORT: '{{.PORT | default "8091"}}'
     cmds:
-      - task: site:build
-      - python3 -m http.server {{.PORT | shellQuote}} --bind 127.0.0.1 --directory zig-out/pages
+      - python3 -u -B site/dev.py {{.PORT | shellQuote}}
 
   site:build:
     desc: Regenerate the static site in zig-out/pages
     cmds:
       - python3 -B site/build.py
+
+  compat:update:
+    desc: Rebuild compatibility inventories and reports from reviewed pins
+    cmds:
+      - python3 -B src/wick/compat/refresh.py
+      - task: compat:diff
+
+  compat:diff:
+    desc: Compare compatibility inventories with a Git revision (default HEAD)
+    vars:
+      BASE: '{{.BASE | default "HEAD"}}'
+    cmds:
+      - python3 -B src/wick/compat/diff.py {{.BASE | shellQuote}}

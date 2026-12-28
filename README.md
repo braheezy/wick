@@ -13,11 +13,11 @@ Wick is a tool that runs containers for MacOS. It is built on top of a custom vi
 | --- | ---: | ---: |
 | Docker | 54% (88/163) | 21% (242/1135) |
 | Compose | 35% (14/40) | 30% (77/254) |
-| Buildx (including Bake) | 38% (10/26) | 19% (41/218) |
+| Buildx (including Bake) | 32% (10/31) | 15% (41/282) |
 
 | File format | Fields |
 | --- | ---: |
-| Compose YAML · project and service keys | 42% (44/104) |
+| Compose YAML · all declared keys | 34% (112/333) |
 | Bake HCL/JSON · target attributes | 65% (20/31) |
 
 Counts include partial support. Flags count per command. [See what works and where support stops](agents/COMPAT.md).

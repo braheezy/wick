@@ -12,21 +12,52 @@ at least one registered descendant in `src/wick/compat/handlers.py`.
 It includes delegated builds. See the parser matrices below for individual
 paths, including groups with only some subcommands routed.
 
-## Reproduce the snapshot
+## Refresh upstream inventories
 
-The source is [docker/cli v29.10.2](https://github.com/docker/cli/tree/v29.10.2).
-Use Apple Silicon macOS and Go 1.26 or newer (tested with 1.27.5).
-Download the archive once. Extraction checks its SHA-256 and builds offline
-with vendored dependencies. Go is only needed for extraction.
+[The lock file](../src/wick/compat/pins.json) records the reviewed Docker CLI,
+Compose CLI and reference binary, Compose schema commit, Buildx (including
+Bake), and Engine API sources. It also protects generated snapshots from drift.
+Normal builds and reports read local files. On Apple Silicon macOS, use Python
+3.9+, Go (tested with 1.27.5), Ruby, curl and Task for a full refresh.
 
 ```sh
-curl -fL https://codeload.github.com/docker/cli/tar.gz/refs/tags/v29.10.2 -o /tmp/wick-cli-29.tgz
-python3 src/wick/compat/inventory.py --archive /tmp/wick-cli-29.tgz
+task compat:update                 # reproduce the reviewed pins and reports
+task compat:diff                   # compare working files with HEAD
+task compat:diff BASE=origin/main  # review a proposed upgrade
 ```
 
-The second command checks for drift. Append `--write` to regenerate.
-For upgrades review the archive digest, version references, LICENSE and
-NOTICE alongside the JSON diff.
+The diff shows additions (+), removals (-), and changes (~) before applying
+Wick's support policy. A field path is relative to its schema definition.
+The refresh checks SHA-256 before extracting sources. Docker CLI and Buildx
+use vendored dependencies. Compose fetches modules via the Go proxy under
+`-mod=readonly`, then builds offline. Go is only needed for extraction.
+
+### Review an upgrade
+
+The [Monday workflow](../.github/workflows/compat.yml) checks Docker CLI tags,
+Compose and Buildx stable releases, the latest change to the Compose schema,
+and the published Engine API index. Dependabot handles GitHub Actions separately.
+The workflow needs Actions permission to create pull requests in repository
+settings. It leaves an existing draft untouched. Each draft contains only
+candidate JSON inventories and pins, with no automatic merge or support changes.
+If extraction fails, inspect the workflow log for changes to an upstream ABI.
+
+1. Verify new sources, checksums, licenses and notices independently. A digest
+   computed on first download is a proposal. Review it before executing code.
+2. Inspect the diff. Update handlers, policy and tests where appropriate.
+   New CLI paths default to unsupported. New nested fields default to
+   unclassified. New top-level, service and Bake fields require classification.
+3. For a Compose release, refresh the comparison evidence as described below.
+4. Run `task compat:update`, `zig build wick-quality` and the relevant runtime
+   tests. Commit generated changes before marking the draft ready. A PR made
+   with the workflow token may need a maintainer push to trigger CI.
+
+To reproduce discovery locally, run `python3 -B src/wick/compat/discover.py`.
+Use a disposable checkout for `discover.py --write`, verify the proposed
+pins, then run `python3 -B src/wick/compat/refresh.py --candidate` to compute
+the new snapshot hashes. Both scripts live in `src/wick/compat/`.
+
+### Docker CLI extraction
 
 The extractor calls `newDockerCommand` in `cmd/docker/docker.go` and
 `HandleGlobalFlags` in `cli/cobra.go` with empty arguments and a synthetic
@@ -64,28 +95,6 @@ and registers RootCommand and HooksCommand. Counts include hidden entries
 such as alpha and docker-cli-plugin-hooks. The route comparison reads
 `src/wick/compose/plan.zig` and accounts for watch, version, config and
 pull separately in `src/wick/compose/cli.zig`. Wick's plan is an extension.
-
-Compose requires Go 1.26.11 or newer and omits vendored modules. Populate
-the Go module cache once using the verified archive and its go.sum.
-Run these commands from the repository root.
-
-```sh
-archive=/tmp/wick-compose-581.tgz
-curl -fL https://codeload.github.com/docker/compose/tar.gz/refs/tags/v5.8.1 -o "$archive"
-(
-  set -e
-  echo "5ed75d95a0aface6495a2aefc0a46c1fb56d0889abdf0840dc02c372a2ae7430  $archive" | shasum -a 256 -c -
-  cd "$(mktemp -d)"
-  tar -xzf "$archive" --strip-components=1
-  go build -mod=readonly ./cmd/compose
-)
-```
-
-The drift check runs offline. Append `--write` to refresh the snapshot.
-
-```sh
-python3 src/wick/compat/inventory.py --compose --archive /tmp/wick-compose-581.tgz
-```
 
 Extraction uses noninteractive input and output. For example,
 [exec.go](https://github.com/docker/compose/blob/v5.8.1/cmd/compose/exec.go)
@@ -227,24 +236,21 @@ and both Markdown outputs. It cannot detect runtime regressions by itself.
 
 Update the reviewed handlers and target attributes in `src/wick/compat/policy.py`.
 Exclude ignored options such as Bake's `--jobs`. The offline report uses
-`buildx.json`, generated from Buildx v0.39.1 public leaf command help and
-[Target in bake/bake.go](https://github.com/docker/buildx/blob/v0.39.1/bake/bake.go).
-To refresh, install that plugin version and run the following from the Wick
-root with a local checkout of the matching tag.
-
-```sh
-python3 -B src/wick/compat/buildx_snapshot.py /path/to/buildx/bake/bake.go
-```
+`buildx.json`, generated from the Buildx plugin root in `commands/root.go`
+and Target in `bake/bake.go` at the same tag. Include inherited flags and
+hidden commands just as for Docker and Compose. Reproduce via `task compat:update`.
 
 ### When changing Compose
 
 Update [field policy](../src/wick/compat/policy.py) alongside the implementation.
 Add a fixture to [compare.py](../src/wick/compose/compare.py). Run against
-Docker Compose 5.8.1 on PATH or set `WICK_COMPOSE_REFERENCE` to its standalone
+the pinned Docker Compose on PATH or set `WICK_COMPOSE_REFERENCE` to its standalone
 executable. CI verifies the ARM64 release checksum before running it.
 
 ```sh
 zig build wick-client
+export WICK_COMPOSE_REFERENCE="$PWD/zig-out/docker-compose"
+python3 -B src/wick/compat/refresh.py --reference "$WICK_COMPOSE_REFERENCE"
 python3 -B src/wick/compat/verify.py zig-out/bin/wick --record
 python3 -B src/wick/compat/report.py --write
 zig build wick-compat-test
@@ -259,16 +265,8 @@ diagnostics. These probes do not compare the supplied values with Docker.
 ### When changing the Engine inventory
 
 The [snapshot](../src/wick/compat/engine.json) retains operations, parameters,
-response schemas and shared definitions from Docker Engine API 1.52.
-Refresh requires Ruby with YAML and JSON. Normal builds use the local snapshot.
-
-```sh
-curl -fsSL https://docs.docker.com/reference/api/engine/version/v1.52.yaml -o /tmp/wick-engine.yaml
-python3 -B src/wick/compat/engine_snapshot.py /tmp/wick-engine.yaml
-```
-
-For an upstream update, review the source and snapshot diffs before
-changing the pins in `engine_snapshot.py` and `catalog.py`. Review operation
+response schemas and shared definitions from the pinned Docker Engine API.
+The extractor handles Swagger 2 and OpenAPI 3. Review operation
 IDs against dispatch in the engine. Container creation has separate field
 classifications because inspect can return the same schema with different
 semantics. New operations default to unclassified.

@@ -1,0 +1,27 @@
+{
+  "docker": {
+    "version": "29.10.2",
+    "sha256": "484b866122bdd9a6487cba611b1dc8cd0fa1f5103555ea6fcfd313f3350b486b",
+    "snapshot": "4e2414275eab01fd5666b64d015fe2e4669f832f6e6bc0f2baf0892c9f901be4"
+  },
+  "compose": {
+    "version": "5.8.1",
+    "sha256": "5ed75d95a0aface6495a2aefc0a46c1fb56d0889abdf0840dc02c372a2ae7430",
+    "darwin_arm64": "775ddf9cfad37b21a29dd83707481d3806c2a83ed2139bc5f19543857d341d81",
+    "snapshot": "cc58f58bdf3bebdb4b2ac817ed83f1d57dc5999aea00087d3b6b21e883caf02f"
+  },
+  "buildx": {
+    "version": "0.39.1",
+    "sha256": "ccb549da4ec19317a04e68c9a3603553503743b8deee0e0613e0cb06c87ed6bc",
+    "snapshot": "8ddf4f60bc3bec0c88e4419175c077d49f5a6157f420ed5d9a1bcc0cd96eed54"
+  },
+  "schema": {
+    "version": "2109aa20513b6aa60c40c994b7b1496911734187",
+    "sha256": "49eb9a1e1de41315949f302f8e6221bb42acd6038977f7c0974e38596ec4cdf6"
+  },
+  "engine": {
+    "version": "1.52",
+    "sha256": "9f5ec065ffe2578f4919801ee3160a2d16061ebde121510c0d1c3ac1d0499e42",
+    "snapshot": "4399edc4814298fa2842bcc6b68f068b800a953c1821b929ae0c9d0e15af1aa3"
+  }
+}

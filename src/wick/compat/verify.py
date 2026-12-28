@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 
+from pins import PINS
 from policy import PROJECT, SERVICE
 
 HERE = Path(__file__).resolve().parent
@@ -17,8 +18,9 @@ BASELINE = HERE / "compose/evidence.json"
 
 def summarize(result):
     version = result["reference"].split()[-1].lstrip("v")
-    if version != "5.8.1":
-        raise ValueError(f"Expected Docker Compose 5.8.1, got {version}")
+    expected = PINS["compose"]["version"]
+    if version != expected:
+        raise ValueError(f"Expected Docker Compose {expected}, got {version}")
     projects = result["projects"]
     return {
         "reference": version,

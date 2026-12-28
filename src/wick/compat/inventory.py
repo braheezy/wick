@@ -13,13 +13,12 @@ import tempfile
 sys.dont_write_bytecode = True
 from handlers import COMPOSE, DOCKER, REDIRECT
 
-HERE = Path(__file__).resolve().parent
-COMPOSE_SHA256 = "5ed75d95a0aface6495a2aefc0a46c1fb56d0889abdf0840dc02c372a2ae7430"
-SHA256 = "484b866122bdd9a6487cba611b1dc8cd0fa1f5103555ea6fcfd313f3350b486b"
+from pins import HERE, PINS
 
 
-def extract(archive, compose):
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != (COMPOSE_SHA256 if compose else SHA256):
+def extract(archive, compose, buildx=False, warm=False):
+    key = "buildx" if buildx else "compose" if compose else "docker"
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != PINS[key]["sha256"]:
         raise SystemExit("Archive does not match pinned source for selected CLI")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "source"
@@ -29,7 +28,13 @@ def extract(archive, compose):
         env = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp,
                "GOCACHE": str(root / "cache"), "GOPROXY": "off",
                "GOTOOLCHAIN": "local"}
-        if compose:
+        if buildx:
+            shutil.copy(HERE / "buildx_main.go", root)
+            shutil.copy(HERE / "snapshot.go", root)
+            build = ["go", "build", "-mod=vendor", "-o", "extract",
+                     "buildx_main.go", "snapshot.go"]
+            run = ["./extract"]
+        elif compose:
             env["GOMODCACHE"] = subprocess.check_output(
                 ["go", "env", "GOMODCACHE"], text=True).strip()
             shutil.copy(HERE / "compose/main.go", root)
@@ -37,6 +42,9 @@ def extract(archive, compose):
             build = ["go", "build", "-mod=readonly", "-o", "extract",
                      "main.go", "snapshot.go"]
             run = ["./extract"]
+            if warm:
+                subprocess.run(build, cwd=root, check=True,
+                               env=dict(env, GOPROXY="https://proxy.golang.org"))
         else:
             for name in ("snapshot.go", "snapshot_test.go"):
                 shutil.copy(HERE / name, root / "cmd/docker")

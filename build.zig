@@ -1223,6 +1223,9 @@ fn addCompose(
             .target = b.graph.host,
         }),
     });
+    generator.root_module.addAnonymousImport("compat_pins", .{
+        .root_source_file = b.path("src/wick/compat/pins.json"),
+    });
     const generate = b.addRunArtifact(generator);
     const fields = generate.captureStdOut(.{ .basename = "fields.zig" });
     client.root_module.addImport("compose_fields", b.createModule(.{ .root_source_file = fields }));

@@ -1,275 +1,2395 @@
 {
   "commands": {
-    "bake": [
-      "allow",
-      "builder",
-      "call",
-      "check",
-      "debug",
-      "file",
-      "jobs",
-      "list",
-      "load",
-      "metadata-file",
-      "no-cache",
-      "policy",
-      "print",
-      "progress",
-      "provenance",
-      "pull",
-      "push",
-      "sbom",
-      "set",
-      "var"
-    ],
-    "build": [
-      "add-host",
-      "allow",
-      "annotation",
-      "attest",
-      "build-arg",
-      "build-context",
-      "builder",
-      "cache-from",
-      "cache-to",
-      "call",
-      "cgroup-parent",
-      "check",
-      "debug",
-      "file",
-      "iidfile",
-      "label",
-      "load",
-      "metadata-file",
-      "network",
-      "no-cache",
-      "no-cache-filter",
-      "output",
-      "platform",
-      "policy",
-      "progress",
-      "provenance",
-      "pull",
-      "push",
-      "quiet",
-      "resource",
-      "sbom",
-      "secret",
-      "shm-size",
-      "ssh",
-      "tag",
-      "target",
-      "ulimit"
-    ],
-    "create": [
-      "append",
-      "bootstrap",
-      "buildkitd-config",
-      "buildkitd-flags",
-      "debug",
-      "driver",
-      "driver-opt",
-      "leave",
-      "name",
-      "node",
-      "platform",
-      "timeout",
-      "use"
-    ],
-    "dap build": [
-      "add-host",
-      "allow",
-      "annotation",
-      "attest",
-      "build-arg",
-      "build-context",
-      "builder",
-      "cache-from",
-      "cache-to",
-      "call",
-      "cgroup-parent",
-      "check",
-      "debug",
-      "file",
-      "iidfile",
-      "label",
-      "load",
-      "metadata-file",
-      "network",
-      "no-cache",
-      "no-cache-filter",
-      "output",
-      "platform",
-      "policy",
-      "progress",
-      "provenance",
-      "pull",
-      "push",
-      "quiet",
-      "resource",
-      "sbom",
-      "secret",
-      "shm-size",
-      "ssh",
-      "tag",
-      "target",
-      "ulimit"
-    ],
-    "dial-stdio": [
-      "builder",
-      "debug",
-      "platform",
-      "progress"
-    ],
-    "du": [
-      "builder",
-      "debug",
-      "filter",
-      "format",
-      "timeout",
-      "verbose"
-    ],
-    "history export": [
-      "all",
-      "builder",
-      "debug",
-      "finalize",
-      "output"
-    ],
-    "history import": [
-      "builder",
-      "debug",
-      "file"
-    ],
-    "history inspect attachment": [
-      "builder",
-      "debug",
-      "platform",
-      "type"
-    ],
-    "history logs": [
-      "builder",
-      "debug",
-      "progress"
-    ],
-    "history ls": [
-      "builder",
-      "debug",
-      "filter",
-      "format",
-      "local",
-      "no-trunc"
-    ],
-    "history open": [
-      "builder",
-      "debug"
-    ],
-    "history rm": [
-      "all",
-      "builder",
-      "debug"
-    ],
-    "history trace": [
-      "addr",
-      "builder",
-      "compare",
-      "debug"
-    ],
-    "imagetools create": [
-      "annotation",
-      "append",
-      "builder",
-      "debug",
-      "dry-run",
-      "file",
-      "metadata-file",
-      "platform",
-      "prefer-index",
-      "progress",
-      "tag"
-    ],
-    "imagetools inspect": [
-      "builder",
-      "debug",
-      "format",
-      "raw"
-    ],
-    "inspect": [
-      "bootstrap",
-      "builder",
-      "debug",
-      "timeout"
-    ],
-    "ls": [
-      "debug",
-      "format",
-      "no-trunc",
-      "timeout"
-    ],
-    "policy eval": [
-      "builder",
-      "debug",
-      "fields",
-      "file",
-      "platform",
-      "print"
-    ],
-    "policy test": [
-      "builder",
-      "debug",
-      "filename",
-      "run"
-    ],
-    "prune": [
-      "all",
-      "builder",
-      "debug",
-      "filter",
-      "force",
-      "max-used-space",
-      "min-free-space",
-      "reserved-space",
-      "timeout",
-      "verbose"
-    ],
-    "replay build": [
-      "builder",
-      "debug",
-      "dry-run",
-      "format",
-      "load",
-      "network",
-      "output",
-      "platform",
-      "progress",
-      "push",
-      "replay-mode",
-      "secret",
-      "ssh",
-      "tag"
-    ],
-    "rm": [
-      "all-inactive",
-      "builder",
-      "debug",
-      "force",
-      "keep-daemon",
-      "keep-state",
-      "timeout"
-    ],
-    "stop": [
-      "builder",
-      "debug"
-    ],
-    "use": [
-      "builder",
-      "debug",
-      "default",
-      "global"
-    ],
-    "version": [
-      "debug"
-    ]
+    "docker buildx": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "builder": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": true,
+          "short": "",
+          "type": "string"
+        },
+        "debug": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": true,
+          "short": "D",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "buildx"
+    },
+    "docker buildx bake": {
+      "aliases": [
+        "f"
+      ],
+      "disableParsing": false,
+      "flags": {
+        "allow": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "call": {
+          "default": "build",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "check": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "file": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "f",
+          "type": "stringArray"
+        },
+        "jobs": {
+          "default": "fail-fast",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "j",
+          "type": "string"
+        },
+        "list": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "list-targets": {
+          "default": "false",
+          "deprecated": true,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "list-variables": {
+          "default": "false",
+          "deprecated": true,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "load": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "metadata-file": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "no-cache": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "policy": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "print": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "progress": {
+          "default": "auto",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "provenance": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "pull": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "push": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "sbom": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "set": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "var": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "bake [OPTIONS] [TARGET...]"
+    },
+    "docker buildx build": {
+      "aliases": [
+        "b"
+      ],
+      "disableParsing": false,
+      "flags": {
+        "add-host": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringSlice"
+        },
+        "allow": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "annotation": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "attest": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "build-arg": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "build-context": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "cache-from": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "cache-to": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "call": {
+          "default": "build",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "cgroup-parent": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "check": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "compress": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "cpu-period": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "cpu-quota": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "cpu-shares": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "c",
+          "type": "string"
+        },
+        "cpuset-cpus": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "cpuset-mems": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "file": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "f",
+          "type": "string"
+        },
+        "force-rm": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "iidfile": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "isolation": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "label": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "load": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "memory": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "m",
+          "type": "string"
+        },
+        "memory-swap": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "metadata-file": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "network": {
+          "default": "default",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "no-cache": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "no-cache-filter": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "output": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "o",
+          "type": "stringArray"
+        },
+        "platform": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "policy": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "print": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "progress": {
+          "default": "auto",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "provenance": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "pull": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "push": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "quiet": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "q",
+          "type": "bool"
+        },
+        "resource": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "rm": {
+          "default": "true",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "sbom": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "secret": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "security-opt": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringSlice"
+        },
+        "shm-size": {
+          "default": "0",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "bytes"
+        },
+        "squash": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "ssh": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "tag": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "t",
+          "type": "stringArray"
+        },
+        "target": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "ulimit": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "ulimit"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "build [OPTIONS] PATH | URL | -"
+    },
+    "docker buildx create": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "append": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "bootstrap": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "builder": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "buildkitd-config": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "buildkitd-flags": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "config": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "driver": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "driver-opt": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "leave": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "name": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "node": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "platform": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "timeout": {
+          "default": "20s",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "duration"
+        },
+        "use": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "create [OPTIONS] [CONTEXT|ENDPOINT]"
+    },
+    "docker buildx dap": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {},
+      "hidden": false,
+      "interspersed": true,
+      "use": "dap"
+    },
+    "docker buildx dap attach": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {},
+      "hidden": true,
+      "interspersed": true,
+      "use": "attach PATH"
+    },
+    "docker buildx dap build": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "add-host": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringSlice"
+        },
+        "allow": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "annotation": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "attest": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "build-arg": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "build-context": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "cache-from": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "cache-to": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "call": {
+          "default": "build",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "cgroup-parent": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "check": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "compress": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "cpu-period": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "cpu-quota": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "cpu-shares": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "c",
+          "type": "string"
+        },
+        "cpuset-cpus": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "cpuset-mems": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "file": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "f",
+          "type": "string"
+        },
+        "force-rm": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "iidfile": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "isolation": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "label": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "load": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "memory": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "m",
+          "type": "string"
+        },
+        "memory-swap": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "metadata-file": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "network": {
+          "default": "default",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "no-cache": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "no-cache-filter": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "output": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "o",
+          "type": "stringArray"
+        },
+        "platform": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "policy": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "print": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "progress": {
+          "default": "auto",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "provenance": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "pull": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "push": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "quiet": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "q",
+          "type": "bool"
+        },
+        "resource": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "rm": {
+          "default": "true",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "sbom": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "secret": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "security-opt": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringSlice"
+        },
+        "shm-size": {
+          "default": "0",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "bytes"
+        },
+        "squash": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "ssh": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "tag": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "t",
+          "type": "stringArray"
+        },
+        "target": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "ulimit": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "ulimit"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "build [OPTIONS] PATH | URL | -"
+    },
+    "docker buildx dial-stdio": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "platform": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "progress": {
+          "default": "none",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "dial-stdio"
+    },
+    "docker buildx du": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "filter": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "filter"
+        },
+        "format": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "timeout": {
+          "default": "20s",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "duration"
+        },
+        "verbose": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "du"
+    },
+    "docker buildx history": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {},
+      "hidden": false,
+      "interspersed": true,
+      "use": "history"
+    },
+    "docker buildx history export": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "all": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "finalize": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "output": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "o",
+          "type": "string"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "export [OPTIONS] [REF...]"
+    },
+    "docker buildx history import": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "file": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "f",
+          "type": "stringArray"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "import [OPTIONS] -"
+    },
+    "docker buildx history inspect": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "format": {
+          "default": "pretty",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "inspect [OPTIONS] [REF]"
+    },
+    "docker buildx history inspect attachment": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "platform": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "type": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "attachment [OPTIONS] [REF [DIGEST]]"
+    },
+    "docker buildx history logs": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "progress": {
+          "default": "plain",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "logs [OPTIONS] [REF]"
+    },
+    "docker buildx history ls": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "filter": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "format": {
+          "default": "table",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "local": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "no-trunc": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "ls [OPTIONS]"
+    },
+    "docker buildx history open": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {},
+      "hidden": false,
+      "interspersed": true,
+      "use": "open [OPTIONS] [REF]"
+    },
+    "docker buildx history rm": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "all": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "rm [OPTIONS] [REF...]"
+    },
+    "docker buildx history trace": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "addr": {
+          "default": "127.0.0.1:0",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "compare": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "trace [OPTIONS] [REF]"
+    },
+    "docker buildx imagetools": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {},
+      "hidden": false,
+      "interspersed": true,
+      "use": "imagetools"
+    },
+    "docker buildx imagetools create": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "annotation": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "append": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "dry-run": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "file": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "f",
+          "type": "stringArray"
+        },
+        "metadata-file": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "platform": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "p",
+          "type": "stringArray"
+        },
+        "prefer-index": {
+          "default": "true",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "progress": {
+          "default": "auto",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "tag": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "t",
+          "type": "stringArray"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "create [OPTIONS] [SOURCE...]"
+    },
+    "docker buildx imagetools inspect": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "format": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "raw": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "inspect [OPTIONS] NAME"
+    },
+    "docker buildx inspect": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "bootstrap": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "timeout": {
+          "default": "20s",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "duration"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "inspect [NAME]"
+    },
+    "docker buildx install": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "builder": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": true,
+      "interspersed": true,
+      "use": "install"
+    },
+    "docker buildx ls": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "builder": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "format": {
+          "default": "table",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "no-trunc": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "timeout": {
+          "default": "20s",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "duration"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "ls"
+    },
+    "docker buildx policy": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {},
+      "hidden": false,
+      "interspersed": true,
+      "use": "policy"
+    },
+    "docker buildx policy eval": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "fields": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringSlice"
+        },
+        "file": {
+          "default": "Dockerfile",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "f",
+          "type": "string"
+        },
+        "filename": {
+          "default": "Dockerfile",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "platform": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "print": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "eval [OPTIONS] source"
+    },
+    "docker buildx policy test": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "filename": {
+          "default": "Dockerfile",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "run": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "test <path>"
+    },
+    "docker buildx prune": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "all": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "a",
+          "type": "bool"
+        },
+        "filter": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "filter"
+        },
+        "force": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "f",
+          "type": "bool"
+        },
+        "keep-storage": {
+          "default": "0",
+          "deprecated": true,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "bytes"
+        },
+        "max-used-space": {
+          "default": "0",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "bytes"
+        },
+        "min-free-space": {
+          "default": "0",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "bytes"
+        },
+        "reserved-space": {
+          "default": "0",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "bytes"
+        },
+        "timeout": {
+          "default": "20s",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "duration"
+        },
+        "verbose": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "prune"
+    },
+    "docker buildx replay": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {},
+      "hidden": false,
+      "interspersed": true,
+      "use": "replay"
+    },
+    "docker buildx replay build": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "dry-run": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "format": {
+          "default": "pretty",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "load": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "materials": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "network": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "output": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "o",
+          "type": "stringArray"
+        },
+        "platform": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "progress": {
+          "default": "auto",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "push": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "replay-mode": {
+          "default": "materials",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "secret": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "ssh": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "tag": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "t",
+          "type": "stringArray"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "build [OPTIONS] SUBJECT"
+    },
+    "docker buildx replay snapshot": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "dry-run": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "include-materials": {
+          "default": "true",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "materials": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "network": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "output": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "o",
+          "type": "stringArray"
+        },
+        "platform": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "progress": {
+          "default": "auto",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "secret": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "ssh": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        }
+      },
+      "hidden": true,
+      "interspersed": true,
+      "use": "snapshot [OPTIONS] SUBJECT"
+    },
+    "docker buildx replay verify": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "compare": {
+          "default": "digest",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "materials": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "network": {
+          "default": "",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "output": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "o",
+          "type": "stringArray"
+        },
+        "platform": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "progress": {
+          "default": "auto",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        },
+        "secret": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        },
+        "ssh": {
+          "default": "[]",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "stringArray"
+        }
+      },
+      "hidden": true,
+      "interspersed": true,
+      "use": "verify [OPTIONS] SUBJECT"
+    },
+    "docker buildx rm": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "all-inactive": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "force": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "f",
+          "type": "bool"
+        },
+        "keep-daemon": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "keep-state": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "timeout": {
+          "default": "20s",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "duration"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "rm [OPTIONS] [NAME...]"
+    },
+    "docker buildx stop": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {},
+      "hidden": false,
+      "interspersed": true,
+      "use": "stop [NAME]"
+    },
+    "docker buildx uninstall": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "builder": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": true,
+      "interspersed": true,
+      "use": "uninstall"
+    },
+    "docker buildx use": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "default": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        },
+        "global": {
+          "default": "false",
+          "deprecated": false,
+          "hidden": false,
+          "implicit": "true",
+          "persistent": false,
+          "short": "",
+          "type": "bool"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "use [OPTIONS] NAME"
+    },
+    "docker buildx version": {
+      "aliases": null,
+      "disableParsing": false,
+      "flags": {
+        "builder": {
+          "default": "",
+          "deprecated": false,
+          "hidden": true,
+          "implicit": "",
+          "persistent": false,
+          "short": "",
+          "type": "string"
+        }
+      },
+      "hidden": false,
+      "interspersed": true,
+      "use": "version"
+    }
   },
   "targets": [
     "annotations",

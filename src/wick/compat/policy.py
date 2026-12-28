@@ -90,3 +90,30 @@ BAKE_TARGET = {
     "unsupported": """annotations attest call description entitlements extra-hosts no-cache-filter
                       policy resources shm-size ulimits""",
 }
+
+# Schema definition paths. Count each declared property once, including
+# properties inside arrays and mapping values. Unreviewed keys get no credit.
+NESTED = {
+    "container_spec.networks": "ipv4_address",
+    "container_spec.volumes": "type source target read_only bind volume",
+    "container_spec.volumes.bind": "create_host_path",
+    "container_spec.volumes.volume": "nocopy",
+    "service.extends": "service file",
+    "healthcheck": "disable interval retries test timeout start_period start_interval",
+    "development": "watch",
+    "development.watch": "ignore include path action target exec initial_sync",
+    "deployment": "resources",
+    "deployment.resources": "limits",
+    "deployment.resources.limits": "memory cpus pids",
+    "network": "name driver ipam external",
+    "network.ipam": "driver config",
+    "network.ipam.config": "subnet gateway",
+    "secret": "file environment name",
+    "service_config_or_secret": "source target uid gid mode",
+    "include": "path",
+    "env_file": "path required",
+    "workload_spec.build": """context dockerfile dockerfile_inline target args labels
+                             additional_contexts tags platforms network no_cache pull secrets""",
+    "workload_spec.depends_on": "condition",
+    "workload_spec.ports": "target published protocol host_ip",
+}
