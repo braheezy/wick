@@ -735,10 +735,26 @@ host write event. Keep stock mounts direct.
 
 ### Balanced live binds
 
-Serial Wick `serve` selects this policy for `project-ro` and `project-rw`
-when the Image matches the [generation lock](../guest/kernel/generation.sha256).
-Stock kernels, pooled servers, `project-direct` and `project-rw-direct`
-keep direct reads. Only read-only file handles can reuse pages, regardless
+Managed Wick selects generation-aware reads by default for Mac bind
+mounts. It requires the [paired streaming kernel](../guest/kernel/stream.sha256).
+The serial generation probe also enables this policy on `project-ro` and
+`project-rw`. Stock images and explicit direct exports keep direct reads.
+
+The managed mount table uses demand mode 2. Each of the 256 slots has
+a separate 64-bit lease starting at byte 8232 of the shared page. The
+reader derives the slot from bits 54–61 of the read handle, which equals
+the node ID and is available before Linux assigns `ff->nodeid` in OPEN.
+Removal clears the lease and removes the export from request routing.
+Each new grant gets a fresh odd value, including on reuse.
+
+The lifecycle worker may retain one inactive export with regular file
+lookups and no open guest handles. Only FORGET can reach it. A new
+attach rechecks the source, pins it again and compares the slot, pinned
+directory identity, single-file restriction and permissions. A mismatch
+discards the inactive export. The filesystem lock serializes these changes
+with FUSE requests. The pool and VM workers join before final teardown.
+
+Only read-only file handles can reuse pages, regardless
 of mount permissions. The active container still needs a writable grant
 for each mutation.
 

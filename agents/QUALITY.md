@@ -133,6 +133,9 @@ interoperability tests. Engine API support still determines which requests work.
   kernel and pinned project grant while idle. Each wake reads the latest
   settings and mounts the volume disk again. Stopping the engine discards
   live container state. Images, named volumes and guest-local binds survive.
+- Run `python3 -B src/wick/harness/generation_binds_test.py zig-out/bin/wick`
+  on Apple Silicon with registry access to verify the default managed
+  kernel validates large reads, observes edits and reuses eligible mounts.
 - Run `python3 -B src/wick/harness/local_binds_test.py zig-out/bin/wick`
   with a complete managed runtime and registry access. This uses a disposable
   home, checks live growth with a running container, tests bind persistence

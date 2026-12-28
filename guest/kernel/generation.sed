@@ -2,7 +2,7 @@
 #include "generation.h"
 160a\
 			if (ff->open_flags & WISP_TRACKED)\
-				ff->wisp_lease = wisp_lease();
+				ff->wisp_lease = wisp_lease(ff);
 1063a\
 	struct fuse_file *ff = iocb->ki_filp->private_data;\
 \

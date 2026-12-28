@@ -584,6 +584,9 @@ pub fn build(b: *std.Build) void {
     linux_probe.root_module.addAnonymousImport("initramfs", .{ .root_source_file = initramfs });
     const ring_tree = if (parity) boardTree(b, cpus, memory, .ring) else ring_dtb;
     const guest_tree = if (parity) boardTree(b, cpus, memory, .wick) else dtb;
+    linux_probe.root_module.addAnonymousImport("stream_lock", .{
+        .root_source_file = b.path("guest/kernel/stream.sha256"),
+    });
     linux_probe.root_module.addAnonymousImport("generation_lock", .{
         .root_source_file = b.path("guest/kernel/generation.sha256"),
     });
@@ -1043,14 +1046,14 @@ fn addKernelTarget(b: *std.Build, driver: *std.Build.Step.Compile, context: ?[]c
         .pipeline => "Build the paired direct read probe kernel",
     });
     const inputs = b.addWriteFiles();
-    if (kind == .ctime or kind == .generation) {
+    if (kind == .ctime or kind == .generation or kind == .stream) {
         _ = inputs.addCopyFile(b.path("guest/kernel/ctime.sed"), "ctime.sed");
     }
     if (kind == .pipeline) {
         _ = inputs.addCopyFile(b.path("guest/kernel/pipeline.h"), "pipeline.h");
         _ = inputs.addCopyFile(b.path("guest/kernel/pipeline.sed"), "pipeline.sed");
     }
-    if (kind == .generation) {
+    if (kind == .generation or kind == .stream) {
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.h"), "generation.h");
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.sed"), "generation.sed");
     }

@@ -62,6 +62,39 @@ on Kiri and v1.52 on Wick and Colima. Kiri and Colima reported Alpine
 index `deacde40308b`. Its Linux ARM64 entry matches Wick’s manifest
 `b5ac4df5e996`. The host network client was iperf3 3.22.2.
 
+### December 27 storage repeat
+
+Ran the same harness with `--engine wick` then `--engine kiri` in a fresh
+output directory. Managed Wick `6c1ed93` ReleaseSafe and Kiri 0.3.4 used
+the same host, CPU and memory settings and Alpine manifests as above.
+Kiri ran Virtualization.framework (`kiri vm status` reported
+`VZNATNetworkDeviceAttachment`). [Kiri 0.3.4](https://github.com/libracoder/kiri/releases/tag/v0.3.4)
+offers Hypervisor.framework as an option. The [default changed later](https://github.com/libracoder/kiri/commit/140d5bc103).
+
+| MiB/s, median / minimum of five | Wick | Kiri |
+| --- | ---: | ---: |
+| Bind write | 1739 / 1632 | 1856 / 1718 |
+| Bind read | 4508 / 4346 | 15997 / 14516 |
+| Volume write | 1676 / 1024 | 1679 / 564 |
+| Volume read | 15019 / 14443 | 20749 / 20146 |
+
+Wick's write medians varied sharply between runs. The repeat does not
+explain the first run's slowdown. Both read gaps persisted. The earlier
+[18,365 MiB/s bind read](#writable-bind-default) used the serial server
+with the generation kernel. The managed pool at `6c1ed93` used direct reads.
+
+### Managed generation-aware binds
+
+With the [paired streaming kernel](NOTES.md#balanced-live-binds), a
+storage-only rerun of `Bench.storage("bind", ...)` on the same M3 Pro
+measured 13,501 MiB/s median (13,420 minimum) across fresh launches
+and 1,734 MiB/s median writes. Three warmups precede five timed 1 GiB
+operations. Repeating the read via `docker exec` in one sleeping container
+measured 18,820 MiB/s median. The final build repeated at 14,291 MiB/s
+across launches, 1,784 MiB/s writes and 18,924 MiB/s via `docker exec`.
+The latter excludes container startup. These warm runs do not characterize cold reads or cache expiry.
+The full matrix above predates this change.
+
 ### Refresh locally
 
 Run `task benchmarks` on Apple Silicon with the managed Wick build prerequisites,

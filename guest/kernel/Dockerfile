@@ -24,18 +24,6 @@ RUN --network=none make -s KCONFIG_ALLCONFIG=/wisp.config allnoconfig && \
          END { exit failed }' .config /wisp.config
 ARG JOBS=6
 RUN --network=none make -s -j"$JOBS" Image
-# Wick stream only. Linux 6.12.121 net/core/rtnetlink.c rtnetlink_rcv_msg.
-# Container tasks have irreversible no_new_privs. Keep their route socket
-# queries intact while preventing writes even with CAP_NET_ADMIN.
-FROM build AS stream
-RUN --network=none echo "b3742c0a847093638dfb7aff326c3f98513199d028696b50a2a04dd3c64332bc  net/core/rtnetlink.c" | sha256sum -c - && \
-    sed -i '6691i\	if (kind != RTNL_KIND_GET && task_no_new_privs(current))\n		return -EACCES;' net/core/rtnetlink.c && \
-    echo "4b4d27af2da5861fa23901bd57852376725169a5176b9d23fc536fcdb9ed3389  net/core/rtnetlink.c" | sha256sum -c - && \
-    make -s -j"$JOBS" Image
-FROM scratch AS stream-runtime
-COPY --from=stream /linux/arch/arm64/boot/Image /Image
-COPY --from=stream /linux/.config /config
-
 # Independent experiment on the unmodified Linux 6.12.121 build.
 FROM build AS pipeline
 COPY pipeline.h pipeline.sed /linux/fs/fuse/
@@ -47,7 +35,7 @@ FROM scratch AS pipeline-test
 COPY --from=pipeline /linux/arch/arm64/boot/Image /Image
 COPY --from=pipeline /linux/.config /config
 
-# Experimental target only. Pin the input and result of the contextual
+# Pin the input and result of the contextual
 # edit to Linux 6.12.121 fs/fuse/inode.c fuse_change_attributes_i.
 FROM build AS ctime
 COPY ctime.sed /ctime.sed
@@ -62,6 +50,18 @@ RUN --network=none echo "b6c99d119928f33f67988a194d0d85de6892cafdc081cd9f3d84369
     sed -i -f fs/fuse/generation.sed fs/fuse/file.c && \
     sed -i -e '92a\	u64 wisp_epoch, wisp_until_ns;' -e '239a\	u64 wisp_generation, wisp_lease, wisp_checked_ns;' fs/fuse/fuse_i.h && \
     make -s -j"$JOBS" Image
+# Wick stream only. Linux 6.12.121 net/core/rtnetlink.c rtnetlink_rcv_msg.
+# Container tasks have irreversible no_new_privs. Keep their route socket
+# queries intact while preventing writes even with CAP_NET_ADMIN.
+FROM generation AS stream
+RUN --network=none echo "b3742c0a847093638dfb7aff326c3f98513199d028696b50a2a04dd3c64332bc  net/core/rtnetlink.c" | sha256sum -c - && \
+    sed -i '6691i\	if (kind != RTNL_KIND_GET && task_no_new_privs(current))\n		return -EACCES;' net/core/rtnetlink.c && \
+    echo "4b4d27af2da5861fa23901bd57852376725169a5176b9d23fc536fcdb9ed3389  net/core/rtnetlink.c" | sha256sum -c - && \
+    make -s -j"$JOBS" Image
+FROM scratch AS stream-runtime
+COPY --from=stream /linux/arch/arm64/boot/Image /Image
+COPY --from=stream /linux/.config /config
+
 FROM scratch AS generation-test
 COPY --from=generation /linux/arch/arm64/boot/Image /Image
 COPY --from=generation /linux/.config /config

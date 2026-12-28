@@ -2,7 +2,6 @@
 // spawning workers and joins all producers before closing it. Only the
 // renderer retains event data, copied into fixed-size rows under the lock.
 const std = @import("std");
-const c = @import("c");
 const terminal = @import("terminal.zig");
 const write = @import("../client.zig").writeAll;
 const Str = []const u8;
@@ -28,9 +27,13 @@ fn lock() void {
 fn unlock() void {
     if (std.c.pthread_mutex_unlock(&mutex) != .SUCCESS) unreachable;
 }
-// Darwin SDK time.h. Use the monotonic clock for durations.
+// POSIX clock_gettime also works in the standalone Linux kernel client.
 pub fn now() u64 {
-    return c.clock_gettime_nsec_np(c.CLOCK_MONOTONIC) / std.time.ns_per_ms;
+    // SAFETY: clock_gettime initializes both fields on success.
+    var time: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &time) != 0) return 0;
+    return @as(u64, @intCast(time.sec)) * std.time.ms_per_s +
+        @as(u64, @intCast(time.nsec)) / std.time.ns_per_ms;
 }
 pub fn begin(request: Mode, project: Str, env: std.process.Environ, colors: Color) void {
     std.debug.assert(thread == null);

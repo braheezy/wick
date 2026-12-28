@@ -33,6 +33,9 @@ pub fn stop(self: *Sharing) void {
     for (self.table.active, 0..) |tree, key| {
         if (tree != null) release(self, key);
     }
+    if (self.table.idle) |tree| destroy(tree);
+    self.table.idle = null;
+    std.log.info("managed bind resumes={d}", .{self.table.resumed});
     self.stage.table = null;
 }
 
@@ -58,19 +61,26 @@ fn attach(context: *anyopaque, key: usize, source: []const u8, file: bool, read_
         @memcpy(tree.single[0..name.len], name);
         tree.single_len = name.len;
     }
+    if (self.stage.changes) |changes| {
+        try tree.enableCacheProbe(false);
+        tree.changes = changes;
+    }
     tree.access.store(if (read_only) 1 else 2, .release);
     self.stage.lockProject();
-    defer self.stage.unlockProject();
-    try self.table.install(key, tree);
+    const unused = self.table.attachManaged(key, tree);
+    self.stage.unlockProject();
+    if (try unused) |old| destroy(old);
 }
 
 fn release(context: *anyopaque, key: usize) void {
     const self: *Sharing = @ptrCast(@alignCast(context));
     self.stage.lockProject();
-    const tree = self.table.remove(key);
+    const tree = self.table.detachManaged(key);
     self.stage.unlockProject();
-    if (tree) |old| {
-        old.deinit();
-        allocator.destroy(old);
-    }
+    if (tree) |old| destroy(old);
+}
+
+fn destroy(tree: *Export) void {
+    tree.deinit();
+    allocator.destroy(tree);
 }

@@ -12,6 +12,8 @@ For [Wick streaming and PTYs](DETACHED.md#streaming-and-terminals),
 `zig build kernel-stream` uses the same locked inputs with `CONFIG_UIO=y`
 plus `CONFIG_UIO_PDRV_GENIRQ=y` and `CONFIG_EXT4_FS_SECURITY=y`. The
 last option lets ext4 store file capabilities copied up through OverlayFS.
+The streaming kernel includes the [generation reader](#shared-generation-experiment)
+and change-time comparison for [managed Mac binds](NOTES.md#balanced-live-binds).
 The `stream-runtime` target also checks the input and output hashes of
 Linux 6.12.121 `net/core/rtnetlink.c` around an edit to `rtnetlink_rcv_msg`.
 It returns EACCES for non-GET requests from tasks with no_new_privs,

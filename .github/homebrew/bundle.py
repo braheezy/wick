@@ -26,6 +26,7 @@ if __name__ == "__main__":
     sources = ["linux-6.12.121.tar.xz", "LICENSE.linux", "stream.config", "builder.config"]
     files = [(inputs / name, name) for name in sources]
     for name in ("Dockerfile", "packages.sha256", "wisp.config", "builder.config",
+                 "ctime.sed", "generation.h", "generation.sed",
                  "stream.sha256", "builder.sha256", "bundle.sha256"):
         path = Path("guest/kernel") / name
         files.append((path, str(path)))

@@ -301,23 +301,7 @@ pub fn main(init: std.process.Init) !void {
         gpa,
         .limited(dtb_offset),
     );
-    // Private OPEN bits require the exact paired reader. Unrecognized images
-    // and pooled sessions retain the direct read policy.
-    const candidate = live_project and trial.serve and trial.slot_count == null;
-    if (candidate or trial.generations == .managed or trial.generations == .balanced_loss) {
-        var hash: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(image, &hash, .{});
-        const expected_hash = @embedFile("generation_lock")[0..64];
-        const paired = std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), expected_hash);
-        if (!paired and trial.generations == .managed) return error.ExpectedManagedKernel;
-        if (!paired and trial.generations == .balanced_loss) return error.ExpectedBalancedKernel;
-        if (candidate and paired) {
-            trial.generations = .balanced;
-            trial.auto_invalidate = true;
-            trial.cache_probe = true;
-            std.log.info("live project uses balanced cache", .{});
-        }
-    }
+    try trial.selectCache(image, live_project);
     if (@import("options").vm_recovery) {
         try @import("recovery").verify(init.io, .{
             .kernel = image,
@@ -714,6 +698,27 @@ fn imageSession(
 }
 
 const Trial = struct {
+    // Private FUSE OPEN bits are meaningful only to a pinned reader.
+    fn selectCache(self: *Trial, image: []const u8, live: bool) !void {
+        const dynamic = self.managed and self.project == null;
+        const candidate = dynamic or (live and self.serve);
+        if (!candidate and self.generations != .managed and self.generations != .balanced_loss) return;
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(image, &hash, .{});
+        const hex = std.fmt.bytesToHex(hash, .lower);
+        const probe = std.mem.eql(u8, &hex, @embedFile("generation_lock")[0..64]);
+        const stream = std.mem.eql(u8, &hex, @embedFile("stream_lock")[0..64]);
+        if (!probe and self.generations == .managed) return error.ExpectedManagedKernel;
+        if (!probe and self.generations == .balanced_loss) return error.ExpectedBalancedKernel;
+        if (dynamic and !stream) return error.ExpectedStreamKernel;
+        if (candidate and (stream or (probe and self.slot_count == null))) {
+            self.generations = .balanced;
+            self.auto_invalidate = true;
+            self.cache_probe = true;
+            std.log.info("live project uses balanced cache", .{});
+        }
+    }
+
     fn configure(self: *Trial, settings: @import("wick").Settings) void {
         self.root_disk_gib = settings.root_disk_gib;
         self.volume_disk_gib = settings.volume_disk_gib;
@@ -830,16 +835,27 @@ fn bootOnce(
 ) !void {
     const ring_tree = streamPool(trial) or trial.profile_disk or trial.port == .ring;
     const vm = try bootMachine(io, image, trial, ring_tree);
+    // SAFETY: start initializes the state before publication to VM workers.
     var changes: Generation = undefined;
     if (trial.generations) |mode| {
         changes.start(io, &generation_page, mode) catch |err| {
             try vm.deinit();
             return err;
         };
-        root.?.project.?.changes = &changes;
+        const stage = root.?;
+        if (stage.table != null) changes.page.demand = 2;
+        (stage.project orelse stage).changes = &changes;
     }
     defer if (trial.generations != null) {
-        root.?.project.?.changes = null;
+        // A partial shutdown can leave mounts for Sharing.stop. No worker
+        // can issue another read after VM teardown. Retire borrowed pointers.
+        if (root.?.table) |table| {
+            if (table.idle) |tree| tree.changes = null;
+            for (table.active) |item| {
+                if (item) |tree| tree.changes = null;
+            }
+        }
+        (root.?.project orelse root.?).changes = null;
         changes.stop();
     };
     const result = bootGuest(io, vm, disk, iteration, root, trial);
@@ -859,6 +875,10 @@ fn volumeDevice(io: std.Io, trial: Trial, ram: []u8, disk: []u8) !Block {
         device.sync_granularity = std.heap.pageSize();
     }
     return device;
+}
+
+fn generationState(stage: *Export) *Generation {
+    return (stage.project orelse stage).changes.?;
 }
 
 fn bootGuest(
@@ -918,7 +938,7 @@ fn bootGuest(
     }
     if (root) |dir| {
         if (trial.generations) |mode| {
-            if (Generation.onDemand(mode)) devices.validation = dir.project.?.changes.?;
+            if (Generation.onDemand(mode)) devices.validation = generationState(dir);
         }
         devices.fs.backend = dir.backend();
         devices.fs.backend.?.place_reads = place;
@@ -1029,7 +1049,7 @@ fn bootGuest(
         .lookup_bursts = trial.demand_only or trial.project != null,
     });
     if (trial.generations != null) {
-        root.?.project.?.changes.?.map() catch |err| {
+        generationState(root.?).map() catch |err| {
             try vm.stop();
             return err;
         };

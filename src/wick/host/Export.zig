@@ -394,7 +394,7 @@ pub fn backend(self: *Export) fs.Device.Backend {
     return .{
         .context = self,
         .plus = self.plus,
-        .buffered_reads = self.project != null and self.project.?.cache != null,
+        .buffered_reads = self.changes != null or (self.project != null and self.project.?.cache != null),
         .request = if (self.table != null) guardedRequest else request,
         .reset = reset,
     };
@@ -447,9 +447,12 @@ fn reset(context: *anyopaque) void {
     defer self.unlockProject();
     if (self.cache) |cache| cache.stamps = @splat(null);
     if (self.project) |tree| reset(tree);
-    if (self.table) |table| for (table.active) |item| {
-        if (item) |tree| reset(tree);
-    };
+    if (self.table) |table| {
+        if (table.idle) |tree| reset(tree);
+        for (table.active) |item| {
+            if (item) |tree| reset(tree);
+        }
+    }
     for (&self.scans) |*scan| scan.finish();
     if (self.nodes.len == 0) return;
     for (self.owners) |slot| {
@@ -599,12 +602,54 @@ fn readAhead(self: *Export, node: *const Node, offset: u64) void {
 // FUSE node IDs reserve bit 63 for writable handles and bit 62 for
 // projects. The next eight bits select a managed mount. Never reuse a
 // generation when an exited container's slot is assigned to another tree.
-pub const tree_count = 256;
+pub const tree_count = Generation.mount_count;
 const stride = project_id / tree_count;
+comptime {
+    // guest/kernel/generation.h extracts the slot from the read handle.
+    std.debug.assert(stride == 1 << 54);
+}
 pub const Table = struct {
     index: *const fn ([]const u8) ?usize,
     active: [tree_count]?*Export = @splat(null),
     next: [tree_count]u64 = @splat(0),
+    idle: ?*Export = null,
+    lease: u64 = 1,
+    resumed: u64 = 0,
+
+    fn activate(self: *Table, key: usize, tree: *Export) !void {
+        if (tree.changes) |changes| {
+            if (self.lease == std.math.maxInt(u64)) return error.OVERFLOW;
+            changes.page.mount_leases[key].store(self.lease, .release);
+            self.lease += 2;
+        }
+        self.active[key] = tree;
+    }
+
+    // Reuse only an identical grant after a fresh confined open. The caller
+    // destroys the unused tree after dropping the filesystem lock.
+    pub fn attachManaged(self: *Table, key: usize, fresh: *Export) !?*Export {
+        if (self.active[key] != null) return error.ProjectInUse;
+        const old = self.idle;
+        if (old) |tree| {
+            if (tree.id_limit == project_id + (key + 1) * stride and tree.sameGrant(fresh)) {
+                try self.activate(key, tree);
+                self.resumed += 1;
+                self.idle = null;
+                return fresh;
+            }
+        }
+        try self.install(key, fresh);
+        self.idle = null;
+        return old;
+    }
+
+    pub fn detachManaged(self: *Table, key: usize) ?*Export {
+        const tree = self.remove(key) orelse return null;
+        if (!tree.canRetain()) return tree;
+        const old = self.idle;
+        self.idle = tree;
+        return old;
+    }
 
     pub fn install(self: *Table, key: usize, tree: *Export) !void {
         if (self.active[key] != null) return error.ProjectInUse;
@@ -614,11 +659,14 @@ pub const Table = struct {
         tree.nodes[0].id = generation * max_nodes;
         tree.generation = generation + 1;
         tree.id_limit = base + stride;
-        self.active[key] = tree;
+        try self.activate(key, tree);
     }
 
     pub fn remove(self: *Table, key: usize) ?*Export {
         const tree = self.active[key] orelse return null;
+        if (tree.changes) |changes| {
+            changes.page.mount_leases[key].store(0, .release);
+        }
         self.next[key] = tree.generation;
         self.active[key] = null;
         return tree;
@@ -629,6 +677,27 @@ pub const Table = struct {
         return self.active[(id - project_id) / stride];
     }
 };
+
+// Keep at most one inactive export. All descriptors must be closed by
+// the guest and only regular files may retain lookup references.
+fn canRetain(self: *Export) bool {
+    if (self.changes == null or self.live <= 1 or self.nodes[0].opens != 0) return false;
+    for (self.nodes[1..], 1..) |*node, slot| {
+        if (self.free.isSet(slot)) continue;
+        if (node.directory or node.opens != 0) return false;
+    }
+    return true;
+}
+
+fn sameGrant(self: *Export, fresh: *Export) bool {
+    if (fresh.changes != self.changes) return false;
+    if (self.access.load(.acquire) != fresh.access.load(.acquire)) return false;
+    if (!std.mem.eql(u8, self.single[0..self.single_len], fresh.single[0..fresh.single_len])) return false;
+    // SAFETY: fstat initializes stat on success. Both directory fds stay pinned.
+    var stat: c.Stat = undefined;
+    if (c.fstat(fresh.nodes[0].fd, &stat) != 0) return false;
+    return Identity.from(&stat).matches(self.nodes[0].fd);
+}
 
 pub fn openManaged(self: *Export, directory: []const u8) !void {
     var buf: [1024]u8 = undefined;
@@ -657,8 +726,9 @@ fn guardedRequest(context: *anyopaque, header: fs.Input, body: []const u8, reply
     }
     if (header.opcode == abi.FUSE_BATCH_FORGET or header.nodeid < project_id)
         return request(owner, header, body, reply);
+    if (header.opcode == abi.FUSE_FORGET)
+        return request(owner.forgetTree(header.nodeid), header, body, reply);
     const tree = table.findTree(header.nodeid) orelse {
-        if (header.opcode == abi.FUSE_FORGET) return;
         return reply.fail(.NOENT);
     };
     if (tree.single_len != 0 and header.nodeid == tree.nodes[0].id) {
@@ -674,7 +744,7 @@ fn guardedRequest(context: *anyopaque, header: fs.Input, body: []const u8, reply
 
 fn forgetTree(self: *Export, id: u64) *Export {
     if (id < project_id) return self;
-    if (self.table) |table| return table.findTree(id) orelse self;
+    if (self.table) |table| return table.findTree(id) orelse table.idle orelse self;
     return self.project orelse self;
 }
 
@@ -2479,25 +2549,80 @@ test "failed snapshot advice disables hints for the current stream" {
     try std.testing.expectEqual(0, cache.streams[0].limit);
 }
 
+test "managed cache revokes idle grants and requires the same scope and access" {
+    const t = std.testing;
+    const Index = struct {
+        fn parse(_: []const u8) ?usize {
+            return null;
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a", .data = "warm" });
+    var page: Generation.Page align(16384) = .{};
+    var changes = Generation{ .page = &page, .queue = -1, .mode = .balanced };
+    var table = Table{ .index = Index.parse };
+    var first = Export{};
+    try first.openManaged(path);
+    defer first.deinit();
+    var fresh = Export{};
+    try fresh.openManaged(path);
+    defer fresh.deinit();
+    for ([_]*Export{ &first, &fresh }) |tree| {
+        tree.access.store(1, .release);
+        tree.changes = &changes;
+        try tree.enableCacheProbe(false);
+    }
+    try t.expect(try table.attachManaged(3, &first) == null);
+    const id = try first.testLookup(first.nodes[0].id, "a");
+    const node = first.find(id).?;
+    node.opens = 1;
+    try t.expect(!first.canRetain());
+    node.opens = 0;
+    try t.expect(table.detachManaged(3) == null);
+    try t.expect(table.findTree(id) == null);
+    try t.expectEqual(0, page.mount_leases[3].load(.acquire));
+    fresh.single[0] = 'a';
+    fresh.single_len = 1;
+    try t.expect(!first.sameGrant(&fresh));
+    fresh.single_len = 0;
+    try t.expect(try table.attachManaged(3, &fresh) == &fresh);
+    try t.expect(table.findTree(id) == &first);
+    try t.expectEqual(3, page.mount_leases[3].load(.acquire));
+    try t.expect(table.detachManaged(3) == null);
+    fresh.access.store(2, .release);
+    try t.expect(try table.attachManaged(3, &fresh) == &first);
+    try t.expect(fresh.find(id) == null);
+}
+
 test "managed tree IDs separate mounts and reject stale lookups after slot reuse" {
     const Index = struct {
         fn parse(_: []const u8) ?usize {
             return null;
         }
     };
+    var page: Generation.Page align(16384) = .{};
+    var changes = Generation{ .page = &page, .queue = -1, .mode = .balanced };
     var table = Table{ .index = Index.parse };
     var nodes = [_]Node{.{}};
     var tree = Export{ .nodes = &nodes };
     tree.free.unset(0);
+    tree.changes = &changes;
     try table.install(255, &tree);
     const old = nodes[0].id;
+    try std.testing.expectEqual(1, page.mount_leases[255].load(.acquire));
+    try std.testing.expectEqual(0, page.mount_leases[254].load(.acquire));
     try std.testing.expect(table.findTree(old) == &tree);
     try std.testing.expect(table.findTree(old - stride) == null);
     try std.testing.expect(table.findTree(write_bit) == null);
     try std.testing.expectError(error.ProjectInUse, table.install(255, &tree));
     try std.testing.expect(table.remove(255) == &tree);
+    try std.testing.expectEqual(0, page.mount_leases[255].load(.acquire));
     try std.testing.expect(table.remove(255) == null);
     try table.install(255, &tree);
+    try std.testing.expectEqual(3, page.mount_leases[255].load(.acquire));
     try std.testing.expect(tree.find(old) == null);
     try std.testing.expect(tree.find(nodes[0].id) == &nodes[0]);
 }

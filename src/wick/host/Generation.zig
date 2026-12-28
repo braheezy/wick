@@ -26,6 +26,8 @@ const buckets_offset = 40;
 const address = 0x30000000;
 // Unmapped IPA. The requesting vCPU handles this 32-bit load.
 pub const validate_address = address + page_bytes;
+pub const mount_count = 256;
+const leases_offset = buckets_offset + bucket_count * @sizeOf(Word);
 pub const Page = extern struct {
     generation: Word = .init(1),
     lease: Word = .init(0),
@@ -34,10 +36,12 @@ pub const Page = extern struct {
     demand: u64 = 0,
     // A collision only forces an extra refill. No table ownership or eviction.
     buckets: [bucket_count]Word = @splat(.init(1)),
-    padding: [page_bytes - buckets_offset - bucket_count * @sizeOf(Word)]u8 = @splat(0),
+    mount_leases: [mount_count]Word = @splat(.init(0)),
+    padding: [page_bytes - leases_offset - mount_count * @sizeOf(Word)]u8 = @splat(0),
 };
 
 comptime {
+    std.debug.assert(@offsetOf(Page, "mount_leases") == leases_offset);
     std.debug.assert(@sizeOf(Page) == page_bytes);
     std.debug.assert(@offsetOf(Page, "buckets") == buckets_offset);
     std.debug.assert(@offsetOf(Page, "lease") == 8);

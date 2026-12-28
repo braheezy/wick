@@ -15,6 +15,7 @@ struct wisp_page {
 	u64 completed_polls;
 	u64 demand;
 	u64 buckets[1024];
+	u64 mount_leases[256];
 };
 
 static_assert(offsetof(struct wisp_page, buckets) == 40);
@@ -32,8 +33,12 @@ static int __init wisp_map(void)
 }
 late_initcall(wisp_map);
 
-static u64 wisp_lease(void)
+static u64 wisp_lease(struct fuse_file *ff)
 {
+	/* Export.Table assigns node ID bits 54..61 to the mount slot.
+	 * Demand mode 2 uses independently revocable mount leases. */
+	if (wisp_page && READ_ONCE(wisp_page->demand) == 2)
+		return smp_load_acquire(&wisp_page->mount_leases[(ff->fh >> 54) & 255]);
 	return wisp_page ? smp_load_acquire(&wisp_page->lease) : 0;
 }
 
@@ -125,7 +130,7 @@ static ssize_t wisp_epoch_read(struct kiocb *iocb, struct iov_iter *to)
 			}
 		}
 		inode_unlock(inode);
-		if (ff->wisp_lease != wisp_lease())
+		if (ff->wisp_lease != wisp_lease(ff))
 			return -EACCES;
 		if (err)
 			return balanced ? fuse_direct_read_iter(iocb, to) : err;
@@ -149,7 +154,7 @@ static ssize_t wisp_read(struct kiocb *iocb, struct iov_iter *to)
 	bool validate;
 	ssize_t n;
 
-	if (!(ff->wisp_lease & 1) || ff->wisp_lease != wisp_lease())
+	if (!(ff->wisp_lease & 1) || ff->wisp_lease != wisp_lease(ff))
 		return -EACCES;
 	if (ff->open_flags & (WISP_MANAGED | WISP_BALANCED))
 		return wisp_epoch_read(iocb, to);
