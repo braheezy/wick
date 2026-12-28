@@ -124,9 +124,27 @@ def engine():
     return spec
 
 
+def buildx():
+    source = HERE / "buildx.json"
+    snapshot = json.loads(source.read_text())
+    if policy.BUILDX.keys() - snapshot["commands"].keys():
+        raise ValueError("Unknown Buildx command")
+    commands = {}
+    for path, flags in snapshot["commands"].items():
+        accepted = set(policy.BUILDX.get(path, "").split())
+        if accepted.difference(flags):
+            raise ValueError((path, accepted.difference(flags)))
+        commands[path] = dict(handler=path if path in policy.BUILDX else "unsupported",
+                              target=path, accepted=sorted(accepted),
+                              unsupported=sorted(set(flags) - accepted), delegated=[])
+    return dict(version=snapshot["version"], commands=commands,
+                snapshot=str(source.relative_to(ROOT)),
+                targets=classify(snapshot["targets"], policy.BAKE_TARGET))
+
+
 def inventory():
     evidence = json.loads(BASELINE.read_text())
     if evidence["suite_sha256"] != hashlib.sha256(COMPARE.read_bytes()).hexdigest():
         raise ValueError("Comparison suite changed. Refresh its evidence with verify.py --record.")
     return dict(format_version=1, docker=cli(False), compose=cli(True),
-                model=compose_model(evidence), engine=engine(), config_comparison=evidence)
+                buildx=buildx(), model=compose_model(evidence), engine=engine(), config_comparison=evidence)

@@ -16,21 +16,46 @@ def flags(row):
     return f'{accepted} of {accepted + len(row["unsupported"])}'
 
 
+def score(count, total):
+    return f"{count / total:.0%} ({count}/{total})" if total else "—"
+
+
+def cli_scores(rows, build_flags=()):
+    parents = {path.rpartition(" ")[0] for path in rows}
+    leaves = [row for path, row in rows.items() if path != "global" and path not in parents]
+    handled = sum(row["handler"] != "unsupported" for row in leaves)
+    accepted = total = 0
+    for row in leaves:
+        accepted += len(row["accepted"]) + len(set(row["delegated"]).intersection(build_flags))
+        total += len(row["accepted"]) + len(row["unsupported"]) + len(row["delegated"])
+    return score(handled, len(leaves)), score(accepted, total)
+
+
+def field_score(*scopes):
+    statuses = [status for scope in scopes for status in scope.values()]
+    return score(sum(status in ("partial", "supported") for status in statuses), len(statuses))
+
+
 def summary(data):
-    tests = data["config_comparison"]
-    up = flags(data["compose"]["commands"]["up"])
+    build_flags = data["buildx"]["commands"]["build"]["accepted"]
+    docker = cli_scores(data["docker"]["commands"], build_flags)
+    compose = cli_scores(data["compose"]["commands"])
+    buildx = cli_scores(data["buildx"]["commands"])
+    model = data["model"]
     return f"""## Compatibility
 
-Wick targets local development on Apple Silicon. Here’s how it compares
-with Docker Compose {tests["reference"]}.
+| CLI | Commands | Flags |
+| --- | ---: | ---: |
+| Docker | {docker[0]} | {docker[1]} |
+| Compose | {compose[0]} | {compose[1]} |
+| Buildx (including Bake) | {buildx[0]} | {buildx[1]} |
 
-| Check | Result |
-| --- | --- |
-| Compose project files | {len(tests["projects"])} matched |
-| Invalid configurations | {len(tests["rejected"])} rejected by both tools |
-| `compose up` flags the parser accepts | {up} |
+| File format | Fields |
+| --- | ---: |
+| Compose YAML · project and service keys | {field_score(model["project"], model["service"])} |
+| Bake HCL/JSON · target attributes | {field_score(data["buildx"]["targets"])} |
 
-These checks don’t start containers. [See unsupported options and runtime limits](agents/COMPAT.md)."""
+Counts include partial support. Flags count per command. [See what works and where support stops](agents/COMPAT.md)."""
 
 
 def replace_summary(text, block):
@@ -83,6 +108,11 @@ def details(data):
         "# Wick compatibility", "",
         "Start with the command or field your project uses. A parser match means Wick",
         "accepts at least one form. Values, combinations and runtime behavior can still differ.", "",
+        "README percentages count leaf commands with handlers and accepted flags per leaf,",
+        "including inherited flags even on unsupported commands. Global rows and command",
+        "groups are excluded. Docker build flags count when accepted by the Buildx build parser.",
+        "Compose YAML counts project and service keys separately, excluding nested options.",
+        "Bake counts target attributes only. Ignored keys receive no credit.", "",
         "## Compose projects", "",
         "Check the file limits first if a service fails during configuration.",
         "Inspection commands can skip service settings they don’t need.", "",
@@ -101,6 +131,11 @@ def details(data):
               "even when the group itself has no direct handler.", ""]
     lines += fold("Missing compose up flags", [names(data["compose"]["commands"]["up"]["unsupported"], "--")])
     lines += commands(data["compose"], "Compose") + commands(data["docker"], "Docker")
+    lines += commands(data["buildx"], "Buildx")
+    lines += fold("Bake target attributes (HCL and JSON)", [
+        "**Partially supported**", "", names(group(data["buildx"]["targets"], "partial")), "",
+        "**Unsupported**", "", names(group(data["buildx"]["targets"], "unsupported")),
+    ])
     lines += ["## Engine API 1.52", "",
               "Partial means a handler exists. Unclassified means we haven’t assessed the operation.",
               "The [upstream inventory](../src/wick/compat/engine.json) includes request and response schemas.", ""]

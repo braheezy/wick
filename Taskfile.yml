@@ -1,0 +1,15 @@
+version: '3'
+
+tasks:
+  site:
+    desc: Build and preview the Wick site on localhost
+    vars:
+      PORT: '{{.PORT | default "8091"}}'
+    cmds:
+      - task: site:build
+      - python3 -m http.server {{.PORT | shellQuote}} --bind 127.0.0.1 --directory zig-out/pages
+
+  site:build:
+    desc: Regenerate the static site in zig-out/pages
+    cmds:
+      - python3 -B site/build.py

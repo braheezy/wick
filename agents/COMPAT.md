@@ -3,6 +3,12 @@
 Start with the command or field your project uses. A parser match means Wick
 accepts at least one form. Values, combinations and runtime behavior can still differ.
 
+README percentages count leaf commands with handlers and accepted flags per leaf,
+including inherited flags even on unsupported commands. Global rows and command
+groups are excluded. Docker build flags count when accepted by the Buildx build parser.
+Compose YAML counts project and service keys separately, excluding nested options.
+Bake counts target attributes only. Ignored keys receive no credit.
+
 ## Compose projects
 
 Check the file limits first if a service fails during configuration.
@@ -1170,6 +1176,159 @@ None
 `bake`, `builder`, `builder build`, `builder prune`, `checkpoint`, `checkpoint create`, `checkpoint ls`, `checkpoint rm`, `commit`, `config`, `config create`, `config inspect`, `config ls`, `config rm`, `container`, `container commit`, `container update`, `context export`, `context import`, `context update`, `image`, `image import`, `image push`, `import`, `manifest`, `manifest annotate`, `manifest create`, `manifest inspect`, `manifest push`, `manifest rm`, `network`, `network connect`, `network disconnect`, `node`, `node demote`, `node inspect`, `node ls`, `node promote`, `node ps`, `node rm`, `node update`, `plugin`, `plugin create`, `plugin disable`, `plugin enable`, `plugin inspect`, `plugin install`, `plugin ls`, `plugin push`, `plugin rm`, `plugin set`, `plugin upgrade`, `push`, `search`, `secret`, `secret create`, `secret inspect`, `secret ls`, `secret rm`, `service`, `service create`, `service inspect`, `service logs`, `service ls`, `service ps`, `service rm`, `service rollback`, `service scale`, `service update`, `stack`, `stack config`, `stack deploy`, `stack ls`, `stack ps`, `stack rm`, `stack services`, `swarm`, `swarm ca`, `swarm init`, `swarm join`, `swarm join-token`, `swarm leave`, `swarm unlock`, `swarm unlock-key`, `swarm update`, `system`, `system dial-stdio`, `update`, `volume`, `volume update`
 
 Delegated to Buildx — `build`, `image build`
+
+</details>
+
+<details>
+<summary>Buildx 0.39.1 commands and flags</summary>
+
+<details>
+<summary>bake — 10 of 20 flags accepted</summary>
+
+**Accepted**
+
+`--builder`, `--file`, `--load`, `--metadata-file`, `--no-cache`, `--print`, `--progress`, `--pull`, `--push`, `--set`
+
+**Unsupported**
+
+`--allow`, `--call`, `--check`, `--debug`, `--jobs`, `--list`, `--policy`, `--provenance`, `--sbom`, `--var`
+
+</details>
+
+<details>
+<summary>build — 21 of 37 flags accepted</summary>
+
+**Accepted**
+
+`--build-arg`, `--build-context`, `--builder`, `--cache-from`, `--cache-to`, `--file`, `--label`, `--load`, `--metadata-file`, `--network`, `--no-cache`, `--output`, `--platform`, `--progress`, `--pull`, `--push`, `--quiet`, `--secret`, `--ssh`, `--tag`, `--target`
+
+**Unsupported**
+
+`--add-host`, `--allow`, `--annotation`, `--attest`, `--call`, `--cgroup-parent`, `--check`, `--debug`, `--iidfile`, `--no-cache-filter`, `--policy`, `--provenance`, `--resource`, `--sbom`, `--shm-size`, `--ulimit`
+
+</details>
+
+<details>
+<summary>create — 4 of 13 flags accepted</summary>
+
+**Accepted**
+
+`--bootstrap`, `--driver`, `--name`, `--use`
+
+**Unsupported**
+
+`--append`, `--buildkitd-config`, `--buildkitd-flags`, `--debug`, `--driver-opt`, `--leave`, `--node`, `--platform`, `--timeout`
+
+</details>
+
+<details>
+<summary>imagetools create — 3 of 11 flags accepted</summary>
+
+**Accepted**
+
+`--annotation`, `--dry-run`, `--tag`
+
+**Unsupported**
+
+`--append`, `--builder`, `--debug`, `--file`, `--metadata-file`, `--platform`, `--prefer-index`, `--progress`
+
+</details>
+
+<details>
+<summary>imagetools inspect — 2 of 4 flags accepted</summary>
+
+**Accepted**
+
+`--format`, `--raw`
+
+**Unsupported**
+
+`--builder`, `--debug`
+
+</details>
+
+<details>
+<summary>inspect — 1 of 4 flags accepted</summary>
+
+**Accepted**
+
+`--bootstrap`
+
+**Unsupported**
+
+`--builder`, `--debug`, `--timeout`
+
+</details>
+
+<details>
+<summary>ls — 0 of 4 flags accepted</summary>
+
+**Accepted**
+
+None
+
+**Unsupported**
+
+`--debug`, `--format`, `--no-trunc`, `--timeout`
+
+</details>
+
+<details>
+<summary>rm — 0 of 7 flags accepted</summary>
+
+**Accepted**
+
+None
+
+**Unsupported**
+
+`--all-inactive`, `--builder`, `--debug`, `--force`, `--keep-daemon`, `--keep-state`, `--timeout`
+
+</details>
+
+<details>
+<summary>use — 0 of 4 flags accepted</summary>
+
+**Accepted**
+
+None
+
+**Unsupported**
+
+`--builder`, `--debug`, `--default`, `--global`
+
+</details>
+
+<details>
+<summary>version — 0 of 1 flags accepted</summary>
+
+**Accepted**
+
+None
+
+**Unsupported**
+
+`--debug`
+
+</details>
+
+
+**No direct handler**
+
+`dap build`, `dial-stdio`, `du`, `history export`, `history import`, `history inspect attachment`, `history logs`, `history ls`, `history open`, `history rm`, `history trace`, `policy eval`, `policy test`, `prune`, `replay build`, `stop`
+
+</details>
+
+<details>
+<summary>Bake target attributes (HCL and JSON)</summary>
+
+**Partially supported**
+
+`args`, `cache-from`, `cache-to`, `context`, `contexts`, `dockerfile`, `dockerfile-inline`, `inherits`, `labels`, `matrix`, `name`, `network`, `no-cache`, `output`, `platforms`, `pull`, `secret`, `ssh`, `tags`, `target`
+
+**Unsupported**
+
+`annotations`, `attest`, `call`, `description`, `entitlements`, `extra-hosts`, `no-cache-filter`, `policy`, `resources`, `shm-size`, `ulimits`
 
 </details>
 

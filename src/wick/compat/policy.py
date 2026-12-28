@@ -67,3 +67,26 @@ CREATE = {
             Sysctls VolumesFrom""",
     },
 }
+
+# builder/{buildx,profiles,options,worker}.zig and runtime/manifests.zig.
+BUILDX = {
+    "build": """build-arg build-context builder cache-from cache-to file label load metadata-file
+                network no-cache output platform progress pull push quiet secret ssh tag target""",
+    "bake": "builder file load metadata-file no-cache print progress pull push set",
+    "create": "bootstrap driver name use",
+    "inspect": "bootstrap",
+    "ls": "",
+    "rm": "",
+    "use": "",
+    "version": "",
+    "imagetools create": "annotation dry-run tag",
+    "imagetools inspect": "format raw",
+}
+
+# Count attributes consumed by builder/{plan,selection,solve}.zig, not pass-through keys.
+BAKE_TARGET = {
+    "partial": """args cache-from cache-to context contexts dockerfile dockerfile-inline inherits
+                  labels matrix name network no-cache output platforms pull secret ssh tags target""",
+    "unsupported": """annotations attest call description entitlements extra-hosts no-cache-filter
+                      policy resources shm-size ulimits""",
+}

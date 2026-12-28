@@ -1,0 +1,124 @@
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#fffefa, #171715);
+  --ink: light-dark(#232320, #f4f3eb);
+  --quiet: light-dark(#595951, #bcbcb3);
+  --rule: light-dark(#d9d9d0, #40403a);
+  --accent: light-dark(#925000, #ffbe51);
+  --wax: #ffbf46;
+  --bar: light-dark(#d38406, #ffbf46);
+  --other: light-dark(#656864, #a3a5a3);
+  font: 17px/1.55 system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--paper);
+  accent-color: var(--accent);
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: auto; width: min(92%, 1020px) }
+a { color: var(--accent); text-underline-offset: .18em; text-decoration-thickness: 1px }
+a:hover { text-decoration-thickness: 2px }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px }
+.skip { position: absolute; top: -6rem; background: var(--paper) }
+.skip:focus { top: .25rem }
+header, nav, footer, .tools, label { display: flex; align-items: center; gap: 1.5rem }
+header, footer { padding: 1.25rem 0; font-size: .9rem }
+header { border-bottom: 1px solid var(--rule) }
+.home { font-size: 1.8rem; letter-spacing: -.055em; font-weight: 750; margin-right: auto; line-height: 1.1 }
+header a, footer a { color: inherit; text-decoration: none }
+header a:hover, footer a:hover { text-decoration: underline }
+[aria-current] { text-decoration: underline solid var(--bar) 3px; text-underline-offset: .45em }
+footer { border-top: 1px solid var(--rule); color: var(--quiet); flex-wrap: wrap }
+main { padding: 3rem 0 }
+main > section:first-child { padding-top: 0 }
+section { display: grid; grid-template-columns: 2fr 3fr; gap: 8%; padding: 2.5rem 0 }
+section > * { min-width: 0 }
+section:last-child { padding-bottom: 0 }
+section:not(:first-child) { border-top: 1px solid var(--rule) }
+h1, h2, h3 { line-height: 1.17; letter-spacing: -.035em; margin: 0 0 .85rem }
+h1 { font-size: clamp(2rem, 5vw, 2.7rem) }
+h2 { font-size: 1.45rem }
+h3, section > div + div h2 { font-size: 1.05rem; letter-spacing: -.015em }
+p { margin: 0 0 1rem; max-width: 70ch; text-wrap: pretty }
+p:last-child, pre:last-child { margin-bottom: 0 }
+section > div:first-child p, .flow p, small { color: var(--quiet) }
+.intro { font-size: 1.12rem; max-width: 62ch; margin-bottom: 1.8rem }
+code, pre { font: .89rem/1.6 ui-monospace, "SFMono-Regular", Menlo, monospace; overflow-wrap: anywhere }
+pre { color: #fcfbf4; background: #252522; border-radius: 5px; padding: .92rem 1rem;
+  margin: 0 0 1.2rem; white-space: pre-wrap; border: 1px solid #44443c }
+pre:has(+ h2) { margin-bottom: 1.9rem }
+pre button { float: right; margin: .05rem 0 .2rem .8rem; border: 0; padding: 0;
+  background: transparent; color: var(--wax); font: 550 .82rem/1.6 system-ui; cursor: pointer }
+pre button:hover { text-decoration: underline }
+pre button:focus-visible { outline-color: var(--wax) }
+pre b, pre button { user-select: none }
+pre b { color: var(--wax); font-weight: 500 }
+dl { display: grid; grid-template-columns: auto 1fr; gap: .5rem 1rem; margin: 0 }
+dd { margin: 0 }
+.flow { margin: 0; padding-left: 1.4rem }
+.flow li { padding-left: .45rem; margin-bottom: 1.5rem }
+.flow li:last-child { margin-bottom: 0 }
+.flow li::marker { color: var(--accent); font-weight: 650 }
+.flow strong { font-size: 1.05rem }
+.flow p { margin-top: .2rem }
+summary { cursor: pointer; color: var(--accent); font-weight: 550 }
+summary:hover { text-decoration: underline }
+.method p { margin-top: 1rem }
+.tools { margin: 2rem 0; flex-wrap: wrap; gap: .8rem; font-size: .94rem }
+.tools a { margin-left: auto }
+.tools + h2, table + h2 { margin-top: 2.5rem }
+fieldset { border: none; margin: 0; padding: 0; display: flex; gap: 1rem }
+legend { float: left; margin-right: .7rem; padding: 0 }
+label { gap: .3rem; cursor: pointer }
+input { font: inherit; margin: 0 }
+small { margin-left: .4rem; font-size: .9rem; font-weight: 400; letter-spacing: 0; white-space: nowrap }
+table { width: 100%; border-collapse: collapse; font-size: .93rem; font-variant-numeric: tabular-nums }
+th, td { padding: .62rem 0; text-align: right; border-bottom: 1px solid var(--rule) }
+th:first-child { text-align: left; width: 24% }
+tbody th { font-weight: 450 }
+td:nth-child(2) { padding-inline: 1rem }
+td:nth-last-child(-n+2) { width: 8rem }
+i { display: block; height: .45rem; background: var(--bar) }
+i + i { margin-top: 4px; background: var(--other) }
+thead th:nth-last-child(-n+2)::before {
+  content: ""; display: inline-block; width: .85em; height: .55em; margin-right: .4em; background: var(--other)
+}
+thead th:nth-last-child(2)::before { background: var(--bar) }
+input[type=search] { width: min(100%, 25rem); padding: .5rem .8rem; border-radius: 4px;
+  border: 1px solid var(--quiet); background: var(--paper); color: inherit }
+output { color: var(--quiet) }
+#reference { margin-bottom: 2rem }
+#reference > p { margin-top: 1.7rem }
+#reference details { border-top: 1px solid var(--rule) }
+#reference summary { padding: 1rem 0; font-size: 1.12rem }
+#reference dl { display: block }
+.entry { display: grid; grid-template-columns: 32% 1fr; gap: 1rem; padding: .8rem 0;
+  border-top: 1px solid var(--rule); font-size: .93rem }
+.entry dd { color: var(--quiet); min-width: 0 }
+.entry p { margin-bottom: .3rem }
+.entry b { color: var(--ink); font-weight: 550 }
+.entry dd code { font-size: .81rem; white-space: nowrap }
+@media (max-width: 850px) {
+  header { flex-wrap: wrap; row-gap: 1rem }
+  nav { order: 1; width: 100%; flex-wrap: wrap; gap: .8rem 1.2rem }
+  section { gap: 4% }
+}
+@media (max-width: 680px) {
+  :root { font-size: 16px }
+  body { width: 90% }
+  main { padding: 2rem 0 }
+  section, .entry { grid-template-columns: minmax(0, 1fr); gap: 1.25rem }
+  section { padding: 2rem 0 }
+  .entry { gap: .25rem }
+  .entry dd code { white-space: normal }
+  nav { font-size: clamp(.78rem, 3.5vw, .9rem); gap: .6rem .3rem; justify-content: space-between }
+  pre { padding: .8rem; font-size: .82rem }
+  small { display: block; margin: .4rem 0 0 }
+  th:first-child { width: 32% }
+  td:nth-last-child(-n+2) { width: 24% }
+  td:nth-child(2) { padding-inline: .25rem }
+  table { table-layout: fixed }
+  thead th:nth-last-child(-n+2) { width: 24% }
+  th, td { font-size: .84rem; overflow-wrap: anywhere }
+  .tools a { margin-left: 0 }
+}

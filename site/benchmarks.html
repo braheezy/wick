@@ -1,0 +1,17 @@
+<h1>Benchmarks</h1>
+<p class="intro">Wick and Kiri running the same ARM64 workloads on an M3 Pro. Each VM had two virtual CPUs and 8 GiB of configured memory.</p>
+<p>December 18, 2026 · Wick <a href="$repo/commit/51061ee">51061ee</a> · Kiri 0.3.3 · Docker CLI 29.10.2</p>
+<details class="method">
+  <summary>How to read these results</summary>
+  <p>Compare bars within a row. Each pair starts at zero and scales to its larger value. The slow tail is the 95th percentile for time and the 5th percentile for throughput.</p>
+  <p>Wick ran first, then Kiri, one engine at a time. After three warmups, each engine ran 30 samples for CLI run, CLI exec and both API timings. Other tests used five samples, so their slow tail is the worst observation.</p>
+  <p>This run predates Wick’s BuildKit support and changes to bind caching. The HTTP test failed at nginx startup. Network results varied on repeat runs. <a href="$repo/blob/main/agents/BENCHMARKS.md#full-comparison-after-density-and-stream-optimizations">Read the test notes and follow-ups</a>.</p>
+</details>
+<div class="tools">
+  <fieldset hidden><legend>Show</legend>
+    <label><input type="radio" name="stat" value="median" checked> Median</label>
+    <label><input type="radio" name="stat" value="tail"> Slow tail</label>
+  </fieldset>
+  <a href="benchmarks.csv" download>Download CSV</a>
+</div>
+$tables

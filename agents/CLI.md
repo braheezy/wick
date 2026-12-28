@@ -223,6 +223,19 @@ The offline check also runs under `wick-quality`. It checks CLI generation,
 reviewed field names, snapshot digests, the comparison suite fingerprint
 and both Markdown outputs. It cannot detect runtime regressions by itself.
 
+### When changing Buildx or Bake
+
+Update the reviewed handlers and target attributes in `src/wick/compat/policy.py`.
+Exclude ignored options such as Bake's `--jobs`. The offline report uses
+`buildx.json`, generated from Buildx v0.39.1 public leaf command help and
+[Target in bake/bake.go](https://github.com/docker/buildx/blob/v0.39.1/bake/bake.go).
+To refresh, install that plugin version and run the following from the Wick
+root with a local checkout of the matching tag.
+
+```sh
+python3 -B src/wick/compat/buildx_snapshot.py /path/to/buildx/bake/bake.go
+```
+
 ### When changing Compose
 
 Update [field policy](../src/wick/compat/policy.py) alongside the implementation.
