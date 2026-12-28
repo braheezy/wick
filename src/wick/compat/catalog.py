@@ -33,6 +33,17 @@ def cli(compose):
                               accepted=sorted(row["handled"]),
                               unsupported=[] if delegated else sorted(flags - row["handled"]),
                               delegated=sorted(flags) if delegated else [])
+        if not compose:
+            item = commands[path]
+            if path.split()[0] in policy.SWARM_GROUPS:
+                if item["handler"] != "unsupported":
+                    raise ValueError(f"Review Swarm command: {path}")
+                item["scope"] = "excluded"
+            excluded = flags & policy.EXCLUDED_FLAGS
+            if excluded:
+                if not excluded.issubset(item["unsupported"]):
+                    raise ValueError(f"Review excluded flags: {path}")
+                item["excluded_flags"] = sorted(excluded)
     return dict(version=version("compose" if compose else "docker"), commands=commands,
                 snapshot=str(directory.relative_to(ROOT) / "commands.json"))
 
@@ -145,6 +156,10 @@ def engine():
             raise ValueError(name)
         operations[name]["status"] = "unsupported"
     for op in operations.values():
+        if op["path"].strip("/").split("/")[0] in policy.SWARM_PATHS:
+            if "status" in op:
+                raise ValueError(op["path"])
+            op["status"] = "excluded"
         op.setdefault("status", "unclassified")
     spec["fields"] = dict(fields(spec))
     operations["ContainerCreate"]["request_fields"] = create_fields(spec["definitions"])

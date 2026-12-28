@@ -36,7 +36,7 @@ Median latency on a warm VM, lower is better.
 | Compose YAML · all declared keys | 34% (112/333) |
 | Bake HCL/JSON · target attributes | 65% (20/31) |
 
-Counts include partial support. Flags count per command. [See what works and where support stops](agents/COMPAT.md).
+Counts include partial support and retain deliberately unsupported features in the totals. Flags count per command. [See what works and where support stops](agents/COMPAT.md).
 <!-- wick-compat:end -->
 
 ## Architecture

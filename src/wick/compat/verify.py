@@ -35,7 +35,7 @@ def rejection_checks(client, directory):
     # Probe Wick only. This checks dispatch to the unsupported-field error,
     # not whether a particular field value would be valid under Compose.
     for scope, policy in (("project", PROJECT), ("service", SERVICE)):
-        for key in policy["unsupported"].split():
+        for key in (policy["unsupported"] + " " + policy.get("excluded", "")).split():
             service = {"image": "alpine"}
             project = {"name": "probe", "services": {"app": service}}
             (project if scope == "project" else service)[key] = True

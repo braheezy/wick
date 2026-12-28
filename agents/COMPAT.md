@@ -9,6 +9,20 @@ groups are excluded. Docker build flags count when accepted by the Buildx build 
 Compose YAML counts each named property at its schema definition, including nested keys.
 Bake counts target attributes only. Ignored keys receive no credit.
 
+## Deliberately unsupported features
+
+Wick targets local Linux containers in a managed VM on Apple Silicon Macs.
+Entries marked **excluded** remain in the totals and receive no credit.
+Skip them when choosing compatibility work. Other gaps have no implied delivery date.
+
+- Swarm cluster management is outside the local runtime. Local Compose secrets and configs are separate.
+- Windows CPU and I/O controls and Windows credential specs do not apply to Linux containers.
+- Wick manages the container runtime and offers no GPU passthrough or physical disk controls.
+  Compose blkio_config is excluded as a whole for now. Guest resource limits remain relevant.
+
+Mac bind mounts do not promise Linux mount propagation or SELinux relabeling.
+These are limits on specific options within otherwise supported mounts.
+
 ## Compose projects
 
 Check the file limits first if a service fails during configuration.
@@ -35,9 +49,13 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 
 `version`
 
+**Outside Wick’s scope**
+
+`blkio_config`, `cpu_count`, `cpu_percent`, `credential_spec`, `gpus`, `runtime`
+
 **Unsupported service fields**
 
-`annotations`, `attach`, `blkio_config`, `cgroup`, `cgroup_parent`, `configs`, `cpu_count`, `cpu_percent`, `cpu_period`, `cpu_quota`, `cpu_rt_period`, `cpu_rt_runtime`, `cpu_shares`, `cpuset`, `credential_spec`, `device_cgroup_rules`, `devices`, `dns`, `dns_opt`, `dns_search`, `domainname`, `external_links`, `gpus`, `group_add`, `init`, `ipc`, `isolation`, `links`, `logging`, `mac_address`, `mem_reservation`, `mem_swappiness`, `memswap_limit`, `models`, `oom_kill_disable`, `oom_score_adj`, `post_start`, `pre_start`, `pre_stop`, `privileged`, `provider`, `pull_refresh_after`, `read_only`, `runtime`, `security_opt`, `shm_size`, `storage_opt`, `sysctls`, `tmpfs`, `tty`, `ulimits`, `umask`, `use_api_socket`, `userns_mode`, `uts`, `volumes_from`
+`annotations`, `attach`, `cgroup`, `cgroup_parent`, `configs`, `cpu_period`, `cpu_quota`, `cpu_rt_period`, `cpu_rt_runtime`, `cpu_shares`, `cpuset`, `device_cgroup_rules`, `devices`, `dns`, `dns_opt`, `dns_search`, `domainname`, `external_links`, `group_add`, `init`, `ipc`, `isolation`, `links`, `logging`, `mac_address`, `mem_reservation`, `mem_swappiness`, `memswap_limit`, `models`, `oom_kill_disable`, `oom_score_adj`, `post_start`, `pre_start`, `pre_stop`, `privileged`, `provider`, `pull_refresh_after`, `read_only`, `security_opt`, `shm_size`, `storage_opt`, `sysctls`, `tmpfs`, `tty`, `ulimits`, `umask`, `use_api_socket`, `userns_mode`, `uts`, `volumes_from`
 
 **Partially supported service fields**
 
@@ -340,7 +358,11 @@ None
 
 **Unsupported**
 
-`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--blkio-weight-device`, `--cgroup-parent`, `--cgroupns`, `--cidfile`, `--cpu-count`, `--cpu-percent`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--env-file`, `--expose`, `--gpus`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--io-maxbandwidth`, `--io-maxiops`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--label-file`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--runtime`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--tmpfs`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cgroup-parent`, `--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--env-file`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--label-file`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--tmpfs`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+
+**Outside Wick’s scope**
+
+`--blkio-weight-device`, `--cpu-count`, `--cpu-percent`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, `--gpus`, `--io-maxbandwidth`, `--io-maxiops`, `--runtime`
 
 </details>
 
@@ -474,7 +496,11 @@ None
 
 **Unsupported**
 
-`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--blkio-weight-device`, `--cgroup-parent`, `--cgroupns`, `--cidfile`, `--cpu-count`, `--cpu-percent`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--detach-keys`, `--device`, `--device-cgroup-rule`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--env-file`, `--expose`, `--gpus`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--io-maxbandwidth`, `--io-maxiops`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--label-file`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--runtime`, `--security-opt`, `--shm-size`, `--sig-proxy`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--tmpfs`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cgroup-parent`, `--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--detach-keys`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--env-file`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--label-file`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--security-opt`, `--shm-size`, `--sig-proxy`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--tmpfs`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+
+**Outside Wick’s scope**
+
+`--blkio-weight-device`, `--cpu-count`, `--cpu-percent`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, `--gpus`, `--io-maxbandwidth`, `--io-maxiops`, `--runtime`
 
 </details>
 
@@ -597,7 +623,11 @@ None
 
 **Unsupported**
 
-`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--blkio-weight-device`, `--cgroup-parent`, `--cgroupns`, `--cidfile`, `--cpu-count`, `--cpu-percent`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--env-file`, `--expose`, `--gpus`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--io-maxbandwidth`, `--io-maxiops`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--label-file`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--runtime`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--tmpfs`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cgroup-parent`, `--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--env-file`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--label-file`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--security-opt`, `--shm-size`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--tmpfs`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+
+**Outside Wick’s scope**
+
+`--blkio-weight-device`, `--cpu-count`, `--cpu-percent`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, `--gpus`, `--io-maxbandwidth`, `--io-maxiops`, `--runtime`
 
 </details>
 
@@ -993,7 +1023,11 @@ None
 
 **Unsupported**
 
-`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--blkio-weight-device`, `--cgroup-parent`, `--cgroupns`, `--cidfile`, `--cpu-count`, `--cpu-percent`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--detach-keys`, `--device`, `--device-cgroup-rule`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--env-file`, `--expose`, `--gpus`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--io-maxbandwidth`, `--io-maxiops`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--label-file`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--runtime`, `--security-opt`, `--shm-size`, `--sig-proxy`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--tmpfs`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+`--add-host`, `--annotation`, `--attach`, `--blkio-weight`, `--cgroup-parent`, `--cgroupns`, `--cidfile`, `--cpu-period`, `--cpu-quota`, `--cpu-rt-period`, `--cpu-rt-runtime`, `--cpu-shares`, `--cpuset-cpus`, `--cpuset-mems`, `--detach-keys`, `--device`, `--device-cgroup-rule`, `--disable-content-trust`, `--dns`, `--dns-opt`, `--dns-option`, `--dns-search`, `--domainname`, `--env-file`, `--expose`, `--group-add`, `--health-cmd`, `--health-interval`, `--health-retries`, `--health-start-interval`, `--health-start-period`, `--health-timeout`, `--init`, `--ip6`, `--ipc`, `--isolation`, `--kernel-memory`, `--label-file`, `--link`, `--link-local-ip`, `--log-driver`, `--log-opt`, `--mac-address`, `--memory-reservation`, `--memory-swap`, `--memory-swappiness`, `--net-alias`, `--network-alias`, `--no-healthcheck`, `--oom-kill-disable`, `--oom-score-adj`, `--publish-all`, `--pull`, `--quiet`, `--read-only`, `--restart`, `--security-opt`, `--shm-size`, `--sig-proxy`, `--stop-timeout`, `--storage-opt`, `--sysctl`, `--tmpfs`, `--ulimit`, `--umask`, `--use-api-socket`, `--userns`, `--uts`, `--volume-driver`, `--volumes-from`
+
+**Outside Wick’s scope**
+
+`--blkio-weight-device`, `--cpu-count`, `--cpu-percent`, `--device-read-bps`, `--device-read-iops`, `--device-write-bps`, `--device-write-iops`, `--gpus`, `--io-maxbandwidth`, `--io-maxiops`, `--runtime`
 
 </details>
 
@@ -1184,9 +1218,13 @@ None
 
 - wait — no local flags
 
+**Outside Wick’s scope (Swarm)**
+
+`config`, `config create`, `config inspect`, `config ls`, `config rm`, `node`, `node demote`, `node inspect`, `node ls`, `node promote`, `node ps`, `node rm`, `node update`, `secret`, `secret create`, `secret inspect`, `secret ls`, `secret rm`, `service`, `service create`, `service inspect`, `service logs`, `service ls`, `service ps`, `service rm`, `service rollback`, `service scale`, `service update`, `stack`, `stack config`, `stack deploy`, `stack ls`, `stack ps`, `stack rm`, `stack services`, `swarm`, `swarm ca`, `swarm init`, `swarm join`, `swarm join-token`, `swarm leave`, `swarm unlock`, `swarm unlock-key`, `swarm update`
+
 **No direct handler**
 
-`bake`, `builder`, `builder build`, `builder prune`, `checkpoint`, `checkpoint create`, `checkpoint ls`, `checkpoint rm`, `commit`, `config`, `config create`, `config inspect`, `config ls`, `config rm`, `container`, `container commit`, `container update`, `context export`, `context import`, `context update`, `image`, `image import`, `image push`, `import`, `manifest`, `manifest annotate`, `manifest create`, `manifest inspect`, `manifest push`, `manifest rm`, `network`, `network connect`, `network disconnect`, `node`, `node demote`, `node inspect`, `node ls`, `node promote`, `node ps`, `node rm`, `node update`, `plugin`, `plugin create`, `plugin disable`, `plugin enable`, `plugin inspect`, `plugin install`, `plugin ls`, `plugin push`, `plugin rm`, `plugin set`, `plugin upgrade`, `push`, `search`, `secret`, `secret create`, `secret inspect`, `secret ls`, `secret rm`, `service`, `service create`, `service inspect`, `service logs`, `service ls`, `service ps`, `service rm`, `service rollback`, `service scale`, `service update`, `stack`, `stack config`, `stack deploy`, `stack ls`, `stack ps`, `stack rm`, `stack services`, `swarm`, `swarm ca`, `swarm init`, `swarm join`, `swarm join-token`, `swarm leave`, `swarm unlock`, `swarm unlock-key`, `swarm update`, `system`, `system dial-stdio`, `update`, `volume`, `volume update`
+`bake`, `builder`, `builder build`, `builder prune`, `checkpoint`, `checkpoint create`, `checkpoint ls`, `checkpoint rm`, `commit`, `container`, `container commit`, `container update`, `context export`, `context import`, `context update`, `image`, `image import`, `image push`, `import`, `manifest`, `manifest annotate`, `manifest create`, `manifest inspect`, `manifest push`, `manifest rm`, `network`, `network connect`, `network disconnect`, `plugin`, `plugin create`, `plugin disable`, `plugin enable`, `plugin inspect`, `plugin install`, `plugin ls`, `plugin push`, `plugin rm`, `plugin set`, `plugin upgrade`, `push`, `search`, `system`, `system dial-stdio`, `update`, `volume`, `volume update`
 
 Delegated to Buildx — `build`, `image build`
 
@@ -1364,6 +1402,44 @@ Partial means a handler exists. Unclassified means we haven’t assessed the ope
 The [upstream inventory](../src/wick/compat/engine.json) includes request and response schemas.
 
 <details>
+<summary>Excluded operations (30)</summary>
+
+| Request | Operation |
+| --- | --- |
+| `POST /configs/create` | ConfigCreate |
+| `DELETE /configs/{id}` | ConfigDelete |
+| `GET /configs/{id}` | ConfigInspect |
+| `GET /configs` | ConfigList |
+| `POST /configs/{id}/update` | ConfigUpdate |
+| `DELETE /nodes/{id}` | NodeDelete |
+| `GET /nodes/{id}` | NodeInspect |
+| `GET /nodes` | NodeList |
+| `POST /nodes/{id}/update` | NodeUpdate |
+| `POST /secrets/create` | SecretCreate |
+| `DELETE /secrets/{id}` | SecretDelete |
+| `GET /secrets/{id}` | SecretInspect |
+| `GET /secrets` | SecretList |
+| `POST /secrets/{id}/update` | SecretUpdate |
+| `POST /services/create` | ServiceCreate |
+| `DELETE /services/{id}` | ServiceDelete |
+| `GET /services/{id}` | ServiceInspect |
+| `GET /services` | ServiceList |
+| `GET /services/{id}/logs` | ServiceLogs |
+| `POST /services/{id}/update` | ServiceUpdate |
+| `POST /swarm/init` | SwarmInit |
+| `GET /swarm` | SwarmInspect |
+| `POST /swarm/join` | SwarmJoin |
+| `POST /swarm/leave` | SwarmLeave |
+| `POST /swarm/unlock` | SwarmUnlock |
+| `GET /swarm/unlockkey` | SwarmUnlockkey |
+| `POST /swarm/update` | SwarmUpdate |
+| `GET /tasks/{id}` | TaskInspect |
+| `GET /tasks` | TaskList |
+| `GET /tasks/{id}/logs` | TaskLogs |
+
+</details>
+
+<details>
 <summary>Unsupported operations (8)</summary>
 
 | Request | Operation |
@@ -1437,15 +1513,10 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 </details>
 
 <details>
-<summary>Unclassified operations (50)</summary>
+<summary>Unclassified operations (20)</summary>
 
 | Request | Operation |
 | --- | --- |
-| `POST /configs/create` | ConfigCreate |
-| `DELETE /configs/{id}` | ConfigDelete |
-| `GET /configs/{id}` | ConfigInspect |
-| `GET /configs` | ConfigList |
-| `POST /configs/{id}/update` | ConfigUpdate |
 | `GET /containers/{id}/changes` | ContainerChanges |
 | `GET /containers/{id}/export` | ContainerExport |
 | `GET /containers/{id}/top` | ContainerTop |
@@ -1454,10 +1525,6 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 | `POST /build` | ImageBuild |
 | `GET /images/{name}/get` | ImageGet |
 | `GET /images/{name}/history` | ImageHistory |
-| `DELETE /nodes/{id}` | NodeDelete |
-| `GET /nodes/{id}` | NodeInspect |
-| `GET /nodes` | NodeList |
-| `POST /nodes/{id}/update` | NodeUpdate |
 | `POST /plugins/create` | PluginCreate |
 | `DELETE /plugins/{name}` | PluginDelete |
 | `POST /plugins/{name}/disable` | PluginDisable |
@@ -1468,29 +1535,8 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 | `POST /plugins/{name}/push` | PluginPush |
 | `POST /plugins/{name}/set` | PluginSet |
 | `POST /plugins/{name}/upgrade` | PluginUpgrade |
-| `POST /secrets/create` | SecretCreate |
-| `DELETE /secrets/{id}` | SecretDelete |
-| `GET /secrets/{id}` | SecretInspect |
-| `GET /secrets` | SecretList |
-| `POST /secrets/{id}/update` | SecretUpdate |
-| `POST /services/create` | ServiceCreate |
-| `DELETE /services/{id}` | ServiceDelete |
-| `GET /services/{id}` | ServiceInspect |
-| `GET /services` | ServiceList |
-| `GET /services/{id}/logs` | ServiceLogs |
-| `POST /services/{id}/update` | ServiceUpdate |
 | `POST /session` | Session |
-| `POST /swarm/init` | SwarmInit |
-| `GET /swarm` | SwarmInspect |
-| `POST /swarm/join` | SwarmJoin |
-| `POST /swarm/leave` | SwarmLeave |
-| `POST /swarm/unlock` | SwarmUnlock |
-| `GET /swarm/unlockkey` | SwarmUnlockkey |
-| `POST /swarm/update` | SwarmUpdate |
 | `POST /auth` | SystemAuth |
-| `GET /tasks/{id}` | TaskInspect |
-| `GET /tasks` | TaskList |
-| `GET /tasks/{id}/logs` | TaskLogs |
 
 </details>
 
@@ -1499,6 +1545,7 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 
 These classifications apply to non-default values on `POST /containers/create` only.
 
+- **HostConfig** — `BlkioDeviceReadBps`, `BlkioDeviceReadIOps`, `BlkioDeviceWriteBps`, `BlkioDeviceWriteIOps`, `BlkioWeightDevice`, `CpuCount`, `CpuPercent`, `IOMaximumBandwidth`, `IOMaximumIOps`, `Runtime` outside Wick’s scope.
 - **ContainerConfig** — `Volumes` unsupported.
 - **HostConfig** — `DeviceCgroupRules`, `DeviceRequests`, `Devices`, `GroupAdd`, `Privileged`, `Sysctls`, `VolumesFrom` unsupported.
 

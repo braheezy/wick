@@ -31,7 +31,8 @@ When the request is simply “work on Compose compatibility”, pick one gap
 and implement it through to a working container. A reported failing project
 comes first. Otherwise check [the generated inventory](COMPAT.md) against
 the current code and prefer a common local workflow where Wick already
-implements part of the behavior. Keep Deploy expansion out of scope.
+implements part of the behavior. Skip [deliberately unsupported features](COMPAT.md#deliberately-unsupported-features)
+when picking gaps. Keep Deploy expansion out of scope.
 
 **Suggested first gap if still open** — service-level `read_only`. The
 engine handles `HostConfig.ReadonlyRootfs` in `src/wick/engine/Create.zig`.

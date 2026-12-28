@@ -1,5 +1,13 @@
 """Reviewed boundaries. Missing entries are unclassified, never inferred from a CLI route."""
 
+# Docker Swarm management is separate from local Compose secrets and configs.
+SWARM_GROUPS = {"config", "node", "secret", "service", "stack", "swarm"}
+SWARM_PATHS = {"configs", "nodes", "secrets", "services", "swarm", "tasks"}
+EXCLUDED_FLAGS = set("""
+    cpu-count cpu-percent io-maxbandwidth io-maxiops gpus runtime
+    blkio-weight-device device-read-bps device-read-iops device-write-bps device-write-iops
+""".split())
+
 # src/wick/compose/model.zig, with include and extends handled before validation.
 PROJECT = {
     "partial": "services volumes networks secrets include name",
@@ -15,15 +23,15 @@ SERVICE = {
         stdin_open stop_grace_period stop_signal user volumes working_dir
     """,
     "unsupported": """
-        annotations attach blkio_config cgroup cgroup_parent configs cpu_count
-        cpu_percent cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
-        cpuset credential_spec device_cgroup_rules devices dns dns_opt dns_search
-        domainname external_links gpus group_add init ipc isolation links logging
+        annotations attach cgroup cgroup_parent configs cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
+        cpuset device_cgroup_rules devices dns dns_opt dns_search
+        domainname external_links group_add init ipc isolation links logging
         mac_address mem_reservation mem_swappiness memswap_limit models oom_kill_disable
         oom_score_adj post_start pre_start pre_stop privileged provider pull_refresh_after
-        read_only runtime security_opt shm_size storage_opt sysctls tmpfs tty ulimits
+        read_only security_opt shm_size storage_opt sysctls tmpfs tty ulimits
         umask use_api_socket userns_mode uts volumes_from
     """,
+    "excluded": "blkio_config cpu_count cpu_percent credential_spec gpus runtime",
 }
 LIMITS = {
     "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",
@@ -63,6 +71,8 @@ CREATE = {
     "HostConfig": {
         "partial": """NetworkMode RestartPolicy ExtraHosts Binds Mounts CapAdd CapDrop SecurityOpt
             ReadonlyRootfs AutoRemove PortBindings PidMode Tmpfs Memory NanoCpus PidsLimit""",
+        "excluded": """CpuCount CpuPercent IOMaximumBandwidth IOMaximumIOps Runtime
+            BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceReadIOps BlkioDeviceWriteBps BlkioDeviceWriteIOps""",
         "unsupported": """Privileged GroupAdd Devices DeviceRequests DeviceCgroupRules
             Sysctls VolumesFrom""",
     },
