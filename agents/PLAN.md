@@ -27,7 +27,7 @@ only for compilation checks without kernels.
 
 ## Project compatibility priorities
 
-Use the project command inventory in COMPAT.md as acceptance cases. Keep
+Use the [compatibility inventory](COMPAT.md) as acceptance cases. Keep
 project names and registry credentials out of public fixtures. A CLI route
 alone does not establish engine support.
 

@@ -52,3 +52,11 @@ jobs:
           zig-out/bin/wisp-diagnostic
           python3 src/wick/harness/offline_cli_test.py zig-out/bin/wick
           python3 src/wick/harness/registry_test.py zig-out/bin/wick
+
+      - name: Compare configuration with Docker Compose 5.8.1
+        run: |
+          export WICK_COMPOSE_REFERENCE="$RUNNER_TEMP/docker-compose"
+          curl -fsSL --retry 3 https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-darwin-aarch64 -o "$WICK_COMPOSE_REFERENCE"
+          echo "775ddf9cfad37b21a29dd83707481d3806c2a83ed2139bc5f19543857d341d81  $WICK_COMPOSE_REFERENCE" | shasum -a 256 -c -
+          chmod +x "$WICK_COMPOSE_REFERENCE"
+          python3 -B src/wick/compat/verify.py zig-out/bin/wick

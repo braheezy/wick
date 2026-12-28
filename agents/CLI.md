@@ -208,3 +208,63 @@ container. The long spelling of `-P` is `--service-ports`. Without this
 option the target drops its mappings. Published ports use the same
 loopback restriction and conflict checks as up. Options after the service
 name belong to the guest command.
+
+## Compatibility reports
+
+The [compatibility guide](COMPAT.md) is generated. The README uses only
+the lines between its two compatibility markers. Change the inputs, then run
+
+```sh
+python3 -B src/wick/compat/report.py --write
+zig build wick-compat-check
+```
+
+The offline check also runs under `wick-quality`. It checks CLI generation,
+reviewed field names, snapshot digests, the comparison suite fingerprint
+and both Markdown outputs. It cannot detect runtime regressions by itself.
+
+### When changing Compose
+
+Update [field policy](../src/wick/compat/policy.py) alongside the implementation.
+Add a fixture to [compare.py](../src/wick/compose/compare.py). Run against
+Docker Compose 5.8.1 on PATH or set `WICK_COMPOSE_REFERENCE` to its standalone
+executable. CI verifies the ARM64 release checksum before running it.
+
+```sh
+zig build wick-client
+python3 -B src/wick/compat/verify.py zig-out/bin/wick --record
+python3 -B src/wick/compat/report.py --write
+zig build wick-compat-test
+```
+
+Review changes to the recorded fixture names, modes and output fields.
+A field can appear through defaults, so its presence in matching output
+alone never promotes it to runtime support. Invalid cases check rejection
+and empty stdout. Separate Wick-only probes check unsupported field
+diagnostics. These probes do not compare the supplied values with Docker.
+
+### When changing the Engine inventory
+
+The [snapshot](../src/wick/compat/engine.json) retains operations, parameters,
+response schemas and shared definitions from Docker Engine API 1.52.
+Refresh requires Ruby with YAML and JSON. Normal builds use the local snapshot.
+
+```sh
+curl -fsSL https://docs.docker.com/reference/api/engine/version/v1.52.yaml -o /tmp/wick-engine.yaml
+python3 -B src/wick/compat/engine_snapshot.py /tmp/wick-engine.yaml
+```
+
+For an upstream update, review the source and snapshot diffs before
+changing the pins in `engine_snapshot.py` and `catalog.py`. Review operation
+IDs against dispatch in the engine. Container creation has separate field
+classifications because inspect can return the same schema with different
+semantics. New operations default to unclassified.
+
+### Machine-readable output
+
+`zig build wick-compat-report` writes JSON and Markdown under `zig-out/compat`.
+The JSON groups commands by CLI, Compose properties by schema location,
+and Engine requests by operation ID. Field paths are JSON pointers into
+the Compose schema or the normalized Engine inventory. Follow references
+for shared types. Unclassified fields have no support claim. The report
+keeps config comparisons separate from parser and handler inventories.

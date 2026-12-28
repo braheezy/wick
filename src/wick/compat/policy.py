@@ -1,0 +1,69 @@
+"""Reviewed boundaries. Missing entries are unclassified, never inferred from a CLI route."""
+
+# src/wick/compose/model.zig, with include and extends handled before validation.
+PROJECT = {
+    "partial": "services volumes networks secrets include name",
+    "ignored": "version",
+    "unsupported": "models jobs configs",
+}
+SERVICE = {
+    "partial": """
+        build cap_add cap_drop command container_name cpus depends_on deploy develop
+        entrypoint env_file environment expose extends extra_hosts healthcheck
+        hostname image label_file labels mem_limit network_mode networks pid
+        pids_limit platform ports profiles pull_policy restart scale secrets
+        stdin_open stop_grace_period stop_signal user volumes working_dir
+    """,
+    "unsupported": """
+        annotations attach blkio_config cgroup cgroup_parent configs cpu_count
+        cpu_percent cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
+        cpuset credential_spec device_cgroup_rules devices dns dns_opt dns_search
+        domainname external_links gpus group_add init ipc isolation links logging
+        mac_address mem_reservation mem_swappiness memswap_limit models oom_kill_disable
+        oom_score_adj post_start pre_start pre_stop privileged provider pull_refresh_after
+        read_only runtime security_opt shm_size storage_opt sysctls tmpfs tty ulimits
+        umask use_api_socket userns_mode uts volumes_from
+    """,
+}
+LIMITS = {
+    "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",
+    "cap_drop": "Only ALL.",
+    "network_mode": "Only host and none.",
+    "depends_on": "Optional dependencies and restart propagation are unsupported.",
+    "volumes": "Up to eight mounts per container.",
+    "user": "Explicit UID zero is rejected.",
+}
+
+# An endpoint here has a handler, not necessarily all Docker options or responses.
+# Paths point at dispatch or the responsible implementation.
+HANDLERS = {
+    "server.zig": """ContainerCreate ContainerList ContainerStart ContainerDelete
+        ContainerWait ContainerAttach ContainerExec ContainerRename ImageCreate
+        SystemInfo SystemVersion SystemPing SystemPingHead SystemEvents SystemDataUsage""",
+    "engine/Detached.zig": """ContainerInspect ContainerLogs ContainerStats ContainerResize
+        ContainerPause ContainerUnpause ContainerKill ContainerRestart ContainerStop""",
+    "engine/Exec.zig": "ExecStart ExecInspect ExecResize",
+    "copy/Transaction.zig": "ContainerArchiveInfo ContainerArchive PutContainerArchive",
+    "engine/prune.zig": "BuildPrune ContainerPrune NetworkPrune",
+    "images/catalog.zig": "ImageList ImageInspect ImageTag ImageDelete",
+    "images/archive.zig": "ImageGetAll ImageLoad",
+    "images/Prune.zig": "ImagePrune",
+    "volumes/Volumes.zig": "VolumeList VolumeCreate VolumeInspect VolumeDelete VolumePrune",
+    "network/ComposeNetwork.zig": "NetworkCreate NetworkList NetworkInspect NetworkDelete",
+}
+MISSING = """NetworkConnect NetworkDisconnect ContainerUpdate ContainerAttachWebsocket
+    ImageCommit ImagePush ImageSearch VolumeUpdate"""
+
+# Only for POST /containers/create. Do not transfer these judgments to inspect.
+CREATE = {
+    "ContainerConfig": {
+        "partial": "Image Cmd Entrypoint Env User Hostname WorkingDir Healthcheck Labels StopSignal Tty OpenStdin AttachStdin",
+        "unsupported": "Volumes",
+    },
+    "HostConfig": {
+        "partial": """NetworkMode RestartPolicy ExtraHosts Binds Mounts CapAdd CapDrop SecurityOpt
+            ReadonlyRootfs AutoRemove PortBindings PidMode Tmpfs Memory NanoCpus PidsLimit""",
+        "unsupported": """Privileged GroupAdd Devices DeviceRequests DeviceCgroupRules
+            Sysctls VolumesFrom""",
+    },
+}

@@ -795,8 +795,11 @@ services:
 
 
 def compare(wick, cwd):
-    docker = ["docker", "compose"]
-    print(invoke(docker, ["version"], cwd).strip(), flush=True)
+    reference = os.environ.get("WICK_COMPOSE_REFERENCE")
+    docker = [str(Path(reference).resolve())] if reference else ["docker", "compose"]
+    version = invoke(docker, ["version"], cwd).strip()
+    print(version, flush=True)
+    evidence = {"reference": version, "projects": {}, "rejected": []}
     file = cwd / "compose.yaml"
     (cwd / ".env").write_text("""WICK_TEST_PASS=project
 WICK_TEST_EMPTY=
@@ -824,6 +827,7 @@ second'
         '# Labels\nenv=file\nfirst="hello world"\nsecret=$WICK_TEST_SHELL\nlevel=one\n')
     (cwd / "two.labels").write_text('level=two\ncopy=$first\nenv=second\n')
     for name, text in CASES.items():
+        evidence["projects"][name] = {"modes": [], "service_fields": []}
         file.write_text(text)
         args = ["-p", "override", "-f", file.name] if name == "override" else []
         if name == "explicit-files":
@@ -849,6 +853,11 @@ second'
             if outputs[0] != outputs[1]:
                 diff = difflib.unified_diff(*(s.splitlines() for s in outputs), "docker", "wick")
                 raise AssertionError(f"{name} {flags}\n" + "\n".join(diff))
+            evidence["projects"][name]["modes"].append(flags)
+            if flags == ["--format", "json"]:
+                services = json.loads(outputs[0]).get("services", {})
+                evidence["projects"][name]["service_fields"] = sorted({
+                    key for service in services.values() for key in service})
     # Resource selectors skip missing service env files and omit inactive resources.
     file.write_text("""name: probe
 services:
@@ -875,6 +884,7 @@ volumes:
         file.write_text(text)
         for cli in (docker, wick):
             invoke(cli, ["config", "--format", "json"], cwd, invalid=True)
+        evidence["rejected"].append(name)
     # No daemon required. Build arguments use project inputs, never the
     # resolved container environment. Missing runtime files must not block Bake.
     file.write_text("""name: demo
@@ -910,6 +920,8 @@ services:
     compare_layers(docker, wick, cwd)
     compare_extends(docker, wick, cwd)
     compare_include(docker, wick, cwd)
+    if destination := os.environ.get("WICK_COMPAT_RESULTS"):
+        Path(destination).write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
     print(f"Matched {len(CASES)} projects across 6 config modes and {len(INVALID)} errors")
 
 

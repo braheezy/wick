@@ -6,6 +6,21 @@ Wick is a tool that runs containers for MacOS. It is built on top of a custom vi
 
 ## Install
 
+<!-- wick-compat:start -->
+## Compatibility
+
+Wick targets local development on Apple Silicon. Here’s how it compares
+with Docker Compose 5.8.1.
+
+| Check | Result |
+| --- | --- |
+| Compose project files | 40 matched |
+| Invalid configurations | 34 rejected by both tools |
+| `compose up` flags the parser accepts | 16 of 30 |
+
+These checks don’t start containers. [See unsupported options and runtime limits](agents/COMPAT.md).
+<!-- wick-compat:end -->
+
 ## Published ports
 
 `wick run -p 80:80` and Compose `ports: ["80:80"]` publish on all IPv4

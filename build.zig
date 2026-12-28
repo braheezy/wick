@@ -141,7 +141,23 @@ pub fn build(b: *std.Build) void {
     const cli_drift = b.addSystemCommand(&.{ "python3", "-B" });
     cli_drift.addFileArg(b.path("src/wick/compat/generate.py"));
     cli_drift.addArg("--check");
-    quality.dependOn(&cli_drift.step);
+    const compat_check = b.step("wick-compat-check", "Check offline compatibility inventories and docs");
+    compat_check.dependOn(&cli_drift.step);
+    const compat_tests = b.addSystemCommand(&.{ "python3", "-B" });
+    compat_tests.addFileArg(b.path("src/wick/compat/report_test.py"));
+    compat_check.dependOn(&compat_tests.step);
+    const compat = b.addSystemCommand(&.{ "python3", "-B" });
+    compat.addFileArg(b.path("src/wick/compat/report.py"));
+    b.step("wick-compat", "Show compatibility summary").dependOn(&compat.step);
+    const compat_docs = b.addSystemCommand(&.{ "python3", "-B" });
+    compat_docs.addFileArg(b.path("src/wick/compat/report.py"));
+    compat_docs.addArg("--check");
+    compat_check.dependOn(&compat_docs.step);
+    const compat_report = b.addSystemCommand(&.{ "python3", "-B" });
+    compat_report.addFileArg(b.path("src/wick/compat/report.py"));
+    compat_report.addArg("--output");
+    b.step("wick-compat-report", "Write Markdown and JSON compatibility reports").dependOn(&compat_report.step);
+    quality.dependOn(compat_check);
     quality.dependOn(check);
     quality.dependOn(&budgets.step);
     b.step("complexity", "Report Zig function complexity with Lizard").dependOn(&complexity.step);
@@ -1225,6 +1241,10 @@ fn addCompose(
     const compare = b.addSystemCommand(&.{"python3"});
     compare.addFileArg(b.path("src/wick/compose/compare.py"));
     compare.addArtifactArg(client);
+    const verify = b.addSystemCommand(&.{ "python3", "-B" });
+    verify.addFileArg(b.path("src/wick/compat/verify.py"));
+    verify.addArtifactArg(client);
+    b.step("wick-compat-test", "Compare Compose config and check compatibility evidence").dependOn(&verify.step);
     b.step("wick-compose-test", "Compare Wick config with Docker Compose").dependOn(&compare.step);
 }
 
