@@ -8,6 +8,23 @@ tasks:
     cmds:
       - python3 -u -B site/dev.py {{.PORT | shellQuote}}
 
+  benchmarks:
+    desc: Run the local Colima, Wick and Kiri matrix and regenerate the benchmark pages
+    cmds:
+      - zig build wick-runtime -Dmanaged -Doptimize=ReleaseSafe --prefix zig-out/bench-runtime
+      - |
+        output=$(mktemp -d zig-out/benchmark.XXXXXXXX)
+        echo "Raw benchmark results in $output"
+        PATH="$PATH:$PWD/zig-out/bench-tools/bin" python3 -Bu src/wick/harness/site_bench.py "$output"
+      - task: benchmarks:render
+
+  benchmarks:render:
+    desc: Refresh the README, benchmark report and Pages from saved samples
+    cmds:
+      - python3 -B site/benchmark_docs.py
+      - task: site:build
+      - python3 -B site/test.py
+
   site:build:
     desc: Regenerate the static site in zig-out/pages
     cmds:
@@ -25,3 +42,11 @@ tasks:
       BASE: '{{.BASE | default "HEAD"}}'
     cmds:
       - python3 -B src/wick/compat/diff.py {{.BASE | shellQuote}}
+
+  site:cli-review:
+    desc: Build the current CLI and collect help for a manual review of Wick's CLI reference
+    cmds:
+      - zig build wick-client -Doptimize=ReleaseSafe --prefix zig-out/cli-review
+      - python3 -B site/cli_review.py zig-out/cli-review/bin/wick
+      - task: site:build
+      - python3 -B site/test.py

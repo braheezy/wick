@@ -279,3 +279,14 @@ and Engine requests by operation ID. Field paths are JSON pointers into
 the Compose schema or the normalized Engine inventory. Follow references
 for shared types. Unclassified fields have no support claim. The report
 keeps config comparisons separate from parser and handler inventories.
+
+## Website CLI reference
+
+Run `task site:cli-review` when reviewing the website or changing Wick-specific
+CLI behavior. It builds a fresh client, collects help in
+`zig-out/cli-review/help.md`, checks that the engine and Docker setup commands
+are represented in the reference topics, and runs the offline site checks. Review
+`site/reference/` and `site/manual.py` against the help and
+the parser and behavior sources listed in the report. The reference covers
+Wick extensions and differences. Standard Docker and Compose commands link
+to upstream documentation.

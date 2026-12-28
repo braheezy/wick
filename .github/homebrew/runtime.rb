@@ -38,7 +38,7 @@
         assert_match %r{^\s*/(?:usr/lib|System/Library)/}, line
       end
     end
-    assert_equal "stopped", shell_output("#{bin}/wick engine status").strip
+    assert_match(/^Engine\s+stopped$/, shell_output("#{bin}/wick engine status"))
     (testpath/"compose.yaml").write <<~YAML
       services:
         web:

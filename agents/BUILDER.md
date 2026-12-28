@@ -117,7 +117,7 @@ images. Loading and running AMD64 containers in Wick remains unsupported.
 The managed launcher downloads the verified release once when the helper
 is missing, including upgrades from ARM64-only disks. Restart an already
 running launcher after upgrading. For standalone disks run
-`zig-out/bin/wick engine provision /absolute/path/cache.ext4 --emulator-only`.
+`zig-out/bin/wick engine provision /absolute/path/cache.ext4 --add-amd64-emulator`.
 The helper lives beside the disk as cache.ext4.qemu-x86_64. The launcher
 checks its size and digest while loading directly into the builder's
 10 MiB initramfs region. The default Wisp region stays at 2 MiB.

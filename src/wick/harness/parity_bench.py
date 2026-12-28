@@ -130,7 +130,7 @@ def compare(kiri, serve, pair, nat, markdown=False):
 class Bench:
     def __init__(self, mode, path, root, output):
         self.mode, self.path, self.root, self.output = mode, path, root, output
-        self.external = mode == "kiri"
+        self.external = mode in ("kiri", "colima", "wick")
         self.publisher = None
         self.snapshot = False
         self.cache_probe = False
@@ -163,7 +163,7 @@ class Bench:
 
     def api(self, method, route, body=None, upgrade=False):
         return request(self.path, method, route, body, upgrade,
-                       version="1.47" if self.external else "1.52")
+                       version="1.47" if self.mode == "kiri" else "1.52")
 
     def skip(self, name, reason, status="unsupported"):
         self.rows.add(name)
@@ -304,6 +304,8 @@ class Bench:
         if not self.measure(label+".write", write, "MiB/s", 1024):
             self.skip(label+".read", "write failed", "blocked")
             return
+        if kind == "bind" and self.external and (Path(source) / "f").stat().st_size != 1024**3:
+            raise RuntimeError("bind write did not reach the host")
         self.measure(label+".read", read, "MiB/s", 1024)
 
     def attached(self):
@@ -430,11 +432,11 @@ class Bench:
         if self.external:
             print("alpine", self.cli("image", "inspect", "alpine", "--format",
                                      "{{json .RepoDigests}}").decode().strip(), flush=True)
-        if self.mode in ("kiri", "pair"):
+        if self.external or self.mode == "pair":
             self.pair()
-        if self.mode in ("kiri", "serve"):
+        if self.external or self.mode == "serve":
             self.serve()
-        if self.mode in ("kiri", "nat"):
+        if self.external or self.mode == "nat":
             self.network(True)
             self.network(False)
         expected = set(sum(MATRIX.values(), ()) if self.external else MATRIX[self.mode])

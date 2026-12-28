@@ -1,5 +1,81 @@
 # Warm container architecture review
 
+## Current comparison
+
+<!-- wick-bench:start -->
+Apple M3 Pro, 2 vCPUs and 8 GiB per VM, December 27, 2026.
+Wick `8084ecc` ReleaseSafe, Kiri 0.3.4, Colima 0.10.3, Docker CLI 29.10.2.
+
+Median / slow tail (p95 latency, p05 throughput).
+
+| Workload | Wick | Kiri | Colima |
+| --- | ---: | ---: | ---: |
+| Run a container (ms) | 36.175 / 47.582 | 22.820 / 24.945 | 80.536 / 88.101 |
+| Exec in a container (ms) | 17.209 / 20.330 | 18.215 / 19.574 | 34.263 / 40.051 |
+| API lifecycle (ms) | 3.544 / 8.651 | 2.826 / 3.574 | 62.323 / 73.096 |
+| API exec (ms) | 0.630 / 0.808 | 0.683 / 0.929 | 17.440 / 22.808 |
+| Pull a cached image (ms) | 102.372 / 182.633 | 178.626 / 190.717 | 1502.585 / 1668.466 |
+| Build an image (ms) | failed | 440.500 / 475.710 | 403.394 / 437.315 |
+| Read a bind mount (MiB/s) | 4562.410 / 4408.220 | 17770.939 / 15671.600 | 1772.635 / 1631.016 |
+| Write a bind mount (MiB/s) | 794.595 / 376.818 | 1746.144 / 1389.833 | 545.893 / 478.371 |
+| Read a volume (MiB/s) | 14051.836 / 13502.533 | 18480.613 / 17910.879 | 6673.629 / 6342.929 |
+| Write a volume (MiB/s) | 281.109 / 141.484 | 1735.505 / 1067.822 | 384.414 / 235.160 |
+| Standard output (MiB/s) | 269.490 / 251.704 | 293.842 / 290.274 | 64.962 / 56.283 |
+| Standard input (MiB/s) | 123.245 / 112.927 | 141.431 / 135.685 | 122.984 / 121.328 |
+| Batch lifecycle (containers/s) | 39.588 / 39.319 | 18.581 / 18.017 | 4.736 / 4.663 |
+| Parallel runs (containers/s) | 109.979 / 90.835 | 129.949 / 127.971 | 24.017 / 22.963 |
+| One stream (Gbit/s) | 4.476 / 4.082 | 24.353 / 23.958 | 2.913 / 2.677 |
+| Four streams (Gbit/s) | 3.918 / 3.839 | 32.825 / 26.491 | 2.899 / 2.811 |
+| HTTP connections (requests/s) | 2897.345 / 2603.991 | 2408.582 / 2346.179 | 1921.753 / 1872.930 |
+<!-- wick-bench:end -->
+
+[Individual samples](benchmarks.json) · [Local runner](../src/wick/harness/site_bench.py)
+
+The three engines ran sequentially in the order Colima, Wick, Kiri. Each test
+had three warmups and 30 measurements for CLI run, CLI exec and the two API
+workloads, five for everything else. The five-sample tail is the worst result.
+These are warm VM measurements. No VM startup time is included.
+
+- Run launches a cached Alpine container with networking disabled. Exec runs
+  `true` in a sleeping container. Both include Docker CLI overhead. API lifecycle
+  covers create, start, wait and remove. API exec covers create and start.
+- Batch lifecycle includes starting 20 containers, collecting stats and removing
+  them. Parallel runs time four concurrent short-lived containers.
+- Bind and volume tests write 1 GiB with fsync and read it back from a warm
+  cache. The harness verifies the host file size for bind mounts. Stream
+  tests transfer 200 MiB per invocation.
+- Pull contacts the registry even with cached layers. Build runs Docker Buildx
+  with its default builder, three RUN steps, no build cache and local loading.
+- iperf3 tests last five seconds. The HTTP test opens 200 connections to nginx.
+
+### December 27, 2026 run notes
+
+The host’s default 2 GiB Colima instance remained running. A separate
+Colima 0.10.3 VM used VZ, VirtioFS and Docker Engine 29.5.2. Its first
+bind test wrote to a guest-local directory, so only the corrected rerun
+under the shared Mac home directory is included. The Docker CLI Buildx
+test on Wick failed during warmup with `unsupported container security options`.
+This test does not measure the native Wick builder.
+
+Kiri 0.3.4 uses dynamic memory ballooning. The direct API calls use v1.47
+on Kiri and v1.52 on Wick and Colima. Kiri and Colima reported Alpine
+index `deacde40308b`. Its Linux ARM64 entry matches Wick’s manifest
+`b5ac4df5e996`. The host network client was iperf3 3.22.2.
+
+### Refresh locally
+
+Run `task benchmarks` on Apple Silicon with the managed Wick build prerequisites,
+Docker CLI, docker-buildx, Colima, Kiri and iperf3 on PATH. Start with Kiri
+stopped and configured for 2 CPUs and 8 GiB. The task starts and stops Kiri,
+uses a fresh temporary Colima profile and a temporary Wick home.
+It leaves the default Colima profile and Docker context alone. Pulled images
+and builder caches may remain in Kiri. The temporary Colima profile is deleted.
+
+The task retains local raw logs under `zig-out`, collects the numeric samples
+and updates both Markdown tables, Pages and the downloadable CSV. Check failed
+workloads in the logs before committing. Use `task benchmarks:render` to
+regenerate the outputs from checked-in samples without starting any VM.
+
 ## Docker performance parity
 
 [Harness](../src/wick/harness/parity_bench.py) based on [kiri-bench 1.1.0, lines 265–549](https://github.com/libracoder/kiri-bench/blob/a4e471cfe584f8aaaf5ba0166d7a00c21835a12a/kiri_bench.py#L265-L549).

@@ -2,7 +2,23 @@
 
 Wick is a tool that runs containers for MacOS. It is built on top of a custom virtual machine manager, Wisp. The goal is _wickedly_ fast execution.
 
-<benchmark speed table>
+## Benchmarks
+
+<!-- wick-bench:start -->
+Apple M3 Pro, 2 vCPUs and 8 GiB per VM, December 27, 2026.
+Wick `8084ecc` ReleaseSafe, Kiri 0.3.4, Colima 0.10.3, Docker CLI 29.10.2.
+
+Median latency on a warm VM, lower is better.
+
+| Workload | Wick | Kiri | Colima |
+| --- | ---: | ---: | ---: |
+| Run a container | 36.17 ms | 22.82 ms | 80.54 ms |
+| Exec in a container | 17.21 ms | 18.21 ms | 34.26 ms |
+| API lifecycle | 3.54 ms | 2.83 ms | 62.32 ms |
+| API exec | 0.63 ms | 0.68 ms | 17.44 ms |
+<!-- wick-bench:end -->
+
+[Full results, workload definitions and limitations](agents/BENCHMARKS.md#current-comparison)
 
 ## Install
 

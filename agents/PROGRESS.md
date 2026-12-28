@@ -10,7 +10,7 @@ interactive navigation or complex text layout becomes necessary.
 
 - Auto selects inline output for an interactive stdout, plain output for
   pipes and dumb terminals. Respect NO_COLOR and Wick's color setting.
-  Compose accepts --progress auto, layers, plain, json or quiet. Plain keeps action
+  Compose accepts --progress auto, plain, json or quiet. Plain keeps action
   lines for scripts. Quiet suppresses progress while preserving service logs.
   JSON emits one object per line. Diagnostics belong on stderr.
 - Dry runs describe intent. Live actions begin at dispatch and complete only
@@ -121,7 +121,7 @@ every replica of the service named db, and `/` restores all services.
 An unknown name leaves the selection unchanged. Ctrl+D on an empty line
 closes the filter and restores all services. Ctrl+C keeps its usual meaning.
 
-The option requires terminal input and output and auto or layers mode.
+The option requires terminal input and output and auto mode.
 Wick reads commands in normal line mode. The log poll loop drains hidden
 streams without buffering or replaying them. Filtering takes effect on
 the next logical line independently for each replica and output stream.
@@ -138,13 +138,21 @@ Registry metadata and guest extraction are excluded.
 
 After 250 ms the renderer can show average bytes per second since the first
 uncached layer started and round remaining seconds up. Narrow displays drop
-details first. Use `--progress=layers` to see the active layer's position,
-short digest, status and available byte counts. Redirecting that mode emits
-plain layer records. Older engines fall back to per-layer bars.
+details first. The default bar shows one cell per layer beside the overall
+byte percentage. Use `--progress=json` for layer IDs and exact byte counts.
+Older engines fall back to per-layer bars.
 
-When space permits, a second row tracks manifest order independently
-of byte progress. In `2/4 layers  [◆█◒─]`, the first layer was cached,
-the second pulled, the third is active and the last is waiting. Long
+For UI development, run `wick compose pull --preview` from any directory.
+This hidden flag simulates two concurrent downloads for about 12 seconds,
+without reading a project, contacting the engine or modifying the cache.
+Redirected output skips the delays.
+
+The bar follows manifest order. On 256-color terminals, amber marks active
+layers, teal marks completed downloads, muted blue marks cache hits and
+gray marks waiting layers.
+In `[▒█▄·]`, the first layer was cached, the second pulled, the third is
+half downloaded and the last is waiting. Block height follows received
+bytes. Only a completed layer gets a solid block. Long
 manifests use a sliding window with arrows at clipped ends.
 
 Container creation shows elapsed time during host preparation. During
@@ -179,15 +187,14 @@ and failed steps keep their tail when space permits. Unmatched logs and
 diagnostics still go to stderr. Use `--progress=plain` for full logs.
 Each solve buffers up to eight partial lines of 8 KiB by step. A ninth
 active step flushes a fragment before reusing its buffer.
-Plain and redirected logs retain the original bytes. Redirected
-`wick compose build --progress=layers` prints individual step transitions.
+Plain and redirected logs retain the original bytes.
 
 ```sh
 wick compose up
 wick compose --progress plain up -d
 wick compose pull --progress=json
-wick compose pull --progress=layers
-wick pull --progress=layers alpine
+wick compose pull
+wick pull alpine
 wick compose build --progress=quiet
 NO_COLOR=1 wick compose up
 ```

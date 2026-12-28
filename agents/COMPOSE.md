@@ -34,9 +34,8 @@ while the engine retains them.
 Interactive startup shows live [Wick progress](PROGRESS.md), then switches
 to service logs. Use `wick compose up --progress=plain` for action lines,
 `--progress=json` for newline-delimited events or `--progress=quiet` to
-hide progress. Redirected stdout defaults to plain output. The bar tracks
-the missing bytes for each image. Use `wick compose pull --progress=layers`
-to see the active layer below it. A cached image skips the download bar.
+hide progress. Redirected stdout defaults to plain output. The percentage tracks
+the missing bytes for each image. Each cell in the bar represents a layer. A cached image skips the download bar.
 On first start, the service row shows **Extracting** while the guest
 applies the image. A cached download can still need extraction. Reusing
 an extracted base or restarting a retained container skips this work.
