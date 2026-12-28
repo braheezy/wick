@@ -398,6 +398,105 @@ and 50.80 ms on Kiri. The longer test includes periodic cache expiry.
 Write throughput varied substantially. For example, Kiri's bind write
 medians were 1,968 and 1,122 MiB/s. Treat those rankings as provisional.
 
+#### What limits cached reads on Linux 7.4?
+
+December 28, 2026, M3 Pro. Compared Wick `ab9da4f` ReleaseSafe with
+Kiri 0.3.4 HVF, using the same ARM64 Alpine image, 2 vCPUs, 8 GiB and
+4 KiB pages. Ran the following configurations in table order, then in
+reverse, each in a fresh VM. Diagnostic kernels used the shipping config.
+All files stayed unchanged during the reads. The controls that suppress
+checks can return stale data on live projects. Keep them out of production.
+
+The guest probe read a patterned 1 GiB file in 1 MiB chunks into a reused
+buffer, checked a tag per chunk and verified the complete file before and
+after the timed loops. Each VM used a synced named volume and a read-only
+Mac directory bind. Guest medians pool 30 passes per VM after three warmups.
+The launch columns use a separate 60 consecutive Docker runs per VM after
+three warmups, each reading the bind with `dd`. They include teardown.
+Throughput divides all 120 GiB by total elapsed time, including stalls.
+
+| Configuration | Volume ms/GiB | Bind ms/GiB | Launch p95 ms | Launch MiB/s |
+| --- | ---: | ---: | ---: | ---: |
+| Wick | 29.67 | 34.82 | 114.43 | 16,626 |
+| Skip one-second expiry | 29.19 | 35.98 | 63.18 | 18,364 |
+| Skip per-read host observation | 30.07 | 32.24 | 153.08 | 15,642 |
+| Skip expiry and observation | 29.42 | 33.14 | 56.36 | 19,553 |
+| Skip periodic attribute refresh | 29.82 | 33.71 | 134.55 | 16,942 |
+| Skip all three | 29.98 | 30.75 | 50.93 | 20,757 |
+| Copy by folio, all checks enabled | 28.21 | 33.29 | 109.63 | 16,951 |
+| Kiri HVF | 27.67 | 33.03 | 61.23 | 19,115 |
+
+Eleven stock launches took over 100 ms. None did with expiry disabled
+or on Kiri. Removing the per-read MMIO observation alone left eleven
+slow launches, including one at 375 ms. Each Wick VM logged 200,255
+observations with this check enabled and zero with it disabled.
+The [one-second deadline](NOTES.md#balanced-live-binds) bounds reuse
+after mapped host writes that can escape both watches and timestamps.
+
+One instrumented VM timed Linux 7.4 `mm/filemap.c:filemap_read`.
+Across the 30 timed passes, the median share inside
+`copy_folio_to_iter` was 98.8% for ext4 and 96.1% for FUSE. These
+fractions exclude the bind checks and container lifecycle. After each
+of two 1.1 s pauses, invalidating the bind took 9.2–9.4 ms. In those
+two passes `filemap_get_pages` averaged 49.3 ms and copying averaged
+80.3 ms, versus 0.9 and 30.5 ms on immediate repeats. These are wall
+times that include waits. Speeding up invalidation alone would leave
+most of the refill cost.
+
+Two additional VMs timed the checks directly. At 1 MiB per read, the
+1,024 host observations took a median 2.13–2.15 ms per GiB and the
+periodic attribute checks took 1.41–1.49 ms. At 128 KiB per read, the
+8,192 observations took 18.15–18.19 ms. The observation timer includes
+the eligibility test. Invalidation after idle varied more than in the
+first trace, averaging 28.5 and 15.5 ms in these two VMs.
+
+Linux 7.4 `lib/iov_iter.c:copy_page_to_iter` normally splits a large
+folio into 4 KiB copies. The diagnostic in `mm/filemap.c` instead
+called `copy_to_iter` once for a contiguous range larger than one page
+within a folio, restricted to ARM64 without highmem and a single user
+buffer. To control for host drift, alternated the two methods on the
+same file descriptor for 60 timed pairs per mount in each additional VM.
+All freshness checks stayed enabled. Median paired time fell 3.9% and
+3.5% on volumes (120 of 120 pairs faster) and 3.0% and 3.3% on binds
+(111 of 120 faster). The separate full-folio kernel passed unaligned,
+EOF, vectored and partial-fault read checks on both mounts.
+
+#### Streaming kernel with full-folio copies
+
+December 28, 2026. Repeated the patterned file comparison on the same
+M3 Pro with `ab9da4f`, the [locked guest](KERNEL.md) and Kiri 0.3.4 HVF,
+then in reverse. The new [filemap edit](../guest/kernel/filemap.sed)
+also retries the remaining bytes through the original page loop after
+a partial user copy. The host and all freshness checks stayed unchanged.
+Each Wick VM logged 216,647 host observations over the complete trial.
+The post-idle medians pool six reads per VM, each after 1.1 seconds idle.
+
+| Workload | Previous | Full folio | Kiri HVF |
+| --- | ---: | ---: | ---: |
+| Volume, guest ms/GiB | 28.41 | 27.62 | 26.96 |
+| Bind, guest ms/GiB | 33.98 | 32.76 | 32.49 |
+| Bind, 128 KiB calls, guest ms/GiB | 55.36 | 54.99 | 34.39 |
+| Bind after idle, guest ms/GiB | 184.31 | 184.03 | 71.09 |
+| Bind launch median ms | 51.93 | 51.58 | 50.34 |
+| Bind launch p95 ms | 91.08 | 112.45 | 51.13 |
+| Bind launch aggregate MiB/s | 17,766 | 17,683 | 20,383 |
+
+With 1 MiB requests the warm guest medians fell 2.8% on volumes and
+3.6% on binds. Both runs improved on each mount. Refill latency and
+aggregate launch throughput were essentially unchanged. The p95 rose
+with seven launches over 100 ms versus six previously and zero on Kiri.
+The 128 KiB case still pays for eight times as many host observations.
+
+In a separate comparison, raised Wisp's FUSE write limit and input buffer
+from 128 to 512 KiB to allow larger read folios. Both hosts used the same
+prototype full-folio kernel. Ran 128, 512, 512, 128 with the same guest
+resources and launch loop. Bind throughput moved from 17,890 to 18,010
+MiB/s. After each loop, ran three warmups and five timed 1 GiB writes
+with fsync on a separate writable bind. Median write throughput rose
+from 1,733 to 2,129 MiB/s, but aggregate throughput fell from 1,728 to
+1,438 MiB/s. The slowest transfer dropped from 1,567 to 730 MiB/s.
+Keep the 128 KiB write limit.
+
 ### Refresh locally
 
 Run `task benchmarks` on Apple Silicon with the managed Wick build prerequisites,

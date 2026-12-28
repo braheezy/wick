@@ -23,6 +23,17 @@ plus `CONFIG_UIO_PDRV_GENIRQ=y` and `CONFIG_EXT4_FS_SECURITY=y`. The
 last option lets ext4 store file capabilities copied up through OverlayFS.
 The streaming kernel includes the [generation reader](#shared-generation-experiment)
 and change-time comparison for [managed Mac binds](NOTES.md#balanced-live-binds).
+It also [changes filemap_read](../guest/kernel/filemap.sed) in
+[Linux 7.4 mm/filemap.c](https://github.com/torvalds/linux/blob/v7.4/mm/filemap.c).
+For a single user buffer on ARM64 without highmem, copy a range larger
+than one page within a referenced folio directly through `copy_to_iter`.
+The generic [copy_page_to_iter](https://github.com/torvalds/linux/blob/v7.4/lib/iov_iter.c)
+loops over individual pages. Keep that path for other iterators, small
+copies and any remainder after partial progress. The change leaves the
+file size check, cache flush, folio references and user access checks in place.
+The [build](../guest/kernel/Dockerfile) checks both the original and edited
+file hashes. This applies to buffered reads throughout the streaming guest.
+
 The `stream-runtime` target also checks the input and output hashes of
 Linux 7.4 `net/core/rtnetlink.c` around an edit to `rtnetlink_rcv_msg`.
 It returns EACCES for non-GET requests from tasks with no_new_privs,
@@ -127,6 +138,21 @@ the live Docker Hub test. See [EMBED.md](EMBED.md) for lifecycle boundaries
 and the caller's responsibilities.
 
 ## Verification on Apple Silicon
+
+After building the managed runtime, run these tests with Zig 0.17.0
+and network access for Alpine. Each starts and stops a disposable VM.
+
+```sh
+python3 -B src/wick/harness/folio_read_test.py zig-out/bin/wick
+python3 -B src/wick/harness/generation_binds_test.py zig-out/bin/wick
+```
+
+The [buffered read probe](../src/wick/harness/folio_read.zig) verifies a
+patterned file on a read-only Mac bind and an ext4 volume. It checks EOF,
+unaligned and vectored reads, inaccessible buffers and resumed reads after
+a partial fault. On ext4 it also tests sparse regrowth and runs a reader
+alongside 256 truncate and rewrite cycles. The second test checks managed
+bind reuse, host changes and writes from another container.
 
 ### Linux 7.4.0-wisp
 

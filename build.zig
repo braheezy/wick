@@ -1058,6 +1058,9 @@ fn addKernelTarget(b: *std.Build, driver: *std.Build.Step.Compile, context: ?[]c
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.h"), "generation.h");
         _ = inputs.addCopyFile(b.path("guest/kernel/generation.sed"), "generation.sed");
     }
+    if (kind == .stream) {
+        _ = inputs.addCopyFile(b.path("guest/kernel/filemap.sed"), "filemap.sed");
+    }
     for ([_][]const u8{ "Dockerfile", "packages.sha256", "wisp.config" }) |file| {
         if (kind == .builder and std.mem.eql(u8, file, "wisp.config")) {
             _ = inputs.add(file, @embedFile("guest/kernel/wisp.config") ++

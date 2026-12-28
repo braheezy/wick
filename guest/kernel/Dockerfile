@@ -56,6 +56,10 @@ RUN --network=none echo "3b1a161967ba68b71174ab42d3f7a2b7b815c282af398c14fb6a9b5
 # Container tasks have irreversible no_new_privs. Keep their route socket
 # queries intact while preventing writes even with CAP_NET_ADMIN.
 FROM generation AS stream
+COPY filemap.sed /filemap.sed
+RUN --network=none echo "5adbdd9b171a35acb898fa488e36e268f9b72adbef6009bb4181b8d34519cef1  mm/filemap.c" | sha256sum -c - && \
+    sed -i -f /filemap.sed mm/filemap.c && \
+    echo "bf59bfb281c34fb690125b6f567a689bcdbd14ae57cc5d83aaf9dbf7959c30c9  mm/filemap.c" | sha256sum -c -
 RUN --network=none echo "31749eef553d4442001a31fbcdad67b2a1759a4820d5827a4fbed5e428f9c958  net/core/rtnetlink.c" | sha256sum -c - && \
     sed -i '7112i\	if (kind != RTNL_KIND_GET && task_no_new_privs(current))\n		return -EACCES;' net/core/rtnetlink.c && \
     echo "4c1b8f12f2a55328d3e226080a9b0c54ee292f54bb4e04398146e015d6bd2b71  net/core/rtnetlink.c" | sha256sum -c - && \
