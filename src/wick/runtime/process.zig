@@ -52,6 +52,10 @@ fn flag(o: *Options, key: Str, exec: bool) bool {
         o.detach = true;
     } else if (!exec and eq(u8, key, "--rm")) {
         o.remove = true;
+    } else if (!exec and eq(u8, key, "--read-only")) {
+        o.resources.ReadonlyRootfs = true;
+    } else if (!exec and eq(u8, key, "--read-only=false")) {
+        o.resources.ReadonlyRootfs = false;
     } else if (!exec and eq(u8, key, "--privileged")) {
         o.privileged = true;
     } else {
@@ -234,6 +238,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .Mounts = o.mounts.items,
             .PortBindings = std.json.Value{ .object = o.ports },
             .PidMode = o.pid,
+            .ReadonlyRootfs = o.resources.ReadonlyRootfs,
             .Privileged = o.privileged,
         },
     }, .{});

@@ -34,13 +34,10 @@ the current code and prefer a common local workflow where Wick already
 implements part of the behavior. Skip [deliberately unsupported features](COMPAT.md#deliberately-unsupported-features)
 when picking gaps. Keep Deploy expansion out of scope.
 
-**Suggested first gap if still open** — service-level `read_only`. The
-engine handles `HostConfig.ReadonlyRootfs` in `src/wick/engine/Create.zig`.
-See `src/wick/harness/project_test.py` for Docker-side checks. Mount-level
-`volumes[].read_only` controls a different thing. Verify a write to an
-otherwise writable root path fails, a writable volume still accepts writes,
-and toggling the setting recreates only the affected service. Check the
-matching `wick run` and `wick create --read-only` paths too.
+[Read-only roots](COMPOSE.md#read-only-root-filesystems) are implemented.
+Run `python3 -B src/wick/harness/compose_read_only_test.py PATH_TO_WICK`
+with a signed runtime to check root protection, writable volumes, selective
+replacement and the matching run and create flags.
 
 1. Start with a small reproducer. Run `zig build wick-compat-check` and
    `zig build wick-compat-test` for the baseline. For a CLI gap, inspect

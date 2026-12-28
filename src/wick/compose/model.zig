@@ -226,8 +226,8 @@ fn normalizeService(
                 v.* = try @import("network.zig").membership(arena, v.*);
             },
             .network_mode, .cap_add, .cap_drop => try securityOption(field, v.*),
-            .stdin_open => {
-                const enabled = try stdinOpen(v.*);
+            .stdin_open, .read_only => {
+                const enabled = try serviceBool(field, v.*);
                 v.* = .{ .bool = enabled };
             },
             .pid => _ = try string(v.*),
@@ -252,13 +252,15 @@ fn validateImage(value: Value) !void {
     if (image.len == 0 or std.mem.findAny(u8, image, " \r\n\t") != null) return error.InvalidImage;
 }
 
-fn stdinOpen(value: Value) !bool {
+fn serviceBool(field: fields.Service, value: Value) !bool {
+    std.debug.assert(field == .read_only or field == .stdin_open);
+    const invalid = if (field == .read_only) error.InvalidReadOnly else error.InvalidStdinOpen;
     if (value == .bool) return value.bool;
-    if (value != .string) return error.InvalidStdinOpen;
+    if (value != .string) return invalid;
     const raw = value.string;
     if (std.ascii.eqlIgnoreCase(raw, "true") or std.mem.eql(u8, raw, "1")) return true;
     if (std.ascii.eqlIgnoreCase(raw, "false") or std.mem.eql(u8, raw, "0")) return false;
-    return error.InvalidStdinOpen;
+    return invalid;
 }
 
 fn securityOption(field: fields.Service, value: Value) !void {
@@ -276,6 +278,10 @@ fn securityOption(field: fields.Service, value: Value) !void {
 }
 
 fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope: Scope) !void {
+    // Compose v5.8.1 config omits the writable default after merging overrides.
+    if (service.get("read_only")) |value| {
+        if (!value.bool) _ = service.orderedRemove("read_only");
+    }
     if (service.get("expose")) |list| {
         if (list.array.items.len == 0) _ = service.orderedRemove("expose");
     }

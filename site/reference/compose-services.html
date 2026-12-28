@@ -213,6 +213,16 @@ networks:
 <h3>Long syntax</h3>
 <p>Wick currently accepts only short port syntax. Long syntax is unsupported.</p>
 
+<h2 id="read_only"><code>read_only</code></h2>
+<p>Make the container root filesystem read-only. Mounted volumes keep their configured permissions. In this example the app can still write to <code>/data</code>.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    read_only: true
+    volumes: ["data:/data"]
+volumes:
+  data: {}</pre>
+
 <h2 id="secrets"><code>secrets</code></h2>
 <p>Mount declared secrets under /run/secrets. Wick defaults to UID and GID zero with mode 0444. Targets are a filename or a full path within that directory.</p>
 <h3>Short syntax</h3>

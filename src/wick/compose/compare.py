@@ -233,6 +233,7 @@ services:
     image: busybox
     container_name: custom-api
     hostname: api.example
+    read_only: true
     ports: ["18003:8080", "18003:8080/udp"]
 """,
     "replicas": """name: demo
@@ -442,6 +443,7 @@ services:
 }
 
 INVALID = {
+    "read-only": "services: {app: {image: alpine, read_only: invalid}}",
     "watch-action": "services: {app: {image: alpine, develop: {watch: [{path: ., action: run}]}}}",
     "watch-target": "services: {app: {image: alpine, develop: {watch: [{path: ., action: sync}]}}}",
     "watch-path": "services: {app: {image: alpine, develop: {watch: [{action: restart}]}}}",
@@ -509,6 +511,7 @@ services:
   app:
     image: alpine
     command: [echo, original]
+    read_only: true
     entrypoint: [sh, -c]
     environment: [A=base, KEEP=$WICK_TEST_SHELL, PROJECT=$COMPOSE_PROJECT_NAME]
     env_file: first.env
@@ -528,6 +531,7 @@ services:
     command: [echo, "$$USER", "$WICK_TEST_SHELL"]
     entrypoint: []
     environment: {A: local, B: added}
+    read_only: false
     env_file: [last.env]
     volumes: [{type: bind, source: ./new, target: /work, read_only: true}]
     ports: ["18000:8080/tcp", "18001:8081"]

@@ -803,6 +803,29 @@ The disposable three-slot stack test verifies exit 17 on both command paths,
 interrupted follow and foreground removal, stable service IDs, dependency
 startup and live output from replica 2 while replica 1 stays idle.
 
+## Read-only root filesystems
+
+Set `read_only: true` on a service to protect its root filesystem. Wick maps
+this to Docker Engine v1.52 ContainerCreate `HostConfig.ReadonlyRootfs`.
+The same option is available as `wick run --read-only` and
+`wick create --read-only`. Inspect the flag under `HostConfig`.
+
+```yaml
+services:
+  app:
+    image: busybox:1.37
+    command: ["sleep", "300"]
+    read_only: true
+    volumes: ["data:/data"]
+volumes:
+  data: {}
+```
+
+The app can write to `/data`. Set `read_only` on an individual mount or
+use `:ro` to protect that mount too. The root defaults to writable.
+An override with `read_only: false` restores that default. Changing the
+effective setting replaces the affected service on the next `up`.
+
 ## Service mounts
 
 Combine live source, a nested dependency volume and a separate config file

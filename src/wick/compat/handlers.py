@@ -22,7 +22,7 @@ COMPOSE = {
 
 
 PROCESS = "env interactive tty user workdir"
-CREATE = PROCESS + " memory cpus pids-limit hostname ip cap-add cap-drop stop-signal entrypoint label name net network pid platform privileged publish rm volume mount"
+CREATE = PROCESS + " memory cpus pids-limit hostname ip cap-add cap-drop stop-signal entrypoint label name net network pid platform privileged publish read-only rm volume mount"
 LIST = "all filter format no-trunc quiet"
 DOCKER = {
     "attach": "no-stdin",

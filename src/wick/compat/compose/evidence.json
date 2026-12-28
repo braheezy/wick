@@ -247,7 +247,8 @@
         "hostname",
         "image",
         "networks",
-        "ports"
+        "ports",
+        "read_only"
       ],
       "modes": [
         "--format json",
@@ -704,6 +705,7 @@
     "numeric-user",
     "profile-dependency",
     "profile-type",
+    "read-only",
     "required-variable",
     "secret-both",
     "secret-source",
@@ -720,5 +722,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "742fd1b01a0c9148a2904775f094eec10b7eaed47ad9034afc3693a361cc6e86"
+  "suite_sha256": "9b71028a2858ca880ed820377c54f6779e55052ca8264975118e1070a91c42ff"
 }

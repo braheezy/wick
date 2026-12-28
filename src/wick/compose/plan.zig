@@ -429,9 +429,14 @@ const HostConfig = struct {
     ExtraHosts: []const Str,
     policy: @import("../container/restart.zig"),
     AutoRemove: bool = false,
+    ReadonlyRootfs: bool = false,
 
     pub fn jsonStringify(self: HostConfig, writer: *std.json.Stringify) !void {
         try writer.beginObject();
+        if (self.ReadonlyRootfs) {
+            try writer.objectField("ReadonlyRootfs");
+            try writer.write(true);
+        }
         if (self.security.added.mask != 0) {
             try writer.objectField("CapAdd");
             try writer.write(self.security.added);
@@ -725,6 +730,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
         .Hostname = hostname(service),
         .OpenStdin = openStdin(service),
         .HostConfig = .{
+            .ReadonlyRootfs = service.contains("read_only"),
             .limits = try @import("limits.zig").resolve(service),
             .security = try Security.parse(service, in.snapshot),
             .pid_mode = pid_mode,
@@ -903,6 +909,30 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
     if (guest_count != 0 and guest_count != items.len) return error.ConflictingMounts;
     if (owns_export) budget.bound = true;
     return result;
+}
+
+test "read_only changes the root flag and service hash independently of volume access" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    var default_hash: ?Str = null;
+    for ([_]Str{ "", ", read_only: false", ", read_only: true", ", read_only: 'true'" }, 0..) |field, i| {
+        const yaml = try std.fmt.allocPrint(arena, "services: {{app: {{image: alpine{s}}}}}", .{field});
+        const project = try model.normalize(arena, yaml, .{ .fallback = "test" });
+        const steps = try build(arena, project.object, snapshot, .up);
+        const request = steps[1].request.?;
+        if (i == 0) default_hash = request.owner.hash;
+        try std.testing.expectEqual(i < 2, eq(u8, default_hash.?, request.owner.hash));
+        try std.testing.expectEqual(i >= 2, std.mem.find(u8, request.body, "\"ReadonlyRootfs\":true") != null);
+    }
 }
 
 test "stdin_open changes the create request only when enabled" {

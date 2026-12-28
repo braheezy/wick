@@ -31,6 +31,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     while (try scanner.next()) |token| {
         if (token.id) |id| {
+            if (id == .@"read-only" and std.mem.eql(u8, token.value, "false")) {
+                try argv.append(arena, "--read-only=false");
+                continue;
+            }
             try argv.append(arena, try std.fmt.allocPrintSentinel(arena, "--{s}", .{@tagName(id)}, 0));
             if (!token.boolean) try argv.append(arena, token.value);
         } else {
