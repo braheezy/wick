@@ -1,13 +1,13 @@
 <h1>Compose</h1>
 <p>Wick aims for full Docker Compose compatibility, with a few extra features.</p>
 <ul>
-  <li><code>wick compose cat</code> displays your Compose file with syntax highlighting, color-coded service names, and automatic paging.</li>
-  <li><code>wick compose plan</code> previews which services and dependencies will start, including pending changes.</li>
-  <li><code>wick compose up --log-filter</code> lets you switch between services while following logs. Type <code>/db</code> to show the db service or <code>/</code> to show everything.</li>
+  <li><a href="cli-compose-cat.html"><code>wick compose cat</code></a> displays your Compose file with syntax highlighting, color-coded service names, and automatic paging.</li>
+  <li><a href="cli-compose-plan.html"><code>wick compose plan</code></a> previews which services and dependencies will start, including pending changes.</li>
+  <li><a href="cli-compose-up.html"><code>wick compose up --log-filter</code></a> lets you switch between services while following logs. Type <code>/db</code> to show the db service or <code>/</code> to show everything.</li>
   <li>Consistent service colors across startup and logs, plus automatic highlighting of recognized build output such as package installs, HTTP status codes, and JSON.</li>
-  <li><code>wick compose pull --progress=layers</code> shows download progress for each image layer.</li>
+  <li><a href="cli-compose-pull.html"><code>wick compose pull</code></a> shows download progress for each image layer.</li>
 </ul>
-<p>See the <a href="cli.html#logs">CLI guide</a> for more examples.</p>
+<p><a href="cli-compose.html">CLI reference</a> and <a href="compose-file.html">Compose file reference</a></p>
 
 <h2>Which flags work?</h2>
 <div class="search" hidden>
@@ -18,6 +18,6 @@
 <div id="compose-flags">
 $compose_flags
 </div>
-<p>These results compare Wick’s parser on <a href="$repo/tree/main">main</a> with Docker Compose $compose. Values and combinations can still differ. Check <a href="compatibility.html">file fields and runtime limits</a> before you start.</p>
+<p>The reference compares Wick’s parser with Docker Compose $compose and includes Wick-specific options. Accepted flags can have limits on values or combinations. Check <a href="compatibility.html">file fields and runtime limits</a> before you start.</p>
 
 <p>For standard commands and workflows, see the <a href="https://docs.docker.com/reference/cli/docker/compose/">Docker Compose reference</a>.</p>

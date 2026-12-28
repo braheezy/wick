@@ -1,3 +1,10 @@
+const referenceLink = document.querySelector('.reference-nav a[aria-current="location"]')
+if (referenceLink && matchMedia('(min-width: 821px)').matches) {
+  const nav = document.querySelector('#nav')
+  const hiddenBelow = referenceLink.getBoundingClientRect().bottom - nav.getBoundingClientRect().bottom
+  if (hiddenBelow > 0) nav.scrollTop += hiddenBelow + 12
+}
+
 const menu = document.querySelector('.menu')
 menu.hidden = false
 menu.onclick = () => {
@@ -11,7 +18,7 @@ document.querySelector('header').addEventListener('keydown', event => {
 })
 
 if (navigator.clipboard) {
-  for (const pre of document.querySelectorAll('pre')) {
+  for (const pre of document.querySelectorAll('pre:not(.syntax)')) {
     const source = pre.textContent
     const button = document.createElement('button')
     button.className = 'copy'

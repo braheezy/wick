@@ -40,7 +40,7 @@ class Copy(HTMLParser):
         return self.lines[line - 1] + column
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("p", "h1", "h2", "h3", "dd", "li", "summary", "strong") and not self.block:
+        if tag in ("p", "h1", "h2", "h3", "dd", "dt", "li", "th", "td", "figcaption", "summary", "strong") and not self.block:
             self.block = tag
             self.start = self.position()
 
@@ -77,7 +77,10 @@ class Copy(HTMLParser):
 
 
 def page(slug, values):
-    source = (build.SITE / (slug + ".html")).read_text()
+    path = build.source_path(slug)
+    if path is None:
+        return build.render(slug, "", values)
+    source = path.read_text()
     html = build.render(slug, Copy(source).annotate(), values)
     script = f'<script src="/_copy.js" data-page="{slug}" data-revision="{revision(source)}"></script>'
     return html.replace("</body>", script + "</body>")
@@ -85,9 +88,9 @@ def page(slug, values):
 
 def save(data):
     slug, index = data["page"], data["index"]
-    if slug not in build.PAGES or type(index) is not int or index < 0:
+    path = build.source_path(slug)
+    if path is None or type(index) is not int or index < 0:
         raise ValueError
-    path = build.SITE / (slug + ".html")
     old = path.read_text()
     if revision(old) != data["revision"]:
         return None
@@ -134,7 +137,7 @@ class Preview(SimpleHTTPRequestHandler):
         if path == "/_copy.js":
             return self.respond(200, (build.SITE / "dev.js").read_text(), "text/javascript")
         slug = "index" if path == "/" else path[1:-5] if path.endswith(".html") else None
-        if slug in build.PAGES:
+        if slug in build.page_names(self.server.values):
             return self.respond(200, page(slug, self.server.values), "text/html")
         super().do_GET()
 

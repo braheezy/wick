@@ -1,0 +1,12 @@
+<h2>Interactive log filtering</h2>
+<pre>wick compose logs -f --log-filter</pre>
+<p>Use <code>--log-filter</code> to filter live logs interactively. Requires a terminal and auto progress mode. Enter one of these commands while logs are streaming.</p>
+<table class="options">
+  <thead><tr><th scope="col">Input</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>/?</code></th><td>List attached services.</td></tr>
+    <tr><th scope="row"><code>/SERVICE</code></th><td>Show every replica of that service.</td></tr>
+    <tr><th scope="row"><code>/</code></th><td>Show all services.</td></tr>
+    <tr><th scope="row">Ctrl+D</th><td>Close the filter and restore all services.</td></tr>
+  </tbody>
+</table>

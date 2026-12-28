@@ -1,0 +1,14 @@
+<p>Wick implements Compose directly. Project options precede the subcommand. See <a href="compose-file.html">Compose file reference</a> for file attributes and Wick-specific syntax.</p>
+
+<h2 id="progress">Progress output</h2>
+<table class="options">
+  <thead><tr><th scope="col">Option</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>--progress=auto</code></th><td>Choose output based on the terminal (default).</td></tr>
+    <tr><th scope="row"><code>--progress=plain</code></th><td>Print action lines and full build logs.</td></tr>
+    <tr><th scope="row"><code>--progress=json</code></th><td>Emit structured events with individual layer IDs and byte counts.</td></tr>
+    <tr><th scope="row"><code>--progress=quiet</code></th><td>Suppress progress output.</td></tr>
+  </tbody>
+</table>
+<p>Wick accepts the progress option after pull, up, start, stop, restart, down and watch as well.</p>
+<pre>wick compose --progress=json up -d</pre>

@@ -1,0 +1,11 @@
+<p>Wick uses the Compose specification. This reference describes Wick's supported attributes, syntax and limits.</p>
+<p>Partial support covers some forms of an attribute. The <a href="compatibility.html">compatibility report</a> includes the complete inventory and test coverage.</p>
+<h2 id="top-level">Top-level elements</h2>
+$project_fields
+
+<h2 id="name"><code>name</code></h2>
+<p>Set the project name. The <code>-p</code> option takes precedence, followed by <code>COMPOSE_PROJECT_NAME</code>, the top-level name field and the directory fallback.</p>
+<pre class="yaml">name: demo</pre>
+
+<h2 id="version"><code>version</code></h2>
+<p>Wick ignores the legacy version field.</p>

@@ -1,0 +1,6 @@
+<p>BuildKit runs in a separate VM launched on first use. It can build ARM64 and AMD64 images. Wick can run ARM64 containers.</p>
+<pre>wick buildx create ci --use
+wick buildx use wick-native</pre>
+<p>Wick profiles share the BuildKit worker and cache. Removing a profile keeps the cache. The default <code>wick-native</code> profile automatically loads tagged ARM64 builds. Named profiles keep results in cache unless an output is specified.</p>
+<p>Use <code>--builder NAME</code> to choose a local profile or a Docker context pointing at Wick.</p>
+<p>See <a href="$repo/blob/main/agents/BUILDER.md">builder behavior and limitations</a> for more detail.</p>

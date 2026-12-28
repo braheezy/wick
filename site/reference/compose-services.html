@@ -1,0 +1,276 @@
+<p>Use this page to check which service attributes Wick accepts and the limits on supported forms. Follow the upstream links for attributes without an example here.</p>
+
+<details class="attribute-index" id="attributes">
+  <summary>All service attributes and support</summary>
+  $service_fields
+</details>
+
+<h2 id="build"><code>build</code></h2>
+<p>Build a service image with the shared BuildKit VM. See <a href="$repo/blob/main/agents/COMPOSE.md#building-services">build support</a> for limitations.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">services:
+  web:
+    build: ./web</pre>
+<h3>Long syntax</h3>
+<pre class="yaml">services:
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      args:
+        MODE: dev</pre>
+
+<h2 id="cap_add"><code>cap_add</code></h2>
+<p>Grant Linux capabilities. Wick supports NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    cap_add:
+      - NET_BIND_SERVICE</pre>
+
+<h2 id="cap_drop"><code>cap_drop</code></h2>
+<p>Drop capabilities. Wick accepts only ALL.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    cap_drop:
+      - ALL</pre>
+
+<h2 id="depends_on"><code>depends_on</code></h2>
+<p>Order startup and shutdown around dependencies. Wick supports startup, health checks and successful completion conditions. Optional dependencies and restart propagation are unsupported.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    depends_on:
+      - db
+  db:
+    image: postgres:18</pre>
+<p>Waits for db to start before starting app.</p>
+<h3>Long syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  migrate:
+    image: alpine
+    command: ["true"]</pre>
+<p>Use <code>service_healthy</code> to wait for a dependency's configured health check.</p>
+
+<h2 id="deploy"><code>deploy</code></h2>
+<p>Wick reads local resource limits from the deploy section. Distributed scheduling and other deploy settings are outside the supported subset.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 256M
+          pids: 64</pre>
+
+<h2 id="develop"><code>develop</code></h2>
+<p>Watch local files and update running services. Wick supports rebuild, restart, sync, sync+restart and sync+exec. Symlinks and empty directories are skipped.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    develop:
+      watch:
+        - action: sync
+          path: ./src
+          target: /app/src
+          initial_sync: true</pre>
+<p>Use <a href="cli-compose-watch.html">wick compose watch</a> to start a watch session.</p>
+
+<h2 id="env_file"><code>env_file</code></h2>
+<p>Load container environment variables from files relative to the Compose file. Wick accepts files up to 256 KiB. Later files override earlier ones, and environment entries take precedence.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    env_file: app.env</pre>
+<h3>Long syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    env_file:
+      - path: app.env
+      - path: local.env
+        required: false
+        format: raw</pre>
+<p>Raw format preserves the value after the equals sign. A missing optional file is skipped.</p>
+
+<h2 id="environment"><code>environment</code></h2>
+<p>Set container environment variables. Wick supports mapping and list forms. A bare name inherits the project value if available. The engine accepts up to 64 process environment entries.</p>
+<h3>List syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    environment:
+      - MODE=dev
+      - REGION</pre>
+<h3>Mapping syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    environment:
+      MODE: dev
+      REGION:</pre>
+<p>For credentials, see <a href="compose-secrets.html">secrets</a>.</p>
+
+<h2 id="extends"><code>extends</code></h2>
+<p>Inherit settings from a local service or another local Compose file. External files contribute the requested service and its ancestors. Remote files and stdin are unsupported.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+  worker:
+    extends: app</pre>
+<h3>Long syntax</h3>
+<pre class="yaml">services:
+  worker:
+    extends:
+      file: templates/base.yaml
+      service: common</pre>
+<p>Declare resources and dependency services referenced by inherited definitions in the consuming project.</p>
+
+<h2 id="extra_hosts"><code>extra_hosts</code></h2>
+<p>Add names to the container hosts file. Wick supports host-gateway on the private IPv4 bridge. IPv6 entries provide name lookup only.</p>
+<h3>List syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    extra_hosts:
+      - dev.test=192.0.2.8
+      - gateway.test=host-gateway</pre>
+<h3>Mapping syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    extra_hosts:
+      dev.test: "192.0.2.8"
+      gateway.test: host-gateway</pre>
+
+<h2 id="healthcheck"><code>healthcheck</code></h2>
+<p>Check service readiness. Dependencies can wait for a successful health check through the service_healthy condition.</p>
+<pre class="yaml">services:
+  db:
+    image: postgres:18
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      interval: 5s
+      timeout: 2s
+      retries: 3</pre>
+
+<h2 id="labels"><code>labels</code></h2>
+<p>Attach metadata to a service's containers. Wick adds its Compose ownership labels.</p>
+<h3>List syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    labels:
+      - com.example.role=worker</pre>
+<h3>Mapping syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    labels:
+      com.example.role: worker</pre>
+
+<h2 id="network_mode"><code>network_mode</code></h2>
+<p>Select a networking mode. Wick accepts host and none. Use <a href="#networks">networks</a> for ordinary isolated bridges.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    network_mode: none</pre>
+
+<h2 id="networks"><code>networks</code></h2>
+<p>Attach a service to private bridges. Wick supports a limited multi-bridge layout. See <a href="compose-networks.html">network declarations and limits</a>.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    networks: [backend]
+networks:
+  backend: {}</pre>
+<h3>Long syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    networks:
+      backend: {}
+networks:
+  backend: {}</pre>
+
+<h2 id="ports"><code>ports</code></h2>
+<p>Publish container ports on the Mac. Omitting the host address makes the port reachable from the LAN. Wick accepts loopback and wildcard IPv4 host addresses and fixed port numbers.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8080:80"</pre>
+<h3>Long syntax</h3>
+<p>Wick currently accepts only short port syntax. Long syntax is unsupported.</p>
+
+<h2 id="secrets"><code>secrets</code></h2>
+<p>Mount declared secrets under /run/secrets. Wick defaults to UID and GID zero with mode 0444. Targets are a filename or a full path within that directory.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    secrets: [token]
+secrets:
+  token:
+    environment: HOST_TOKEN</pre>
+<h3>Long syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    secrets:
+      - source: token
+        target: key
+        uid: "65534"
+        gid: "65534"
+        mode: 0400
+secrets:
+  token:
+    environment: HOST_TOKEN</pre>
+<p>To deliver a secret through an environment variable instead, see <a href="compose-secret-env.html">x-wick-secret-env</a>.</p>
+
+<h2 id="stop_grace_period"><code>stop_grace_period</code></h2>
+<p>Set the time allowed for graceful shutdown. Wick accepts zero to 30 whole seconds, with a default of ten seconds.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    stop_grace_period: 5s</pre>
+
+<h2 id="user"><code>user</code></h2>
+<p>Select the process identity. Wick rejects an explicitly configured UID of zero.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    user: "65534:65534"</pre>
+
+<h2 id="volumes"><code>volumes</code></h2>
+<p>Mount host directories or storage volumes into the container. Wick accepts up to eight mounts per container. See <a href="architecture.html#storage">storage</a> for shared Mac paths.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    volumes:
+      - ./src:/app:ro</pre>
+<h3>Long syntax</h3>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    volumes:
+      - type: bind
+        source: ./src
+        target: /app
+        read_only: true
+        bind:
+          create_host_path: false</pre>
+<p>With long syntax, set create_host_path to false to require an existing source. Use <a href="compose-volumes.html">named volumes</a> for persistent guest data.</p>

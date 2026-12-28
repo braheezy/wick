@@ -1,26 +1,159 @@
-<h1>Wick and Wisp</h1>
-<p class="lead">Wick manages containers. Wisp runs the ARM64 Linux VM they share. Both are written in Zig and run on Apple Silicon.</p>
-<p>Wisp is an embeddable virtual machine monitor. It calls <a href="https://developer.apple.com/documentation/hypervisor">Apple’s Hypervisor.framework</a> directly. You can <a href="$repo/blob/main/agents/EMBED.md">boot Linux with Wisp</a> independently of Wick.</p>
+<h1>Wisp</h1>
+<p class="lead">Wisp is a virtual machine monitor (VMM) written in Zig for Apple Silicon Macs.</p>
+<p>Programs in Linux container images make system calls to the Linux kernel. macOS uses a different kernel, so Wick boots an ARM64 Linux virtual machine (VM) with Wisp. Containers run as Linux processes inside that VM.</p>
+<p>Wisp runs the VM. Wick’s engine manages images, containers and the Docker API. You can <a href="$repo/blob/main/agents/EMBED.md">embed Wisp in a Zig application</a> without using Wick.</p>
 
-<h2>From command to process</h2>
+<nav class="architecture-index" aria-label="On this page">
+  <ul>
+    <li><a href="#boot">Booting Linux</a></li>
+    <li><a href="#container-start">Starting a container</a></li>
+    <li><a href="#pid1">The guest agent</a></li>
+    <li><a href="#comparison">How the stacks compare</a></li>
+    <li><a href="#devices">Virtual devices and data transfer</a></li>
+    <li><a href="#storage">Where data lives</a></li>
+    <li><a href="#builds">Building images</a></li>
+    <li><a href="#networking">Networking</a></li>
+    <li><a href="#isolation">Isolation and scope</a></li>
+  </ul>
+</nav>
+
+<h2 id="boot">Booting Linux</h2>
+<p>Wisp uses the C interface of <a href="https://developer.apple.com/documentation/hypervisor">Hypervisor.framework</a> to create virtual CPUs and map guest memory. Apple Silicon runs the guest instructions directly on the processor. When Linux needs a virtual device or performs an operation that requires the host, control returns to Wisp. This is called a VM exit.</p>
+<p>Apple’s higher-level Virtualization.framework includes virtual devices. Wisp implements its virtual devices in Zig, so it can control how data moves between Linux and macOS.</p>
+<p>Wisp loads the Linux kernel, a small initial filesystem in memory (initramfs), and a device tree into guest memory. The device tree tells Linux where the CPUs, memory and devices are. Wisp sets the boot registers and starts the kernel directly. There is no firmware or bootloader in this path.</p>
+<p>Wick ships a Linux 6.12.121 kernel built with a fixed configuration for the guest. The repository pins the kernel source, configuration and build inputs, and checks the resulting artifacts against recorded SHA-256 hashes. See the <a href="$repo/blob/main/agents/KERNEL.md">kernel build instructions</a> for details.</p>
+
+<h2 id="container-start">Starting a container</h2>
+<p>When you run this command, Wick uses the same Engine API that Docker clients use.</p>
 <pre>wick run --rm alpine echo hello</pre>
-<ol class="flow">
-  <li><strong>Mac client</strong><p>The Wick CLI starts the engine if needed and sends the request over <code>~/.wick/docker.sock</code>. Docker clients can use the same socket.</p></li>
-  <li><strong>Wisp</strong><p>On a cold start, Wisp boots the ARM64 kernel directly. It supplies virtual CPUs, memory and devices for storage, networking and communication with the guest.</p></li>
-  <li><strong>Wick engine</strong><p>The engine resolves the image, checks its local store and fetches missing layers. It prepares the container’s mounts, network and process settings.</p></li>
-  <li><strong>Linux guest</strong><p>Wick’s guest agent prepares a container filesystem and starts the command in Linux namespaces. Wick returns output and exit status to the client. The VM can stay up for the next command.</p></li>
-</ol>
-<p>Containers in the same VM share a Linux kernel. Wick targets local development. Isolation against hostile workloads hasn’t been established. See the <a href="$repo/blob/main/agents/SECURITY.md">security model</a>.</p>
+<figure class="request-path" aria-label="Path of a container start request through the host and guest">
+  <div class="request-zone">
+    <h3>macOS</h3>
+    <ol>
+      <li>Wick or Docker CLI</li>
+      <li><code>~/.wick/docker.sock</code></li>
+      <li>Wick engine</li>
+    </ol>
+    <p>Wisp runs the VM and its devices.</p>
+  </div>
+  <div class="request-bridge">Virtio control channel through the VM boundary</div>
+  <div class="request-zone">
+    <h3>Linux VM</h3>
+    <ol>
+      <li>Wick guest agent (PID 1)</li>
+      <li>Container launcher</li>
+      <li><code>echo hello</code> inside Alpine</li>
+    </ol>
+  </div>
+  <figcaption>The request travels from the client to the guest. Output and exit status travel back to the client.</figcaption>
+</figure>
+<p>The Wick CLI starts the engine if necessary and sends it HTTP requests over a local Unix socket. The engine resolves Alpine's image manifest and downloads any missing layers. Cached images can be reused.</p>
+<p>Wick sends a start request to the guest agent. The agent prepares a filesystem and starts the requested program. On exit, Wick returns the program's output and status. The VM can remain running for the next request, so a warm launch skips the Linux boot.</p>
+
+<h2 id="pid1">The guest agent</h2>
+<p>Linux starts one userspace process after the kernel boots. Its process ID is 1, so it is called PID 1. On a typical Linux system this is an init system such as systemd. Wick supplies a small Zig program as <code>/init</code> in the initramfs.</p>
+<p>The program mounts the guest filesystems, opens the control channel to the host, and runs the Wick guest agent. The agent manages the pool of running containers. It receives requests to create, start, stop or inspect a container, and streams output back to macOS.</p>
+<p>To launch a container, Wick prepares an image root with a writable layer. Linux namespaces give the container a separate view of resources such as process IDs, mounts and networking. Linux control groups (cgroups) track resource use and enforce CPU, memory and process limits. Wick sets up these resources and runs the image's command using Linux system calls.</p>
+<p>PID 1 also adopts and reaps orphaned processes. When a container can see the VM’s process IDs, a separate supervisor tracks workload exits. This keeps the exit status associated with the right container.</p>
+<p>Wick does not need Docker Engine, containerd or runc in the application VM. Its guest agent and container launchers perform that work. The builder VM, described below, is separate.</p>
+<p>Read the <a href="$repo/blob/main/guest/init.zig">init program</a>, the <a href="$repo/blob/main/src/wick/agent.zig">guest agent</a> and the <a href="$repo/blob/main/agents/DETACHED.md">container lifecycle notes</a> for implementation details.</p>
+
+<h2 id="comparison">How the stacks compare</h2>
+<p>Wick, Kiri and Colima all run Linux containers inside a VM on macOS. They differ in how they run the VM and which processes manage the containers. The following diagram shows the main components for a single application VM.</p>
+
+<figure class="stack-comparison" aria-label="Software components on macOS and in Linux for Wick, Kiri and Colima with the Docker runtime">
+  <div class="stack-columns">
+    <section class="runtime-stack wick-stack">
+      <h3>Wick</h3>
+      <div class="stack-host">
+        <p class="stack-location">macOS</p>
+        <div class="stack-layer">Wick / Docker CLI</div>
+        <div class="stack-layer">Wick engine<br><small>Docker API</small></div>
+        <div class="stack-layer">Wisp (Zig)<br><small>Hypervisor.framework</small></div>
+      </div>
+      <div class="stack-guest">
+        <p class="stack-location">Linux VM</p>
+        <div class="stack-layer guest-agent">Wick agent<br><small>Zig PID 1</small></div>
+        <div class="stack-layer guest-agent">Container launcher</div>
+        <div class="stack-process">Container processes</div>
+        <div class="stack-kernel">Linux kernel</div>
+      </div>
+    </section>
+    <section class="runtime-stack">
+      <h3>Kiri</h3>
+      <div class="stack-host">
+        <p class="stack-location">macOS</p>
+        <div class="stack-layer">Docker CLI</div>
+        <div class="stack-layer">Kiri daemon (Rust)<br><small>Docker API</small></div>
+        <div class="stack-layer">Kiri VMM / Apple VMM<br><small>Hypervisor.framework or Virtualization.framework</small></div>
+      </div>
+      <div class="stack-guest">
+        <p class="stack-location">Linux VM</p>
+        <div class="stack-layer guest-agent"><code>kiri-init</code><br><small>Rust PID 1</small></div>
+        <div class="stack-process">Container processes</div>
+        <div class="stack-kernel">Linux kernel</div>
+      </div>
+    </section>
+    <section class="runtime-stack">
+      <h3>Colima</h3>
+      <div class="stack-host">
+        <p class="stack-location">macOS</p>
+        <div class="stack-layer">Docker CLI</div>
+        <div class="stack-layer">Colima + Lima<br><small>VM management / socket forwarding</small></div>
+        <div class="stack-layer">Apple VMM<br><small>Virtualization.framework (VZ)</small></div>
+      </div>
+      <div class="stack-guest">
+        <p class="stack-location">Linux VM</p>
+        <div class="stack-layer">Linux init system</div>
+        <div class="stack-layer">dockerd</div>
+        <div class="stack-layer">containerd</div>
+        <div class="stack-layer">containerd-shim / runc</div>
+        <div class="stack-process">Container processes</div>
+        <div class="stack-kernel">Linux kernel</div>
+      </div>
+    </section>
+  </div>
+  <figcaption>Colima configuration shown uses Docker with VZ. Kiri supports both Apple virtualization frameworks, with defaults that depend on the release and platform. The diagram groups components by where they run. It omits build workers and auxiliary services.</figcaption>
+</figure>
+
+<h3>Kiri</h3>
+<p>Kiri follows a similar application container design. A Rust daemon on the Mac serves the Docker API. It communicates with a Rust PID 1 program over vsock, a socket interface that crosses the VM boundary. The guest program starts and supervises the containers directly. <a href="https://docs.runkiri.com/kiri-runtime/how-it-works/">Kiri architecture</a></p>
+
+<h3>Colima</h3>
+<p>Colima uses Lima to boot and configure the Linux VM. With the Docker runtime, Docker Engine runs in the guest. Docker Engine delegates container lifecycle to containerd, which uses a shim to supervise a container and runc to set it up. Colima also supports other runtimes and VM backends. <a href="https://colima.run/docs/configuration/">Colima configuration</a>, <a href="https://github.com/abiosoft/colima/blob/main/docs/FAQ.md">Colima and Lima</a>, <a href="https://docs.docker.com/engine/daemon/alternative-runtimes/">Docker runtimes</a></p>
+
+<p>Container startup time also depends on how the components communicate. The image cache, VM state and filesystem also affect the result. See the <a href="benchmarks.html">benchmark measurements</a> for actual timings.</p>
+
+<h2 id="devices">Virtual devices and data transfer</h2>
+<p>Linux needs access to disks, files and the network. Wisp provides devices using Virtio, a standard interface between a virtual machine and its host. The devices expose control registers in guest memory. Linux drivers pass requests through shared queues called descriptor rings. Each descriptor identifies a region of guest memory that the device can read or write.</p>
+<p>Wisp checks the descriptor lengths and memory addresses before processing a request. Device workers handle operations such as disk access and file sharing. The guest and host can exchange more data per notification when requests are batched. Fewer VM exits and less copying can reduce latency.</p>
+<dl class="device-list">
+  <dt>Virtio console</dt><dd>A control channel for requests, responses and stream coordination between Wick and the guest agent.</dd>
+  <dt>Virtio block</dt><dd>Guest disk devices backed by sparse files on the Mac.</dd>
+  <dt>VirtioFS</dt><dd>Access to permitted directories on the Mac from Linux.</dd>
+  <dt>Virtio net</dt><dd>A network interface for the guest, backed by host networking.</dd>
+</dl>
+<p>See the <a href="$repo/tree/main/src/wisp/virtio">device implementations</a> and <a href="$repo/blob/main/agents/NOTES.md#7-virtual-devices">device design notes</a>.</p>
 
 <h2 id="storage">Where data lives</h2>
-<p>The mount source determines whether changes show up on your Mac. These defaults describe the <a href="$repo/tree/main">main branch</a>.</p>
+<p>The location where a file lives affects both its lifetime and performance. Wick uses different storage for images, container changes, Mac files and persistent volumes.</p>
+<h3>Images and writable layers</h3>
+<p>Wick stores downloaded image layers on the Mac. The guest extracts and verifies layers into shared image bases on its disk. Linux OverlayFS combines a base with a writable layer for each container. Containers can share the base without sharing changes to the root filesystem.</p>
+<p>Stopping the engine discards these writable layers. Downloaded image layers remain cached for the next VM.</p>
 <h3>Mac directories</h3>
-<p>By default, binds under your home directory, <code>/Volumes</code> and <code>/tmp</code> use VirtioFS. Writes to a writable bind change the files on your Mac.</p>
+<p>By default, binds under your home directory, <code>/Volumes</code> and <code>/tmp</code> use VirtioFS. Writes to a writable bind change the files on your Mac. File sharing is subject to the engine's path grants.</p>
 <h3>Guest storage</h3>
-<p>Named volumes and ordinary bind paths outside the shared roots, such as <code>/etc/pihole</code>, use a persistent ext4 disk. A container’s writable layer is temporary. Keep databases in a volume.</p>
-<h3>Image builds</h3>
-<p>Wick starts <a href="https://github.com/moby/buildkit">BuildKit</a> in a separate VM on demand. Its cache and idle shutdown are independent of running containers.</p>
+<p>Named volumes and ordinary bind paths outside the shared roots, such as <code>/etc/pihole</code>, use a persistent ext4 disk. Keep databases and other persistent application data in a volume.</p>
 
-<h2>Networking</h2>
+<h2 id="builds">Building images</h2>
+<p>Wick launches another Wisp VM for <a href="https://github.com/moby/buildkit">BuildKit</a> on demand. BuildKit manages its snapshots and build cache on a separate disk. The builder VM can shut down while application containers continue to run.</p>
+<p>BuildKit uses QEMU user-mode emulation for AMD64 build steps. It can produce AMD64 images, but Wick's application VM only runs ARM64 containers. See the <a href="$repo/blob/main/agents/BUILDER.md">builder implementation</a>.</p>
+
+<h2 id="networking">Networking</h2>
+<p>Wick provides private Linux bridge networks and routes traffic between the VM and Mac. A network adapter inside Linux sends packets through Virtio-net. The host uses libslirp to provide IPv4 network access.</p>
 <p>Wick forwards published ports from the Mac to the guest. A mapping like <code>8080:80</code> listens on all IPv4 interfaces, including the LAN. Use <code>127.0.0.1:8080:80</code> to keep a development server local.</p>
-<p>Explore the <a href="$repo/tree/main/src/wick">Wick source</a> and <a href="$repo/tree/main/src/wisp">Wisp source</a>.</p>
+
+<h2 id="isolation">Isolation and scope</h2>
+<p>Containers in the same VM share one Linux kernel. Linux namespaces and cgroups separate container resources, while the hypervisor controls guest memory. Wick decides which files, disks, sockets and networks the workload can access.</p>
+<p>Wisp and Wick target local development on Apple Silicon. Wisp supports ARM64 Linux guests. Wick has not established isolation against hostile workloads. Read the <a href="$repo/blob/main/agents/SECURITY.md">security model</a> and <a href="compatibility.html">compatibility reference</a> for the current boundaries.</p>
+<p>Explore the <a href="$repo/tree/main/src/wisp">Wisp source</a> and <a href="$repo/tree/main/src/wick">Wick source</a>.</p>

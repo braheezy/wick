@@ -20,6 +20,7 @@ class Document(HTMLParser):
         self.links = []
         self.anchors = set()
         self.current = []
+        self.reference_current = []
         self.terms = []
         self.stat = {}
         self.mode = None
@@ -32,14 +33,16 @@ class Document(HTMLParser):
             self.anchors.add(attr["id"])
         if attr.get("aria-current") == "page":
             self.current.append(attr["href"])
+        if attr.get("aria-current") == "location":
+            self.reference_current.append(attr["href"])
         for key in ("href", "src"):
             if key in attr:
                 self.links.append(urlsplit(attr[key]))
         if tag == "table":
-            self.mode = attr["data-stat"]
-        if tag == "tbody":
+            self.mode = attr.get("data-stat")
+        if tag == "tbody" and self.mode:
             self.stat.setdefault(self.mode, 0)
-        if tag == "td" and "aria-hidden" in attr:
+        if tag == "td" and self.mode and "aria-hidden" in attr:
             self.stat[self.mode] += 1
         if attr.get("class") == "entry":
             self.terms.append(tag)
@@ -51,17 +54,26 @@ class ComposeFlags(HTMLParser):
         super().__init__()
         self.flags = {}
         self.text = []
+        self.depth = 0
         self.feed((OUT / "compose.html").read_text())
         self.close()
 
     def handle_starttag(self, tag, attrs):
-        if tag in ("summary", "dt", "dd"):
+        if tag == "div":
+            if self.depth or dict(attrs).get("id") == "compose-flags":
+                self.depth += 1
+        if self.depth and tag in ("summary", "dt", "dd"):
             self.text.clear()
 
     def handle_data(self, data):
-        self.text.append(data)
+        if self.depth:
+            self.text.append(data)
 
     def handle_endtag(self, tag):
+        if not self.depth:
+            return
+        if tag == "div":
+            self.depth -= 1
         if tag == "summary":
             self.command = "".join(self.text)
             self.flags[self.command] = {}
@@ -92,7 +104,7 @@ class LocalEditor(unittest.TestCase):
                 dev.save(dict(edit, page="../index"))
 
     def test_static_output(self):
-        for page in PAGES:
+        for page in build.page_names(build.reference_values(inventory())):
             html = (OUT / (page + ".html")).read_text()
             self.assertNotIn("data-copy", html)
             self.assertNotIn("/_copy.js", html)
@@ -100,10 +112,14 @@ class LocalEditor(unittest.TestCase):
 
 class PublishedSite(unittest.TestCase):
     def test_navigation(self):
-        pages = {key + ".html": Document(OUT / (key + ".html")) for key in PAGES}
+        topics = build.manual.pages(inventory())
+        pages = {key + ".html": Document(OUT / (key + ".html")) for key in (*PAGES, *topics)}
+        top = {key + ".html" for key in PAGES}
         for name, page in pages.items():
-            self.assertEqual(page.current, [name])
-            self.assertTrue(pages.keys() <= {link.path for link in page.links})
+            topic = topics.get(name[:-5])
+            self.assertEqual(page.current, [topic.parent + ".html" if topic else name])
+            self.assertEqual(page.reference_current, [name] if topic else [])
+            self.assertTrue(top <= {link.path for link in page.links})
             for link in page.links:
                 if link.scheme == "https":
                     continue
@@ -119,10 +135,20 @@ class PublishedSite(unittest.TestCase):
         self.assertEqual([row["workload"] for row in rows], list(WORKLOADS))
         data = measurements()
         for row in rows:
-            unit, wick, kiri = data[row["workload"]]
-            self.assertEqual(list(row.values())[1:], [unit, *map(str, wick + kiri)])
-        self.assertEqual(Document(OUT / "benchmarks.html").stat,
-                         {"median": len(rows), "tail": len(rows)})
+            unit, wick, kiri, colima = data[row["workload"]]
+            self.assertEqual(list(row.values())[1:], [unit, *map(str, wick + kiri + colima)])
+        page = OUT / "benchmarks.html"
+        self.assertEqual(Document(page).stat, {"median": len(rows), "tail": len(rows)})
+        self.assertEqual(list(rows[0])[-2:], ["colima_median", "colima_tail"])
+        html = page.read_text()
+        self.assertIn("<th>Wick</th><th>Kiri</th><th>Colima</th>", html)
+        self.assertEqual(html.count('<i style="width:'), 2 * 3 * len(rows))
+
+    def test_benchmark_tables_match_samples(self):
+        from benchmark_docs import render
+        data = measurements()
+        for path, short in [("README.md", True), ("agents/BENCHMARKS.md", False)]:
+            self.assertIn(render(data, short), (build.ROOT / path).read_text())
 
     def test_inventory(self):
         data = json.loads((OUT / "compatibility.json").read_text())
@@ -143,7 +169,14 @@ class PublishedSite(unittest.TestCase):
             if flags:
                 name = "(global flags)" if key == "global" else key
                 expected["compose " + name] = flags
+        # Extensions must be searchable without affecting the upstream totals.
+        _, _, extra = build.manual.prepare(inventory())
+        for key, flags in extra.items():
+            expected.setdefault("compose " + key, {}).update(
+                {"--" + flag: "Wick option" for flag in flags})
         self.assertEqual(ComposeFlags().flags, expected)
+        self.assertIn("--log-filter", expected["compose up"])
+        self.assertIn("--page", expected["compose cat"])
 
 
 if __name__ == "__main__":

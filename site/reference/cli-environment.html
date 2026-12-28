@@ -1,0 +1,9 @@
+<table class="options">
+  <thead><tr><th scope="col">Variable</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row" id="build-retries"><code>WICK_BUILD_RETRIES</code></th><td>Retries for transient registry metadata failures during builds. Accepts integers from 0 to 5 (default 2). Retries stop once build steps or exports have begun.</td></tr>
+    <tr><th scope="row"><code>PAGER</code></th><td>Pager used by <code>wick compose cat</code> (default <code>less -R</code>).</td></tr>
+    <tr><th scope="row"><code>NO_COLOR</code></th><td>Disable terminal colors in auto mode.</td></tr>
+  </tbody>
+</table>
+<pre>WICK_BUILD_RETRIES=3 wick compose up -d</pre>

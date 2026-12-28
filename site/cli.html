@@ -1,44 +1,43 @@
-<h1>Wick CLI</h1>
-<p class="lead">Manage the VM, inspect a Compose project and filter logs with Wick.</p>
-<p>These examples follow <a href="$repo/tree/main">main</a>. Log filtering and layer progress may be newer than your installed release. Run <code>wick compose up --help</code> to check local options.</p>
-<p>For shared commands, see the <a href="https://docs.docker.com/reference/cli/docker/">Docker CLI</a> and <a href="https://docs.docker.com/reference/cli/docker/compose/">Compose</a> references. Check <a href="compatibility.html">Wick’s compatibility report</a> for differences.</p>
+<p>Wick-specific commands and options. For shared commands, see the <a href="https://docs.docker.com/reference/cli/docker/">Docker</a>, <a href="https://docs.docker.com/reference/cli/docker/compose/">Compose</a> and <a href="https://docs.docker.com/reference/cli/docker/buildx/">Buildx</a> references and Wick’s <a href="compatibility.html">compatibility matrix</a>.</p>
 
-<h2>Check the engine</h2>
-<p>Wick starts the VM when a command needs it. Checking status leaves a stopped VM asleep.</p>
-<pre>wick engine status
-wick engine doctor</pre>
-<p>Use <code>wick engine logs</code> for recent engine messages and <code>wick engine socket</code> for the local API socket path.</p>
+<h2 id="engine">Engine</h2>
+<p>Wick starts a Linux VM as needed. An empty VM shuts down after ten idle minutes by default.</p>
+<table class="options">
+  <thead><tr><th scope="col">Command</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr id="engine-autostart"><th scope="row"><a href="cli-engine-autostart.html"><code>engine autostart</code></a></th><td>Control startup at macOS login.</td></tr>
+    <tr id="engine-config"><th scope="row"><a href="cli-engine-config.html"><code>engine config</code></a></th><td>View or change VM defaults.</td></tr>
+    <tr id="engine-doctor"><th scope="row"><a href="cli-engine-doctor.html"><code>engine doctor</code></a></th><td>Check the installation.</td></tr>
+    <tr id="engine-logs"><th scope="row"><a href="cli-engine-logs.html"><code>engine logs</code></a></th><td>Read engine logs.</td></tr>
+    <tr id="engine-provision"><th scope="row"><a href="cli-engine-provision.html"><code>engine provision</code></a></th><td>Provision a builder disk.</td></tr>
+    <tr id="engine-restart"><th scope="row"><a href="cli-engine-restart.html"><code>engine restart</code></a></th><td>Restart the engine.</td></tr>
+    <tr id="engine-socket"><th scope="row"><a href="cli-engine-socket.html"><code>engine socket</code></a></th><td>Print the Docker socket address.</td></tr>
+    <tr id="engine-start"><th scope="row"><a href="cli-engine-start.html"><code>engine start</code></a></th><td>Start the engine.</td></tr>
+    <tr id="engine-status"><th scope="row"><a href="cli-engine-status.html"><code>engine status</code></a></th><td>Show engine and builder status.</td></tr>
+    <tr id="engine-stop"><th scope="row"><a href="cli-engine-stop.html"><code>engine stop</code></a></th><td>Shut down the engine.</td></tr>
+  </tbody>
+</table>
 
-<h2>Set VM resources</h2>
-<p>The engine defaults to two CPUs, 8 GiB of memory and a ten-minute idle timeout. To change the CPU and memory allocations, save new settings.</p>
-<pre>wick engine config --cpus 4 --memory 4G --idle-seconds 600</pre>
-<p>Set <code>--idle-seconds 0</code> to disable idle shutdown. To start at login, run <code>wick engine autostart on</code>. Use <code>off</code> to undo it.</p>
-<p>Apply resource changes with <code>wick engine restart</code> after stopping workloads. <strong>Restarting discards container state</strong>, including writable layers. Images and named volumes persist.</p>
+<h2 id="compose">Compose</h2>
+<p>Browse the <a href="cli-compose.html">Compose CLI reference</a> or <a href="compose-file.html">Compose file reference</a>.</p>
+<table class="options">
+  <thead><tr><th scope="col">Command</th><th scope="col">Wick feature</th></tr></thead>
+  <tbody>
+    <tr id="compose-cat"><th scope="row"><a href="cli-compose-cat.html"><code>compose cat</code></a></th><td>Display source with syntax highlighting.</td></tr>
+    <tr id="logs"><th scope="row"><a href="cli-compose-logs.html"><code>compose logs</code></a></th><td>Interactive log filtering.</td></tr>
+    <tr id="compose-plan"><th scope="row"><a href="cli-compose-plan.html"><code>compose plan</code></a></th><td>Preview startup.</td></tr>
+    <tr id="progress"><th scope="row"><a href="cli-compose-pull.html"><code>compose pull</code></a></th><td>Layer download progress.</td></tr>
+    <tr><th scope="row"><a href="cli-compose-up.html"><code>compose up</code></a></th><td>Interactive log filtering during startup.</td></tr>
+    <tr id="compose-watch"><th scope="row"><a href="cli-compose-watch.html"><code>compose watch</code></a></th><td>Additional startup options.</td></tr>
+  </tbody>
+</table>
 
-<h2>Limit file sharing</h2>
-<p>With the engine stopped, restrict access to the current directory for this session.</p>
-<pre>wick engine start --project-ro "$$PWD"</pre>
-<p>Use <code>--project-rw</code> if containers need to edit files on your Mac. See <a href="architecture.html#storage">where data lives</a>.</p>
-
-<h2>Preview a project</h2>
-<p>Read the base file without applying overrides or expanding variables. When piped, the command preserves the original bytes.</p>
-<pre>wick compose cat</pre>
-<p>Inspect the startup plan before creating containers.</p>
-<pre>wick compose plan</pre>
-<p>Pass a service name to narrow the plan to that service and its dependencies.</p>
-
-<h2 id="logs">Follow one service</h2>
-<p>Switch between services without stopping your log stream.</p>
-<pre>wick compose logs -f --log-filter</pre>
-<p>Type a command and press Enter. Hidden lines aren’t replayed when you switch back.</p>
-<dl>
-  <dt><code>/?</code></dt><dd>List attached services</dd>
-  <dt><code>/db</code></dt><dd>Show all replicas of the db service</dd>
-  <dt><code>/</code></dt><dd>Show every service</dd>
-</dl>
-
-<h2>Read pull progress</h2>
-<p>Each position represents a layer in image order. The percentage measures downloaded bytes.</p>
-<pre>wick compose pull --progress=layers</pre>
-<p><code>◆</code> cached &nbsp; <code>█</code> pulled &nbsp; <code>◒</code> active &nbsp; <code>─</code> waiting</p>
-<p>During builds, the terminal keeps three recent lines under each active step. Use <code>wick compose --progress plain build</code> for full output.</p>
+<h2>Other commands and settings</h2>
+<ul>
+  <li id="docker-setup"><a href="cli-docker-setup.html"><code>wick docker setup</code></a></li>
+  <li id="run-secret"><a href="cli-run.html"><code>wick run --secret</code></a></li>
+  <li id="compose-secret-env"><a href="compose-secret-env.html"><code>x-wick-secret-env</code></a></li>
+  <li id="builders"><a href="cli-builder-profiles.html">Builder profiles</a></li>
+  <li id="color"><a href="cli-color.html">Global options</a></li>
+  <li id="environment-variables"><a href="cli-environment.html">Environment variables</a></li>
+</ul>

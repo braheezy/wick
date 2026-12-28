@@ -54,16 +54,16 @@ header :focus-visible { outline-color: var(--ink); outline-offset: -2px }
 .home, .home img { display: block }
 .home img { width: 100%; height: auto }
 .home img + img { width: min(47%, 18vh); margin: 6% auto 0 }
-nav {
+header nav {
   display: grid;
   gap: clamp(.2rem, .9vh, .8rem);
   margin-top: clamp(1.25rem, 4vh, 3rem);
   font: 900 clamp(1.28rem, 2.15vw, 1.93rem)/1.16 var(--heavy);
   letter-spacing: -.014em;
 }
-nav a { padding: .17em .38em; color: white; text-decoration: none }
-nav a:hover { text-decoration: underline; text-underline-offset: .12em }
-nav [aria-current], .menu { background: var(--wax); color: var(--ink) }
+header nav a { padding: .17em .38em; color: white; text-decoration: none }
+header nav a:hover { text-decoration: underline; text-underline-offset: .12em }
+header nav [aria-current], .menu { background: var(--wax); color: var(--ink) }
 .menu { display: none }
 
 .page {
@@ -184,14 +184,14 @@ table { width: 100%; border-collapse: collapse; font-size: .91em; font-variant-n
 caption { text-align: left }
 body:has(fieldset:not([hidden])) caption { position: absolute; clip-path: inset(50%) }
 th, td { text-align: right; border-bottom: 1px solid var(--line); padding: .6em 0 }
-th:first-child { text-align: left; width: 29% }
+[data-stat] th:first-child { text-align: left; width: 29% }
 tbody th { font-weight: 500 }
-td:nth-child(2) { padding-inline: 1em }
-td:nth-last-child(-n+2) { width: 7em }
+[data-stat] td:nth-child(2) { padding-inline: 1em }
+[data-stat] td:nth-last-child(-n+3) { width: 7em }
 td.missing { font-size: .88em; color: var(--quiet) }
 i { display: block; height: .46em; background: var(--red) }
 i + i { margin-top: 4px; background: var(--ink) }
-thead th:nth-last-child(-n+2)::before {
+[data-stat] thead th:nth-last-child(-n+3)::before {
   content: "";
   display: inline-block;
   width: .75em;
@@ -199,12 +199,17 @@ thead th:nth-last-child(-n+2)::before {
   margin-right: .4em;
   background: var(--ink)
 }
-thead th:nth-last-child(2)::before { background: var(--red) }
+[data-stat] thead th:nth-last-child(3)::before { background: var(--red) }
+[data-stat] thead th:last-child::before, [data-stat] i:nth-child(3) { background: #387b87 }
+@media (max-width: 700px), (min-width: 821px) and (max-width: 1050px) {
+  [data-stat] th:nth-child(2), [data-stat] td:nth-child(2) { display: none }
+  [data-stat] thead th:nth-last-child(-n+3)::before { display: none }
+}
 
 @media (max-height: 710px) and (min-width: 821px) {
   .home img:first-child { max-width: 32vh; margin: auto }
   .home img + img { width: 15vh }
-  nav { font-size: 1.3rem; gap: .25rem }
+  header nav { font-size: 1.3rem; gap: .25rem }
 }
 @media (max-width: 820px) {
   body { display: block }
@@ -222,8 +227,8 @@ thead th:nth-last-child(2)::before { background: var(--red) }
   .home img + img { width: 2.8rem; margin: 0 }
   .menu { display: block; font: 900 1rem var(--heavy); padding: .75rem }
   .menu:not([hidden])[aria-expanded=false] + nav { display: none }
-  nav { width: 100%; margin: 1em 0 0; gap: 0 }
-  nav a { padding: .5em }
+  header nav { width: 100%; margin: 1em 0 0; gap: 0 }
+  header nav a { padding: .5em }
   .page { padding: 2rem 5%; font-size: 1.1rem }
   h1 { font-size: clamp(2.3rem, 8.2vw, 3.8rem) }
   h2 { font-size: clamp(1.7rem, 6.5vw, 2.6rem) }
@@ -241,14 +246,170 @@ thead th:nth-last-child(2)::before { background: var(--red) }
   .copy { padding: .8em }
   #compose-flags dl div { font-size: .94em; gap: .45em }
   table { font-size: clamp(.8rem, 3.7vw, 1rem) }
-  th:first-child { width: 31% }
-  td:nth-last-child(-n+2) { width: 26%; white-space: nowrap; padding-left: .55em }
-  td:nth-child(2) { padding-left: .4em; padding-right: 0 }
+  [data-stat] th:first-child { width: 31% }
+  [data-stat] td:nth-last-child(-n+3) { width: 23%; white-space: nowrap; padding-left: .25em }
+  [data-stat] td:nth-child(2) { padding-left: .4em; padding-right: 0 }
 }
 
 @media (max-width: 360px) {
   .copy { padding-inline: .56em }
-  th:nth-child(2), td:nth-child(2) { display: none }
-  th:first-child { width: 40% }
-  thead th:nth-last-child(-n+2)::before { display: none }
+  [data-stat] { font-size: .74rem }
+}
+
+.cli-reference > h1 { margin-top: 0 }
+.cli-reference > ul { padding-left: 1.25em }
+.cli-reference h3 { margin-top: 2em; border-top: 1px solid var(--line); padding-top: .8em }
+.cli-reference h3 code { font-weight: 600; font-size: .94em }
+.cli-reference dl { grid-template-columns: minmax(0, 13em) minmax(0, 1fr); gap: .75em 1em }
+@media (max-width: 620px) {
+  .cli-reference dl { grid-template-columns: 1fr; gap: .25em }
+  .cli-reference dd + dt { margin-top: .7em }
+}
+
+.cli-reference .options { table-layout: fixed; margin: 1em 0 }
+.cli-reference .options th, .cli-reference .options td {
+  text-align: left;
+  vertical-align: top;
+  padding: .6em .5em .6em 0;
+  overflow-wrap: anywhere;
+}
+.cli-reference .options th:first-child { width: 39% }
+@media (max-width: 620px) {
+  .cli-reference .options { font-size: .92em }
+  .cli-reference .options th:first-child { width: 44% }
+}
+
+/* Reference navigation lives beneath its section in the red sidebar. */
+.reference-nav {
+  margin: -.1em 0 .45em .8em;
+  padding-left: .7rem;
+  border-left: 1px solid #ffffff75;
+  font: 600 1rem/1.4 "Avenir Next", system-ui, sans-serif;
+  letter-spacing: 0;
+}
+header nav > a[aria-current]:has(+ .reference-nav a[aria-current]) {
+  background: transparent;
+  color: var(--wax);
+}
+.reference-nav a {
+  display: block;
+  padding: .22em .4em;
+  overflow-wrap: anywhere;
+}
+.reference-nav a[aria-current] { font-weight: 700 }
+.manual-group { margin: .15em 0 .45em }
+.manual-group > summary { padding: .3em .2em; cursor: pointer; color: white; font-weight: 700 }
+.manual-group ul { margin: .2em 0; padding-left: .65em; list-style: none }
+.manual-group li + li { margin-top: .1em }
+.manual-article { min-width: 0 }
+.manual-article > h1 { font-size: clamp(2.5rem, 4vw, 4rem); overflow-wrap: anywhere; text-wrap: wrap }
+.manual-description { font-size: 1.16em; color: var(--quiet); margin-top: 0 }
+.manual-article h2 { font-size: clamp(1.6rem, 2.5vw, 2.2rem) }
+.manual-article h3 { font: 700 1.12em/1.35 "Avenir Next", system-ui, sans-serif; border: 0; padding-top: 0; margin-top: 1.3em }
+.manual-article .upstream { margin-top: 2rem; font-size: .9em }
+.manual-article .field-table th:first-child { width: 31% }
+.manual-article .field-table th:nth-child(2) { width: 22% }
+.manual-article .field-table { margin-bottom: 2rem }
+.command-page { display: inline-block; margin: .6em 1em .7em 0; font-size: .92em }
+@media (min-width: 821px) {
+  header { display: flex; flex-direction: column; overflow: hidden }
+  header .home { flex: 0 0 auto }
+  header nav { min-height: 0; overflow-y: auto; align-content: start }
+}
+@media (max-width: 820px) {
+  .manual-article > h1 { font-size: clamp(2.1rem, 6vw, 3.2rem) }
+}
+@media (max-width: 620px) {
+  .manual-article .field-table { font-size: .82rem }
+  .manual-article .field-table th:first-child { width: 35% }
+  .manual-article .field-table th:nth-child(2) { width: 25% }
+}
+
+/* Architecture diagrams share the colors and typography of the reference. */
+.request-path, .stack-comparison { margin: 1.6rem 0 2rem }
+.request-path {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(6rem, .52fr) minmax(0, 1fr);
+  align-items: center;
+  gap: .75rem;
+  font-size: .9em;
+}
+.request-zone {
+  border: 1px solid var(--line);
+  padding: .75rem;
+  background: white;
+}
+.request-zone h3, .runtime-stack h3 { margin: 0 0 .65em; font-size: 1.12em }
+.request-zone ol { list-style: none; padding: 0; margin: 0 }
+.request-zone li {
+  background: var(--block);
+  padding: .45em .55em;
+  text-align: center;
+  line-height: 1.4;
+  margin: .3em 0;
+}
+.request-zone li + li { margin-top: 1.25em; position: relative }
+.request-zone li + li::before {
+  content: "↓";
+  position: absolute;
+  top: -1.25em;
+  left: calc(50% - .4em);
+  color: var(--quiet);
+}
+.request-zone p { margin: .7em 0 0; font-size: .85em }
+.request-bridge { text-align: center; font-weight: 600; font-size: .85em; color: var(--link) }
+.request-bridge::after { content: "→"; display: block; font-size: 1.8em; line-height: 1 }
+.request-path figcaption { grid-column: 1 / -1 }
+figcaption { margin-top: .65rem; font-size: .85em; line-height: 1.5; color: var(--quiet) }
+.stack-columns { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: .65rem; font-size: .82em }
+.runtime-stack {
+  display: grid;
+  grid-template-rows: subgrid;
+  grid-row: span 3;
+  gap: 0;
+}
+.runtime-stack h3 { padding: .4em 0; text-align: center; border-bottom: 2px solid var(--ink) }
+.wick-stack h3 { border-color: var(--red) }
+.stack-host, .stack-guest { display: flex; flex-direction: column; gap: .38em; padding: .5em }
+.stack-host { background: #f8f6f4 }
+.stack-guest { background: var(--block); border-top: 2px dashed #b8afa7 }
+.stack-location { margin: 0 0 .15em; font-weight: 700; font-size: .9em; color: var(--quiet) }
+.stack-layer {
+  border: 1px solid var(--line);
+  padding: .45em .4em;
+  text-align: center;
+  background: white;
+  line-height: 1.35;
+}
+.stack-layer small { font: inherit; font-size: .84em; margin-top: .25em; color: var(--quiet) }
+.wick-stack .stack-layer { border-color: #d8a99a }
+.wick-stack .guest-agent { background: #ffecaa; border-color: #e7bc39 }
+.stack-process {
+  border: 1px solid var(--ink);
+  padding: .55em .4em;
+  margin-top: auto;
+  text-align: center;
+  background: white;
+}
+.stack-kernel { background: var(--ink); color: white; text-align: center; padding: .35em; font-weight: 700 }
+.device-list { grid-template-columns: minmax(0, 9em) minmax(0, 1fr); gap: .75em 1em }
+@media (max-width: 700px) {
+  .request-path { grid-template-columns: 1fr }
+  .request-bridge::after { content: "↓" }
+  .stack-columns { display: grid; grid-template-columns: 1fr; gap: 1.5rem; font-size: .96em }
+  .runtime-stack { display: block; grid-row: auto }
+  .runtime-stack h3 { text-align: left }
+  .stack-host, .stack-guest { padding: .7em }
+  .stack-process { margin-top: .6em }
+  .device-list { grid-template-columns: 1fr; gap: .3em }
+  .device-list dd + dt { margin-top: .6em }
+}
+.manual-article .attribute-index { margin: 1.5rem 0; border-block: 1px solid var(--line); padding: .7rem 0 }
+.attribute-index summary { font-weight: 700 }
+.manual-group .field-links { font-size: .88em; margin-left: .3em; border-left: 1px solid #ffffff75 }
+.manual-article pre.yaml { white-space: pre; overflow-x: auto; overflow-wrap: normal }
+.architecture-index ul { padding-left: 1.25em; columns: 2; column-gap: 1.7em }
+.architecture-index li { break-inside: avoid; margin: .25em 0 }
+@media (max-width: 620px) {
+  .architecture-index ul { columns: 1 }
 }

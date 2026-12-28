@@ -1,0 +1,16 @@
+<p>Display the source Compose file with highlighting and automatic paging. The default is the base file. Use <code>-</code> for stdin. Piped output preserves the original bytes.</p>
+<h2>Options</h2>
+<table class="options">
+  <thead><tr><th scope="col">Option</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>-p, --page</code></th><td>Always page in a terminal.</td></tr>
+    <tr><th scope="row"><code>--no-page</code></th><td>Disable paging.</td></tr>
+    <tr><th scope="row"><code>-f, --file FILE</code></th><td>Read a single file.</td></tr>
+    <tr><th scope="row"><code>PAGER</code></th><td>Choose the pager (default <code>less -R</code>).</td></tr>
+  </tbody>
+</table>
+
+<h2>Examples</h2>
+<pre>wick compose cat
+wick compose cat -f compose.dev.yaml
+wick compose cat --no-page</pre>

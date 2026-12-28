@@ -1,0 +1,11 @@
+<p>Provision a BuildKit disk at an absolute path. Wick normally does this automatically.</p>
+<h2>Options</h2>
+<table class="options">
+  <thead><tr><th scope="col">Option</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>--archive FILE</code></th><td>Use a local, checksum-verified BuildKit archive.</td></tr>
+    <tr><th scope="row"><code>--gib N</code></th><td>Disk size from 1 to 128 GiB (default 16).</td></tr>
+    <tr><th scope="row"><code>--add-amd64-emulator</code></th><td>Add AMD64 build support to an existing builder. Wick installs QEMU at <code>DISK.qemu-x86_64</code> and leaves the disk unchanged. Omit <code>--gib</code> in this mode.</td></tr>
+  </tbody>
+</table>
+<p>See <a href="$repo/blob/main/agents/BUILDER.md#one-time-setup">builder provisioning</a> for standalone development.</p>

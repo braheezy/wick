@@ -1,0 +1,29 @@
+<h2 id="networks"><code>networks</code></h2>
+<p>Declare project networks. Wick supports private IPv4 bridges and reserves the pool for a multi-bridge project. External networks require a single-bridge layout.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    networks: [backend]
+networks:
+  backend:
+    driver: bridge
+    name: team.local</pre>
+<p>Wick recognizes driver, name, ipam and external. Use bridge as the driver. A network's default name combines the project name and network key.</p>
+
+<h2 id="external"><code>external</code></h2>
+<p>Use a network that already exists. Wick fails startup if the external network is missing.</p>
+<pre class="yaml">networks:
+  backend:
+    name: team.local
+    external: true</pre>
+<pre>wick network create team.local</pre>
+
+<h2 id="ipam"><code>ipam</code></h2>
+<p>Specify a private IPv4 subnet and gateway.</p>
+<pre class="yaml">networks:
+  backend:
+    ipam:
+      config:
+        - subnet: 10.75.0.0/24
+          gateway: 10.75.0.1</pre>
+<p>See <a href="$repo/blob/main/agents/COMPOSE.md#ipv4-address-management">IPv4 address management</a> for allocation limits.</p>

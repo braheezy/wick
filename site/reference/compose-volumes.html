@@ -1,0 +1,11 @@
+<h2 id="volumes"><code>volumes</code></h2>
+<p>Declare persistent named storage. Wick keeps named volumes on a guest ext4 disk that survives engine restarts.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    volumes:
+      - data:/data
+volumes:
+  data: {}</pre>
+<p>See <a href="compose-services.html#volumes">service volumes</a> for short and long mount syntax. An empty named volume receives the image directory's contents unless nocopy is enabled.</p>
+<p>Use <a href="cli-engine-config.html">wick engine config</a> to grow the volume disk.</p>

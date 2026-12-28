@@ -1,14 +1,13 @@
 <h1>Benchmarks</h1>
-<p class="lead">Warm workloads on an M3 Pro with 2 vCPUs and 8 GiB per VM.</p>
-<p>We tested Wick <a href="$repo/commit/51061ee">51061ee</a> and Kiri 0.3.3 with Docker CLI 29.10.2 on December 18, 2026.</p>
+<p class="lead">Warm containers on an $bench_host with 2 vCPUs and 8 GiB configured per VM.</p>
+<p>Measured $bench_date with Wick <a href="$repo/commit/$bench_wick">$bench_wick</a> (ReleaseSafe), Kiri $bench_kiri, Colima $bench_colima and Docker CLI $bench_docker.</p>
 <details class="method">
   <summary>Method and limitations</summary>
-  <p>Read each pair of bars separately. Each scale runs from zero to the larger value in that row. The slow tail shows p95 for latency and p05 for throughput.</p>
-  <p>Wick ran first, then Kiri, one engine at a time. Each workload had three warmups. We timed 30 samples per engine for CLI run, CLI exec and both API timings. The other workloads had five samples, so their slow tail is the worst observation.</p>
-  <p>The CLI launch test used a cached Alpine image and a running VM. It includes Docker client startup. The API tests call the engine directly.</p>
+  <p>Compare bars within a row. Each starts at zero and scales to the largest measurement in that row. The slow tail shows p95 for latency and p05 for throughput.</p>
+  <p>We timed one engine at a time, starting with Colima, then Wick and Kiri. After three warmups we recorded 30 samples for CLI run, CLI exec and both API timings. Other rows use five samples, so their slow tail is the worst observation.</p>
+  <p>The launch test includes Docker client startup. It uses a running VM and a cached Alpine image. The API tests bypass the CLI.</p>
   <pre>docker run --rm --network none alpine true</pre>
-  <p>We matched image manifests and configured memory. Kiri uses dynamic ballooning. Wick used different kernels for the pool and serial tests. This run predates Wick’s BuildKit support and changes to bind caching.</p>
-  <p>The HTTP test failed when nginx couldn’t write its cache. Kiri’s single-stream throughput more than tripled on a repeat run. See the <a href="$repo/blob/main/agents/BENCHMARKS.md#full-comparison-after-density-and-stream-optimizations">measurements and follow-ups</a> and <a href="$repo/blob/main/agents/BENCHMARKS.md#reproduce">reproduction steps</a>.</p>
+  <p>Pulls still contact the registry. Build timings use Docker Buildx with the default builder. A failed test has no timing. See the <a href="$repo/blob/main/agents/BENCHMARKS.md#current-comparison">workloads and limitations</a> or <a href="$repo/blob/main/agents/benchmarks.json">individual samples</a>.</p>
 </details>
 <div class="tools">
   <fieldset hidden><legend class="sr">Statistic</legend>

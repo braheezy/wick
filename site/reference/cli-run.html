@@ -1,0 +1,15 @@
+<pre>wick run --rm --secret id=token,env=HOST_TOKEN alpine
+wick run --rm --secret id=key,src=key.txt,type=env,target=API_KEY alpine</pre>
+<p>Wick adds runtime secret injection to <code>run</code>. Docker’s <code>run</code> command has no <code>--secret</code> option. Repeat the flag for multiple secrets.</p>
+<h2>Options</h2>
+<table class="options">
+  <thead><tr><th scope="col">Option</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>id=NAME</code></th><td>Secret name.</td></tr>
+    <tr><th scope="row"><code>src=FILE</code></th><td>Read a local file. <code>source</code> is an alias.</td></tr>
+    <tr><th scope="row"><code>env=VAR</code></th><td>Read a variable from the calling shell. Specify exactly one source.</td></tr>
+    <tr><th scope="row"><code>type=mount|env</code></th><td>Mount a read-only file under <code>/run/secrets</code> (default), or set an environment variable.</td></tr>
+    <tr><th scope="row"><code>target=NAME</code></th><td>Destination name, defaulting to id or the source variable name.</td></tr>
+    <tr><th scope="row"><code>uid=N,gid=N,mode=OCTAL</code></th><td>File ownership and permissions.</td></tr>
+  </tbody>
+</table>

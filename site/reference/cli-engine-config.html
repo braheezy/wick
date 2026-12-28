@@ -1,0 +1,17 @@
+<p>Print or update VM defaults. Sizes use a capital G for GiB.</p>
+<h2>Options</h2>
+<table class="options">
+  <thead><tr><th scope="col">Option</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>--cpus N</code></th><td>1–4 vCPUs (default 2).</td></tr>
+    <tr><th scope="row"><code>--memory SIZE</code></th><td>2G, 4G or 8G (default 8G).</td></tr>
+    <tr><th scope="row"><code>--root-disk SIZE</code></th><td>1G–128G (default 32G) for disposable container root storage.</td></tr>
+    <tr><th scope="row"><code>--volume-disk SIZE</code></th><td>1G–128G (default 32G) for persistent volumes and guest-local bind data. Existing volume disks can grow only. Growth applies immediately to a running engine.</td></tr>
+    <tr><th scope="row"><code>--idle-seconds N</code></th><td>0–86400 seconds (default 600). Zero disables idle shutdown.</td></tr>
+  </tbody>
+</table>
+<p>Restart the engine to apply CPU, memory, root disk and idle timeout changes.</p>
+
+<h2>Examples</h2>
+<pre>wick engine config
+wick engine config --cpus 4 --memory 4G</pre>

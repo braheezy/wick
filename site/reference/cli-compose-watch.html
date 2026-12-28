@@ -1,0 +1,14 @@
+<p>Additional flags for the container startup phase of a watch session.</p>
+<h2>Additional options</h2>
+<table class="options">
+  <thead><tr><th scope="col">Option</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>--build</code></th><td>Build service images before starting (default).</td></tr>
+    <tr><th scope="row"><code>--no-build</code></th><td>Skip initial image builds.</td></tr>
+    <tr><th scope="row"><code>--force-recreate</code></th><td>Replace selected containers even if unchanged.</td></tr>
+    <tr><th scope="row"><code>--no-deps</code></th><td>Skip dependencies of selected services.</td></tr>
+    <tr><th scope="row"><code>--remove-orphans</code></th><td>Remove containers for services absent from the project.</td></tr>
+    <tr><th scope="row"><code>--scale SERVICE=N</code></th><td>Set the service replica count.</td></tr>
+    <tr><th scope="row"><code>-t, --timeout SECONDS</code></th><td>Override the stop grace period.</td></tr>
+  </tbody>
+</table>

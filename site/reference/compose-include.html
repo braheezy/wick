@@ -1,0 +1,17 @@
+<h2 id="include"><code>include</code></h2>
+<p>Load services and resources from local Compose files. Wick accepts up to 16 included files. Remote sources and stdin are unsupported.</p>
+<h3>Short syntax</h3>
+<pre class="yaml">include:
+  - cache/compose.yaml
+services:
+  app:
+    image: alpine</pre>
+<h3>Long syntax</h3>
+<pre class="yaml">include:
+  - path: [database/compose.yaml, database/dev.yaml]
+    project_directory: database
+    env_file: [defaults.env, local.env]
+services:
+  app:
+    image: alpine</pre>
+<p>Relative paths follow the including project. Later files in a path list override earlier files. The parent project takes precedence over included definitions.</p>

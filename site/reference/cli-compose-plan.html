@@ -1,0 +1,21 @@
+<p>Show the actions that a detached startup would perform. The default reads the engine snapshot. No images are pulled or containers changed.</p>
+<h2>Options</h2>
+<table class="options">
+  <thead><tr><th scope="col">Option</th><th scope="col">Description</th></tr></thead>
+  <tbody>
+    <tr><th scope="row"><code>--offline</code></th><td>Assume an empty engine without connecting to it.</td></tr>
+    <tr><th scope="row"><code>--format text|json</code></th><td>Print actions or a structured plan (default text).</td></tr>
+    <tr><th scope="row"><code>--no-color</code></th><td>Disable terminal colors.</td></tr>
+    <tr><th scope="row"><code>--build</code></th><td>Preview rebuilding selected images.</td></tr>
+    <tr><th scope="row"><code>--no-build</code></th><td>Skip image builds.</td></tr>
+    <tr><th scope="row"><code>--force-recreate</code></th><td>Preview replacing containers even if unchanged.</td></tr>
+    <tr><th scope="row"><code>--no-recreate</code></th><td>Preview keeping existing containers.</td></tr>
+    <tr><th scope="row"><code>--no-deps</code></th><td>Skip dependencies of selected services.</td></tr>
+    <tr><th scope="row"><code>--remove-orphans</code></th><td>Preview removing containers for services absent from the project.</td></tr>
+    <tr><th scope="row"><code>--scale SERVICE=N</code></th><td>Preview a different replica count.</td></tr>
+  </tbody>
+</table>
+
+<h2>Examples</h2>
+<pre>wick compose plan --offline
+wick compose plan --format json api</pre>
