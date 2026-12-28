@@ -1,0 +1,78 @@
+name: wick-stack
+services:
+  queue:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - queue-data:/data
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 10
+
+  seed:
+    image: redis:7-alpine
+    depends_on:
+      queue:
+        condition: service_healthy
+    networks: [backend]
+    command: ["redis-cli", "-h", "queue", "RPUSH", "jobs", "first", "second", "third"]
+
+  worker:
+    image: redis:7-alpine
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    networks: [backend]
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          memory: 128M
+    command: ["sh", "-c", "while true; do redis-cli -h queue BLPOP jobs 0; sleep 1; done"]
+
+  web:
+    image: python:3.13-alpine
+    depends_on:
+      queue:
+        condition: service_healthy
+    networks: [frontend, backend]
+    ports:
+      - "127.0.0.1:8089:8000"
+    command:
+      - python
+      - -u
+      - -c
+      - |
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from socket import create_connection
+
+        class Jobs(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"POST / to enqueue a job.\n")
+
+            def do_POST(self):
+                with create_connection(("queue", 6379), timeout=3) as redis:
+                    redis.sendall(b"RPUSH jobs request\r\n")
+                    reply = redis.recv(64)
+                self.send_response(202 if reply.startswith(b":") else 502)
+                self.end_headers()
+                self.wfile.write(reply)
+
+        HTTPServer(("0.0.0.0", 8000), Jobs).serve_forever()
+
+  greeting:
+    profiles: [demo]
+    build: ../../build-colors
+    networks: [frontend]
+
+networks:
+  frontend:
+  backend:
+
+volumes:
+  queue-data:

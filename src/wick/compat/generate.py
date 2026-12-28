@@ -90,6 +90,12 @@ def extensions(rows, compose):
                     "remove-orphans", "scale", "timeout"):
             rows["watch"]["flags"][key] = rows["up"]["flags"][key]
             rows["watch"]["handled"].add(key)
+        # Wick-only preview shares startup options without exposing preview flags on up.
+        up = rows["up"]
+        flags = dict(up["flags"], offline=dict(type="bool", short="", implicit="true"),
+                     format=dict(type="string", short="", implicit=""))
+        handled = up["handled"] - {"detach", "wait", "watch", "log-filter"}
+        rows["plan"] = dict(up, target="plan", flags=flags, handled=handled | {"offline", "format"})
     else:
         rows["run"]["flags"]["secret"] = dict(type="list", short="", implicit="")
         rows["run"]["handled"].add("secret")

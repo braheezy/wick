@@ -740,6 +740,7 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
         const Prune = @import("images/Prune.zig");
         if (Prune.matches(request)) {
             if (self.catalog.suspended) return respond(fd, "409 Conflict", "{}");
+            self.catalog.clear();
             var prune: Prune = .{};
             prune.capture(self) catch return respond(fd, "409 Conflict", "{}");
             prune.run(store, request);

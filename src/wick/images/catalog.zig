@@ -1,4 +1,4 @@
-// Docker Engine API v1.52 ImageList, ImageInspect, ImageTag and ImageDelete.
+// Docker Engine API v1.52 ImageList, ImageInspect, and ImageTag.
 // The config digest is the Docker image ID. Prepared roots use manifest digests.
 // Only reference files are mutable. No metadata request opens a layer.
 const std = @import("std");
@@ -9,7 +9,7 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const Store = image.Store;
 const max_refs = 512;
-const Entry = struct { label: Str, digest: image.Digest };
+pub const Entry = struct { label: Str, digest: image.Digest };
 
 pub fn metadata(store: Store, arena: Allocator, digest: image.Digest) !Str {
     const file = try store.dir.openFile(store.io, &digest, .{ .follow_symlinks = false });
@@ -349,48 +349,18 @@ pub fn handle(server: *Server, store: Store, fd: i32, req: Server.Request) !void
     if (get and std.mem.eql(u8, path, "json")) return list(store, arena, response, query);
     const read = get and std.mem.endsWith(u8, path, "/json");
     const tag = std.mem.eql(u8, req.method, "POST") and std.mem.endsWith(u8, path, "/tag");
-    const remove = std.mem.eql(u8, req.method, "DELETE");
-    if (!read and !tag and !remove) return error.UnknownImageOperation;
-    const name = path[0 .. path.len - @as(usize, if (read) 5 else if (tag) 4 else 0)];
+    if (!read and !tag) return error.UnknownImageOperation;
+    const name = path[0 .. path.len - @as(usize, if (read) 5 else 4)];
     const digest = try store.resolve(name);
     if (read) return inspect(store, arena, response, digest);
     if (server.pool) |pool| if (pool.preparing() != null)
         return Server.respond(fd, "409 Conflict", "{\"message\":\"image preparation busy\"}");
-    if (tag) {
-        if (!std.mem.startsWith(u8, query, "repo=")) return error.InvalidReference;
-        var decoded: [512]u8 = undefined;
-        const dest = try pull.queryRef(query[5..], &decoded);
-        if (dest.pinned()) return error.InvalidReference;
-        try store.bind(dest, digest);
-        return Server.respond(fd, "201 Created", "");
-    }
-    const refs = try entries(store, arena);
-    var aliases: usize = 0;
-    var only: Str = "";
-    for (refs) |entry| {
-        if (!std.mem.eql(u8, &digest, &entry.digest)) continue;
-        aliases += 1;
-        only = entry.label;
-    }
-    var label: [224]u8 = undefined;
-    const target = if (std.mem.startsWith(u8, name, "sha256:") or
-        (std.mem.findScalar(u8, name, ':') == null and name.len >= 12 and
-            std.mem.startsWith(u8, (try manifest(store, arena, digest)).config.digest[7..], name)))
-    blk: {
-        if (aliases != 1)
-            return Server.respond(fd, "409 Conflict", "{\"message\":\"multiple tags\"}");
-        break :blk only;
-    } else try (try image.Ref.parseName(name)).label(&label);
-    if (aliases == 1) {
-        const slots = if (server.pool) |pool| pool.all() else &[_]*Server{server};
-        for (slots) |slot| {
-            if (slot.state != .empty and slot.imageBase().matches(digest))
-                return Server.respond(fd, "409 Conflict", "{\"message\":\"image in use\"}");
-        }
-    }
-    var file: [224]u8 = undefined;
-    try store.dir.deleteFile(store.io, try store.refPath(try image.Ref.parseName(target), &file));
-    try response.json(&[_]struct { Untagged: Str }{.{ .Untagged = target }});
+    if (!std.mem.startsWith(u8, query, "repo=")) return error.InvalidReference;
+    var decoded: [512]u8 = undefined;
+    const dest = try pull.queryRef(query[5..], &decoded);
+    if (dest.pinned()) return error.InvalidReference;
+    try store.bind(dest, digest);
+    return Server.respond(fd, "201 Created", "");
 }
 
 test "Docker creation time retains UTC seconds through leap days" {

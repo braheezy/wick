@@ -23,6 +23,23 @@ fn size(a: A, n: u64) !Str {
     return u.fmt(a, "{d:.1} {s}", .{ @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(unit)), units[i] });
 }
 
+pub fn imageRemoval(a: A, data: V) !void {
+    for (try u.items(data)) |item| {
+        if (u.get(item, "Untagged")) |tag| {
+            try u.line(a, try u.fmt(a, "Untagged  {s}", .{try u.str(tag)}));
+        }
+        if (u.get(item, "Deleted")) |id| {
+            try u.line(a, try u.fmt(a, "Deleted   {s}", .{try u.str(id)}));
+        }
+    }
+    for (try u.items(data)) |item| {
+        if (u.get(item, "SpaceReclaimed") != null) {
+            const bytes = try number(item, "SpaceReclaimed");
+            try u.line(a, try u.fmt(a, "Image space reclaimed  {s}", .{try size(a, bytes)}));
+        }
+    }
+}
+
 pub fn disk(a: A, report: V, verbose: bool) !void {
     const images = u.get(report, "ImageUsage") orelse return error.InvalidUsage;
     const containers = u.get(report, "ContainerUsage") orelse return error.InvalidUsage;

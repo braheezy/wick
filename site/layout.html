@@ -5,19 +5,33 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>$title</title>
   <meta name="description" content="$description">
+  <link rel="icon" href="candle.svg" type="image/svg+xml">
+  <link rel="preload" href="archivo.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="wick.css">
   <script src="wick.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header>
-  <a class="home" href="index.html">Wick</a>
-  <nav aria-label="Main">$navigation</nav>
-  <a href="$repo">GitHub ↗</a>
+  <a class="home" href="index.html" aria-label="Wick home">
+    <img src="wordmark.svg" width="451" height="196" alt="Wick">
+    <img src="candle.svg" width="150" height="160" alt="">
+  </a>
+  <button class="menu" aria-controls="nav" aria-expanded="false" hidden>Menu</button>
+  <nav id="nav" aria-label="Main">
+    $navigation
+    <a href="$repo">GitHub</a>
+  </nav>
 </header>
-<main id="main">
+<div class="page">
+  <main id="main">
 $content
-</main>
-<footer><a href="$repo/releases">Releases</a><a href="$repo/issues">Report an issue</a><a href="$repo/blob/main/LICENSE">License</a></footer>
+  </main>
+  <footer>
+    <a href="$repo/releases">Releases</a>
+    <a href="$repo/issues">Report an issue</a>
+    <a href="$repo/blob/main/LICENSE">License</a>
+  </footer>
+</div>
 </body>
 </html>

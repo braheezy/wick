@@ -83,6 +83,24 @@ services:
 YAML
 ```
 
+## Startup previews
+
+`wick compose plan` reads the engine snapshot and previews startup. The
+[UI examples](../examples/compose/README.md) also work with `--offline`,
+which assumes empty storage and no running containers. Offline mode still
+reads project files. It cannot verify engine permissions or host availability.
+
+Terminals show action colors, published ports and dependency barriers.
+`--no-color` disables styling. Redirected text keeps the compact action list.
+`--format json` writes a single versioned document regardless of color settings.
+Service entries describe normalized dependencies, networks, ports, mount
+targets, requested replica counts and cached image digests. Steps preserve
+planner order, including replacement reasons and dependent services.
+Independent actions can run in parallel. If `replan_after_build` is true,
+`builds` lists the pending services and `steps` stays empty until the image
+digests are known. The preview never includes raw create requests, environment
+values, build arguments or secret contents.
+
 ## Develop and watch
 
 Use `wick compose watch [SERVICE...]` to build and start a development

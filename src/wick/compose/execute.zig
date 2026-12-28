@@ -4,6 +4,7 @@ const std = @import("std");
 const client = @import("../client.zig");
 const model = @import("model.zig");
 const bake = @import("bake.zig");
+const preview = @import("preview.zig");
 const plan = @import("plan.zig");
 const wire = @import("wire.zig");
 const anonymous = @import("anonymous.zig");
@@ -23,6 +24,7 @@ pub const Options = struct {
     parallel: u8,
     command: plan.Command,
     dry: bool,
+    preview: preview.Options = .{},
     remove_volumes: bool = false,
     policy: plan.Recreate = .{},
     wait_ready: bool = false,
@@ -47,6 +49,23 @@ fn enablePreparation(options: Options, snapshot: wire.Snapshot, eager: *Eager, e
     }
 }
 
+fn buildOnly(
+    arena: std.mem.Allocator,
+    build_project: std.json.ObjectMap,
+    options: Options,
+    solve: *bake.Solve,
+    out: *std.Io.Writer,
+) !void {
+    const build_services = build_project.get("services").?.object;
+    const selection = try bake.Selection.explicit(build_services, options.builds);
+    const bytes = try bake.document(arena, build_project, selection, options.builds);
+    if (options.builds.print) return out.print("{s}\n", .{bytes});
+    if (options.dry) try selection.describe(build_services, out);
+    if (options.dry or !selection.any()) return;
+    try verifyEngine(options.host);
+    return solve.run(arena, build_project, selection, bytes);
+}
+
 pub fn run(
     arena: std.mem.Allocator,
     build_project: std.json.ObjectMap,
@@ -60,31 +79,28 @@ pub fn run(
         .opts = options.builds,
         .limit = options.parallel,
     };
-    if (options.command == .build) {
-        const selection = try bake.Selection.explicit(build_services, options.builds);
-        const bytes = try bake.document(arena, build_project, selection, options.builds);
-        if (options.builds.print) return out.print("{s}\n", .{bytes});
-        if (options.dry) try selection.describe(build_services, out);
-        if (options.dry or !selection.any()) return;
-        try verifyEngine(options.host);
-        return solve.run(arena, build_project, selection, bytes);
-    }
+    if (options.command == .build) return buildOnly(arena, build_project, options, &solve, out);
     const project = try options.selection.runtimeProject(arena, build_project);
     const services = project.get("services").?.object;
     try options.scales.apply(arena, services);
     const temporary = if (options.command == .run) options.commands.target else null;
     if (temporary != null) try options.commands.override(arena, services);
-    var engine = try Engine.init(options.host, options.environ);
     var storage: [wire.query_max]u8 = undefined;
     var query = std.Io.Writer.fixed(&storage);
     const startup = options.command == .up or options.command == .plan or options.command == .run;
     try prepareQuery(arena, project, &query, startup);
+    if (options.command == .plan and options.preview.offline) {
+        const empty = try preview.emptySnapshot(arena, project);
+        return preview.run(arena, build_project, project, empty, options, out);
+    }
+    var engine = try Engine.init(options.host, options.environ);
     var snapshot = try engine.read(arena, query.buffered());
     if (options.command == .ps or options.command == .logs or options.command == .exec) {
         options.code.* = try options.commands.inspect(arena, options.command, project, snapshot, engine.path, &engine.response, out);
         return;
     }
     try @import("sharing.zig").prepare(services, options, snapshot);
+    if (options.command == .plan) return preview.run(arena, build_project, project, snapshot, options, out);
     // Preflight capacity, mounts and conflicts before touching any image.
     var steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
     var eager = Eager{ .path = engine.path, .steps = steps, .width = 0 };
@@ -171,7 +187,7 @@ fn resolveCreates(arena: std.mem.Allocator, engine: *Engine, steps: []plan.Step,
     }
 }
 
-fn describe(steps: []const plan.Step, writer: *std.Io.Writer) !void {
+pub fn describe(steps: []const plan.Step, writer: *std.Io.Writer) !void {
     for (steps) |step| {
         try writer.print("{s} {s}", .{ @tagName(step.action), step.service });
         if (step.number != 1) try writer.print("[{d}]", .{step.number});

@@ -1,4 +1,4 @@
-// Docker Engine v1.52 ImagePrune. Snapshot pins on the lifecycle owner.
+// Docker Engine v1.52 ImagePrune and ImageDelete. Snapshot pins on the lifecycle owner.
 // The worker builds the complete deletion plan before unlinking any name.
 // Only the owner invalidates prepared slots, after joining the worker.
 const Prune = @This();
@@ -39,6 +39,7 @@ const Base = struct {
     removed: bool = false,
 };
 
+remove_name: ?Str = null,
 filter: @import("../engine/prune.zig").Filter = .{},
 bases: [slots.base_max]Base = undefined,
 count: usize = 0,
@@ -49,6 +50,7 @@ stage: ?std.Io.Dir = null,
 cancelled: std.atomic.Value(bool) = .init(false),
 
 pub fn matches(req: Server.Request) bool {
+    if (std.mem.eql(u8, req.method, "DELETE")) return std.mem.startsWith(u8, req.path, "/images/");
     return (std.mem.eql(u8, req.method, "POST") and
         std.mem.eql(u8, std.mem.sliceTo(req.path, '?'), "/images/prune")) or
         (std.mem.eql(u8, req.method, "GET") and std.mem.eql(u8, req.path, usage_path));
@@ -88,6 +90,12 @@ pub fn finish(self: *Prune) void {
 
 fn mode(self: *Prune, req: Server.Request, now: i96) !Mode {
     if (req.body.len != 0) return error.UnsupportedFilter;
+    if (std.mem.eql(u8, req.method, "DELETE")) {
+        const name = std.mem.sliceTo(req.path["/images/".len..], '?');
+        if (name.len == 0) return error.InvalidReference;
+        self.remove_name = name;
+        return .dangling;
+    }
     if (std.mem.eql(u8, req.path, usage_path)) return .usage;
     self.filter = try @import("../engine/prune.zig").parse(req, .images, now);
     return if (self.filter.all) .all else .dangling;
@@ -118,6 +126,7 @@ const Reach = enum(u8) { orphan, named, pinned };
 const Marks = std.AutoHashMapUnmanaged(Digest, Reach);
 const Removed = struct { Untagged: Str };
 const Plan = struct {
+    deleted: ?Digest = null,
     reclaimed: u64 = 0,
     usage: Usage = .{},
     tags: []Removed,
@@ -173,6 +182,78 @@ fn owned(self: *Prune, store: Store, digest: Digest, size: u64) !bool {
     return std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), &digest);
 }
 
+const Removal = struct {
+    index: usize,
+    by_id: bool,
+
+    fn select(store: Store, refs: []const catalog.Entry, name: Str) !Removal {
+        // An exact tag wins over a hexadecimal image ID prefix.
+        if (!std.mem.startsWith(u8, name, "sha256:")) {
+            var buf: [224]u8 = undefined;
+            const label = try (try image.Ref.parseName(name)).label(&buf);
+            for (refs, 0..) |ref, i| {
+                if (std.mem.eql(u8, label, ref.label)) return .{ .index = i, .by_id = false };
+            }
+        }
+        const digest = catalog.byId(store, name) catch |err| {
+            if (err == error.FileNotFound) return error.NoSuchImage;
+            return err;
+        };
+        for (refs, 0..) |ref, i| {
+            if (std.mem.eql(u8, &ref.digest, &digest)) return .{ .index = i, .by_id = true };
+        }
+        return error.NoSuchImage;
+    }
+};
+
+// Only consider the removed manifest's closure. Previously dangling data
+// belongs to a separate prune, even when it shares the same store.
+fn removalPlan(self: *Prune, store: Store, scratch: []u8, marks: *const Marks, target: Digest, by_id: bool, result: *Plan) !void {
+    if (marks.get(target)) |reach| {
+        if (reach == .pinned) {
+            for (self.bases[0..self.count]) |base| {
+                if (base.pinned and std.mem.eql(u8, &base.digest, &target)) return error.ImageInUse;
+            }
+        }
+        result.blobs = result.blobs[0..0];
+        return;
+    }
+    var fixed = std.heap.FixedBufferAllocator.init(scratch);
+    const manifest = try catalog.manifest(store, fixed.allocator(), target);
+    const config = try image.key(manifest.config.digest);
+    if (by_id and marks.contains(config)) return error.MultipleTags;
+    var candidates: [image.layers_max + 2]Digest = undefined;
+    candidates[0] = target;
+    candidates[1] = config;
+    for (manifest.layers, 2..) |layer, i| candidates[i] = try image.key(layer.digest);
+    var count: usize = 0;
+    for (candidates[0 .. manifest.layers.len + 2]) |digest| {
+        if (marks.contains(digest)) continue;
+        for (result.blobs[0..count]) |prior| {
+            if (std.mem.eql(u8, &prior, &digest)) break;
+        } else {
+            if (try self.collectBlob(store, digest, result)) {
+                result.blobs[count] = digest;
+                count += 1;
+            }
+        }
+    }
+    result.blobs = result.blobs[0..count];
+    if (!marks.contains(config)) result.deleted = config;
+    try self.planArchives(store, marks, .dangling, result, target);
+}
+
+fn collectBlob(self: *Prune, store: Store, digest: Digest, result: *Plan) !bool {
+    const stat = store.dir.statFile(store.io, &digest, .{ .follow_symlinks = false }) catch |err| {
+        if (err == error.FileNotFound) return false;
+        return err;
+    };
+    if (stat.kind != .file or stat.nlink != 1 or stat.size == 0 or stat.size > image.layer_max) return false;
+    if (!try self.owned(store, digest, stat.size)) return false;
+    result.reclaimed = try std.math.add(u64, result.reclaimed, stat.size);
+    return true;
+}
+
 fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budget) !Plan {
     const refs = try catalog.entries(store, arena);
     var result = Plan{
@@ -192,8 +273,12 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
         try self.visit(store, scratch, &marks, base.digest, .pinned);
         seen.putAssumeCapacity(base.digest, {});
     }
+    const removal = if (self.remove_name) |name| try Removal.select(store, refs, name) else null;
     var tags: usize = 0;
-    for (refs) |ref| {
+    for (refs, 0..) |ref, i| {
+        if (removal) |selected| {
+            if (i == selected.index) continue;
+        }
         try self.check();
         if (!seen.contains(ref.digest)) {
             try self.visit(store, scratch, &marks, ref.digest, .named);
@@ -206,7 +291,26 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
             tags += 1;
         }
     }
+    if (removal) |selected| {
+        const ref = refs[selected.index];
+        result.tags[0] = .{ .Untagged = ref.label };
+        result.tags = result.tags[0..1];
+        for (refs, 0..) |alias, i| {
+            if (i == selected.index or !std.mem.eql(u8, &alias.digest, &ref.digest)) continue;
+            if (selected.by_id) return error.MultipleTags;
+            result.blobs = result.blobs[0..0];
+            return result;
+        }
+        try self.removalPlan(store, scratch, &marks, ref.digest, selected.by_id, &result);
+        return result;
+    }
     result.tags = result.tags[0..tags];
+    try self.planBlobs(store, &marks, action, &result);
+    try self.planArchives(store, &marks, action, &result, null);
+    return result;
+}
+
+fn planBlobs(self: *Prune, store: Store, marks: *const Marks, action: Mode, result: *Plan) !void {
     const dir = try store.dir.openDir(store.io, ".", .{ .iterate = true });
     defer dir.close(store.io);
     var it = dir.iterate();
@@ -232,12 +336,13 @@ fn plan(self: *Prune, store: Store, arena: Allocator, action: Mode, budget: Budg
         }
     } else return error.TooManyImages;
     result.blobs = result.blobs[0..blobs];
-    try self.planArchives(store, &marks, action, &result);
-    return result;
 }
 
-fn planArchives(self: *Prune, store: Store, marks: *const Marks, action: Mode, result: *Plan) !void {
+fn planArchives(self: *Prune, store: Store, marks: *const Marks, action: Mode, result: *Plan, target: ?Digest) !void {
     if (self.stage) |stage| for (self.bases[0..self.count], 0..) |base, i| {
+        if (target) |digest| {
+            if (!std.mem.eql(u8, &digest, &base.digest)) continue;
+        }
         const path = @import("../container/launch.zig").archives[base.index];
         const stat = try stage.statFile(store.io, path, .{ .follow_symlinks = false });
         if (stat.kind != .file or stat.nlink != 1) return error.InvalidArchive;
@@ -278,9 +383,31 @@ pub fn complete(self: *Prune, fd: i32) !void {
 }
 
 pub fn run(self: *Prune, store: Store, req: Server.Request) void {
-    self.execute(store, req) catch |err| {
-        std.log.warn("image reclamation: {s}", .{@errorName(err)});
+    self.execute(store, req) catch |err| switch (err) {
+        error.NoSuchImage => self.fail("404 Not Found", "No such image"),
+        error.ImageInUse => self.fail("409 Conflict", "image in use"),
+        error.MultipleTags, error.AmbiguousId => self.fail("409 Conflict", "multiple tags or ambiguous image ID"),
+        error.InvalidReference => self.fail("400 Bad Request", "invalid image reference"),
+        else => std.log.warn("image reclamation: {s}", .{@errorName(err)}),
     };
+}
+
+fn fail(self: *Prune, status: Str, comptime message: Str) void {
+    self.status = status;
+    self.message = "{\"message\":\"" ++ message ++ "\"}";
+}
+
+fn removalReply(work: Plan, out: *std.Io.Writer) !void {
+    // Docker's ImageDelete array plus Wick's logical byte count on the untag record.
+    try out.writeByte('[');
+    try std.json.Stringify.value(.{
+        .Untagged = work.tags[0].Untagged,
+        .SpaceReclaimed = work.reclaimed,
+    }, .{}, out);
+    if (work.deleted) |config| {
+        try out.print(",{{\"Deleted\":\"sha256:{s}\"}}", .{&config});
+    }
+    try out.writeByte(']');
 }
 
 fn execute(self: *Prune, store: Store, req: Server.Request) !void {
@@ -308,6 +435,9 @@ fn execute(self: *Prune, store: Store, req: Server.Request) !void {
     var out = std.Io.Writer.fixed(buffer);
     if (action == .usage) {
         try std.json.Stringify.value(work.usage, .{}, &out);
+    } else if (self.remove_name != null) {
+        try removalReply(work, &out);
+        try self.sweep(store, work);
     } else {
         try std.json.Stringify.value(.{
             .ImagesDeleted = work.tags,
@@ -510,4 +640,70 @@ test "filtered prune preserves shared layers and unknown or recent image dates" 
     try t.expect(std.mem.endsWith(u8, work.tags[0].Untagged, ":old"));
     try t.expectEqual(2, work.blobs.len);
     try t.expectEqual(work.reclaimed + "recent orphan".len, work.usage.UnusedBytes);
+}
+
+test "ImageDelete protects occupied bases, unlinks aliases and reclaims only the selected closure" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var stage = t.tmpDir(.{});
+    defer stage.cleanup();
+    const store = Store{ .dir = dir.dir, .io = t.io, .allocator = t.allocator };
+    const first = try fixture(store, "first");
+    const other = try fixture(store, "other");
+    try store.put("unrelated");
+    try store.bind(try image.Ref.parseName("demo"), first);
+    try store.bind(try image.Ref.parseName("alias"), first);
+    try store.bind(try image.Ref.parseName("other"), other);
+    var server = Server{
+        .listener = -1,
+        .image_stage = stage.dir,
+        .state = .exited,
+        .prepared = .{ .digest = first },
+    };
+    try stage.dir.writeFile(t.io, .{ .sub_path = "wick-base", .data = "archive" });
+    const request = Server.Request{ .method = "DELETE", .path = "/images/demo", .body = "" };
+    try t.expect(matches(request));
+    var job = Prune{};
+    try job.capture(&server);
+    job.run(store, request);
+    try t.expectEqualStrings("200 OK", job.status);
+    try t.expectEqualStrings("[{\"Untagged\":\"demo:latest\",\"SpaceReclaimed\":0}]", job.message);
+    try job.complete(-1);
+    try t.expectError(error.FileNotFound, store.resolve("demo"));
+    try t.expectEqual(first, try store.resolve("alias"));
+    try t.expect(server.prepared.matches(first));
+
+    const last = Server.Request{ .method = "DELETE", .path = "/images/alias?force=1", .body = "" };
+    try job.capture(&server);
+    job.run(store, last);
+    try t.expectEqualStrings("409 Conflict", job.status);
+    try job.complete(-1);
+    try t.expectEqual(first, try store.resolve("alias"));
+    server.state = .empty;
+    try job.capture(&server);
+    job.run(store, last);
+    try t.expectEqualStrings("200 OK", job.status);
+    try t.expect(std.mem.find(u8, job.message, "\"Deleted\":\"sha256:") != null);
+    try job.complete(-1);
+    try t.expect(server.prepared.digest == null);
+    try t.expectError(error.FileNotFound, stage.dir.access(t.io, "wick-base", .{}));
+    try t.expectError(error.FileNotFound, dir.dir.access(t.io, &first, .{}));
+    try t.expectError(error.FileNotFound, dir.dir.access(t.io, &image.hash("first"), .{}));
+    try dir.dir.access(t.io, &image.hash("shared layer"), .{});
+    try dir.dir.access(t.io, &image.hash("unrelated"), .{});
+    try t.expectEqual(other, try store.resolve("other"));
+
+    try job.capture(&server);
+    job.run(store, last);
+    try t.expectEqualStrings("404 Not Found", job.status);
+    try job.complete(-1);
+    const id = image.hash("other");
+    var path: [80]u8 = undefined;
+    try job.capture(&server);
+    job.run(store, .{ .method = "DELETE", .path = try std.fmt.bufPrint(&path, "/images/{s}", .{id[0..12]}), .body = "" });
+    try t.expectEqualStrings("200 OK", job.status);
+    try job.complete(-1);
+    try t.expectError(error.FileNotFound, dir.dir.access(t.io, &image.hash("shared layer"), .{}));
+    try dir.dir.access(t.io, &image.hash("unrelated"), .{});
 }

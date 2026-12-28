@@ -57,8 +57,8 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
     if (names.len == 0) return error.MissingTarget;
     if (u.is(o.cmd, "rm", "rmi")) {
         for (names) |name| {
-            _ = try o.call("DELETE", try fmt(a, "{s}/{s}{s}", .{ base, name, if (o.force) "?force=1" else "" }), "");
-            try u.line(a, name);
+            const result = try o.call("DELETE", try fmt(a, "{s}/{s}{s}", .{ base, name, if (o.force) "?force=1" else "" }), "");
+            if (eq(u8, base, "/images")) try cleanup.imageRemoval(a, result) else try u.line(a, name);
         }
         return;
     }

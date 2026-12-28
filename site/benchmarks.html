@@ -1,14 +1,17 @@
 <h1>Benchmarks</h1>
-<p class="intro">Wick and Kiri running the same ARM64 workloads on an M3 Pro. Each VM had two virtual CPUs and 8 GiB of configured memory.</p>
-<p>December 18, 2026 · Wick <a href="$repo/commit/51061ee">51061ee</a> · Kiri 0.3.3 · Docker CLI 29.10.2</p>
+<p class="lead">Warm workloads on an M3 Pro with 2 vCPUs and 8 GiB per VM.</p>
+<p>We tested Wick <a href="$repo/commit/51061ee">51061ee</a> and Kiri 0.3.3 with Docker CLI 29.10.2 on December 18, 2026.</p>
 <details class="method">
-  <summary>How to read these results</summary>
-  <p>Compare bars within a row. Each pair starts at zero and scales to its larger value. The slow tail is the 95th percentile for time and the 5th percentile for throughput.</p>
-  <p>Wick ran first, then Kiri, one engine at a time. After three warmups, each engine ran 30 samples for CLI run, CLI exec and both API timings. Other tests used five samples, so their slow tail is the worst observation.</p>
-  <p>This run predates Wick’s BuildKit support and changes to bind caching. The HTTP test failed at nginx startup. Network results varied on repeat runs. <a href="$repo/blob/main/agents/BENCHMARKS.md#full-comparison-after-density-and-stream-optimizations">Read the test notes and follow-ups</a>.</p>
+  <summary>Method and limitations</summary>
+  <p>Read each pair of bars separately. Each scale runs from zero to the larger value in that row. The slow tail shows p95 for latency and p05 for throughput.</p>
+  <p>Wick ran first, then Kiri, one engine at a time. Each workload had three warmups. We timed 30 samples per engine for CLI run, CLI exec and both API timings. The other workloads had five samples, so their slow tail is the worst observation.</p>
+  <p>The CLI launch test used a cached Alpine image and a running VM. It includes Docker client startup. The API tests call the engine directly.</p>
+  <pre>docker run --rm --network none alpine true</pre>
+  <p>We matched image manifests and configured memory. Kiri uses dynamic ballooning. Wick used different kernels for the pool and serial tests. This run predates Wick’s BuildKit support and changes to bind caching.</p>
+  <p>The HTTP test failed when nginx couldn’t write its cache. Kiri’s single-stream throughput more than tripled on a repeat run. See the <a href="$repo/blob/main/agents/BENCHMARKS.md#full-comparison-after-density-and-stream-optimizations">measurements and follow-ups</a> and <a href="$repo/blob/main/agents/BENCHMARKS.md#reproduce">reproduction steps</a>.</p>
 </details>
 <div class="tools">
-  <fieldset hidden><legend>Show</legend>
+  <fieldset hidden><legend class="sr">Statistic</legend>
     <label><input type="radio" name="stat" value="median" checked> Median</label>
     <label><input type="radio" name="stat" value="tail"> Slow tail</label>
   </fieldset>

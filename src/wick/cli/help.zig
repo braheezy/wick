@@ -110,6 +110,18 @@ const Page = struct {
         try self.option("    --no-page", "Disable automatic paging for files taller than the terminal");
     }
 
+    fn planOptions(self: Page) !void {
+        try self.option("    --offline", "Assume an empty engine without connecting to Wick");
+        try self.option("    --format text|json", "Show actions or a structured startup plan");
+        try self.option("    --no-color", "Disable terminal colors");
+        try self.option("    --scale SERVICE=N", "Preview a different replica count");
+        try self.option("    --build", "Preview rebuilding selected images");
+        try self.option("    --no-deps", "Skip dependencies of selected services");
+        try self.option("    --force-recreate", "Preview replacing selected containers");
+        try self.option("    --no-recreate", "Preview keeping existing containers");
+        try self.option("    --no-build", "Skip image builds");
+    }
+
     fn composeOptions(self: Page, item: Row) !void {
         if (eq(u8, item.name, "cat")) return self.catOptions();
         if (eq(u8, item.name, "exec"))
@@ -118,6 +130,7 @@ const Page = struct {
             try self.option("-v, --volumes", "Remove selected named volumes and attached anonymous volumes");
             try self.option("-t, --timeout SECONDS", "Set the shutdown timeout");
         }
+        if (eq(u8, item.name, "plan")) try self.planOptions();
         if (eq(u8, item.name, "up") or eq(u8, item.name, "down") or eq(u8, item.name, "plan"))
             try self.option("    --remove-orphans", "Remove project containers for services absent from all files");
         if (eq(u8, item.name, "up") or eq(u8, item.name, "logs"))
@@ -211,8 +224,11 @@ pub fn parseColor(args: *Args) !Color {
 }
 
 pub fn useColor(mode: Color, env: std.process.Environ, fd: c_int) bool {
-    return mode == .always or mode == .auto and isatty(fd) == 1 and
-        env.getPosix("NO_COLOR") == null and !eq(u8, env.getPosix("TERM") orelse "", "dumb");
+    return mode == .always or mode == .auto and isTerminal(env, fd) and env.getPosix("NO_COLOR") == null;
+}
+
+pub fn isTerminal(env: std.process.Environ, fd: c_int) bool {
+    return isatty(fd) == 1 and !eq(u8, env.getPosix("TERM") orelse "", "dumb");
 }
 
 // Help is resolved before command validation or any command side effects.

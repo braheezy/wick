@@ -37,6 +37,28 @@ with tempfile.TemporaryDirectory() as home:
     def run(*args):
         return subprocess.check_output([wick, *args], cwd=home, env=env, text=True)
 
+    preview = Path(home) / "preview.yaml"
+    preview.write_text("""services:
+  app:
+    image: nginx:alpine
+    environment: {TOKEN: never-render-this}
+    ports: ["127.0.0.1:9080:80"]
+""")
+    plan = ("compose", "-f", str(preview), "plan", "--offline")
+    assert run(*plan) == "pull app\ncreate app\nstart app\n"
+    rich = run("--color=always", *plan)
+    assert "\033[" in rich and "127.0.0.1:9080" in rich
+    assert "\033[" not in run("--color=always", *plan, "--no-color")
+    raw = run("--color=always", *plan, "--format=json")
+    assert "never-render-this" not in raw and "TOKEN" not in raw
+    data = json.loads(raw)
+    assert data["offline"] and data["version"] == 1
+    assert [step["action"] for step in data["steps"]] == ["pull", "create", "start"]
+    assert data["services"][0]["ports"][0]["published"] == "9080"
+    preview.write_text("services: {app: {build: .}}")
+    pending = json.loads(run(*plan, "--format", "json"))
+    assert pending["replan_after_build"] and pending["builds"] == ["app"] and not pending["steps"]
+    preview.unlink()
     assert "Common commands" in run()
     assert "\033[1mUsage:" in run("--color=always","--help")
     assert "\033[38;5;141mrun" in run("--color","always","--help")

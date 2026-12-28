@@ -1,0 +1,6 @@
+name: wick-simple
+services:
+  web:
+    image: nginx:alpine
+    ports:
+      - "127.0.0.1:8088:80"

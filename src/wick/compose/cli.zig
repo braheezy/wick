@@ -61,6 +61,7 @@ const Invocation = struct {
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
     output: Output = .json,
+    preview: @import("preview.zig").Options = .{},
 
     fn parse(self: *Invocation, arena: Allocator, args: Args) !void {
         var scanner = Scanner.init(.global, args).reportTo(self.diagnostic);
@@ -119,6 +120,11 @@ const Invocation = struct {
         }
         if (self.files.count > 1) return error.Usage;
         self.cat = page;
+    }
+
+    fn offline(self: *const Invocation) bool {
+        return self.preview.offline or self.watch.enabled or
+            (self.command == .build and (self.dry or self.builds.print));
     }
 
     fn scope(self: *const Invocation) @import("scope.zig").Scope {
@@ -221,7 +227,7 @@ const Invocation = struct {
 
     fn lifecycleScanner(self: *const Invocation, op: plan.Command, flags: Args) Scanner {
         return Scanner.init(switch (op) {
-            .plan => .up,
+            .plan => .plan,
             .up => if (self.watch.standalone) .watch else .up,
             .down => .down,
             .start => .start,
@@ -244,6 +250,8 @@ const Invocation = struct {
             switch (flag) {
                 .progress => try self.setProgress(token.value),
                 .@"dry-run" => self.dry = true,
+                .format => try self.preview.setFormat(token.value),
+                .offline => self.preview.offline = true,
                 .@"no-color" => self.commands.no_color = true,
                 .@"log-filter" => self.commands.log_filter = true,
                 .@"no-log-prefix" => self.commands.prefix = false,
@@ -359,13 +367,15 @@ pub fn run(
         builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
         builds.directory = std.mem.span(absolute);
         const execute = @import("execute.zig");
-        const offline = options.watch.enabled or (op == .build and (options.dry or builds.print));
+        options.preview.color = !options.commands.no_color and @import("../cli/help.zig").useColor(colors, environ, 1);
+        options.preview.terminal = options.preview.color or @import("../cli/help.zig").isTerminal(environ, 1);
         const execution = execute.Options{
+            .preview = options.preview,
             .diagnostic = diagnostic,
             .commands = options.commands,
             .remove_volumes = options.remove_volumes,
             .code = code,
-            .host = if (environ.getPosix("DOCKER_HOST") == null and !offline)
+            .host = if (environ.getPosix("DOCKER_HOST") == null and !options.offline())
                 try @import("../runtime/local.zig").manage(arena, environ, .start)
             else
                 host,

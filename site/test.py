@@ -2,7 +2,13 @@
 import csv
 from html.parser import HTMLParser
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+import build
+import dev
 from urllib.parse import urlsplit
 
 from build import OUT, PAGES, WORKLOADS, inventory, measurements
@@ -39,6 +45,59 @@ class Document(HTMLParser):
             self.terms.append(tag)
 
 
+class ComposeFlags(HTMLParser):
+    """Read command names and flag statuses as printed in the guide."""
+    def __init__(self):
+        super().__init__()
+        self.flags = {}
+        self.text = []
+        self.feed((OUT / "compose.html").read_text())
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("summary", "dt", "dd"):
+            self.text.clear()
+
+    def handle_data(self, data):
+        self.text.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "summary":
+            self.command = "".join(self.text)
+            self.flags[self.command] = {}
+        elif tag == "dt":
+            self.flag = "".join(self.text)
+        elif tag == "dd":
+            self.flags[self.command][self.flag] = "".join(self.text)
+
+
+class LocalEditor(unittest.TestCase):
+    def test_save_and_remove(self):
+        source = '<p>One</p><p>Two <a href="$repo">link</a> $projects <code>wick</code></p>'
+        with TemporaryDirectory() as directory, patch.object(build, "SITE", Path(directory)):
+            path = build.SITE / "index.html"
+            path.write_text(source)
+            edit = dict(page="index", revision=dev.revision(source), index=0, action="remove")
+            version = dev.save(edit)
+            self.assertIsNone(dev.save(edit))
+            dev.save(dict(edit, revision=version, action="edit", text="A & $B <C>"))
+            self.assertEqual(path.read_text(),
+                             '<p>A &amp; &#36;B &lt;C&gt; <a href="$repo">link</a> $projects <code>wick</code></p>')
+            self.assertEqual(len(dev.Copy(path.read_text()).fields), 3)
+            dev.save(dict(edit, revision=dev.revision(path.read_text()),
+                          action="edit", index=2, text=""))
+            self.assertNotIn(">wick<", path.read_text())
+            self.assertEqual(len(dev.Copy(path.read_text()).fields), 2)
+            with self.assertRaises(ValueError):
+                dev.save(dict(edit, page="../index"))
+
+    def test_static_output(self):
+        for page in PAGES:
+            html = (OUT / (page + ".html")).read_text()
+            self.assertNotIn("data-copy", html)
+            self.assertNotIn("/_copy.js", html)
+
+
 class PublishedSite(unittest.TestCase):
     def test_navigation(self):
         pages = {key + ".html": Document(OUT / (key + ".html")) for key in PAGES}
@@ -58,17 +117,33 @@ class PublishedSite(unittest.TestCase):
         with (OUT / "benchmarks.csv").open() as file:
             rows = list(csv.DictReader(file))
         self.assertEqual([row["workload"] for row in rows], list(WORKLOADS))
-        self.assertEqual(len(measurements()), len(rows))
+        data = measurements()
+        for row in rows:
+            unit, wick, kiri = data[row["workload"]]
+            self.assertEqual(list(row.values())[1:], [unit, *map(str, wick + kiri)])
         self.assertEqual(Document(OUT / "benchmarks.html").stat,
                          {"median": len(rows), "tail": len(rows)})
 
     def test_inventory(self):
         data = json.loads((OUT / "compatibility.json").read_text())
         self.assertEqual(data, inventory())
-        total = sum(len(data[key]["commands"]) for key in ("docker", "compose"))
+        total = sum(len(data[key]["commands"]) for key in ("docker", "compose", "buildx"))
+        total += len(data["buildx"]["targets"])
         total += sum(len(data["model"][key]) for key in ("project", "service"))
         total += len(data["engine"]["operations"])
         self.assertEqual(len(Document(OUT / "compatibility.html").terms), total)
+
+    def test_compose_flags(self):
+        expected = {}
+        for key, command in inventory()["compose"]["commands"].items():
+            if command["handler"] == "unsupported" and key != "global":
+                continue
+            flags = {"--" + name: status.capitalize()
+                     for status in ("accepted", "unsupported") for name in command[status]}
+            if flags:
+                name = "(global flags)" if key == "global" else key
+                expected["compose " + name] = flags
+        self.assertEqual(ComposeFlags().flags, expected)
 
 
 if __name__ == "__main__":

@@ -1,38 +1,16 @@
-<section>
-  <div>
-    <h1>Install Wick</h1>
-    <p>Wick runs Linux containers on Apple silicon Macs. It includes a command-line client, Compose and a local container engine.</p>
-    <p>Requires macOS 26 or later and <a href="https://brew.sh/">Homebrew</a>.</p>
-  </div>
-  <div>
-    <h2>Install with Homebrew</h2>
-    <pre>brew install braheezy/tap/wick</pre>
-    <h2>Run a container</h2>
-    <pre>wick run --rm alpine echo hello</pre>
-    <p>Wick starts the Linux VM and pulls Alpine on the first run. When you see <code>hello</code>, the container has run and exited.</p>
-  </div>
-</section>
-<section>
-  <div>
-    <h2>Start a Compose project</h2>
-    <p>Open a directory with a <code>compose.yaml</code> file. Wick reads it automatically.</p>
-  </div>
-  <div>
-    <pre>wick compose up -d
-wick compose ps</pre>
-    <p>Use <code>wick compose logs -f</code> to follow output. When you’re done, remove the containers and network with <code>wick compose down</code>.</p>
-    <a href="compatibility.html">Check supported commands and fields</a>
-  </div>
-</section>
-<section>
-  <div>
-    <h2>Use the Docker CLI</h2>
-    <p>Optional. If you already use Docker’s client, you can point it at Wick.</p>
-  </div>
-  <div>
-    <pre>wick docker setup
+<p class="lead">Wick runs Linux containers on Apple Silicon Macs.</p>
+<h1>Install Wick</h1>
+<p>You’ll need macOS 26 or later and <a href="https://brew.sh/">Homebrew</a>.</p>
+<pre>brew install braheezy/tap/wick</pre>
+<p>Wick includes a Docker-compatible CLI, Compose, and a local engine all in one binary You can run it without installing Docker Desktop.</p>
+
+<h2>Run a container</h2>
+<pre>wick run --rm alpine echo hello</pre>
+<p>On the first run, Wick starts a Linux VM that later containers can reuse.</p>
+<p>Wick targets local development. If you already have a project, <a href="compose.html">check your Compose file</a> or <a href="compatibility.html">look up a command or flag</a> before switching.</p>
+
+<h2>Use the Docker CLI</h2>
+<p>If you prefer Docker’s client, add Wick as a <a href="https://docs.docker.com/engine/manage-resources/contexts/">Docker context</a>.</p>
+<pre>wick docker setup
 docker --context wick ps</pre>
-    <p>This adds a <code>wick</code> context and leaves your current Docker context selected. Start Wick first with <code>wick engine start</code> if you stopped it manually.</p>
-    <a href="cli.html">Manage the Wick engine</a>
-  </div>
-</section>
+<p>Use <a href="cli.html"><code>wick engine</code></a> to manage the VM.</p>

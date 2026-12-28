@@ -132,9 +132,18 @@ curl --unix-socket "${DOCKER_HOST#unix://}" http://localhost/wick/images/usage
 | UnusedBytes | Candidate bytes for `docker image prune -a`, including dangling bytes |
 | References / UnusedReferences | Total names and the subset eligible for removal with `-a` |
 
-`docker rmi` unlinks a name and protects the last alias of an occupied base.
-It leaves content available for reuse until an explicit prune. Default prune
-keeps every reference, including digest selectors. **Prune with -a also
+`wick rmi`, `wick image rm` and Docker's ImageDelete endpoint remove the
+requested name. Another alias keeps the image intact. A created, running
+or stopped container protects its base's final alias, even with force.
+After the last reference is removed, Wick immediately deletes that image's
+idle prepared archive and verified manifest, config and layer blobs that
+no remaining name or occupied base needs. A later pull can reuse shared layers.
+Other dangling data stays available until an explicit prune.
+
+ImageDelete returns the Engine v1.52 array of Untagged and Deleted records.
+The Wick extension SpaceReclaimed on the Untagged record reports logical
+bytes released by this request. A response from an older engine has no
+byte count. Default prune keeps every reference, including digest selectors. **Prune with -a also
 removes named images unused by containers.** Both modes keep created,
 running and stopped containers' bases, even when a tag has moved. Aliases
 with the same config ID and shared blobs stay protected. Neither mode

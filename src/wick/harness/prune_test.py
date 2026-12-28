@@ -136,9 +136,13 @@ def run(path, store, stage, archive):
             time.sleep(.01)
     else:
         raise RuntimeError("transfer did not drain")
-    cli("rmi", tag)
-    cli("image", "prune", "-f")
-    assert not disk()
+    cli("tag", tag, "alias")
+    before = disk()
+    assert b"Untagged:" in cli("rmi", "alias")
+    assert disk() == before > 0
+    assert b"Deleted:" in cli("rmi", tag)
+    assert not disk() and not any(usage().values())
+    assert api("POST", "/images/prune")["SpaceReclaimed"] == 0
     print(f"verified shared layers, pins, retag, retry and transfer conflict, reclaimed {first} bytes")
 
 

@@ -16,10 +16,11 @@ OUT = ROOT / "zig-out/pages"
 REPO = "https://github.com/braheezy/wick"
 PAGES = {
     "index": ("Install", "Install Wick with Homebrew on an Apple silicon Mac and start a Compose project."),
-    "cli": ("Wick CLI", "Manage Wick’s VM, preview a project and filter service logs."),
+    "compose": ("Compose", "Explore Wick’s Compose extensions and look up supported flags."),
+    "cli": ("CLI reference", "Manage Wick’s VM, preview a project and filter service logs."),
     "benchmarks": ("Benchmarks", "Compare container startup, storage and network measurements on an M3 Pro."),
-    "architecture": ("Architecture", "How Wick runs Linux containers using Wisp on macOS."),
     "compatibility": ("Compatibility", "Look up Docker commands, Compose fields and Engine API support in Wick."),
+    "architecture": ("Wisp", "How Wick runs Linux containers using Wisp on macOS."),
 }
 WORKLOADS = {
     "cli.run": "Run a container", "cli.exec": "Exec in a container",
@@ -67,17 +68,19 @@ def charts():
     with (OUT / "benchmarks.csv").open("w", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["workload", "unit", "wick_median", "wick_tail", "kiri_median", "kiri_tail"])
-        for key, (unit, wick, kiri) in data.items():
+        for key in WORKLOADS:
+            unit, wick, kiri = data[key]
             writer.writerow([key, unit, *wick, *kiri])
     html = []
     titles = {"ms": "Latency", "MiB/s": "Storage and streams", "containers/s": "Container throughput",
               "Gbit/s": "Network throughput", "requests/s": "HTTP throughput"}
     for unit in dict.fromkeys(data[key][0] for key in WORKLOADS):
         direction = "lower" if unit == "ms" else "higher"
-        html.append(f'<h2>{titles[unit]} <small>{unit} · {direction} is better</small></h2>')
+        html.append(f'<h2>{titles[unit]} <small>{unit}, {direction} is better</small></h2>')
         for idx, stat in enumerate(("median", "tail")):
-            hidden = " hidden" if idx else ""
-            html.append(f'<table data-stat="{stat}"{hidden}><thead><tr><th>Workload</th>'
+            description = "Slow tail" if idx else "Median"
+            html.append(f'<table data-stat="{stat}"><caption>{description} ({unit})</caption>'
+                        '<thead><tr><th>Workload</th>'
                         '<th aria-label="Relative values"></th><th>Wick</th><th>Kiri</th></tr></thead><tbody>')
             for key, label in WORKLOADS.items():
                 measure, wick, kiri = data[key]
@@ -87,7 +90,8 @@ def charts():
                 bars = ""
                 if all(isinstance(n, float) for n in values):
                     bars = "".join(f'<i style="width:{100*n/max(values):.2f}%"></i>' for n in values)
-                cells = "".join(f"<td>{n:,.3f}</td>" if isinstance(n, float) else f"<td>{n}</td>" for n in values)
+                cells = "".join(f"<td>{n:,.3f}</td>" if isinstance(n, float)
+                                else f'<td class="missing">{n}</td>' for n in values)
                 html.append(f'<tr><th scope="row">{label}</th><td aria-hidden="true">{bars}</td>{cells}</tr>')
             html.append("</tbody></table>")
     return "\n".join(html)
@@ -102,15 +106,34 @@ def listing(label, entries):
     return f'<details><summary>{label}</summary><dl>{body}</dl></details>'
 
 
-def commands(info, compose):
+def compose_flags(rows):
+    """A small, searchable preview. The complete inventory lives on Compatibility."""
+    for key in sorted(rows, key=lambda name: (name != "up", name)):
+        row = rows[key]
+        if row["handler"] == "unsupported" and key != "global":
+            continue
+        flags = {f: status for status in ("accepted", "unsupported") for f in row[status]}
+        if not flags:
+            continue
+        name = "compose " + ("(global flags)" if key == "global" else key)
+        count = f'{len(row["accepted"])} of {len(flags)} flags accepted by the parser'
+        first = ("wait", "wait-timeout", "exit-code-from") if key == "up" else ()
+        items = sorted(flags, key=lambda f: (first.index(f) if f in first else len(first), f))
+        lines = "".join(f'<div><dt>{code("--" + f)}</dt><dd>{flags[f].capitalize()}</dd></div>'
+                        for f in items)
+        opened = " open" if key == "up" else ""
+        yield (f'<details{opened}><summary>{code(name)}</summary><p>{count}</p>'
+               f'<dl>{lines}</dl></details>')
+
+
+def commands(info, prefix):
     rows = info["commands"]
     for key in sorted(rows, key=lambda key: (rows[key]["handler"] == "unsupported", key)):
         row = rows[key]
-        name = "wick compose" if compose else "wick"
-        name += " (global flags)" if key == "global" else " " + key
+        name = prefix + (" (global flags)" if key == "global" else " " + key)
         if row["handler"] == "unsupported" and key != "global":
             yield name, "No direct handler"
-        elif not compose and row["handler"] == "build":
+        elif prefix == "wick" and row["handler"] == "build":
             yield name, "Delegated to Buildx"
         else:
             flags = []
@@ -124,17 +147,19 @@ def commands(info, compose):
 def reference(data):
     model = data["model"]
     api = data["engine"]["operations"]
-    parts = ['<p>Accepted flags work in at least one form. Values and combinations can have limits.</p>']
-    for key, title in (("compose", "Compose"), ("docker", "Docker")):
+    parts = []
+    for key, title, prefix in (("compose", "Compose", "wick compose"), ("docker", "Docker", "wick"),
+                               ("buildx", "Buildx", "wick buildx")):
         info = data[key]
-        parts.append(listing(f'{title} {info["version"]} commands', commands(info, key == "compose")))
-    parts.append('<p>Partial means Wick handles some forms. An unclassified operation hasn’t been assessed.</p>')
+        parts.append(listing(f'{title} {info["version"]} commands', commands(info, prefix)))
     for key in ("project", "service"):
         rows = [(name, status.capitalize() + " " + escape(model["limitations"].get(name, "")))
                 for name, status in sorted(model[key].items())]
         parts.append(listing(f"Compose {key} fields", rows))
+    parts.append(listing("Bake target attributes", [
+        (key, status.capitalize()) for key, status in sorted(data["buildx"]["targets"].items())]))
     parts.append(listing("Engine API 1.52", [
-        (op["method"] + " " + op["path"], op["status"].capitalize() + " · " + escape(name))
+        (op["method"] + " " + op["path"], op["status"].capitalize() + " " + code(name))
         for name, op in sorted(api.items(), key=lambda item: item[1]["path"])]))
     return "\n".join(parts)
 
@@ -143,23 +168,28 @@ def build():
     OUT.mkdir(parents=True, exist_ok=True)
     data = inventory()
     (OUT / "compatibility.json").write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
-    for asset in ("wick.css", "wick.js"):
+    for asset in ("wick.css", "wick.js", "wordmark.svg", "candle.svg", "archivo.woff2", "archivo-license.txt"):
         (OUT / asset).write_bytes((SITE / asset).read_bytes())
-    layout = Template((SITE / "layout.html").read_text())
     tests = data["config_comparison"]
     values = dict(repo=REPO, projects=len(tests["projects"]), invalid=len(tests["rejected"]),
-                  compose=tests["reference"], groups=reference(data), tables=charts())
-    for page, (label, description) in PAGES.items():
-        nav = []
-        for path, (text, _) in PAGES.items():
-            current = ' aria-current="page"' if path == page else ""
-            if path == "cli":
-                text = "CLI"
-            nav.append(f'<a href="{path}.html"{current}>{text}</a>')
-        content = Template((SITE / f"{page}.html").read_text()).substitute(values)
-        html = layout.substitute(title=f"{label} · Wick", description=description, repo=REPO,
-                                 navigation="\n".join(nav), content=content)
-        (OUT / f"{page}.html").write_text(html)
+                  compose=tests["reference"], groups=reference(data), tables=charts(),
+                  compose_flags="\n".join(compose_flags(data["compose"]["commands"])))
+    for page in PAGES:
+        source = (SITE / f"{page}.html").read_text()
+        (OUT / f"{page}.html").write_text(render(page, source, values))
+    return values
+
+
+def render(page, source, values):
+    label, description = PAGES[page]
+    layout = Template((SITE / "layout.html").read_text())
+    nav = []
+    for path, (text, _) in PAGES.items():
+        current = ' aria-current="page"' if path == page else ""
+        nav.append(f'<a href="{path}.html"{current}>{text}</a>')
+    content = Template(source).substitute(values)
+    return layout.substitute(title=f"{label} · Wick", description=description, repo=REPO,
+                             navigation="\n".join(nav), content=content)
 
 
 if __name__ == "__main__":

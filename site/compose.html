@@ -1,0 +1,23 @@
+<h1>Compose</h1>
+<p>Wick aims for full Docker Compose compatibility, with a few extra features.</p>
+<ul>
+  <li><code>wick compose cat</code> displays your Compose file with syntax highlighting, color-coded service names, and automatic paging.</li>
+  <li><code>wick compose plan</code> previews which services and dependencies will start, including pending changes.</li>
+  <li><code>wick compose up --log-filter</code> lets you switch between services while following logs. Type <code>/db</code> to show the db service or <code>/</code> to show everything.</li>
+  <li>Consistent service colors across startup and logs, plus automatic highlighting of recognized build output such as package installs, HTTP status codes, and JSON.</li>
+  <li><code>wick compose pull --progress=layers</code> shows download progress for each image layer.</li>
+</ul>
+<p>See the <a href="cli.html#logs">CLI guide</a> for more examples.</p>
+
+<h2>Which flags work?</h2>
+<div class="search" hidden>
+  <label class="sr" for="query">Search Compose commands and flags</label>
+  <input type="search" id="query" value="compose up" placeholder="Command or flag" autocomplete="off">
+</div>
+<output for="query"></output>
+<div id="compose-flags">
+$compose_flags
+</div>
+<p>These results compare Wick’s parser on <a href="$repo/tree/main">main</a> with Docker Compose $compose. Values and combinations can still differ. Check <a href="compatibility.html">file fields and runtime limits</a> before you start.</p>
+
+<p>For standard commands and workflows, see the <a href="https://docs.docker.com/reference/cli/docker/compose/">Docker Compose reference</a>.</p>

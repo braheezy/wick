@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 451 196" fill="#140e0a">
+  <title>Wick</title>
+  <g transform="translate(16 63) rotate(-8) skewX(-11)">
+    <path d="M0 0H40L44 76 67 0H104L110 76 130 0H171L124 130H82L76 59 53 130H11Z"/>
+    <path d="M174 39H211L204 130H167Z"/>
+    <ellipse cx="195" cy="15" rx="20" ry="16" transform="rotate(-9 195 15)"/>
+    <path d="M313 76H276Q276 62 266 62C248 62 245 106 261 106Q271 106 274 91H311C307 118 288 133 259 133C231 133 215 118 215 92C215 55 238 36 269 36Q313 36 313 76Z"/>
+    <path d="M332 0H369L363 65 385 39H425L390 77 419 130H378L363 96 358 101 356 130H319Z"/>
+  </g>
+</svg>
