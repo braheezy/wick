@@ -21,7 +21,7 @@ def exercise(binary, home):
         return run("compose", "-p", "smoke", "-f", compose, *args)
 
     assert stack("config", "--services") == "worker\n"
-    assert run("engine", "status") == "stopped\n"
+    assert run("engine", "status").split()[1] == "stopped"
     assert not (home / ".wick").exists()
     agent = home / "Library/LaunchAgents/com.github.braheezy.wick.plist"
     run("engine", "autostart", "on")
@@ -47,12 +47,12 @@ def exercise(binary, home):
         assert run("run", "--rm", "alpine", "nproc") == "4\n"
         stack("up", "-d")
         time.sleep(4)
-        assert run("engine", "status") == "running\n"
+        assert run("engine", "status").split()[1] == "running"
         assert "running" in stack("ps")
         stack("down", "-t", "1")
         for _ in range(30):
             time.sleep(0.5)
-            if run("engine", "status") == "stopped\n":
+            if run("engine", "status").split()[1] in ("idle", "stopped"):
                 break
         else:
             raise RuntimeError("empty engine remained active")

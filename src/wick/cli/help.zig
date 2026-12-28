@@ -68,6 +68,11 @@ const Page = struct {
     fn options(self: Page, path: Args, item: Row) !void {
         try self.heading("Options");
         try self.option("-h, --help", "Show help for this command");
+        if (path.len == 2 and eq(u8, path[0], "engine") and eq(u8, item.name, "provision")) {
+            try self.option("    --archive FILE", "Read BuildKit from a local archive");
+            try self.option("    --gib N", "Create a disk of 1 to 128 GiB (default 16)");
+            try self.option("    --add-amd64-emulator", "Install QEMU beside an existing disk without changing it");
+        }
         if (path.len == 1 and eq(u8, item.name, "exec")) {
             try self.option("-i, --interactive", "Keep standard input open");
             try self.option("-t, --tty", "Allocate a pseudo-terminal");

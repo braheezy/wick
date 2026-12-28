@@ -34,15 +34,15 @@ pub const engine = [_]Row{
     .{ .name = "start", .summary = "Start the local engine", .syntax = "[--project-ro DIR | --project-rw DIR]" },
     .{ .name = "restart", .summary = "Restart the engine", .syntax = "[--project-ro DIR | --project-rw DIR]" },
     .{ .name = "stop", .summary = "Shut down the engine" },
-    .{ .name = "status", .summary = "Check whether the engine is running" },
+    .{ .name = "status", .summary = "Show engine and builder state, socket and VM settings" },
     .{ .name = "logs", .summary = "Read engine logs" },
     .{ .name = "doctor", .summary = "Check the installation" },
     .{ .name = "socket", .summary = "Print the Docker socket address" },
     .{ .name = "config", .summary = "View or change VM defaults", .syntax = "[--cpus 1..4] [--memory 2G|4G|8G] [--idle-seconds N]" },
     .{
         .name = "provision",
-        .summary = "Provision a builder disk",
-        .syntax = "DISK [--archive FILE] [--gib N] [--emulator-only]",
+        .summary = "Create a builder disk or add AMD64 build support",
+        .syntax = "DISK [--archive FILE] [--gib N | --add-amd64-emulator]",
     },
     .{ .name = "autostart", .summary = "Control startup at macOS login", .syntax = "on|off" },
 };

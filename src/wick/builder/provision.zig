@@ -17,16 +17,17 @@ const Options = struct {
     disk: Str,
     archive: ?Str = null,
     gib: u8 = 16,
-    emulator_only: bool = false,
+    add_amd64_emulator: bool = false,
 
     fn parse(args: []const Str) !Options {
         if (args.len == 0 or !std.fs.path.isAbsolute(args[0])) return error.AbsoluteDiskRequired;
         var options = Options{ .disk = args[0] };
+        var size_given = false;
         var index: usize = 1;
         while (index < args.len) : (index += 1) {
             const flag = args[index];
-            if (eql(u8, flag, "--emulator-only")) {
-                options.emulator_only = true;
+            if (eql(u8, flag, "--add-amd64-emulator")) {
+                options.add_amd64_emulator = true;
                 continue;
             }
             index += 1;
@@ -35,10 +36,12 @@ const Options = struct {
             if (eql(u8, flag, "--archive")) {
                 options.archive = value;
             } else if (eql(u8, flag, "--gib")) {
+                size_given = true;
                 options.gib = try std.fmt.parseInt(u8, value, 10);
                 if (options.gib == 0 or options.gib > 128) return error.InvalidDiskSize;
             } else return error.InvalidArgument;
         }
+        if (size_given and options.add_amd64_emulator) return error.InvalidArgument;
         return options;
     }
 };
@@ -53,7 +56,10 @@ pub fn run(io: Io, args: []const Str) !void {
     });
     defer state.close(io);
     try requirePrivate(state.handle);
-    if (!options.emulator_only) {
+    if (options.add_amd64_emulator) {
+        const info = try state.statFile(io, disk, .{ .follow_symlinks = false });
+        if (info.kind != .file) return error.InvalidDiskPath;
+    } else {
         if (state.statFile(io, disk, .{ .follow_symlinks = false })) |_| {
             return error.PathAlreadyExists;
         } else |err| if (err != error.FileNotFound) return err;
@@ -78,11 +84,11 @@ pub fn run(io: Io, args: []const Str) !void {
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const helper = try std.fmt.bufPrint(&path, "{s}.qemu-x86_64", .{disk});
     try root.rename(emulator, work, "emulator", io);
-    if (!options.emulator_only) try formatDisk(io, work, root, options);
+    if (!options.add_amd64_emulator) try formatDisk(io, work, root, options);
     work.renamePreserve("emulator", state, helper, io) catch |err| {
         if (err != error.PathAlreadyExists) return err;
     };
-    if (!options.emulator_only) try work.renamePreserve("disk", state, disk, io);
+    if (!options.add_amd64_emulator) try work.renamePreserve("disk", state, disk, io);
 }
 
 pub fn requirePrivate(fd: i32) !void {
@@ -113,7 +119,7 @@ fn installTools(io: Io, root: Io.Dir, options: Options) !void {
     const flate = std.compress.flate;
     var window: [flate.max_window_len]u8 = undefined;
     var gzip = flate.Decompress.init(&input, .gzip, &window);
-    try extract(io, root, &gzip.reader, if (options.emulator_only) tools[0..1] else &tools);
+    try extract(io, root, &gzip.reader, if (options.add_amd64_emulator) tools[0..1] else &tools);
 }
 
 fn extract(io: Io, root: Io.Dir, input: *Io.Reader, selected: []const Str) !void {
@@ -182,8 +188,9 @@ test "reject invalid disk sizes and paths before touching the filesystem" {
     try expectError(error.InvalidDiskSize, Options.parse(&.{ "/disk", "--gib", "0" }));
     try expectError(error.InvalidDiskSize, Options.parse(&.{ "/disk", "--gib", "129" }));
     try expectError(error.MissingValue, Options.parse(&.{ "/disk", "--archive" }));
-    const options = try Options.parse(&.{ "/disk", "--gib", "128", "--emulator-only" });
-    try std.testing.expect(options.gib == 128 and options.emulator_only);
+    try expectError(error.InvalidArgument, Options.parse(&.{ "/disk", "--gib", "128", "--add-amd64-emulator" }));
+    const options = try Options.parse(&.{ "/disk", "--add-amd64-emulator" });
+    try std.testing.expect(options.add_amd64_emulator);
 }
 
 test "bad archives leave no staged files and existing disks survive" {
@@ -200,6 +207,8 @@ test "bad archives leave no staged files and existing disks survive" {
     const disk = try allocator.print("{s}/disk", .{state});
     defer allocator.free(disk);
     const args = [_]Str{ disk, "--archive", archive };
+    const add = args ++ [_]Str{"--add-amd64-emulator"};
+    try std.testing.expectError(error.FileNotFound, run(io, &add));
     try std.testing.expectError(error.InvalidReleaseDigest, run(io, &args));
     const dir = try tmp.dir.openDir(io, "state", .{ .iterate = true });
     defer dir.close(io);
@@ -207,6 +216,7 @@ test "bad archives leave no staged files and existing disks survive" {
     try std.testing.expect(try entries.next(io) == null);
     try dir.writeFile(io, .{ .sub_path = "disk", .data = "keep" });
     try std.testing.expectError(error.PathAlreadyExists, run(io, &args));
+    try std.testing.expectError(error.InvalidReleaseDigest, run(io, &add));
     var buffer: [8]u8 = undefined;
     try std.testing.expectEqualStrings("keep", try dir.readFile(io, "disk", &buffer));
 }

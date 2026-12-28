@@ -57,7 +57,7 @@ def exercise(home, current, previous=None, broken=None, *, idle):
         if idle:
             for _ in range(30):
                 time.sleep(0.5)
-                if run("engine", "status") == "stopped\n":
+                if run("engine", "status").split()[1] in ("idle", "stopped"):
                     break
             else:
                 raise RuntimeError("previous engine did not shut down when idle")

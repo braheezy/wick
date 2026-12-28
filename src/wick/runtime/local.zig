@@ -211,7 +211,7 @@ const State = struct {
                 try provision.run(s.io, &.{disk});
             } else if (c.access((try s.path("cache.ext4.qemu-x86_64")).ptr, c.F_OK) != 0) {
                 try progress.builderStatus("Preparing AMD64 build support");
-                try provision.run(s.io, &.{ disk, "--emulator-only" });
+                try provision.run(s.io, &.{ disk, "--add-amd64-emulator" });
             }
             try s.clearSocket("buildkit.sock");
             try s.spawn("wick-builder", &.{ exe, image, disk, socket });
@@ -328,6 +328,49 @@ fn within(child: Str, parent: Str) bool {
     return suffix.len == 0 or suffix[0] == '/';
 }
 
+const Settings = @import("Settings.zig");
+
+fn configured(s: State) !Settings {
+    const dir = std.Io.Dir.openDirAbsolute(s.io, s.root, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return .{},
+        else => return err,
+    };
+    defer dir.close(s.io);
+    return Settings.read(s.io, dir);
+}
+
+fn processLine(out: *std.Io.Writer, label: Str, state: Str, helper: ?State.Helper) !void {
+    try out.print("{s:<12}{s}", .{ label, state });
+    if (helper) |h| {
+        try out.print(" (PID {d})", .{h.id});
+        if (h.previous) try out.writeAll("  update pending");
+    }
+    try out.writeByte('\n');
+}
+
+fn summary(s: State, engine: ?State.Helper, state: Str) !void {
+    const builder = try s.helper("wick-builder");
+    var buf: [1024]u8 = @splat(0);
+    var out = std.Io.Writer.fixed(&buf);
+    try processLine(&out, "Engine", state, engine);
+    try processLine(&out, "Builder", if (builder == null) "stopped" else "running", builder);
+    try out.print("Socket      {s}\n", .{s.host});
+    // Saved settings may differ from a live VM until its next boot.
+    if (configured(s)) |cfg| {
+        try out.print("VM defaults {d} vCPU, {d} GiB RAM, {d} GiB root, {d} GiB volumes\n", .{
+            cfg.cpus, cfg.memory_gib, cfg.root_disk_gib, cfg.volume_disk_gib,
+        });
+        if (cfg.idle_seconds == 0) {
+            try out.writeAll("Idle timer  disabled\n");
+        } else {
+            try out.print("Idle timer  {d}s\n", .{cfg.idle_seconds});
+        }
+    } else |err| {
+        try out.print("VM defaults unavailable ({s})\n", .{@errorName(err)});
+    }
+    try client.writeAll(1, out.buffered());
+}
+
 fn status(s: State, cmd: Command) !Str {
     const host = s.host;
     const a = s.a;
@@ -336,22 +379,26 @@ fn status(s: State, cmd: Command) !Str {
     const engine = try s.helper("wick-engine");
     const sleeping = engine != null and try s.idle();
     const active = engine != null and !sleeping and c.access(host[7..].ptr, c.F_OK) == 0;
-    if (active and cmd == .doctor) try @import("../compose/execute.zig").verifyEngine(host);
+    if (cmd == .status) {
+        const state: Str = if (engine == null) "stopped" else if (sleeping) "idle" else if (active) "running" else "socket unavailable";
+        try summary(s, engine, state);
+        return host;
+    }
+    std.debug.assert(cmd == .doctor);
+    if (active) try @import("../compose/execute.zig").verifyEngine(host);
     try client.writeAll(1, if (active) "running\n" else "stopped\n");
-    if (cmd == .doctor) {
-        if (sleeping) try client.writeAll(1, "Idle VM. A Docker connection will start it.\n");
-        if (active and engine.?.previous) {
-            try client.writeAll(1, "Engine update pending until idle shutdown or wick engine restart.\n");
-        }
-        try client.writeAll(1, try fmt(a, "runtime {s}\nsocket {s}\n", .{ prefix, host }));
-        for ([_]Str{
-            "libexec/wick-engine",
-            "share/wick/Image",
-            "libexec/wick-builder",
-            "share/wick/builder.Image",
-        }) |file| {
-            if (c.access((try s.tool(file)).ptr, c.R_OK) != 0) return error.RuntimeNotInstalled;
-        }
+    if (sleeping) try client.writeAll(1, "Idle VM. A Docker connection will start it.\n");
+    if (active and engine.?.previous) {
+        try client.writeAll(1, "Engine update pending until idle shutdown or wick engine restart.\n");
+    }
+    try client.writeAll(1, try fmt(a, "runtime {s}\nsocket {s}\n", .{ prefix, host }));
+    for ([_]Str{
+        "libexec/wick-engine",
+        "share/wick/Image",
+        "libexec/wick-builder",
+        "share/wick/builder.Image",
+    }) |file| {
+        if (c.access((try s.tool(file)).ptr, c.R_OK) != 0) return error.RuntimeNotInstalled;
     }
     return host;
 }

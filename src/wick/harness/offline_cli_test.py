@@ -37,6 +37,13 @@ with tempfile.TemporaryDirectory() as home:
     def run(*args):
         return subprocess.check_output([wick, *args], cwd=home, env=env, text=True)
 
+    status = run("engine", "status")
+    assert status.split()[:2] == ["Engine", "stopped"]
+    assert "Builder     stopped" in status and f"unix://{home}/.wick/docker.sock" in status
+    assert "VM defaults" in status and "Idle timer" in status
+    assert not Path(home, ".wick").exists()
+    assert "--add-amd64-emulator" in run("engine", "provision", "--help")
+
     pull = ("compose", "pull", "--preview")
     assert "--preview" not in run("compose", "pull", "--help")
     records = run(*pull)
@@ -169,6 +176,10 @@ services:
     for arch in ("amd64", "arm64"):
         assert targets["deps-" + arch]["platforms"] == ["linux/" + arch]
     assert not Path(home, ".wick").exists()
+    run("engine", "config", "--cpus", "4", "--memory", "2G", "--idle-seconds", "0")
+    status = run("engine", "status")
+    assert "4 vCPU, 2 GiB RAM" in status and "Idle timer  disabled" in status
+    assert not Path(home, ".wick/docker.sock").exists()
     bad = Path(home, "invalid.tgz")
     bad.write_bytes(b"invalid")
     disk = Path(home, "cache.ext4")
