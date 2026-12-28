@@ -22,7 +22,7 @@ local: [split.size_max]split.Buffer = undefined,
 requests: [split.batch_max]Request = undefined,
 features: u64 = 0,
 
-const Request = struct { first: usize, end: usize, written: u32 = 0 };
+const Request = struct { first: usize, end: usize, packet: []u8, written: u32 = 0 };
 
 pub fn start(self: *Worker) !void {
     std.debug.assert(self.thread == null);
@@ -53,7 +53,7 @@ fn work(self: *Worker) void {
         // FIFO execution keeps a flush ordered with all writes in the batch.
         for (self.requests[0..self.count]) |*request| {
             const chain = self.local[request.first..request.end];
-            request.written = self.device.process(chain, self.features) catch unreachable;
+            request.written = self.device.processStaged(chain, self.features, request.packet) catch unreachable;
         }
         self.finished.set(self.io);
         self.wake(self.wake_id);
@@ -94,13 +94,14 @@ fn submit(self: *Worker) !void {
         if (chain.len < 2) return error.MissingBlockStatus;
         const status = chain[chain.len - 1];
         if (!status.writable or status.bytes.len != 1) return error.InvalidBlockStatus;
+        const packet_start = offset;
         if (!self.stage(chain, first, &offset)) {
             if (self.count == 0) return error.BlockRequestTooLarge;
             // Retry the whole chain with the full staging budget on the next poll.
             queue.untake();
             break;
         }
-        request.* = .{ .first = first, .end = first + chain.len };
+        request.* = .{ .first = first, .end = first + chain.len, .packet = self.staging[packet_start..offset] };
         first = request.end;
         self.count += 1;
     }

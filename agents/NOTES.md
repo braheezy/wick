@@ -269,6 +269,12 @@ on interrupt 39. It has a separate FIFO worker, staging buffer and reset
 barrier. Both block devices join before guest memory or borrowed files
 are released. The positional file backend stages at most 8 MiB plus
 request framing per worker and reports I/O errors through virtio status.
+File-backed devices advertise up to 128 data segments of 64 KiB each
+(Virtio 1.3 §§5.2.3–4). Without SEG_MAX, [Linux 6.12.121](https://github.com/gregkh/linux/blob/v6.12.121/drivers/block/virtio_blk.c#L1287-L1331)
+falls back to a single segment. The worker validates direction, lengths
+and disk bounds for every segment before transferring the contiguous
+staged payload. Only the vCPU thread accesses guest pages. A failed read
+publishes just the status byte.
 Wick uses this slot for [managed image roots](DETACHED.md#image-base-lifetime).
 
 Use guest-native storage by default for OCI layers, writable layers, named volumes, and build and package caches. Back it with virtual block storage so Linux handles metadata, OverlayFS, and caching locally. Keep container-to-container traffic inside the shared guest as well. Reserve host–guest file sharing for paths users explicitly export, especially source trees that need to remain editable with macOS tools.

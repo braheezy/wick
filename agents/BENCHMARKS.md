@@ -2,6 +2,9 @@
 
 ## Current comparison
 
+For the newer two-engine results with Kiri's HVF backend, see
+[managed launch and block I/O](#managed-launch-and-block-io).
+
 <!-- wick-bench:start -->
 Apple M3 Pro, 2 vCPUs and 8 GiB per VM, December 27, 2026.
 Wick `8084ecc` ReleaseSafe, Kiri 0.3.4, Colima 0.10.3, Docker CLI 29.10.2.
@@ -94,6 +97,128 @@ measured 18,820 MiB/s median. The final build repeated at 14,291 MiB/s
 across launches, 1,784 MiB/s writes and 18,924 MiB/s via `docker exec`.
 The latter excludes container startup. These warm runs do not characterize cold reads or cache expiry.
 The full matrix above predates this change.
+
+### Kiri 0.3.4 backend comparison
+
+December 27, 2026, M3 Pro. Managed Wick with generation-aware binds,
+ReleaseSafe. Fresh homes, 2 vCPUs and 8 GiB each. Ran one engine at a
+time with Docker 29.10.2 and the same ARM64 Alpine manifest as above.
+For each Kiri run set HOME, KIRI_DATA_DIR and KIRI_SOCKET to disposable
+locations and KIRI_CPUS=2, KIRI_MEMORY_MIB=8192. Set KIRI_VMM=hvf on
+[the daemon](https://github.com/libracoder/kiri/blob/v0.3.4/crates/kiri-vmm/src/apple.rs#L210-L216)
+before starting the engine. Verified the HVF startup message and absence
+of a new VZ process. The VM status command printed the VZ network label
+on both backends. Kiri's optional domain listeners reported port conflicts.
+
+| Workload | Wick | Kiri HVF | Kiri VZ |
+| --- | ---: | ---: | ---: |
+| Bind read MiB/s | 13,745 | 19,683 | 19,381 |
+| Bind write MiB/s | 2,001 | 2,338 | 2,038 |
+| Volume read MiB/s | 16,059 | 21,946 | 21,152 |
+| Volume write MiB/s | 1,791 | 1,636 | 1,948 |
+| Bind read via exec MiB/s | 20,036 | 20,753 | 20,169 |
+| 60 bind reads, aggregate MiB/s | 12,106 | 19,718 | 18,640 |
+| 60 bind reads, p95 ms | 198.15 | 54.51 | 59.16 |
+| Run true, no mounts, ms | 31.70 | 17.26 | 16.43 |
+| Run true, Mac bind, ms | 30.50 | 17.64 | 16.84 |
+| Run true, named volume, ms | 31.41 | 17.27 | 16.51 |
+
+Storage order was HVF, Wick, VZ. Used `Bench.storage` with three warmups
+and five timed operations, plus `measure_refills` between the bind and
+volume rows and five timed exec reads in a sleeping container. Wick
+exceeded 120 ms at passes 3, 15, 27, 39 and 51, consistent with periodic
+expiry. In fresh VMs, rotated the three launch variants for three warmup
+and 30 timed rounds of `docker run --rm --network none ... alpine true`.
+All rows are medians except the 60-pass rows. The launch difference also
+appears without a mount. These timings do not isolate filesystem cost.
+
+A separate held-container check warmed a host-created GiB, overwrote
+the first four bytes from macOS three times, restored mtime after each
+edit and read the first MiB via a fresh exec after each change. Wick
+returned all three markers immediately. Both Kiri configurations returned
+the previous marker on the second edit. This small probe measures immediate
+visibility in one sequence, not a general stale-read rate.
+
+### Managed launch and block I/O
+
+December 27, 2026. Same M3 Pro, Docker CLI and Alpine as above. Each
+configuration ran twice with 2 vCPUs and 8 GiB, one VM at a time. Both Wick builds
+used ReleaseSafe and generation-aware binds. The baseline was `9740d31`.
+After tuning, the order was Wick, Kiri HVF, Kiri HVF, Wick. Each Kiri
+0.3.4 daemon logged HVF startup. The three-engine table at the top
+predates these changes.
+
+| Workload | Wick before | Wick after | Kiri HVF |
+| --- | ---: | ---: | ---: |
+| Docker run (ms) | 33.86 | 17.78 | 16.88 |
+| Four parallel runs (containers/s) | 93.89 | 168.41 | 160.72 |
+| API lifecycle (ms) | 2.36 | 1.87 | 2.19 |
+| API exec (ms) | 0.71 | 0.65 | 0.60 |
+| Exec with 500 shell forks (ms) | 44.29 | 44.44 | 52.58 |
+| Bind write (MiB/s) | 1,647 | 1,793 | 1,839 |
+| Bind read (MiB/s) | 14,243 | 18,590 | 20,042 |
+| Bind read via exec (MiB/s) | 19,022 | 18,171 | 20,654 |
+| Repeated bind reads (aggregate MiB/s) | 11,136 | 15,030 | 19,810 |
+| Repeated bind reads (p95 ms) | 230.69 | 182.58 | 54.63 |
+| Volume write (MiB/s) | 1,518 | 1,833 | 1,646 |
+| Volume read (MiB/s) | 14,643 | 19,957 | 21,768 |
+| Volume via exec, buffered write (MiB/s) | — | 1,486 | 1,952 |
+| Volume via exec, direct read (MiB/s) | — | 4,512 | 2,581 |
+| Volume via exec, direct write (MiB/s) | — | 1,760 | 684 |
+
+Pooled medians after three warmups per run, 30 timed samples per run for
+Docker run and both API rows, five for the other medians. Repeated reads
+use all 120 launches across two 60-pass loops. Eight tuned Wick passes
+exceeded 120 ms versus zero on Kiri. They occurred on passes 6, 20, 35
+and 50 in one run and 6, 21, 35 and 50 in the other. The 0.92–1.08 s
+spacing matches Wick's one-second expiry. The remaining passes averaged
+58.0 ms versus Kiri's 51.7 ms, so eliminating the spikes alone would
+still leave a gap. Kiri [documents a 15-second lease](https://github.com/libracoder/kiri/releases/tag/v0.3.4).
+The immediate edit probe above illustrates why freshness also matters.
+
+Ordinary storage rows include a new container per 1 GiB operation.
+Volume exec rows use 256 MiB in one container with a named volume. All
+writes include fsync. Direct I/O bypasses the guest page cache only.
+These numbers include CLI time and host caching. Write results depend on
+the workload. Wick led both 1 GiB volume write rounds, while Kiri led
+both 256 MiB buffered write rounds.
+
+- A 72-launch guest trace spent 506 ms in the phase containing cgroup
+  migration before exec. A tight attached API loop hid most of it.
+  With 20 ms between launches, median completion after the start reply
+  fell from 18.80 to 3.24 ms. The two tuned rounds varied from 7.14 to
+  2.20 ms. With only the [cgroup2 favordynmods option](https://github.com/gregkh/linux/blob/v6.12.121/Documentation/admin-guide/cgroup-v2.rst#L187-L194)
+  enabled, the two medians were 2.45 and 2.58 ms. Keep the fork probe
+  because the kernel trades some process creation cost for cheaper migration.
+- Combining the existing WICKIMG2 header, length and settings reduced
+  filesystem submissions from 1,039 to 895 on the same 72-launch workload,
+  exactly two per launch. The layer cursor still follows the declared length.
+- A separate before/after/after/before test isolated the block change
+  with both launch optimizations enabled. Advertising bounded scatter/gather
+  and transferring each validated staged payload as one span increased
+  direct reads from 1,437 to 4,417 MiB/s and direct writes from 693 to
+  1,814 MiB/s. Buffered writes went from 1,692 to 1,643 MiB/s. The final
+  comparison also checked random data copied with odd-sized and direct I/O.
+
+An independent rebuild repeated at 17.38 ms for Docker run and 4,709
+and 1,780 MiB/s for direct reads and writes. API exec hit 1.24 ms in
+that run. A follow-up with three sets of 30 execs per VM in tuned,
+baseline, baseline, tuned order measured 0.63–0.71 ms across all sets.
+There is no clear improvement in exec latency.
+
+Reproduce with the [managed runner](../src/wick/harness/managed_bench.py).
+Each command uses a temporary home, pulls Alpine and records its digest.
+Compare the profiles before pooling. Use fresh output paths.
+
+```sh
+zig build wick-runtime -Dmanaged -Doptimize=ReleaseSafe
+out=$(mktemp -d)
+probe=src/wick/harness/managed_bench.py
+python3 "$probe" "$out/wick1.jsonl" --wick zig-out/bin/wick
+python3 "$probe" "$out/kiri1.jsonl" --kiri-hvf
+python3 "$probe" "$out/kiri2.jsonl" --kiri-hvf
+python3 "$probe" "$out/wick2.jsonl" --wick zig-out/bin/wick
+```
 
 ### Refresh locally
 

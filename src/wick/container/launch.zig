@@ -30,6 +30,8 @@ pub const Base = struct {
 pub const path = "launch";
 pub const paths = @import("../transport/slots.zig").paths(path, false, "");
 pub const settings_max = 16384;
+pub const settings_offset = magic.len + @sizeOf(Length);
+pub const LaunchPrefix = [settings_offset + settings_max]u8;
 pub const Budget = struct {
     layer: usize,
     archive: usize,
@@ -152,12 +154,6 @@ pub const Builder = struct {
     remaining: usize = Budget.forGuest(false).archive,
     layer_max: usize = Budget.forGuest(false).layer,
 
-    fn record(self: *Builder, data: Str) !void {
-        const size = recordLength(data.len);
-        try self.file.writeStreamingAll(self.io, &size);
-        try self.file.writeStreamingAll(self.io, data);
-    }
-
     pub fn start(self: *Builder, defaults: Defaults, layers: usize) !void {
         const override = self.overrides;
         const entry = override.entrypoint orelse defaults.Entrypoint orelse &.{};
@@ -214,11 +210,14 @@ pub const Builder = struct {
             .cwd = if (cwd.len == 0) "/" else cwd,
             .image_workdir = self.cwd.len == 0 and defaults.WorkingDir.len != 0,
         };
-        var buf: [settings_max]u8 = undefined;
-        var writer = Io.Writer.fixed(&buf);
+        // SAFETY: fill the WICKIMG2 header and publish only initialized bytes.
+        var buf: LaunchPrefix = undefined;
+        var writer = Io.Writer.fixed(buf[settings_offset..]);
         try std.json.Stringify.value(settings, .{}, &writer);
-        try self.file.writeStreamingAll(self.io, magic);
-        try self.record(writer.buffered());
+        const size = writer.buffered().len;
+        @memcpy(buf[0..magic.len], magic);
+        buf[magic.len..settings_offset].* = recordLength(size);
+        try self.file.writeStreamingAll(self.io, buf[0 .. settings_offset + size]);
         // Capture the effective image defaults and overrides only after
         // the serialized launch record has passed the settings size bound.
         if (override.stored_command) |command| {

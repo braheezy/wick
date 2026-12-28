@@ -17,7 +17,10 @@ const control = root ++ "/cgroup.subtree_control";
 pub fn init() !void {
     if (linux.mkdirat(linux.AT.FDCWD, root, 0o700) != 0) return error.CgroupRoot;
     const flags = linux.MS.NODEV | linux.MS.NOSUID | linux.MS.NOEXEC;
-    if (linux.mount("none", root, "cgroup2", flags, 0) != 0) return error.CgroupMount;
+    // Linux 6.12.121 Documentation/admin-guide/cgroup-v2.rst, favordynmods.
+    // Each launcher migrates after staging. Keep the thread-group lock in
+    // its synchronized mode across launches so join needn't wait for RCU.
+    if (linux.mount("none", root, "cgroup2", flags, @intFromPtr("favordynmods")) != 0) return error.CgroupMount;
 }
 
 fn close(fd: i32) void {

@@ -147,7 +147,7 @@ fn setup(self: *Vm, io: std.Io, devices: Devices) !void {
         const worker = try self.allocator.create(BlockWorker);
         errdefer self.allocator.destroy(worker);
         // File capacity is independent of the bounded worker staging area.
-        const size = if (device.backing != null) 8 * 1024 * 1024 + 17 else try std.math.add(usize, device.disk.len, 17);
+        const size = if (device.backing != null) @import("../virtio/block.zig").file_staging_bytes else try std.math.add(usize, device.disk.len, 17);
         const staging = try self.allocator.alloc(u8, size);
         errdefer self.allocator.free(staging);
         worker.* = .{ .io = io, .device = device, .staging = staging, .wake = wake, .wake_id = id };

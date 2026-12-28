@@ -5,6 +5,22 @@ const mmio = @import("mmio.zig");
 // Virtio 1.3 §5.2.4 and §5.2.6. The caller owns the disk backing.
 pub const sector_bytes = 512;
 const feature_flush = 1 << 9;
+// Virtio 1.3 §5.2.3–4, Zig 0.17.0 linux/virtio_blk.h. Bound the
+// product of both advertised limits by the worker's staging budget.
+const abi = @import("virtio_abi");
+const feature_size = 1 << abi.VIRTIO_BLK_F_SIZE_MAX;
+const feature_segments = 1 << abi.VIRTIO_BLK_F_SEG_MAX;
+const size_offset = 0x100 + @offsetOf(abi.virtio_blk_config, "size_max");
+const segments_offset = 0x100 + @offsetOf(abi.virtio_blk_config, "seg_max");
+const segment_bytes = 64 * 1024;
+const segment_count = 128;
+pub const file_staging_bytes = segment_bytes * segment_count + 16 + 1;
+comptime {
+    std.debug.assert(size_offset == 0x108 and segments_offset == 0x10c);
+    std.debug.assert(segment_count + 2 <= split.size_default);
+    std.debug.assert(file_staging_bytes == 8 * 1024 * 1024 + 17);
+}
+
 // Virtio 1.3 §5.2.3–5.2.6, VIRTIO_BLK_F_DISCARD. One range per request.
 const feature_discard = 1 << 13;
 const max_discard_sectors = 32768;
@@ -70,6 +86,7 @@ pub const Device = struct {
         if (stat.kind != .file or stat.size == 0 or stat.size % sector_bytes != 0)
             return error.InvalidBlockFile;
         var device = init(.{ .ram = ram, .base = base, .disk = &.{} });
+        device.transport.device_features |= feature_size | feature_segments;
         device.backing = .{ .io = io, .file = file, .bytes = std.math.cast(usize, stat.size) orelse return error.InvalidBlockFile };
         return device;
     }
@@ -122,6 +139,8 @@ pub const Device = struct {
         return switch (offset) {
             0x100 => @truncate(capacity),
             0x104 => @truncate(capacity >> 32),
+            size_offset => if (self.backing != null) segment_bytes else 0,
+            segments_offset => if (self.backing != null) segment_count else 0,
             0x124 => if (self.discard != null) max_discard_sectors else 0,
             0x128 => if (self.discard != null) 1 else 0,
             0x12c => if (self.discard != null) 8 else 0,
@@ -130,11 +149,17 @@ pub const Device = struct {
     }
 
     pub fn process(self: *Device, chain: []const split.Buffer, features: u64) !u32 {
+        return self.processStaged(chain, features, null);
+    }
+
+    // Only BlockWorker supplies a contiguous packet. Preserve the original
+    // descriptors until validation has checked every direction and length.
+    pub fn processStaged(self: *Device, chain: []const split.Buffer, features: u64, packet: ?[]u8) !u32 {
         if (chain.len < 2) return error.MissingBlockStatus;
         const status = chain[chain.len - 1];
         if (!status.writable or status.bytes.len != 1) return error.InvalidBlockStatus;
         const data = chain[1 .. chain.len - 1];
-        const written = self.transfer(chain[0], data, features) catch |failure| {
+        const written = self.transfer(chain[0], data, features, packet) catch |failure| {
             status.bytes[0] = if (failure == error.UnsupportedRequest) 2 else 1;
             return 1;
         };
@@ -163,6 +188,7 @@ pub const Device = struct {
         header: split.Buffer,
         buffers: []const split.Buffer,
         features: u64,
+        packet: ?[]u8,
     ) !u32 {
         if (header.writable or header.bytes.len != 16) return error.InvalidHeader;
         const operation = std.mem.readInt(u32, header.bytes[0..4], .little);
@@ -181,16 +207,27 @@ pub const Device = struct {
         const reading = operation == 0;
         if (sector >= self.capacityBytes() / sector_bytes) return error.InvalidSector;
         const start = sector * sector_bytes;
+        if (features & feature_segments != 0 and buffers.len > segment_count) return error.InvalidLength;
         var size: usize = 0;
         // Validate the entire scatter/gather request before mutating disk or guest buffers.
         for (buffers) |buffer| {
+            if (features & feature_size != 0 and buffer.bytes.len > segment_bytes) return error.InvalidLength;
             if (buffer.writable != reading) return error.InvalidDirection;
             if (buffer.bytes.len > self.capacityBytes() - start - size) return error.InvalidSector;
             size += buffer.bytes.len;
         }
         if (size % sector_bytes != 0 or size >= std.math.maxInt(u32)) return error.InvalidLength;
         var offset = start;
-        for (buffers) |buffer| {
+        // The worker packs [header][data segments][status] without gaps.
+        // Issue a single positional operation without touching guest RAM.
+        // SAFETY: the sole entry is initialized before returning the slice.
+        var merged: [1]split.Buffer = undefined;
+        const spans = if (packet) |bytes| blk: {
+            std.debug.assert(bytes.len == 16 + size + 1);
+            merged[0] = .{ .bytes = bytes[16..][0..size], .writable = reading };
+            break :blk &merged;
+        } else buffers;
+        for (spans) |buffer| {
             if (self.backing) |b| {
                 if (reading) {
                     if (try b.file.readPositionalAll(b.io, buffer.bytes, offset) != buffer.bytes.len)
@@ -251,7 +288,7 @@ test "page flush merges dirty writes and preserves the full set after failure" {
     const data = [_]split.Buffer{.{ .bytes = &ram, .writable = false }};
     for ([_]u8{ 0, 4, 2, 8 }) |sector| {
         header[8] = sector;
-        try t.expectEqual(0, try device.transfer(request, &data, feature_flush));
+        try t.expectEqual(0, try device.transfer(request, &data, feature_flush, null));
     }
     try t.expectEqual(2, device.dirty.count);
     try t.expectError(error.FlushFailed, device.flush());
@@ -260,7 +297,7 @@ test "page flush merges dirty writes and preserves the full set after failure" {
     try device.flush();
     try t.expectEqual(0, device.dirty.count);
     // Without negotiated FLUSH each write is synchronous.
-    try t.expectEqual(0, try device.transfer(request, &data, 0));
+    try t.expectEqual(0, try device.transfer(request, &data, 0, null));
     const expected = [_]usize{ 4608, 3072, 512, 3072, 512, 512 };
     try t.expectEqualSlices(usize, &expected, Sink.lengths[0..Sink.calls]);
 }
@@ -335,4 +372,45 @@ test "discard validates the complete range before invoking the backing callback"
     data[0].writable = true;
     try t.expectError(error.InvalidDiscard, device.trim(&data, feature_discard));
     try t.expectEqual(1, Probe.calls);
+}
+
+test "file worker validates the full scatter list before using packed payload" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "segments", .{ .read = true });
+    defer file.close(t.io);
+    try file.setLength(t.io, 1024);
+    var device = try Device.initFile(&.{}, 0, t.io, file);
+    const features = feature_flush | feature_segments | feature_size;
+    try t.expectEqual(features, device.read(0x010) & features);
+    try t.expectEqual(65536, device.read(0x108));
+    try t.expectEqual(128, device.read(0x10c));
+    var packet: [16 + 1024 + 1]u8 = @splat(0);
+    packet[0] = 1;
+    var chain = [_]split.Buffer{
+        .{ .bytes = packet[0..16], .writable = false },
+        .{ .bytes = packet[16..528], .writable = false },
+        .{ .bytes = packet[528..1040], .writable = false },
+        .{ .bytes = packet[1040..], .writable = true },
+    };
+    @memset(chain[1].bytes, 42);
+    @memset(chain[2].bytes, 73);
+    try t.expectEqual(1, try device.processStaged(&chain, features, &packet));
+    try t.expectEqual(0, packet[1040]);
+    @memset(packet[16..1040], 99);
+    chain[2].writable = true;
+    try t.expectEqual(1, try device.processStaged(&chain, features, &packet));
+    try t.expectEqual(1, packet[1040]);
+    chain[1].writable = true;
+    packet[0] = 0;
+    try t.expectEqual(1025, try device.processStaged(&chain, features, &packet));
+    try t.expectEqual(0, packet[1040]);
+    try t.expectEqualSlices(u8, &@as([512]u8, @splat(42)), chain[1].bytes);
+    try t.expectEqualSlices(u8, &@as([512]u8, @splat(73)), chain[2].bytes);
+    const too_many: [segment_count + 1]split.Buffer = @splat(chain[1]);
+    try t.expectError(error.InvalidLength, device.transfer(chain[0], &too_many, features, null));
+    var oversized: [segment_bytes + 1]u8 = @splat(0);
+    chain[1].bytes = &oversized;
+    try t.expectError(error.InvalidLength, device.transfer(chain[0], chain[1..2], features, null));
 }

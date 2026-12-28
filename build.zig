@@ -78,6 +78,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     block_bench.root_module.addOptions("transfer", transfer);
+    block_bench.root_module.addImport("virtio_abi", virtio_abi);
     const measure = b.addRunArtifact(block_bench);
     measure.stdio = .inherit;
     b.step("bench-block", "Measure split-ring block worker throughput and latency")

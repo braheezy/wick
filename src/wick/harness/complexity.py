@@ -23,7 +23,7 @@ EXCEPTIONS = {
     "engine/Detached.zig:handle": (68, 120),
     "engine/Session.zig:process": (57, 120),
     "fixture.zig:main": (66, 120),
-    "guest/rootfs.zig:run": (65, 120),
+    "guest/rootfs.zig:run": (62, 120),
     "guest/service.zig:receive": (68, 120),
     "host/Export.zig:request": (95, 164),
     "host/launcher.zig:main": (313, 477),

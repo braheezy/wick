@@ -34,12 +34,12 @@ def kiri_status():
 
 
 @contextmanager
-def engine(name, home):
+def engine(name, home, wick=WICK):
     env = os.environ.copy()
     if name == "wick":
         env["HOME"] = str(home)
-        start = [WICK, "engine", "start"]
-        stop = [WICK, "engine", "stop"]
+        start = [wick, "engine", "start"]
+        stop = [wick, "engine", "stop"]
         path = home / ".wick/docker.sock"
     elif name == "colima":
         profile = "wb" + secrets.token_hex(3)

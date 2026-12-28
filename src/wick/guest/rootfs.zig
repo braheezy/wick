@@ -4,7 +4,6 @@ const std = @import("std");
 const Io = std.Io;
 const linux = std.os.linux;
 const launch = @import("../container/launch.zig");
-const pages = @import("../images/pages.zig");
 const Str = []const u8;
 const runtime = @import("../container/runtime_secrets.zig");
 const workdir = @import("workdir.zig");
@@ -297,13 +296,22 @@ fn recordSize(io: Io, file: Io.File, offset: *u64, limit: usize) !usize {
     return size;
 }
 
-fn record(io: Io, file: Io.File, offset: *u64, limit: usize) ![]u8 {
-    const size = try recordSize(io, file, offset, limit);
-    const data = try pages.allocPages(size);
-    errdefer pages.freePages(data);
-    if (try file.readPositionalAll(io, data, offset.*) != size) return error.ShortRecord;
-    offset.* += size;
-    return data;
+// Read the WICKIMG2 header and settings in one VirtioFS request when
+// possible. Layers may follow immediately. Their positional cursor must
+// advance only by the validated prefix, even if this read spans a layer.
+fn readSettings(io: Io, file: Io.File, buf: *launch.LaunchPrefix) !Str {
+    const header = launch.settings_offset;
+    const n = try file.readPositional(io, &.{buf}, 0);
+    if (n < header and try file.readPositionalAll(io, buf[n..header], n) != header - n)
+        return error.ShortRecord;
+    if (!std.mem.eql(u8, buf[0..launch.magic.len], launch.magic)) return error.InvalidMagic;
+    const size = std.mem.readInt(u64, buf[launch.magic.len..header], .little);
+    if (size == 0 or size > launch.settings_max) return error.InvalidLength;
+    const end = header + size;
+    const have = @max(n, header);
+    if (have < end and try file.readPositionalAll(io, buf[have..end], have) != end - have)
+        return error.ShortRecord;
+    return buf[header..end];
 }
 
 fn terminated(a: std.mem.Allocator, s: Str) ![:0]const u8 {
@@ -942,12 +950,10 @@ fn seedVolume(io: Io, root: Io.Dir, target: Str, fd: i32) !void {
 
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
     const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
-    var magic: [launch.magic.len]u8 = undefined;
-    if (try file.readPositionalAll(io, &magic, 0) != magic.len or !std.mem.eql(u8, &magic, launch.magic))
-        return error.InvalidMagic;
-    var offset: u64 = magic.len;
-    const data = try record(io, file, &offset, launch.settings_max);
-    defer pages.freePages(data);
+    // SAFETY: readSettings returns only initialized, length-checked data.
+    var prefix: launch.LaunchPrefix = undefined;
+    const data = try readSettings(io, file, &prefix);
+    var offset: u64 = launch.settings_offset + data.len;
     var scratch: [131072]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const a = fixed.allocator();
@@ -1274,6 +1280,31 @@ test "layer reader hashes skipped bytes without crossing into the next record" {
     try t.expectError(error.ReadFailed, truncated.verify(&digest));
     try file.writePositionalAll(t.io, "!", 1024);
     try t.expectError(error.DiffMismatch, corrupt.verify(&digest));
+}
+
+test "launch prefix rejects truncated and oversized settings and excludes layer bytes" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(t.io, "prefix", .{ .read = true });
+    defer file.close(t.io);
+    var buf: launch.LaunchPrefix = @splat(0);
+    try file.writePositionalAll(t.io, launch.magic, 0);
+    try t.expectError(error.ShortRecord, readSettings(t.io, file, &buf));
+    var length: launch.Length = @splat(0);
+    for ([_]u64{ 0, launch.settings_max + 1, std.math.maxInt(u64) }) |size| {
+        std.mem.writeInt(u64, &length, size, .little);
+        try file.writePositionalAll(t.io, &length, launch.magic.len);
+        try t.expectError(error.InvalidLength, readSettings(t.io, file, &buf));
+    }
+    std.mem.writeInt(u64, &length, 2, .little);
+    try file.writePositionalAll(t.io, &length, launch.magic.len);
+    try file.writePositionalAll(t.io, "{", launch.settings_offset);
+    try t.expectError(error.ShortRecord, readSettings(t.io, file, &buf));
+    try file.writePositionalAll(t.io, "{}layer", launch.settings_offset);
+    try t.expectEqualStrings("{}", try readSettings(t.io, file, &buf));
+    try file.writePositionalAll(t.io, "!", 0);
+    try t.expectError(error.InvalidMagic, readSettings(t.io, file, &buf));
 }
 
 test "guest validates v2 record sizes before advancing the cursor" {
