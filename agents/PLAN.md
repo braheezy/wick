@@ -25,6 +25,41 @@ only for compilation checks without kernels.
   repeated service names. Verify two projects with default networks and
   distinct Mac bind mounts can start and stop independently.
 
+## Choosing the next Compose feature
+
+When the request is simply “work on Compose compatibility”, pick one gap
+and implement it through to a working container. A reported failing project
+comes first. Otherwise check [the generated inventory](COMPAT.md) against
+the current code and prefer a common local workflow where Wick already
+implements part of the behavior. Keep Deploy expansion out of scope.
+
+**Suggested first gap if still open** — service-level `read_only`. The
+engine handles `HostConfig.ReadonlyRootfs` in `src/wick/engine/Create.zig`.
+See `src/wick/harness/project_test.py` for Docker-side checks. Mount-level
+`volumes[].read_only` controls a different thing. Verify a write to an
+otherwise writable root path fails, a writable volume still accepts writes,
+and toggling the setting recreates only the affected service. Check the
+matching `wick run` and `wick create --read-only` paths too.
+
+1. Start with a small reproducer. Run `zig build wick-compat-check` and
+   `zig build wick-compat-test` for the baseline. For a CLI gap, inspect
+   `python3 -B src/wick/compat/inventory.py --compose --command up`
+   with the relevant command substituted.
+2. Follow a similar field such as `hostname` through `src/wick/compose/model.zig`
+   and `plan.zig` to container creation and inspect. Check overrides, invalid
+   input, offline planning and commands that only need project metadata.
+   For flags, update `src/wick/compat/handlers.py` and regenerate with
+   `python3 -B src/wick/compat/generate.py`.
+3. Add configuration parity cases to `src/wick/compose/compare.py` and
+   a runtime regression under `src/wick/harness/`. Use a disposable engine
+   and test startup, inspect, a second unchanged up, replacement and down.
+   Report any untested runtime paths separately.
+4. Update `src/wick/compat/policy.py` and follow the
+   [evidence and report workflow](CLI.md#when-changing-compose).
+   Review the generated diff, document remaining limits in [COMPOSE.md](COMPOSE.md)
+   and run the quality checks in [AGENTS.md](../AGENTS.md). The README
+   scores include partial support. A higher score alone is insufficient.
+
 ## Project compatibility priorities
 
 Use the [compatibility inventory](COMPAT.md) as acceptance cases. Keep
