@@ -1,6 +1,5 @@
 """Launch, fork and storage probes with a fresh HOME and one engine at a time."""
 import argparse
-from contextlib import contextmanager
 import hashlib
 import json
 import mmap
@@ -15,40 +14,7 @@ import time
 from guest_log import check_guest_log
 from lifecycle_bench import attached
 from parity_bench import Bench, SAMPLES, WARMUPS, measure_refills, slow_tail
-from site_bench import engine
-
-
-@contextmanager
-def kiri_hvf(home, log):
-    # Kiri v0.3.4 crates/kiri-vmm/src/apple.rs Vm::start and hvf/mod.rs
-    # enabled_by_env. The daemon reads the switch, not the Docker client.
-    path = home / ".kiri/run/docker.sock"
-    path.parent.mkdir(parents=True)
-    env = dict(PATH=os.environ["PATH"], HOME=str(home), KIRI_DATA_DIR=str(home / "data"),
-               KIRI_SOCKET=str(path), KIRI_VMM="hvf", KIRI_MEMORY_MIB="8192", KIRI_CPUS="2")
-    with log.open("x") as stream:
-        proc = subprocess.Popen(["kiri", "daemon"], env=env, stdout=stream, stderr=stream)
-        try:
-            for _ in range(200):
-                if proc.poll() is not None:
-                    raise RuntimeError(f"Kiri exited, see {log}")
-                if path.is_socket():
-                    break
-                time.sleep(.1)
-            else:
-                raise TimeoutError("Kiri socket missing")
-            subprocess.run(["kiri", "engine", "start"], env=env, check=True, timeout=120)
-            try:
-                yield str(path), None
-            finally:
-                subprocess.run(["kiri", "engine", "stop"], env=env, check=True, timeout=60)
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+from site_bench import check_hvf, engine, kiri_hvf
 
 
 def paced(bench):
@@ -332,8 +298,8 @@ def main():
             info = bench.api("GET", "/info")
             if info["NCPU"] != 2 or not 7 * 2**30 <= info["MemTotal"] <= 8 * 2**30:
                 raise ValueError("Expected 2 CPUs and 8 GiB configured memory")
-            if args.kiri_hvf and "[kiri-vmm/hvf]" not in log.read_text():
-                raise RuntimeError("Cannot confirm HVF from the Kiri 0.3.4 daemon log")
+            if args.kiri_hvf:
+                check_hvf(log)
             digest = bench.cli("image", "inspect", "alpine", "--format", "{{json .RepoDigests}}")
             bench.emit(name="profile", docker=bench.cli("--version").decode().strip(),
                        cpus=info["NCPU"], memory=info["MemTotal"],

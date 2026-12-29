@@ -141,6 +141,10 @@ class PublishedSite(unittest.TestCase):
         self.assertEqual(Document(page).stat, {"median": len(rows), "tail": len(rows)})
         self.assertEqual(list(rows[0])[-2:], ["colima_median", "colima_tail"])
         html = page.read_text()
+        run = json.loads(build.BENCHMARKS.read_text())
+        self.assertIn(f'/commit/{run["wick"]}', html)
+        self.assertIn(f'Kiri {run["kiri"]} ({run["kiri_backend"]})', html)
+        self.assertEqual("over vsock" in html, run["kiri_vsock_fallback"])
         self.assertIn("<th>Wick</th><th>Kiri</th><th>Colima</th>", html)
         self.assertEqual(html.count('<i style="width:'), 2 * 3 * len(rows))
 

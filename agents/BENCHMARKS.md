@@ -2,34 +2,34 @@
 
 ## Current comparison
 
-For the newer two-engine results with Kiri's HVF backend, see
-[managed launch and block I/O](#managed-launch-and-block-io).
+For focused experiments, see [managed launch and block I/O](#managed-launch-and-block-io)
+and [API exec with a shorter seccomp filter](#api-exec-with-a-shorter-seccomp-filter).
 
 <!-- wick-bench:start -->
-Apple M3 Pro, 2 vCPUs and 8 GiB per VM, December 27, 2026.
-Wick `8084ecc` ReleaseSafe, Kiri 0.3.4, Colima 0.10.3, Docker CLI 29.10.2.
+Apple M3 Pro, 2 vCPUs and 8 GiB per VM, December 28, 2026.
+Wick `d620bf7` ReleaseSafe, Kiri 0.3.4 (HVF), Colima 0.10.3, Docker CLI 29.10.2.
 
 Median / slow tail (p95 latency, p05 throughput).
 
 | Workload | Wick | Kiri | Colima |
 | --- | ---: | ---: | ---: |
-| Run a container (ms) | 36.175 / 47.582 | 22.820 / 24.945 | 80.536 / 88.101 |
-| Exec in a container (ms) | 17.209 / 20.330 | 18.215 / 19.574 | 34.263 / 40.051 |
-| API lifecycle (ms) | 3.544 / 8.651 | 2.826 / 3.574 | 62.323 / 73.096 |
-| API exec (ms) | 0.630 / 0.808 | 0.683 / 0.929 | 17.440 / 22.808 |
-| Pull a cached image (ms) | 102.372 / 182.633 | 178.626 / 190.717 | 1502.585 / 1668.466 |
-| Build an image (ms) | failed | 440.500 / 475.710 | 403.394 / 437.315 |
-| Read a bind mount (MiB/s) | 4562.410 / 4408.220 | 17770.939 / 15671.600 | 1772.635 / 1631.016 |
-| Write a bind mount (MiB/s) | 794.595 / 376.818 | 1746.144 / 1389.833 | 545.893 / 478.371 |
-| Read a volume (MiB/s) | 14051.836 / 13502.533 | 18480.613 / 17910.879 | 6673.629 / 6342.929 |
-| Write a volume (MiB/s) | 281.109 / 141.484 | 1735.505 / 1067.822 | 384.414 / 235.160 |
-| Standard output (MiB/s) | 269.490 / 251.704 | 293.842 / 290.274 | 64.962 / 56.283 |
-| Standard input (MiB/s) | 123.245 / 112.927 | 141.431 / 135.685 | 122.984 / 121.328 |
-| Batch lifecycle (containers/s) | 39.588 / 39.319 | 18.581 / 18.017 | 4.736 / 4.663 |
-| Parallel runs (containers/s) | 109.979 / 90.835 | 129.949 / 127.971 | 24.017 / 22.963 |
-| One stream (Gbit/s) | 4.476 / 4.082 | 24.353 / 23.958 | 2.913 / 2.677 |
-| Four streams (Gbit/s) | 3.918 / 3.839 | 32.825 / 26.491 | 2.899 / 2.811 |
-| HTTP connections (requests/s) | 2897.345 / 2603.991 | 2408.582 / 2346.179 | 1921.753 / 1872.930 |
+| Run a container (ms) | 16.654 / 19.895 | 16.096 / 17.034 | 78.766 / 86.629 |
+| Exec in a container (ms) | 15.285 / 16.726 | 15.117 / 15.841 | 31.597 / 37.007 |
+| API lifecycle (ms) | 1.459 / 1.741 | 2.056 / 2.351 | 57.917 / 65.165 |
+| API exec (ms) | 0.439 / 0.541 | 0.541 / 0.635 | 14.179 / 19.601 |
+| Pull a cached image (ms) | 125.804 / 207.089 | 194.399 / 240.127 | 1397.090 / 1512.624 |
+| Build an image (ms) | failed | 409.212 / 433.786 | 400.071 / 434.265 |
+| Read a bind mount (MiB/s) | 20202.917 / 19566.490 | 19376.141 / 16680.003 | 2586.685 / 2405.078 |
+| Write a bind mount (MiB/s) | 1998.227 / 1882.684 | 1789.822 / 1573.751 | 337.652 / 327.014 |
+| Read a volume (MiB/s) | 21712.932 / 18157.370 | 21597.870 / 20948.585 | 8402.327 / 7789.047 |
+| Write a volume (MiB/s) | 1647.821 / 1037.407 | 1835.239 / 1665.037 | 347.175 / 285.059 |
+| Standard output (MiB/s) | 314.121 / 308.681 | 337.531 / 335.051 | 70.205 / 58.474 |
+| Standard input (MiB/s) | 151.795 / 150.815 | 117.350 / 104.722 | 121.731 / 116.453 |
+| Batch lifecycle (containers/s) | 43.687 / 43.059 | 21.733 / 21.018 | 4.726 / 4.715 |
+| Parallel runs (containers/s) | 181.662 / 176.730 | 167.905 / 164.505 | 14.899 / 14.604 |
+| One stream (Gbit/s) | 4.383 / 4.192 | 12.072 / 7.726 | 3.429 / 3.403 |
+| Four streams (Gbit/s) | 3.509 / 3.404 | 12.441 / 12.339 | 3.502 / 3.390 |
+| HTTP connections (requests/s) | 3081.999 / 2987.220 | 3245.120 / 3074.980 | 1947.594 / 1832.050 |
 <!-- wick-bench:end -->
 
 [Individual samples](benchmarks.json) · [Local runner](../src/wick/harness/site_bench.py)
@@ -41,7 +41,8 @@ These are warm VM measurements. No VM startup time is included.
 
 - Run launches a cached Alpine container with networking disabled. Exec runs
   `true` in a sleeping container. Both include Docker CLI overhead. API lifecycle
-  covers create, start, wait and remove. API exec covers create and start.
+  covers create, start, wait and remove. API exec covers create and attached
+  start through stream closure. The harness checks exit status after timing.
 - Batch lifecycle includes starting 20 containers, collecting stats and removing
   them. Parallel runs time four concurrent short-lived containers.
 - Bind and volume tests write 1 GiB with fsync and read it back from a warm
@@ -50,6 +51,31 @@ These are warm VM measurements. No VM startup time is included.
 - Pull contacts the registry even with cached layers. Build runs Docker Buildx
   with its default builder, three RUN steps, no build cache and local loading.
 - iperf3 tests last five seconds. The HTTP test opens 200 connections to nginx.
+
+### December 28, 2026 run notes
+
+Wick `d620bf7` used Linux 7.4 with adaptive bind verification and the
+balanced seccomp filter. The site suite runs CLI exec, API lifecycle and
+API exec in that order with one sleeping container. The [focused exec
+comparison](#api-exec-with-a-shorter-seccomp-filter) uses a different
+lead-in and more samples. The table uses only the site suite.
+
+Kiri 0.3.4 logged HVF startup with 2 vCPUs and 8192 MiB configured.
+Dynamic memory ballooning remained enabled. Its optional domain listeners
+reported port conflicts. HTTP and iperf3 use separate ephemeral loopback
+ports. Kiri reported that NAT was unreachable and published ports fell
+back to vsock. The network rows reflect that configuration.
+The harness uses Docker API v1.47 on Kiri and v1.52 on Wick and
+Colima. Kiri and Colima reported Alpine index `deacde40308b`, whose
+Linux ARM64 entry matches Wick's manifest `b5ac4df5e996`.
+
+Colima used VZ and VirtioFS. Free space on the Mac fell below 1 GiB near
+the end of Colima's storage tests and returned to 18 GiB after the profile
+was deleted. The effect on Colima's results is unknown.
+
+Wick rejected the default Buildx builder's container security options
+during the first warmup. The failed row covers Docker Buildx only.
+The suite does not exercise the native Wick builder.
 
 ### December 27, 2026 run notes
 
@@ -96,7 +122,7 @@ operations. Repeating the read via `docker exec` in one sleeping container
 measured 18,820 MiB/s median. The final build repeated at 14,291 MiB/s
 across launches, 1,784 MiB/s writes and 18,924 MiB/s via `docker exec`.
 The latter excludes container startup. These warm runs do not characterize cold reads or cache expiry.
-The full matrix above predates this change.
+The December 27 matrix at `8084ecc` predates this change.
 
 ### Kiri 0.3.4 backend comparison
 
@@ -145,8 +171,8 @@ December 27, 2026. Same M3 Pro, Docker CLI and Alpine as above. Each
 configuration ran twice with 2 vCPUs and 8 GiB, one VM at a time. Both Wick builds
 used ReleaseSafe and generation-aware binds. The baseline was `9740d31`.
 After tuning, the order was Wick, Kiri HVF, Kiri HVF, Wick. Each Kiri
-0.3.4 daemon logged HVF startup. The three-engine table at the top
-predates these changes.
+0.3.4 daemon logged HVF startup. The December 27 three-engine run at
+`8084ecc` predates these changes.
 
 | Workload | Wick before | Wick after | Kiri HVF |
 | --- | ---: | ---: | ---: |
@@ -1093,11 +1119,11 @@ a snapshot during a write.
 ### Refresh locally
 
 Run `task benchmarks` on Apple Silicon with the managed Wick build prerequisites,
-Docker CLI, docker-buildx, Colima, Kiri and iperf3 on PATH. Start with Kiri
-stopped and configured for 2 CPUs and 8 GiB. The task starts and stops Kiri,
-uses a fresh temporary Colima profile and a temporary Wick home.
-It leaves the default Colima profile and Docker context alone. Pulled images
-and builder caches may remain in Kiri. The temporary Colima profile is deleted.
+Docker CLI, docker-buildx, Colima, Kiri and iperf3 on PATH. The task creates
+a disposable Colima profile and separate temporary homes for Wick and Kiri.
+It starts a dedicated Kiri daemon with `KIRI_VMM=hvf`, `KIRI_CPUS=2` and
+`KIRI_MEMORY_MIB=8192`, then checks the daemon log for HVF. It leaves the
+default Colima profile, Docker context and regular Kiri daemon alone.
 
 The task retains local raw logs under `zig-out`, collects the numeric samples
 and updates both Markdown tables, Pages and the downloadable CSV. Check failed

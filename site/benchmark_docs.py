@@ -16,7 +16,8 @@ def render(data, short):
     meta = provenance()
     lines = [
         "{bench_host}, 2 vCPUs and 8 GiB per VM, {bench_date}.".format(**meta),
-        "Wick `{bench_wick}` ReleaseSafe, Kiri {bench_kiri}, Colima {bench_colima}, Docker CLI {bench_docker}.".format(**meta),
+        "Wick `{bench_wick}` ReleaseSafe, Kiri {bench_kiri} ({bench_kiri_backend}), "
+        "Colima {bench_colima}, Docker CLI {bench_docker}.".format(**meta),
         "",
         "Median latency on a warm VM, lower is better." if short else
         "Median / slow tail (p95 latency, p05 throughput).",

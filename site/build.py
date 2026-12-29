@@ -45,7 +45,11 @@ BENCHMARKS = ROOT / "agents/benchmarks.json"
 
 def provenance():
     run = json.loads(BENCHMARKS.read_text())
-    return {f"bench_{key}": escape(str(run[key])) for key in ("host", "docker", *ENGINES)} | {
+    network_note = ""
+    if run["kiri_vsock_fallback"]:
+        network_note = "<p>Kiri forwarded published ports over vsock after reporting that NAT was unreachable.</p>"
+    return {f"bench_{key}": escape(str(run[key])) for key in ("host", "docker", "kiri_backend", *ENGINES)} | {
+        "bench_network_note": network_note,
         "bench_date": date.fromisoformat(run["date"]).strftime("%B %d, %Y")}
 
 

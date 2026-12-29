@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 
+from guest_log import check_guest_log
 from parity_bench import Bench, MATRIX, summary
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -23,14 +24,44 @@ def read(*args):
     return subprocess.check_output(args, text=True, timeout=30).strip()
 
 
-def kiri_status():
-    # Kiri returns status 1 with a valid JSON response for a stopped engine.
-    result = subprocess.run(["kiri", "engine", "status", "--json"], text=True,
-                            stdout=subprocess.PIPE, timeout=30)
-    status = json.loads(result.stdout)
-    if not (result.returncode == 1 and status["stopped"]):
-        result.check_returncode()
-    return status
+def check_hvf(log):
+    contents = log.read_text()
+    if "[kiri-vmm/hvf]" not in contents:
+        raise RuntimeError("Cannot confirm HVF from the Kiri daemon log")
+    return contents
+
+
+@contextmanager
+def kiri_hvf(home, log):
+    # Kiri v0.3.4 crates/kiri-vmm/src/apple.rs Vm::start and hvf/mod.rs
+    # enabled_by_env. The daemon reads the switch, not the Docker client.
+    path = home / ".kiri/run/docker.sock"
+    path.parent.mkdir(parents=True)
+    env = dict(PATH=os.environ["PATH"], HOME=str(home), KIRI_DATA_DIR=str(home / "data"),
+               KIRI_SOCKET=str(path), KIRI_VMM="hvf", KIRI_MEMORY_MIB="8192", KIRI_CPUS="2")
+    with log.open("x") as stream:
+        proc = subprocess.Popen(["kiri", "daemon"], env=env, stdout=stream, stderr=stream)
+        try:
+            for _ in range(200):
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Kiri exited, see {log}")
+                if path.is_socket():
+                    break
+                time.sleep(.1)
+            else:
+                raise TimeoutError("Kiri socket missing")
+            subprocess.run(["kiri", "engine", "start"], env=env, check=True, timeout=120)
+            try:
+                yield str(path), None
+            finally:
+                subprocess.run(["kiri", "engine", "stop"], env=env, check=True, timeout=60)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
 
 
 @contextmanager
@@ -52,12 +83,7 @@ def engine(name, home, wick=WICK):
         start = ["colima", "start", profile, "--activate=false", "--cpu", "2", "--memory", "8", "--disk", "16"]
         stop = ["colima", "delete", profile, "--data", "--force"]
     else:
-        status = kiri_status()
-        if not status["stopped"]:
-            raise RuntimeError("Kiri must be stopped before benchmarking")
-        path = Path(status["socket"])
-        start = ["kiri", "engine", "start"]
-        stop = ["kiri", "engine", "stop"]
+        raise ValueError(name)
     subprocess.run(start, env=env, check=True, timeout=600)
     try:
         for _ in range(120):
@@ -84,19 +110,31 @@ def measure(name, output):
         plugins = home / "config/cli-plugins"
         plugins.mkdir(parents=True)
         (plugins / "docker-buildx").symlink_to(shutil.which("docker-buildx"))
-        with engine(name, home) as (path, info), (output / f"{name}.jsonl").open("x") as stream:
+        log = output / "kiri.daemon.log"
+        vm = kiri_hvf(home, log) if name == "kiri" else engine(name, home)
+        with vm as (path, info), (output / f"{name}.jsonl").open("x") as stream:
             bench = Bench(name, path, home, stream)
+            if name == "kiri":
+                info = bench.api("GET", "/info")
             print(name, info["NCPU"], info["MemTotal"], flush=True)
             if info["NCPU"] != 2 or not 7 * 2**30 <= info["MemTotal"] <= 8 * 2**30:
                 raise ValueError("Expected 2 CPUs and 8 GiB configured memory")
             if bench.cli("ps", "-q").strip():
                 raise RuntimeError("Benchmark engine is busy")
             bench.run()
+        if name == "wick":
+            check_guest_log((home / ".wick/wick-engine.log").read_text())
+        if name == "kiri":
+            check_hvf(log)
 
 
 def record(output):
     """Reject partial matrices, filter machine-specific logs and retain timed values."""
     meta = json.loads((output / "run.json").read_text())
+    # --collect can run separately from the processes that measured the rows.
+    daemon = check_hvf(output / "kiri.daemon.log")
+    meta["kiri_backend"] = "HVF"
+    meta["kiri_vsock_fallback"] = "published ports go over vsock" in daemon
     rows = {key: {} for key in NAMES}
     for name in ENGINES:
         path = output / f"{name}.jsonl"
@@ -144,8 +182,6 @@ def main():
         if not shutil.which(tool):
             raise SystemExit(f"Missing {tool}")
     if not args.engine:
-        if not kiri_status()["stopped"]:
-            raise RuntimeError("Kiri must be stopped before benchmarking")
         with (args.output / "run.json").open("x") as f:
             json.dump(metadata(), f)
     for name in ([args.engine] if args.engine else ENGINES):
