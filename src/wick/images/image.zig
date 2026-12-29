@@ -350,7 +350,7 @@ pub const Store = struct {
         defer output.deinit(self.io);
         var builder = launch.Builder{
             .io = self.io,
-            .file = output.file,
+            .output = .{ .file = output.file },
             .archive_only = true,
             .remaining = self.budget.archive,
             .layer_max = self.budget.layer,
@@ -385,14 +385,16 @@ pub const Store = struct {
         if (prepared) |cache| {
             if (!cache.matches(digest)) return error.UnpreparedImage;
         }
-        var output = try dir.createFileAtomic(self.io, launch.paths[slot_index], .{
-            .replace = false,
-            .permissions = .fromMode(0o600),
-        });
-        defer output.deinit(self.io);
+        const path = launch.paths[slot_index];
+        const options: Io.Dir.CreateFileAtomicOptions = .{ .replace = false, .permissions = .fromMode(0o600) };
+        const capture = prepared != null and process.startup != null;
+        // SAFETY: Builder.start fills the complete record before publishing len.
+        var record = launch.Serialized{ .bytes = undefined };
+        var output: ?Io.File.Atomic = if (capture) null else try dir.createFileAtomic(self.io, path, options);
+        defer if (output) |*file| file.deinit(self.io);
         var builder = launch.Builder{
             .io = self.io,
-            .file = output.file,
+            .output = if (output) |file| .{ .file = file.file } else .{ .prepared = &record },
             .overrides = process,
             .remaining = self.budget.archive,
             .layer_max = self.budget.layer,
@@ -408,7 +410,23 @@ pub const Store = struct {
             .service_name = service_name,
         };
         try self.build(digest, &builder);
-        try output.link(self.io);
+        if (capture) {
+            const runtime = @import("../container/runtime_secrets.zig");
+            const settings = record.bytes[launch.settings_offset..record.len];
+            if (settings.len <= runtime.maximum) {
+                std.debug.assert(process.startup.?.* == null);
+                const packet = try std.heap.page_allocator.create(runtime.Packet);
+                @memcpy(packet.bytes[0..settings.len], settings);
+                packet.len = settings.len;
+                process.startup.?.* = packet;
+                return;
+            }
+            // Larger settings keep the exact WICKIMG2 record, without a
+            // second pass through image validation or override resolution.
+            output = try dir.createFileAtomic(self.io, path, options);
+            try output.?.file.writeStreamingAll(self.io, record.bytes[0..record.len]);
+        }
+        try output.?.link(self.io);
     }
 
     pub fn pull(self: Store, ref: Ref, source: anytype) !Digest {
@@ -665,7 +683,7 @@ test "staging verifies the diff ID and never replaces an occupied launch slot" {
     try tmp.dir.deleteFile(t.io, launch.path);
     var output = try tmp.dir.createFileAtomic(t.io, launch.path, .{});
     defer output.deinit(t.io);
-    var builder = launch.Builder{ .io = t.io, .file = output.file, .overrides = .{ .cmd = cmd } };
+    var builder = launch.Builder{ .io = t.io, .output = .{ .file = output.file }, .overrides = .{ .cmd = cmd } };
     try t.expectError(error.DiffMismatch, builder.append(Sample.layer, Sample.expected));
     try t.expectError(error.FileNotFound, tmp.dir.readFile(t.io, launch.path, &header));
 }
@@ -676,7 +694,7 @@ test "layer inflation enforces the exact output budget and validates the gzip tr
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(t.io, "archive", .{});
     defer file.close(t.io);
-    var builder = launch.Builder{ .io = t.io, .file = file, .remaining = 1023 };
+    var builder = launch.Builder{ .io = t.io, .output = .{ .file = file }, .remaining = 1023 };
     const digest = "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef";
     try t.expectError(error.LayerTooLarge, builder.append(Sample.layer, digest));
     builder.remaining = 1024;
@@ -766,6 +784,39 @@ test "a small manifest with a large parsed config retries before writing setting
     const data = try tmp.dir.readFile(t.io, launch.path, &buf);
     try t.expectEqualStrings(launch.magic, data[0..8]);
     try t.expectEqual(data.len - 16, std.mem.readInt(u64, data[8..16], .little));
+}
+
+test "prepared launch packets match staged settings and fall back at the PIPE bound" {
+    const t = std.testing;
+    const runtime = @import("../container/runtime_secrets.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const store = Store{ .io = t.io, .allocator = t.allocator, .dir = tmp.dir };
+    var sample = Sample{};
+    const digest = try store.pull(.{ .name = "example", .tag = "latest" }, &sample);
+    var cache = Prepared{};
+    try store.prepare(tmp.dir, digest, &cache);
+    var pending: ?*runtime.Packet = null;
+    defer if (pending) |packet| packet.destroy();
+    var process = launch.Overrides{ .cmd = &.{"true"} };
+    try store.stageMounted(tmp.dir, "example", process, &.{}, .{}, "", "", 0, &cache);
+    var buffer: launch.LaunchPrefix = undefined;
+    const file = try tmp.dir.readFile(t.io, launch.path, &buffer);
+    process.startup = &pending;
+    try store.stageMounted(tmp.dir, "example", process, &.{}, .{}, "", "", 1, &cache);
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, launch.paths[1], .{}));
+    try t.expectEqualSlices(u8, file[launch.settings_offset..], pending.?.bytes[0..pending.?.len]);
+    pending.?.destroy();
+    pending = null;
+
+    const padding: [runtime.maximum]u8 = @splat('x');
+    const large = "X=" ++ padding;
+    process.env = &.{large};
+    try store.stageMounted(tmp.dir, "example", process, &.{}, .{}, "", "", 1, &cache);
+    try t.expect(pending == null);
+    const fallback = try tmp.dir.readFile(t.io, launch.paths[1], &buffer);
+    try t.expectEqualStrings(launch.magic, fallback[0..launch.magic.len]);
+    try t.expect(std.mem.indexOf(u8, fallback[launch.settings_offset..], large) != null);
 }
 
 test "failed base replacements preserve a verified archive" {

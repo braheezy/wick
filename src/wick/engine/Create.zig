@@ -497,6 +497,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
         dir,
         value.Image,
         .{
+            .startup = if (primary_server.inline_launch and pending == null) &pending else null,
             .monitor = info,
             .cmd = value.Cmd orelse &.{},
             .policy = detached.policy,
@@ -539,7 +540,8 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             return reject(ctx.fd, "404 Not Found", "{\"message\":\"No such image\"}");
         return err;
     };
-    self.secrets = pending;
+    self.inline_stage = pending != null and value.WickSecrets == null;
+    self.startup = pending;
     pending = null;
     self.staged = true;
     return .proceed;

@@ -665,7 +665,7 @@ fn mountUpper(io: Io, index: u16, lower: [:0]const u8) !void {
     if (linux.mount(path.ptr, "/mnt", null, linux.MS.BIND, 0) != 0) return error.UpperMount;
 }
 
-fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: Io.File, offset: *u64, setup: ?i32) !void {
+fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: ?Io.File, offset: *u64, setup: ?i32) !void {
     if (settings.base) |base| {
         if (base.index >= base_count) return error.InvalidBase;
         if (base.manifest.len != 64 or base.diff_ids.len != settings.layers) return error.InvalidBase;
@@ -689,7 +689,7 @@ fn mountRoot(io: Io, index: u16, settings: launch.Settings, file: Io.File, offse
     }
     try mountWritable(null);
     try enter("/mnt");
-    try extract(io, file, offset, settings, null);
+    try extract(io, file orelse return error.InvalidBase, offset, settings, null);
 }
 
 // Linux 6.12.121 include/uapi/linux/mount.h and fs/namespace.c.
@@ -756,6 +756,7 @@ pub const LaunchRecord = struct {
     retained: i32,
     merged: bool,
     prepared: bool,
+    inline_settings: bool,
     extraction: bool,
     // One probe launcher writes this shared flag. The supervisor only
     // reads it after wait4 and resets it before the next fork.
@@ -772,6 +773,7 @@ pub const LaunchRecord = struct {
         if (linux.errno(raw) != .SUCCESS or raw == 0) return error.LaunchMapping;
         const mapping: *LaunchRecord = @ptrFromInt(raw);
         mapping.retain_root = false;
+        mapping.inline_settings = false;
         mapping.pid_owner = null;
         mapping.host_pid = false;
         mapping.host_network = false;
@@ -948,26 +950,52 @@ fn seedVolume(io: Io, root: Io.Dir, target: Str, fd: i32) !void {
     try @import("../volumes/populate.zig").seed(io, fd, src);
 }
 
+const LaunchInput = struct {
+    file: ?Io.File,
+    data: Str,
+
+    fn load(io: Io, index: u16, saved: ?*LaunchRecord, prefix: *launch.LaunchPrefix) !LaunchInput {
+        // PID 1 copied the bounded packet before fork. Retained roots
+        // reuse that private copy across restarts, just as exec does.
+        if (saved) |slot| {
+            if (slot.inline_settings) {
+                if (slot.len == 0 or slot.len > slot.bytes.len) return error.InvalidLength;
+                return .{ .file = null, .data = slot.bytes[0..slot.len] };
+            }
+        }
+        const file = try Io.Dir.cwd().openFile(io, launches[index], .{ .follow_symlinks = false });
+        errdefer file.close(io);
+        const data = try readSettings(io, file, prefix);
+        if (saved) |slot| {
+            @memcpy(slot.bytes[0..data.len], data);
+            slot.len = data.len;
+        }
+        return .{ .file = file, .data = data };
+    }
+
+    fn parse(input: LaunchInput, a: std.mem.Allocator, saved: ?*LaunchRecord) !launch.Settings {
+        const settings = try std.json.parseFromSliceLeaky(launch.Settings, a, input.data, .{});
+        if (input.file == null and settings.base == null) return error.InvalidBase;
+        if (saved) |slot| {
+            slot.bindings = .{};
+            for (settings.bindings) |binding| try slot.bindings.append(binding);
+            slot.membership = settings.membership;
+            slot.endpoint = settings.endpoint;
+            slot.vip_port = settings.vip_port;
+        }
+        return settings;
+    }
+};
+
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
-    const file = try Io.Dir.cwd().openFile(io, launches[slot_index], .{ .follow_symlinks = false });
-    // SAFETY: readSettings returns only initialized, length-checked data.
+    // SAFETY: load returns only initialized bytes from the file or the packet.
     var prefix: launch.LaunchPrefix = undefined;
-    const data = try readSettings(io, file, &prefix);
-    var offset: u64 = launch.settings_offset + data.len;
+    const input = try LaunchInput.load(io, slot_index, saved, &prefix);
+    var offset: u64 = launch.settings_offset + input.data.len;
     var scratch: [131072]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&scratch);
     const a = fixed.allocator();
-    var settings = try std.json.parseFromSliceLeaky(launch.Settings, a, data, .{});
-    if (saved) |slot| {
-        @memcpy(slot.bytes[0..data.len], data);
-        slot.len = data.len;
-        slot.bindings = .{};
-        for (settings.bindings) |binding| try slot.bindings.append(binding);
-
-        slot.membership = settings.membership;
-        slot.endpoint = settings.endpoint;
-        slot.vip_port = settings.vip_port;
-    }
+    var settings = try input.parse(a, saved);
     try prepareImage(io, &settings, saved, setup);
     try validateHost(nat, saved, settings);
 
@@ -990,10 +1018,10 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
         try restoreRoot(saved.?.root_fd, settings.read_only_root);
     } else {
         const progress = Meter.socket(saved, setup);
-        try mountRoot(io, slot_index, settings, file, &offset, progress);
+        try mountRoot(io, slot_index, settings, input.file, &offset, progress);
     }
     const root = Io.Dir.cwd();
-    file.close(io);
+    if (input.file) |f| f.close(io);
     const ids = try prepareIdentity(io, root, saved, &settings);
     try prepareVolumes(io, root, &mount_trees, saved == null or saved.?.root_fd < 0);
     try devices(io, root);

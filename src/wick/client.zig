@@ -192,12 +192,19 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
 
 fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ) !u8 {
     const path = host["unix://".len..];
-    var response = Response{};
-    const id = try createRun(host, argv, environ, &response);
+    // This single-shot command exits after run. Keep both bounded replies
+    // in demand-zero storage so a short run touches only the pages it reads.
+    const Replies = struct {
+        var buffers: [2]Response = @splat(.{ .data = @splat(0), .receive_timeout_s = 0 });
+    };
+    const response = &Replies.buffers[0];
+    const wait = &Replies.buffers[1];
+    response.receive_timeout_s = Response.default_timeout_s;
+    wait.receive_timeout_s = Response.default_timeout_s;
+    const id = try createRun(host, argv, environ, response);
     const attach = try response.post(path, &id, "/attach?stream=1&stdout=1&stderr=1", "", 101);
     defer _ = c.close(attach);
     if (response.len != 0) return error.EarlyOutput;
-    var wait = Response{};
     const waiter = try wait.post(path, &id, "/wait?condition=removed", "", 200);
     defer _ = c.close(waiter);
     const start = try response.post(path, &id, "/start", "", 204);
@@ -331,13 +338,14 @@ test "create rejection only exposes the engine error identifier" {
 }
 
 pub const Response = struct {
+    const default_timeout_s = 20;
     extraction: ?report.Event = null,
     health: ?report.Event = null,
 
     status: u16 = 0,
     archive_directory: bool = false,
     raw: bool = false,
-    receive_timeout_s: u16 = 20,
+    receive_timeout_s: u16 = default_timeout_s,
     data: [@import("compose/wire.zig").snapshot_max + 1024]u8 = undefined,
     len: usize = 0,
 

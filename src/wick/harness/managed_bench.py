@@ -253,12 +253,24 @@ def read_paths(bench, probe):
         bench.cli("volume", "rm", bench.prefix)
 
 
-def workloads(bench):
+def launches(bench, client=None):
     bench.measure("cli.run", bench.attached)
     bench.measure("cli.parallel", bench.parallel, "containers/s", 4)
     bench.measure("api.lifecycle", bench.lifecycle)
+    if client:
+        def native():
+            subprocess.run([client, "run", "--rm", "--network", "none", "alpine", "true"],
+                           env=bench.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           check=True, timeout=30)
+
+        bench.measure("native.run", native)
+        bench.measure("api.attached", lambda: attached(bench))
     if bench.mode == "wick":
         paced(bench)  # Wick's attached probe expects Docker API 1.52.
+
+
+def workloads(bench):
+    launches(bench)
     with bench.service(bench.holder, "--network", "none", "alpine", "sleep", "300"):
         bench.measure("api.exec", bench.execute, check=bench.inspect)
         script = 'i=0; while [ "$i" -lt 500 ]; do (exit 0); i=$((i+1)); done'
@@ -283,6 +295,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--launch", action="store_true",
+                          help="measure cached launches, including the native CLI on Wick")
     workload.add_argument("--read-paths", action="store_true",
                           help="isolate 1 GiB guest, exec and run read times")
     workload.add_argument("--bind-refills", action="store_true",
@@ -321,7 +335,11 @@ def main():
             bench.emit(name="profile", docker=bench.cli("--version").decode().strip(),
                        cpus=info["NCPU"], memory=info["MemTotal"],
                        image=digest.decode().strip(), engine="kiri-hvf" if args.kiri_hvf else "wick")
-            if args.read_paths or args.volume_cache or args.bind_refills or args.bind_freshness:
+            if args.launch:
+                launches(bench, args.wick.resolve() if args.wick else None)
+                if bench.cli("ps", "-aq").strip():
+                    raise RuntimeError("launch left containers behind")
+            elif args.read_paths or args.volume_cache or args.bind_refills or args.bind_freshness:
                 if args.wick:
                     kernel = args.wick.resolve().parents[1] / "share/wick/Image"
                     bench.emit(name="kernel", sha256=hashlib.sha256(kernel.read_bytes()).hexdigest())

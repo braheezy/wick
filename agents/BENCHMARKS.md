@@ -220,6 +220,72 @@ python3 "$probe" "$out/kiri2.jsonl" --kiri-hvf
 python3 "$probe" "$out/wick2.jsonl" --wick zig-out/bin/wick
 ```
 
+### Cached container launch with shared settings
+
+December 28, 2026. The target is 15 ms for the complete
+`docker run --rm --network none alpine true` command. CLI runs include
+client startup, completion and automatic removal. The image is cached
+and the VM is running. On this M3 Pro, Docker 29.10.2 took a median
+16.07 ms across 120 diagnostic runs against a temporary Unix socket
+server that immediately replied to ping, create, attach, wait and start
+without launching a container. The first connection arrived at 13.79 ms.
+That test includes socket and fixture overhead. It estimates client cost
+on this host and is excluded from the VM results.
+
+Compared `cca5a3c` and the [shared settings path](DETACHED.md#image-base-lifetime)
+with the same Linux 7.4 kernel, ReleaseSafe, 2 vCPUs, 8 GiB and Alpine
+manifest `b5ac4df5e996`. Kiri 0.3.4 logged HVF startup and reported
+`deacde40308b` for Alpine. One VM at a time, three warmups per row,
+30 timed samples per VM (five for parallel). The first round used
+baseline, updated, Kiri, Kiri, updated, baseline. The second used updated,
+Kiri, baseline, baseline, Kiri, updated. Pooled medians unless marked.
+
+| Workload | Wick before | Wick after | Kiri HVF |
+| --- | ---: | ---: | ---: |
+| Docker run median (ms) | 18.75 | 18.70 | 17.83 |
+| Docker run p95 (ms) | 21.75 | 38.55 | 21.05 |
+| Four parallel Docker runs (containers/s) | 146.44 | 139.39 | 156.32 |
+| API lifecycle (ms) | 2.13 | 1.99 | 2.27 |
+| Attached API (ms) | 2.55 | 2.12 | — |
+| Native Wick run (ms) | 10.03 | 9.02 | — |
+| Native Wick run p95 (ms) | 14.32 | 22.64 | — |
+
+The Docker target was missed. The third updated VM had a 34.95 ms
+Docker median and 95.05 ms p95. Its native and API medians also rose
+to 19.84 and 5.96 ms. All samples remain in the table. The cause of
+that slowdown is unresolved.
+
+A follow-up ran updated, baseline, baseline, updated with a client-only
+`docker --version` control before each Docker run, followed by native
+run, attached API, and every fifth iteration a four-way parallel batch.
+Three warmups of all five operations and 100 timed iterations per VM.
+This time the large p95 increase did not repeat.
+
+| 200 samples per build | Before median (ms) | After median (ms) | Before p95 (ms) | After p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Docker version | 13.36 | 13.46 | 14.05 | 14.08 |
+| Docker run | 18.10 | 17.78 | 18.97 | 18.52 |
+| Native Wick run | 9.84 | 9.01 | 10.49 | 9.55 |
+| Attached API | 2.75 | 2.43 | 3.16 | 2.73 |
+
+Each VM ran 401 containers including warmups. Both baseline logs counted
+3,198 filesystem submissions and both updated logs counted 391, seven
+fewer per launch. Prepared settings now travel in the exclusive PIPE
+startup window when eligible. The native CLI also initializes two large
+response buffers on demand. All CLI measurements use the selected
+engine's socket via `DOCKER_HOST`. The API lifecycle row explicitly
+removes the container, while attached API uses automatic removal.
+
+Repeat the launch-only workloads with a fresh output path for each VM.
+
+```sh
+zig build wick-runtime -Dmanaged -Doptimize=ReleaseSafe
+out=$(mktemp -d)
+probe=src/wick/harness/managed_bench.py
+python3 -B "$probe" "$out/wick.jsonl" --launch --wick zig-out/bin/wick
+python3 -B "$probe" "$out/kiri.jsonl" --launch --kiri-hvf
+```
+
 ### Isolating buffered reads
 
 December 27–28, 2026. Apple M3 Pro, 2 vCPUs and 8 GiB per VM, Docker

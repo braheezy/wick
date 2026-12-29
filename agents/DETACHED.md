@@ -75,7 +75,7 @@ distinct image manifests. All slots referencing the same manifest share
 one verified host archive and one extracted guest lower.
 The host resolves the tag on each create. It checks the manifest and
 config digests and sends new arguments, limits, mounts and service name
-in each launch file. A miss verifies compressed layers and uncompressed
+in each launch record. A miss verifies compressed layers and uncompressed
 diff IDs before committing a read-only archive in the private stage.
 
 Managed Wick creates a sparse ext4 root disk at each engine start. Its
@@ -393,13 +393,13 @@ Wick control v1 advertises UIO with `1 HELLO IO`. New guests add ` S` for
 A secret start appends S after the mode digit (0 for detached without streams).
 The VM owner publishes a slot byte, little-endian u16 length and packet in
 the last 16 KiB of UIO. The supervisor copies the packet to the service launch mapping,
-clears the payload and releases the slot before another secret start. The
+clears the payload and releases the slot before another packet start. The
 mapping lives through exec sessions and is unmapped at service teardown.
 
 Guests supporting [extraction progress](PROGRESS.md) append ` G` after
 ` S` in HELLO. On a fresh pool start with `X-Wick-Extract: 1`, the engine
 replaces the separator before the stream mode with `G`, preserving the
-31-byte limit for secrets and PID joins. Retained roots use the existing
+31-byte limit for packets and PID joins. Retained roots use the existing
 resume command. The extractor sends up to 33 nonblocking setup packets,
 each containing `@` and two 12-digit hexadecimal counts, current then
 total. The supervisor forwards these as slot-addressed `g` frames and
@@ -414,11 +414,24 @@ the process exits or the engine shuts down. HTTP 204 still acknowledges
 scheduling. Wait, logs and health checks report workload outcomes. Ordinary
 Docker starts keep their immediate response.
 
+With `1 HELLO IO S G L`, a PIPE pool can send prepared launch settings
+in the same exclusive window. A start carries either `L` for the JSON
+settings or `S` for secrets after the mode digit. The host keeps the
+packet private from create until start. The VM thread waits for the
+previous grant to clear before publishing the next packet. The guest
+copies and clears it before spawning the child. Exec and restart use the
+saved launch record. Image verification, extraction, isolation and
+cleanup still run as usual.
+
+A launch with secrets, more than 14 KiB of settings, inline image layers
+or no negotiated launch window keeps its atomic `WICKIMG2` file. Both
+paths use the same JSON serialization and 16 KiB settings limit.
+
 For [guest host PID access](COMPOSE.md#guest-host-pid-namespace) the
 pool greeting includes the explicit slot count followed by ` H` before LF.
 Guest PID 1 reaps orphans with wait4 while its child supervises the pool
 and retains exclusive ownership of workload exit statuses. A DET or PUB
-start suffix `H` follows the mode digit and optional secret marker
+start suffix `H` follows the mode digit and optional packet marker
 (e.g. `0SH`). Only these starts omit CLONE_NEWPID. Each workload retains
 its own mount namespace and cgroup. As for joining services below, drain
 the cgroup on exit because Linux leaves surviving descendants running.
@@ -432,7 +445,7 @@ Private-only pools keep the original greeting and supervisor path.
 
 For [service PID sharing](COMPOSE.md#service-pid-sharing) the host
 appends `P`, one bank byte and one slot byte before the newline, after
-the mode digit and optional secret marker. Use mode 0 without streams.
+the mode digit and optional packet marker. Use mode 0 without streams.
 The VM owner checks the full ID at dispatch and sends a self reference
 on stale identity so the launcher exits 126. The guest pins the owner's
 pidfd for the lifetime of the retained launch record. Linux setns with

@@ -380,17 +380,22 @@ pub const ExecConfig = struct {
 const slots = @import("slots.zig");
 // Wick pool v1 DET/PUB suffix after the stream digit. H selects
 // the guest's initial namespace. P names a private owner by bank and ID.
+// S and L are mutually exclusive PIPE grants for secrets and launch JSON.
 pub const StartOptions = struct {
     host_network: bool = false,
     extraction: bool = false,
     mode: @import("stream_wire.zig").Mode = .none,
-    secret: bool = false,
+    packet: enum { none, secrets, settings } = .none,
     pid: union(enum) { private, host, service: u16 } = .private,
 
     pub fn decode(bytes: []const u8, count: usize, allow_host: bool) !StartOptions {
-        const secret = std.mem.startsWith(u8, bytes, "S");
-        const tail = bytes[@intFromBool(secret)..];
-        var result = StartOptions{ .secret = secret };
+        var result = StartOptions{};
+        if (bytes.len != 0) result.packet = switch (bytes[0]) {
+            'S' => .secrets,
+            'L' => .settings,
+            else => .none,
+        };
+        const tail = bytes[@intFromBool(result.packet != .none)..];
         if (tail.len == 0) return result;
         if (std.mem.eql(u8, tail, "H") and allow_host) {
             result.pid = .host;
@@ -404,11 +409,13 @@ pub const StartOptions = struct {
 test "guest host PID requires negotiated support and a distinct suffix" {
     const t = std.testing;
     const start = try StartOptions.decode("SH", 3, true);
-    try t.expect(start.secret and start.pid == .host);
+    try t.expect(start.packet == .secrets and start.pid == .host);
+    const launch = try StartOptions.decode("LP 2", 3, false);
+    try t.expect(launch.packet == .settings and launch.pid.service == 1);
     try t.expect((try StartOptions.decode("", 3, true)).pid == .private);
     try t.expectEqual(1, (try StartOptions.decode("SP 2", 3, true)).pid.service);
     try t.expectError(error.BadServiceCommand, StartOptions.decode("H", 3, false));
-    for ([_][]const u8{ "SHH", "PH", "HS", "P 1H", "HH", "SS" }) |suffix| {
+    for ([_][]const u8{ "SHH", "PH", "HS", "P 1H", "HH", "SS", "LS", "SL", "LL", "HL" }) |suffix| {
         try t.expectError(error.BadServiceCommand, StartOptions.decode(suffix, 3, true));
     }
 }

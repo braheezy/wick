@@ -1,4 +1,5 @@
-// Wick launch v2: one atomic file per occupied slot in the private stage.
+// Wick launch v2 uses one atomic file per occupied slot in the private stage.
+// With PIPE L a prepared launch may send just the same JSON in shared memory.
 // Magic and bounded JSON settings. A prepared launch references a separate
 // pool layer archive. Other launches inline one tar per layer. Each
 // variable record is prefixed by a little-endian u64 length.
@@ -101,6 +102,8 @@ pub const Defaults = struct {
 };
 
 pub const Overrides = struct {
+    // Prepared images only. Null after staging means use the atomic file.
+    startup: ?*?*@import("runtime_secrets.zig").Packet = null,
     allow_image_init: bool = false,
     cap_add: u32 = 0,
     prepare_only: bool = false,
@@ -141,6 +144,11 @@ fn imageInit(override: Overrides, user: Str, entry: []const Str, mounts: []const
     return @import("mount.zig").initStorage(mounts) != .denied;
 }
 
+pub const Serialized = struct {
+    bytes: LaunchPrefix,
+    len: usize = 0,
+};
+
 pub const Builder = struct {
     overrides: Overrides = .{ .cmd = &.{} },
     base: ?Base = null,
@@ -149,7 +157,7 @@ pub const Builder = struct {
     cwd: Str = "",
     limits: Limits = .{},
     io: Io,
-    file: Io.File,
+    output: union(enum) { file: Io.File, prepared: *Serialized },
     mounts: []const @import("mount.zig").Named = &.{},
     remaining: usize = Budget.forGuest(false).archive,
     layer_max: usize = Budget.forGuest(false).layer,
@@ -217,7 +225,15 @@ pub const Builder = struct {
         const size = writer.buffered().len;
         @memcpy(buf[0..magic.len], magic);
         buf[magic.len..settings_offset].* = recordLength(size);
-        try self.file.writeStreamingAll(self.io, buf[0 .. settings_offset + size]);
+        const record = buf[0 .. settings_offset + size];
+        switch (self.output) {
+            .prepared => |out| {
+                std.debug.assert(self.base != null);
+                @memcpy(out.bytes[0..record.len], record);
+                out.len = record.len;
+            },
+            .file => |file| try file.writeStreamingAll(self.io, record),
+        }
         // Capture the effective image defaults and overrides only after
         // the serialized launch record has passed the settings size bound.
         if (override.stored_command) |command| {
@@ -229,13 +245,13 @@ pub const Builder = struct {
     pub fn append(self: *Builder, compressed: Str, expected: Str) !void {
         // Only an unpublished stage file is writable. Fill the length prefix
         // after verifying the complete gzip member and its uncompressed diff ID.
-        const offset = try self.file.length(self.io);
-        errdefer self.file.setLength(self.io, offset) catch |err| {
+        const offset = try self.output.file.length(self.io);
+        errdefer self.output.file.setLength(self.io, offset) catch |err| {
             std.log.warn("archive rollback: {s}", .{@errorName(err)});
         };
         const n = try inflateLayer(compressed, expected, @min(self.remaining, self.layer_max), .{
             .io = self.io,
-            .file = self.file,
+            .file = self.output.file,
             .offset = offset + @sizeOf(Length),
         });
         try self.finishLayer(offset, n);
@@ -244,7 +260,7 @@ pub const Builder = struct {
     fn finishLayer(self: *Builder, offset: u64, n: usize) !void {
         std.debug.assert(n <= @min(self.remaining, self.layer_max));
         const size = recordLength(n);
-        try self.file.writePositionalAll(self.io, &size, offset);
+        try self.output.file.writePositionalAll(self.io, &size, offset);
         self.remaining -= n;
     }
 
@@ -253,8 +269,8 @@ pub const Builder = struct {
     pub fn appendVerifiedRaw(self: *Builder, tar: Str, verified: Str, expected: Str) !void {
         if (tar.len > @min(self.remaining, self.layer_max)) return error.LayerTooLarge;
         if (!std.mem.eql(u8, verified, expected)) return error.DiffMismatch;
-        const offset = try self.file.length(self.io);
-        try self.file.writePositionalAll(self.io, tar, offset + @sizeOf(Length));
+        const offset = try self.output.file.length(self.io);
+        try self.output.file.writePositionalAll(self.io, tar, offset + @sizeOf(Length));
         try self.finishLayer(offset, tar.len);
     }
 };
@@ -360,7 +376,7 @@ test "a large diff mismatch keeps the previously published archive intact" {
     {
         var output = try tmp.dir.createFileAtomic(t.io, archive, .{ .replace = true });
         defer output.deinit(t.io);
-        var builder = Builder{ .io = t.io, .file = output.file, .archive_only = true, .remaining = tar.len };
+        var builder = Builder{ .io = t.io, .output = .{ .file = output.file }, .archive_only = true, .remaining = tar.len };
         const wrong = std.fmt.bytesToHex(@as([32]u8, @splat(0)), .lower);
         try t.expectError(error.DiffMismatch, builder.appendVerifiedRaw(tar, "verified", &wrong));
         try t.expectEqual(tar.len, builder.remaining);

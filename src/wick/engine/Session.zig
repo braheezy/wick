@@ -114,8 +114,8 @@ pub fn stop(self: *Session) void {
     self.submit.set(self.io);
     self.thread.join();
     for (&self.commands) |*commands| {
-        if (commands.secrets) |packet| packet.destroy();
-        commands.secrets = null;
+        if (commands.startup) |packet| packet.destroy();
+        commands.startup = null;
     }
     if (self.overlap) |*jobs| jobs.deinit();
     if (self.bulk) |bulk| bulk.deinit();
@@ -248,7 +248,7 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
                     self.signal_frame[1] = Server.slots.bank(i);
                     return bytes;
                 }
-                // A busy secret page defers this start. Keep the slot in
+                // A busy startup page defers this start. Keep the slot in
                 // the draining set until the guest consumes the prior grant.
                 if (self.commands[i].start.load(.acquire) != 0) return null;
                 mask.* &= mask.* - 1;
@@ -259,7 +259,7 @@ pub fn pollControl(self: *Session, writable: bool) !?[]const u8 {
     return self.commands[0].take(self.number, &self.signal_frame);
 }
 
-// Wick pool v1. The PID target follows the optional secret marker.
+// Wick pool v1. The PID target follows the optional startup marker.
 // Keep generation checks on the VM owner thread, independent of slot reuse.
 fn takeJoin(self: *Session, i: usize, peer: @import("Detached.zig").PidPeer) !?[]const u8 {
     const cmd = &self.commands[i];
@@ -510,14 +510,16 @@ pub fn submitFixture(context: *anyopaque, line: []const u8, _: []u8) !usize {
 }
 
 fn negotiate(self: *Session, incoming: []const u8) []const u8 {
-    const progress = self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO S G");
+    const launch = self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO S G L");
+    const progress = launch or (self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO S G"));
     if (progress) self.server.guest_progress = true;
     const secrets = progress or (self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO S"));
     const capable = secrets or (self.phase == .opening and std.mem.eql(u8, incoming, "1 HELLO IO"));
     if (secrets and self.stream_pages != null and self.commands[0].pages == null and self.server.pool != null) {
         @memset(self.stream_pages.?[stream_wire.capacity..], 0);
-        for (&self.commands) |*commands| commands.secret_pages = self.stream_pages;
+        for (&self.commands) |*commands| commands.startup_pages = self.stream_pages;
         self.server.runtime_secrets = true;
+        self.server.inline_launch = launch;
     }
     const line = if (capable) incoming[0..7] else incoming;
     if (capable and self.stream_pages != null) self.server.streams = true;
@@ -1102,8 +1104,9 @@ const Commands = struct {
     start: std.atomic.Value(u64) = .init(0),
     exec: std.atomic.Value(u8) = .init(0),
     pages: ?*Server.ring.Region = null,
-    secret_pages: ?*Server.ring.Region = null,
-    secrets: ?*@import("../container/runtime_secrets.zig").Packet = null,
+    startup_pages: ?*Server.ring.Region = null,
+    inline_stage: bool = false,
+    startup: ?*@import("../container/runtime_secrets.zig").Packet = null,
     upload: []const u8 = &.{},
     inline_exec: @import("../transport/protocol.zig").InlineExec = .{},
     refresh: std.atomic.Value(bool) = .init(false),
@@ -1134,8 +1137,9 @@ const Commands = struct {
             self.extraction = record.extraction.fd >= 0;
             self.next_id = record.identity;
             // Release transfers sole packet ownership to the VM owner.
-            self.secrets = record.secrets;
-            record.secrets = null;
+            self.inline_stage = record.inline_stage;
+            self.startup = record.startup;
+            record.startup = null;
             self.start.store(publish_bit | timestamp, .release);
             pending = true;
         }
@@ -1217,22 +1221,22 @@ const Commands = struct {
         if (self.discard.load(.acquire) and self.discard.swap(false, .acquire))
             return try std.fmt.bufPrint(output, "1 D {c}\n", .{id});
         if (starting) {
-            const secret = self.secrets != null;
-            if (self.secrets) |packet| {
-                if (!packet.publish(self.secret_pages.?, id)) return null;
+            const packet_pending = self.startup != null;
+            if (self.startup) |packet| {
+                if (!packet.publish(self.startup_pages.?, id)) return null;
                 packet.destroy();
-                self.secrets = null;
+                self.startup = null;
             }
             self.dispatched_id = self.next_id;
             const ns = self.start.swap(0, .acquire);
             if (self.resume_root) {
-                std.debug.assert(!secret and self.peer == null);
+                std.debug.assert(!packet_pending and self.peer == null);
                 const mode = @backingInt(self.stream_mode);
                 return try std.fmt.bufPrint(output, "1 U {c} {c} {d}\n", .{ id, mode, ns >> 63 });
             }
             const request = Request{ .mode = if (ns >> 63 != 0) .PUB else .DET, .id = id, .unix_ns = @as(u63, @truncate(ns)) };
             const n = try request.encode(output);
-            if (self.stream_mode == .none and !secret and !self.host_pid and !self.host_network and !self.extraction) return output[0..n];
+            if (self.stream_mode == .none and !packet_pending and !self.host_pid and !self.host_network and !self.extraction) return output[0..n];
             std.debug.assert(n == 25);
             // Wick pool v1 G replaces the separator to keep PID joins within 31 bytes.
             const marker: u8 = if (self.host_network)
@@ -1240,8 +1244,8 @@ const Commands = struct {
             else if (self.extraction) 'G' else ' ';
             output[24..26].* = .{ marker, @backingInt(self.stream_mode) };
             var end: usize = 26;
-            if (secret) {
-                output[end] = 'S';
+            if (packet_pending) {
+                output[end] = if (self.inline_stage) 'L' else 'S';
                 end += 1;
             }
             if (self.host_pid) {
@@ -1593,6 +1597,54 @@ test "lifecycle changes state only on acknowledgement and retires on exit" {
     try t.expect(try commands.take('2', &output) == null);
 }
 
+test "launch packets require negotiated PIPE space and transfer once before restart" {
+    const t = std.testing;
+    const Packet = @import("../container/runtime_secrets.zig").Packet;
+    const Wake = struct {
+        fn notify(_: *anyopaque) void {}
+    };
+    var primary = Server{ .listener = -1 };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &primary, 2);
+    defer pool.deinit(t.allocator);
+    var pages: Server.ring.Region = @splat(0);
+    var session = Session{ .io = t.io, .server = &primary, .context = &primary, .wake = Wake.notify };
+    try t.expectEqualStrings("1 HELLO", session.negotiate("1 HELLO IO S G L"));
+    try t.expect(!primary.inline_launch);
+    session.stream_pages = &pages;
+    try t.expectEqualStrings("1 HELLO", session.negotiate("1 HELLO IO S G"));
+    try t.expect(primary.runtime_secrets and !primary.inline_launch);
+    try t.expectEqualStrings("1 HELLO", session.negotiate("1 HELLO IO S G L"));
+    try t.expect(primary.inline_launch);
+
+    const record = pool.records[1];
+    record.state = .running;
+    record.staged = true;
+    record.inline_stage = true;
+    record.start_pending = true;
+    record.startup = try std.heap.page_allocator.create(Packet);
+    defer record.clearStage();
+    record.startup.?.len = 2;
+    record.startup.?.bytes[0..2].* = "{}".*;
+    const command = &session.commands[1];
+    defer if (command.startup) |pending| pending.destroy();
+    var frame: [32]u8 = undefined;
+    try t.expect(try command.publish(record, false, t.io));
+    try t.expect(record.startup == null);
+    try t.expectEqualStrings(" 0L\n", (try command.take('2', &frame)).?[24..]);
+    var bytes: [2]u8 = undefined;
+    try t.expectError(error.InvalidSecretPacket, Packet.receive(bytes[0..1], &pages, '2'));
+    try t.expectEqual(2, try Packet.receive(&bytes, &pages, '2'));
+    try t.expectEqualStrings("{}", &bytes);
+    try t.expectError(error.InvalidSecretSlot, Packet.receive(&bytes, &pages, '2'));
+    record.root_saved = true;
+    record.start_pending = true;
+    try t.expect(try command.publish(record, false, t.io));
+    try t.expectEqualStrings("1 U 2 0 0\n", (try command.take('2', &frame)).?);
+    record.clearStage();
+    try t.expect(!record.staged and !record.inline_stage);
+}
+
 test "a busy PIPE secret grant keeps a banked log-only start pending" {
     const t = std.testing;
     const Packet = @import("../container/runtime_secrets.zig").Packet;
@@ -1621,12 +1673,12 @@ test "a busy PIPE secret grant keeps a banked log-only start pending" {
     record.state = .running;
     record.start_pending = true;
     record.detached.attach.mode = .logs;
-    record.secrets = try std.heap.page_allocator.create(Packet);
-    record.secrets.?.* = .{};
-    try record.secrets.?.append(.{ .target = "key", .value = "second" });
+    record.startup = try std.heap.page_allocator.create(Packet);
+    record.startup.?.* = .{};
+    try record.startup.?.append(.{ .target = "key", .value = "second" });
     const command = &session.commands[index];
-    command.secret_pages = &pages;
-    defer if (command.secrets) |pending| pending.destroy();
+    command.startup_pages = &pages;
+    defer if (command.startup) |pending| pending.destroy();
     try t.expect(try session.publishSlot(record));
     try t.expect(try session.pollControl(true) == null);
     var received = Packet{};

@@ -163,7 +163,6 @@ const Live = struct {
 
     const Source = union(enum) {
         fresh,
-        secret,
         restart: *@import("rootfs.zig").LaunchRecord,
     };
 
@@ -204,7 +203,14 @@ const Live = struct {
         saved.prepared = false;
         saved.vip_port = 0;
         saved.timing = null;
-        if (source == .secret) try saved.secrets.consume(pool.?.pages.?, id);
+        switch (options.packet) {
+            .none => {},
+            .secrets => try saved.secrets.consume(pool.?.pages.?, id),
+            .settings => {
+                saved.len = try @import("../container/runtime_secrets.zig").Packet.receive(&saved.bytes, pool.?.pages.?, id);
+                saved.inline_settings = true;
+            },
+        }
         var ready: [2]i32 = undefined;
         if (pool != null) {
             if (linux.socketpair(linux.AF.UNIX, linux.SOCK.SEQPACKET | linux.SOCK.CLOEXEC, 0, &ready) != 0) return error.SocketPair;
@@ -1066,9 +1072,9 @@ const Pool = struct {
             options = try protocol.StartOptions.decode(buf[26 .. n - 1], self.slots.len, self.host_pid);
             options.extraction = buf[24] == 'G' or buf[24] == 'B';
             options.host_network = buf[24] == 'N' or buf[24] == 'B';
-            if (self.pages == null and (options.secret or buf[25] != '0')) return error.BadServiceCommand;
+            if (self.pages == null and (options.packet != .none or buf[25] != '0')) return error.BadServiceCommand;
             options.mode = switch (buf[25]) {
-                '0' => if (options.secret or options.extraction or options.host_network or options.pid != .private) .none else return error.BadServiceCommand,
+                '0' => if (options.packet != .none or options.extraction or options.host_network or options.pid != .private) .none else return error.BadServiceCommand,
                 '1'...@backingInt(stream.Mode.output_open) => @fromBackingInt(buf[25]),
                 else => return error.BadServiceCommand,
             };
@@ -1157,7 +1163,7 @@ const Pool = struct {
                 try agent.seedClock(request.unix_ns.?);
                 self.seeded = true;
             }
-            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1, if (options.secret) .secret else .fresh, options);
+            slot.* = try Live.start(self.fd, request.id, request.mode == .PUB, self, mode, index, -1, .fresh, options);
             self.active.set(slot.*.?.service.slot_index);
             return false;
         }

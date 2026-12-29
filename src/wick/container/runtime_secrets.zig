@@ -49,6 +49,8 @@ pub const Entry = struct {
     }
 };
 
+// The start frame selects secret records (S) or prepared launch JSON (L).
+// Only S packets go through append, decode and parse.
 pub const Packet = struct {
     len: usize = 0,
     bytes: [maximum]u8 = undefined,
@@ -131,21 +133,25 @@ pub const Packet = struct {
     }
 
     pub fn consume(self: *Packet, region: *ring.Region, id: u8) !void {
+        self.len = try receive(&self.bytes, region, id);
+    }
+
+    pub fn receive(destination: []u8, region: *ring.Region, id: u8) !usize {
         const tail = region[offset..];
         if (@atomicLoad(u8, &tail[0], .acquire) != id) return error.InvalidSecretSlot;
         // ARM64 UIO is device memory. Use byte accesses even for the
         // unaligned length and wipe (ordinary memcpy can fault here).
         const device: [*]volatile u8 = tail.ptr;
         const n = @as(usize, device[1]) | (@as(usize, device[2]) << 8);
-        if (n == 0 or n > maximum) return error.InvalidSecretPacket;
+        if (n == 0 or n > maximum or n > destination.len) return error.InvalidSecretPacket;
         for (0..n) |i| {
-            self.bytes[i] = device[3 + i];
+            destination[i] = device[3 + i];
             device[3 + i] = 0;
         }
-        self.len = n;
         device[1] = 0;
         device[2] = 0;
         @atomicStore(u8, &tail[0], 0, .release);
+        return n;
     }
 };
 

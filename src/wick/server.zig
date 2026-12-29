@@ -72,7 +72,9 @@ staged: bool = false,
 host_pid: ?[]const u8 = null,
 monitor: ?[]const u8 = null,
 runtime_secrets: bool = false,
-secrets: ?*@import("container/runtime_secrets.zig").Packet = null,
+inline_launch: bool = false,
+inline_stage: bool = false,
+startup: ?*@import("container/runtime_secrets.zig").Packet = null,
 lose_exit: bool = false,
 replacement: bool = false,
 catalog: @import("images/catalog.zig").Cache = .{},
@@ -1348,8 +1350,13 @@ pub fn limit(self: *const Server) u8 {
 }
 
 pub fn clearStage(self: *Server) void {
-    if (self.secrets) |packet| packet.destroy();
-    self.secrets = null;
+    if (self.startup) |packet| packet.destroy();
+    self.startup = null;
+    if (self.inline_stage) {
+        self.inline_stage = false;
+        self.staged = false;
+        return;
+    }
     if (!self.staged) return;
     const io = self.image_store.?.io;
     const dir = self.image_stage.?;
