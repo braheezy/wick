@@ -325,6 +325,15 @@ One-off Compose runs also accept `--cap-add NAME` and `--cap-drop ALL`.
 They merge with the service's configured capabilities using the
 [supported capability set](COMPOSE.md#linux-capabilities).
 
+Use `wick compose run --rm --no-recreate app` to keep existing dependencies
+even when their service configuration or image changes. Stopped resumable
+dependencies are started and missing dependencies are created. The one-off
+container still uses the current service configuration. Combine with
+`--no-deps` to skip dependency startup entirely.
+
+Run `python3 -B src/wick/harness/compose_run_recreate_test.py zig-out/bin/wick`
+with a signed runtime to verify dependency preservation and replacement.
+
 ## Compatibility reports
 
 The [compatibility guide](COMPAT.md) is generated. The README uses only

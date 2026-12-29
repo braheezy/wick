@@ -34,6 +34,7 @@ pub const Options = struct {
     user: Str = "",
     no_tty: bool = false,
     build: bool = false,
+    preserve_dependencies: bool = false,
     pull_policy: ?@import("startup_pull.zig").Policy = null,
     service_ports: bool = false,
     published_ports: ?std.json.Array = null,
@@ -114,6 +115,7 @@ pub const Options = struct {
                     self.cap_drop_all = true;
                 },
                 .@"no-deps" => selection.dependencies = false,
+                .@"no-recreate" => self.preserve_dependencies = true,
                 .@"no-tty" => self.no_tty = true,
                 .user => {
                     const identity = @import("../container/identity.zig");

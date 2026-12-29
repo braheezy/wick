@@ -1022,6 +1022,11 @@ with a letter or digit. Names resembling short or full container IDs are
 reserved. Names are unique across the engine ignoring case, so a named
 service cannot scale above one replica. See the [lifecycle test](../src/wick/compose/container_name_test.py).
 
+Use `--no-recreate` to preserve existing direct and transitive dependency
+containers, including resumable stopped dependencies, when running a
+temporary command. Missing dependencies are still created. The one-off
+container always uses the current service configuration.
+
 Native Compose rejects `deploy`, including replicas, endpoint modes and resource limits.
 Use service-level `mem_limit`, `cpus` and `pids_limit` for per-container
 limits, including one-off runs. For example, `mem_limit: 1.5G` sets a

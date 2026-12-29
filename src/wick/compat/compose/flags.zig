@@ -746,7 +746,7 @@ pub const tables = [_]Table{
             .{ .id = .label, .kind = .many, .handled = true, .short = 'l' },
             .{ .id = .name, .handled = true },
             .{ .id = .@"no-deps", .kind = .boolean, .handled = true },
-            .{ .id = .@"no-recreate", .kind = .boolean },
+            .{ .id = .@"no-recreate", .kind = .boolean, .handled = true },
             .{ .id = .@"no-tty", .kind = .boolean, .handled = true, .short = 'T' },
             .{ .id = .publish, .kind = .many, .handled = true, .short = 'p' },
             .{ .id = .pull, .handled = true },

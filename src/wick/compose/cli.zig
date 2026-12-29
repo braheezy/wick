@@ -165,6 +165,10 @@ const Invocation = struct {
                 if (self.dry) return error.Usage;
                 try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
                 if (self.commands.build) self.builds.mode = .force;
+                // Compose v5.8.1 pkg/compose/run.go startDependencies:
+                // only dependencies participate in recreation. The planner
+                // always excludes the temporary service from reuse.
+                if (self.commands.preserve_dependencies) self.preserve = true;
             },
             .build => {
                 try self.builds.parseReporting(arena, flags, self.diagnostic);
@@ -785,6 +789,28 @@ test "Compose run only rebuilds and publishes when requested before the service"
             try t.expect(std.mem.indexOf(u8, request.body, "\"HostIp\":\"0.0.0.0\"") != null);
         }
     }
+}
+
+test "Compose run no-recreate uses the preservation policy only before the service" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var preserve: Invocation = .{};
+    try preserve.parse(arena, &.{ "run", "--rm", "--no-recreate", "app", "echo", "--no-recreate" });
+    try t.expect(preserve.preserve);
+    try t.expect(preserve.selection.dependencies);
+    try t.expectEqualStrings("--no-recreate", preserve.commands.argv[1]);
+
+    var fresh: Invocation = .{};
+    try fresh.parse(arena, &.{ "run", "--rm", "app", "echo", "--no-recreate" });
+    try t.expect(!fresh.preserve);
+    try t.expectEqualStrings("--no-recreate", fresh.commands.argv[1]);
+
+    var isolated: Invocation = .{};
+    try isolated.parse(arena, &.{ "run", "--rm", "--no-deps", "--no-recreate", "app" });
+    try t.expect(isolated.preserve);
+    try t.expect(!isolated.selection.dependencies);
 }
 
 test "Compose run explicit publish replaces only the temporary service bindings" {
