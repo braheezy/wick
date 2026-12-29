@@ -53,7 +53,7 @@ attach_stdin: bool = false,
 attach_stdout: bool = false,
 attach_stderr: bool = false,
 identity: @import("../compose/wire.zig").Identity = .{},
-command: []const u8 = "",
+command: @import("../container/Command.zig") = .{},
 labels: @import("../container/labels.zig").Stored = .{},
 user: @import("../container/identity.zig").Stored = .{},
 extra_hosts: @import("../network/extra_hosts.zig").Stored = .{},
@@ -278,14 +278,13 @@ pub fn matches(self: *const Detached, path: []const u8) ?[]const u8 {
 pub fn clearMetadata(self: *Detached) void {
     self.labels.clear();
     self.extra_hosts.clear();
-    if (self.command.len != 0) std.heap.smp_allocator.free(self.command);
-    self.command = "";
+    self.command.clear();
 }
 
 pub fn entryExtra(self: *const Detached) usize {
     // A control byte in Command may expand to a six-byte JSON escape.
     const endpoint: usize = if (self.private) 320 * @as(usize, @popCount(self.identity.membership)) else 0;
-    return self.labels.json.len + 6 * self.command.len + endpoint;
+    return self.labels.json.len + 6 * self.command.text.len + endpoint;
 }
 
 // Engine v1.52 ContainerList. Emit a single snapshot of all occupied slots.
@@ -350,7 +349,7 @@ pub fn writeEntry(self: *const Detached, server: *const Server, writer: *std.Io.
         .Names = .{try std.fmt.bufPrint(&full, "/{s}", .{name})},
         .Image = self.image[0..self.image_len],
         .NetworkSettings = .{ .Networks = self.networks(server, &network_buffer) },
-        .Command = self.command,
+        .Command = self.command.text,
         .Created = self.created_s,
         .Labels = self.labels.view(self.identity),
         .Ports = ports[0..if (server.state == .running) server.bindings.len else 0],
@@ -447,7 +446,15 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     var health_args: [33][]const u8 = undefined;
     var network_buffer: [network_max]u8 = undefined;
     const endpoints = self.networks(server, &network_buffer);
-    var buffer: [24576 + @import("../container/labels.zig").bytes_max + 5120]u8 = undefined;
+    const Command = @import("../container/Command.zig");
+    var args_buffer: [Command.count_max][]const u8 = undefined;
+    const argv = self.command.argv(&args_buffer);
+    const parts = self.command.parts(argv);
+    // Config and Path/Args each serialize the bounded launch argv once.
+    var buffer: [
+        24576 + @import("../container/labels.zig").bytes_max + 5120 +
+            2 * @import("../container/launch.zig").settings_max
+    ]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     const name = if (self.name_len == 0) id else self.name[0..self.name_len];
     var full: [65]u8 = undefined;
@@ -479,7 +486,11 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Mounts = mounts[0..self.mount_count],
         .Id = id,
         .Name = try std.fmt.bufPrint(&full, "/{s}", .{name}),
+        .Path = if (argv.len != 0) argv[0] else "",
+        .Args = if (argv.len != 0) argv[1..] else argv,
         .Config = .{
+            .Entrypoint = parts.entrypoint,
+            .Cmd = parts.cmd,
             .Hostname = self.hostname[0..self.hostname_len],
             .Healthcheck = self.probe.load(&health_args),
             .Tty = self.tty,

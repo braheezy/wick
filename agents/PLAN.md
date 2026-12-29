@@ -92,6 +92,8 @@ alone does not establish engine support.
    for bidirectional input, output and logs.
    Verify one-off entrypoint overrides with
    `python3 src/wick/harness/compose_entrypoint_test.py zig-out/bin/wick`.
+   Verify effective command inspection over the stock Docker CLI and native Wick with
+   `python3 src/wick/harness/inspect_command_test.py zig-out/bin/wick`.
    Run `python3 src/wick/harness/copy_test.py zig-out/bin/wick`
    with a signed runtime to verify Docker cp for regular files and nested
    directories, stopped roots, restart persistence and rejected uploads.

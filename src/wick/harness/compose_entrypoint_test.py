@@ -45,6 +45,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         assert run(*stack, "ps", "-q", "app").strip() == original
         state = json.loads(run("inspect", original))[0]
         assert state["State"]["Running"]
+        assert state["Config"]["Entrypoint"] == ["sh", "-c"]
+        assert state["Config"]["Cmd"] == ["echo service-started; exec sleep 300"]
+        assert state["Path"] == "sh" and state["Args"] == ["-c", *state["Config"]["Cmd"]]
         assert run(*stack, "logs", "--no-log-prefix", "app") == "service-started\n"
         run(*stack, "down")
         assert not run("ps", "-aq").strip()

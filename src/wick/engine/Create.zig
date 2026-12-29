@@ -562,7 +562,7 @@ fn commit(ctx: *Create, next: u8) !void {
     self.detached = detached.*;
     detached.extra_hosts = .{};
     detached.labels = .{};
-    detached.command = "";
+    detached.command = .{};
     self.online = ctx.online;
     self.bindings = ctx.bindings;
     self.requested_bindings = ctx.bindings;

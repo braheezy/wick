@@ -31,6 +31,10 @@ pub const Base = struct {
 pub const path = "launch";
 pub const paths = @import("../transport/slots.zig").paths(path, false, "");
 pub const settings_max = 16384;
+const Command = @import("Command.zig");
+comptime {
+    std.debug.assert(settings_max <= Command.bytes_max);
+}
 pub const settings_offset = magic.len + @sizeOf(Length);
 pub const LaunchPrefix = [settings_offset + settings_max]u8;
 pub const Budget = struct {
@@ -120,7 +124,7 @@ pub const Overrides = struct {
     bindings: []const @import("../network/publish.zig").Binding = &.{},
     vip_port: u16 = 0,
     probe: ?health.Config = null,
-    stored_command: ?*Str = null,
+    stored_command: ?*Command = null,
     shared_pid: bool = false,
     stop_signal: Str = "",
     stored_signal: ?*@import("../transport/protocol.zig").Lifecycle.StoredSignal = null,
@@ -133,6 +137,14 @@ pub const Overrides = struct {
     entrypoint: ?[]const Str = null,
     clear_cmd: bool = false,
 };
+
+// Engine API v1.52 ContainerConfig.Entrypoint: a sole empty string resets
+// the entrypoint. Keep the explicit override for command and identity policy.
+fn effectiveEntrypoint(requested: ?[]const Str, inherited: ?[]const Str) ?[]const Str {
+    const entry = requested orelse return inherited;
+    if (entry.len == 1 and entry[0].len == 0) return null;
+    return entry;
+}
 
 // A configured image ENTRYPOINT remains the executable even when arguments
 // change. Without one, only the unmodified image CMD is image-provided.
@@ -164,11 +176,15 @@ pub const Builder = struct {
 
     pub fn start(self: *Builder, defaults: Defaults, layers: usize) !void {
         const override = self.overrides;
-        const entry = override.entrypoint orelse defaults.Entrypoint orelse &.{};
-        const args = if (override.clear_cmd or override.entrypoint != null or override.cmd.len > 0)
+        const entrypoint = effectiveEntrypoint(override.entrypoint, defaults.Entrypoint);
+        const cmd: ?[]const Str = if (override.clear_cmd or override.cmd.len > 0)
             override.cmd
+        else if (override.entrypoint != null)
+            null
         else
-            defaults.Cmd orelse &.{};
+            defaults.Cmd;
+        const entry = entrypoint orelse &.{};
+        const args = cmd orelse &.{};
         var env_storage: [64]Str = undefined;
         const env = try mergeEnv(&env_storage, defaults.Env orelse &.{}, override.env);
         for (entry) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
@@ -178,7 +194,7 @@ pub const Builder = struct {
         if (override.stored_signal) |stored| try stored.set(override.stop_signal, defaults.StopSignal);
         const image_init = imageInit(override, user, entry, self.mounts);
         if (override.stored_user) |stored| stored.save(if (image_init) "0:0" else user);
-        var argv: [32]Str = undefined;
+        var argv: [Command.count_max]Str = undefined;
         const count = entry.len + args.len;
         if (count == 0 or count > argv.len or env.len > 64) return error.InvalidArguments;
         @memcpy(argv[0..entry.len], entry);
@@ -237,8 +253,7 @@ pub const Builder = struct {
         // Capture the effective image defaults and overrides only after
         // the serialized launch record has passed the settings size bound.
         if (override.stored_command) |command| {
-            std.debug.assert(command.*.len == 0);
-            command.* = try std.mem.join(std.heap.smp_allocator, " ", settings.argv);
+            try command.save(.{ .entrypoint = entrypoint, .cmd = cmd });
         }
     }
 
@@ -445,4 +460,33 @@ test "entrypoint initialization checks every mount and identity override" {
     opts.allow_image_init = false;
     try t.expect(!imageInit(opts, "", &.{}, &.{}));
     try t.expect(!imageInit(opts, "", entry, &.{}));
+}
+
+test "inspect metadata captures resolved image defaults and entrypoint reset" {
+    const t = std.testing;
+    var record: Serialized = .{ .bytes = undefined };
+    var command: Command = .{};
+    defer command.clear();
+    // No layers or VM are needed to exercise the same launch serialization.
+    var builder: Builder = .{
+        .io = t.io,
+        .output = .{ .prepared = &record },
+        .base = .{ .manifest = "", .diff_ids = &.{} },
+        .overrides = .{ .cmd = &.{}, .stored_command = &command },
+    };
+    const defaults: Defaults = .{ .Entrypoint = &.{ "sh", "-c" }, .Cmd = &.{"echo default"} };
+    var buffer: [Command.count_max]Str = undefined;
+    try builder.start(defaults, 0);
+    const inherited = command.parts(command.argv(&buffer));
+    try t.expectEqualStrings("sh", inherited.entrypoint.?[0]);
+    try t.expectEqualStrings("echo default", inherited.cmd.?[0]);
+    command.clear();
+    builder.overrides.entrypoint = &.{""};
+    builder.overrides.cmd = &.{ "echo", "two words", "" };
+    try builder.start(defaults, 0);
+    const reset = command.parts(command.argv(&buffer));
+    try t.expect(reset.entrypoint == null);
+    try t.expectEqualStrings("echo", reset.cmd.?[0]);
+    try t.expectEqualStrings("two words", reset.cmd.?[1]);
+    try t.expectEqualStrings("", reset.cmd.?[2]);
 }
