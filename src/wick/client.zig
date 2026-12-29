@@ -127,12 +127,20 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
     defer runtime.wipe(packet.bytes[0..packet.len]);
     var remove = false;
     var isolated = false;
+    var policy: @import("runtime/pull_policy.zig").Policy = .missing;
     var count: usize = 0;
     var i: usize = 0;
     while (i < argv.len) {
         const arg = argv[i];
         if (!remove and std.mem.eql(u8, arg, "--rm")) {
             remove = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--pull")) {
+            i += 1;
+            if (i == argv.len) return error.Usage;
+            policy = try @import("runtime/pull_policy.zig").Policy.parse(argv[i]);
             i += 1;
             continue;
         }
@@ -174,18 +182,36 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .AttachStderr = true,
         .HostConfig = .{ .NetworkMode = if (isolated) @as(Str, "none") else "default", .AutoRemove = true },
     }, .{}, &body);
-    // Another client may already be fetching the same missing image.
-    // Retry only a rejected transfer. Never repeat an ambiguous create.
+    return createWithPull(path, .{
+        .route = "/create",
+        .body = body.buffered(),
+        .image = image,
+        .policy = policy,
+    }, response, environ);
+}
+
+// Docker CLI v29.10.2 cli/command/container/create.go. Retry only a
+// rejected image transfer. Never repeat an ambiguous container create.
+pub fn createWithPull(path: Str, options: struct {
+    route: Str,
+    body: Str,
+    image: Str,
+    policy: @import("runtime/pull_policy.zig").Policy,
+}, response: *Response, env: std.process.Environ) ![64]u8 {
     for (0..200) |_| {
-        return createLocal(path, "/create", body.buffered(), response) catch |err| {
-            if (err != error.MissingImage) return err;
-            pull(path, image, response, environ) catch |failure| {
-                if (failure != error.ImageTransferBusy) return failure;
-                _ = c.poll(null, 0, 100);
-                continue;
-            };
-            return createLocal(path, "/create", body.buffered(), response);
+        if (options.policy != .always) {
+            if (createLocal(path, options.route, options.body, response)) |id| {
+                return id;
+            } else |err| {
+                if (err != error.MissingImage or options.policy == .never) return err;
+            }
+        }
+        pull(path, options.image, response, env) catch |err| {
+            if (err != error.ImageTransferBusy) return err;
+            _ = c.poll(null, 0, 100);
+            continue;
         };
+        return createLocal(path, options.route, options.body, response);
     }
     return error.ImageTransferBusy;
 }

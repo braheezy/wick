@@ -19,6 +19,8 @@ pub fn fastRun(args: []const [:0]const u8) bool {
             remove = true;
         } else if (std.mem.eql(u8, arg, "--secret")) {
             return true;
+        } else if (std.mem.eql(u8, arg, "--pull") and i + 1 < args.len) {
+            i += 1;
         } else if (std.mem.eql(u8, arg, "--network") and i + 1 < args.len and std.mem.eql(u8, args[i + 1], "none")) {
             i += 1;
         } else if (std.mem.eql(u8, arg, "--network=none")) {
@@ -32,6 +34,8 @@ test "native foreground run preserves option-like command arguments" {
     try std.testing.expect(fastRun(&.{ "--rm", "alpine", "echo", "-d" }));
     try std.testing.expect(!fastRun(&.{ "--rm", "-d", "alpine" }));
     try std.testing.expect(!fastRun(&.{"alpine"}));
+    try std.testing.expect(fastRun(&.{ "--rm", "--pull", "never", "alpine" }));
+    try std.testing.expect(!fastRun(&.{ "--pull", "always", "-d", "alpine" }));
     try std.testing.expect(!supports("context"));
 }
 

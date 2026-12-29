@@ -85,8 +85,10 @@ alone does not establish engine support.
    The curl fixture uses 8080. Check private port 80 binds, hostname
    consistency and log reopening with `src/wick/harness/ephemeral_test.py`.
 2. Extend Docker lifecycle tests for ephemeral loopback ports and
-   templates. Use disposable resources. Verify age-filtered system pruning
-   with `python3 src/wick/harness/system_prune_test.py zig-out/bin/wick`.
+   templates. Use disposable resources. Verify local image policy and registry
+   refresh with `python3 src/wick/harness/run_pull_policy_test.py zig-out/bin/wick`.
+   Verify age-filtered system pruning with
+   `python3 src/wick/harness/system_prune_test.py zig-out/bin/wick`.
    Run `python3 src/wick/harness/exec_user_test.py zig-out/bin/wick` for Docker
    and Compose exec identities and `python3 src/wick/harness/exec_stream_test.py zig-out/bin/wick`
    for bidirectional input, output and logs.

@@ -224,6 +224,20 @@ flag recognition.
 Compose plan shares the up table. Standalone watch preserves startup
 overrides, and Wick run retains its secret option.
 
+## Run and create image policies
+
+Docker CLI 29.10.2 `cli/command/container/create.go` defines `--pull=missing`
+(default), `--pull=never` and `--pull=always` for run and create. Wick uses the
+local image store for `never`, pulls on a missing-image response for `missing`,
+and revalidates the registry reference before creating for `always`. An empty
+policy also skips pulling, matching the reference CLI. Registry support and
+credentials follow the existing pull implementation. Wick's runtime secret
+option shares the same policy handling.
+
+Run `python3 -B src/wick/harness/run_pull_policy_test.py zig-out/bin/wick`
+with a signed runtime. The fixture temporarily retags Alpine as BusyBox in a
+disposable home to verify cache reuse and forced refresh.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys

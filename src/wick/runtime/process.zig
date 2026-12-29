@@ -16,6 +16,7 @@ tty: bool = false,
 stdin: bool = false,
 detach: bool = false,
 remove: bool = false,
+pull_policy: @import("pull_policy.zig").Policy = .missing,
 name: Str = "",
 network: Str = "default",
 address: ?Str = null,
@@ -99,6 +100,8 @@ fn networking(o: *const Options, a: A) !?std.json.Value {
 fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
     if (eq(u8, key, "--name")) {
         o.name = value;
+    } else if (eq(u8, key, "--pull")) {
+        o.pull_policy = try @import("pull_policy.zig").Policy.parse(value);
     } else if (eq(u8, key, "--network") or eq(u8, key, "--net")) {
         o.network = value;
     } else if (eq(u8, key, "--ip")) {
@@ -247,11 +250,12 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .Privileged = o.privileged,
         },
     }, .{});
-    const id = client.createLocal(path, route, body, r) catch |err| blk: {
-        if (err != error.MissingImage) return err;
-        try client.pull(path, target, r, env);
-        break :blk try client.createLocal(path, route, body, r);
-    };
+    const id = try client.createWithPull(path, .{
+        .route = route,
+        .body = body,
+        .image = target,
+        .policy = o.pull_policy,
+    }, r, env);
     if (!create and !o.detach) return o.foreground(a, path, &id, r, true);
     if (!create) _ = c.close(try r.post(path, &id, "/start", "", 204));
     try client.writeAll(1, try fmt(a, "{s}\n", .{&id}));

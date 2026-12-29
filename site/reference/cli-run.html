@@ -1,3 +1,4 @@
+<p>Use <code>--pull=missing</code> (the default) to fetch absent images, <code>--pull=never</code> to use cached images only, or <code>--pull=always</code> to refresh from the registry before creating the container. The same options apply to <code>create</code>.</p>
 <pre>wick run --rm --secret id=token,env=HOST_TOKEN alpine
 wick run --rm --secret id=key,src=key.txt,type=env,target=API_KEY alpine</pre>
 <p>Wick adds runtime secret injection to <code>run</code>. Docker’s <code>run</code> command has no <code>--secret</code> option. Repeat the flag for multiple secrets.</p>

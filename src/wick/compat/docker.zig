@@ -29,8 +29,16 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     } else try argv.append(arena, path);
 
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
+    var pull_index: ?usize = null;
     while (try scanner.next()) |token| {
         if (token.id) |id| {
+            if (id == .pull and (target == .run or target == .create)) {
+                if (pull_index) |index| {
+                    argv.items[index] = token.value;
+                    continue;
+                }
+                pull_index = argv.items.len + 1;
+            }
             if (id == .@"read-only" and std.mem.eql(u8, token.value, "false")) {
                 try argv.append(arena, "--read-only=false");
                 continue;
@@ -46,6 +54,9 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 break;
             }
         }
+    }
+    if (pull_index) |index| {
+        _ = try @import("../runtime/pull_policy.zig").Policy.parse(argv.items[index]);
     }
     return .{ .handler = matched.handler, .target = target, .args = argv.items };
 }
@@ -80,6 +91,25 @@ test "Docker process arguments never enter the host flag scanner" {
     const expected: Args = &.{ "run", "--interactive", "--tty", "--name", "demo", "alpine", "echo", "--gpus", "--", "-d" };
     try t.expectEqual(expected.len, result.args.len);
     for (expected, result.args) |a, b| try t.expectEqualStrings(a, b);
+}
+
+test "Docker run and create validate pull policy before engine startup" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]Text{ "missing", "always", "never" }) |policy| {
+        const result = try parse(arena.allocator(), &.{ "container", "run", "--pull", policy, "alpine", "--pull=guest" });
+        try t.expectEqual(.run, result.target);
+        try t.expectEqualStrings(policy, result.args[2]);
+        try t.expectEqualStrings("--pull=guest", result.args[4]);
+    }
+    const repeated = try parse(arena.allocator(), &.{ "create", "--pull=bad", "--pull=", "alpine" });
+    try t.expectEqual(4, repeated.args.len);
+    try t.expectEqualStrings("", repeated.args[2]);
+    for ([_]Args{
+        &.{ "run", "--pull=bad", "alpine" },
+        &.{ "create", "--pull=Always", "alpine" },
+    }) |args| try t.expectError(error.Usage, parse(arena.allocator(), args));
 }
 
 test "unregistered commands fail before engine startup and reject invalid syntax" {
