@@ -12,6 +12,31 @@ at least one registered descendant in `src/wick/compat/handlers.py`.
 It includes delegated builds. See the parser matrices below for individual
 paths, including groups with only some subcommands routed.
 
+## Working on compatibility
+
+Use the same cycle for Docker and Compose command gaps. Start with the
+workflow in [PLAN.md](PLAN.md#choosing-the-next-compose-feature).
+
+```sh
+python3 -B src/wick/compat/inventory.py --command run
+python3 -B src/wick/compat/inventory.py --compose --command run
+task compat:check
+```
+
+Implement the behavior and update the reviewed handler list. Regenerate
+locally, without refreshing upstream versions.
+
+```sh
+task compat:generate
+git diff
+task compat:check
+zig build wick-quality
+```
+
+Run the relevant disposable runtime harness to verify the command reaches
+the container and check cleanup. For Compose file changes, also update the
+configuration parity fixtures and recorded evidence as described below.
+
 ## Refresh upstream inventories
 
 [The lock file](../src/wick/compat/pins.json) records the reviewed Docker CLI,

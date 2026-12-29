@@ -39,17 +39,17 @@ Run `python3 -B src/wick/harness/compose_read_only_test.py PATH_TO_WICK`
 with a signed runtime to check root protection, writable volumes, selective
 replacement and the matching run and create flags.
 
-1. Start with a small reproducer. Run `zig build wick-compat-check` and
-   `zig build wick-compat-test` for the baseline. For a CLI gap, inspect
+1. Start with a small reproducer. Run `task compat:check` for the baseline.
+   For a CLI gap, inspect
    `python3 -B src/wick/compat/inventory.py --compose --command up`
    with the relevant command substituted.
 2. Follow a similar field such as `hostname` through `src/wick/compose/model.zig`
    and `plan.zig` to container creation and inspect. Check overrides, invalid
    input, offline planning and commands that only need project metadata.
    For flags, update `src/wick/compat/handlers.py` and regenerate with
-   `python3 -B src/wick/compat/generate.py`.
-3. Add configuration parity cases to `src/wick/compose/compare.py` and
-   a runtime regression under `src/wick/harness/`. Use a disposable engine
+   `task compat:generate`.
+3. Add configuration parity cases to `src/wick/compose/compare.py` for file
+   changes and a runtime regression under `src/wick/harness/`. Use a disposable engine
    and test startup, inspect, a second unchanged up, replacement and down.
    Report any untested runtime paths separately.
 4. Update `src/wick/compat/policy.py` and follow the

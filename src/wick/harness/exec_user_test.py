@@ -69,6 +69,16 @@ services:
         assert ids(*stack, "exec", "-T", "side") == ["65534", "65534"]
         run(*stack, "exec", "-T", "-u", "root", "side", "id", fail=True)
         assert ids(*stack, "exec", "-T", "side") == ["65534", "65534"]
+        original = run(*stack, "ps", "-q", "web")
+        before = set(run("ps", "-aq").splitlines())
+        assert ids(*stack, "run", "--rm", "-T", "--no-deps", "web") == ["124", "456"]
+        assert ids(*stack, "run", "--rm", "-T", "-u", "234:345", "web") == ["234", "345"]
+        assert ids(*stack, "run", "--rm", "-T", "--user=nobody", "web") == ["65534", "65534"]
+        run(*stack, "run", "--rm", "-T", "-u", "root", "web", "id", fail=True)
+        assert set(run("ps", "-aq").splitlines()) == before
+        run(*stack, "up", "-d")
+        assert run(*stack, "ps", "-q", "web") == original
+        assert ids(*stack, "exec", "-T", "web") == ["124", "456"]
         run(*stack, "down")
     except Exception:
         print(run("engine", "logs")[-1000:])

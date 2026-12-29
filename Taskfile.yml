@@ -63,6 +63,17 @@ tasks:
     cmds:
       - python3 -B site/build.py
 
+  compat:check:
+    desc: Check pinned inventories, generated reports and Compose config parity
+    cmds:
+      - zig build wick-compat-check wick-compat-test
+
+  compat:generate:
+    desc: Regenerate CLI parser tables and reports from local pins and support policy
+    cmds:
+      - python3 -B src/wick/compat/generate.py
+      - python3 -B src/wick/compat/report.py --write
+
   compat:update:
     desc: Rebuild compatibility inventories and reports from reviewed pins
     cmds:

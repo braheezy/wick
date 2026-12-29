@@ -644,7 +644,7 @@ test "Compose distinguishes unsupported operations from malformed invocations" {
         &.{ "down", "--volumes=false" },
         &.{ "up", "--pull=always" },
         &.{ "exec", "--privileged", "api", "sh" },
-        &.{ "run", "--rm", "--user=0", "api" },
+        &.{ "run", "--rm", "--entrypoint=sh", "api" },
         &.{ "up", "--detach=false" },
     }) |args| {
         var cmd: Invocation = .{};
@@ -767,6 +767,33 @@ test "Compose run only rebuilds and publishes when requested before the service"
             try t.expectEqual(80, request.bindings[0].guest);
             try t.expect(std.mem.indexOf(u8, request.body, "\"HostIp\":\"0.0.0.0\"") != null);
         }
+    }
+}
+
+test "Compose run identity overrides only the temporary service" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(arena,
+        \\services:
+        \\  app: {image: alpine, user: '123:456'}
+        \\  side: {image: alpine, user: '124'}
+    , .{ .fallback = "probe" });
+    const services = project.object.get("services").?.object;
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "run", "--rm", "-u", "234:345", "app", "id", "--user" });
+    try cmd.commands.override(arena, services);
+    try t.expectEqualStrings("234:345", services.get("app").?.object.get("user").?.string);
+    try t.expectEqualStrings("124", services.get("side").?.object.get("user").?.string);
+    try t.expectEqualStrings("--user", cmd.commands.argv[1]);
+    for ([_]struct { args: Args, expected: anyerror }{
+        .{ .args = &.{ "run", "--rm", "--user=root", "app" }, .expected = error.RootIdentity },
+        .{ .args = &.{ "run", "--rm", "--user=0", "app" }, .expected = error.RootIdentity },
+        .{ .args = &.{ "run", "--rm", "--user=1:2:3", "app" }, .expected = error.InvalidUser },
+    }) |case| {
+        var invalid: Invocation = .{};
+        try t.expectError(case.expected, invalid.parse(arena, case.args));
     }
 }
 

@@ -1,3 +1,4 @@
 <p>Wick requires <code>--rm</code> for one-off Compose runs. The service's dependencies start first unless you specify <code>--no-deps</code>.</p>
+<p>Use <code>-u USER[:GROUP]</code> or <code>--user</code> to override the service user for this run. Explicit UID zero is rejected.</p>
 <h2>Examples</h2>
 <pre>wick compose run --rm app ./test</pre>

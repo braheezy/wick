@@ -758,7 +758,7 @@ pub const tables = [_]Table{
             .{ .id = .@"service-ports", .kind = .boolean, .handled = true, .short = 'P' },
             .{ .id = .tty, .kind = .boolean, .short = 't' },
             .{ .id = .@"use-aliases", .kind = .boolean },
-            .{ .id = .user, .short = 'u' },
+            .{ .id = .user, .handled = true, .short = 'u' },
             .{ .id = .volume, .kind = .many, .short = 'v' },
             .{ .id = .workdir, .handled = true, .short = 'w' },
         },

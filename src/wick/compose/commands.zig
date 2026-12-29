@@ -98,8 +98,12 @@ pub const Options = struct {
                 .@"no-deps" => selection.dependencies = false,
                 .@"no-tty" => self.no_tty = true,
                 .user => {
-                    if (op != .exec) return error.NotYetSupported;
-                    _ = try @import("../container/identity.zig").execSpec(value);
+                    const identity = @import("../container/identity.zig");
+                    if (op == .exec) {
+                        _ = try identity.execSpec(value);
+                    } else {
+                        _ = try identity.Spec.parse(value);
+                    }
                     self.user = value;
                 },
                 .workdir => {
@@ -131,6 +135,7 @@ pub const Options = struct {
         _ = service.orderedRemove("restart");
         try service.put(arena, "scale", .{ .integer = 1 });
         if (self.directory.len != 0) try service.put(arena, "working_dir", .{ .string = self.directory });
+        if (self.user.len != 0) try service.put(arena, "user", .{ .string = self.user });
         if (self.argv.len != 0) {
             var cmd = std.json.Array.init(arena);
             for (self.argv) |arg| try cmd.append(.{ .string = arg });

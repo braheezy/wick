@@ -786,7 +786,9 @@ ExecInspect, ContainerAttach and ContainerWait.
   stream also selects pipes. Disconnecting does not signal the guest command.
 - `run --rm` creates one temporary container on the service network with
   its own generated DNS alias. It inherits the service environment, mounts,
-  secrets and entrypoint. Arguments replace the command. Service port
+  secrets and entrypoint. Arguments replace the command. Use `-u USER[:GROUP]`
+  or `--user` to override the service identity for the temporary container.
+  Explicit UID zero is rejected, as with Docker run. Service port
   publications, replica count and health checks are omitted. Dependencies
   start first unless given `--no-deps` and remain available after exit.
   SIGINT and SIGTERM during the attached run request forced removal using
