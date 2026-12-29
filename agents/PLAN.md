@@ -434,14 +434,22 @@ removed the polling thread and nearly halved CPU cost versus the fence.
 Host mapped writes stayed stale even with per-read GETATTR. The [balanced policy](BENCHMARKS.md#balanced-read-only-binds) now runs by
 default for serial live projects with the paired generation kernel.
 Warm throughput approached Kiri. [Staggered expiry](BENCHMARKS.md#read-only-refill-latency)
-reduced the longest stalls but lowered sustained throughput. Keep whole-inode
-expiry. [Scoped invalidation](BENCHMARKS.md#unrelated-bind-edits) now
+reduced the longest stalls but lowered sustained throughput. Keep one
+deadline per inode. [Scoped invalidation](BENCHMARKS.md#unrelated-bind-edits) now
 avoids most refills of unchanged files when another watched file changes.
 The [refill breakdown](BENCHMARKS.md#writable-bind-refill-breakdown)
 puts over 90% of the expired read after the first MiB. Prioritize avoiding
 full transfers on unchanged files while preserving silent edit detection. Test
 concurrent writers and readers before extending the policy.
-Preserve the expiry for silent mapped edits.
+
+Use [synchronous adaptive verification](NOTES.md#balanced-live-binds)
+with four-way `pread` by default on eligible balanced reads. Preserve the
+one-second deadline for silent mapped edits. The [mapped comparison](BENCHMARKS.md#comparing-against-a-live-mac-mapping)
+added process-wide fault handling and showed no consistent launch throughput
+gain. Keep whole-inode invalidation for generation changes, misses and
+ineligible files. Preserve the [host edit visibility checks](BENCHMARKS.md#host-edit-visibility-during-bind-reads)
+when evaluating future changes.
+
 Keep direct reads as the correctness control for arbitrary host writers.
 The [cooperative generation cache](BENCHMARKS.md#cooperative-generation-cache)
 passed ordered mapped writes with an explicit host publication barrier.

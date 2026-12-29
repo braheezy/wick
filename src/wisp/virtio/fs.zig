@@ -45,6 +45,7 @@ pub const Device = struct {
     backend: ?Backend = null,
 
     pub const Backend = struct {
+        compare_pages: bool = false,
         place_reads: bool = false,
         place_small_reads: bool = false,
         merge_reads: bool = false,
@@ -253,11 +254,28 @@ fn attributes(node: u64) abi.fuse_attr {
     };
 }
 
+// Private Linux 7.4 extension in guest/kernel/generation.h:wisp_compare_batch.
+// The reply contains only the cookie on success. An error forces a refill.
+pub const Compare = struct {
+    pub const opcode = 0x57530001;
+    pub const cookie: u64 = 0x574953504f4b;
+    pub const parts_max = 128;
+    pub const part_max = 128 * 1024;
+    pub const Span = []const volatile u8;
+
+    comptime {
+        std.debug.assert(parts_max + 4 <= split.size_max);
+        std.debug.assert(@sizeOf(abi.fuse_read_in) == 40);
+    }
+};
+
 pub const Reply = struct {
     pub const header_size = @sizeOf(Output);
     pub const payload_max = read_pages * 4096;
     pub const directory_max = 128 * 1024;
     pub const size_max = @sizeOf(Output) + payload_max;
+    // Only the bytes are guest-controlled. Addresses and lengths are staged.
+    comparison: []const Compare.Span = &.{},
     // Snapshot of write-only destinations. Never read guest data through these.
     vectors: []const std.posix.iovec = &.{},
     placed: bool = false,

@@ -776,7 +776,8 @@ reply, including truncation followed by a failed stat. Writer handles stay
 direct. Host writers need no publishing step.
 
 The [Linux reader](../guest/kernel/generation.h) uses private OPEN bits
-31 and 29 for watched files. Check the grant before reading. Requests
+31 and 29 for watched balanced files. Bit 28 enables adaptive verification
+on the paired host. Check the grant before reading. Requests
 up to 64 KiB or files with known size up to 64 KiB go straight to FUSE.
 Larger requests use demand validation and a supplemental attribute check
 about once per millisecond per open. Watch failure, contention or loss of
@@ -795,9 +796,28 @@ the global zero check. The independent OPEN checks remain in place.
 The managed publisher still advances the whole export. See the
 [neighbor edit benchmark](BENCHMARKS.md#unrelated-bind-edits).
 
-On a bucket change or one second after starting validation, the next
-bulk read refreshes size and discards the inode's clean pages under the
-inode lock. Hits never extend the deadline. A host store through an
+On a bucket change, the next bulk read refreshes size and discards the
+inode's clean pages under the inode lock. After one second on an
+unchanged bucket, the default reader instead verifies requested regions
+of a fully resident, page-aligned file between 1 MiB and 1 GiB. It
+tracks unchecked 16 MiB windows in a per-inode mask. Sequential reads
+can check four windows together and then up to sixteen. A position
+hint can only add checks. Publish the mask before the deadline, which
+is shared by all windows. Hits and later checks never extend it.
+
+Linux 7.4 `fs/fuse/virtio_fs.c:sg_init_fuse_folios` carries the locked
+clean folios as inputs. Private opcode `0x57530001` uses a FUSE input
+header, a `fuse_read_in`, up to 128 spans of at most 128 KiB, an output
+header and one little-endian u64. Wisp snapshots the metadata and
+borrows only the payload as volatile bytes. The [Wick comparison](../src/wick/host/Compare.zig)
+uses four disjoint staging buffers, checks every byte with `pread` and
+joins before releasing the export gate. The only success payload is
+`0x574953504f4b`. Reset and shutdown drain the worker before freeing
+guest memory. Missing pages, mismatches, short reads and unsupported
+layouts fall back to whole-inode invalidation. The guest checks the
+lease between batches and before using the result.
+
+A host store through an
 existing writable mapping can escape both vnode events and timestamp
 checks. During that interval even a direct small read can see newer data
 than a subsequent large read. The deadline limits reuse, without providing

@@ -15,7 +15,10 @@ can group adjacent pages into large folios. Anonymous huge pages use the
 limits a folio to a single request in `fuse_init_file_inode`. Wisp's
 128 KiB maximum write bounds the folio size even when a read request
 can carry more data. The generation checks and one-second expiry still
-apply to buffered Mac binds.
+apply to buffered Mac binds. The streaming and generation kernels
+use [adaptive verification](NOTES.md#balanced-live-binds) on balanced
+reads when the host sets OPEN bit 28. Rebuild and verify both Image
+locks and the release bundle lock when changing this reader.
 
 For [Wick streaming and PTYs](DETACHED.md#streaming-and-terminals),
 `zig build kernel-stream` uses the same locked inputs with `CONFIG_UIO=y`
@@ -157,7 +160,10 @@ primes a 96 MiB file, edits already dirty Mac mappings and waits 1.1 s.
 After reading an unchanged prefix it closes a sequential reader early,
 reopens the file, checks a read across the 16 MiB
 boundary, jumps to the last MiB and returns to offset 64 MiB. It checks
-each range and the entire file against host SHA-256 digests.
+each range and the entire file against host SHA-256 digests. It repeats
+the test with a 48 MiB container memory limit, checks truncation and
+zero-filled regrowth and requires successful comparisons in the engine
+log so a silent fallback to unconditional refills fails the test.
 
 ### Linux 7.4.0-wisp
 

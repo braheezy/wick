@@ -17,6 +17,7 @@ pub fn isBalanced(mode: Mode) bool {
     return mode == .balanced or mode == .balanced_loss;
 }
 
+pub const adaptive: u32 = 1 << 28;
 pub const balanced: u32 = 1 << 29;
 pub const managed: u32 = 1 << 30;
 pub const tracked: u32 = 1 << 31;
@@ -55,6 +56,9 @@ queue: c_int,
 mode: Mode = .normal,
 thread: ?std.Thread = null,
 requests: u64 = 0,
+// The filesystem worker updates these. Read only after it has joined.
+comparisons: u64 = 0,
+matches: u64 = 0,
 checking: std.atomic.Value(bool) = .init(false),
 requested: std.atomic.Value(bool) = .init(false),
 stopping: std.atomic.Value(bool) = .init(false),
@@ -107,6 +111,9 @@ pub fn stop(self: *Generation) void {
     self.thread = null;
     if (self.queue >= 0 and c.close(self.queue) != 0) std.log.err("watch close failed", .{});
     if (onDemand(self.mode)) std.log.info("project validation_requests={d}", .{self.requests});
+    if (isBalanced(self.mode)) {
+        std.log.info("project comparisons={d} matches={d}", .{ self.comparisons, self.matches });
+    }
     std.log.info("project generation={d} lease={d} polls={d}", .{
         self.page.generation.load(.acquire), self.page.lease.load(.acquire), self.page.completed_polls.load(.acquire),
     });

@@ -1,6 +1,7 @@
 // macOS 27.2 SDK sys/fcntl.h, sys/stat.h and dirent.h. Resolve every child
 // from the original root in one kernel path walk, never from a moved parent fd.
 const Export = @This();
+const Compare = @import("Compare.zig");
 const ParallelRead = @import("ParallelRead.zig");
 const Generation = @import("Generation.zig");
 const std = @import("std");
@@ -394,6 +395,7 @@ pub fn backend(self: *Export) fs.Device.Backend {
     return .{
         .context = self,
         .plus = self.plus,
+        .compare_pages = true,
         .buffered_reads = self.changes != null or (self.project != null and self.project.?.cache != null),
         .request = if (self.table != null) guardedRequest else request,
         .reset = reset,
@@ -806,58 +808,8 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
         },
         abi.FUSE_STATFS => self.statfs(node, body, reply),
         abi.FUSE_GETATTR => self.getattr(node, body, reply),
-        abi.FUSE_OPEN, abi.FUSE_OPENDIR => {
-            if (body.len != @sizeOf(abi.fuse_open_in)) return reply.fail(.INVAL);
-            if (reply.capacity < @sizeOf(abi.fuse_open_out)) return reply.fail(.INVAL);
-            const mode = fs.decode(abi.fuse_open_in, body).flags & 3;
-            if (mode != 0) {
-                if (!self.writable()) return reply.fail(.ROFS);
-                if (mode == 3 or node.directory or header.opcode != abi.FUSE_OPEN) return reply.fail(.INVAL);
-                if (node.opens == std.math.maxInt(u16)) return reply.fail(.MFILE);
-                const fd = self.openWriter(node) orelse {
-                    // Retry a stale leased name through a fresh Linux lookup.
-                    if (self.cache != null and self.cachedStat(node) == null) return reply.fail(.STALE);
-                    return reply.fail(.ACCES);
-                };
-                return self.installWriter(node, fd, reply);
-            }
-            if (node.directory != (header.opcode == abi.FUSE_OPENDIR)) return reply.fail(.INVAL);
-            if (node.directory) return self.openDir(node, reply);
-            if (node.opens == std.math.maxInt(u16)) return reply.fail(.MFILE);
-            if (!self.requireFd(node, reply)) return;
-            var flags: u32 = abi.FOPEN_DIRECT_IO;
-            if (self.cache) |cache| {
-                const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
-                if (cache.queue == null) {
-                    if (self.advise and node.opens == 0)
-                        cache.streams[node.fd_slot] = .{ .limit = @intCast(@max(stat.size, 0)) };
-                    cache.kept +|= 1;
-                    flags = abi.FOPEN_KEEP_CACHE;
-                } else flags = cache.flags(node, stat);
-                if (self.changes) |changes| {
-                    if (changes.mode == .managed) {
-                        std.debug.assert(cache.queue == null and !self.writable());
-                        if (changes.page.generation.load(.acquire) == 0) return reply.fail(.STALE);
-                        flags |= Generation.tracked | Generation.managed;
-                    } else if (flags & abi.FOPEN_DIRECT_IO == 0 and
-                        changes.watch(node.fd, node.id))
-                    {
-                        flags |= Generation.tracked;
-                        if (Generation.isBalanced(changes.mode)) flags |= Generation.balanced;
-                    } else if (Generation.isBalanced(changes.mode)) {
-                        flags = abi.FOPEN_DIRECT_IO;
-                    }
-                }
-            }
-            node.opens += 1;
-            if (profiling) {
-                if (self.profile) |profile| {
-                    var buffer: PathPool.Buffer = undefined;
-                    profile.opened(self.paths.load(node.path, &buffer), node.id);
-                }
-            }
-            reply.put(abi.fuse_open_out{ .fh = node.id, .open_flags = flags });
-        },
+        abi.FUSE_OPEN, abi.FUSE_OPENDIR => self.openNode(node, header.opcode, body, reply),
+        fs.Compare.opcode => self.compare(node, body, reply),
         abi.FUSE_READ, abi.FUSE_READDIR, abi.FUSE_READDIRPLUS => {
             if (body.len != @sizeOf(abi.fuse_read_in)) return reply.fail(.INVAL);
             const read = fs.decode(abi.fuse_read_in, body);
@@ -915,6 +867,76 @@ fn request(context: *anyopaque, header: fs.Input, body: []const u8, reply: *Repl
         abi.FUSE_RELEASE, abi.FUSE_RELEASEDIR => self.release(node, header.opcode, body, reply),
         else => reply.fail(.NOSYS),
     }
+}
+
+fn openNode(self: *Export, node: *Node, opcode: u32, body: []const u8, reply: *Reply) void {
+    if (body.len != @sizeOf(abi.fuse_open_in)) return reply.fail(.INVAL);
+    if (reply.capacity < @sizeOf(abi.fuse_open_out)) return reply.fail(.INVAL);
+    const mode = fs.decode(abi.fuse_open_in, body).flags & 3;
+    if (mode != 0) {
+        if (!self.writable()) return reply.fail(.ROFS);
+        if (mode == 3 or node.directory or opcode != abi.FUSE_OPEN) return reply.fail(.INVAL);
+        if (node.opens == std.math.maxInt(u16)) return reply.fail(.MFILE);
+        const fd = self.openWriter(node) orelse {
+            // Retry a stale leased name through a fresh Linux lookup.
+            if (self.cache != null and self.cachedStat(node) == null) return reply.fail(.STALE);
+            return reply.fail(.ACCES);
+        };
+        return self.installWriter(node, fd, reply);
+    }
+    if (node.directory != (opcode == abi.FUSE_OPENDIR)) return reply.fail(.INVAL);
+    if (node.directory) return self.openDir(node, reply);
+    if (node.opens == std.math.maxInt(u16)) return reply.fail(.MFILE);
+    if (!self.requireFd(node, reply)) return;
+    var flags: u32 = abi.FOPEN_DIRECT_IO;
+    if (self.cache) |cache| {
+        const stat = self.cachedStat(node) orelse return reply.fail(.STALE);
+        if (cache.queue == null) {
+            if (self.advise and node.opens == 0)
+                cache.streams[node.fd_slot] = .{ .limit = @intCast(@max(stat.size, 0)) };
+            cache.kept +|= 1;
+            flags = abi.FOPEN_KEEP_CACHE;
+        } else flags = cache.flags(node, stat);
+        if (self.changes) |changes| {
+            if (changes.mode == .managed) {
+                std.debug.assert(cache.queue == null and !self.writable());
+                if (changes.page.generation.load(.acquire) == 0) return reply.fail(.STALE);
+                flags |= Generation.tracked | Generation.managed;
+            } else if (flags & abi.FOPEN_DIRECT_IO == 0 and
+                changes.watch(node.fd, node.id))
+            {
+                flags |= Generation.tracked;
+                if (Generation.isBalanced(changes.mode)) flags |= Generation.balanced | Generation.adaptive;
+            } else if (Generation.isBalanced(changes.mode)) {
+                flags = abi.FOPEN_DIRECT_IO;
+            }
+        }
+    }
+    node.opens += 1;
+    if (profiling) {
+        if (self.profile) |profile| {
+            var buffer: PathPool.Buffer = undefined;
+            profile.opened(self.paths.load(node.path, &buffer), node.id);
+        }
+    }
+    reply.put(abi.fuse_open_out{ .fh = node.id, .open_flags = flags });
+}
+
+// The managed export gate stays locked through the synchronous join.
+// Only a live reader may compare. Never accept a writer or a retired id.
+fn compare(self: *Export, node: *Node, body: []const u8, reply: *Reply) void {
+    const changes = self.changes orelse return reply.fail(.ACCES);
+    if (self.nodes[0].id < project_id or !Generation.isBalanced(changes.mode))
+        return reply.fail(.ACCES);
+    if (body.len != @sizeOf(abi.fuse_read_in) or reply.capacity != @sizeOf(u64))
+        return reply.fail(.INVAL);
+    const read = fs.decode(abi.fuse_read_in, body);
+    if (read.fh != node.id or !validHandle(node, read.fh)) return reply.fail(.BADF);
+    if (!Compare.valid(read, reply.comparison)) return reply.fail(.INVAL);
+    changes.comparisons +|= 1;
+    if (!Compare.matches(node.fd, read.offset, reply)) return reply.fail(.STALE);
+    changes.matches +|= 1;
+    reply.put(fs.Compare.cookie);
 }
 
 fn getattr(self: *Export, node: *Node, body: []const u8, reply: *Reply) void {
@@ -2353,7 +2375,7 @@ test "writer upgrade preserves held reader watches and direct writer grants" {
     request(&root, header, std.mem.asBytes(&abi.fuse_open_in{}), &reply);
     try t.expectEqual(0, reply.status);
     const reader_flags = std.mem.readInt(u32, reply.payload()[8..12], .little);
-    try t.expectEqual(Generation.tracked | Generation.balanced, reader_flags);
+    try t.expectEqual(Generation.tracked | Generation.balanced | Generation.adaptive, reader_flags);
 
     reply = .{};
     const writer = abi.fuse_open_in{ .flags = 2 };
@@ -2705,4 +2727,72 @@ test "STATFS returns filesystem counts from the pinned bind and validates frames
     reply = .{};
     request(&tree, input, "x", &reply);
     try t.expect(reply.status < 0);
+}
+
+test "managed comparison holds the grant until join and rejects a retired reader" {
+    const t = std.testing;
+    const Revoke = struct {
+        fn parse(_: []const u8) ?usize {
+            return null;
+        }
+
+        fn run(root: *Export, ready: *std.Io.Event) void {
+            ready.set(t.io);
+            root.lockProject();
+            defer root.unlockProject();
+            const tree = root.table.?.remove(3) orelse unreachable;
+            std.debug.assert(tree.changes.?.matches == 1);
+        }
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(path);
+    var data: [4096]u8 = @splat(42);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a", .data = &data });
+    var page: Generation.Page align(16384) = .{};
+    var changes = Generation{ .page = &page, .queue = -1, .mode = .balanced };
+    var table = Table{ .index = Revoke.parse };
+    var root = Export{ .table = &table };
+    var tree = Export{};
+    try tree.openManaged(path);
+    defer tree.deinit();
+    tree.access.store(1, .release);
+    tree.changes = &changes;
+    try table.install(3, &tree);
+    const id = try tree.testLookup(tree.nodes[0].id, "a");
+    const node = tree.find(id).?;
+    const header = fs.Input{ .nodeid = id, .opcode = fs.Compare.opcode };
+    const read = abi.fuse_read_in{ .fh = id, .size = data.len };
+    const body = std.mem.asBytes(&read);
+    const spans = [_]fs.Compare.Span{&data};
+    const reply = try t.allocator.create(Reply);
+    defer t.allocator.destroy(reply);
+    reply.* = .{ .comparison = &spans, .capacity = @sizeOf(u64) };
+    guardedRequest(&root, header, body, reply);
+    try t.expect(reply.status < 0);
+    try t.expectEqual(0, changes.comparisons);
+
+    // Exercise both sides of the same gate used by guardedRequest.
+    // Start removal while the worker has the grant and verify the next
+    // request cannot reach the descriptor even though it is still open.
+    node.opens = 1;
+    reply.* = .{ .comparison = &spans, .capacity = @sizeOf(u64) };
+    var ready: std.Io.Event = .unset;
+    root.lockProject();
+    const thread = std.Thread.spawn(.{}, Revoke.run, .{ &root, &ready }) catch |err| {
+        root.unlockProject();
+        return err;
+    };
+    ready.waitUncancelable(t.io);
+    request(&tree, header, body, reply);
+    root.unlockProject();
+    thread.join();
+    try t.expectEqual(0, reply.status);
+    try t.expectEqual(fs.Compare.cookie, std.mem.readInt(u64, reply.payload()[0..8], .little));
+    try t.expectEqual(0, page.mount_leases[3].load(.acquire));
+    reply.* = .{ .comparison = &spans, .capacity = @sizeOf(u64) };
+    guardedRequest(&root, header, body, reply);
+    try t.expect(reply.status < 0);
+    try t.expectEqual(1, changes.comparisons);
 }

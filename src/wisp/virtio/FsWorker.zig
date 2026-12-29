@@ -27,6 +27,7 @@ guest: [split.size_max]split.Buffer = undefined,
 count: usize = 0,
 input: [fs.input_max]u8 = undefined,
 reply: fs.Reply = .{},
+spans: [fs.Compare.parts_max]fs.Compare.Span = @splat(&.{}),
 vectors: [vector_max]std.posix.iovec = undefined,
 deferred: bool = false,
 reservation: ?*[]const std.posix.iovec = null,
@@ -184,18 +185,10 @@ fn submit(self: *Worker) !void {
         const chain = try self.device.transport.take(index, &self.guest) orelse continue;
         self.length = 0;
         self.capacity = 0;
-        for (chain) |buffer| {
-            if (buffer.writable) {
-                self.capacity = @min(self.reply.bytes.len, self.capacity + buffer.bytes.len);
-            } else {
-                if (buffer.bytes.len > self.input.len - self.length) {
-                    self.length = 0;
-                    break;
-                }
-                @memcpy(self.input[self.length..][0..buffer.bytes.len], buffer.bytes);
-                self.length += buffer.bytes.len;
-            }
-        }
+        self.reply.comparison = &.{};
+        const compare = index == 1 and self.device.backend != null and
+            self.device.backend.?.compare_pages and self.comparison(chain);
+        if (!compare) self.stage(chain);
         self.index = index;
         self.count = chain.len;
         self.busy = true;
@@ -206,6 +199,55 @@ fn submit(self: *Worker) !void {
         self.submitted.set(self.io);
         return;
     }
+}
+
+fn stage(self: *Worker, chain: []const split.Buffer) void {
+    for (chain) |buffer| {
+        if (buffer.writable) {
+            self.capacity = @min(self.reply.bytes.len, self.capacity + buffer.bytes.len);
+        } else {
+            if (buffer.bytes.len > self.input.len - self.length) {
+                self.length = 0;
+                break;
+            }
+            @memcpy(self.input[self.length..][0..buffer.bytes.len], buffer.bytes);
+            self.length += buffer.bytes.len;
+        }
+    }
+}
+
+// Queue.take has already checked guest ranges. The worker borrows only
+// opaque read-only bytes until completion. Reset and shutdown drain first.
+fn comparison(self: *Worker, chain: []const split.Buffer) bool {
+    // Linux 7.4 virtio_fs.c virtio_fs_enqueue_req. Only the two fixed
+    // input headers are parsed. Borrow checked payloads until publication.
+    const h = @sizeOf(fs.Input);
+    const r = @sizeOf(fs.abi.fuse_read_in);
+    if (chain.len < 5 or chain.len > fs.Compare.parts_max + 4) return false;
+    if (chain[0].writable or chain[0].bytes.len != h) return false;
+    if (chain[1].writable or chain[1].bytes.len != r) return false;
+    var header = fs.decode(fs.Input, chain[0].bytes);
+    if (header.opcode != fs.Compare.opcode or header.total_extlen != 0) return false;
+    const out = chain[chain.len - 2 ..];
+    if (!out[0].writable or out[0].bytes.len != fs.Reply.header_size) return false;
+    if (!out[1].writable or out[1].bytes.len != @sizeOf(u64)) return false;
+    const payload = chain[2 .. chain.len - 2];
+    var size: usize = 0;
+    for (payload, 0..) |part, i| {
+        if (part.writable or part.bytes.len == 0 or part.bytes.len > fs.Compare.part_max) return false;
+        if (part.bytes.len % page_bytes != 0) return false;
+        self.spans[i] = part.bytes;
+        size += part.bytes.len;
+    }
+    const body = fs.decode(fs.abi.fuse_read_in, chain[1].bytes);
+    if (body.size != size or header.len != h + r + size) return false;
+    header.len = h + r;
+    @memcpy(self.input[0..h], std.mem.asBytes(&header));
+    @memcpy(self.input[h .. h + r], std.mem.asBytes(&body));
+    self.reply.comparison = self.spans[0..payload.len];
+    self.length = h + r;
+    self.capacity = fs.Reply.header_size + @sizeOf(u64);
+    return true;
 }
 
 // Validate and snapshot the complete list before guest reentry. The
@@ -285,6 +327,7 @@ fn publish(self: *Worker) !void {
     std.debug.assert(self.finished.isSet());
     if (self.reservation) |pages| pages.* = &.{};
     self.reply.vectors = &.{};
+    self.reply.comparison = &.{};
     if (self.handoff) |trace| trace.publishing = std.Io.Clock.awake.now(self.io);
     const staged = if (self.reply.placed) fs.Reply.header_size else self.written;
     self.reply.placed = false;
@@ -543,5 +586,114 @@ test "placement snapshots descriptors, publishes only the header and drains befo
         try t.expectEqual(last, ram[payload + length - 1]);
         try t.expect(std.mem.allEqual(u8, ram[payload + length ..], 0));
         try t.expect(!worker.busy and !worker.deferred and worker.reply.vectors.len == 0);
+    }
+}
+
+test "comparison snapshots metadata and rejects malformed input spans" {
+    const t = std.testing;
+    const Hooks = struct {
+        fn wake(_: u64) void {}
+    };
+    var ram: [4096]u8 = @splat(0);
+    var device = fs.Device.init(&ram, 0);
+    var worker = Worker{
+        .device = &device,
+        .io = t.io,
+        .wake = Hooks.wake,
+        .wake_id = 0,
+    };
+    const prefix = @sizeOf(fs.Input) + @sizeOf(fs.abi.fuse_read_in);
+    var header = fs.Input{ .opcode = fs.Compare.opcode, .len = prefix + ram.len };
+    var body = fs.abi.fuse_read_in{ .fh = 7, .size = ram.len };
+    var output: [24]u8 = @splat(0);
+    var chain = [_]split.Buffer{
+        .{ .bytes = std.mem.asBytes(&header), .writable = false },
+        .{ .bytes = std.mem.asBytes(&body), .writable = false },
+        .{ .bytes = &ram, .writable = false },
+        .{ .bytes = output[0..16], .writable = true },
+        .{ .bytes = output[16..], .writable = true },
+    };
+    try t.expect(!worker.comparison(chain[0..4]));
+    chain[2].writable = true;
+    try t.expect(!worker.comparison(&chain));
+    chain[2].writable = false;
+    chain[2].bytes = ram[0..4095];
+    try t.expect(!worker.comparison(&chain));
+    chain[2].bytes = &ram;
+    body.size = 0;
+    try t.expect(!worker.comparison(&chain));
+    body.size = ram.len;
+    header.len -= 1;
+    try t.expect(!worker.comparison(&chain));
+    header.len += 1;
+    try t.expect(worker.comparison(&chain));
+    body.fh = 9;
+    try t.expectEqual(7, fs.decode(fs.abi.fuse_read_in, worker.input[40..80]).fh);
+    try t.expectEqual(80, worker.length);
+    try t.expectEqual(24, worker.capacity);
+}
+
+test "reset and shutdown join comparisons before returning the borrowed pages" {
+    const t = std.testing;
+    const Hooks = struct {
+        fn wake(_: u64) void {}
+        fn reset(_: *anyopaque) void {}
+        fn request(_: *anyopaque, header: fs.Input, body: []const u8, reply: *fs.Reply) void {
+            std.debug.assert(header.opcode == fs.Compare.opcode);
+            std.debug.assert(fs.decode(fs.abi.fuse_read_in, body).fh == 77);
+            std.debug.assert(reply.comparison.len == 1);
+            const span = reply.comparison[0];
+            std.debug.assert(span.len == page_bytes and span[page_bytes - 1] == 42);
+            reply.put(fs.Compare.cookie);
+        }
+    };
+    var ram: [2 * page_bytes]u8 = @splat(0);
+    var device = fs.Device.init(&ram, 0);
+    device.backend = .{
+        .compare_pages = true,
+        .context = &device,
+        .request = Hooks.request,
+        .reset = Hooks.reset,
+    };
+    var worker = Worker{ .device = &device, .io = t.io, .wake = Hooks.wake, .wake_id = 0 };
+    for ([_]bool{ true, false }) |reset| {
+        @memset(&ram, 0);
+        const header = fs.Input{ .opcode = fs.Compare.opcode, .len = 80 + page_bytes };
+        const body = fs.abi.fuse_read_in{ .size = page_bytes, .fh = 77 };
+        @memcpy(ram[512..552], std.mem.asBytes(&header));
+        @memcpy(ram[552..592], std.mem.asBytes(&body));
+        ram[ram.len - 1] = 42;
+        const offsets = [_]u64{ 512, 552, page_bytes, 640, 656 };
+        const lengths = [_]u32{ 40, 40, page_bytes, 16, 8 };
+        const flags = [_]u8{ 1, 1, 1, 3, 2 };
+        for (offsets, lengths, flags, 0..) |offset, length, flag, i| {
+            const desc = ram[i * 16 ..][0..16];
+            std.mem.writeInt(u64, desc[0..8], offset, .little);
+            std.mem.writeInt(u32, desc[8..12], length, .little);
+            desc[12] = flag;
+            desc[14] = @intCast(i + 1);
+        }
+        ram[130] = 1;
+        device.initialized = true;
+        device.transport.status = 15;
+        device.transport.queues[1].active = try split.Queue.init(&ram, 0, .{
+            .size = 8,
+            .descriptors = 0,
+            .available = 128,
+            .used = 256,
+        });
+        try worker.start();
+        defer worker.shutdown() catch @panic("cannot join comparison worker");
+        try worker.write(.queue_notify, 1);
+        try t.expect(worker.busy);
+        // Rewrite the descriptor and handle after submission.
+        @memset(ram[32..48], 0);
+        ram[552] = 0;
+        if (reset) try worker.write(.status, 0);
+        try worker.shutdown();
+        try t.expectEqual(0, worker.reply.comparison.len);
+        try t.expectEqual(1, ram[258]);
+        try t.expectEqual(24, std.mem.readInt(u32, ram[264..268], .little));
+        try t.expectEqual(fs.Compare.cookie, std.mem.readInt(u64, ram[656..664], .little));
     }
 }

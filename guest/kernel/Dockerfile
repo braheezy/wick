@@ -48,9 +48,9 @@ COPY generation.h generation.sed /linux/fs/fuse/
 RUN --network=none echo "3b1a161967ba68b71174ab42d3f7a2b7b815c282af398c14fb6a9b5d4a0a65ee  fs/fuse/file.c" | sha256sum -c - && \
     echo "cfa2b365065ee1bbe3e02dcb5b9933b784c58c1f4782efe72ecb3d76a582a771  fs/fuse/fuse_i.h" | sha256sum -c - && \
     sed -i -f fs/fuse/generation.sed fs/fuse/file.c && \
-    sed -i -e '132a\	u64 wisp_epoch, wisp_until_ns;' -e '317a\	u64 wisp_generation, wisp_lease, wisp_checked_ns;' fs/fuse/fuse_i.h && \
+    sed -i -e '132a\	u64 wisp_epoch, wisp_until_ns, wisp_pending;' -e '317a\	u64 wisp_generation, wisp_lease, wisp_checked_ns;' fs/fuse/fuse_i.h && \
     echo "323766097b9302bcfd672f4cc59b8f509174c7c01b1b9f1bab280a96bb275bf7  fs/fuse/file.c" | sha256sum -c - && \
-    echo "7e00202c20efd028f8864b847adbd86351fc940acc28ec6f74b3a4714873e960  fs/fuse/fuse_i.h" | sha256sum -c - && \
+    echo "82a5d356353052fcb1af47ff17849d4a4531dfa34a9fec4bd6f7a7ae8f7cc8c1  fs/fuse/fuse_i.h" | sha256sum -c - && \
     make -s -j"$JOBS" Image
 # Wick stream only. Linux 7.4 net/core/rtnetlink.c rtnetlink_rcv_msg.
 # Container tasks have irreversible no_new_privs. Keep their route socket

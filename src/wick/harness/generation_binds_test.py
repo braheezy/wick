@@ -35,6 +35,10 @@ def check_mapped_reads(run, project):
             for value, offset in enumerate(positions, 1):
                 view[offset] = value
             check(0, size_mib)
+            # Make an unchanged, post-expiry pass. A build that always
+            # refills can return correct bytes but must fail below.
+            time.sleep(1.1)
+            check(0, size_mib)
             for offset in reversed(positions):
                 view[offset] ^= 0x80
                 time.sleep(1.1)
@@ -106,6 +110,15 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         check_mapped_reads(run, project)
         run("rm", "-f", "reader")
 
+        # A fresh file twice the container memory budget cannot remain
+        # fully cached. Eviction must fall back to a fresh read.
+        limited = home / "limited"
+        limited.mkdir()
+        run("run", "-d", "--name", "reader", "--memory=48m",
+            "-v", f"{limited}:/mnt:ro", "alpine", "sleep", "120")
+        check_mapped_reads(run, limited)
+        run("rm", "-f", "reader")
+
         def launch(source, expected):
             output = run("run", "--rm", "-v", f"{source}:/mnt:ro", "alpine", "sh", "-ec",
                          "dd if=/mnt/data bs=1M count=1 2>/dev/null | head -c 4")
@@ -125,6 +138,11 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     check_guest_log(logs)
     requests = re.findall(r"project validation_requests=(\d+)", logs)
     assert requests and int(requests[-1]) >= 12, logs[-1500:]
+    comparisons = re.findall(r"project comparisons=(\d+) matches=(\d+)", logs)
+    assert comparisons, logs[-1500:]
+    attempts, matches = map(int, comparisons[-1])
+    assert 0 < matches <= attempts, comparisons
     resumes = re.findall(r"managed bind resumes=(\d+)", logs)
     assert resumes and int(resumes[-1]) >= 2, logs[-1500:]
-    print("Managed bind validation requests", requests[-1], "resumes", resumes[-1])
+    print("Managed bind validation requests", requests[-1], "resumes", resumes[-1],
+          "comparisons", attempts, "matches", matches)

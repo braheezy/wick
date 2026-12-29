@@ -891,6 +891,16 @@ Keep freshness results alongside throughput. The probe records
 expected and observed digests for every step and exits unsuccessfully
 on any mismatch. Wick storage checks also reject guest RCU stalls.
 
+In a separate follow-up, the synchronous adaptive `pread` build
+matched the host and stock Wick at all eight steps, including close.
+The expanded managed bind test passed with 528 validation requests
+and three resumes, including the partial-page truncation and regrowth
+checks. The buffered folio probe passed as well. These tests used
+the experimental Linux 7.4 Image with SHA-256 prefix `0374bdd52d6f`.
+The local `zig-out/revalidate/adaptive-study.zip` contains the paired
+`adaptive-kernel.patch` and `parallel-host.patch`. The follow-up samples
+are in `zig-out/revalidate/close-adaptive.jsonl`.
+
 ```sh
 out=$(mktemp -d)
 probe=src/wick/harness/managed_bench.py
@@ -900,6 +910,44 @@ python3 -B "$probe" "$out/kiri.jsonl" --bind-freshness --kiri-hvf
 
 Local patches, filtered logs, raw measurements and analysis scripts
 are in `zig-out/revalidate/mapped-study.zip`.
+
+#### Adaptive verification enabled by default
+
+December 28, 2026. Compared the previous managed build at `79aec22`
+(stream Image `ff894d61ed5c`) with the regular ReleaseSafe runtime
+using Image `f65c315bf863`. Ran previous, adaptive, adaptive, previous
+on the M3 Pro with 2 vCPUs and 8 GiB. No cache options were supplied.
+Each adaptive VM reported 726 successful comparisons on unchanged
+data. The host used synchronous four-way `pread` with the original
+one-second deadline. Neither live file mapping nor background
+verification is enabled.
+
+Used the [same guest probe](#adaptive-verification-on-sequential-reads)
+with four verified scan pairs and four partial reads per VM after
+1.1 s pauses. Each launch figure covers 120 complete 1 GiB transfers
+across two VMs. CPU seconds are per VM over all four scan pairs.
+
+| Managed build | Idle scan ms | Repeat ms | First 1 MiB ms | CPU s | Launch p95 ms | MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 218.63 | 36.91 | 28.21 | 1.615 | 126.67 | 16,831 |
+| Adaptive default | 129.11 | 39.70 | 3.13 | 1.370 | 66.88 | 18,545 |
+
+Post-idle scans and aggregate launch throughput improved in both
+orders. Immediate repeats were slower in the pooled sample. Sequential
+expansion can also do extra work on short reads. In the partial probe,
+reading at 16 MiB just after reading at 15 MiB took 7.10 ms compared
+with 0.31 ms previously. Raw samples, scripts and per-VM results are
+under `zig-out/adaptive-default/`, with pooled rows in `sweep/stats.csv`.
+
+The default passed all eight [host visibility checks](#host-edit-visibility-during-bind-reads)
+and the managed bind regression with both normal and constrained
+memory. In two further VMs an open reader consumed 32 MiB before
+truncation to 80 MiB plus 41 bytes. Both returned exactly 48 MiB
+plus 41 bytes more. In each VM two readers completed 64 reads during
+32 shrink and regrowth cycles and both final digests matched. Neither
+guest reported an RCU stall. These checks cover visibility after
+expiry and stable reads after concurrent edits. They do not guarantee
+a snapshot during a write.
 
 ### Refresh locally
 
