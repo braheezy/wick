@@ -32,8 +32,10 @@ pub const path = "launch";
 pub const paths = @import("../transport/slots.zig").paths(path, false, "");
 pub const settings_max = 16384;
 const Command = @import("Command.zig");
+const Environment = @import("Environment.zig");
 comptime {
     std.debug.assert(settings_max <= Command.bytes_max);
+    std.debug.assert(settings_max <= Environment.json_max);
 }
 pub const settings_offset = magic.len + @sizeOf(Length);
 pub const LaunchPrefix = [settings_offset + settings_max]u8;
@@ -125,6 +127,7 @@ pub const Overrides = struct {
     vip_port: u16 = 0,
     probe: ?health.Config = null,
     stored_command: ?*Command = null,
+    stored_environment: ?*Environment = null,
     shared_pid: bool = false,
     stop_signal: Str = "",
     stored_signal: ?*@import("../transport/protocol.zig").Lifecycle.StoredSignal = null,
@@ -185,7 +188,7 @@ pub const Builder = struct {
             defaults.Cmd;
         const entry = entrypoint orelse &.{};
         const args = cmd orelse &.{};
-        var env_storage: [64]Str = undefined;
+        var env_storage: [Environment.count_max]Str = undefined;
         const env = try mergeEnv(&env_storage, defaults.Env orelse &.{}, override.env);
         for (entry) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
         for (args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidArguments;
@@ -255,6 +258,7 @@ pub const Builder = struct {
         if (override.stored_command) |command| {
             try command.save(.{ .entrypoint = entrypoint, .cmd = cmd });
         }
+        if (override.stored_environment) |environment| try environment.save(env);
     }
 
     pub fn append(self: *Builder, compressed: Str, expected: Str) !void {
@@ -337,7 +341,7 @@ pub fn inflateLayer(compressed: Str, expected: Str, limit: usize, output: ?Desti
     return total;
 }
 
-pub fn mergeEnv(buffer: *[64]Str, base: []const Str, overrides: []const Str) ![]const Str {
+pub fn mergeEnv(buffer: *[Environment.count_max]Str, base: []const Str, overrides: []const Str) ![]const Str {
     if (base.len > buffer.len or overrides.len > buffer.len) return error.InvalidEnvironment;
     var count = base.len;
     @memcpy(buffer[0..count], base);
@@ -462,25 +466,43 @@ test "entrypoint initialization checks every mount and identity override" {
     try t.expect(!imageInit(opts, "", entry, &.{}));
 }
 
-test "inspect metadata captures resolved image defaults and entrypoint reset" {
+test "inspect metadata captures resolved defaults, environment and entrypoint reset" {
     const t = std.testing;
     var record: Serialized = .{ .bytes = undefined };
     var command: Command = .{};
     defer command.clear();
+    var environment: Environment = .{};
+    defer environment.clear();
     // No layers or VM are needed to exercise the same launch serialization.
     var builder: Builder = .{
         .io = t.io,
         .output = .{ .prepared = &record },
         .base = .{ .manifest = "", .diff_ids = &.{} },
-        .overrides = .{ .cmd = &.{}, .stored_command = &command },
+        .overrides = .{
+            .cmd = &.{},
+            .env = &.{ "REMOVE", "EMPTY=", "A=override" },
+            .stored_command = &command,
+            .stored_environment = &environment,
+        },
     };
-    const defaults: Defaults = .{ .Entrypoint = &.{ "sh", "-c" }, .Cmd = &.{"echo default"} };
+    const defaults: Defaults = .{
+        .Entrypoint = &.{ "sh", "-c" },
+        .Cmd = &.{"echo default"},
+        .Env = &.{ "A=image", "REMOVE=image", "EMPTY=image", "KEEP=default" },
+    };
     var buffer: [Command.count_max]Str = undefined;
     try builder.start(defaults, 0);
     const inherited = command.parts(command.argv(&buffer));
     try t.expectEqualStrings("sh", inherited.entrypoint.?[0]);
     try t.expectEqualStrings("echo default", inherited.cmd.?[0]);
+    try t.expectEqualStrings("[\"A=override\",\"EMPTY=\",\"KEEP=default\"]", environment.json);
+    const settings = try std.json.parseFromSlice(Settings, t.allocator, record.bytes[settings_offset..record.len], .{});
+    defer settings.deinit();
+    const encoded_env = try std.json.Stringify.valueAlloc(t.allocator, settings.value.env, .{});
+    defer t.allocator.free(encoded_env);
+    try t.expectEqualStrings(environment.json, encoded_env);
     command.clear();
+    environment.clear();
     builder.overrides.entrypoint = &.{""};
     builder.overrides.cmd = &.{ "echo", "two words", "" };
     try builder.start(defaults, 0);

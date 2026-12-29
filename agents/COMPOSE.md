@@ -1653,7 +1653,9 @@ mode 0444. The default UID without an image or service user is 65534. Set the ow
 to top-level secrets. Omit it for file-only delivery. Both input methods
 work for either destination. Environment values cannot contain NUL.
 They are visible to the application, its children and subsequent exec
-sessions. An explicit exec environment can override them. Prefer files
+sessions. An explicit exec environment can override them. Container inspect
+reports the configured environment in `Config.Env` without the
+guest-injected runtime secret variables. Prefer files
 when possible. Only grant secrets to trusted images and commands. They
 can print or copy anything they can read.
 

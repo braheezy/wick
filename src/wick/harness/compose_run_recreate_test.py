@@ -43,6 +43,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         if expected_id is not None:
             assert row["Id"] == expected_id, row
         assert run("exec", name(service), "printenv", "REVISION") == revision, row
+        assert f"REVISION={revision}" in row["Config"]["Env"], row
         return row["Id"]
 
     def temporary(*flags):

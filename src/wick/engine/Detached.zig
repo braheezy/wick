@@ -54,6 +54,7 @@ attach_stdout: bool = false,
 attach_stderr: bool = false,
 identity: @import("../compose/wire.zig").Identity = .{},
 command: @import("../container/Command.zig") = .{},
+environment: @import("../container/Environment.zig") = .{},
 labels: @import("../container/labels.zig").Stored = .{},
 user: @import("../container/identity.zig").Stored = .{},
 extra_hosts: @import("../network/extra_hosts.zig").Stored = .{},
@@ -279,6 +280,7 @@ pub fn clearMetadata(self: *Detached) void {
     self.labels.clear();
     self.extra_hosts.clear();
     self.command.clear();
+    self.environment.clear();
 }
 
 pub fn entryExtra(self: *const Detached) usize {
@@ -450,7 +452,8 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     var args_buffer: [Command.count_max][]const u8 = undefined;
     const argv = self.command.argv(&args_buffer);
     const parts = self.command.parts(argv);
-    // Config and Path/Args each serialize the bounded launch argv once.
+    // The settings limit bounds argv and env together. Inspect emits argv
+    // twice and the pre-encoded environment once.
     var buffer: [
         24576 + @import("../container/labels.zig").bytes_max + 5120 +
             2 * @import("../container/launch.zig").settings_max
@@ -491,6 +494,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
         .Config = .{
             .Entrypoint = parts.entrypoint,
             .Cmd = parts.cmd,
+            .Env = self.environment,
             .Hostname = self.hostname[0..self.hostname_len],
             .Healthcheck = self.probe.load(&health_args),
             .Tty = self.tty,

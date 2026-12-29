@@ -517,6 +517,7 @@ fn stage(ctx: *Create, a: std.mem.Allocator) !Progress {
             .allow_image_init = self.pool != null and pending == null and (host.CapDrop == null or host.CapDrop.?.len == 0),
             .shared_pid = detached.host_pid or detached.pid_peer != null,
             .stored_command = &detached.command,
+            .stored_environment = &detached.environment,
             .extra_hosts = host.ExtraHosts orelse &.{},
             .vip_port = value.WickVIP,
             .bindings = routes.slice(),
@@ -559,10 +560,12 @@ fn commit(ctx: *Create, next: u8) !void {
     self.execution = .{};
     self.detached.logs.clear();
     std.debug.assert(self.detached.labels.json.len == 0);
+    std.debug.assert(self.detached.environment.json.len == 0);
     self.detached = detached.*;
     detached.extra_hosts = .{};
     detached.labels = .{};
     detached.command = .{};
+    detached.environment = .{};
     self.online = ctx.online;
     self.bindings = ctx.bindings;
     self.requested_bindings = ctx.bindings;

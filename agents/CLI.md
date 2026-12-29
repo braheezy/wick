@@ -255,6 +255,15 @@ and process environment entries at 64.
 Run `python3 -B src/wick/harness/docker_env_file_test.py zig-out/bin/wick`
 with a signed runtime to compare native and stock Docker CLI behavior.
 
+Container inspect exposes the effective configured image and creation
+environment as `Config.Env`. It includes literal values and empty
+assignments, reflects inherited-value removal, and remains available before
+start, after stop and across restarts. Exec overrides do not change the
+container configuration. Wick runtime secret variables and guest-generated
+environment entries are excluded. Run
+`python3 -B src/wick/harness/inspect_environment_test.py zig-out/bin/wick`
+with a signed runtime to check both clients and runtime secret exclusion.
+
 ### Docker label files
 
 Docker run and create, including their container aliases, accept repeated
