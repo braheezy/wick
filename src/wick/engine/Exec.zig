@@ -253,7 +253,9 @@ test "reject unsupported exec options and invalid arguments before staging" {
         try std.testing.expectError(error.UnsupportedExec, invalid.validate());
     }
     var cfg = valid;
-    cfg.Env = &.{"MISSING_EQUALS"};
+    cfg.Env = &.{"UNSET_ME"};
+    try cfg.validate();
+    cfg.Env = &.{"=missing_key"};
     try std.testing.expectError(error.InvalidEnvironment, cfg.validate());
     cfg = valid;
     cfg.Cmd = &.{"a\x00b"};

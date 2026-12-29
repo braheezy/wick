@@ -369,7 +369,9 @@ pub const ExecConfig = struct {
         if (env.len > 64) return error.InvalidEnvironment;
         for (env) |entry| {
             const key = std.mem.sliceTo(entry, '=');
-            if (key.len == 0 or key.len == entry.len or std.mem.indexOfScalar(u8, entry, 0) != null)
+            // Moby v28.5.1 daemon/exec.go ContainerExecCreate uses
+            // container/env.go ReplaceOrAppendEnvValues: a bare key unsets.
+            if (key.len == 0 or std.mem.indexOfScalar(u8, entry, 0) != null)
                 return error.InvalidEnvironment;
         }
     }

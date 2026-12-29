@@ -1165,11 +1165,16 @@ pub fn execExisting(
     }
     settings.env = try mergeEnv(&env, settings.env, config.Env orelse &.{});
     if (config.Tty and settings.env.len < env.len) {
-        for (settings.env) |pair| {
-            if (std.mem.startsWith(u8, pair, "TERM=")) break;
+        // An explicit TERM removal takes precedence over the TTY default.
+        for (config.Env orelse &.{}) |pair| {
+            if (std.mem.eql(u8, pair, "TERM")) break;
         } else {
-            env[settings.env.len] = "TERM=xterm";
-            settings.env = env[0 .. settings.env.len + 1];
+            for (settings.env) |pair| {
+                if (std.mem.startsWith(u8, pair, "TERM=")) break;
+            } else {
+                env[settings.env.len] = "TERM=xterm";
+                settings.env = env[0 .. settings.env.len + 1];
+            }
         }
     }
     try enter(if (saved.merged) "/mnt/merged" else "/mnt");

@@ -705,7 +705,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     const cmd = service.get("command").?;
     const entry = service.get("entrypoint").?;
     try validateCommand(cmd, entry);
-    const env = try environment(arena, service.get("environment"));
+    const env = try environmentPairs(arena, service.get("environment"));
     const bindings = try ports(arena, in, budget);
     const volumes = try mount(arena, in, budget);
     const extra_hosts = try network.engineHosts(arena, service);
@@ -811,7 +811,7 @@ fn prepare(arena: Allocator, in: Input, budget: *Budget) !Template {
     };
 }
 
-fn environment(arena: Allocator, value: ?Value) ![]const Str {
+pub fn environmentPairs(arena: Allocator, value: ?Value) ![]const Str {
     const map = (value orelse return &.{}).object;
     if (map.count() > 64) return error.TooManyVariables;
     const env = try arena.alloc(Str, map.count());

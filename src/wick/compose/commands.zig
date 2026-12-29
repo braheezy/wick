@@ -36,6 +36,7 @@ pub const Options = struct {
     pull_policy: ?@import("startup_pull.zig").Policy = null,
     service_ports: bool = false,
     env: std.ArrayList(Str) = .empty,
+    env_files: std.ArrayList(Str) = .empty,
     target: ?Str = null,
 
     pub fn parse(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
@@ -129,9 +130,10 @@ pub const Options = struct {
                     self.directory = value;
                 },
                 .env => {
-                    if ((std.mem.findScalar(u8, value, '=') orelse 0) == 0) return error.InvalidEnvironment;
+                    if (std.mem.sliceTo(value, '=').len == 0) return error.InvalidEnvironment;
                     try self.env.append(arena, value);
                 },
+                .@"env-from-file" => try self.env_files.append(arena, value),
                 else => return error.NotYetSupported,
             }
         }
@@ -141,6 +143,22 @@ pub const Options = struct {
     fn decimal(comptime T: type, raw: Str) !T {
         for (raw) |ch| if (!std.ascii.isDigit(ch)) return error.Usage;
         return std.fmt.parseInt(T, raw, 10) catch error.Usage;
+    }
+
+    // The normalized project gives command overrides the same shell and
+    // project lookup as Compose interpolation. Resolve before engine access.
+    pub fn resolveEnvironment(self: *Options, vars: *@import("Variables.zig"), op: plan.Command) !void {
+        if (op != .run and op != .exec) return;
+        if (self.env.items.len == 0 and self.env_files.items.len == 0) return;
+        const resolved = try @import("dotenv.zig").command(
+            vars,
+            self.env.items,
+            self.env_files.items,
+            op == .exec,
+        );
+        const pairs = try plan.environmentPairs(vars.arena, .{ .object = resolved });
+        self.env.clearRetainingCapacity();
+        try self.env.appendSlice(vars.arena, pairs);
     }
 
     pub fn override(self: Options, arena: Allocator, services: Map) !void {
@@ -169,7 +187,7 @@ pub const Options = struct {
         if (self.env.items.len != 0) {
             var env: Map = if (service.get("environment")) |v| v.object else .empty;
             for (self.env.items) |pair| {
-                const n = std.mem.findScalar(u8, pair, '=').?;
+                const n = std.mem.findScalar(u8, pair, '=') orelse return error.InvalidEnvironment;
                 try env.put(arena, pair[0..n], .{ .string = pair[n + 1 ..] });
             }
             try service.put(arena, "environment", .{ .object = env });

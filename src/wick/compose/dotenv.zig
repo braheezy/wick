@@ -189,7 +189,7 @@ fn parseValue(vars: *Variables, scope: Variables.Scope, input: Str, rest: *Str) 
 
 // CLI/build mappings can inherit a value by name. An unresolved service
 // key unsets the image default. Unresolved build arguments are omitted.
-pub fn mapping(vars: *Variables, value: Value, build: bool) !Map {
+pub fn mapping(vars: *Variables, value: Value, omit_unresolved: bool) !Map {
     var result: Map = .empty;
     const count = switch (value) {
         .object => value.object.count(),
@@ -214,7 +214,7 @@ pub fn mapping(vars: *Variables, value: Value, build: bool) !Map {
             if (vars.lookup(key)) |text| {
                 try vars.charge(text.len);
                 v = .{ .string = text };
-            } else if (build) {
+            } else if (omit_unresolved) {
                 _ = result.orderedRemove(key);
                 continue;
             }
@@ -222,6 +222,38 @@ pub fn mapping(vars: *Variables, value: Value, build: bool) !Map {
         try result.put(vars.arena, key, v);
     }
     return result;
+}
+
+// Docker Compose v5.8.1 cmd/compose/run.go getEnvironment and
+// cmd/compose/exec.go runExec. Run drops unresolved CLI names, while exec
+// retains them as removal entries. Files fill only absent command keys.
+pub fn command(vars: *Variables, args: []const Str, files: []const Str, exec: bool) !Map {
+    var list = std.json.Array.init(vars.arena);
+    for (args) |arg| try list.append(.{ .string = arg });
+    var resolved = try mapping(vars, .{ .array = list }, !exec);
+    if (resolved.count() > 64) return error.TooManyVariables;
+    for (files) |path| {
+        const bytes = try fileBytes(vars, path, true) orelse unreachable;
+        // Compose-go v2.17.0 dotenv.ParseWithLookup: previously selected
+        // command values take priority over current file values. Do not
+        // let an env-from-file reference import unrelated host/project data.
+        var isolated = Variables{
+            .arena = vars.arena,
+            .project = resolved,
+            .output_left = vars.output_left,
+            .warnings_left = vars.warnings_left,
+        };
+        var entries: Map = .empty;
+        try parse(&isolated, &entries, .empty, bytes, false);
+        vars.output_left = isolated.output_left;
+        vars.warnings_left = isolated.warnings_left;
+        for (entries.keys(), entries.values()) |key, value| {
+            if (resolved.contains(key)) continue;
+            if (resolved.count() == 64) return error.TooManyVariables;
+            try resolved.put(vars.arena, key, value);
+        }
+    }
+    return resolved;
 }
 
 pub fn service(vars: *Variables, service_map: *Map, directory: Str, resolve: bool) !void {
@@ -317,4 +349,27 @@ test "shared env files expand independently and service values stay local" {
         const merged = item.object.get("environment").?.object;
         try std.testing.expectEqualStrings(expected, merged.get("REF").?.string);
     }
+}
+
+test "command environment files fill absent values without importing unrelated project inputs" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var vars = Variables{ .arena = storage.allocator() };
+    try vars.project.put(vars.arena, "FROM_PROJECT", .{ .string = "project" });
+    try vars.project.put(vars.arena, "PRIVATE", .{ .string = "unrequested" });
+    try vars.files.put(vars.arena, "first", .{ .string = "FROM_PROJECT=ignored\nVALUE=one\nREF=$FROM_PROJECT/$VALUE\nPRIVATE_REF=$PRIVATE\nEMPTY=file\n" });
+    try vars.files.put(vars.arena, "second", .{ .string = "VALUE=two\nSECOND=$VALUE\n" });
+    const resolved = try command(&vars, &.{ "FROM_PROJECT", "MISSING", "EMPTY=" }, &.{ "first", "second" }, false);
+    try t.expectEqualStrings("project", resolved.get("FROM_PROJECT").?.string);
+    try t.expectEqualStrings("one", resolved.get("VALUE").?.string);
+    try t.expectEqualStrings("project/one", resolved.get("REF").?.string);
+    try t.expectEqualStrings("one", resolved.get("SECOND").?.string);
+    try t.expectEqualStrings("", resolved.get("PRIVATE_REF").?.string);
+    try t.expectEqualStrings("", resolved.get("EMPTY").?.string);
+    try t.expect(!resolved.contains("MISSING"));
+    try t.expect(!resolved.contains("PRIVATE"));
+    const exec = try command(&vars, &.{ "FROM_PROJECT", "MISSING=before", "MISSING", "EMPTY=" }, &.{}, true);
+    try t.expect(exec.get("MISSING").? == .null);
+    try t.expectEqualStrings("", exec.get("EMPTY").?.string);
 }

@@ -98,6 +98,8 @@ alone does not establish engine support.
    `python3 src/wick/harness/compose_entrypoint_test.py zig-out/bin/wick`.
    Verify one-off names, labels and cleanup with
    `python3 src/wick/harness/compose_run_metadata_test.py zig-out/bin/wick`.
+   Verify command environment inheritance and files with
+   `python3 src/wick/harness/compose_command_env_test.py zig-out/bin/wick`.
    Verify effective command inspection over the stock Docker CLI and native Wick with
    `python3 src/wick/harness/inspect_command_test.py zig-out/bin/wick`.
    Run `python3 src/wick/harness/copy_test.py zig-out/bin/wick`

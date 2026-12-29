@@ -806,8 +806,9 @@ ExecInspect, ContainerAttach and ContainerWait.
   SIGINT and SIGTERM during the attached run request forced removal using
   the temporary container ID.
 - Both commands propagate guest exit status and accept `-T`, `-w DIR` and
-  repeated `-e KEY=VALUE`. Exec accepts piped stdin. Compose run still
-  uses separate stdout and stderr without terminal allocation.
+  repeated `-e KEY=VALUE` or `-e KEY` to inherit a shell or project value.
+  One-off runs also accept `--env-from-file FILE`. Exec accepts piped stdin.
+  Compose run still uses separate stdout and stderr without terminal allocation.
   Run `python3 src/wick/harness/compose_exec_test.py zig-out/bin/wick` for
   Bash stdin, quoted arguments, executable scripts and curl on port 8080.
   In private network namespaces, services can also bind low ports without
@@ -1356,6 +1357,22 @@ descriptors without reading those files. Project interpolation still runs.
 Build, ps, down and config --services also skip service file reads.
 Changing an effective variable triggers recreation on the next up. Editing
 an overridden value leaves the container running.
+
+### Command environment overrides
+
+`compose run --env-from-file FILE -e KEY=VALUE SERVICE` reads regular dotenv
+files relative to the invocation directory. Explicit `-e` assignments and
+requested inherited values win, followed by the first definition across
+ordered command files, then the service environment. Command files interpolate
+using previously selected command values and earlier entries in the current
+file. They have no implicit access to unrelated host or project inputs.
+Missing or malformed files are rejected before container creation.
+
+Both `run` and `exec` accept `-e KEY` to resolve a shell or project value.
+For run an unresolved name leaves the service environment intact. For exec
+it removes the inherited key from the exec process, as in Docker exec.
+An explicit `KEY=` sets an empty value in both commands. All file and process
+environment limits described below also apply to command overrides.
 
 Use trusted project files. Ordinary variables can appear in config, build
 output and staged launch settings. Use [runtime secrets](#runtime-secrets)

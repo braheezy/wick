@@ -127,6 +127,15 @@ const Invocation = struct {
             (self.command == .build and (self.dry or self.builds.print));
     }
 
+    fn resolveEnvironment(self: *Invocation, vars: *@import("Variables.zig"), op: plan.Command) !void {
+        try self.commands.resolveEnvironment(vars, op);
+        self.builds.arguments = try @import("dotenv.zig").mapping(
+            vars,
+            .{ .object = self.builds.arguments },
+            true,
+        );
+    }
+
     fn scope(self: *const Invocation) @import("scope.zig").Scope {
         if (self.pull != null) return .pull;
         if (self.command) |op| return switch (op) {
@@ -379,7 +388,7 @@ pub fn run(
         return pull.run(arena, result.object.get("services").?.object, environ, width, out);
     }
     if (command) |op| {
-        builds.arguments = try @import("dotenv.zig").mapping(&vars, .{ .object = builds.arguments }, true);
+        try options.resolveEnvironment(&vars, op);
         builds.directory = std.mem.span(absolute);
         const execute = @import("execute.zig");
         options.preview.color = !options.commands.no_color and @import("../cli/help.zig").useColor(colors, environ, 1);
@@ -699,6 +708,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
         .status => "running",
         .policy, .pull => "missing",
         .workdir => "/tmp",
+        .@"env-from-file" => "vars.env",
         else => "1",
     });
     switch (command) {
