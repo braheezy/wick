@@ -644,7 +644,7 @@ test "Compose distinguishes unsupported operations from malformed invocations" {
         &.{ "down", "--volumes=false" },
         &.{ "up", "--pull=always" },
         &.{ "exec", "--privileged", "api", "sh" },
-        &.{ "run", "--rm", "--entrypoint=sh", "api" },
+        &.{ "run", "--rm", "--name=job", "api" },
         &.{ "up", "--detach=false" },
     }) |args| {
         var cmd: Invocation = .{};
@@ -795,6 +795,33 @@ test "Compose run identity overrides only the temporary service" {
         var invalid: Invocation = .{};
         try t.expectError(case.expected, invalid.parse(arena, case.args));
     }
+}
+
+test "Compose run entrypoint override clears inherited command and preserves guest arguments" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const cases = [_]struct { args: Args, entry: Str, cmd: Str }{
+        .{ .args = &.{ "run", "--rm", "app" }, .entry = "[\"sh\",\"-c\"]", .cmd = "[\"sleep 300\"]" },
+        .{ .args = &.{ "run", "--rm", "--entrypoint=echo 'two words'", "app" }, .entry = "[\"echo\",\"two words\"]", .cmd = "[]" },
+        .{ .args = &.{ "run", "--rm", "--entrypoint=", "app", "echo", "--entrypoint" }, .entry = "[]", .cmd = "[\"echo\",\"--entrypoint\"]" },
+    };
+    for (cases) |case| {
+        var invocation: Invocation = .{};
+        try invocation.parse(arena, case.args);
+        const project = try model.normalize(arena,
+            \\services:
+            \\  app: {image: alpine, entrypoint: [sh, -c], command: ['sleep 300']}
+        , .{ .fallback = "probe" });
+        const services = project.object.get("services").?.object;
+        try invocation.commands.override(arena, services);
+        const app = services.get("app").?.object;
+        try t.expectEqualStrings(case.entry, try std.json.Stringify.valueAlloc(arena, app.get("entrypoint").?, .{}));
+        try t.expectEqualStrings(case.cmd, try std.json.Stringify.valueAlloc(arena, app.get("command").?, .{}));
+    }
+    var invalid: Invocation = .{};
+    try t.expectError(error.InvalidCommand, invalid.parse(arena, &.{ "run", "--rm", "--entrypoint=echo 'oops", "app" }));
 }
 
 test "Compose up log options preserve foreground defaults" {

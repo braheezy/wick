@@ -26,6 +26,7 @@ pub const Options = struct {
     tail: Str = "all",
     index: ?u16 = null,
     argv: []const Str = &.{},
+    entrypoint: ?std.json.Value = null,
     directory: Str = "",
     user: Str = "",
     no_tty: bool = false,
@@ -106,6 +107,9 @@ pub const Options = struct {
                     }
                     self.user = value;
                 },
+                .entrypoint => {
+                    self.entrypoint = try @import("command.zig").normalize(arena, .{ .string = value });
+                },
                 .workdir => {
                     if (!std.fs.path.isAbsolute(value)) return error.InvalidDirectory;
                     self.directory = value;
@@ -136,7 +140,10 @@ pub const Options = struct {
         try service.put(arena, "scale", .{ .integer = 1 });
         if (self.directory.len != 0) try service.put(arena, "working_dir", .{ .string = self.directory });
         if (self.user.len != 0) try service.put(arena, "user", .{ .string = self.user });
-        if (self.argv.len != 0) {
+        // Compose v5.8.1 pkg/compose/run.go applyRunOptions clears the
+        // service command when an entrypoint override has no trailing arguments.
+        if (self.entrypoint) |entrypoint| try service.put(arena, "entrypoint", entrypoint);
+        if (self.argv.len != 0 or self.entrypoint != null) {
             var cmd = std.json.Array.init(arena);
             for (self.argv) |arg| try cmd.append(.{ .string = arg });
             try service.put(arena, "command", .{ .array = cmd });

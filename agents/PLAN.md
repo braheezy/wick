@@ -90,6 +90,8 @@ alone does not establish engine support.
    Run `python3 src/wick/harness/exec_user_test.py zig-out/bin/wick` for Docker
    and Compose exec identities and `python3 src/wick/harness/exec_stream_test.py zig-out/bin/wick`
    for bidirectional input, output and logs.
+   Verify one-off entrypoint overrides with
+   `python3 src/wick/harness/compose_entrypoint_test.py zig-out/bin/wick`.
    Run `python3 src/wick/harness/copy_test.py zig-out/bin/wick`
    with a signed runtime to verify Docker cp for regular files and nested
    directories, stopped roots, restart persistence and rejected uploads.

@@ -788,7 +788,13 @@ ExecInspect, ContainerAttach and ContainerWait.
   its own generated DNS alias. It inherits the service environment, mounts,
   secrets and entrypoint. Arguments replace the command. Use `-u USER[:GROUP]`
   or `--user` to override the service identity for the temporary container.
-  Explicit UID zero is rejected, as with Docker run. Service port
+  Explicit UID zero is rejected, as with Docker run. Use `--entrypoint` to
+  replace the entrypoint and clear the configured command unless arguments
+  follow the service name. Quoted scalar arguments use the same parser as
+  service entrypoints. An empty override clears the entrypoint and requires
+  a command. Container inspect currently omits `Config.Entrypoint` and
+  `Config.Cmd`. The disposable `compose_entrypoint_test.py` harness verifies
+  the resulting process output, exit status and cleanup. Service port
   publications, replica count and health checks are omitted. Dependencies
   start first unless given `--no-deps` and remain available after exit.
   SIGINT and SIGTERM during the attached run request forced removal using

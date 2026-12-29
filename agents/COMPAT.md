@@ -216,15 +216,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>run — 8 of 27 flags accepted</summary>
+<summary>run — 9 of 27 flags accepted</summary>
 
 **Accepted**
 
-`--build`, `--env`, `--no-deps`, `--no-tty`, `--rm`, `--service-ports`, `--user`, `--workdir`
+`--build`, `--entrypoint`, `--env`, `--no-deps`, `--no-tty`, `--rm`, `--service-ports`, `--user`, `--workdir`
 
 **Unsupported**
 
-`--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-recreate`, `--publish`, `--pull`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--tty`, `--use-aliases`, `--volume`
+`--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-recreate`, `--publish`, `--pull`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--tty`, `--use-aliases`, `--volume`
 
 </details>
 
