@@ -52,6 +52,23 @@ pub fn normalize(
             else => return error.InvalidLabels,
         }
     }
+    try store(arena, service, labels);
+}
+
+// One-off CLI labels override the normalized service labels, including
+// label_file values, and use the same engine validation and canonical order.
+pub fn mergeOverrides(arena: std.mem.Allocator, service: *Map, overrides: Map) !void {
+    var merged: Map = .empty;
+    if (service.get("labels")) |value| {
+        for (value.object.keys(), value.object.values()) |key, label| {
+            try merged.put(arena, key, label);
+        }
+    }
+    for (overrides.keys(), overrides.values()) |key, label| try merged.put(arena, key, label);
+    try store(arena, service, merged);
+}
+
+fn store(arena: std.mem.Allocator, service: *Map, labels: Map) !void {
     if (labels.count() == 0) {
         _ = service.orderedRemove("labels");
         return;

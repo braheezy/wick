@@ -290,9 +290,11 @@ pub const Recreate = struct {
 fn checkNames(arena: Allocator, project: Str, services: Map, temporary: ?Str) !void {
     var desired: Names = .empty;
     for (services.keys(), services.values()) |key, value| {
-        if (temporary) |target| if (eq(u8, key, target)) continue;
-        const count = replicas.count(value.object);
         const custom = value.object.get("container_name");
+        if (temporary) |target| {
+            if (eq(u8, key, target) and custom == null) continue;
+        }
+        const count = replicas.count(value.object);
         if (custom != null and count > 1) return error.NamedServiceScale;
         for (0..count) |i| {
             var buf: [64]u8 = undefined;

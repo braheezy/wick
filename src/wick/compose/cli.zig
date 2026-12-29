@@ -647,7 +647,7 @@ test "Compose distinguishes unsupported operations from malformed invocations" {
         &.{ "down", "--volumes=false" },
         &.{ "up", "--no-start" },
         &.{ "exec", "--privileged", "api", "sh" },
-        &.{ "run", "--rm", "--name=job", "api" },
+        &.{ "run", "--rm", "--detach", "api" },
         &.{ "up", "--detach=false" },
     }) |args| {
         var cmd: Invocation = .{};
@@ -693,7 +693,8 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
     try argv.append(arena, spelling);
     if (spec.kind != .boolean) try argv.append(arena, switch (spec.id) {
         .format, .progress => "json",
-        .@"build-arg", .env => "A=B",
+        .@"build-arg", .env, .label => "A=B",
+        .name => "job",
         .scale => "api=2",
         .status => "running",
         .policy, .pull => "missing",
@@ -825,6 +826,47 @@ test "Compose run entrypoint override clears inherited command and preserves gue
     }
     var invalid: Invocation = .{};
     try t.expectError(error.InvalidCommand, invalid.parse(arena, &.{ "run", "--rm", "--entrypoint=echo 'oops", "app" }));
+}
+
+test "Compose one-off name and labels enter the create request without changing dependencies" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(arena,
+        \\services:
+        \\  app: {image: alpine, container_name: regular, labels: {tier: app, keep: 'yes'}}
+        \\  dep: {image: alpine, labels: {tier: dep}}
+    , .{ .fallback = "probe" });
+    const services = project.object.get("services").?.object;
+    var invocation: Invocation = .{};
+    try invocation.parse(arena, &.{ "run", "--rm", "--name=job", "-l", "tier=first", "--label=tier=job", "app", "echo", "--label" });
+    try invocation.commands.override(arena, services);
+    try t.expectEqualStrings("--label", invocation.commands.argv[1]);
+    const snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+        .container_labels = true,
+    };
+    const steps = try plan.reconcile(arena, project.object, snapshot, .run, .{}, "app");
+    const request = for (steps) |step| {
+        if (step.action == .create and eq(u8, step.service, "app")) break step.request.?;
+    } else return error.MissingCreate;
+    try t.expectEqualStrings("/create?name=job", request.route);
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, request.body, .{});
+    const labels = body.object.get("Labels").?.object;
+    try t.expectEqualStrings("job", labels.get("tier").?.string);
+    try t.expectEqualStrings("yes", labels.get("keep").?.string);
+    try t.expect(body.object.get("HostConfig").?.object.get("AutoRemove").?.bool);
+    const dep = services.get("dep").?.object.get("labels").?.object;
+    try t.expectEqualStrings("dep", dep.get("tier").?.string);
+    invocation.commands.name = "PROBE-dep-1";
+    try invocation.commands.override(arena, services);
+    try t.expectError(error.NameInUse, plan.reconcile(arena, project.object, snapshot, .run, .{}, "app"));
 }
 
 test "Compose up log options preserve foreground defaults" {

@@ -27,6 +27,8 @@ pub const Options = struct {
     index: ?u16 = null,
     argv: []const Str = &.{},
     entrypoint: ?std.json.Value = null,
+    name: ?Str = null,
+    labels: Map = .empty,
     directory: Str = "",
     user: Str = "",
     no_tty: bool = false,
@@ -85,6 +87,7 @@ pub const Options = struct {
             const flag = token.id orelse {
                 if (op == .run and !remove) return error.Usage;
                 if (op == .exec and scanner.rest.len == 0) return error.Usage;
+                if (self.labels.count() != 0) try @import("../container/labels.zig").validate(self.labels);
                 try selection.targets.put(arena, value, .null);
                 self.target = value;
                 const cmd = try arena.alloc(Str, scanner.rest.len);
@@ -97,6 +100,15 @@ pub const Options = struct {
                 .rm => remove = true,
                 .build => self.build = true,
                 .pull => self.pull_policy = try @import("startup_pull.zig").Policy.parse(value),
+                .name => {
+                    if (value.len != 0) try wire.validateContainerName(value);
+                    self.name = if (value.len == 0) null else value;
+                },
+                .label => {
+                    // Compose v5.8.1 cmd/compose/run.go runRun requires KEY=VALUE.
+                    const split = std.mem.findScalar(u8, value, '=') orelse return error.InvalidLabel;
+                    try self.labels.put(arena, value[0..split], .{ .string = value[split + 1 ..] });
+                },
                 .@"service-ports" => self.service_ports = true,
                 .@"no-deps" => selection.dependencies = false,
                 .@"no-tty" => self.no_tty = true,
@@ -137,6 +149,10 @@ pub const Options = struct {
         // the service bindings for normal planner and host preflight checks.
         if (!self.service_ports) _ = service.orderedRemove("ports");
         _ = service.orderedRemove("container_name");
+        if (self.name) |name| try service.put(arena, "container_name", .{ .string = name });
+        if (self.labels.count() != 0) {
+            try @import("labels.zig").mergeOverrides(arena, service, self.labels);
+        }
         _ = service.orderedRemove("healthcheck");
         _ = service.orderedRemove("restart");
         try service.put(arena, "scale", .{ .integer = 1 });

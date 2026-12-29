@@ -794,8 +794,12 @@ ExecInspect, ContainerAttach and ContainerWait.
   replace the entrypoint and clear the configured command unless arguments
   follow the service name. Quoted scalar arguments use the same parser as
   service entrypoints. An empty override clears the entrypoint and requires
-  a command. Container inspect reports the effective `Config.Entrypoint`,
-  `Config.Cmd`, `Path` and `Args`. The disposable `compose_entrypoint_test.py`
+  a command. Use `--name NAME` to choose a temporary container name (2–64
+  characters, excluding reserved ID forms) or repeat `-l KEY=VALUE` to merge
+  and override service labels, including `label_file` values. The planner
+  rejects names that conflict with selected dependencies or occupied slots.
+  Compose ownership labels remain reserved. Container inspect reports the
+  effective `Config.Entrypoint`, `Config.Cmd`, `Path` and `Args`. The disposable `compose_entrypoint_test.py`
   harness verifies process output, exit status, inspect and cleanup. Service port
   publications, replica count and health checks are omitted. Dependencies
   start first unless given `--no-deps` and remain available after exit.
