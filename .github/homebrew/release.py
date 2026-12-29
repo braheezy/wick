@@ -1,4 +1,4 @@
-"""Prepare a tested local release, then publish it only on explicit request."""
+"""Build and publish a tested local release without a hosted runner."""
 import argparse
 import hashlib
 import json
@@ -12,6 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO = "braheezy/wick"
+TAP = "repos/braheezy/homebrew-tap/contents/Formula/wick.rb"
 ASSETS = {"wick-kernels-arm64.tar", "wick-linux-source.tar"}
 VERSION = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?")
 
@@ -109,13 +110,10 @@ def api(path):
     return json.loads(read("gh", "api", "--hostname", "github.com", f"repos/{REPO}/{path}"))
 
 
-def check_remote(revision):
+def check_remote():
     origin = read("git", "remote", "get-url", "--push", "--all", "origin")
     if origin.removesuffix(".git") not in (f"git@github.com:{REPO}", f"https://github.com/{REPO}"):
         raise ValueError(f"Expected origin to push only to {REPO}")
-    comparison = api(f"compare/{revision}...main")
-    if comparison["merge_base_commit"]["sha"] != revision:
-        raise ValueError("HEAD must be on the published main branch")
     # Match Wick's protected tag ruleset exactly. Stop if the policy changes.
     for summary in api("rulesets"):
         if summary["target"] != "tag" or summary["enforcement"] != "active":
@@ -138,13 +136,18 @@ def remote_revision(origin, ref):
     return refs.get(peeled, refs.get(ref))
 
 
-def publish(dist, tag, revision):
+def checked_assets(dist, tag, revision):
     if not (dist / "manifest.json").is_file():
-        raise ValueError(f"Run task release TAG={tag} first")
+        raise ValueError(f"Run task release:prepare TAG={tag} first")
     info = manifest(dist, tag, revision)
     if info != json.loads((dist / "manifest.json").read_text()):
         raise ValueError("Staged release does not match HEAD, tag or asset digests")
-    origin = check_remote(revision)
+    return info["assets"]
+
+
+def publish(dist, tag, revision):
+    assets = checked_assets(dist, tag, revision)
+    origin = check_remote()
     ref = f"refs/tags/{tag}"
     remote = remote_revision(origin, ref)
     if remote is None:
@@ -158,25 +161,60 @@ def publish(dist, tag, revision):
         raise ValueError("Published tag does not resolve to the tested commit")
     flags = ["--prerelease"] if "-" in tag else []
     run("gh", "release", "create", tag, "--repo", f"github.com/{REPO}", "--verify-tag",
-        "--generate-notes", "--title", f"Wick {tag}", *flags, *(dist / name for name in info["assets"]))
+        "--generate-notes", "--title", f"Wick {tag}", *flags, *(dist / name for name in assets))
+
+
+def tap(dist, tag, revision):
+    if "-" in tag:
+        raise ValueError("Prereleases do not update the tap")
+    assets = checked_assets(dist, tag, revision)
+    if remote_revision(check_remote(), f"refs/tags/{tag}") != revision:
+        raise ValueError("Published tag does not resolve to the tested commit")
+    published = api(f"releases/tags/{tag}")
+    digests = {a["name"]: a.get("digest") for a in published["assets"]}
+    if any(digests.get(name) != f"sha256:{sha}" for name, sha in assets.items()):
+        raise ValueError("Published assets do not match the tested release")
+    # Use the same guarded Contents API update as Actions. Only the exact
+    # formula inputs that went into the tested release may be used.
+    run("git", "diff", "--quiet", revision, "--", ".github/homebrew/formula.py",
+        ".github/homebrew/runtime.rb", "guest/kernel/bundle.sha256")
+    with tempfile.TemporaryDirectory() as temp:
+        work = Path(temp)
+        (work / "release.json").write_text(json.dumps(published))
+        (work / "tap.json").write_text(read("gh", "api", "--hostname", "github.com", TAP + "?ref=main"))
+        run("python3", "-I", ROOT / ".github/homebrew/formula.py", "publish", tag, revision, cwd=work)
+        if (work / "update.json").exists():
+            run("gh", "api", "--hostname", "github.com", "--silent", "--method", "PUT", TAP,
+                "--input", "update.json", cwd=work)
+        print(f"Homebrew tap is current for {tag}")
+
+
+def release(dist, tag, revision):
+    if not dist.exists():
+        prepare(dist, tag, revision)
+    publish(dist, tag, revision)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["prepare", "publish"])
+    actions = {"release": release, "prepare": prepare, "publish": publish, "tap": tap}
+    parser.add_argument("action", choices=actions)
     parser.add_argument("tag")
     args = parser.parse_args()
     os.chdir(ROOT)
     if not VERSION.fullmatch(args.tag):
         parser.error("Expected vMAJOR.MINOR.PATCH with an optional prerelease suffix")
     run("git", "check-ref-format", f"refs/tags/{args.tag}")
-    if read("git", "status", "--porcelain"):
-        parser.error("Commit or set aside local changes before releasing HEAD")
     revision = read("git", "rev-parse", "HEAD")
     dist = ROOT / "zig-out/releases" / args.tag
-    action = prepare if args.action == "prepare" else publish
+    building = args.action == "prepare" or (args.action == "release" and not dist.exists())
+    if building and read("git", "status", "--porcelain"):
+        parser.error("Commit or set aside local changes before building HEAD")
+    action = actions[args.action]
     try:
         action(dist, args.tag, revision)
+        if args.action in ("publish", "release") and "-" not in args.tag:
+            print(f"To update the Homebrew tap, run task release:tap TAG={args.tag}")
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         raise SystemExit(f"Release {args.action} failed — {error}") from None
 

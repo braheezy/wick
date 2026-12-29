@@ -1,4 +1,5 @@
 """Exercise release gates without GitHub credentials or a Homebrew installation."""
+import base64
 import json
 from pathlib import Path
 import tarfile
@@ -73,14 +74,76 @@ class LocalReleaseTest(unittest.TestCase):
 
     @patch("release.api")
     @patch("release.read", return_value="git@github.com:braheezy/wick.git")
-    def test_require_main_and_protection(self, read, api):
-        main = {"merge_base_commit": {"sha": self.revision}}
-        api.side_effect = [main, []]
+    def test_require_tag_protection_without_remote_main(self, read, api):
+        api.return_value = []
         with self.assertRaises(ValueError):
-            release.check_remote(self.revision)
-        api.side_effect = [main]
+            release.check_remote()
+        api.side_effect = [[dict(target="tag", enforcement="active", id=42)], {
+            "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+            "rules": [{"type": key} for key in ("creation", "update", "deletion")],
+        }]
+        self.assertEqual(release.check_remote(), read.return_value)
+        self.assertEqual([c.args[0] for c in api.call_args_list], ["rulesets", "rulesets", "rulesets/42"])
+
+    @patch("release.publish")
+    @patch("release.prepare")
+    def test_release_builds_once_and_reuses_existing_stage(self, prepare, publish):
+        release.release(self.dist, self.tag, self.revision)
+        prepare.assert_not_called()
+        publish.assert_called_once_with(self.dist, self.tag, self.revision)
+        publish.reset_mock()
+        args = (self.dist / "new", self.tag, self.revision)
+        prepare.side_effect = ValueError("failed test")
         with self.assertRaises(ValueError):
-            release.check_remote("e" * 40)
+            release.release(*args)
+        publish.assert_not_called()
+        prepare.side_effect = None
+        release.release(*args)
+        publish.assert_called_once_with(*args)
+
+    @patch("release.check_remote", return_value="origin")
+    @patch("release.remote_revision")
+    @patch("release.api")
+    @patch("release.run")
+    def test_tap_requires_stable_and_matching_assets(self, run, api, lookup, remote):
+        with self.assertRaises(ValueError):
+            release.tap(self.dist, self.tag + "-rc.1", self.revision)
+        remote.assert_not_called()
+        lookup.return_value = self.revision
+        api.return_value = {"assets": []}
+        with self.assertRaises(ValueError):
+            release.tap(self.dist, self.tag, self.revision)
+        run.assert_not_called()
+
+    def test_tap_generates_only_a_guarded_formula_update(self):
+        from test_formula import FormulaTest
+
+        published = dict(tag_name=self.tag, draft=False, prerelease=False, assets=[
+            {"name": name, "digest": "sha256:" + sha} for name, sha in self.info["assets"].items()
+        ])
+        original = base64.b64encode(FormulaTest.source.encode()).decode()
+        current = json.dumps({"sha": "previous", "content": original})
+        writes = []
+        execute = release.run
+
+        def local(*args, cwd=None):
+            if args[0] == "gh":
+                self.assertEqual(args[-4:], ("PUT", release.TAP, "--input", "update.json"))
+                writes.append(json.loads((cwd / "update.json").read_text()))
+            elif args[0] == "python3":
+                execute(*args, cwd=cwd)
+            else:
+                self.assertEqual(args[:2], ("git", "diff"))
+
+        with patch("release.check_remote"), patch("release.remote_revision", return_value=self.revision), \
+                patch("release.read", return_value=current), patch("release.api", return_value=published), \
+                patch("release.run", side_effect=local), patch("builtins.print"):
+            release.tap(self.dist, self.tag, self.revision)
+        update, = writes
+        self.assertEqual((update["branch"], update["sha"]), ("main", "previous"))
+        formula = base64.b64decode(update["content"]).decode()
+        self.assertIn(self.info["assets"][self.bottle.name], formula)
+        self.assertIn(self.revision, formula)
 
     @patch("release.read")
     def test_annotated_tag(self, read):

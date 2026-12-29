@@ -25,7 +25,7 @@ if [[ ${1:-} == --local ]]; then
 fi
 sed "s|$root|file://$PWD/dist|" build.rb > "$file"
 
-brew install --build-bottle "$formula"
+brew install --no-ask --build-bottle "$formula"
 if [[ ${1:-} == --local ]]; then
   # Ship the public source and resource URLs, never a path to the local checkout.
   python3 -I .github/homebrew/formula.py build "$tag" "$revision" > "$(brew --prefix "$formula")/.brew/wick.rb"
@@ -43,5 +43,5 @@ python3 -I .github/homebrew/formula.py build "$tag" "$revision" "$asset" "$diges
 ruby -c candidate.rb
 brew uninstall "$formula"
 sed "s|$root|file://$PWD/dist|" candidate.rb > "$file"
-brew install --force-bottle "$formula"
+brew install --no-ask --force-bottle "$formula"
 brew test "$formula"

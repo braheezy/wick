@@ -24,17 +24,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: tag
-        name: Require a version tag on main
+        name: Verify the tag and require main for hosted releases
         shell: bash
         run: |
           [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]]
-          git merge-base --is-ancestor HEAD origin/main
           test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$(git rev-parse HEAD)"
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          # An annotated tag from task release:publish already has a tested bottle.
+          # Local tags never enter privileged hosted jobs.
           if [[ $(git cat-file -t "$GITHUB_REF") == tag &&
                 $(git for-each-ref --format='%(subject)' "$GITHUB_REF") == "Wick local release $GITHUB_REF_NAME" ]]; then
             echo "local_build=true" >> "$GITHUB_OUTPUT"
+          else
+            git merge-base --is-ancestor HEAD origin/main
           fi
 
   kernels:
@@ -121,7 +122,8 @@ jobs:
     # Publishing with GITHUB_TOKEN does not dispatch another release workflow.
     needs: [verify, release]
     if: >-
-      !cancelled() && needs.verify.result == 'success' && !contains(github.ref_name, '-') &&
+      !cancelled() && needs.verify.result == 'success' && needs.verify.outputs.local_build != 'true' &&
+      !contains(github.ref_name, '-') &&
       (needs.release.result == 'success' ||
        (github.event_name == 'release' && !github.event.release.prerelease))
     runs-on: ubuntu-latest

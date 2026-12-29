@@ -7,6 +7,13 @@ tasks:
       - bash .github/ci.sh
 
   release:
+    desc: Build or reuse a tested release, push its version tag and publish to GitHub (TAG=vX.Y.Z)
+    requires:
+      vars: [TAG]
+    cmds:
+      - python3 -IB .github/homebrew/release.py release {{.TAG | shellQuote}}
+
+  release:prepare:
     desc: Check HEAD and stage a tested Homebrew release locally (TAG=vX.Y.Z)
     requires:
       vars: [TAG]
@@ -19,6 +26,13 @@ tasks:
       vars: [TAG]
     cmds:
       - python3 -IB .github/homebrew/release.py publish {{.TAG | shellQuote}}
+
+  release:tap:
+    desc: Update the Homebrew tap from a verified published stable release (TAG=vX.Y.Z)
+    requires:
+      vars: [TAG]
+    cmds:
+      - python3 -IB .github/homebrew/release.py tap {{.TAG | shellQuote}}
 
   site:
     desc: Preview Wick with local copy editing

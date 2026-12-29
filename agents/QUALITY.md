@@ -68,12 +68,25 @@ the generated documentation site. It needs network access for dependencies
 and Compose. It leaves the HTML in `zig-out/pages`. Pages deployment and
 the scheduled upstream compatibility update remain separate workflows.
 
-**Stage locally** from a clean checkout of the commit to release. Choose
-the new version, including the leading `v`. A suffix such as `-rc.1` makes
-a prerelease. The following commands use an example version.
+**Build and publish from the Mac** with a signed-in GitHub CLI and an
+`origin` that can create protected version tags in `braheezy/wick`.
+Use a clean checkout of the commit to release. The following example
+publishes a stable release, then updates the separate Homebrew tap.
 
 ```sh
-task release TAG=v1.2.3-rc.1
+task release TAG=v1.2.3
+task release:tap TAG=v1.2.3
+```
+
+`task release` runs the checks, builds the assets, pushes only the named
+tag and creates the GitHub release. The commit can be ahead of GitHub's
+`main`. No branch is pushed and no hosted runner is needed. A suffix such
+as `-rc.1` creates a prerelease. Skip the tap step for prereleases.
+
+**Stage without publishing** to inspect the files first.
+
+```sh
+task release:prepare TAG=v1.2.3-rc.1
 cat zig-out/releases/v1.2.3-rc.1/manifest.json
 ```
 
@@ -98,20 +111,24 @@ archive, corresponding source archive and a manifest of the commit and
 SHA-256 digests. Staging creates no remote tag or release. Move an existing
 version directory aside before rebuilding it.
 
-**Publish explicitly** after the commit is on GitHub's `main`. Use a
-signed-in GitHub CLI and an `origin` with permission to create protected
-tags in `braheezy/wick`. Keep the checkout at the tested commit.
+**Publish staged files** with `release:publish`. The combined `release`
+task also reuses a completed stage. Keep HEAD at the tested commit.
+Uncommitted edits are excluded from the existing stage.
 
 ```sh
 task release:publish TAG=v1.2.3-rc.1
 ```
 
-Publication verifies the manifest, main ancestry and active protection
-rules. It pushes an annotated tag if absent, checks the remote tag's commit
-and publishes the three assets with generated release notes. The annotation
-lets Actions skip the duplicate hosted build. The stable release event
-still runs the Ubuntu tap job with its existing approval and GitHub App.
-Prereleases leave the tap alone.
+Publication verifies the manifest, asset digests and active tag protection.
+It pushes an annotated tag if absent, checks the remote tag's commit and
+publishes the three assets with generated release notes. The annotation
+lets Actions skip the hosted build and tap jobs. Older revisions can still
+show a failed hosted ancestry check when released ahead of `main`.
+
+`task release:tap` requires write access to `braheezy/homebrew-tap`.
+It verifies the tag, the published asset digests and the stable release
+metadata before updating only `Formula/wick.rb`. It uses the same formula
+generator and file revision check as Actions.
 
 To recover a release whose hosted build stalled, cancel that build before
 publishing, check out its tag and use the same two tasks. An existing tag

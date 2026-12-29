@@ -907,10 +907,21 @@ pub fn build(b: *std.Build) void {
 }
 
 fn signProbe(b: *std.Build, executable: *std.Build.Step.Compile) std.Build.LazyPath {
+    // Zig 0.17 labels stderr from successful commands as "failed command".
+    // Drop only codesign's expected notice when replacing Zig's ad hoc signature.
     const sign = b.addSystemCommand(&.{
         "/bin/sh",       "-eu", "-c",
         \\/bin/cp "$1" "$3"
-        \\/usr/bin/codesign --force --sign - --entitlements "$2" "$3"
+        \\if message=$(/usr/bin/codesign --force --sign - --entitlements "$2" "$3" 2>&1); then
+        \\  case "$message" in
+        \\    ""|"$3: replacing existing signature") ;;
+        \\    *) printf '%s\n' "$message" >&2 ;;
+        \\  esac
+        \\else
+        \\  status=$?
+        \\  printf '%s\n' "$message" >&2
+        \\  exit "$status"
+        \\fi
         \\/usr/bin/codesign --verify --strict "$3"
         ,
         "wisp-hvf-sign",
