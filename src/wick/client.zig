@@ -74,10 +74,11 @@ fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const [:0]cons
     }
     const invocation = try @import("compat/docker.zig").parseReporting(a, args, diagnostic);
     args = invocation.args;
+    const process_env = try @import("runtime/env_file.zig").resolve(a, env, invocation.environment);
     switch (invocation.handler) {
         .offline => return docker.config(a, env, args),
         .engine => if (!std.mem.eql(u8, args[0], "run") or !docker.fastRun(args[1..]))
-            return docker.run(a, env, invocation),
+            return docker.run(a, env, invocation, process_env),
         .build => {},
         .unsupported => return error.NotYetSupported,
     }
@@ -97,7 +98,7 @@ fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const [:0]cons
         std.debug.print("usage: wick run --rm [--network none] [--secret id=NAME,src=FILE|env=VAR[,type=env,target=NAME]] IMAGE [COMMAND...]\n", .{});
         std.process.exit(125);
     }
-    const code = run(host, args[1..], env) catch |err| {
+    const code = run(host, args[1..], env, process_env.items) catch |err| {
         if (Diagnostic.isCompatibilityError(err)) return err;
         std.debug.print("wick run: {s}\n", .{@errorName(err)});
         std.process.exit(125);
@@ -120,7 +121,7 @@ fn composeCommand(a: std.mem.Allocator, args: []const [:0]const u8, host: Str, e
     return code;
 }
 
-fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, response: *Response) ![64]u8 {
+fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, response: *Response, process_env: []const Str) ![64]u8 {
     const runtime = @import("container/runtime_secrets.zig");
     const path = host["unix://".len..];
     var packet = runtime.Packet{};
@@ -178,6 +179,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .Image = image,
         .WickSecrets = if (packet.len == 0) null else try packet.encode(&encoded),
         .Cmd = args,
+        .Env = process_env,
         .AttachStdout = true,
         .AttachStderr = true,
         .HostConfig = .{ .NetworkMode = if (isolated) @as(Str, "none") else "default", .AutoRemove = true },
@@ -216,7 +218,7 @@ pub fn createWithPull(path: Str, options: struct {
     return error.ImageTransferBusy;
 }
 
-fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ) !u8 {
+fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, process_env: []const Str) !u8 {
     const path = host["unix://".len..];
     // This single-shot command exits after run. Keep both bounded replies
     // in demand-zero storage so a short run touches only the pages it reads.
@@ -227,7 +229,7 @@ fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ) !u8 
     const wait = &Replies.buffers[1];
     response.receive_timeout_s = Response.default_timeout_s;
     wait.receive_timeout_s = Response.default_timeout_s;
-    const id = try createRun(host, argv, environ, response);
+    const id = try createRun(host, argv, environ, response, process_env);
     const attach = try response.post(path, &id, "/attach?stream=1&stdout=1&stderr=1", "", 101);
     defer _ = c.close(attach);
     if (response.len != 0) return error.EarlyOutput;

@@ -72,17 +72,11 @@ fn flag(o: *Options, key: Str, exec: bool) bool {
     return true;
 }
 
-fn option(o: *Options, a: A, key: Str, value: Str, exec: bool, env: std.process.Environ) !void {
+fn option(o: *Options, a: A, key: Str, value: Str, exec: bool) !void {
     if (eq(u8, key, "-u") or eq(u8, key, "--user")) {
         o.opts.user = value;
     } else if (eq(u8, key, "-w") or eq(u8, key, "--workdir")) {
         o.opts.directory = value;
-    } else if (eq(u8, key, "-e") or eq(u8, key, "--env")) {
-        var pair = value;
-        if (std.mem.findScalar(u8, value, '=') == null) {
-            if (env.getPosix(value)) |x| pair = try fmt(a, "{s}={s}", .{ value, x });
-        }
-        try o.opts.env.append(a, pair);
     } else if (exec) {
         return error.InvalidExecOption;
     } else try o.createOption(a, key, value);
@@ -182,8 +176,9 @@ pub fn attach(a: A, path: Str, args: []const Str, r: *client.Response) !u8 {
     return options.foreground(a, path, id, r, false);
 }
 
-pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response) !u8 {
+pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, process_env: std.ArrayList(Str)) !u8 {
     var o = Options{};
+    o.opts.env = process_env;
     const exec = eq(u8, args[0], "exec");
     const create = eq(u8, args[0], "create");
     var i: usize = 1;
@@ -200,7 +195,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             if (i >= args.len) return error.MissingValue;
             break :blk args[i];
         };
-        try o.option(a, key, value, exec, env);
+        try o.option(a, key, value, exec);
     }
     if (i >= args.len) return error.MissingTarget;
     const target = args[i];

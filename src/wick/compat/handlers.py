@@ -21,7 +21,7 @@ COMPOSE = {
 }
 
 
-PROCESS = "env interactive tty user workdir"
+PROCESS = "env env-file interactive tty user workdir"
 CREATE = PROCESS + " memory cpus pids-limit hostname ip cap-add cap-drop stop-signal entrypoint label name net network pid platform privileged publish pull read-only rm tmpfs volume mount"
 LIST = "all filter format no-trunc quiet"
 DOCKER = {

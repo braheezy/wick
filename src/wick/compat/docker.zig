@@ -10,6 +10,7 @@ const Invocation = @This();
 handler: schema.Handler,
 target: schema.Command,
 args: Args,
+environment: @import("../runtime/env_file.zig").Input = .{},
 
 pub fn parse(arena: std.mem.Allocator, args: Args) !Invocation {
     return parseReporting(arena, args, null);
@@ -30,8 +31,17 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
 
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     var pull_index: ?usize = null;
+    var environment: @import("../runtime/env_file.zig").Input = .{};
     while (try scanner.next()) |token| {
         if (token.id) |id| {
+            if (id == .env or id == .@"env-file") {
+                if (id == .env) {
+                    try environment.flags.append(arena, token.value);
+                } else {
+                    try environment.files.append(arena, token.value);
+                }
+                continue;
+            }
             if (id == .pull and (target == .run or target == .create)) {
                 if (pull_index) |index| {
                     argv.items[index] = token.value;
@@ -58,7 +68,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     if (pull_index) |index| {
         _ = try @import("../runtime/pull_policy.zig").Policy.parse(argv.items[index]);
     }
-    return .{ .handler = matched.handler, .target = target, .args = argv.items };
+    return .{ .handler = matched.handler, .target = target, .args = argv.items, .environment = environment };
 }
 
 test "Docker aliases canonicalize before handler dispatch" {
@@ -91,6 +101,20 @@ test "Docker process arguments never enter the host flag scanner" {
     const expected: Args = &.{ "run", "--interactive", "--tty", "--name", "demo", "alpine", "echo", "--gpus", "--", "-d" };
     try t.expectEqual(expected.len, result.args.len);
     for (expected, result.args) |a, b| try t.expectEqualStrings(a, b);
+}
+
+test "Docker env file flags are collected only before the process target" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try parse(arena.allocator(), &.{ "container", "exec", "--env-file=first", "-e", "A=x", "--env-file", "second", "app", "echo", "--env-file", "guest" });
+    try t.expectEqual(2, result.environment.files.items.len);
+    try t.expectEqualStrings("first", result.environment.files.items[0]);
+    try t.expectEqualStrings("second", result.environment.files.items[1]);
+    try t.expectEqualStrings("A=x", result.environment.flags.items[0]);
+    const expected: Args = &.{ "exec", "app", "echo", "--env-file", "guest" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
 }
 
 test "Docker run and create validate pull policy before engine startup" {

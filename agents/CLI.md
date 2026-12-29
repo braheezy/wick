@@ -238,6 +238,23 @@ Run `python3 -B src/wick/harness/run_pull_policy_test.py zig-out/bin/wick`
 with a signed runtime. The fixture temporarily retags Alpine as BusyBox in a
 disposable home to verify cache reuse and forced refresh.
 
+## Docker environment files
+
+`wick run`, `wick create` and `wick exec` accept repeated `--env-file FILE`
+flags. Docker CLI 29.10.2 `opts/parse.go` and `pkg/kvfile/kvfile.go` define
+literal line-delimited `KEY[=VALUE]` entries. Leading whitespace and comment
+lines are skipped. Quotes, dollar signs, trailing spaces and inline `#`
+characters are literal. A bare key in a file inherits the invoking shell
+value if present. Later files override earlier files and explicit `-e` flags
+win regardless of placement. An unresolved explicit bare key removes an
+inherited value. File validation happens before engine startup, with the
+same regular-file, UTF-8 and per-invocation input limits as Compose and the
+Docker CLI's 64 KiB line limit. Wick caps inherited value expansion at 4 MiB
+and process environment entries at 64.
+
+Run `python3 -B src/wick/harness/docker_env_file_test.py zig-out/bin/wick`
+with a signed runtime to compare native and stock Docker CLI behavior.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys

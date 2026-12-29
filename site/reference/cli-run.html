@@ -1,3 +1,4 @@
+<p>Use repeated <code>--env-file FILE</code> flags to load literal key-value lines. Later files override earlier files, and explicit <code>-e</code> flags take precedence. The same file option works with <code>create</code> and <code>exec</code>.</p>
 <p>Use <code>--pull=missing</code> (the default) to fetch absent images, <code>--pull=never</code> to use cached images only, or <code>--pull=always</code> to refresh from the registry before creating the container. The same options apply to <code>create</code>.</p>
 <pre>wick run --rm --secret id=token,env=HOST_TOKEN alpine
 wick run --rm --secret id=key,src=key.txt,type=env,target=API_KEY alpine</pre>

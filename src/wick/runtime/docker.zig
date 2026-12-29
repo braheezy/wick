@@ -62,7 +62,7 @@ pub fn validateName(name: Str) !void {
     if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidName;
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidName;
 }
-pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker.zig")) !void {
+pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker.zig"), process_env: std.ArrayList(Str)) !void {
     const host = env.getPosix("DOCKER_HOST") orelse try @import("local.zig").manage(a, env, .start);
     if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
     const path = host[7..];
@@ -72,7 +72,7 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
     switch (invocation.target) {
         .inspect, .info, .version, .@"container inspect", .@"image inspect", .@"network inspect", .@"volume inspect" => try @import("inspect.zig").run(a, path, r, list),
         .attach => std.process.exit(try @import("process.zig").attach(a, path, list[1..], r)),
-        .run, .create, .exec => std.process.exit(try @import("process.zig").run(a, env, path, list, r)),
+        .run, .create, .exec => std.process.exit(try @import("process.zig").run(a, env, path, list, r, process_env)),
         .pull => {
             var count: usize = 0;
             for (list[1..]) |image| {
