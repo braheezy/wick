@@ -19,6 +19,23 @@ class Reports(unittest.TestCase):
     def setUpClass(cls):
         cls.data = inventory()
 
+    def test_scope_is_separate_from_runtime_support(self):
+        docker = self.data["docker"]["commands"]
+        self.assertEqual(docker["service create"]["scope"], "excluded")
+        self.assertNotIn("scope", docker["push"])
+        for name in ("run", "create", "container run", "container create"):
+            row = docker[name]
+            self.assertIn("gpus", row["excluded_flags"])
+            self.assertNotIn("ipc", row["excluded_flags"])
+            self.assertTrue(set(row["excluded_flags"]).issubset(row["unsupported"]))
+        model = self.data["model"]
+        self.assertEqual(model["service"]["credential_spec"], "excluded")
+        self.assertEqual(model["service"]["ipc"], "unsupported")
+        self.assertEqual(model["project"]["secrets"], "partial")
+        ops = self.data["engine"]["operations"]
+        self.assertEqual(ops["SecretList"]["status"], "excluded")
+        self.assertEqual(ops["ContainerCreate"]["request_fields"]["HostConfig"]["Runtime"], "excluded")
+
     def test_readme_boundary(self):
         text = "before\n" + START + "\nold\n" + END + "\nafter"
         small = summary(self.data)
@@ -47,8 +64,8 @@ class Reports(unittest.TestCase):
     def test_nested_keys(self):
         model = self.data["model"]
         nested = model["nested"]
-        self.assertEqual(nested["deployment.resources.limits.memory"], "partial")
-        self.assertEqual(nested["deployment.resources.reservations.memory"], "unclassified")
+        self.assertEqual(nested["deployment.resources.limits.memory"], "excluded")
+        self.assertEqual(nested["deployment.resources.reservations.memory"], "excluded")
         self.assertEqual(nested["workload_spec.ports.protocol"], "partial")
         self.assertNotIn("service.deploy", nested)
         self.assertFalse(any("^x-" in key for key in nested))

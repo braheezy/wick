@@ -233,23 +233,17 @@ services:
     image: busybox
     container_name: custom-api
     hostname: api.example
+    tmpfs: /tmp
+    read_only: true
     ports: ["18003:8080", "18003:8080/udp"]
-""",
-    "vip": """name: demo
-services:
-  api:
-    image: alpine
-    deploy: {replicas: 3, endpoint_mode: vip}
-    ports: ["127.0.0.1:19080:8080"]
-    expose: ["8080/tcp"]
 """,
     "replicas": """name: demo
 services:
   api:
     image: alpine
-    deploy: {mode: replicated, replicas: 3, endpoint_mode: dnsrr}
+    scale: 3
   worker: {image: alpine, scale: 2}
-  idle: {image: alpine, deploy: {replicas: 0}}
+  idle: {image: alpine, scale: 0}
 """,
     "health": """name: demo
 services:
@@ -399,15 +393,15 @@ services:
         COPY data /data
       no_cache: false
 """,
-    "deployment-limits": """name: limits
+    "service-limits": """name: limits
 services:
   app:
     image: alpine
     volumes: ["~/minecraft_data:/data"]
-    deploy:
-      replicas: 2
-      resources:
-        limits: {memory: 1.5G, cpus: "0.5", pids: 64}
+    scale: 2
+    mem_limit: 1.5G
+    cpus: "0.5"
+    pids_limit: 64
   worker:
     image: alpine
     mem_limit: 256MiB
@@ -450,6 +444,7 @@ services:
 }
 
 INVALID = {
+    "read-only": "services: {app: {image: alpine, read_only: invalid}}",
     "watch-action": "services: {app: {image: alpine, develop: {watch: [{path: ., action: run}]}}}",
     "watch-target": "services: {app: {image: alpine, develop: {watch: [{path: ., action: sync}]}}}",
     "watch-path": "services: {app: {image: alpine, develop: {watch: [{action: restart}]}}}",
@@ -517,6 +512,8 @@ services:
   app:
     image: alpine
     command: [echo, original]
+    tmpfs: /tmp
+    read_only: true
     entrypoint: [sh, -c]
     environment: [A=base, KEEP=$WICK_TEST_SHELL, PROJECT=$COMPOSE_PROJECT_NAME]
     env_file: first.env
@@ -536,6 +533,8 @@ services:
     command: [echo, "$$USER", "$WICK_TEST_SHELL"]
     entrypoint: []
     environment: {A: local, B: added}
+    tmpfs: [/tmp]
+    read_only: false
     env_file: [last.env]
     volumes: [{type: bind, source: ./new, target: /work, read_only: true}]
     ports: ["18000:8080/tcp", "18001:8081"]

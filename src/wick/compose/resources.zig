@@ -29,6 +29,8 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.pro
             const spec = try Mount.parse(arena, item.*);
             const source = spec.source orelse "";
             const target = spec.target;
+            if (service.object.contains("tmpfs") and (eq(u8, target, "/tmp") or std.mem.startsWith(u8, target, "/tmp/")))
+                return error.ConflictingMounts;
             for (v.array.items[0..index]) |prior| {
                 if (eq(u8, prior.object.get("target").?.string, target)) return error.ConflictingMounts;
             }
@@ -178,6 +180,21 @@ pub fn port(text: Str) !u16 {
     if (text.len == 0 or text[0] == '0') return error.InvalidPort;
     for (text) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidPort;
     return std.fmt.parseInt(u16, text, 10) catch error.InvalidPort;
+}
+
+// Compose 05-services.md, tmpfs. Normalize scalar and list syntax after
+// merging. The engine accepts only a fixed /tmp mount without options.
+pub fn tmpfs(arena: Allocator, value: *Value) !void {
+    if (value.* == .string) {
+        var list = std.json.Array.init(arena);
+        try list.append(value.*);
+        value.* = .{ .array = list };
+    }
+    if (value.* != .array) return error.UnsupportedTmpfs;
+    for (value.array.items) |item| {
+        if (item != .string or !eq(u8, item.string, "/tmp")) return error.UnsupportedTmpfs;
+    }
+    if (value.array.items.len > 1) value.array.shrinkRetainingCapacity(1);
 }
 
 // Compose 05-services.md, expose. These are private declarations, not

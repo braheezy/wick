@@ -508,7 +508,7 @@ A stopped container retains its address until removal. Remove the project
 before changing the subnet. IPv4 prefixes /8 through /30 are supported.
 Wick rejects loopback, its internal routing range, multicast and reserved
 high addresses. Multiple subnets, custom IPAM drivers, IP ranges, auxiliary
-addresses, service VIPs and multiple bridges with IPAM remain unsupported.
+addresses and multiple bridges with IPAM remain unsupported.
 
 For a persistent user-created bridge use `wick network create --subnet
 172.20.0.0/24 --gateway 172.20.0.1 lab`, then `wick run --rm --name demo
@@ -550,7 +550,7 @@ published ports. Containers reject routes to unattached bridge subnets.
 Inspect NetworkSettings.Networks for each endpoint's address.
 
 A multi-bridge layout reserves the pool for that project. External networks
-and VIP mode still require a single bridge. Stop and remove the previous
+still require a single bridge. Stop and remove the previous
 layout before changing the network set. Unused definitions reserve no
 network. Check `wick compose config --networks` for an implicit `default`.
 The disposable macOS test is `python3 src/wick/harness/compose_bridges_test.py /opt/homebrew/bin/wick`.
@@ -803,6 +803,51 @@ The disposable three-slot stack test verifies exit 17 on both command paths,
 interrupted follow and foreground removal, stable service IDs, dependency
 startup and live output from replica 2 while replica 1 stays idle.
 
+## Read-only root filesystems
+
+Set `read_only: true` on a service to protect its root filesystem. Wick maps
+this to Docker Engine v1.52 ContainerCreate `HostConfig.ReadonlyRootfs`.
+The same option is available as `wick run --read-only` and
+`wick create --read-only`. Inspect the flag under `HostConfig`.
+
+```yaml
+services:
+  app:
+    image: busybox:1.37
+    command: ["sleep", "300"]
+    read_only: true
+    volumes: ["data:/data"]
+volumes:
+  data: {}
+```
+
+The app can write to `/data`. Set `read_only` on an individual mount or
+use `:ro` to protect that mount too. The root defaults to writable.
+An override with `read_only: false` restores that default. Changing the
+effective setting replaces the affected service on the next `up`.
+
+## Private temporary storage
+
+Use `tmpfs: /tmp` or `tmpfs: [/tmp]` to give each container a writable
+scratch directory, including when `read_only: true`. Wick sends Docker
+Engine v1.52 ContainerCreate `HostConfig.Tmpfs` with `{"/tmp": ""}`.
+The equivalent CLI option is `--tmpfs /tmp` on `wick run` and `wick create`.
+
+```yaml
+services:
+  app:
+    image: busybox:1.37
+    read_only: true
+    tmpfs: /tmp
+    command: ["sh", "-ec", "echo ready >/tmp/status && cat /tmp/status"]
+```
+
+Each mount is limited to 16 MiB and 4,096 inodes. Execution from the
+mount is disabled. Files disappear on container replacement. Use a named
+volume for persistent data. Wick rejects other targets, mount options
+and volumes mounted at or below `/tmp`. Long-form `volumes` entries with
+`type: tmpfs` remain unsupported.
+
 ## Service mounts
 
 Combine live source, a nested dependency volume and a separate config file
@@ -911,8 +956,8 @@ services:
 ```
 
 With `-Dwick-nat=true` the [pool relay](NETWORK.md#publish-local-services)
-supports eight mappings per service and 32 across the pool. VIP services
-still have one TCP target. Compose rejects other host addresses and dynamic
+supports eight mappings per service and 32 across the pool.
+Compose rejects other host addresses and dynamic
 port allocation. To publish both protocols on one number use
 `ports: ["5000:5000/tcp", "5000:5000/udp"]`. `wick compose ps`, `docker ps`, `docker port` and inspect
 report active bindings. Rebuild the Wick client and engine together.
@@ -947,19 +992,17 @@ with a letter or digit. Names resembling short or full container IDs are
 reserved. Names are unique across the engine ignoring case, so a named
 service cannot scale above one replica. See the [lifecycle test](../src/wick/compose/container_name_test.py).
 
-Set `deploy.resources.limits.memory`, `cpus` and `pids` to constrain each
-container, including one-off runs. The service fields `mem_limit`, `cpus`
-and `pids_limit` must agree with any corresponding deploy limits.
-For example, `memory: 1.5G` sets a ceiling of 1,610,612,736 bytes.
+Native Compose rejects `deploy`, including replicas, endpoint modes and resource limits.
+Use service-level `mem_limit`, `cpus` and `pids_limit` for per-container
+limits, including one-off runs. For example, `mem_limit: 1.5G` sets a
+ceiling of 1,610,612,736 bytes.
 Available memory still depends on VM capacity. See the
 [controller ranges](DETACHED.md) for Wick's CPU and process limits.
 Resource reservations remain unsupported. Bind sources beginning with
 `~/` resolve against the invoking user's HOME and must already exist.
 
-Use service `scale` or `deploy.replicas` to set the desired count. If both
-appear they must agree. The default is one. Wick supports replicated mode
-and uses [private DNS round robin](NETWORK.md#private-pair-network) for
-networked replicas by default. Use [VIP routing](#tcp-service-vip) for a shared TCP endpoint. Global mode is unsupported.
+Use service `scale` to set the desired count. The default is one.
+Networked replicas use [private DNS round robin](NETWORK.md#private-pair-network).
 
 ```yaml
 name: demo
@@ -967,10 +1010,7 @@ services:
   api:
     image: alpine
     command: sleep 300
-    deploy:
-      mode: replicated
-      replicas: 3
-      endpoint_mode: dnsrr
+    scale: 3
 ```
 
 ```sh
@@ -984,7 +1024,7 @@ Repeat `--scale SERVICE=N` for distinct services. Overrides last one invocation.
 The next plain `up -d` restores the file's counts. Zero removes all instances
 and skips startup for that service. An enabled service requiring a zero-count
 dependency fails preflight. The total must fit the configured pool including
-unmanaged containers and services omitted from the file. Replicas can share a host port in VIP mode only. Live binds can span replicas. Synchronized workspaces remain limited to one instance.
+unmanaged containers and services omitted from the file. Scaled services cannot publish a host port. Live binds can span replicas. Synchronized workspaces remain limited to one instance.
 
 The planner indexes existing containers by project, service and positive
 number. Scaling preserves healthy or unhealthy running containers with the
@@ -1017,43 +1057,8 @@ An ordinary service may declare multiple private ports with `expose`,
 including TCP and UDP ranges. For example, `expose: [3306, 33060]` leaves
 both database ports private. Use `ports` to publish a port on the host.
 
-## TCP service VIP
-
-Set `deploy.endpoint_mode: vip` on one service in a private network pool.
-Use one TCP target via `expose: ["8080"]` for private access or a loopback
-port mapping for both private and host access. If both are present the
-targets must match. Rebuild the client and engine together for the new
-snapshot fields. Docker Compose 5.8.1 is the config reference. Routing is
-Wick's implementation of the [deploy endpoint mode](https://github.com/compose-spec/compose-spec/blob/2109aa20513b6aa60c40c994b7b1496911734187/deploy.md#endpoint_mode).
-
-```yaml
-services:
-  api:
-    image: busybox
-    command: [sh, -ec, "echo ready >/tmp/index.html && exec httpd -f -p 8080 -h /tmp"]
-    deploy: {replicas: 2, endpoint_mode: vip}
-    ports: ["127.0.0.1:19080:8080"]
-    healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/"]
-      interval: 2s
-```
-
-New connections to `api:8080` and `127.0.0.1:19080` rotate across healthy
-replicas. Without a health check, successful exec is the readiness signal
-and may precede the application listening. Pausing or losing health
-withdraws a backend from new connections. During stop, active connections
-get up to half the grace period, capped at five seconds, before the configured stop signal.
-The original kill deadline still applies. Zero timeout skips draining.
-[Relay limits](NETWORK.md#service-vip) apply across both listeners.
-
-Run the five-slot BusyBox regression using the same staging directory as
-the replica check above.
-
-```sh
-zig build wick-cli -Dwick=true -Dtree=true -Dwick-parity=true -Dwick-nat=true \
-  -Dfs-root="$work/stage" -Doptimize=ReleaseSafe -- \
-  zig-out/kernel-stream/Image --compose-vip zig-out/bin/wick
-```
+The [deploy rejection test](../src/wick/compose/vip_test.py) checks that
+`config` and `up` reject deployment settings before contacting the engine.
 
 ## Job dependencies and shutdown
 

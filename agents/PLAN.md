@@ -31,15 +31,13 @@ When the request is simply “work on Compose compatibility”, pick one gap
 and implement it through to a working container. A reported failing project
 comes first. Otherwise check [the generated inventory](COMPAT.md) against
 the current code and prefer a common local workflow where Wick already
-implements part of the behavior. Keep Deploy expansion out of scope.
+implements part of the behavior. Skip [deliberately unsupported features](COMPAT.md#deliberately-unsupported-features)
+when picking gaps. Keep Deploy expansion out of scope.
 
-**Suggested first gap if still open** — service-level `read_only`. The
-engine handles `HostConfig.ReadonlyRootfs` in `src/wick/engine/Create.zig`.
-See `src/wick/harness/project_test.py` for Docker-side checks. Mount-level
-`volumes[].read_only` controls a different thing. Verify a write to an
-otherwise writable root path fails, a writable volume still accepts writes,
-and toggling the setting recreates only the affected service. Check the
-matching `wick run` and `wick create --read-only` paths too.
+[Read-only roots](COMPOSE.md#read-only-root-filesystems) are implemented.
+Run `python3 -B src/wick/harness/compose_read_only_test.py PATH_TO_WICK`
+with a signed runtime to check root protection, writable volumes, selective
+replacement and the matching run and create flags.
 
 1. Start with a small reproducer. Run `zig build wick-compat-check` and
    `zig build wick-compat-test` for the baseline. For a CLI gap, inspect
@@ -181,9 +179,9 @@ Registry and CLI results below describe earlier probes.
 
 Optimize for a developer opening a repository on an Apple Silicon Mac,
 starting the stack, editing code, running tests and inspecting failures.
-Keep production orchestration outside Wick's roadmap. Maintain existing
-[replica and DNS](COMPOSE.md#replicas-and-dns) and [TCP VIP](COMPOSE.md#tcp-service-vip)
-behavior as regression coverage. Stop expanding the Deploy Specification.
+Keep production orchestration outside Wick's roadmap. Maintain
+[service scaling and DNS](COMPOSE.md#replicas-and-dns) as regression
+coverage. Native Compose rejects the Deploy Specification.
 
 [Native Compose](COMPOSE.md) already handles commands, entrypoints,
 [environment files and interpolation](COMPOSE.md#environment-files-and-interpolation),

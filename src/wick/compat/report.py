@@ -56,7 +56,7 @@ def summary(data):
 | Compose YAML · all declared keys | {field_score(model["project"], model["service"], model["nested"])} |
 | Bake HCL/JSON · target attributes | {field_score(data["buildx"]["targets"])} |
 
-Counts include partial support. Flags count per command. [See what works and where support stops](agents/COMPAT.md)."""
+Counts include partial support and retain deliberately unsupported features in the totals. Flags count per command. [See what works and where support stops](agents/COMPAT.md)."""
 
 
 def replace_summary(text, block):
@@ -76,10 +76,10 @@ def fold(title, lines):
 def commands(info, label):
     rows = info["commands"]
     table = []
-    missing, delegated = [], []
+    missing, delegated, excluded = [], [], []
     for path, item in rows.items():
         if item["handler"] == "unsupported" and path != "global":
-            missing.append(path)
+            (excluded if item.get("scope") == "excluded" else missing).append(path)
         elif item["delegated"] or (label == "Docker" and item["handler"] == "build"):
             delegated.append(path)
         else:
@@ -87,9 +87,13 @@ def commands(info, label):
             if not item["accepted"] and not item["unsupported"]:
                 table += [f"- {title} — no local flags"]
                 continue
+            omitted = item.get("excluded_flags", [])
             table += fold(f'{title} — {flags(item)} flags accepted', [
                 "**Accepted**", "", names(item["accepted"], "--"), "",
-                "**Unsupported**", "", names(item["unsupported"], "--")])
+                "**Unsupported**", "", names(set(item["unsupported"]) - set(omitted), "--"),
+                *(["", "**Outside Wick’s scope**", "", names(omitted, "--")] if omitted else [])])
+    if excluded:
+        table += ["", "**Outside Wick’s scope (Swarm)**", "", names(excluded)]
     table += ["", "**No direct handler**", "", names(missing)]
     if delegated:
         table += ["", "Delegated to Buildx — " + names(delegated)]
@@ -114,6 +118,17 @@ def details(data):
         "groups are excluded. Docker build flags count when accepted by the Buildx build parser.",
         "Compose YAML counts each named property at its schema definition, including nested keys.",
         "Bake counts target attributes only. Ignored keys receive no credit.", "",
+        "## Deliberately unsupported features", "",
+        "Wick targets local Linux containers in a managed VM on Apple Silicon Macs.",
+        "Entries marked **excluded** remain in the totals and receive no credit.",
+        "Skip them when choosing compatibility work. Other gaps have no implied delivery date.", "",
+        "- Swarm cluster management is outside the local runtime. Local Compose secrets and configs are separate.",
+        "- Native Compose rejects `deploy`. Set `scale`, `mem_limit`, `cpus` and `pids_limit` directly on services.",
+        "- Windows CPU and I/O controls and Windows credential specs do not apply to Linux containers.",
+        "- Wick manages the container runtime and offers no GPU passthrough or physical disk controls.",
+        "  Compose blkio_config is excluded as a whole for now. Guest resource limits remain relevant.", "",
+        "Mac bind mounts do not promise Linux mount propagation or SELinux relabeling.",
+        "These are limits on specific options within otherwise supported mounts.", "",
         "## Compose projects", "",
         "Check the file limits first if a service fails during configuration.",
         "Inspection commands can skip service settings they don’t need.", "",
@@ -124,11 +139,13 @@ def details(data):
         *[f"- `{key}` — {text}" for key, text in sorted(model["limitations"].items())], "",
         "**Unsupported project fields**", "", names(group(model["project"], "unsupported")), "",
         "**Ignored project fields**", "", names(group(model["project"], "ignored")), "",
+        "**Outside Wick’s scope**", "", names(group(model["service"], "excluded")), "",
         "**Unsupported service fields**", "", names(group(model["service"], "unsupported")), "",
         "**Partially supported service fields**", "", names(group(model["service"], "partial")),
     ])
     lines += fold("Nested Compose keys (schema paths)", [
         "**Partial support**", "", names(group(model["nested"], "partial")), "",
+        "**Outside Wick’s scope**", "", names(group(model["nested"], "excluded")), "",
         "**Unclassified**", "", names(group(model["nested"], "unclassified")),
     ])
     lines += ["## Command reference", "", "Counts include inherited options in each command scope.",
@@ -144,7 +161,7 @@ def details(data):
     lines += ["## Engine API " + version("engine"), "",
               "Partial means a handler exists. Unclassified means we haven’t assessed the operation.",
               "The [upstream inventory](../src/wick/compat/engine.json) includes request and response schemas.", ""]
-    for status in ("unsupported", "partial", "unclassified"):
+    for status in ("excluded", "unsupported", "partial", "unclassified"):
         entries = [(name, op) for name, op in ops.items() if op["status"] == status]
         table = ["| Request | Operation |", "| --- | --- |"]
         for name, op in entries:
@@ -154,6 +171,8 @@ def details(data):
     create = ops["ContainerCreate"]["request_fields"]
     lines += fold("Container creation limits", [
         "These classifications apply to non-default values on `POST /containers/create` only.", "",
+        *[f"- **{section}** — {names(group(fields, 'excluded'))} outside Wick’s scope."
+          for section, fields in create.items() if "excluded" in fields.values()],
         *[f"- **{section}** — {names(group(fields, 'unsupported'))} unsupported."
           for section, fields in create.items()], "",
         "See the [image process policy](DETACHED.md#image-process-policy) for capability and identity limits.",

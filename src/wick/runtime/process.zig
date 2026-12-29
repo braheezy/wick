@@ -26,6 +26,7 @@ ports: std.json.ObjectMap = .empty,
 labels: std.json.ObjectMap = .empty,
 pid: Str = "",
 privileged: bool = false,
+private_tmp: bool = false,
 resources: @import("../container/mount.zig").HostConfig = .{ .NetworkMode = "default" },
 hostname: Str = "",
 stop_signal: Str = "",
@@ -52,6 +53,10 @@ fn flag(o: *Options, key: Str, exec: bool) bool {
         o.detach = true;
     } else if (!exec and eq(u8, key, "--rm")) {
         o.remove = true;
+    } else if (!exec and eq(u8, key, "--read-only")) {
+        o.resources.ReadonlyRootfs = true;
+    } else if (!exec and eq(u8, key, "--read-only=false")) {
+        o.resources.ReadonlyRootfs = false;
     } else if (!exec and eq(u8, key, "--privileged")) {
         o.privileged = true;
     } else {
@@ -119,6 +124,9 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         o.stop_signal = value;
     } else if (eq(u8, key, "--entrypoint")) {
         o.entry = try a.dupe(Str, &.{value});
+    } else if (eq(u8, key, "--tmpfs")) {
+        if (o.private_tmp or !eq(u8, value, "/tmp")) return error.UnsupportedTmpfs;
+        o.private_tmp = true;
     } else if (eq(u8, key, "--mount")) {
         try o.mounts.append(a, try parseMount(a, value));
     } else if (eq(u8, key, "-v") or eq(u8, key, "--volume")) {
@@ -234,6 +242,8 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .Mounts = o.mounts.items,
             .PortBindings = std.json.Value{ .object = o.ports },
             .PidMode = o.pid,
+            .ReadonlyRootfs = o.resources.ReadonlyRootfs,
+            .Tmpfs = if (o.private_tmp) .{ .@"/tmp" = "" } else null,
             .Privileged = o.privileged,
         },
     }, .{});

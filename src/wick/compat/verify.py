@@ -35,7 +35,7 @@ def rejection_checks(client, directory):
     # Probe Wick only. This checks dispatch to the unsupported-field error,
     # not whether a particular field value would be valid under Compose.
     for scope, policy in (("project", PROJECT), ("service", SERVICE)):
-        for key in policy["unsupported"].split():
+        for key in (policy["unsupported"] + " " + policy.get("excluded", "")).split():
             service = {"image": "alpine"}
             project = {"name": "probe", "services": {"app": service}}
             (project if scope == "project" else service)[key] = True
@@ -59,6 +59,7 @@ def main():
         subprocess.run([sys.executable, "-B", COMPARE, client], env=env, check=True)
         evidence = summarize(json.loads(output.read_text()))
         rejection_checks(client, directory)
+        subprocess.run([sys.executable, "-B", COMPARE.with_name("vip_test.py"), "--wick", client], check=True)
     if args.record:
         BASELINE.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
     elif evidence != json.loads(BASELINE.read_text()):

@@ -60,16 +60,14 @@
 <p>Use <code>service_healthy</code> to wait for a dependency's configured health check.</p>
 
 <h2 id="deploy"><code>deploy</code></h2>
-<p>Wick reads local resource limits from the deploy section. Distributed scheduling and other deploy settings are outside the supported subset.</p>
+<p>Wick rejects <code>deploy</code>. Set the replica count and resource limits directly on the service.</p>
 <pre class="yaml">services:
   app:
     image: alpine
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 256M
-          pids: 64</pre>
+    scale: 2
+    cpus: "1.0"
+    mem_limit: 256M
+    pids_limit: 64</pre>
 
 <h2 id="develop"><code>develop</code></h2>
 <p>Watch local files and update running services. Wick supports rebuild, restart, sync, sync+restart and sync+exec. Symlinks and empty directories are skipped.</p>
@@ -215,6 +213,16 @@ networks:
 <h3>Long syntax</h3>
 <p>Wick currently accepts only short port syntax. Long syntax is unsupported.</p>
 
+<h2 id="read_only"><code>read_only</code></h2>
+<p>Make the container root filesystem read-only. Mounted volumes keep their configured permissions. In this example the app can still write to <code>/data</code>.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    read_only: true
+    volumes: ["data:/data"]
+volumes:
+  data: {}</pre>
+
 <h2 id="secrets"><code>secrets</code></h2>
 <p>Mount declared secrets under /run/secrets. Wick defaults to UID and GID zero with mode 0444. Targets are a filename or a full path within that directory.</p>
 <h3>Short syntax</h3>
@@ -246,6 +254,14 @@ secrets:
   app:
     image: alpine
     stop_grace_period: 5s</pre>
+
+<h2 id="tmpfs"><code>tmpfs</code></h2>
+<p>Give each container a private, writable <code>/tmp</code> on a read-only root. Wick supports only <code>/tmp</code> without options. The mount holds up to 16 MiB and disappears when the container is replaced.</p>
+<pre class="yaml">services:
+  app:
+    image: alpine
+    read_only: true
+    tmpfs: /tmp</pre>
 
 <h2 id="user"><code>user</code></h2>
 <p>Select the process identity. Wick rejects an explicitly configured UID of zero.</p>

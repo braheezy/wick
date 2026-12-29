@@ -141,7 +141,8 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
                     if (self.diagnostic) |d| d.record(.boolean, @tagName(spec.id), short);
                     return error.Usage;
                 }
-                if (self.check_support and !(compose and spec.id == .prune)) {
+                const negative_supported = if (compose) spec.id == .prune else spec.id == .@"read-only";
+                if (self.check_support and !negative_supported) {
                     if (self.diagnostic) |d| d.record(.negative, @tagName(spec.id), short);
                     return error.NotYetSupported;
                 }

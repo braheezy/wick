@@ -26,11 +26,8 @@ services:
       seed:
         condition: service_completed_successfully
     networks: [backend]
-    deploy:
-      replicas: 2
-      resources:
-        limits:
-          memory: 128M
+    scale: 2
+    mem_limit: 128M
     command: ["sh", "-c", "while true; do redis-cli -h queue BLPOP jobs 0; sleep 1; done"]
 
   web:

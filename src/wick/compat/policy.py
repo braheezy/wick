@@ -1,5 +1,13 @@
 """Reviewed boundaries. Missing entries are unclassified, never inferred from a CLI route."""
 
+# Docker Swarm management is separate from local Compose secrets and configs.
+SWARM_GROUPS = {"config", "node", "secret", "service", "stack", "swarm"}
+SWARM_PATHS = {"configs", "nodes", "secrets", "services", "swarm", "tasks"}
+EXCLUDED_FLAGS = set("""
+    cpu-count cpu-percent io-maxbandwidth io-maxiops gpus runtime
+    blkio-weight-device device-read-bps device-read-iops device-write-bps device-write-iops
+""".split())
+
 # src/wick/compose/model.zig, with include and extends handled before validation.
 PROJECT = {
     "partial": "services volumes networks secrets include name",
@@ -8,24 +16,25 @@ PROJECT = {
 }
 SERVICE = {
     "partial": """
-        build cap_add cap_drop command container_name cpus depends_on deploy develop
+        build cap_add cap_drop command container_name cpus depends_on develop
         entrypoint env_file environment expose extends extra_hosts healthcheck
         hostname image label_file labels mem_limit network_mode networks pid
         pids_limit platform ports profiles pull_policy restart scale secrets
-        stdin_open stop_grace_period stop_signal user volumes working_dir
+        read_only tmpfs stdin_open stop_grace_period stop_signal user volumes working_dir
     """,
     "unsupported": """
-        annotations attach blkio_config cgroup cgroup_parent configs cpu_count
-        cpu_percent cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
-        cpuset credential_spec device_cgroup_rules devices dns dns_opt dns_search
-        domainname external_links gpus group_add init ipc isolation links logging
+        annotations attach cgroup cgroup_parent configs cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
+        cpuset device_cgroup_rules devices dns dns_opt dns_search
+        domainname external_links group_add init ipc isolation links logging
         mac_address mem_reservation mem_swappiness memswap_limit models oom_kill_disable
         oom_score_adj post_start pre_start pre_stop privileged provider pull_refresh_after
-        read_only runtime security_opt shm_size storage_opt sysctls tmpfs tty ulimits
+        security_opt shm_size storage_opt sysctls tty ulimits
         umask use_api_socket userns_mode uts volumes_from
     """,
+    "excluded": "blkio_config cpu_count cpu_percent credential_spec deploy gpus runtime",
 }
 LIMITS = {
+    "tmpfs": "Only /tmp without options, limited to 16 MiB per container.",
     "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",
     "cap_drop": "Only ALL.",
     "network_mode": "Only host and none.",
@@ -63,6 +72,8 @@ CREATE = {
     "HostConfig": {
         "partial": """NetworkMode RestartPolicy ExtraHosts Binds Mounts CapAdd CapDrop SecurityOpt
             ReadonlyRootfs AutoRemove PortBindings PidMode Tmpfs Memory NanoCpus PidsLimit""",
+        "excluded": """CpuCount CpuPercent IOMaximumBandwidth IOMaximumIOps Runtime
+            BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceReadIOps BlkioDeviceWriteBps BlkioDeviceWriteIOps""",
         "unsupported": """Privileged GroupAdd Devices DeviceRequests DeviceCgroupRules
             Sysctls VolumesFrom""",
     },
@@ -102,9 +113,6 @@ NESTED = {
     "healthcheck": "disable interval retries test timeout start_period start_interval",
     "development": "watch",
     "development.watch": "ignore include path action target exec initial_sync",
-    "deployment": "resources",
-    "deployment.resources": "limits",
-    "deployment.resources.limits": "memory cpus pids",
     "network": "name driver ipam external",
     "network.ipam": "driver config",
     "network.ipam.config": "subnet gateway",
