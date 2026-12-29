@@ -152,7 +152,12 @@ patterned file on a read-only Mac bind and an ext4 volume. It checks EOF,
 unaligned and vectored reads, inaccessible buffers and resumed reads after
 a partial fault. On ext4 it also tests sparse regrowth and runs a reader
 alongside 256 truncate and rewrite cycles. The second test checks managed
-bind reuse, host changes and writes from another container.
+bind reuse, host changes and writes from another container. It also
+primes a 96 MiB file, edits already dirty Mac mappings and waits 1.1 s.
+After reading an unchanged prefix it closes a sequential reader early,
+reopens the file, checks a read across the 16 MiB
+boundary, jumps to the last MiB and returns to offset 64 MiB. It checks
+each range and the entire file against host SHA-256 digests.
 
 ### Linux 7.4.0-wisp
 

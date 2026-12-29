@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 import time
 
+from guest_log import check_guest_log
 from lifecycle_bench import attached
 from parity_bench import Bench, SAMPLES, WARMUPS, measure_refills, slow_tail
 from site_bench import engine
@@ -87,23 +89,106 @@ def direct_volume(bench):
         execute('test "$(stat -c %s /d/f)" = 268435456; sha256sum -c /d/expected')
 
 
-def guest_reads(bench, name, source):
+def guest_read_times(output, name, count):
     # Alpine BusyBox dd reports the transfer time inside the guest. Check
     # every byte count since a short read at EOF can still exit successfully.
-    count = SAMPLES + WARMUPS
-    cmd = (f"for i in $(seq 1 {count}); do "
-           f"dd if={source} of=/dev/null bs=1M count=1024 2>&1; done")
-    output = bench.cli("exec", bench.holder, "sh", "-ec", cmd)
     times = re.findall(rb"^1073741824 bytes .* copied, ([0-9.]+) seconds,", output, re.M)
     if len(times) != count:
         raise ValueError(f"{name}: expected {count} full 1 GiB transfers, got {len(times)}")
     ms = [1000 * float(t) for t in times]
     if min(ms) <= 0:
         raise ValueError(f"{name}: invalid guest timer")
+    return ms
+
+
+def guest_reads(bench, name, source):
+    count = SAMPLES + WARMUPS
+    cmd = (f"for i in $(seq 1 {count}); do "
+           f"dd if={source} of=/dev/null bs=1M count=1024 2>&1; done")
+    output = bench.cli("exec", bench.holder, "sh", "-ec", cmd)
+    ms = guest_read_times(output, name, count)
     for i, value in enumerate(ms, -WARMUPS):
         bench.emit(name=name, sample=i, unit="ms", value=value, warmup=i < 0)
     print(name, "ms", SAMPLES, round(statistics.median(ms[WARMUPS:]), 3),
           round(slow_tail(ms[WARMUPS:], "ms"), 3), flush=True)
+
+
+def bind_freshness(bench):
+    """Check live mapped edits in one container, outside any timed workload."""
+    mib = 1 << 20
+    fixture = bench.project / "mapped"
+    fixture.write_bytes(bytes(range(256)) * (64 * mib // 256))
+    launch = ("--network", "none", "-v", f"{bench.project}:/d:ro", "alpine")
+    read = "set -o pipefail; dd if=/d/mapped bs=1M 2>/dev/null | sha256sum"
+
+    def check(label, delay):
+        time.sleep(delay)
+        expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        output = bench.cli("exec", bench.holder, "sh", "-ec", read)
+        actual = output.split()[0].decode()
+        status = "ok" if actual == expected else "mismatch"
+        bench.emit(name="bind.freshness." + label, status=status, delay_s=delay,
+                   expected=expected, actual=actual)
+        print(label, status, flush=True)
+
+    with bench.service(bench.holder, *launch, "sleep", "180"):
+        with fixture.open("r+b") as stream:
+            with mmap.mmap(stream.fileno(), 0) as view:
+                # Dirty both pages before priming, so subsequent stores
+                # need not change timestamps or produce another event.
+                offsets = (0, len(view) - 1)
+                for offset in offsets:
+                    view[offset] ^= 1
+                check("prime", 0)
+                for offset, label in zip(offsets, ("first", "last")):
+                    view[offset] ^= 2
+                    check(label, 1.1)
+                check("wait", 5)
+                view.flush()
+                check("flush", 1.1)
+            check("unmap", 1.1)
+            if os.pwrite(stream.fileno(), b"Wick", 32 * mib) != 4:
+                raise RuntimeError("Incomplete host write")
+            check("pwrite", 1.1)
+        check("close", 1.1)
+
+
+def bind_refills(bench):
+    """Separate reads after idle from immediate repeats and CLI launch time."""
+    fixture = bench.project / "f"
+    block = bytearray(bytes(range(256)) * 4096)
+    digest = hashlib.sha256()
+    with fixture.open("xb") as output:
+        for i in range(1024):
+            block[:8] = i.to_bytes(8, "little")
+            output.write(block)
+            digest.update(block)
+        output.flush()
+        os.fsync(output.fileno())
+    launch = ("--network", "none", "-v", f"{bench.project}:/d:ro", "alpine")
+    read = "dd if=/d/f of=/dev/null bs=1M 2>&1"
+    check = f'echo "{digest.hexdigest()}  /d/f" | sha256sum -c - >/dev/null'
+    pairs = 6
+    # Keep the sleep and both guest timers inside one exec. A second CLI
+    # invocation can add enough delay to obscure a quick cache hit.
+    script = (f"{check}; for i in $(seq {pairs}); do sleep 1.1; "
+              f"{read}; {read}; done; {check}")
+    with bench.service(bench.holder, *launch, "sleep", "300"):
+        output = bench.cli("exec", bench.holder, "sh", "-ec", script)
+    times = guest_read_times(output, "bind refills", 2 * pairs)
+    for index, label in enumerate(("after_idle", "repeat")):
+        values = times[index::2]
+        for i, value in enumerate(values):
+            bench.emit(name="bind." + label, sample=i, unit="ms", value=value)
+        print(label, "median ms", round(statistics.median(values), 3), flush=True)
+
+    def run():
+        log = bench.cli("run", "--rm", *launch, "sh", "-ec", read)
+        guest_read_times(log, "bind launch", 1)
+
+    for _ in range(WARMUPS):
+        run()
+    measure_refills(bench, run)
 
 
 def read_path(bench, kind, source):
@@ -200,6 +285,10 @@ def main():
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--read-paths", action="store_true",
                           help="isolate 1 GiB guest, exec and run read times")
+    workload.add_argument("--bind-refills", action="store_true",
+                          help="time 1 GiB bind reads after idle, on repeat and across launches")
+    workload.add_argument("--bind-freshness", action="store_true",
+                          help="verify host mapped edits, flush, unmap and positional write")
     workload.add_argument("--volume-cache", action="store_true",
                           help="compare 128 MiB cached reads after different fills (requires Zig)")
     choice = parser.add_mutually_exclusive_group(required=True)
@@ -232,13 +321,20 @@ def main():
             bench.emit(name="profile", docker=bench.cli("--version").decode().strip(),
                        cpus=info["NCPU"], memory=info["MemTotal"],
                        image=digest.decode().strip(), engine="kiri-hvf" if args.kiri_hvf else "wick")
-            if args.read_paths or args.volume_cache:
+            if args.read_paths or args.volume_cache or args.bind_refills or args.bind_freshness:
                 if args.wick:
                     kernel = args.wick.resolve().parents[1] / "share/wick/Image"
                     bench.emit(name="kernel", sha256=hashlib.sha256(kernel.read_bytes()).hexdigest())
-                read_paths(bench, probe)
+                if args.bind_freshness:
+                    bind_freshness(bench)
+                elif args.bind_refills:
+                    bind_refills(bench)
+                else:
+                    read_paths(bench, probe)
             else:
                 workloads(bench)
+        if args.wick:
+            check_guest_log((home / ".wick/wick-engine.log").read_text())
     # Bench.measure records per-row failures so later probes can still run.
     with args.output.open() as samples:
         failed = {row["name"] for row in map(json.loads, samples)

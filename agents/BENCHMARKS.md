@@ -497,6 +497,410 @@ from 1,733 to 2,129 MiB/s, but aggregate throughput fell from 1,728 to
 1,438 MiB/s. The slowest transfer dropped from 1,567 to 730 MiB/s.
 Keep the 128 KiB write limit.
 
+#### Managed bind refills
+
+December 28, 2026. On the M3 Pro, ran Wick `a5c0ecb` ReleaseSafe with the
+locked Linux 7.4 guest and Kiri 0.3.4 with HVF confirmed in the daemon
+log, then repeated in reverse order. Both used 2 CPUs, 8 GiB, Docker
+29.10.2 and the same arm64 Alpine image. Each run used a fresh home.
+
+The [managed harness](../src/wick/harness/managed_bench.py) writes a
+patterned 1 GiB file and mounts its directory read-only. Inside one exec,
+check SHA-256, time six pairs of BusyBox `dd` reads with 1 MiB requests
+and check SHA-256 again. Each pair starts after 1.1 s idle. The second
+read follows immediately. Separately time 60 complete `docker run --rm`
+launches per VM after three warmups. Check the byte count on every read.
+Pool 12 pairs and 120 launches per engine. Throughput includes teardown
+and all stalls.
+
+| Engine | After idle ms | Repeat ms | Launch median ms | Launch p95 ms | Launches >100 ms | MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wick | 192.18 | 35.00 | 49.38 | 84.91 | 6 | 18,668 |
+| Kiri HVF | 72.75 | 37.28 | 47.70 | 48.64 | 0 | 21,417 |
+
+The idle period crosses Wick's [one-second deadline](NOTES.md#balanced-live-binds).
+Kiri's cache state after the pause is unknown. Compare elapsed times
+without assuming both engines refilled the same number of pages.
+
+```sh
+out=$(mktemp -d)
+probe=src/wick/harness/managed_bench.py
+python3 -B "$probe" "$out/wick1.jsonl" --bind-refills --wick zig-out/bin/wick
+python3 -B "$probe" "$out/kiri1.jsonl" --bind-refills --kiri-hvf
+python3 -B "$probe" "$out/kiri2.jsonl" --bind-refills --kiri-hvf
+python3 -B "$probe" "$out/wick2.jsonl" --bind-refills --wick zig-out/bin/wick
+```
+
+Tested three temporary host changes separately with the preceding
+full-folio experiment's C guest probe and launch loop. Each row uses
+two VMs per build in mirrored order. Host performance varied between
+experiments, so compare each prototype only to its adjacent baseline.
+
+| Change | After idle ms, stock → trial | Launch p95 ms, stock → trial | MiB/s, stock → trial |
+| --- | ---: | ---: | ---: |
+| Direct placement into guest folios | 149.51 → 195.79 | 122.79 → 163.22 | 16,747 → 15,893 |
+| Stage a second queued read | 226.68 → 216.44 | 86.71 → 106.62 | 18,067 → 18,093 |
+| Align staging payload to 16 bytes | 162.82 → 176.51 | 106.64 → 111.38 | 18,332 → 18,234 |
+
+Direct placement handled 62,860 reads of 512 KiB. To locate the cost,
+rotated four paths over 36 post-idle passes in one instrumented VM.
+Each pass issued exactly 2,048 reads. Times are medians of per-pass
+totals. Worker service includes request processing. Publication includes
+copying staged bytes into guest RAM. These columns omit other costs.
+
+| Path | Passes | Guest ms | Worker service ms | Publication ms |
+| --- | ---: | ---: | ---: | ---: |
+| Staged | 8 | 147.10 | 68.46 | 24.32 |
+| Direct, coalesced `preadv` | 9 | 225.21 | 152.33 | 0.11 |
+| Direct, `pread` for one span | 9 | 225.17 | 153.79 | 0.12 |
+| Staged, poll worker 2,048 times after completion | 10 | 175.72 | 74.41 | 27.61 |
+
+Direct placement saved 24 ms in publication but added about 84 ms
+in worker service. The two-buffer trial overlapped 31,546 requests
+using only reads already queued by Linux. Its 0.14% throughput gain
+came with higher p95 latency. Keep single-buffer staging and the
+existing deadline for mapped host writes.
+
+A separate Mac-only probe measured the cost of checking every byte
+against a resident 1 GiB anonymous buffer. The file was warm, held at
+a fixed size and accessed in 512 KiB chunks. Cycled through all six
+orders four times. Median `pread` plus copy took 69.84 ms. Replacing
+the copy with `memcmp` took 75.94 ms. Comparing a resident shared file
+mapping directly took 21.57 ms. Both comparison paths first detected
+four one-byte mapped changes and verified their reversal.
+
+The last figure excludes mapping setup, guest coordination, page
+lookup and concurrent edits. It motivates testing whether unchanged
+pages can survive expiry. A live host file can shrink during the scan.
+Any prototype must handle this safely, bind each comparison to the
+correct file and cached pages, and fall back to a refill on uncertainty.
+
+#### Comparing cached folios on expiry
+
+December 28, 2026. Tested a private request between Linux 7.4
+`fs/fuse/file.c` and Wick on the same M3 Pro. The guest passes locked,
+clean folios using `virtio_fs.c:sg_init_fuse_folios` as input. Each
+request covers up to 128 folios of at most 128 KiB each. The host
+snapshots the headers, checks the handle and uses `pread` to compare
+all bytes against the guest buffers. A live mapping could fault on
+concurrent truncation. A short read or mismatch takes the existing
+invalidation path. The trial retains the one-second deadline and
+invalidates on generation changes.
+
+Restricted comparison to fully resident, page-aligned files from
+1 MiB through 1 GiB. On the full-file path, a 1 GiB scan took 66
+requests. The linked Zig compiler runtime's `memcmp` compared one byte
+per iteration. Its post-idle median was 431.92 ms against 231.52 ms
+for stock Wick. A separate single-worker trial using 16-byte vector
+comparisons took 205.80 ms against 179.60 ms for stock. Launch rates
+were 17,535 and 17,542 MiB/s respectively.
+
+For the final comparison, four host tasks divided each batch into
+disjoint spans with separate 128 KiB staging buffers and joined before
+replying. The regional kernel also tracked which 16 MiB windows still
+needed checking, with one deadline for the whole file. Ran the
+[managed refill benchmark](#managed-bind-refills) in table order,
+then in reverse. Excluded preliminary runs overlapping a build.
+
+| Engine | After idle ms | Repeat ms | Launch median ms | Launch p95 ms | Launches >100 ms | MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Wick | 187.49 | 36.40 | 56.96 | 180.35 | 11 | 14,895 |
+| Compare whole file | 117.49 | 39.03 | 52.92 | 87.62 | 2 | 18,183 |
+| Compare requested regions | 139.28 | 39.53 | 54.91 | 88.26 | 4 | 17,390 |
+| Kiri 0.3.4 HVF | 61.66 | 34.79 | 51.34 | 58.08 | 0 | 19,601 |
+
+Whole-file comparison reduced the post-idle median by 37% and improved
+aggregate throughput by 22% within this series. The stock rate here
+was below the earlier 18,668 MiB/s. The two whole-file VM medians after
+idle were 86.99 and 123.02 ms, while Kiri's were 32.98 and 89.45 ms.
+The first pair can include a cold fill because `sha256sum` can bypass
+the buffered path. Excluding that pair in each VM gives post-idle
+medians of 183.04, 114.05, 136.54 and 39.33 ms in table order.
+
+For a separate partial-read probe, primed and checked every byte of
+the 1 GiB file before each pair, paused 1.1 s and timed two 1 MiB
+`pread` calls at the same offset. Checked the bytes after each timer.
+Used one VM per variant and six offsets including a read crossing the
+16 MiB boundary. These medians are exploratory.
+
+| Engine | First 1 MiB ms | Repeat ms |
+| --- | ---: | ---: |
+| Stock Wick | 30.125 | 0.232 |
+| Compare whole file | 75.650 | 0.113 |
+| Compare requested regions | 4.732 | 0.828 |
+| Kiri 0.3.4 HVF | 0.216 | 0.156 |
+
+Whole-file comparison makes a small read pay for all cached bytes.
+Checking only the requested regions avoids most of that work, at
+the cost of more handoffs between Linux and the host during a full
+scan. The first regional prototype also marked windows beyond EOF
+as pending on files smaller than 1 GiB. A subsequent EOF read could
+discard the cache. Restricted the mask to the file length in a
+separate correctness build.
+
+The [managed bind regression test](../src/wick/harness/generation_binds_test.py)
+passed on stock, whole-file and corrected regional builds. Both prototypes
+also returned the expected SHA-256 digests after six one-byte changes to a
+64 MiB mapped file, shrink, regrowth, restored mtime and replacement.
+The whole-file log showed six comparison misses. The corrected regional
+log showed four. A missing page can force invalidation before comparison.
+The corrected kernel also passed the [folio probe](KERNEL.md#verification-on-apple-silicon).
+
+#### Adaptive verification on sequential reads
+
+December 28, 2026. The next Linux 7.4 prototype checks the requested
+16 MiB windows on expiry. Within the same deadline, it checks up to
+four windows together when a read starts at the end of the preceding
+transfer and the preceding window has been checked. After four checked
+windows it can group 16 windows. The position hint comes from
+`mm/filemap.c:filemap_read` updating `file->f_ra.prev_pos`. It can add
+checks but cannot clear an unchecked bit. The same four-way host ran
+all three comparison builds.
+
+Ran adaptive, stock, fixed regions, whole file and Kiri 0.3.4 HVF,
+then reversed the order. Each fresh VM used 2 CPUs, 8 GiB and the
+same arm64 Alpine image. A static guest probe verified a patterned
+1 GiB bind using 1 MiB reads before timing. This primes the cache even
+when the guest's checksum utility uses small reads. Keep comparisons
+within this series. Each VM ran four post-idle scans after 1.1 s
+pauses, each followed by an immediate reread. The CPU column is the
+mean change in Wick engine process CPU seconds reported by Mac
+`ps` over all eight scans per VM, including the idle periods. The last
+two columns pool 120 separate 1 GiB container launches per variant.
+
+| Variant | Idle scan ms | Repeat ms | First 1 MiB after idle ms | CPU s | Launch p95 ms | MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Wick | 221.11 | 35.97 | 29.67 | 1.62 | 123.83 | 16,344 |
+| Whole file | 120.72 | 36.53 | 67.09 | 1.40 | 87.50 | 18,536 |
+| Fixed 16 MiB | 121.45 | 36.27 | 4.51 | 1.20 | 91.82 | 18,612 |
+| Adaptive | 104.53 | 36.60 | 1.66 | 1.15 | 90.54 | 17,957 |
+| Kiri HVF | 76.32 | 39.09 | 0.20 | — | 53.88 | 19,896 |
+
+The 1 MiB column uses separate verified partial reads at offsets
+0, 1023, 15.5 and 700 MiB after a full prime and 1.1 s pause each.
+The first read uses the same algorithm on fixed and adaptive builds.
+The difference between those columns cannot be assigned to expansion.
+Two adjacent short reads can also trigger extra work. Reading at
+15 MiB then 16 MiB took a median 2.95 ms for the latter on adaptive.
+
+To isolate the grouping decision, ran a second diagnostic kernel with
+one open file and four policies selected by the probe's thread name.
+Each of eight rounds tried each policy once in balanced order after
+1.1 s pauses. Verified every byte before and after the run and checked
+an offset tag per MiB during timing. The final column takes the slowest
+1 MiB call in each scan, then the median across the eight scans.
+
+| Policy | Idle scan ms | Repeat ms | Slowest call ms |
+| --- | ---: | ---: | ---: |
+| Fixed 16 MiB | 147.95 | 38.17 | 3.93 |
+| Adaptive through 64 MiB | 122.69 | 36.79 | 8.42 |
+| Adaptive through 256 MiB | 99.49 | 35.69 | 15.56 |
+| Whole file | 117.71 | 37.72 | 79.00 |
+
+The 256 MiB limit beat fixed regions in seven of eight rounds and
+whole-file comparison in five. The larger groups concentrate delays
+into fewer calls. A full scan typically paused at offsets 0, 16, 80,
+336, 592 and 848 MiB. Fixed regions still led Wick's aggregate launch
+throughput in the separate VM comparison.
+
+The [managed regression test](../src/wick/harness/generation_binds_test.py)
+now jumps past a group of windows and returns to a skipped location.
+Both stock and adaptive passed. In a separate adaptive VM, truncated
+the host file to 80 MiB plus 41 bytes after the first four-window
+comparison. The next comparison rejected the short range. The guest
+returned exactly the shortened length. Two guest readers then completed
+64 reads during a test with 32 shrink and regrowth cycles. Both final
+SHA-256 checks matched. The readers ran in a single exec because the
+second concurrent Docker exec returned HTTP 409.
+
+#### Overlapping verification and guest reads
+
+December 28, 2026. Tested a Linux 7.4 work item per open with one
+speculative job permitted across the VM. After 2 MiB, consecutive
+reads can schedule checks of the next windows. The worker takes the
+inode lock one window at a time. It checks the generation, lease,
+deadline and closing flag before comparing and before clearing a
+pending bit. A failure leaves the bit for the reader. Close signals
+the worker and drains it before FUSE releases the handle. The host
+still uses the same four-way comparison. The deadline stays at one
+second from the start of validation.
+
+Repeated the balanced 32-pass experiment on one file in one VM.
+All background variants check only requested windows on the reader
+thread. The limit below is the maximum extra work in a single job.
+The slowest call column gives the median of eight per-scan maxima.
+The other two latency columns on the right pool all 8,192 individual
+1 MiB reads per policy.
+
+| Policy | Idle scan ms | Slowest call ms | Call p99 ms | Calls over 5 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Synchronous adaptive | 89.46 | 16.44 | 0.285 | 34 |
+| Background 16 MiB | 91.46 | 1.90 | 1.247 | 3 |
+| Background 64 MiB | 95.99 | 2.61 | 1.159 | 3 |
+| Background 256 MiB | 91.76 | 1.88 | 1.208 | 0 |
+
+The guest logged 10,314 entries into the buffered read path while a
+worker was active. Overlap removed most long pauses but introduced
+many shorter waits. Each background variant beat synchronous scanning
+in five of eight rounds. None improved the median scan time.
+
+Ran the 64 MiB background trial, synchronous adaptive, stock Wick and
+Kiri 0.3.4 HVF in that order and then reversed it. Used the same M3 Pro,
+CPU and memory settings, verification, timing and sample counts as the
+[adaptive comparison](#adaptive-verification-on-sequential-reads).
+
+| Variant | Idle scan ms | Repeat ms | First 1 MiB ms | CPU s | Launch p95 ms | MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Wick | 223.79 | 38.91 | 19.04 | 1.57 | 158.39 | 16,362 |
+| Synchronous adaptive | 101.71 | 35.75 | 1.55 | 1.55 | 55.63 | 18,762 |
+| Background 64 MiB | 95.87 | 35.87 | 1.58 | 1.64 | 89.84 | 16,967 |
+| Kiri HVF | 77.18 | 39.64 | 0.20 | — | 53.27 | 20,056 |
+
+Host speed varied. Synchronous post-idle medians were 189.61 and
+78.66 ms across the two VMs. The background medians were 95.87 and
+97.27 ms. Background launch throughput was lower in both run orders.
+
+An edited region triggered repeated failed comparisons. The second
+build stopped speculating on that open file for the remainder of the
+current deadline after a failed comparison. It also limited each job
+to one window. On the same mapped-edit fixture, 31 jobs stopped early
+in the first build and two in the second. Both returned correct data.
+The two changes were tested together.
+
+In another 32-pass rotation, the synchronous median was 135.92 ms.
+Unbound, submitting-vCPU and peer-vCPU workers took 133.85, 135.03
+and 131.75 ms respectively. Placement at submission does not guarantee
+that the reader stays on that CPU. No placement showed a large advantage.
+
+The first background build passed the extended mapped-read test and
+the folio probe. A reader kept its file open after reading 32 MiB.
+On truncation to 80 MiB plus 41 bytes the next transfer returned
+exactly 48 MiB plus 41 bytes. Two readers completed 64 reads across
+32 shrink and regrowth cycles, followed by two matching full digests.
+Three early closes found the worker active. The VM shut down cleanly
+with a running reader container. The test did not establish that a
+comparison was outstanding at the exact instant shutdown began.
+
+Keep the runtime unchanged. The synchronous adaptive build remains
+the stronger experimental choice for launch throughput. Before any
+deployment, test revocation with work in flight and page replacement
+under memory pressure.
+
+#### Comparing against a live Mac mapping
+
+December 28, 2026. Tested a direct comparison between cached guest
+folios and one read-only shared file mapping per export, capped at
+1 GiB. The experimental host uses the same Linux 7.4 adaptive kernel
+and one-second deadline as the synchronous `pread` trial. It checks
+file size before and after dispatch and drops the mapping when the
+descriptor is retired, evicted or reset. Every job joins before the
+reply. A mismatch or guarded fault fails verification.
+
+On the Mac alone, four workers checked a 1 GiB file in 16 MiB
+requests. Median time over twelve passes was 35.15 ms for `pread`
+and comparison, 36.95 ms for mapping and unmapping each request and
+20.48 ms for an already resident mapping. Only reuse saved time.
+
+Ran mapped, adaptive, stock and Kiri 0.3.4 HVF, then reversed order.
+Used the [adaptive test procedure](#adaptive-verification-on-sequential-reads)
+on the same M3 Pro with two CPUs and 8 GiB per VM. Each row pools
+eight pairs of 1 GiB scans, eight partial reads and 120 separate
+launches. CPU seconds cover four scan pairs per VM including sleeps.
+
+| Variant | Idle scan ms | Repeat ms | First 1 MiB ms | CPU s | Launch p95 ms | MiB/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock Wick | 174.69 | 35.53 | 26.22 | 1.385 | 126.06 | 16,389 |
+| Adaptive with pread | 129.01 | 36.63 | 3.88 | 1.380 | 55.93 | 19,260 |
+| Adaptive with mapping | 107.86 | 34.67 | 3.08 | 1.125 | 56.47 | 19,328 |
+| Kiri HVF | 65.91 | 34.77 | 0.07 | — | 52.29 | 20,094 |
+
+Both mapped VMs created one mapping and used it for 666 requests
+without a fallback or fault. The launch throughput difference between
+the adaptive builds changed sign with run order. Kiri's two idle
+medians were 33.53 and 80.32 ms. Cache state after idle is unknown.
+
+In a separate VM, held one file open and rotated four methods in
+balanced order. The first mapped pass lacked a complete comparison
+marker in the initial trial. Repeated the experiment with a four-pass
+warmup. The first mapped pass again lacked that marker. All 32 timed
+passes confirmed exactly 1 GiB compared each. Host time sums the
+comparison calls including dispatch and join. Each method ran once per
+round. The last column counts faster idle scans than four-way `pread`.
+
+| Method | Host ms | Idle scan ms | Repeat ms | Wins out of 8 |
+| --- | ---: | ---: | ---: | ---: |
+| Four-way pread | 43.72 | 95.81 | 34.10 | — |
+| One mapped job | 34.63 | 78.26 | 34.88 | 6 |
+| Two mapped jobs | 34.54 | 104.46 | 34.82 | 7 |
+| Four mapped jobs | 24.73 | 74.02 | 34.92 | 8 |
+
+On macOS 27.2, a separate vnode probe saw `NOTE_ATTRIB` on all three
+read-only shared mappings and all three private mappings. The same
+watch stayed quiet on `pread`, loads and unmap. Wick treats this
+event as a possible edit. A second prototype created the mapping
+before registering the watch and retained every event thereafter.
+In a separate four-VM comparison, this build and its paired `pread`
+control took 109.84 and 113.41 ms after idle, respectively. Launch
+throughput was 18,817 and 19,003 MiB/s. The earlier mapping's two
+idle medians were 120.69 and 67.89 ms. The small pooled advantage
+did not hold in both orders.
+
+The standalone fault test caught 256 truncation faults. During
+two-reader shrink and regrowth tests, three of four runs of the
+original mapped build logged RCU stalls. One stack showed a CPU
+waiting in `fuse_chan_send_bg` during readahead and its peer in
+`do_idle`. The cause remains unresolved. Two matched runs each of
+the `pread` and earlier-mapping builds showed no stalls. Both
+earlier-mapping runs returned exactly 48 MiB plus 41 bytes after
+shortening an open file at 32 MiB to 80 MiB plus 41 bytes. In one
+run four workers reported faults, verification failed and the final
+two digests matched after 32 shrink and regrowth cycles.
+
+Keep this experimental. The diagnostic engine disables Zig's crash
+handler and changes the process-wide SIGBUS disposition. A size check
+can also miss shrink and regrowth between samples. The measurements
+support pursuing a safer comparison mechanism. They do not establish
+snapshot consistency or a reliable launch throughput improvement.
+
+#### Host edit visibility during bind reads
+
+On the same Mac, Kiri 0.3.4 HVF returned the original digest after
+six mapped edits in a separate 64 MiB test. The mapped Wick prototype
+observed each edit. Added a [repeatable freshness probe](../src/wick/harness/managed_bench.py)
+and ran stock Wick, Kiri HVF and the earlier-mapping build, then
+reversed order. The second run added the final close check. Each guest
+used one container and reopened the file for each SHA-256 check,
+reading it in 1 MiB chunks. The host dirtied both pages before priming
+and edited them again while holding the file open.
+
+| Host action before guest check | Stock Wick | Earlier mapping | Kiri HVF |
+| --- | --- | --- | --- |
+| Prime 64 MiB | Current | Current | Current |
+| Change first byte, wait 1.1 s | Current | Current | Prime digest |
+| Change last byte, wait 1.1 s | Current | Current | Prime digest |
+| Wait another 5 s | Current | Current | Prime digest |
+| Flush mapping, wait 1.1 s | Current | Current | Prime digest |
+| Unmap, wait 1.1 s | Current | Current | Current |
+| Write four bytes at 32 MiB, wait 1.1 s | Current | Current | Pre-write digest |
+| Close writer, wait 1.1 s | Current | Current | Current |
+
+The shared steps agreed in both orders. These results establish
+different edit visibility on this workload. They do not identify
+Kiri's cache policy or how much of the timing gap it explains.
+Keep freshness results alongside throughput. The probe records
+expected and observed digests for every step and exits unsuccessfully
+on any mismatch. Wick storage checks also reject guest RCU stalls.
+
+```sh
+out=$(mktemp -d)
+probe=src/wick/harness/managed_bench.py
+python3 -B "$probe" "$out/wick.jsonl" --bind-freshness --wick zig-out/bin/wick
+python3 -B "$probe" "$out/kiri.jsonl" --bind-freshness --kiri-hvf
+```
+
+Local patches, filtered logs, raw measurements and analysis scripts
+are in `zig-out/revalidate/mapped-study.zip`.
+
 ### Refresh locally
 
 Run `task benchmarks` on Apple Silicon with the managed Wick build prerequisites,

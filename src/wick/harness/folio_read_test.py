@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 
+from guest_log import check_guest_log
+
 
 def main(binary):
     with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
@@ -36,10 +38,7 @@ def main(binary):
             print(result.strip())
         finally:
             run("engine", "stop")
-        log = (home / ".wick/wick-engine.log").read_text()
-        if "guest powered off" not in log or any(
-                msg in log for msg in ("BUG:", "Oops:", "WARNING:", "Kernel panic")):
-            raise RuntimeError(log[-2000:])
+        check_guest_log((home / ".wick/wick-engine.log").read_text())
 
 
 if __name__ == "__main__":

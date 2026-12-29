@@ -565,11 +565,15 @@ Kiri reports a 112 ms median from VM creation to agent readiness. Reproduce the 
 
 ### Direct placement probe
 
-Live read-only and writable project mounts use [direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
-for eligible reads. This changes only where the host writes the payload.
-Live handles keep their existing visibility rules. Guest page caching
-remains a separate read-only experiment. Image files, replicas, shared
-uploads, bulk grants and balloon configurations retain staging.
+The serial Wisp probe supports [direct placement](BENCHMARKS.md#direct-placement-into-guest-pages)
+for eligible reads on live read-only and writable project mounts.
+This changes only where the host writes the payload. Live handles keep
+their existing visibility rules. Managed Wick uses host staging with
+the [balanced cache](#balanced-live-binds) on eligible live binds.
+[Managed refill trials](BENCHMARKS.md#managed-bind-refills) found that
+direct placement increased worker time more than it saved in copying.
+Image files, replicas, shared uploads, bulk grants and balloon
+configurations retain staging.
 
 1. While CPUs are parked, the owner validates the split chain, copies
    the request and snapshots up to 128 writable 4 KiB pages. Require

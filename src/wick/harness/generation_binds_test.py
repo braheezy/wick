@@ -1,10 +1,67 @@
 """Managed Mac binds must actually validate cached reads on the shipping kernel."""
+import hashlib
+import mmap
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import time
+
+from guest_log import check_guest_log
+
+
+def check_mapped_reads(run, project):
+    """An unchanged prefix must never renew stale bytes elsewhere in the file."""
+    mib = 1024 * 1024
+    size_mib = 96
+    with (project / "mapped").open("w+b") as stream:
+        stream.truncate(size_mib * mib)
+        with mmap.mmap(stream.fileno(), 0) as view:
+            def check(start, count):
+                # Hash the output of bulk reads. sha256sum's file reads may
+                # be small enough to bypass the guest cache entirely.
+                output = run("exec", "reader", "sh", "-ec",
+                             "set -o pipefail; dd if=/mnt/mapped bs=1M "
+                             f"skip={start} count={count} 2>/dev/null | sha256sum")
+                with memoryview(view)[start * mib:(start + count) * mib] as region:
+                    expected = hashlib.sha256(region).hexdigest()
+                assert output.split()[0] == expected, (start, count, output, expected)
+
+            # Dirty the same mapped pages before filling the cache. Later
+            # stores can escape both metadata checks and vnode events.
+            positions = (16 * mib - 1, 16 * mib, 64 * mib + 7, len(view) - 1)
+            for value, offset in enumerate(positions, 1):
+                view[offset] = value
+            check(0, size_mib)
+            for offset in reversed(positions):
+                view[offset] ^= 0x80
+                time.sleep(1.1)
+                check(0, 1)
+                # End a sequential read early and reopen the file. A
+                # speculative check cannot silently validate a mismatch.
+                check(0, 3)
+                # Continue across a boundary, then jump beyond the next
+                # 64 MiB and return to a skipped location in that range.
+                check(15, 2)
+                check(size_mib - 1, 1)
+                check(64, 1)
+                check(0, size_mib)
+
+        # The guest cached the last page with a nonzero final byte. A
+        # short read must end at the new EOF, including a partial page.
+        # After regrowth the discarded suffix must read back as zeros.
+        tail = (size_mib - 1) * mib
+        for size in (tail + 41, size_mib * mib):
+            stream.truncate(size)
+            time.sleep(1.1)
+            output = run("exec", "reader", "sh", "-ec",
+                         "set -o pipefail; dd if=/mnt/mapped bs=1M "
+                         f"skip={size_mib - 1} 2>/dev/null | sha256sum")
+            expected = hashlib.sha256(bytes(size - tail)).hexdigest()
+            assert output.split()[0] == expected, (size, output, expected)
+
 
 binary = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
@@ -46,6 +103,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         replacement.write_bytes(b"D" * block)
         replacement.replace(data)
         read("reader", "DDDD")
+        check_mapped_reads(run, project)
         run("rm", "-f", "reader")
 
         def launch(source, expected):
@@ -64,6 +122,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     finally:
         run("engine", "stop")
     logs = log.read_text()
+    check_guest_log(logs)
     requests = re.findall(r"project validation_requests=(\d+)", logs)
     assert requests and int(requests[-1]) >= 12, logs[-1500:]
     resumes = re.findall(r"managed bind resumes=(\d+)", logs)
