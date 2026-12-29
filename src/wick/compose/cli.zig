@@ -709,6 +709,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
         .policy, .pull => "missing",
         .workdir => "/tmp",
         .@"env-from-file" => "vars.env",
+        .publish => "18080:80",
         else => "1",
     });
     switch (command) {
@@ -782,6 +783,54 @@ test "Compose run only rebuilds and publishes when requested before the service"
             try t.expect(std.mem.indexOf(u8, request.body, "\"HostIp\":\"0.0.0.0\"") != null);
         }
     }
+}
+
+test "Compose run explicit publish replaces only the temporary service bindings" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "run", "--rm", "-P", "-p", "18081:80", "app" },
+        &.{ "run", "--rm", "-p", "18081:80", "--service-ports", "app" },
+    }) |args| {
+        var invalid: Invocation = .{};
+        try t.expectError(error.ConflictingPublishOptions, invalid.parse(arena, args));
+    }
+    var invalid: Invocation = .{};
+    try t.expectError(error.UnsupportedIP, invalid.parse(arena, &.{ "run", "--rm", "-p", "192.0.2.1:18081:80", "app" }));
+    const project = try model.normalize(arena,
+        \\services:
+        \\  app: {image: alpine, ports: ['18080:80']}
+        \\  side: {image: alpine, ports: ['18083:80']}
+    , .{ .fallback = "probe" });
+    const services = project.object.get("services").?.object;
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "run", "--rm", "-p127.0.0.1:18081:80", "--publish=18082:80/udp", "app", "echo", "--publish", "guest" });
+    try cmd.commands.override(arena, services);
+    try t.expectEqualStrings("--publish", cmd.commands.argv[1]);
+    const side = services.get("side").?.object.get("ports").?.array.items[0].object;
+    try t.expectEqualStrings("18083", side.get("published").?.string);
+    const digest: [64]u8 = @splat('a');
+    const snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = &digest }},
+        .volumes = false,
+        .publish = true,
+        .multiple_ports = true,
+        .export_path = null,
+        .writable = false,
+    };
+    const steps = try plan.reconcile(arena, project.object, snapshot, .run, .{}, "app");
+    const request = steps[0].request.?;
+    try t.expectEqual(2, request.bindings.len);
+    try t.expectEqual(18081, request.bindings[0].host);
+    try t.expectEqual(.loopback, request.bindings[0].address);
+    try t.expectEqual(18082, request.bindings[1].host);
+    try t.expectEqual(.udp, request.bindings[1].protocol);
+    try t.expectEqual(80, request.bindings[1].guest);
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, request.body, .{});
+    try t.expect(body.object.get("HostConfig").?.object.get("AutoRemove").?.bool);
 }
 
 test "Compose run identity overrides only the temporary service" {

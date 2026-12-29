@@ -35,6 +35,7 @@ pub const Options = struct {
     build: bool = false,
     pull_policy: ?@import("startup_pull.zig").Policy = null,
     service_ports: bool = false,
+    published_ports: ?std.json.Array = null,
     env: std.ArrayList(Str) = .empty,
     env_files: std.ArrayList(Str) = .empty,
     target: ?Str = null,
@@ -89,6 +90,7 @@ pub const Options = struct {
                 if (op == .run and !remove) return error.Usage;
                 if (op == .exec and scanner.rest.len == 0) return error.Usage;
                 if (self.labels.count() != 0) try @import("../container/labels.zig").validate(self.labels);
+                try self.normalizePublishedPorts(arena);
                 try selection.targets.put(arena, value, .null);
                 self.target = value;
                 const cmd = try arena.alloc(Str, scanner.rest.len);
@@ -111,6 +113,7 @@ pub const Options = struct {
                     try self.labels.put(arena, value[0..split], .{ .string = value[split + 1 ..] });
                 },
                 .@"service-ports" => self.service_ports = true,
+                .publish => try self.appendPublishedPort(arena, value),
                 .@"no-deps" => selection.dependencies = false,
                 .@"no-tty" => self.no_tty = true,
                 .user => {
@@ -140,6 +143,21 @@ pub const Options = struct {
         return error.Usage;
     }
 
+    fn appendPublishedPort(self: *Options, arena: Allocator, value: Str) !void {
+        if (self.published_ports == null) self.published_ports = std.json.Array.init(arena);
+        const ports = &self.published_ports.?;
+        if (ports.items.len == @import("../network/publish.zig").per_service) return error.TooManyPorts;
+        try ports.append(.{ .string = value });
+    }
+
+    fn normalizePublishedPorts(self: *Options, arena: Allocator) !void {
+        const ports = self.published_ports orelse return;
+        if (self.service_ports) return error.ConflictingPublishOptions;
+        // Compose v5.8.1 cmd/compose/run.go: --publish and --service-ports
+        // are exclusive. Use the same fixed-port specifications as services.
+        try @import("resources.zig").ports(arena, .{ .array = ports });
+    }
+
     fn decimal(comptime T: type, raw: Str) !T {
         for (raw) |ch| if (!std.ascii.isDigit(ch)) return error.Usage;
         return std.fmt.parseInt(T, raw, 10) catch error.Usage;
@@ -163,9 +181,13 @@ pub const Options = struct {
 
     pub fn override(self: Options, arena: Allocator, services: Map) !void {
         const service = &services.getPtr(self.target.?).?.object;
-        // Compose v5.8.1 cmd/compose/run.go. Only an explicit -P retains
-        // the service bindings for normal planner and host preflight checks.
-        if (!self.service_ports) _ = service.orderedRemove("ports");
+        // Compose v5.8.1 cmd/compose/run.go replaces service ports with
+        // explicit --publish mappings. -P retains the service bindings.
+        if (self.published_ports) |ports| {
+            try service.put(arena, "ports", .{ .array = ports });
+        } else if (!self.service_ports) {
+            _ = service.orderedRemove("ports");
+        }
         _ = service.orderedRemove("container_name");
         if (self.name) |name| try service.put(arena, "container_name", .{ .string = name });
         if (self.labels.count() != 0) {

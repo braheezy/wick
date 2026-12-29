@@ -311,9 +311,15 @@ without changing guest output.
 `wick compose run --rm --build -P app` forces the startup build selection
 and retains the service's configured port mappings for the one-off
 container. The long spelling of `-P` is `--service-ports`. Without this
-option the target drops its mappings. Published ports use the same
-loopback restriction and conflict checks as up. Options after the service
-name belong to the guest command.
+option the target drops its mappings. Repeat `-p HOST:TARGET` or
+`--publish HOST:TARGET` to replace the service mappings for the one-off
+container. An explicit IP and `/tcp` or `/udp` suffix are supported.
+These flags are mutually exclusive with `-P`. They use the same fixed-port
+limits, address validation and conflict checks as up. Options after the
+service name belong to the guest command.
+
+Run `python3 -B src/wick/harness/compose_run_publish_test.py zig-out/bin/wick`
+with a signed runtime to verify explicit one-off publishing and cleanup.
 
 ## Compatibility reports
 

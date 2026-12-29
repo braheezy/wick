@@ -977,6 +977,13 @@ port allocation. To publish both protocols on one number use
 `ports: ["5000:5000/tcp", "5000:5000/udp"]`. `wick compose ps`, `docker ps`, `docker port` and inspect
 report active bindings. Rebuild the Wick client and engine together.
 
+For a one-off run, `wick compose run --rm -p 127.0.0.1:8089:80 web`
+replaces the service's declared mappings with the requested binding.
+Repeat the flag for multiple fixed TCP or UDP mappings. Use `-P` to retain
+the service mappings instead. The two options are mutually exclusive.
+Other services keep their configured bindings, and the temporary listeners
+are released when the one-off container exits.
+
 Planning detects duplicate assignments and accounts for retained services
 outside the file. Before applying a plan, `up` probes new host ports on
 the Mac. A different process can acquire a port between preflight and start.
