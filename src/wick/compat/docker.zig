@@ -10,7 +10,8 @@ const Invocation = @This();
 handler: schema.Handler,
 target: schema.Command,
 args: Args,
-environment: @import("../runtime/env_file.zig").Input = .{},
+environment: @import("../runtime/kv_file.zig").Input = .{},
+labels: @import("../runtime/kv_file.zig").Input = .{},
 
 pub fn parse(arena: std.mem.Allocator, args: Args) !Invocation {
     return parseReporting(arena, args, null);
@@ -31,7 +32,8 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
 
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     var pull_index: ?usize = null;
-    var environment: @import("../runtime/env_file.zig").Input = .{};
+    var environment: @import("../runtime/kv_file.zig").Input = .{};
+    var labels: @import("../runtime/kv_file.zig").Input = .{};
     while (try scanner.next()) |token| {
         if (token.id) |id| {
             if (id == .env or id == .@"env-file") {
@@ -39,6 +41,14 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                     try environment.flags.append(arena, token.value);
                 } else {
                     try environment.files.append(arena, token.value);
+                }
+                continue;
+            }
+            if ((target == .run or target == .create) and (id == .label or id == .@"label-file")) {
+                if (id == .label) {
+                    try labels.flags.append(arena, token.value);
+                } else {
+                    try labels.files.append(arena, token.value);
                 }
                 continue;
             }
@@ -68,7 +78,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     if (pull_index) |index| {
         _ = try @import("../runtime/pull_policy.zig").Policy.parse(argv.items[index]);
     }
-    return .{ .handler = matched.handler, .target = target, .args = argv.items, .environment = environment };
+    return .{ .handler = matched.handler, .target = target, .args = argv.items, .environment = environment, .labels = labels };
 }
 
 test "Docker aliases canonicalize before handler dispatch" {
@@ -179,4 +189,18 @@ test "Docker diagnostics identify nested commands and rejected flags without val
         try t.expect(std.mem.find(u8, out.buffered(), expected) != null);
         try t.expect(std.mem.find(u8, out.buffered(), "private") == null);
     }
+}
+
+test "Docker label files and flags respect the image boundary" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try parse(arena.allocator(), &.{ "container", "create", "-l", "x=explicit", "--label-file=first", "--label-file", "second", "alpine", "echo", "--label-file", "guest" });
+    try t.expectEqual(2, result.labels.files.items.len);
+    try t.expectEqualStrings("first", result.labels.files.items[0]);
+    try t.expectEqualStrings("second", result.labels.files.items[1]);
+    try t.expectEqualStrings("x=explicit", result.labels.flags.items[0]);
+    const expected: Args = &.{ "create", "alpine", "echo", "--label-file", "guest" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
 }

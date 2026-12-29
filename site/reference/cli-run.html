@@ -15,3 +15,4 @@ wick run --rm --secret id=key,src=key.txt,type=env,target=API_KEY alpine</pre>
     <tr><th scope="row"><code>uid=N,gid=N,mode=OCTAL</code></th><td>File ownership and permissions.</td></tr>
   </tbody>
 </table>
+<p>Use repeated <code>--label-file FILE</code> flags with <code>run</code> or <code>create</code> to load literal labels. Explicit <code>-l</code> flags take precedence over file entries.</p>

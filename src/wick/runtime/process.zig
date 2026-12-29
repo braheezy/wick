@@ -132,9 +132,6 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         try o.publish(a, value);
     } else if (eq(u8, key, "--pid")) {
         o.pid = value;
-    } else if (eq(u8, key, "--label") or eq(u8, key, "-l")) {
-        const k = std.mem.sliceTo(value, '=');
-        try o.labels.put(a, k, .{ .string = if (k.len == value.len) "" else value[k.len + 1 ..] });
     } else if (!eq(u8, key, "--platform") or !eq(u8, value, "linux/arm64")) return error.InvalidRunOption;
 }
 
@@ -176,9 +173,10 @@ pub fn attach(a: A, path: Str, args: []const Str, r: *client.Response) !u8 {
     return options.foreground(a, path, id, r, false);
 }
 
-pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, process_env: std.ArrayList(Str)) !u8 {
+pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, metadata: @import("kv_file.zig").Metadata) !u8 {
     var o = Options{};
-    o.opts.env = process_env;
+    o.opts.env = metadata.environment;
+    o.labels = metadata.labels;
     const exec = eq(u8, args[0], "exec");
     const create = eq(u8, args[0], "create");
     var i: usize = 1;

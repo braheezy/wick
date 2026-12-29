@@ -255,6 +255,18 @@ and process environment entries at 64.
 Run `python3 -B src/wick/harness/docker_env_file_test.py zig-out/bin/wick`
 with a signed runtime to compare native and stock Docker CLI behavior.
 
+### Docker label files
+
+Docker run and create, including their container aliases, accept repeated
+`--label-file FILE` flags. They use the same literal parsing and file limits
+as environment files. Bare names in label files are skipped. Explicit
+`--label KEY` assigns an empty value. Later files override earlier files and
+explicit labels take precedence regardless of flag placement. Container
+label count, JSON size and Compose identity validation still apply.
+
+Run `python3 -B src/wick/harness/docker_label_file_test.py zig-out/bin/wick`
+with a signed runtime to compare native and stock Docker CLI behavior.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys

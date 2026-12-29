@@ -9,8 +9,9 @@ pub fn supports(name: Str) bool {
 }
 
 // The fixed-buffer fast path handles disposable foreground runs and secrets.
-// Other launches use process.zig for attachment and terminal handling.
-pub fn fastRun(args: []const [:0]const u8) bool {
+// Other launches, including labelled runs without secrets, use process.zig
+// for attachment and terminal handling.
+pub fn fastRun(args: []const [:0]const u8, has_labels: bool) bool {
     var remove = false;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -25,17 +26,19 @@ pub fn fastRun(args: []const [:0]const u8) bool {
             i += 1;
         } else if (std.mem.eql(u8, arg, "--network=none")) {
             continue;
-        } else return remove and !std.mem.startsWith(u8, arg, "-");
+        } else return remove and !has_labels and !std.mem.startsWith(u8, arg, "-");
     }
     return true;
 }
 
 test "native foreground run preserves option-like command arguments" {
-    try std.testing.expect(fastRun(&.{ "--rm", "alpine", "echo", "-d" }));
-    try std.testing.expect(!fastRun(&.{ "--rm", "-d", "alpine" }));
-    try std.testing.expect(!fastRun(&.{"alpine"}));
-    try std.testing.expect(fastRun(&.{ "--rm", "--pull", "never", "alpine" }));
-    try std.testing.expect(!fastRun(&.{ "--pull", "always", "-d", "alpine" }));
+    try std.testing.expect(fastRun(&.{ "--rm", "alpine", "echo", "-d" }, false));
+    try std.testing.expect(!fastRun(&.{ "--rm", "-d", "alpine" }, false));
+    try std.testing.expect(!fastRun(&.{"alpine"}, false));
+    try std.testing.expect(fastRun(&.{ "--rm", "--pull", "never", "alpine" }, false));
+    try std.testing.expect(!fastRun(&.{ "--pull", "always", "-d", "alpine" }, false));
+    try std.testing.expect(!fastRun(&.{ "--rm", "alpine" }, true));
+    try std.testing.expect(fastRun(&.{ "--rm", "--secret", "id=probe,env=PROBE", "alpine" }, true));
     try std.testing.expect(!supports("context"));
 }
 
@@ -62,7 +65,7 @@ pub fn validateName(name: Str) !void {
     if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidName;
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidName;
 }
-pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker.zig"), process_env: std.ArrayList(Str)) !void {
+pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker.zig"), metadata: @import("kv_file.zig").Metadata) !void {
     const host = env.getPosix("DOCKER_HOST") orelse try @import("local.zig").manage(a, env, .start);
     if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
     const path = host[7..];
@@ -72,7 +75,7 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
     switch (invocation.target) {
         .inspect, .info, .version, .@"container inspect", .@"image inspect", .@"network inspect", .@"volume inspect" => try @import("inspect.zig").run(a, path, r, list),
         .attach => std.process.exit(try @import("process.zig").attach(a, path, list[1..], r)),
-        .run, .create, .exec => std.process.exit(try @import("process.zig").run(a, env, path, list, r, process_env)),
+        .run, .create, .exec => std.process.exit(try @import("process.zig").run(a, env, path, list, r, metadata)),
         .pull => {
             var count: usize = 0;
             for (list[1..]) |image| {

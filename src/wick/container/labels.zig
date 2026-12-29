@@ -6,12 +6,18 @@ const Map = std.json.ObjectMap;
 const Str = []const u8;
 
 pub const bytes_max = 4096;
-const count_max = 128;
+pub const count_max = 128;
 // A single Darwin page per small label map would dominate dense pools.
 const storage = std.heap.smp_allocator;
 
 pub fn validate(map: Map) !void {
     return validateMap(map, false);
+}
+
+// Validate client input before sending it to the engine. The engine
+// separately verifies external Compose identity against the container name.
+pub fn validateInput(map: Map) !void {
+    return validateMap(map, true);
 }
 
 fn validateMap(map: Map, external: bool) !void {
