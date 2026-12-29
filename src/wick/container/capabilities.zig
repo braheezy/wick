@@ -6,6 +6,7 @@ const linux = std.os.linux;
 const Str = []const u8;
 const Set = @This();
 const names = [_]Str{ "NET_ADMIN", "NET_BIND_SERVICE", "SYS_NICE", "SYS_TIME" };
+pub const supported_count = names.len;
 pub const supported = blk: {
     var result: u32 = 0;
     for (names) |name| result |= bit(name);
@@ -36,12 +37,21 @@ pub fn parse(items: []const Str) !Set {
     return result;
 }
 
-pub fn jsonStringify(self: Set, writer: *std.json.Stringify) !void {
-    try writer.beginArray();
+pub fn values(self: Set, buffer: *[supported_count]Str) []const Str {
+    std.debug.assert(self.mask & ~supported == 0);
+    var count: usize = 0;
     inline for (names) |name| {
-        if (self.mask & bit(name) != 0) try writer.write(name);
+        if (self.mask & bit(name) != 0) {
+            buffer[count] = name;
+            count += 1;
+        }
     }
-    try writer.endArray();
+    return buffer[0..count];
+}
+
+pub fn jsonStringify(self: Set, writer: *std.json.Stringify) !void {
+    var buffer: [supported_count]Str = undefined;
+    try writer.write(self.values(&buffer));
 }
 
 test "additions normalize aliases, deduplicate and reject unreviewed capabilities" {

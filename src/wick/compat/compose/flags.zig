@@ -735,8 +735,8 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .build, .kind = .boolean, .handled = true },
-            .{ .id = .@"cap-add", .kind = .many },
-            .{ .id = .@"cap-drop", .kind = .many },
+            .{ .id = .@"cap-add", .kind = .many, .handled = true },
+            .{ .id = .@"cap-drop", .kind = .many, .handled = true },
             .{ .id = .detach, .kind = .boolean, .short = 'd' },
             .{ .id = .@"dry-run", .kind = .boolean },
             .{ .id = .entrypoint, .handled = true },

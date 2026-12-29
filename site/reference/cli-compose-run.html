@@ -5,5 +5,6 @@
 <p>Use <code>--name NAME</code> to assign a temporary container name and repeat <code>-l KEY=VALUE</code> to override service labels.</p>
 <p>Use <code>-e KEY</code> to inherit a project or shell value, <code>-e KEY=VALUE</code> to override it, or <code>--env-from-file FILE</code> to load command environment values.</p>
 <p>Use repeated <code>-p HOST:TARGET</code> or <code>--publish HOST:TARGET</code> flags to assign fixed one-off port mappings, including explicit IPv4 loopback addresses and TCP or UDP suffixes. Use <code>-P</code> to retain the service mappings instead.</p>
+<p>Repeat <code>--cap-add NAME</code> to add reviewed Linux capabilities to this run, or use <code>--cap-drop ALL</code> to drop implicit image initialization privileges.</p>
 <h2>Examples</h2>
 <pre>wick compose run --rm app ./test</pre>

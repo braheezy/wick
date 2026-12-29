@@ -4,6 +4,7 @@ const std = @import("std");
 const wire = @import("wire.zig");
 const plan = @import("plan.zig");
 const stream = @import("stream.zig");
+const Capabilities = @import("../container/capabilities.zig");
 const Str = []const u8;
 const Map = std.json.ObjectMap;
 const Allocator = std.mem.Allocator;
@@ -36,6 +37,8 @@ pub const Options = struct {
     pull_policy: ?@import("startup_pull.zig").Policy = null,
     service_ports: bool = false,
     published_ports: ?std.json.Array = null,
+    cap_add: Capabilities = .{},
+    cap_drop_all: bool = false,
     env: std.ArrayList(Str) = .empty,
     env_files: std.ArrayList(Str) = .empty,
     target: ?Str = null,
@@ -87,16 +90,7 @@ pub const Options = struct {
         while (try scanner.next()) |token| {
             const value = token.value;
             const flag = token.id orelse {
-                if (op == .run and !remove) return error.Usage;
-                if (op == .exec and scanner.rest.len == 0) return error.Usage;
-                if (self.labels.count() != 0) try @import("../container/labels.zig").validate(self.labels);
-                try self.normalizePublishedPorts(arena);
-                try selection.targets.put(arena, value, .null);
-                self.target = value;
-                const cmd = try arena.alloc(Str, scanner.rest.len);
-                for (cmd, scanner.rest) |*dst, src| dst.* = src;
-                self.argv = cmd;
-                return;
+                return self.finishProcess(arena, op, selection, value, scanner.rest, remove);
             };
             switch (flag) {
                 .index => try self.setIndex(value),
@@ -114,6 +108,11 @@ pub const Options = struct {
                 },
                 .@"service-ports" => self.service_ports = true,
                 .publish => try self.appendPublishedPort(arena, value),
+                .@"cap-add" => try self.cap_add.add(value),
+                .@"cap-drop" => {
+                    if (!std.ascii.eqlIgnoreCase(value, "ALL")) return error.UnsupportedCapabilityDrop;
+                    self.cap_drop_all = true;
+                },
                 .@"no-deps" => selection.dependencies = false,
                 .@"no-tty" => self.no_tty = true,
                 .user => {
@@ -141,6 +140,26 @@ pub const Options = struct {
             }
         }
         return error.Usage;
+    }
+
+    fn finishProcess(
+        self: *Options,
+        arena: Allocator,
+        op: plan.Command,
+        selection: *@import("profiles.zig").Selection,
+        target: Str,
+        args: []const [:0]const u8,
+        remove: bool,
+    ) !void {
+        if (op == .run and !remove) return error.Usage;
+        if (op == .exec and args.len == 0) return error.Usage;
+        if (self.labels.count() != 0) try @import("../container/labels.zig").validate(self.labels);
+        try self.normalizePublishedPorts(arena);
+        try selection.targets.put(arena, target, .null);
+        self.target = target;
+        const cmd = try arena.alloc(Str, args.len);
+        for (cmd, args) |*dst, src| dst.* = src;
+        self.argv = cmd;
     }
 
     fn appendPublishedPort(self: *Options, arena: Allocator, value: Str) !void {
@@ -179,8 +198,30 @@ pub const Options = struct {
         try self.env.appendSlice(vars.arena, pairs);
     }
 
+    // Compose v5.8.1 pkg/compose/run.go applyRunOptions merges CLI additions
+    // and drops into the target service. Wick accepts only ALL as a drop and
+    // explicit reviewed additions, so the two supported sets cannot overlap.
+    fn overrideCapabilities(self: Options, arena: Allocator, service: *Map) !void {
+        if (self.cap_add.mask != 0) {
+            var merged = self.cap_add;
+            if (service.get("cap_add")) |caps| {
+                for (caps.array.items) |item| try merged.add(item.string);
+            }
+            var buffer: [Capabilities.supported_count]Str = undefined;
+            var additions = std.json.Array.init(arena);
+            for (merged.values(&buffer)) |name| try additions.append(.{ .string = name });
+            try service.put(arena, "cap_add", .{ .array = additions });
+        }
+        if (self.cap_drop_all) {
+            var drops = std.json.Array.init(arena);
+            try drops.append(.{ .string = "ALL" });
+            try service.put(arena, "cap_drop", .{ .array = drops });
+        }
+    }
+
     pub fn override(self: Options, arena: Allocator, services: Map) !void {
         const service = &services.getPtr(self.target.?).?.object;
+        try self.overrideCapabilities(arena, service);
         // Compose v5.8.1 cmd/compose/run.go replaces service ports with
         // explicit --publish mappings. -P retains the service bindings.
         if (self.published_ports) |ports| {

@@ -321,6 +321,10 @@ service name belong to the guest command.
 Run `python3 -B src/wick/harness/compose_run_publish_test.py zig-out/bin/wick`
 with a signed runtime to verify explicit one-off publishing and cleanup.
 
+One-off Compose runs also accept `--cap-add NAME` and `--cap-drop ALL`.
+They merge with the service's configured capabilities using the
+[supported capability set](COMPOSE.md#linux-capabilities).
+
 ## Compatibility reports
 
 The [compatibility guide](COMPAT.md) is generated. The README uses only

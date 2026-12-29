@@ -710,6 +710,8 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
         .workdir => "/tmp",
         .@"env-from-file" => "vars.env",
         .publish => "18080:80",
+        .@"cap-add" => "NET_BIND_SERVICE",
+        .@"cap-drop" => "ALL",
         else => "1",
     });
     switch (command) {
@@ -831,6 +833,56 @@ test "Compose run explicit publish replaces only the temporary service bindings"
     try t.expectEqual(80, request.bindings[1].guest);
     const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, request.body, .{});
     try t.expect(body.object.get("HostConfig").?.object.get("AutoRemove").?.bool);
+}
+
+test "Compose run capability overrides merge only into the temporary service" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "run", "--rm", "--cap-add=SYS_ADMIN", "app" },
+        &.{ "run", "--rm", "--cap-add=ALL", "app" },
+    }) |args| {
+        var invalid: Invocation = .{};
+        try t.expectError(error.UnsupportedCapability, invalid.parse(arena, args));
+    }
+    var invalid: Invocation = .{};
+    try t.expectError(error.UnsupportedCapabilityDrop, invalid.parse(arena, &.{ "run", "--rm", "--cap-drop=NET_ADMIN", "app" }));
+    const project = try model.normalize(arena,
+        \\services:
+        \\  app: {image: alpine, cap_add: [SYS_NICE]}
+        \\  side: {image: alpine, cap_add: [NET_ADMIN]}
+    , .{ .fallback = "probe" });
+    const services = project.object.get("services").?.object;
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "run", "--rm", "--cap-add=cap_net_bind_service", "--cap-add", "SYS_NICE", "--cap-drop=all", "app", "echo", "--cap-add", "guest" });
+    try cmd.commands.override(arena, services);
+    try t.expectEqualStrings("--cap-add", cmd.commands.argv[1]);
+    const side = services.get("side").?.object;
+    try t.expectEqualStrings("NET_ADMIN", side.get("cap_add").?.array.items[0].string);
+    try t.expect(!side.contains("cap_drop"));
+    const digest: [64]u8 = @splat('a');
+    var snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = &digest }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    try t.expectError(error.CapabilitiesUnavailable, plan.reconcile(arena, project.object, snapshot, .run, .{}, "app"));
+    snapshot.capabilities = true;
+    const steps = try plan.reconcile(arena, project.object, snapshot, .run, .{}, "app");
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, steps[0].request.?.body, .{});
+    const host = body.object.get("HostConfig").?.object;
+    const added = host.get("CapAdd").?.array.items;
+    try t.expectEqual(2, added.len);
+    try t.expectEqualStrings("NET_BIND_SERVICE", added[0].string);
+    try t.expectEqualStrings("SYS_NICE", added[1].string);
+    const dropped = host.get("CapDrop").?.array.items;
+    try t.expectEqual(1, dropped.len);
+    try t.expectEqualStrings("ALL", dropped[0].string);
 }
 
 test "Compose run identity overrides only the temporary service" {
