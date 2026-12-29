@@ -265,8 +265,7 @@ def launches(bench, client=None):
 
         bench.measure("native.run", native)
         bench.measure("api.attached", lambda: attached(bench))
-    if bench.mode == "wick":
-        paced(bench)  # Wick's attached probe expects Docker API 1.52.
+        paced(bench)
 
 
 def workloads(bench):
@@ -275,6 +274,10 @@ def workloads(bench):
         bench.measure("api.exec", bench.execute, check=bench.inspect)
         script = 'i=0; while [ "$i" -lt 500 ]; do (exit 0); i=$((i+1)); done'
         bench.measure("fork", lambda: bench.cli("exec", bench.holder, "sh", "-ec", script))
+    # The API 1.52 pacing probe runs only on Wick and affects the first
+    # exec batch. Give both engines the same lead-in to exec and fork.
+    if bench.mode == "wick":
+        paced(bench)
     bench.storage("bind", str(bench.project))
     mount = str(bench.project) + ":/d"
     script = 'test "$(stat -c %s /d/f)" = 1073741824; dd if=/d/f of=/dev/null bs=1M 2>/dev/null'

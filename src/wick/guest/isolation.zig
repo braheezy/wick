@@ -93,6 +93,69 @@ const self_nice = [_]Instruction{
     .{ .code = bpf.RET, .k = deny },
     .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
 };
+
+// Linux 7.4 kernel/seccomp.c, seccomp_cache_prepare_bitmap and
+// seccomp_is_const_allow. At installation Linux interprets the filter for
+// each syscall number. Keep the argument guards first, then search only
+// the boundaries where the unconditional decision changes.
+const at_least = bpf.JMP | bpf.JGE;
+const decisions = blk: {
+    var last: usize = 0;
+    for (allowed) |call| last = @max(last, @backingInt(call));
+    // The final false entry closes the last allowed range.
+    var table: [last + 2]bool = @splat(false);
+    for (allowed) |call| table[@backingInt(call)] = true;
+    break :blk table;
+};
+
+const boundaries = blk: {
+    var numbers: [decisions.len]u32 = @splat(0);
+    var count: usize = 0;
+    for (1..decisions.len) |nr| {
+        if (decisions[nr] == decisions[nr - 1]) continue;
+        numbers[count] = nr;
+        count += 1;
+    }
+    break :blk numbers[0..count].*;
+};
+
+fn syscallChecks() [boundaries.len]Instruction {
+    // Lay out each subtree as pivot, lower subtree, upper subtree.
+    // Each boundary consumes one instruction. Empty branches jump
+    // directly to the two trailing returns (deny, allow).
+    const Span = struct { begin: usize, end: usize };
+    const count = boundaries.len;
+    // SAFETY: Each parent initializes both nonempty subtrees before visiting them.
+    var spans: [count]Span = undefined;
+    // SAFETY: The loop fills one instruction for every boundary at compile time.
+    var checks: [count]Instruction = undefined;
+    spans[0] = .{ .begin = 0, .end = count };
+    for (&checks, 0..) |*check, i| {
+        const span = spans[i];
+        std.debug.assert(span.begin < span.end and span.end <= count);
+        const mid = span.begin + (span.end - span.begin) / 2;
+        const nr = boundaries[mid];
+        const next = i + 1;
+        var lower = count + @as(usize, @intFromBool(decisions[nr - 1]));
+        var upper = count + @as(usize, @intFromBool(decisions[nr]));
+        if (span.begin < mid) {
+            lower = next;
+            spans[lower] = .{ .begin = span.begin, .end = mid };
+        }
+        if (mid + 1 < span.end) {
+            upper = next + (mid - span.begin);
+            spans[upper] = .{ .begin = mid + 1, .end = span.end };
+        }
+        check.* = .{
+            .code = at_least,
+            .k = nr,
+            .jt = @intCast(upper - next),
+            .jf = @intCast(lower - next),
+        };
+    }
+    return checks;
+}
+
 const filter = blk: {
     const prefix = [_]Instruction{
         .{ .code = load, .k = @offsetOf(seccomp.data, "arch") },
@@ -123,10 +186,7 @@ const filter = blk: {
         .{ .code = bpf.RET, .k = deny },
         .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
     };
-    var checks: [allowed.len]Instruction = undefined;
-    for (allowed, 0..) |call, index| {
-        checks[index] = .{ .code = equal, .k = @backingInt(call), .jt = allowed.len - index };
-    }
+    const checks = syscallChecks();
     break :blk prefix ++ checks ++ [_]Instruction{
         .{ .code = bpf.RET, .k = deny },
         .{ .code = bpf.RET, .k = seccomp.RET.ALLOW },
@@ -172,7 +232,7 @@ comptime {
     std.debug.assert(@sizeOf(Program) == 16 and @offsetOf(Program, "filter") == 8);
     std.debug.assert(@sizeOf(seccomp.data) == 64 and @offsetOf(seccomp.data, "arg0") == 16);
     std.debug.assert(arch == 0xc00000b7 and @backingInt(Sys.clone) == 220);
-    std.debug.assert(allowed.len <= std.math.maxInt(u8));
+    std.debug.assert(boundaries.len > 0 and boundaries.len <= std.math.maxInt(u8));
 }
 
 // Linux 6.12.121 include/uapi/linux/capability.h. Image init can prepare
@@ -276,6 +336,7 @@ fn evaluateArgs(code: []const Instruction, machine: u32, number: u32, args: [3]u
                 else => return error.InvalidLoad,
             },
             bpf.ALU | bpf.AND => accumulator &= inst.k,
+            at_least => pc += if (accumulator >= inst.k) inst.jt else inst.jf,
             equal => pc += if (accumulator == inst.k) inst.jt else inst.jf,
             bits => pc += if (accumulator & inst.k != 0) inst.jt else inst.jf,
             bpf.RET => return inst.k,
@@ -372,4 +433,49 @@ test "capability filters preserve routes, shared clock and self-only nice" {
     try t.expectEqual(deny, try evaluateArgs(code, arch, @backingInt(Sys.setpriority), .{ 0, 1, 0 }));
     try t.expectEqual(deny, try evaluateArgs(code, arch, @backingInt(Sys.setpriority), .{ 1, 0, 0 }));
     try t.expectEqual(deny, try evaluate(arch, @backingInt(Sys.setpriority), 0));
+}
+
+// Reconstruct the previous linear suffix independently of the boundary
+// generator. Compare all policy variants, including calls between ranges.
+test "syscall search preserves the linear filter for every capability variant" {
+    const t = std.testing;
+    const admin = @as(u32, 1) << linux.CAP.NET_ADMIN;
+    const nice = @as(u32, 1) << linux.CAP.SYS_NICE;
+    const files = @as(u32, 1) << linux.CAP.SETFCAP;
+    const masks = [_]u32{
+        0,     admin,         nice,         admin | nice,
+        files, files | admin, files | nice, files | admin | nice,
+    };
+    const inputs = [_][3]u32{
+        @splat(0),
+        .{ clone.NEWNS, linux.SIOCADDRT, linux.S.IFCHR },
+        .{ 17, linux.SIOCDELRT, linux.S.IFIFO | 0o600 },
+    };
+    for (masks) |mask| {
+        const code = programFor(mask);
+        const prefix = code.len - boundaries.len - 2;
+        // SAFETY: Only the initialized prefix, comparisons and two returns are evaluated.
+        var linear: [both_filter.len + file_caps.len + allowed.len]Instruction = undefined;
+        @memcpy(linear[0..prefix], code[0..prefix]);
+        for (allowed, 0..) |call, i| {
+            linear[prefix + i] = .{
+                .code = equal,
+                .k = @intCast(@backingInt(call)),
+                .jt = @intCast(allowed.len - i),
+            };
+        }
+        const end = prefix + allowed.len;
+        linear[end] = .{ .code = bpf.RET, .k = deny };
+        linear[end + 1] = .{ .code = bpf.RET, .k = seccomp.RET.ALLOW };
+        for (0..@max(512, decisions.len)) |i| {
+            const nr: u32 = @intCast(i);
+            for (inputs) |args| {
+                const expected = try evaluateArgs(linear[0 .. end + 2], arch, nr, args);
+                try t.expectEqual(expected, try evaluateArgs(code, arch, nr, args));
+            }
+        }
+        for ([_]u32{ 0x7fffffff, 0x80000000, 0xffffffff }) |nr| {
+            try t.expectEqual(deny, try evaluateArgs(code, arch, nr, @splat(0)));
+        }
+    }
 }

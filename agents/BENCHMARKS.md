@@ -286,6 +286,81 @@ python3 -B "$probe" "$out/wick.jsonl" --launch --wick zig-out/bin/wick
 python3 -B "$probe" "$out/kiri.jsonl" --launch --kiri-hvf
 ```
 
+### API exec and test order
+
+December 28, 2026. API exec times two requests against an Alpine
+`sleep 300` container with networking disabled. The first creates an
+exec for `true`. The second starts it and waits for the attached stream
+to close. Each sample checks the exit status outside the timer.
+
+The original full suite ran a Wick-only attached launch probe between
+API lifecycle and exec. It ran 33 launches back to back and another 33
+with a 20 ms gap. Kiri went straight from lifecycle to the sleeping
+container. The [managed runner](../src/wick/harness/managed_bench.py)
+now runs the Wick probe after exec and fork. The launch-only option
+still includes the probe.
+
+To check the effect, run four fresh VMs per build, one at a time.
+Within each Wick VM run four batches, each starting with API lifecycle
+and creating a fresh sleeping container for exec. Insert the extra
+probe before the container in batches 2 and 3, reversing the order
+on alternate VMs. Use three warmups and 30 timed execs per batch.
+Kiri uses the shared sequence in all batches. The table pools 240
+execs per Wick condition and 480 for Kiri. All times are microseconds.
+
+| Build | Shared order median | Shared order p95 | After probe median | After probe p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Archived block build, Linux 6.12.121 | 620 | 724 | 665 | 927 |
+| Wick `cca5a3c`, Linux 7.4 | 693 | 1,473 | 840 | 2,098 |
+| Wick `dc4a076`, Linux 7.4 | 688 | 810 | 739 | 1,020 |
+| Kiri 0.3.4 HVF | 590 | 719 | — | — |
+
+The extra probe raised the median on three of four current Wick VMs.
+In the shared sequence the median create and start times were 111 and
+576 µs on current Wick, 104 and 515 µs on the archived build, and 97
+and 489 µs on Kiri. The builds differ in both kernel and runtime.
+
+A separate rotation kept the original order and repeated four batches
+on one sleeping container per VM. Across four VMs each, the first
+batch median on current Wick was 732 µs and the next three pooled at
+658 µs. The archived build measured 714 and 667 µs respectively.
+Keep the first batch visible when reporting repeated exec timings.
+
+Two complete runs per engine with the updated order measured 713 µs
+median and 838 µs p95 for Wick, 679 µs median and 865 µs p95 for Kiri
+HVF (60 execs each). Both used Docker 29.10.2, 2 vCPUs and 8 GiB on
+the same M3 Pro. This change only affects benchmark order. Compare
+the builds within each rotation before attributing a change to exec.
+
+### API exec with a shorter seccomp filter
+
+December 28, 2026. Linux 7.4 `kernel/seccomp.c` in
+`seccomp_cache_prepare_bitmap` evaluates the filter for each syscall
+number during installation. Wick now generates a balanced search over
+87 boundaries from the same 195 unconditional allow entries. After the
+architecture and argument checks, a lookup takes at most seven comparisons.
+
+Compared managed ReleaseSafe builds on the same M3 Pro with Linux 7.4,
+Docker 29.10.2, 2 vCPUs and 8 GiB. Ran fresh VMs one at a time in order
+of updated Wick, baseline Wick, Kiri HVF twice, baseline Wick, updated
+Wick. Each ran the shared launch and lifecycle rows, then five batches
+of `api.exec` on one sleeping Alpine container. Each batch had three
+warmups and 30 timed calls with exit status checked after timing.
+Times in µs pool two VMs per row. The first 60 calls are included
+in the 300 total.
+
+| Build | First batch median | First batch p95 | All median | All p95 | Under 600 µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Wick `dc4a076` | 650 | 742 | 627 | 707 | 41/300 |
+| Wick with balanced filter | 498 | 557 | 471 | 537 | 298/300 |
+| Kiri 0.3.4 HVF | 543 | 616 | 567 | 653 | 225/300 |
+
+Wick's median create time moved from 100 to 98 µs. Attached start
+fell from 524 to 370 µs. Phase medians are calculated independently.
+An earlier four-VM comparison with the same filter and 300 calls per
+build measured 677 µs before and 506 µs after, with p95 of 743 and
+583 µs respectively.
+
 ### Isolating buffered reads
 
 December 27–28, 2026. Apple M3 Pro, 2 vCPUs and 8 GiB per VM, Docker
