@@ -26,6 +26,23 @@ pub fn parse(text: Str) !Policy {
     return .{ .mode = .@"on-failure", .limit = limit };
 }
 
+// Docker CLI v29.10.2 opts/parse.go ParseRestartPolicy accepts an empty
+// policy or retry suffix, and signed decimal syntax. The engine wire format
+// bounds the count and enforces policy-specific semantics.
+pub fn parseDocker(text: Str) !Policy {
+    if (text.len == 0) return .{};
+    const name = std.mem.sliceTo(text, ':');
+    if (name.len == 0) return error.InvalidRestartPolicy;
+    if (name.len == text.len) return fromWire(.{ .Name = name });
+    const raw = text[name.len + 1 ..];
+    if (raw.len == 0) return fromWire(.{ .Name = name });
+    const digits = if (raw[0] == '+' or raw[0] == '-') raw[1..] else raw;
+    for (digits) |digit| if (!std.ascii.isDigit(digit)) return error.InvalidRestartPolicy;
+    const signed = std.fmt.parseInt(i64, raw, 10) catch return error.InvalidRestartPolicy;
+    const limit = std.math.cast(u32, signed) orelse return error.InvalidRestartPolicy;
+    return fromWire(.{ .Name = name, .MaximumRetryCount = limit });
+}
+
 pub fn fromWire(value: Wire) !Policy {
     const mode = if (value.Name.len == 0) Mode.no else std.meta.stringToEnum(Mode, value.Name) orelse return error.InvalidRestartPolicy;
     if (mode != .@"on-failure" and value.MaximumRetryCount != 0) return error.InvalidRestartPolicy;
@@ -73,4 +90,19 @@ test "bounded retries, successful exit, delay cap and stable run reset" {
     for ([_]Str{ "", "yes", "always:3", "on-failure:", "on-failure:-1", "on-failure:4294967296", "on-failure:1:2" }) |bad|
         try t.expectError(error.InvalidRestartPolicy, parse(bad));
     try t.expectError(error.InvalidRestartPolicy, fromWire(.{ .Name = "no", .MaximumRetryCount = 1 }));
+}
+
+test "Docker restart policy syntax preserves engine validation" {
+    const t = std.testing;
+    for ([_]Str{ "", "no", "no:", "no:0" }) |text| {
+        try t.expectEqual(Policy{}, try parseDocker(text));
+    }
+    for ([_]Str{ "on-failure", "on-failure:", "on-failure:0", "on-failure:-0" }) |text| {
+        try t.expectEqual(Policy{ .mode = .@"on-failure" }, try parseDocker(text));
+    }
+    try t.expectEqual(Policy{ .mode = .@"on-failure", .limit = 2 }, try parseDocker("on-failure:+2"));
+    try t.expectEqual(Policy{ .mode = .always }, try parseDocker("always:0"));
+    for ([_]Str{ "unknown", ":1", "always:1", "on-failure:-1", "on-failure:4294967296", "on-failure:1_2", "on-failure:+", "on-failure:1:2" }) |bad| {
+        try t.expectError(error.InvalidRestartPolicy, parseDocker(bad));
+    }
 }

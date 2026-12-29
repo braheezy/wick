@@ -187,6 +187,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
             .NetworkMode = if (isolated) @as(Str, "none") else "default",
             .AutoRemove = true,
             .ExtraHosts = metadata.extra_hosts,
+            .RestartPolicy = metadata.restart_policy.wire(),
         },
     }, .{}, &body);
     return createWithPull(path, .{

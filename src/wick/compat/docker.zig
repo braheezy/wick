@@ -7,6 +7,7 @@ const Str = []const u8;
 const Text = [:0]const u8;
 const hosts = @import("../network/extra_hosts.zig");
 const kv = @import("../runtime/kv_file.zig");
+const RestartPolicy = @import("../container/restart.zig");
 const Args = []const Text;
 const Invocation = @This();
 
@@ -16,11 +17,13 @@ args: Args,
 environment: kv.Input = .{},
 labels: kv.Input = .{},
 extra_hosts: []const Str = &.{},
+restart_policy: RestartPolicy = .{},
 
 pub const ProcessMetadata = struct {
     environment: std.ArrayList(Str),
     labels: std.json.ObjectMap,
     extra_hosts: []const Str,
+    restart_policy: RestartPolicy,
 };
 
 pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.process.Environ) !ProcessMetadata {
@@ -28,6 +31,7 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .environment = try kv.resolve(arena, env, self.environment),
         .labels = try kv.resolveLabels(arena, self.labels),
         .extra_hosts = self.extra_hosts,
+        .restart_policy = self.restart_policy,
     };
 }
 
@@ -53,28 +57,22 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var environment: kv.Input = .{};
     var labels: kv.Input = .{};
     var extra_hosts: std.ArrayList(Str) = .empty;
+    var restart_text: Str = "no";
+    var auto_remove = false;
+    var tty = false;
     while (try scanner.next()) |token| {
         if (token.id) |id| {
-            if (id == .env or id == .@"env-file") {
-                if (id == .env) {
-                    try environment.flags.append(arena, token.value);
-                } else {
-                    try environment.files.append(arena, token.value);
-                }
-                continue;
-            }
-            if ((target == .run or target == .create) and (id == .label or id == .@"label-file")) {
-                if (id == .label) {
-                    try labels.flags.append(arena, token.value);
-                } else {
-                    try labels.files.append(arena, token.value);
-                }
-                continue;
-            }
+            if (try collectKeyValue(arena, target, id, token.value, &environment, &labels)) continue;
             if (id == .@"add-host") {
                 try appendHost(arena, &extra_hosts, token.value);
                 continue;
             }
+            if (id == .restart) {
+                restart_text = token.value;
+                continue;
+            }
+            if (id == .rm) auto_remove = true;
+            if (id == .tty) tty = true;
             if (id == .pull and (target == .run or target == .create)) {
                 if (pull_index) |index| {
                     argv.items[index] = token.value;
@@ -101,6 +99,9 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     if (pull_index) |index| {
         _ = try @import("../runtime/pull_policy.zig").Policy.parse(argv.items[index]);
     }
+    const restart_policy = try RestartPolicy.parseDocker(restart_text);
+    if (restart_policy.mode != .no and (auto_remove or tty))
+        return error.RestartRequiresPersistentContainer;
     if (extra_hosts.items.len != 0) {
         // The engine checks whether the chosen network provides a gateway.
         var scratch: [hosts.bytes_max]u8 = undefined;
@@ -113,7 +114,35 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .environment = environment,
         .labels = labels,
         .extra_hosts = extra_hosts.items,
+        .restart_policy = restart_policy,
     };
+}
+
+fn collectKeyValue(
+    arena: std.mem.Allocator,
+    target: schema.Command,
+    id: schema.Flag,
+    value: Str,
+    environment: *kv.Input,
+    labels: *kv.Input,
+) !bool {
+    if (id == .env or id == .@"env-file") {
+        if (id == .env) {
+            try environment.flags.append(arena, value);
+        } else {
+            try environment.files.append(arena, value);
+        }
+        return true;
+    }
+    if ((target == .run or target == .create) and (id == .label or id == .@"label-file")) {
+        if (id == .label) {
+            try labels.flags.append(arena, value);
+        } else {
+            try labels.files.append(arena, value);
+        }
+        return true;
+    }
+    return false;
 }
 
 // Docker CLI v29.10.2 opts/hosts.go ValidateExtraHost: normalize the
@@ -263,4 +292,20 @@ test "Docker add-host normalizes addresses and keeps guest arguments" {
     for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
     try t.expectError(error.InvalidHostName, parse(a, &.{ "create", "--add-host", "a\nb:127.0.0.1", "alpine" }));
     try t.expectError(error.InvalidHostAddress, parse(a, &.{ "create", "--add-host", "a:[host-gateway]", "alpine" }));
+}
+
+test "Docker restart policy uses the final flag and validates before engine startup" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try parse(a, &.{ "container", "create", "--restart=invalid", "--restart", "on-failure:3", "alpine", "echo", "--restart=guest" });
+    try t.expectEqual(RestartPolicy{ .mode = .@"on-failure", .limit = 3 }, result.restart_policy);
+    const expected: Args = &.{ "create", "alpine", "echo", "--restart=guest" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+    try t.expectEqual(RestartPolicy{}, (try parse(a, &.{ "run", "--restart=always", "--restart=", "--rm", "alpine" })).restart_policy);
+    try t.expectError(error.InvalidRestartPolicy, parse(a, &.{ "run", "--restart=always:2", "alpine" }));
+    try t.expectError(error.RestartRequiresPersistentContainer, parse(a, &.{ "run", "--rm", "--restart=always", "alpine" }));
+    try t.expectError(error.RestartRequiresPersistentContainer, parse(a, &.{ "create", "-t", "--restart=unless-stopped", "alpine" }));
 }

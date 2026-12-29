@@ -232,6 +232,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .PidsLimit = o.resources.PidsLimit,
             .NetworkMode = o.network,
             .ExtraHosts = metadata.extra_hosts,
+            .RestartPolicy = metadata.restart_policy.wire(),
             .CapAdd = o.added,
             .CapDrop = o.drops.items,
             .AutoRemove = o.remove,

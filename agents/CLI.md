@@ -281,6 +281,21 @@ apply.
 Run `python3 -B src/wick/harness/docker_add_host_test.py zig-out/bin/wick`
 with a signed runtime to compare native and stock Docker CLI behavior.
 
+### Docker restart policies
+
+`wick run` and `wick create`, including their container aliases, accept
+`--restart=no`, `--restart=always`, `--restart=unless-stopped` and
+`--restart=on-failure[:COUNT]`. The final flag wins. A count of zero
+means unlimited retries. Inspect reports the selected policy and actual
+restart count. The native CLI uses the
+[existing restart supervisor](COMPOSE.md#restart-policies), including its
+backoff and explicit-stop behavior. Automatic restart requires a pool
+container without auto-remove, a TTY or a synchronized workspace, and
+container state lasts for the current VM session.
+
+Run `python3 -B src/wick/harness/docker_restart_policy_test.py zig-out/bin/wick`
+with a signed runtime to compare native and stock Docker CLI behavior.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys
