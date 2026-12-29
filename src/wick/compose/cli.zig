@@ -275,6 +275,7 @@ const Invocation = struct {
                     detached = true;
                 },
                 .scale => try self.scales.add(arena, token.value),
+                .pull => self.commands.pull_policy = try @import("startup_pull.zig").Policy.parse(token.value),
                 .@"renew-anon-volumes" => self.commands.renew_anonymous = true,
                 .@"force-recreate" => {
                     if (self.preserve) return error.Usage;
@@ -284,10 +285,7 @@ const Invocation = struct {
                     if (self.force) return error.Usage;
                     self.preserve = true;
                 },
-                .wait, .watch => {
-                    if (op != .up or self.watch.standalone) return error.Usage;
-                    if (flag == .wait) self.wait_ready = true else self.watch.enabled = true;
-                },
+                .wait, .watch => try self.setWaitWatch(op, flag == .wait),
                 .@"no-deps" => self.selection.dependencies = false,
                 .build, .@"no-build" => {
                     if (self.builds.mode != .auto) return error.Usage;
@@ -297,6 +295,11 @@ const Invocation = struct {
             }
         }
         try self.finishLifecycle(op, detached);
+    }
+
+    fn setWaitWatch(self: *Invocation, op: plan.Command, wait: bool) !void {
+        if (op != .up or self.watch.standalone) return error.Usage;
+        if (wait) self.wait_ready = true else self.watch.enabled = true;
     }
 
     fn finishLifecycle(self: *Invocation, op: plan.Command, detached: bool) !void {
@@ -642,7 +645,7 @@ test "Compose distinguishes unsupported operations from malformed invocations" {
     for ([_]Args{
         &.{"scale"},
         &.{ "down", "--volumes=false" },
-        &.{ "up", "--pull=always" },
+        &.{ "up", "--no-start" },
         &.{ "exec", "--privileged", "api", "sh" },
         &.{ "run", "--rm", "--name=job", "api" },
         &.{ "up", "--detach=false" },
@@ -693,7 +696,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
         .@"build-arg", .env => "A=B",
         .scale => "api=2",
         .status => "running",
-        .policy => "missing",
+        .policy, .pull => "missing",
         .workdir => "/tmp",
         else => "1",
     });
@@ -856,7 +859,7 @@ test "Compose reports the rejected flag and a usable help path without values" {
     defer storage.deinit();
     const Case = struct { args: Args, err: anyerror, message: Str, help: Str };
     for ([_]Case{
-        .{ .args = &.{ "up", "--pull=private" }, .err = error.NotYetSupported, .message = "does not yet support --pull.", .help = "compose up" },
+        .{ .args = &.{ "up", "--no-start" }, .err = error.NotYetSupported, .message = "does not yet support --no-start.", .help = "compose up" },
         .{ .args = &.{ "up", "--detach=false" }, .err = error.NotYetSupported, .message = "--detach set to false", .help = "compose up" },
         .{ .args = &.{ "scale", "--help" }, .err = error.NotYetSupported, .message = "compose scale is not supported yet", .help = "compose" },
         .{ .args = &.{ "down", "-t" }, .err = error.Usage, .message = "requires a value for -t (--timeout)", .help = "compose down" },

@@ -153,6 +153,23 @@
         "-q"
       ]
     },
+    "image-pull-policies": {
+      "fields": [
+        "command",
+        "entrypoint",
+        "image",
+        "networks",
+        "pull_policy"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q"
+      ]
+    },
     "isolated": {
       "fields": [
         "command",
@@ -723,5 +740,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "92a3efc6766fddf110eef58b4cfcec0dc636b442051dec33a12522999d70f487"
+  "suite_sha256": "0b172de1f56fd70677d25a172834e813f5f10498c4e6036438a25108d48a13c5"
 }

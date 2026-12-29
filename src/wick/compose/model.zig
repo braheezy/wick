@@ -163,14 +163,13 @@ fn string(v: Value) !Str {
     return v.string;
 }
 
-fn pullPolicy(service: *const Map, value: Value) !void {
-    const policy = try string(value);
-    if (!std.mem.eql(u8, policy, "missing") and
-        !std.mem.eql(u8, policy, "never") and
-        !std.mem.eql(u8, policy, "build")) return error.UnsupportedPullPolicy;
-    if (std.mem.eql(u8, policy, "build") and !service.contains("build")) {
+fn pullPolicy(service: *const Map, value: *Value) !void {
+    const raw = try string(value.*);
+    const policy = @import("startup_pull.zig").Policy.parse(raw) catch return error.UnsupportedPullPolicy;
+    if (policy == .build and !service.contains("build")) {
         return error.MissingBuild;
     }
+    value.* = .{ .string = @tagName(policy) };
 }
 
 fn validateProcessField(field: fields.Service, value: Value) !void {
@@ -217,7 +216,7 @@ fn normalizeService(
             },
             .container_name => try @import("wire.zig").validateContainerName(try string(v.*)),
             .platform => try @import("build_config.zig").platform(v.*),
-            .pull_policy => try pullPolicy(service, v.*),
+            .pull_policy => try pullPolicy(service, v),
             .image => try validateImage(v.*),
             .command, .entrypoint => v.* = try @import("command.zig").normalize(arena, v.*),
             .extra_hosts => v.* = try @import("network.zig").normalize(arena, v.*),

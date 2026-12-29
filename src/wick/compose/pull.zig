@@ -51,9 +51,13 @@ pub const Options = struct {
             const image = service.get("image") orelse continue;
             if (self.skip_build and service.contains("build")) continue;
             const policy = service.get("pull_policy");
-            if (self.policy == null and policy != null and !eq(u8, policy.?.string, "missing")) continue;
+            if (self.policy == null and policy != null and
+                (eq(u8, policy.?.string, "never") or eq(u8, policy.?.string, "build"))) continue;
             const ref = try Ref.parseName(image.string);
-            const effective = self.policy orelse if (policy != null) Policy.missing else Policy.always;
+            const effective = self.policy orelse if (policy != null and !eq(u8, policy.?.string, "always"))
+                Policy.missing
+            else
+                Policy.always;
             const missing = effective == .missing and !eq(u8, ref.tag, "latest");
             const entry = try result.getOrPut(arena, image.string);
             if (!entry.found_existing or !missing) entry.value_ptr.* = .{ .bool = missing };

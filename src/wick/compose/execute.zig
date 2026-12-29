@@ -11,6 +11,7 @@ const anonymous = @import("anonymous.zig");
 const report = @import("../progress/report.zig");
 const Eager = @import("eager.zig");
 const pulls = @import("pulls.zig");
+const startup_pull = @import("startup_pull.zig");
 const Limits = struct { startup: usize, images: usize };
 const Str = []const u8;
 
@@ -72,7 +73,6 @@ pub fn run(
     options: Options,
     out: *std.Io.Writer,
 ) !void {
-    const build_services = build_project.get("services").?.object;
     var solve = bake.Solve{
         .host = options.host,
         .environ = options.environ,
@@ -83,6 +83,7 @@ pub fn run(
     const project = try options.selection.runtimeProject(arena, build_project);
     const services = project.get("services").?.object;
     try options.scales.apply(arena, services);
+    try startup_pull.apply(arena, services, options.commands.pull_policy);
     const temporary = if (options.command == .run) options.commands.target else null;
     if (temporary != null) try options.commands.override(arena, services);
     var storage: [wire.query_max]u8 = undefined;
@@ -105,22 +106,16 @@ pub fn run(
     var steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
     var eager = Eager{ .path = engine.path, .steps = steps, .width = 0 };
     defer eager.finish();
-    enablePreparation(options, snapshot, &eager, &engine, &solve);
     if (startup) {
-        const selection = try bake.Selection.startupFor(build_services, services, snapshot.images, options.builds);
-        if (selection.any()) {
-            const bytes = try bake.document(arena, build_project, selection, options.builds);
-            if (options.dry and temporary == null) try selection.describe(build_services, out);
-            if (options.dry) {
-                // The resulting digests determine which containers can be kept.
-                try out.writeAll("replan after build\n");
-                return;
-            }
-            try solve.run(arena, build_project, selection, bytes);
-            snapshot = try engine.read(arena, query.buffered());
-            steps = try plan.reconcile(arena, project, snapshot, options.command, options.policy, temporary);
-            try verifyBuiltImages(services, snapshot);
-        }
+        if (try prepareImages(arena, &engine, &solve, &eager, .{
+            .project = project,
+            .build_project = build_project,
+            .query = query.buffered(),
+            .options = options,
+            .temporary = temporary,
+            .snapshot = &snapshot,
+            .steps = &steps,
+        }, out)) return;
     }
     if (options.timeout_s) |seconds| {
         for (steps) |*step| step.grace_s = seconds;
@@ -164,6 +159,77 @@ pub fn run(
         }
     }
     try anonymous.removeVolumes(&engine, removals, options.dry, out);
+}
+
+const Startup = struct {
+    project: std.json.ObjectMap,
+    build_project: std.json.ObjectMap,
+    query: Str,
+    options: Options,
+    temporary: ?Str,
+    snapshot: *wire.Snapshot,
+    steps: *[]plan.Step,
+
+    fn replan(self: Startup, arena: std.mem.Allocator, engine: *Engine) !void {
+        self.snapshot.* = try engine.read(arena, self.query);
+        self.steps.* = try plan.reconcile(
+            arena,
+            self.project,
+            self.snapshot.*,
+            self.options.command,
+            self.options.policy,
+            self.temporary,
+        );
+    }
+};
+
+// A refresh can change the image digest and the build selection. Defer
+// speculative extraction until the refreshed plan is available.
+fn prepareImages(
+    arena: std.mem.Allocator,
+    engine: *Engine,
+    solve: *bake.Solve,
+    eager: *Eager,
+    startup: Startup,
+    out: *std.Io.Writer,
+) !bool {
+    const options = startup.options;
+    const services = startup.project.get("services").?.object;
+    const build_services = startup.build_project.get("services").?.object;
+    const refresh = try startup_pull.jobs(
+        arena,
+        services,
+        startup.snapshot.images,
+        options.builds,
+        options.commands.pull_policy,
+    );
+    if (refresh.len != 0) {
+        if (options.dry) {
+            try startup_pull.describe(refresh, out);
+            return true;
+        }
+        try pulls.run(engine, refresh, options.limits(startup.snapshot.parallelism).images, false);
+        try startup.replan(arena, engine);
+    }
+    eager.steps = startup.steps.*;
+    enablePreparation(options, startup.snapshot.*, eager, engine, solve);
+    const selection = try bake.Selection.startupFor(
+        build_services,
+        services,
+        startup.snapshot.images,
+        options.builds,
+    );
+    if (!selection.any()) return false;
+    const bytes = try bake.document(arena, startup.build_project, selection, options.builds);
+    if (options.dry) {
+        if (startup.temporary == null) try selection.describe(build_services, out);
+        try out.writeAll("replan after build\n");
+        return true;
+    }
+    try solve.run(arena, startup.build_project, selection, bytes);
+    try startup.replan(arena, engine);
+    try verifyBuiltImages(services, startup.snapshot.*);
+    return false;
 }
 
 fn verifyBuiltImages(services: std.json.ObjectMap, snapshot: wire.Snapshot) !void {

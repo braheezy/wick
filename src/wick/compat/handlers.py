@@ -11,11 +11,11 @@ COMPOSE = {
     "ps": "all format quiet services status",
     "pull": "dry-run ignore-buildable ignore-pull-failures include-deps policy quiet",
     "restart": "dry-run timeout",
-    "run": "build entrypoint env no-deps no-tty rm service-ports user workdir",
+    "run": "build entrypoint env no-deps no-tty pull rm service-ports user workdir",
     "start": "dry-run",
     "stop": "dry-run timeout",
     "up": ("build detach dry-run force-recreate no-build no-deps no-recreate "
-           "no-color no-log-prefix remove-orphans renew-anon-volumes scale timeout timestamps wait watch"),
+           "no-color no-log-prefix pull remove-orphans renew-anon-volumes scale timeout timestamps wait watch"),
     "version": "dry-run format short",
     "watch": "dry-run no-up prune quiet",
 }

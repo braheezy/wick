@@ -17,6 +17,13 @@ services:
 """
 
 CASES = {
+    "image-pull-policies": """name: demo
+services:
+  fresh: {image: alpine, pull_policy: always}
+  cached: {image: alpine, pull_policy: if_not_present}
+  local: {image: alpine, pull_policy: never}
+  missing: {image: alpine, pull_policy: missing}
+""",
     "develop": """
 name: sample
 services:

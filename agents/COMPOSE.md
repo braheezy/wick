@@ -95,7 +95,9 @@ Terminals show action colors, published ports and dependency barriers.
 Service entries describe normalized dependencies, networks, ports, mount
 targets, requested replica counts and cached image digests. Steps preserve
 planner order, including replacement reasons and dependent services.
-Independent actions can run in parallel. If `replan_after_build` is true,
+Independent actions can run in parallel. If `replan_after_pull` is true,
+`pulls` lists the registry references to refresh, and `steps` stays empty
+until refreshed digests are available. If `replan_after_build` is true,
 `builds` lists the pending services and `steps` stays empty until the image
 digests are known. The preview never includes raw create requests, environment
 values, build arguments or secret contents.
@@ -1447,12 +1449,19 @@ wick compose up -d --no-build
   including services with an explicit image. This is Wick's local-first
   policy. It skips context reads and Buildx entirely on a local hit. Use
   `--build` after a source edit or set `pull_policy: build`. The other
-  accepted policies are `missing` and `never`. With `never`, a missing
-  image needs an explicit build or prior load. `--no-build` fails early
-  on a missing buildable image. Image-only services retain normal pulls
-  unless disabled. A build without an image gets the project-service tag.
+  accepted policies are `missing` (`if_not_present`), `never` and `always`.
+  Use `up --pull POLICY` or `run --pull POLICY` to override the selected
+  services and dependencies. `always` refreshes explicit image references
+  before reconciliation, so equal digests reuse running containers and
+  changed digests trigger replacement. An explicit `--pull=missing` also
+  tries a missing published buildable image before building it. A failed
+  refresh can fall back to a local build when building is enabled.
+  With `never`, a missing image needs an explicit build or prior load.
+  `--no-build` requires an available image following any requested pull.
+  A build without an image gets the project-service tag and is never pulled
+  by startup. Time-based refresh policies remain unsupported.
 - Preflight checks capacity, mounts and identity before the build. A preview
-  reports pending builds and a replan because output digests are unknown.
+  reports pending refreshes or builds and a replan because output digests are unknown.
   After a successful load, Wick reads fresh digests and repeats preflight
   before removing anything. Equal digests and runtime settings keep running
   containers. A failed solve leaves existing containers running. Exported

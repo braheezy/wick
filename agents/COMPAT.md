@@ -91,7 +91,7 @@ even when the group itself has no direct handler.
 <details>
 <summary>Missing compose up flags</summary>
 
-`--abort-on-container-exit`, `--abort-on-container-failure`, `--always-recreate-deps`, `--attach`, `--attach-dependencies`, `--exit-code-from`, `--menu`, `--no-attach`, `--no-start`, `--pull`, `--quiet-build`, `--quiet-pull`, `--wait-timeout`, `--yes`
+`--abort-on-container-exit`, `--abort-on-container-failure`, `--always-recreate-deps`, `--attach`, `--attach-dependencies`, `--exit-code-from`, `--menu`, `--no-attach`, `--no-start`, `--quiet-build`, `--quiet-pull`, `--wait-timeout`, `--yes`
 
 </details>
 
@@ -216,15 +216,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>run — 9 of 27 flags accepted</summary>
+<summary>run — 10 of 27 flags accepted</summary>
 
 **Accepted**
 
-`--build`, `--entrypoint`, `--env`, `--no-deps`, `--no-tty`, `--rm`, `--service-ports`, `--user`, `--workdir`
+`--build`, `--entrypoint`, `--env`, `--no-deps`, `--no-tty`, `--pull`, `--rm`, `--service-ports`, `--user`, `--workdir`
 
 **Unsupported**
 
-`--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-recreate`, `--publish`, `--pull`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--tty`, `--use-aliases`, `--volume`
+`--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-recreate`, `--publish`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--tty`, `--use-aliases`, `--volume`
 
 </details>
 
@@ -255,15 +255,15 @@ None
 </details>
 
 <details>
-<summary>up — 16 of 30 flags accepted</summary>
+<summary>up — 17 of 30 flags accepted</summary>
 
 **Accepted**
 
-`--build`, `--detach`, `--dry-run`, `--force-recreate`, `--no-build`, `--no-color`, `--no-deps`, `--no-log-prefix`, `--no-recreate`, `--remove-orphans`, `--renew-anon-volumes`, `--scale`, `--timeout`, `--timestamps`, `--wait`, `--watch`
+`--build`, `--detach`, `--dry-run`, `--force-recreate`, `--no-build`, `--no-color`, `--no-deps`, `--no-log-prefix`, `--no-recreate`, `--pull`, `--remove-orphans`, `--renew-anon-volumes`, `--scale`, `--timeout`, `--timestamps`, `--wait`, `--watch`
 
 **Unsupported**
 
-`--abort-on-container-exit`, `--abort-on-container-failure`, `--always-recreate-deps`, `--attach`, `--attach-dependencies`, `--exit-code-from`, `--menu`, `--no-attach`, `--no-start`, `--pull`, `--quiet-build`, `--quiet-pull`, `--wait-timeout`, `--yes`
+`--abort-on-container-exit`, `--abort-on-container-failure`, `--always-recreate-deps`, `--attach`, `--attach-dependencies`, `--exit-code-from`, `--menu`, `--no-attach`, `--no-start`, `--quiet-build`, `--quiet-pull`, `--wait-timeout`, `--yes`
 
 </details>
 
@@ -1561,8 +1561,8 @@ See the [image process policy](DETACHED.md#image-process-policy) for capability 
 
 ## What we tested
 
-The [comparison suite](../src/wick/compose/compare.py) matched 39 projects across
-243 configuration comparisons. Both tools rejected
+The [comparison suite](../src/wick/compose/compare.py) matched 40 projects across
+249 configuration comparisons. Both tools rejected
 35 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
 See [recorded cases and output fields](../src/wick/compat/compose/evidence.json).
 

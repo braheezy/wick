@@ -5,6 +5,7 @@ const plan = @import("plan.zig");
 const wire = @import("wire.zig");
 const bake = @import("bake.zig");
 const model = @import("model.zig");
+const startup_pull = @import("startup_pull.zig");
 const Map = std.json.ObjectMap;
 const Str = []const u8;
 const Writer = std.Io.Writer;
@@ -69,6 +70,28 @@ pub fn run(
     const steps = try plan.reconcile(arena, project, snapshot, .plan, options.policy, null);
     const all = build_project.get("services").?.object;
     const services = project.get("services").?.object;
+    const refresh = try startup_pull.jobs(
+        arena,
+        services,
+        snapshot.images,
+        options.builds,
+        options.commands.pull_policy,
+    );
+    if (refresh.len != 0) {
+        if (options.preview.format != .json) return startup_pull.describe(refresh, out);
+        const images = try arena.alloc(Str, refresh.len);
+        for (images, refresh) |*image, job| image.* = job.image;
+        const view = View{
+            .project = project.get("name").?.string,
+            .offline = options.preview.offline,
+            .builds = &.{},
+            .pulls = images,
+            .steps = &.{},
+            .services = services,
+            .images = snapshot.images,
+        };
+        return view.json(arena, out);
+    }
     const selection = try bake.Selection.startupFor(all, services, snapshot.images, options.builds);
     var builds: std.ArrayList(Str) = .empty;
     if (selection.any()) {
@@ -137,6 +160,7 @@ const View = struct {
     project: Str,
     offline: bool,
     builds: []const Str,
+    pulls: []const Str = &.{},
     steps: []const plan.Step,
     services: Map,
     images: []const wire.Image,
@@ -167,6 +191,8 @@ const View = struct {
             .offline = self.offline,
             .services = services,
             .builds = self.builds,
+            .pulls = self.pulls,
+            .replan_after_pull = self.pulls.len != 0,
             .replan_after_build = self.builds.len != 0,
             .steps = steps,
         }, .{ .whitespace = .indent_2 }, out);

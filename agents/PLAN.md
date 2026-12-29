@@ -74,6 +74,8 @@ alone does not establish engine support.
    Start with existing config, build, detached up, ps, logs, exec, run and
    teardown. Verify version, builds and pulls with
    `python3 src/wick/harness/compose_images_test.py zig-out/bin/wick`.
+   Verify startup pull overrides with
+   `python3 src/wick/harness/compose_pull_policy_test.py zig-out/bin/wick`.
    Verify profile selection, overrides, forced recreation and orphan cleanup
    with `python3 src/wick/harness/compose_orphans_test.py zig-out/bin/wick`.
    Run `python3 src/wick/harness/exec_tty_test.py zig-out/bin/wick` for Docker and

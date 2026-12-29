@@ -7,6 +7,7 @@ pub const Job = struct {
     image: []const u8,
     service: ?[]const u8 = null,
     failure: ?anyerror = null,
+    allow_failure: bool = false,
 
     fn start(self: Job) report.Task {
         const service = self.service orelse return report.start("image", self.image, 1);
@@ -48,7 +49,7 @@ pub fn run(engine: *Engine, jobs: []Job, width: usize, ignore_errors: bool) !voi
     for (jobs) |job| {
         const err = job.failure orelse continue;
         if (job.service) |service| std.debug.print("pull {s} failed\n", .{service});
-        if (!ignore_errors) return err;
+        if (!ignore_errors and !job.allow_failure) return err;
         std.debug.print("wick compose: {s}: {s}\n", .{ job.image, @errorName(err) });
     }
 }
@@ -73,7 +74,7 @@ const Queue = struct {
             const job = &self.jobs[i];
             const task = job.start();
             engine.pull(job.image) catch |err| {
-                if (!self.ignore_errors) self.next.store(self.jobs.len, .monotonic);
+                if (!self.ignore_errors and !job.allow_failure) self.next.store(self.jobs.len, .monotonic);
                 job.failure = err;
                 task.fail(err);
                 continue;
