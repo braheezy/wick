@@ -33,36 +33,13 @@ jobs:
           tar -xf "$archive" -C "$RUNNER_TEMP/zig" --strip-components=1
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
 
-      - name: Check formatting, layout, complexity and pure tests
+      - name: Run the shared macOS checks
         run: |
+          brew install dtc
           python3 -m venv "$RUNNER_TEMP/quality"
           source "$RUNNER_TEMP/quality/bin/activate"
           python3 -m pip install lizard==1.26.2
-          python3 -B .github/homebrew/test_formula.py
-          zig build wick-quality --summary all
-
-      - name: Build release binaries
-        run: |
-          brew install dtc
-          zig build install wick-components wick-nat-test -Dmanaged -Doptimize=ReleaseSafe
-          for exe in zig-out/bin/wick zig-out/libexec/{wick-engine,wick-builder}; do
-            otool -L "$exe" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// { print; exit 1 }'
-          done
-          zig-out/bin/wick engine status
-          zig-out/bin/wisp-diagnostic
-          python3 src/wick/harness/offline_cli_test.py zig-out/bin/wick
-          python3 src/wick/harness/registry_test.py zig-out/bin/wick
-
-      - name: Compare configuration with pinned Docker Compose
-        run: |
-          export WICK_COMPOSE_REFERENCE="$RUNNER_TEMP/docker-compose"
-          python3 -B src/wick/compat/refresh.py --reference "$WICK_COMPOSE_REFERENCE"
-          python3 -B src/wick/compat/verify.py zig-out/bin/wick
-
-      - name: Build and check the documentation site
-        run: |
-          python3 -B site/build.py
-          python3 -B site/test.py
+          bash .github/ci.sh
 
       - name: Package GitHub Pages
         if: github.ref == 'refs/heads/main' && github.event_name == 'push'

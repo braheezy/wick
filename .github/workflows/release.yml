@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       revision: ${{ steps.tag.outputs.revision }}
+      local_build: ${{ steps.tag.outputs.local_build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,10 +31,15 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main
           test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$(git rev-parse HEAD)"
           echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          # An annotated tag from task release:publish already has a tested bottle.
+          if [[ $(git cat-file -t "$GITHUB_REF") == tag &&
+                $(git for-each-ref --format='%(subject)' "$GITHUB_REF") == "Wick local release $GITHUB_REF_NAME" ]]; then
+            echo "local_build=true" >> "$GITHUB_OUTPUT"
+          fi
 
   kernels:
     needs: verify
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && needs.verify.outputs.local_build != 'true'
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

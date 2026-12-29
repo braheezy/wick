@@ -46,3 +46,7 @@ I wanted to explore a very fast, yet correct, container runtime on Mac
 ### Comparison
 
 ## Development
+
+Run `task ci` on Apple Silicon to run the same checks as GitHub Actions.
+See [local checks and releases](agents/QUALITY.md#local-checks-and-releases)
+for prerequisites and instructions to build, test and publish from a Mac.

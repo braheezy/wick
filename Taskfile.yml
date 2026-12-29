@@ -1,6 +1,25 @@
 version: '3'
 
 tasks:
+  ci:
+    desc: Run the same checks as the macOS CI job
+    cmds:
+      - bash .github/ci.sh
+
+  release:
+    desc: Check HEAD and stage a tested Homebrew release locally (TAG=vX.Y.Z)
+    requires:
+      vars: [TAG]
+    cmds:
+      - python3 -IB .github/homebrew/release.py prepare {{.TAG | shellQuote}}
+
+  release:publish:
+    desc: Push the protected tag and publish the staged GitHub release (TAG=vX.Y.Z)
+    requires:
+      vars: [TAG]
+    cmds:
+      - python3 -IB .github/homebrew/release.py publish {{.TAG | shellQuote}}
+
   site:
     desc: Preview Wick with local copy editing
     vars:

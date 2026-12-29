@@ -42,7 +42,7 @@ class Engine(BaseHTTPRequestHandler):
             ref = parse_qs(url.query)["fromImage"][0]
             auth = json.loads(base64.urlsafe_b64decode(self.headers["X-Registry-Auth"]))
             self.server.seen.append((ref, auth))
-            self.reply(200, b'{"status":"ok"}\n')
+            self.reply(200, b'{"status":"Digest: sha256:' + b"a" * 64 + b'"}\n')
         else:
             self.reply(404, b'{"message":"No such image"}')
 

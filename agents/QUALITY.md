@@ -50,6 +50,77 @@ limits. It prefers a `lizard` executable on PATH, then uses the gate's lookup.
 
 ## CI and Homebrew releases
 
+### Local checks and releases
+
+On Apple Silicon macOS 26 or later, install Xcode Command Line Tools,
+Homebrew, Task, Python 3, dtc, the Zig version from `build.zig.zon` and
+either Lizard 1.26.2 or uvx. Run from the repository root.
+
+```sh
+task ci
+```
+
+This runs [the same script as Actions](../.github/ci.sh) against the working
+tree. It checks the release tooling, Zig formatting, layout, complexity and
+tests, the ReleaseSafe binaries and their linked libraries, offline CLI and
+registry fixtures, config parity with checksum-pinned Docker Compose, and
+the generated documentation site. It needs network access for dependencies
+and Compose. It leaves the HTML in `zig-out/pages`. Pages deployment and
+the scheduled upstream compatibility update remain separate workflows.
+
+**Stage locally** from a clean checkout of the commit to release. Choose
+the new version, including the leading `v`. A suffix such as `-rc.1` makes
+a prerelease. The following commands use an example version.
+
+```sh
+task release TAG=v1.2.3-rc.1
+cat zig-out/releases/v1.2.3-rc.1/manifest.json
+```
+
+Staging runs CI in a clean clone. It reuses `zig-out/kernel-stream` and
+`zig-out/kernel-builder` only when the images and configurations match the
+checked-in hashes. For missing or stale outputs, start an ARM64
+[BuildKit worker](KERNEL.md) with `wick buildx inspect --bootstrap` or set
+`BUILDKIT_HOST`. Set `WICK_KERNEL_CACHE=` to force the kernel build steps.
+To reuse a downloaded Linux 7.4 source archive, set `WICK_LINUX_SOURCE` to
+its absolute path. Both the download and the local file undergo the same
+checksum check.
+
+A disposable Homebrew installation builds from `git archive HEAD`, bottles
+Wick, uninstalls the source build, pours the bottle and runs `brew test`.
+Its prefix, cache, logs and trust settings live in a private directory
+under `/Users/Shared` for the duration of the build. Homebrew requires the
+prefix to be outside directories writable by its build sandbox.
+The bottle targets the build Mac's OS version. Use macOS 26 for the
+`arm64_tahoe` bottle that Actions produces. A macOS 27 build produces
+`arm64_golden_gate`. The output directory contains the bottle, kernel
+archive, corresponding source archive and a manifest of the commit and
+SHA-256 digests. Staging creates no remote tag or release. Move an existing
+version directory aside before rebuilding it.
+
+**Publish explicitly** after the commit is on GitHub's `main`. Use a
+signed-in GitHub CLI and an `origin` with permission to create protected
+tags in `braheezy/wick`. Keep the checkout at the tested commit.
+
+```sh
+task release:publish TAG=v1.2.3-rc.1
+```
+
+Publication verifies the manifest, main ancestry and active protection
+rules. It pushes an annotated tag if absent, checks the remote tag's commit
+and publishes the three assets with generated release notes. The annotation
+lets Actions skip the duplicate hosted build. The stable release event
+still runs the Ubuntu tap job with its existing approval and GitHub App.
+Prereleases leave the tap alone.
+
+To recover a release whose hosted build stalled, cancel that build before
+publishing, check out its tag and use the same two tasks. An existing tag
+must resolve to the tested commit. The command never moves a remote tag or
+replaces an existing release. If an upload was interrupted, inspect the
+GitHub draft and uploaded assets before retrying.
+
+### Hosted releases
+
 [CI](../.github/workflows/ci.yml) runs on Apple Silicon macOS without a VM.
 Keep the Zig pin in `build.zig.zon`, CI archive digest and
 [formula template](../.github/homebrew/runtime.rb) aligned. Protect
