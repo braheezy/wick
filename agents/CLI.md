@@ -267,6 +267,20 @@ label count, JSON size and Compose identity validation still apply.
 Run `python3 -B src/wick/harness/docker_label_file_test.py zig-out/bin/wick`
 with a signed runtime to compare native and stock Docker CLI behavior.
 
+### Docker extra hosts
+
+`wick run` and `wick create`, including their container aliases, accept
+repeated `--add-host NAME:ADDRESS` or `--add-host NAME=ADDRESS` flags.
+IPv4 and IPv6 literals, optional address brackets and repeated names are
+supported. Inspect retains the normalized separator and supplied address
+spelling. The entries are written to the container's hosts file.
+`host-gateway` requires Wick's private bridge or a named bridge. The
+existing 64-entry, 4 KiB hosts file budget and conflicting-mount validation
+apply.
+
+Run `python3 -B src/wick/harness/docker_add_host_test.py zig-out/bin/wick`
+with a signed runtime to compare native and stock Docker CLI behavior.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys

@@ -16,11 +16,6 @@ pub const Input = struct {
     flags: std.ArrayList(Str) = .empty,
 };
 
-pub const Metadata = struct {
-    environment: std.ArrayList(Str),
-    labels: std.json.ObjectMap,
-};
-
 pub fn resolve(arena: Allocator, env: std.process.Environ, input: Input) !std.ArrayList(Str) {
     const map = try resolveMap(arena, env, input);
     var result: std.ArrayList(Str) = .empty;

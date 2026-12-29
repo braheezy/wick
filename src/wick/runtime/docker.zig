@@ -65,7 +65,7 @@ pub fn validateName(name: Str) !void {
     if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidName;
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidName;
 }
-pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker.zig"), metadata: @import("kv_file.zig").Metadata) !void {
+pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker.zig"), metadata: @import("../compat/docker.zig").ProcessMetadata) !void {
     const host = env.getPosix("DOCKER_HOST") orelse try @import("local.zig").manage(a, env, .start);
     if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
     const path = host[7..];

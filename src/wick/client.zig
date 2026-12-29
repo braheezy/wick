@@ -74,11 +74,7 @@ fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const [:0]cons
     }
     const invocation = try @import("compat/docker.zig").parseReporting(a, args, diagnostic);
     args = invocation.args;
-    const kv = @import("runtime/kv_file.zig");
-    const metadata: kv.Metadata = .{
-        .environment = try kv.resolve(a, env, invocation.environment),
-        .labels = try kv.resolveLabels(a, invocation.labels),
-    };
+    const metadata = try invocation.resolveMetadata(a, env);
     switch (invocation.handler) {
         .offline => return docker.config(a, env, args),
         .engine => if (!std.mem.eql(u8, args[0], "run") or !docker.fastRun(args[1..], metadata.labels.count() != 0))
@@ -125,7 +121,7 @@ fn composeCommand(a: std.mem.Allocator, args: []const [:0]const u8, host: Str, e
     return code;
 }
 
-fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, response: *Response, metadata: @import("runtime/kv_file.zig").Metadata) ![64]u8 {
+fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, response: *Response, metadata: @import("compat/docker.zig").ProcessMetadata) ![64]u8 {
     const runtime = @import("container/runtime_secrets.zig");
     const path = host["unix://".len..];
     var packet = runtime.Packet{};
@@ -187,7 +183,11 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .Labels = std.json.Value{ .object = metadata.labels },
         .AttachStdout = true,
         .AttachStderr = true,
-        .HostConfig = .{ .NetworkMode = if (isolated) @as(Str, "none") else "default", .AutoRemove = true },
+        .HostConfig = .{
+            .NetworkMode = if (isolated) @as(Str, "none") else "default",
+            .AutoRemove = true,
+            .ExtraHosts = metadata.extra_hosts,
+        },
     }, .{}, &body);
     return createWithPull(path, .{
         .route = "/create",
@@ -223,7 +223,7 @@ pub fn createWithPull(path: Str, options: struct {
     return error.ImageTransferBusy;
 }
 
-fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, metadata: @import("runtime/kv_file.zig").Metadata) !u8 {
+fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, metadata: @import("compat/docker.zig").ProcessMetadata) !u8 {
     const path = host["unix://".len..];
     // This single-shot command exits after run. Keep both bounded replies
     // in demand-zero storage so a short run touches only the pages it reads.

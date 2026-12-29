@@ -173,7 +173,7 @@ pub fn attach(a: A, path: Str, args: []const Str, r: *client.Response) !u8 {
     return options.foreground(a, path, id, r, false);
 }
 
-pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, metadata: @import("kv_file.zig").Metadata) !u8 {
+pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, metadata: @import("../compat/docker.zig").ProcessMetadata) !u8 {
     var o = Options{};
     o.opts.env = metadata.environment;
     o.labels = metadata.labels;
@@ -231,6 +231,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
             .NanoCpus = o.resources.NanoCpus,
             .PidsLimit = o.resources.PidsLimit,
             .NetworkMode = o.network,
+            .ExtraHosts = metadata.extra_hosts,
             .CapAdd = o.added,
             .CapDrop = o.drops.items,
             .AutoRemove = o.remove,

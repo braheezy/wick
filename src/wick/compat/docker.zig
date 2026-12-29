@@ -3,15 +3,33 @@
 const std = @import("std");
 const schema = @import("flags.zig");
 const Scanner = @import("parser.zig").Docker;
+const Str = []const u8;
 const Text = [:0]const u8;
+const hosts = @import("../network/extra_hosts.zig");
+const kv = @import("../runtime/kv_file.zig");
 const Args = []const Text;
 const Invocation = @This();
 
 handler: schema.Handler,
 target: schema.Command,
 args: Args,
-environment: @import("../runtime/kv_file.zig").Input = .{},
-labels: @import("../runtime/kv_file.zig").Input = .{},
+environment: kv.Input = .{},
+labels: kv.Input = .{},
+extra_hosts: []const Str = &.{},
+
+pub const ProcessMetadata = struct {
+    environment: std.ArrayList(Str),
+    labels: std.json.ObjectMap,
+    extra_hosts: []const Str,
+};
+
+pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.process.Environ) !ProcessMetadata {
+    return .{
+        .environment = try kv.resolve(arena, env, self.environment),
+        .labels = try kv.resolveLabels(arena, self.labels),
+        .extra_hosts = self.extra_hosts,
+    };
+}
 
 pub fn parse(arena: std.mem.Allocator, args: Args) !Invocation {
     return parseReporting(arena, args, null);
@@ -32,8 +50,9 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
 
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     var pull_index: ?usize = null;
-    var environment: @import("../runtime/kv_file.zig").Input = .{};
-    var labels: @import("../runtime/kv_file.zig").Input = .{};
+    var environment: kv.Input = .{};
+    var labels: kv.Input = .{};
+    var extra_hosts: std.ArrayList(Str) = .empty;
     while (try scanner.next()) |token| {
         if (token.id) |id| {
             if (id == .env or id == .@"env-file") {
@@ -50,6 +69,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 } else {
                     try labels.files.append(arena, token.value);
                 }
+                continue;
+            }
+            if (id == .@"add-host") {
+                try appendHost(arena, &extra_hosts, token.value);
                 continue;
             }
             if (id == .pull and (target == .run or target == .create)) {
@@ -78,7 +101,28 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     if (pull_index) |index| {
         _ = try @import("../runtime/pull_policy.zig").Policy.parse(argv.items[index]);
     }
-    return .{ .handler = matched.handler, .target = target, .args = argv.items, .environment = environment, .labels = labels };
+    if (extra_hosts.items.len != 0) {
+        // The engine checks whether the chosen network provides a gateway.
+        var scratch: [hosts.bytes_max]u8 = undefined;
+        _ = try hosts.render(extra_hosts.items, true, &scratch);
+    }
+    return .{
+        .handler = matched.handler,
+        .target = target,
+        .args = argv.items,
+        .environment = environment,
+        .labels = labels,
+        .extra_hosts = extra_hosts.items,
+    };
+}
+
+// Docker CLI v29.10.2 opts/hosts.go ValidateExtraHost: normalize the
+// separator and strip address brackets while preserving the supplied IP spelling.
+fn appendHost(arena: std.mem.Allocator, entries: *std.ArrayList(Str), value: Str) !void {
+    if (entries.items.len == hosts.count_max) return error.TooManyExtraHosts;
+    const entry = try hosts.Entry.parse(value);
+    if (std.mem.endsWith(u8, value, "[host-gateway]")) return error.InvalidHostAddress;
+    try entries.append(arena, try std.fmt.allocPrint(arena, "{s}:{s}", .{ entry.name, entry.address }));
 }
 
 test "Docker aliases canonicalize before handler dispatch" {
@@ -203,4 +247,20 @@ test "Docker label files and flags respect the image boundary" {
     const expected: Args = &.{ "create", "alpine", "echo", "--label-file", "guest" };
     try t.expectEqual(expected.len, result.args.len);
     for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+}
+
+test "Docker add-host normalizes addresses and keeps guest arguments" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try parse(a, &.{ "container", "run", "--add-host", "v4=[192.0.2.1]", "--add-host=v6:[0:0:0:0:0:0:0:1]", "--add-host", "v4:192.0.2.2", "--add-host", "gateway=host-gateway", "alpine", "echo", "--add-host", "guest" });
+    const expected_hosts: []const Str = &.{ "v4:192.0.2.1", "v6:0:0:0:0:0:0:0:1", "v4:192.0.2.2", "gateway:host-gateway" };
+    try t.expectEqual(expected_hosts.len, result.extra_hosts.len);
+    for (expected_hosts, result.extra_hosts) |left, right| try t.expectEqualStrings(left, right);
+    const expected: Args = &.{ "run", "alpine", "echo", "--add-host", "guest" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+    try t.expectError(error.InvalidHostName, parse(a, &.{ "create", "--add-host", "a\nb:127.0.0.1", "alpine" }));
+    try t.expectError(error.InvalidHostAddress, parse(a, &.{ "create", "--add-host", "a:[host-gateway]", "alpine" }));
 }
