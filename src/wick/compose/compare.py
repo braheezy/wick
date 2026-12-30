@@ -353,6 +353,15 @@ secrets:
   credential: {environment: WICK_TEST_SECRET}
   unused: {file: missing}
 """,
+    "build-attestations": """name: demo
+services:
+  app:
+    build: {context: ., sbom: true, provenance: mode=max}
+  worker:
+    build: {context: ., sbom: false, provenance: false}
+  empty:
+    build: {context: ., sbom: "", provenance: ""}
+""",
     "build-secrets": """name: demo
 services:
   api:
@@ -480,6 +489,8 @@ INVALID = {
     "unclosed-quote": """services: {api: {image: alpine, command: "echo 'oops"}}""",
     "missing-condition": ("services: {api: {image: alpine, depends_on: {db: {}}}, "
                           "db: {image: alpine}}"),
+    "invalid-sbom": "services: {app: {build: {sbom: 123}}}",
+    "invalid-provenance": "services: {app: {build: {provenance: [true]}}}",
     "undefined-secret": "services: {api: {build: {secrets: [missing]}}}",
     "secret-source": "services: {api: {build: {secrets: [a]}}}\nsecrets: {a: {}}",
     "secret-both": ("services: {api: {build: {secrets: [a]}}}\n"
@@ -1161,6 +1172,20 @@ services:
             doc = json.loads(invoke(cli, ["build", "--print", flag, "app"], cwd))
             target = next(iter(doc["target"].values()))
             assert target.get("call") == expected, (cli, flag, target)
+    # Compose prints YAML attestations; CLI overrides are applied by the solve.
+    file.write_text("""name: demo
+services:
+  app:
+    image: test/image:attested
+    build: {sbom: true, provenance: mode=max}
+""")
+    for cli in (docker, wick):
+        for flags in ([], ["--sbom=false", "--provenance=false"], ["--push"]):
+            doc = json.loads(invoke(cli, ["build", "--print", "app", *flags], cwd))
+            target = next(iter(doc["target"].values()))
+            assert target["attest"] == ["type=provenance,mode=max", "type=sbom"]
+            assert target["output"] == ["type=registry" if "--push" in flags else "type=docker"]
+        invoke(cli, ["build", "--print", "--sbom"], cwd, invalid=True)
     # The hidden legacy compression switch does not change Bake output.
     for cli in (docker, wick):
         baseline = json.loads(invoke(cli, ["build", "--print", "app"], cwd))

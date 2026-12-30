@@ -56,6 +56,23 @@
         "--hash *"
       ]
     },
+    "build-attestations": {
+      "fields": [
+        "build",
+        "command",
+        "entrypoint",
+        "networks"
+      ],
+      "modes": [
+        "--format json",
+        "--services",
+        "--images",
+        "--volumes",
+        "--networks",
+        "-q",
+        "--hash *"
+      ]
+    },
     "build-secrets": {
       "fields": [
         "build",
@@ -758,6 +775,8 @@
     "cycle",
     "duplicate",
     "invalid-labels",
+    "invalid-provenance",
+    "invalid-sbom",
     "malformed",
     "malformed-env",
     "missing",
@@ -785,5 +804,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "33ffd5ad3eb100998b072c01f920450033eb916724ab33178423086af3b7e55f"
+  "suite_sha256": "4e4579ef7c398e677ccf4316824d6763b3d1ed5ac6cb8801b70ec4380b483498"
 }

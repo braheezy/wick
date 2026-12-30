@@ -6,6 +6,13 @@ const eq = std.mem.eql;
 pub const Command = enum { create, inspect, use, ls, rm, build, bake };
 pub const native = "wick-native";
 
+// Buildx v0.39.1 commands/{build,bake}.go register these command aliases.
+pub fn canonicalCommand(name: [:0]const u8) [:0]const u8 {
+    if (eq(u8, name, "b")) return "build";
+    if (eq(u8, name, "f")) return "bake";
+    return name;
+}
+
 pub fn valid(name: Str) bool {
     if (name.len == 0 or name.len > 128 or !std.ascii.isAlphanumeric(name[0])) return false;
     for (name) |ch| {

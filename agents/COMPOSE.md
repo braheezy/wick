@@ -2278,3 +2278,19 @@ Service `cgroup_parent` accepts the same managed-pool cgroupfs paths as
 [container create and run](DETACHED.md). It is preserved in config, included
 in the service hash and sent on up and one-off run. Changes recreate
 the targeted service. Explicit cgroup namespace selection remains unsupported.
+
+### Build attestations
+
+Compose v5.8.1 `cmd/compose/build.go` and `internal/build/bake.go` accept
+`build --sbom VALUE` and `--provenance VALUE` (including `false`),
+with a separate YAML `build.sbom` and `build.provenance` per service.
+`build --print` shows YAML attestations and the chosen exporter. CLI
+attestation overrides take effect during the solve, matching upstream.
+Use `build --push --sbom=true` with an explicit service image to publish
+an attested image to a registry. Services without an explicit image
+retain the classic local-load default and cannot retain enabled
+attestations. `--sbom=false --provenance=false` permits classic local
+loading, including overriding YAML settings. Startup builds also use
+YAML attestation settings. Local image inspect and save do not expose
+attestations from a registry index. See [Build attestations](BUILDER.md#build-attestations)
+for the shared BuildKit behavior and registry fixture.

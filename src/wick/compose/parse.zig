@@ -70,13 +70,28 @@ pub fn parse(
         if (result.object.get("services")) |services| {
             if (services == .object) for (services.object.values()) |service| {
                 if (service != .object) continue;
-                const user = service.object.get("user") orelse continue;
-                if (user == .string and self.plain_ids.contains(user.string.ptr))
-                    return error.ExpectedString;
+                if (service.object.get("user")) |user| {
+                    if (user == .string and self.plain_ids.contains(user.string.ptr))
+                        return error.ExpectedString;
+                }
+                const build = service.object.get("build") orelse continue;
+                if (build != .object) continue;
+                for ([_][]const u8{ "sbom", "provenance" }) |key| {
+                    if (build.object.get(key)) |field| {
+                        if (field == .string and self.plain_ids.contains(field.string.ptr))
+                            return error.ExpectedString;
+                    }
+                }
             };
         }
     }
     return result;
+}
+
+fn plainNumber(text: []const u8) bool {
+    if (std.fmt.parseInt(i64, text, 0)) |_| return true else |_| {}
+    if (std.fmt.parseFloat(f64, text)) |_| return true else |_| {}
+    return false;
 }
 
 fn next(self: *Parser) !yaml.EventType {
@@ -146,10 +161,12 @@ fn node(self: *Parser, depth: u8, key: ?[]const u8) anyerror!Value {
             if (self.event.scalar.style == .plain) {
                 if (text.len == 0 or std.mem.eql(u8, text, "~") or
                     std.ascii.eqlIgnoreCase(text, "null")) return .null;
-                if (self.event.scalar.anchor != null or std.mem.eql(u8, key orelse "", "user")) {
-                    if (std.fmt.parseInt(i64, text, 0)) |_| {
-                        try self.plain_ids.put(arena, text.ptr, {});
-                    } else |_| {}
+                if (self.event.scalar.anchor != null or
+                    std.mem.eql(u8, key orelse "", "user") or
+                    std.mem.eql(u8, key orelse "", "sbom") or
+                    std.mem.eql(u8, key orelse "", "provenance"))
+                {
+                    if (plainNumber(text)) try self.plain_ids.put(arena, text.ptr, {});
                 }
             }
             return .{ .string = text };

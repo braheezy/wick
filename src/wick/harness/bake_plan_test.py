@@ -45,8 +45,8 @@ with tempfile.TemporaryDirectory() as home:
     (root / "docker-bake.hcl").write_text(source)
     env = dict(HOME=home, PATH=home, TAG="ci")
 
-    def plan(cli, args):
-        raw = subprocess.check_output([*cli, "bake", "--print", *args],
+    def plan(cli, args, command="bake"):
+        raw = subprocess.check_output([*cli, command, "--print", *args],
                                       cwd=home, env=env, timeout=10)
         return json.loads(raw)
 
@@ -59,10 +59,14 @@ with tempfile.TemporaryDirectory() as home:
         ["--load", "ci-arm64"],
         ["--push", "ci-arm64"],
         ["ci-php", "helper"],
+        ["--sbom=true", "--provenance=false", "web"],
+        ["--sbom=generator=fixture/scanner", "--provenance=mode=max", "web"],
     ]
     for args in cases:
         expected = plan([reference], args)
         actual = plan([wick, "buildx"], args)
         assert actual == expected, (args, actual, expected)
+        aliased = plan([wick, "buildx"], args, command="f")
+        assert aliased == plan([reference], args, command="f"), (args, aliased)
     assert not (root / ".wick").exists()
     print(f"Matched {len(cases)} Buildx Bake plans")

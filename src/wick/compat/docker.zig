@@ -791,3 +791,20 @@ test "container inspect size accepts the pinned boolean spellings" {
     const disabled = try parse(arena.allocator(), &.{ "container", "inspect", "--size=false", "demo" });
     try t.expectEqualStrings("--size=false", disabled.args[2]);
 }
+
+test "all Docker build paths delegate attestation options to the shared builder" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Args{ &.{"build"}, &.{ "image", "build" }, &.{ "builder", "build" } }) |command| {
+        const args = try std.mem.concat(a, Text, &.{
+            command, &.{ "--sbom=false", "--provenance", "mode=max", "." },
+        });
+        const routed = try parse(a, args);
+        try t.expectEqual(.build, routed.handler);
+        try t.expectEqualStrings("--sbom=false", routed.args[1]);
+        try t.expectEqualStrings("--provenance", routed.args[2]);
+        try t.expectEqualStrings("mode=max", routed.args[3]);
+    }
+}

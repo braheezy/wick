@@ -107,6 +107,8 @@ with tempfile.TemporaryDirectory() as home:
         (("engine", "config", "--cpus", "invalid", "--help"), ("engine", "config")),
         (("engine", "provision", "/invalid", "--help"), ("engine", "provision")),
         (("buildx", "imagetools", "create", "-t", "demo", "--help"), ("buildx", "imagetools", "create")),
+        (("buildx", "b", "--help"), ("buildx", "build")),
+        (("buildx", "f", "--help"), ("buildx", "bake")),
         (("image", "inspect", "secret-image", "--help"), ("image", "inspect")),
         (("context", "inspect", "secret-context", "--help"), ("context", "inspect")),
         (("run", "--rm", "alpine", "echo", "--help"), ("run",)),

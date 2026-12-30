@@ -57,6 +57,7 @@ pub fn normalize(arena: Allocator, directory: Str, value: Value, vars: *@import(
                 }
             },
             .target, .dockerfile_inline => _ = try text(v.*),
+            .sbom, .provenance => try attestString(v.*),
             .args => {
                 const args = try @import("dotenv.zig").mapping(vars, v.*, true);
                 v.* = .{ .object = args };
@@ -81,14 +82,7 @@ pub fn normalize(arena: Allocator, directory: Str, value: Value, vars: *@import(
                 try platform(v.array.items[0]);
             },
             .network => if (!eq(u8, try text(v.*), "none")) return error.UnsupportedBuildNetwork,
-            .no_cache, .pull => {
-                const flag = try text(v.*);
-                if (eq(u8, flag, "true")) {
-                    v.* = .{ .bool = true };
-                } else if (eq(u8, flag, "false")) {
-                    v.* = .{ .bool = false };
-                } else return error.InvalidBuildBoolean;
-            },
+            .no_cache, .pull => v.* = try buildBoolean(v.*),
             else => return error.UnsupportedBuildField,
         }
     }
@@ -97,10 +91,30 @@ pub fn normalize(arena: Allocator, directory: Str, value: Value, vars: *@import(
             if (!flag.bool) std.debug.assert(fields.orderedRemove(key));
         }
     }
+    removeEmptyAttest(&fields);
     if (fields.get("args")) |args| {
         if (args.object.count() == 0) _ = fields.orderedRemove("args");
     }
     return .{ .object = fields };
+}
+
+fn buildBoolean(value: Value) !Value {
+    const flag = try text(value);
+    if (eq(u8, flag, "true")) return .{ .bool = true };
+    if (eq(u8, flag, "false")) return .{ .bool = false };
+    return error.InvalidBuildBoolean;
+}
+
+fn attestString(value: Value) !void {
+    if (value != .string) return error.ExpectedBuildString;
+}
+
+fn removeEmptyAttest(fields: *Map) void {
+    for ([_]Str{ "sbom", "provenance" }) |key| {
+        if (fields.get(key)) |value| {
+            if (value.string.len == 0) std.debug.assert(fields.orderedRemove(key));
+        }
+    }
 }
 
 pub fn contexts(service: Map) Map {

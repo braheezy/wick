@@ -288,3 +288,25 @@ DAP debugger remain unsupported. Run the disposable build workflow with
 `python3 -B src/wick/harness/cgroup_parent_test.py zig-out/bin/wick --build`.
 BuildKit uses private cgroup namespaces, so the RUN process does not expose
 the parent name in its cgroup file.
+
+## Build attestations
+
+Buildx v0.39.1 `util/buildflags/attests.go` and `build/opt.go` define the
+string shorthand, per-type overrides and frontend attributes. Use
+`wick buildx build --sbom=true --output=type=oci,dest=image.tar .` or
+`--push --tag REGISTRY/REPOSITORY:TAG` to retain the SBOM. The `buildx b`
+alias and the three Docker build aliases share this path. `--attest`
+accepts `type=sbom,generator=IMAGE` and `type=provenance,mode=max`.
+Bake (`buildx bake` and `buildx f`) accepts both shorthands, the `attest` target attribute and `--set`
+attestation overrides. A disabled attestation replaces an earlier entry
+of the same type. Default provenance is minimal and inline-only, unless
+`BUILDX_NO_DEFAULT_ATTESTATIONS` disables it or provenance is explicit.
+
+BuildKit v0.26.2 `frontend/attestations/parse.go` selects the scanner and
+`exporter/containerimage/writer.go` writes the attestation manifest.
+Wick's classic Docker archive loader cannot retain an attested index.
+Explicit enabled attestations therefore require a compatible output;
+`--load` and Docker archives fail rather than discarding the SBOM.
+The managed registry acceptance fixture checks an OCI export's SPDX
+statement, Bake overrides, disabled local loads and a Compose registry
+push. It needs both pinned kernels and the scanner image.

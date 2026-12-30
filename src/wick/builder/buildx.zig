@@ -61,7 +61,7 @@ pub fn cli(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]con
         for (args, argv) |v, *dest| dest.* = v;
         return @import("../runtime/registry.zig").run(a, env, "", argv);
     }
-    const command_name = if (std.mem.eql(u8, args[0], "b")) "build" else args[0];
+    const command_name = profiles.canonicalCommand(args[0]);
     const command = std.meta.stringToEnum(profiles.Command, command_name) orelse
         return error.UnsupportedBuildxCommand;
     const options = try a.alloc(Str, args.len - 1);

@@ -103,7 +103,7 @@ pub fn output(r: *Request, s: Str) !void {
 
 // Resolve the exporter by exact field name. A destination or a tag may
 // contain a comma, and the type need not be the first key in a Bake map.
-pub fn imageOutput(r: *Request, s: Str, names: Str, tar: Str) !bool {
+pub fn imageOutput(r: *Request, s: Str, names: Str, tar: Str, attested: bool) !bool {
     var fields = try Fields.parse(r.a, s);
     const kind = fields.values.get("type") orelse return error.ExpectedExporter;
     if (eq(u8, kind, "cacheonly")) return false;
@@ -112,6 +112,7 @@ pub fn imageOutput(r: *Request, s: Str, names: Str, tar: Str) !bool {
         try fields.values.put(r.a, "push", "true");
     }
     const docker = eq(u8, kind, "docker");
+    if (docker and attested) return error.UnsupportedAttestationDockerExporter;
     if (docker or u.is(kind, "registry", "image")) {
         if (names.len != 0) try fields.values.put(r.a, "name", names);
     }
@@ -244,7 +245,7 @@ test "registry image exporter carries both tags without a local import destinati
     const a = storage.allocator();
     var request = Request.init(a, testing.io, .empty, null);
     const names = "127.0.0.1:5019/test/image:dev,127.0.0.1:5019/test/image:extra";
-    try testing.expect(!try request.imageOutput("type=registry", names, "/tmp/result"));
+    try testing.expect(!try request.imageOutput("type=registry", names, "/tmp/result", false));
     try testing.expectEqual(1, request.outputs.items.len);
     try testing.expectEqual(null, request.outputs.items[0]);
     const data = try request.encode("ref", "session");
@@ -258,4 +259,41 @@ test "registry image exporter carries both tags without a local import destinati
     }
     try testing.expectEqualStrings(names, attributes.get("name").?);
     try testing.expectEqualStrings("true", attributes.get("push").?);
+}
+
+test "explicit attestations require an exporter capable of retaining the index" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var request = Request.init(arena.allocator(), std.testing.io, .empty, null);
+    try std.testing.expectError(error.UnsupportedAttestationDockerExporter, request.imageOutput(
+        "type=docker",
+        "test:dev",
+        "image.tar",
+        true,
+    ));
+    try std.testing.expectError(error.UnsupportedAttestationDockerExporter, request.imageOutput(
+        "type=docker,dest=archive.tar",
+        "test:dev",
+        "image.tar",
+        true,
+    ));
+    try std.testing.expectEqual(@as(usize, 0), request.exporters.items.len);
+    try std.testing.expect(!(try request.imageOutput(
+        "type=oci,dest=archive.tar",
+        "test:dev",
+        "image.tar",
+        true,
+    )));
+    try std.testing.expect(!(try request.imageOutput(
+        "type=registry",
+        "test:dev",
+        "image.tar",
+        true,
+    )));
+    try std.testing.expect(try request.imageOutput(
+        "type=docker",
+        "test:dev",
+        "image.tar",
+        false,
+    ));
 }

@@ -32,9 +32,12 @@ func main() {
 	}
 
 	store := registry.New(registry.WithBlobHandler(registry.NewDiskBlobHandler(dir)))
-	tags := []string{"arm64", "amd64", "bake", "compose", "compose-extra"}
+	tags := []string{"arm64", "amd64", "bake", "compose", "compose-extra", "attested"}
 	if !guest {
 		for _, tag := range tags {
+			if tag == "attested" {
+				continue // The host fixture only re-registers ordinary image manifests.
+			}
 			data, err := os.ReadFile(dir + "/" + tag)
 			if err != nil {
 				log.Fatal(err)
@@ -48,7 +51,7 @@ func main() {
 			}
 		}
 	}
-	complete := make(chan string, 4)
+	complete := make(chan string, len(tags))
 	var cachePath atomic.Value
 	var cacheRead atomic.Bool
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +101,7 @@ func main() {
 			log.Fatal(err)
 		}
 	}()
-	deadline := time.After(90 * time.Second)
+	deadline := time.After(240 * time.Second)
 	seen := map[string]bool{}
 	for len(seen) < len(tags) {
 		select {

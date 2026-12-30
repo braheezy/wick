@@ -313,8 +313,11 @@ fn catalogPath(args: Args, path: *[3][:0]const u8) ?Args {
     const group = children(path[0]) orelse return path[0..1];
     const rest = if (eq(u8, path[0], "compose")) composeCommandArgs(args[1..]) else args[1..];
     if (rest.len == 0 or flag(rest[0])) return path[0..1];
-    if (lookup(group, rest[0]) == null) return null;
-    path[1] = rest[0];
+    path[1] = if (eq(u8, path[0], "buildx"))
+        @import("../builder/profiles.zig").canonicalCommand(rest[0])
+    else
+        rest[0];
+    if (lookup(group, path[1]) == null) return null;
     if (eq(u8, path[0], "buildx") and eq(u8, path[1], "imagetools")) {
         if (rest.len > 1 and !flag(rest[1])) {
             if (lookup(&catalog.imagetools, rest[1]) == null) return null;

@@ -20,6 +20,8 @@ pub const Options = struct {
     check: bool = false,
     push: bool = false,
     quiet: bool = false,
+    sbom: ?Str = null,
+    provenance: ?Str = null,
     progress_mode: ?Str = null,
     dry: bool = false,
     dependencies: bool = false,
@@ -47,6 +49,8 @@ pub const Options = struct {
                 },
                 .print => self.print = true,
                 .quiet => self.quiet = eq(u8, arg, "true"),
+                .sbom => self.sbom = arg,
+                .provenance => self.provenance = arg,
                 .check => self.check = eq(u8, arg, "true"),
                 .push => self.push = eq(u8, arg, "true"),
                 // Compose v5.8.1 build --print ignores this legacy flag.
@@ -205,6 +209,27 @@ pub const Selection = struct {
     }
 };
 
+// Compose v5.8.1 internal/build/bake.go: toBakeAttest and bakeArgs.
+fn attestTarget(arena: Allocator, target: *Map, build: Map) !void {
+    var values = std.json.Array.init(arena);
+    for ([_]Str{ "provenance", "sbom" }) |kind| {
+        const original = if (build.get(kind)) |value| value.string else "";
+        if (try yamlAttest(arena, kind, original)) |descriptor| {
+            try values.append(.{ .string = descriptor });
+        }
+    }
+    if (values.items.len != 0) try target.put(arena, "attest", .{ .array = values });
+}
+
+fn yamlAttest(arena: Allocator, kind: Str, raw: Str) !?Str {
+    if (raw.len == 0) return null;
+    const suffix = if (eq(u8, raw, "true")) "" else if (eq(u8, raw, "false"))
+        ",disabled=true"
+    else
+        try std.fmt.allocPrint(arena, ",{s}", .{raw});
+    return try std.fmt.allocPrint(arena, "type={s}{s}", .{ kind, suffix });
+}
+
 fn targetName(arena: Allocator, services: Map, i: usize) !Str {
     const id = try std.fmt.allocPrint(arena, "svc-{d}-{s}", .{ i, services.keys()[i] });
     std.mem.replaceScalar(u8, id, '.', '-');
@@ -229,6 +254,7 @@ pub fn document(arena: Allocator, project: Map, selection: Selection, opts: Opti
         try names.append(.{ .string = id });
         const build = service.object.get("build").?.object;
         var target: Map = .empty;
+        try attestTarget(arena, &target, build);
         const push = opts.push and service.object.contains("image");
         try buildOutput(arena, &target, opts.check, push);
         if (build.get("secrets")) |grants| {
@@ -390,7 +416,7 @@ pub const Solve = struct {
         };
         var buf: [4]u8 = undefined;
         const base = [_]Str{ "--file", "-" };
-        var argv: [base.len + 3 + model.services_max]Str = undefined;
+        var argv: [base.len + 7 + model.services_max]Str = undefined;
         @memcpy(argv[0..base.len], &base);
         var count: usize = base.len;
         if (self.opts.quiet) {
@@ -400,6 +426,15 @@ pub const Solve = struct {
         if (jobs_flag) {
             argv[count] = "--jobs";
             argv[count + 1] = try std.fmt.bufPrint(&buf, "{d}", .{self.limit});
+            count += 2;
+        }
+        const attest_flags = [_]Str{ "--sbom", "--provenance" };
+        const attest_values = [_]?Str{ self.opts.sbom, self.opts.provenance };
+        for (attest_flags, attest_values) |flag, raw| {
+            const value = raw orelse continue;
+            if (value.len == 0) continue;
+            argv[count] = flag;
+            argv[count + 1] = value;
             count += 2;
         }
         @memcpy(argv[count..][0..targets.len], targets);
@@ -507,4 +542,33 @@ test "build check boolean preserves selection and can be disabled" {
     try opts.parse(arena, &.{"--check=false"});
     try std.testing.expect(!opts.check);
     try std.testing.expectError(error.Usage, opts.parse(arena, &.{"--check=invalid"}));
+}
+
+test "Compose runtime attestation overrides replace YAML per type" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = (try model.normalize(arena,
+        \\services:
+        \\  api:
+        \\    image: localhost:5019/test/image:attested
+        \\    build: {sbom: true, provenance: mode=max}
+    , .{ .fallback = "demo" })).object;
+    var opts = Options{};
+    try opts.parse(arena, &.{ "--sbom=false", "--push", "api" });
+    const selected = try Selection.explicit(project.get("services").?.object, opts);
+    const bytes = try document(arena, project, selected, opts);
+    const builder_opts = try @import("../builder/options.zig").parse(arena, &.{
+        "--sbom=false",
+    });
+    const build_plan = @import("../builder/plan.zig");
+    const evaluated = try build_plan.evaluate(arena, .empty, bytes, builder_opts);
+    const target = evaluated.object.get("target").?.object.get("svc-0-api").?.object;
+    const values = target.get("attest").?.array.items;
+    try std.testing.expectEqualStrings("provenance", values[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("max", values[0].object.get("mode").?.string);
+    try std.testing.expectEqualStrings("sbom", values[1].object.get("type").?.string);
+    try std.testing.expect(values[1].object.get("disabled").?.bool);
+    const output = target.get("output").?.array.items[0].object;
+    try std.testing.expectEqualStrings("registry", output.get("type").?.string);
 }

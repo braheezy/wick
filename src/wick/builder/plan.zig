@@ -16,6 +16,7 @@ groups: V,
 targets: V = empty,
 scope: V = empty,
 resolved: V = empty,
+attest_overrides: V = empty,
 
 fn merge(a: A, out: *V, input: V) !void {
     const fields = try u.map(input);
@@ -30,6 +31,12 @@ fn inherit(a: A, target: *V, item: V) !void {
             var map = u.get(target.*, key) orelse empty;
             try merge(a, &map, value);
             try u.put(a, target, key, map);
+        } else if (eq(u8, key, "attest")) {
+            var values = std.json.Array.init(a);
+            const attest = @import("attest.zig");
+            for (try u.list(target.*, key)) |item_value| try attest.merge(a, &values, item_value);
+            for (try u.items(value)) |item_value| try attest.merge(a, &values, item_value);
+            try u.put(a, target, key, .{ .array = values });
         } else try u.put(a, target, key, value);
     }
 }
@@ -43,6 +50,7 @@ fn resolve(p: *Plan, key: Str, depth: u8) anyerror!V {
     }
     try inherit(p.a, &target, item);
     _ = target.object.orderedRemove("inherits");
+    try p.applyAttestOverrides(key, &target);
     try u.put(p.a, &p.resolved, key, target);
     return target;
 }
@@ -133,6 +141,8 @@ fn override(p: *Plan, option: Str) !void {
             try merge(p.a, &args, u.get(target.*, "args") orelse empty);
             try u.put(p.a, &args, k, .{ .string = value });
             try u.put(p.a, target, "args", args);
+        } else if (u.is(field, "attest", "attest+")) {
+            try p.addAttestOverride(name, value);
         } else {
             const platform = eq(u8, field, "platform");
             if (!platform and !u.is(field, "tags", "output") and !u.is(field, "cache-from", "cache-to")) return error.InvalidOverride;
@@ -146,6 +156,33 @@ fn override(p: *Plan, option: Str) !void {
     }
     if (!found) return error.UnknownTarget;
 }
+// Apply these after inheritance, including the empty override which clears
+// all inherited attestations. Parent overrides still flow to their children.
+fn addAttestOverride(p: *Plan, name: Str, value: Str) !void {
+    var values = if (u.get(p.attest_overrides, name)) |existing|
+        existing.array
+    else
+        std.json.Array.init(p.a);
+    try values.append(.{ .string = value });
+    try u.put(p.a, &p.attest_overrides, name, .{ .array = values });
+}
+
+fn applyAttestOverrides(p: *Plan, name: Str, target: *V) !void {
+    const overrides = try u.list(p.attest_overrides, name);
+    if (overrides.len == 0) return;
+    var values = std.json.Array.init(p.a);
+    const attest = @import("attest.zig");
+    for (try u.list(target.*, "attest")) |item| try attest.merge(p.a, &values, item);
+    for (overrides) |item| {
+        if (item.string.len == 0) {
+            values.clearRetainingCapacity();
+        } else try attest.merge(p.a, &values, item);
+    }
+    if (values.items.len == 0) {
+        _ = target.object.orderedRemove("attest");
+    } else try u.put(p.a, target, "attest", .{ .array = values });
+}
+
 pub fn evaluate(a: A, env: std.process.Environ, text: Str, options: Options) !V {
     if (text.len > 1 << 20) return error.FileTooLarge;
     const json = std.mem.startsWith(u8, std.mem.trimStart(u8, text, " \r\n\t"), "{");
@@ -229,4 +266,42 @@ test "Bake schedules a shared dependency once and isolates sibling overrides" {
     try std.testing.expectEqualStrings("cacheonly", try u.field(base_output[0], "type"));
     const test_args = u.get(u.get(targets, "test").?, "args").?;
     try std.testing.expectEqualStrings("original", try u.field(test_args, "X"));
+}
+
+test "Bake attestation overrides retain inherited companion and disable by type" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\target "base" {
+        \\  attest = ["type=sbom,generator=fixture/scanner", "type=provenance,mode=max"]
+        \\}
+        \\target "default" { inherits = ["base"] }
+    ;
+    const opts = try Options.parse(a, &.{ "--sbom=false", "--print" });
+    const result = try evaluate(a, .empty, source, opts);
+    const target = u.get(u.get(result, "target").?, "default").?;
+    const values = try u.list(target, "attest");
+    try std.testing.expectEqual(@as(usize, 2), values.len);
+    try std.testing.expect(u.get(values[0], "disabled").?.bool);
+    try std.testing.expectEqualStrings("max", try u.field(values[1], "mode"));
+}
+
+test "Bake set clears inherited attestations and appends a fresh override" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source =
+        \\target "base" { attest = ["type=sbom,generator=old"] }
+        \\target "default" { inherits = ["base"] }
+    ;
+    const opts = try Options.parse(a, &.{
+        "--set=default.attest=", "--set=default.attest+=type=provenance,disabled=true",
+    });
+    const result = try evaluate(a, .empty, source, opts);
+    const target = u.get(u.get(result, "target").?, "default").?;
+    const values = try u.list(target, "attest");
+    try std.testing.expectEqual(@as(usize, 1), values.len);
+    try std.testing.expectEqualStrings("provenance", try u.field(values[0], "type"));
+    try std.testing.expect(u.get(values[0], "disabled").?.bool);
 }

@@ -120,6 +120,13 @@ const Ref = struct {
         return .{ .server = server, .base = base, .path = try fmt(a, "{s}manifests/{s}", .{ base, tag }) };
     }
 };
+// BuildKit validates and routes remote push names. This key is only for
+// Compose's duplicate-output check, never for local image-store routing.
+pub fn pushTagKey(a: A, image: Str) !Str {
+    if (std.mem.indexOfScalar(u8, image, '@') != null) return error.InvalidBuildTag;
+    const ref = try Ref.parse(a, image);
+    return fmt(a, "{s}{s}", .{ ref.server, ref.path });
+}
 fn descriptor(cfg: Config, ref: Ref, creds: Config.Credentials, data: Str, doc: V) !V {
     const digest = try u.field(u.get(doc, "config") orelse return error.MissingConfig, "digest");
     const bytes = try request(cfg, ref.server, try fmt(cfg.a, "{s}blobs/{s}", .{ ref.base, digest }), creds, null);

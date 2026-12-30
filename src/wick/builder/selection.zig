@@ -77,6 +77,8 @@ fn link(s: *Selection, name: Str, depth: u8) anyerror!void {
             try u.put(s.a, &target, key, try s.descriptors(try u.items(values)));
         }
     }
+    const attest = try @import("attest.zig").options(s.a, try u.list(target, "attest"), s.options);
+    if (attest.array.items.len != 0) try u.put(s.a, &target, "attest", attest);
     try s.outputs(&target, s.requested.object.contains(name));
     // Postorder is the execution order. Each layout is ready before its consumers.
     try u.put(s.a, &s.selected_targets, name, target);

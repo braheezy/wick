@@ -93,7 +93,7 @@ class Reports(unittest.TestCase):
         self.assertIn("print", buildx["commands"]["bake"]["accepted"])
         self.assertIn("jobs", buildx["commands"]["bake"]["unsupported"])
         self.assertEqual(buildx["targets"]["inherits"], "partial")
-        self.assertEqual(buildx["targets"]["attest"], "unsupported")
+        self.assertEqual(buildx["targets"]["attest"], "partial")
 
     def test_nested_keys(self):
         model = self.data["model"]

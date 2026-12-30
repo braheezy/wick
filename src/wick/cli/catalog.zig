@@ -57,7 +57,8 @@ pub const compose = [_]Row{
         .name = "build",
         .summary = "Build service images",
         .syntax = "[--builder NAME] [--with-dependencies] [--check] [--print] " ++
-            "[--pull] [--push] [--no-cache] [--build-arg KEY=VALUE] [--memory SIZE] [SERVICE...]",
+            "[--pull] [--no-cache] [--build-arg KEY=VALUE] [--memory SIZE] " ++
+            "[--sbom VALUE] [--provenance VALUE] [--push] [SERVICE...]",
     },
     .{ .name = "Lifecycle", .summary = "" },
     .{ .name = "watch", .summary = "Watch local files and update running services", .syntax = "[--no-up] [--quiet] [--prune] [SERVICE...]" },
@@ -84,8 +85,8 @@ pub const buildx = [_]Row{
     .{ .name = "ls", .summary = "List builders in Wick’s private Buildx store" },
     .{ .name = "use", .summary = "Select a builder for subsequent builds", .syntax = "NAME" },
     .{ .name = "rm", .summary = "Remove a builder name and retain the shared cache", .syntax = "NAME" },
-    .{ .name = "build", .summary = "Build with explicit output options", .syntax = "[OPTIONS] PATH" },
-    .{ .name = "bake", .summary = "Build targets or groups from HCL or JSON", .syntax = "[-f FILE] [--builder NAME] [--set TARGET.KEY=VALUE] [--load] [--push] [--print] [TARGET...]" },
+    .{ .name = "build", .summary = "Build with explicit output options (alias b)", .syntax = "[--sbom VALUE] [--provenance VALUE] [--attest SPEC] [OPTIONS] PATH" },
+    .{ .name = "bake", .summary = "Build targets or groups from HCL or JSON (alias f)", .syntax = "[-f FILE] [--builder NAME] [--set TARGET.KEY=VALUE] [--load] [--push] [--print] [--sbom VALUE] [--provenance VALUE] [TARGET...]" },
     .{ .name = "version", .summary = "Show the Buildx version" },
     .{ .name = "imagetools", .summary = "Inspect or create registry manifests", .syntax = "inspect|create [OPTIONS] IMAGE..." },
 };

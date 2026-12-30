@@ -100,8 +100,9 @@ CREATE = {
 # uses its quiet mode internally to suppress only build progress.
 BUILDX = {
     "build": """build-arg build-context builder cache-from cache-to cgroup-parent file label load metadata-file
-                network no-cache output platform progress pull push quiet secret ssh tag target""",
-    "bake": "builder file load metadata-file no-cache print progress pull push set",
+                network no-cache output platform progress pull push quiet secret ssh tag target
+                attest sbom provenance""",
+    "bake": "builder file load metadata-file no-cache print progress pull push set sbom provenance",
     "create": "bootstrap driver name use",
     "inspect": "bootstrap",
     "ls": "",
@@ -115,8 +116,8 @@ BUILDX = {
 # Count attributes consumed by builder/{plan,selection,solve}.zig, not pass-through keys.
 BAKE_TARGET = {
     "partial": """args cache-from cache-to context contexts dockerfile dockerfile-inline inherits
-                  labels matrix name network no-cache output platforms pull secret ssh tags target""",
-    "unsupported": """annotations attest call description entitlements extra-hosts no-cache-filter
+                  labels matrix name network no-cache output platforms pull secret ssh tags target attest""",
+    "unsupported": """annotations call description entitlements extra-hosts no-cache-filter
                       policy resources shm-size ulimits""",
 }
 
@@ -139,7 +140,7 @@ NESTED = {
     "include": "path",
     "env_file": "path required",
     "workload_spec.build": """context dockerfile dockerfile_inline target args labels
-                             additional_contexts tags platforms network no_cache pull secrets""",
+                             additional_contexts tags platforms network no_cache pull secrets sbom provenance""",
     "workload_spec.depends_on": "condition",
     "workload_spec.ports": "target published protocol host_ip",
 }

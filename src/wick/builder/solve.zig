@@ -43,6 +43,7 @@ pub fn run(a: A, config: Buildx, cmd: profiles.Command, argv: []const Str, input
     defer std.heap.page_allocator.free(storage);
     var scratch = std.heap.FixedBufferAllocator.init(storage);
     if (cmd == .bake) {
+        if (opts.attest.items.len != 0) return error.InvalidBuildOption;
         const text = input orelse try u.read(a, io, opts.file orelse "docker-bake.hcl", 1 << 20);
         const plan = try @import("plan.zig").evaluate(scratch.allocator(), config.environ, text, opts);
         if (opts.print) return u.line(a, try u.json(a, plan));
@@ -52,10 +53,15 @@ pub fn run(a: A, config: Buildx, cmd: profiles.Command, argv: []const Str, input
         opts.push = false;
         opts.load = false;
         opts.output = .empty;
+        opts.sbom = null;
+        opts.provenance = null;
+        opts.attest = .empty;
     } else if (cmd == .build) {
         if (opts.names.items.len != 1) return error.ExpectedBuildContext;
         var target = empty;
         try u.put(a, &target, "context", .{ .string = opts.names.items[0] });
+        const attest = try @import("attest.zig").options(a, &.{}, opts);
+        try u.put(a, &target, "attest", attest);
         try u.put(a, &targets, "build", target);
     }
     const report = @import("../progress/report.zig");
@@ -208,7 +214,7 @@ const Job = struct {
             try j.contextArg(key, pair[key.len + 1 ..]);
         }
     }
-    fn outputs(j: *Job, tar: Str) !bool {
+    fn outputs(j: *Job, tar: Str, attested: bool) !bool {
         const a = j.s.a;
         const opts = j.s.opts;
         const names = if (opts.tag.items.len != 0) try std.mem.join(a, ",", opts.tag.items) else try joined(a, try u.list(j.target, "tags"));
@@ -228,7 +234,7 @@ const Job = struct {
         }
         var load = false;
         for (outputs_list.items) |output| {
-            if (try j.req.imageOutput(output, names, tar)) load = true;
+            if (try j.req.imageOutput(output, names, tar, attested)) load = true;
         }
         return load;
     }
@@ -249,8 +255,9 @@ const Job = struct {
             try j.req.enableLint();
             return @import("../buildkit/control.zig").solve(&j.req, s.worker.endpoint, s.builder);
         }
+        const attested = try @import("attest.zig").apply(&j.req, try u.list(j.target, "attest"));
         const tar = try fmt(a, "{s}/image.tar", .{j.stage});
-        const load = try j.outputs(tar);
+        const load = try j.outputs(tar, attested);
         if (layout) |path| try j.req.output(try fmt(a, "type=oci,tar=false,dest={s}", .{path}));
         const data = try @import("../buildkit/control.zig").solve(&j.req, s.worker.endpoint, s.builder);
         if (load) try @import("../runtime/archive.zig").load(io, s.engine, tar, .{ .quiet = true, .show_result = false });
