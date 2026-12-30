@@ -1044,6 +1044,13 @@ services:
             actual = json.loads(invoke(cli, ["build", "--print", flag, "app"], cwd))
             assert actual == baseline, (cli, flag, actual)
         invoke(cli, ["build", "--print", "--compress=invalid", "app"], cwd, invalid=True)
+    # Legacy intermediate-container cleanup is handled by BuildKit.
+    for cli in (docker, wick):
+        baseline = json.loads(invoke(cli, ["build", "--print", "app"], cwd))
+        for flag in ("--force-rm", "--force-rm=true", "--force-rm=false"):
+            actual = json.loads(invoke(cli, ["build", "--print", flag, "app"], cwd))
+            assert actual == baseline, (cli, flag, actual)
+        invoke(cli, ["build", "--print", "--force-rm=invalid", "app"], cwd, invalid=True)
     file.write_text("""name: demo
 services:
   tool:

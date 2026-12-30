@@ -1653,6 +1653,10 @@ wick compose up -d --no-build
   Compose 5.8.1. Both use the usual BuildKit context transfer and leave the
   Bake document unchanged. The disposable-engine regression is
   `src/wick/harness/compose_build_compress_test.py`.
+- The hidden legacy `build --force-rm` flag accepts true and false, matching
+  Compose 5.8.1. Both retain BuildKit's normal cleanup and cache behavior.
+  The disposable-engine regression is
+  `src/wick/harness/compose_build_force_rm_test.py`.
 - `build --check` requests Dockerfile linting from BuildKit without running
   build steps or exporting service images. Dockerfile warnings and errors fail
   the command. Linked `service:` build contexts are currently unsupported in

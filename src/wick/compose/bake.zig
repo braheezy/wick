@@ -49,6 +49,9 @@ pub const Options = struct {
                 // Compose v5.8.1 build --print ignores this legacy flag.
                 // BuildKit owns context transfer.
                 .compress => {},
+                // Compose v5.8.1 build --force-rm is a legacy builder option.
+                // BuildKit manages build execution and cleanup for both values.
+                .@"force-rm" => {},
                 .@"dry-run" => self.dry = true,
                 .@"with-dependencies" => self.dependencies = true,
                 .pull => self.pull = true,

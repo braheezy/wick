@@ -415,7 +415,7 @@ pub const tables = [_]Table{
             .{ .id = .check, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .compress, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
-            .{ .id = .@"force-rm", .kind = .boolean },
+            .{ .id = .@"force-rm", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .memory, .short = 'm' },
             .{ .id = .@"no-cache", .kind = .boolean, .handled = true },
             .{ .id = .@"no-rm", .kind = .boolean },
