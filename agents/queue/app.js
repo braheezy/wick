@@ -124,7 +124,8 @@ function render() {
     for (const j of state.jobs) {
       const b = el("button",j.title);
       const status = displayStatus(j);
-      b.prepend(el("small", status + (j.commit ? " · "+j.commit.slice(0,8) : ""),status));
+      const revision = j.resolution ? "staged resolution" : j.commit?.slice(0,8);
+      b.prepend(el("small", status + (revision ? " · "+revision : ""),status));
       b.setAttribute("aria-current",j.id === selected);
       b.onclick = () => select(j.id);
       if (!jobs.includes(j)) history.append(b);
@@ -146,14 +147,24 @@ function render() {
     if (job.notes) $("summary").append(el("p",job.notes));
     if (s === "Accepted") $("summary").append(el("p","Waiting for the current check or merge to finish."));
     if (s === "Merging") $("summary").append(el("p","Merging into local main…"));
-    if (job.error) $("summary").append(el("p",job.error,"error"));
+    if (job.resolution) {
+      $("summary").append(el("p","All conflicts are staged. Mark resolved commits the displayed changes in this worktree. Main stays unchanged."));
+      if (job.error) {
+        const previous = el("details","");
+        previous.append(el("summary","Previous attempt"),el("p",job.error));
+        $("summary").append(previous);
+      }
+    } else if (job.error) $("summary").append(el("p",job.error,"error"));
     $("actions").replaceChildren();
     function button(label, fn, cls) {
       const b = el("button",label,cls);
       b.onclick = fn;
       $("actions").append(b);
     }
-    if (s === "Review") {
+    if (job.resolution) {
+      button("Mark resolved", () => post("resolved",{resolution:job.resolution}),"primary");
+      $("revise").hidden = true;
+    } else if (s === "Review") {
       button("Accept into main", () => post("accept",{commit:job.commit}),"primary");
       button("Request changes", () => { $("revise").hidden = false; $("feedback").focus(); });
     } else $("revise").hidden = true;

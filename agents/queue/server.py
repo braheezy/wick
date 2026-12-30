@@ -1,5 +1,6 @@
 """Local, single-user compatibility review queue. Run with task compat:queue."""
 import fcntl
+import hashlib
 import http.server
 import json
 import os
@@ -36,6 +37,23 @@ def git(cwd, *args):
     if p.returncode:
         raise RuntimeError(p.stderr.strip() or p.stdout.strip() or "Git command failed")
     return p.stdout.rstrip("\n")
+
+
+def staged_resolution(job):
+    """Only offer a complete, staged resolution on the expected detached base."""
+    tree = Path(job["path"])
+    if git(tree, "branch", "--show-current") or git(tree, "rev-parse", "HEAD") != job["base"]:
+        raise ValueError("Unexpected resolution worktree HEAD.")
+    if git(tree, "ls-files", "--unmerged"):
+        raise ValueError("Stage the remaining conflict resolutions first.")
+    if git(tree, "diff", "--name-only") or git(tree, "ls-files", "--others", "--exclude-standard"):
+        raise ValueError("Review and stage the remaining worktree changes first.")
+    git(tree, "diff", "--cached", "--check")
+    patch = git(tree, "diff", "--cached", "--stat", "--patch", "--no-ext-diff",
+                "--no-textconv", "--full-index", "--no-color")
+    if not patch:
+        raise ValueError("No staged resolution.")
+    return hashlib.sha256(patch.encode()).hexdigest(), patch
 
 
 def inventory(root, sha):
@@ -105,9 +123,24 @@ class Queue:
             if sha != self.sha:
                 self.scores, self.gaps = inventory(self.root, sha)
                 self.sha = sha
+            # Manual staging can happen while the server is running. Project it
+            # into the review list without committing anything on a page read.
+            jobs = []
+            staged_diff = None
+            for j in self.jobs.values():
+                if j.get("conflict") and j["state"] in ("Failed", "Conflict"):
+                    try:
+                        token, patch = staged_resolution(j)
+                    except (ValueError, RuntimeError, OSError, subprocess.TimeoutExpired):
+                        pass
+                    else:
+                        j = dict(j, state="Review", conflict=False, resolution=token)
+                        if j["id"] == selected:
+                            staged_diff = patch
+                jobs.append(j)
             used = {j["title"] for j in self.jobs.values() if j["state"] != "Skipped"}
             data = dict(main=sha, scores=self.scores, gaps=[g for g in self.gaps if g not in used],
-                        limit=self.limit, resolver=True, cancelQueued=True, config=CONFIG, jobs=list(self.jobs.values()))
+                        limit=self.limit, resolver=True, cancelQueued=True, config=CONFIG, jobs=jobs)
             data["check"] = self.check.copy()
             if self.check.get("sha"):
                 if self.check["sha"] != sha and self.check["state"] != "Running":
@@ -123,7 +156,9 @@ class Queue:
                     with log.open("rb") as f:
                         f.seek(max(0, log.stat().st_size - 24000))
                         data["log"] = f.read().decode(errors="replace")
-                if job["state"] in ("Review", "Merged", "Conflict") and job.get("commit"):
+                if staged_diff is not None:
+                    data["diff"] = staged_diff
+                elif job["state"] in ("Review", "Merged", "Conflict") and job.get("commit"):
                     data["diff"] = git(self.root, "show", "--format=", "--stat", "--patch",
                                        "--no-ext-diff", "--no-color", job["commit"])
             return json.dumps(data).encode()
@@ -164,7 +199,18 @@ class Queue:
             else:
                 job = self.jobs[req["id"]]
                 state = job["state"]
-                if action == "accept" and state == "Review" and req["commit"] == job["commit"]:
+                if action == "resolved" and state in ("Failed", "Conflict") and job.get("conflict"):
+                    token, _ = staged_resolution(job)
+                    if token != req["resolution"]:
+                        raise ValueError("The staged resolution changed. Review the new diff.")
+                    tree = Path(job["path"])
+                    git(tree, "commit", "-m", job["subject"])
+                    job.update(state="Review", conflict=False, error="",
+                               commit=git(tree, "rev-parse", "HEAD"),
+                               notes="Manually resolved. No additional checks ran.\n\n" + job.get("notes", ""))
+                    self.save()
+                    return
+                elif action == "accept" and state == "Review" and req["commit"] == job["commit"]:
                     clean_main(self.root)
                     job.update(state="Accepted", error="")
                     self.accepted.append(job)

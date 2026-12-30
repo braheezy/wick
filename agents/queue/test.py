@@ -114,6 +114,30 @@ test ! -f ../fail
         self.accept(b)
         self.assertEqual((self.root / "shared").read_text(), "resolved\n")
 
+    def test_manual_resolution(self):
+        job = self.pair("left\nright")
+        self.accept(job, "Conflict")
+        job.update(state="Failed", error="BLOCKED")
+        key = job["id"]
+        tree = Path(job["path"])
+        self.assertNotIn("resolution", json.loads(self.queue.snapshot(key))["jobs"][-1])
+        (tree / "shared").write_text("manual fix\n")
+        git(tree, "add", "shared")
+        view = json.loads(self.queue.snapshot(key))
+        self.assertIn("+manual fix", view["diff"])
+        request = dict(action="resolved", id=key, resolution=view["jobs"][-1]["resolution"])
+        (tree / "shared").write_text("updated fix\n")
+        git(tree, "add", "shared")
+        with self.assertRaises(ValueError):
+            self.queue.action(request)
+        request["resolution"] = json.loads(self.queue.snapshot(key))["jobs"][-1]["resolution"]
+        self.queue.action(request)
+        self.assertEqual(job["state"], "Review")
+        self.assertFalse(job["conflict"])
+        self.assertEqual((self.root / "shared").read_text(), "left\n")
+        self.accept(job)
+        self.assertEqual((self.root / "shared").read_text(), "updated fix\n")
+
     def test_dedicated_resolver(self):
         q = self.queue
         with patch.object(q, "work"):
