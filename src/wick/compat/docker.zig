@@ -426,12 +426,23 @@ test "Docker attach signal proxy defaults on and the final boolean wins" {
     defer storage.deinit();
     const a = storage.allocator();
     try t.expect((try parse(a, &.{ "attach", "demo" })).attachment.?.sig_proxy);
+    try t.expect((try parse(a, &.{
+        "container", "attach", "--sig-proxy", "demo",
+    })).attachment.?.sig_proxy);
     try t.expect(!(try parse(a, &.{
         "container", "attach", "demo", "--sig-proxy=false",
+    })).attachment.?.sig_proxy);
+    try t.expect(!(try parse(a, &.{
+        "attach", "--sig-proxy", "demo", "--sig-proxy=false",
     })).attachment.?.sig_proxy);
     try t.expect((try parse(a, &.{
         "attach", "--sig-proxy=false", "demo", "--sig-proxy",
     })).attachment.?.sig_proxy);
+    try t.expect((try parse(a, &.{
+        "attach", "--sig-proxy=false", "demo", "--sig-proxy=true",
+    })).attachment.?.sig_proxy);
+    try t.expectError(error.Usage, parse(a, &.{ "attach", "--sig-proxy=invalid", "demo" }));
+    try t.expectError(error.NotYetSupported, parse(a, &.{ "run", "--sig-proxy", "alpine" }));
     try t.expectError(error.NotYetSupported, parse(a, &.{
         "run", "--sig-proxy=false", "alpine",
     }));

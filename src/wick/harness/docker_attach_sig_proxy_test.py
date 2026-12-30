@@ -19,7 +19,7 @@ def attached(wick, home, listener, args, tty=False):
     with subprocess.Popen([wick, *args], env=env, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
-            config = dict(Id=ID, Config=dict(Tty=tty, OpenStdin=False),
+            config = dict(Id=ID, Config=dict(Tty=tty, OpenStdin='--no-stdin' in args),
                           HostConfig=dict(AutoRemove=False))
             request(listener, 'GET', '/v1.52/containers/demo/json', b'200 OK',
                     json.dumps(config).encode())
@@ -41,6 +41,7 @@ def attached(wick, home, listener, args, tty=False):
 
 def exercise(wick, home, listener):
     for args in (['attach', 'demo'],
+                 ['container', 'attach', '--no-stdin', '--sig-proxy', 'demo'],
                  ['container', 'attach', '--sig-proxy=false', 'demo', '--sig-proxy=true'],
                  ['attach', '--no-stdin', '--sig-proxy', 'demo']):
         with attached(wick, home, listener, args) as (child, stream, waiter):
@@ -66,6 +67,7 @@ def exercise(wick, home, listener):
             assert child.stdout.read() == b'out'
             stderr = child.stderr.read()
             assert stderr in (b'', b'debug: attach signal forwarding failed: RequestRejected\n'), stderr
+            assert stream.recv(1) == b'' and waiter.recv(1) == b''
 
     for args, tty in ((['attach', '--sig-proxy=false', 'demo'], False),
                       (['container', 'attach', '--sig-proxy', 'demo', '--sig-proxy=false'], False),
