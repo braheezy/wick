@@ -737,11 +737,12 @@ test "Compose global and command shorthands use separate scopes" {
     var storage = std.heap.ArenaAllocator.init(t.allocator);
     defer storage.deinit();
     var cmd: Invocation = .{};
-    try cmd.parse(storage.allocator(), &.{ "-fapp.yml", "-pdemo", "logs", "api", "-ftn3" });
+    try cmd.parse(storage.allocator(), &.{ "-fapp.yml", "-pdemo", "logs", "api", "-ftn3", "--since", "12.25" });
     try t.expectEqualStrings("app.yml", cmd.files.paths[0]);
     try t.expectEqualStrings("demo", cmd.project.?);
     try t.expect(cmd.commands.follow and cmd.commands.timestamps);
     try t.expectEqualStrings("3", cmd.commands.tail);
+    try t.expectEqual(12_250_000_000, cmd.commands.since_ns.?);
     cmd = .{};
     try cmd.parse(storage.allocator(), &.{ "watch", "--build", "--prune", "--prune=false", "--quiet" });
     try t.expect(cmd.watch.quiet and !cmd.watch.prune and cmd.builds.mode == .force);

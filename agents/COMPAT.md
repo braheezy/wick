@@ -164,15 +164,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>logs — 6 of 9 flags accepted</summary>
+<summary>logs — 7 of 9 flags accepted</summary>
 
 **Accepted**
 
-`--follow`, `--index`, `--no-color`, `--no-log-prefix`, `--tail`, `--timestamps`
+`--follow`, `--index`, `--no-color`, `--no-log-prefix`, `--since`, `--tail`, `--timestamps`
 
 **Unsupported**
 
-`--dry-run`, `--since`, `--until`
+`--dry-run`, `--until`
 
 </details>
 

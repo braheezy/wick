@@ -768,7 +768,7 @@ container IDs across repeated startup, forced replacement and teardown.
 wick compose ps -a
 wick compose ps -q api
 wick compose ps --format json
-wick compose logs -f --tail 20 api db
+wick compose logs -f --since 15m --tail 20 api db
 wick compose exec -T --index 2 api sh -c 'pwd && env'
 wick compose run --rm -T -e MODE=test -w /app api ./test
 ```
@@ -783,7 +783,11 @@ ExecInspect, ContainerAttach and ContainerWait.
   service names or `-q` for IDs. JSON emits one object per line with ID,
   Name, Project, Service and State.
 - `logs` reads retained output and `-f` follows the selected containers
-  concurrently. Use `--index N`, `--tail N`, `-t` for timestamps or
+  concurrently. `--since TIME` includes lines at or after a shared cutoff.
+  Use a duration such as `42m` or `1h30m`, nonnegative Unix seconds, or a UTC
+  timestamp ending in `Z` copied from `logs -t`. Timestamps accept up to nine
+  fractional digits. Local dates, numeric zone offsets and `--until` remain
+  unsupported. Use `--index N`, `--tail N`, `-t` for timestamps or
   `--no-log-prefix`. Terminal labels align as in foreground `up`. Use
   `--no-color` for monochrome labels or `wick compose --progress=json logs`
   for [base64 stream events](PROGRESS.md). Redirected text keeps the plain

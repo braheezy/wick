@@ -25,6 +25,7 @@ pub const Options = struct {
     log_styles: [2]@import("../progress/report.zig").LogStyle = @splat(.plain),
     timestamps: bool = false,
     tail: Str = "all",
+    since_ns: ?u64 = null,
     index: ?u16 = null,
     argv: []const Str = &.{},
     entrypoint: ?std.json.Value = null,
@@ -70,6 +71,7 @@ pub const Options = struct {
                 .@"no-log-prefix" => self.prefix = false,
                 .@"no-color" => self.no_color = true,
                 .timestamps => self.timestamps = true,
+                .since => self.since_ns = try @import("log_since.zig").parse(value),
                 .tail => {
                     if (!eq(value, "all")) _ = try decimal(u32, value);
                     self.tail = value;
@@ -323,6 +325,8 @@ test "compose command validation stops at the guest command" {
         .{ .exec, &.{"api"} },
         .{ .run, &.{ "app", "--rm" } },
         .{ .logs, &.{"--tail=1&follow=true"} },
+        .{ .logs, &.{"--since=1&follow=true"} },
+        .{ .logs, &.{"--since="} },
         .{ .ps, &.{"--status=bad"} },
     }) |case| {
         var invalid: Options = .{};

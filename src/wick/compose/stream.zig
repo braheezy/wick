@@ -125,13 +125,14 @@ pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: 
     defer for (fds[0..opened]) |entry| {
         if (entry.fd >= 0) _ = c.close(entry.fd);
     };
-    const extra = if (live) |session| blk: {
+    if (live) |session| {
         fds[sources.len] = .{ .fd = session.cancel, .events = std.c.POLL.IN };
-        const second = std.time.ns_per_s;
-        break :blk try std.fmt.allocPrint(arena, "&since={d}.{d:0>9}&wick_retries=1", .{
-            session.since / second, session.since % second,
-        });
-    } else "";
+    }
+    const since_ns = if (live) |session| session.since else opts.since_ns;
+    const second = std.time.ns_per_s;
+    const extra = if (since_ns) |ns| try std.fmt.allocPrint(arena, "&since={d}.{d:0>9}{s}", .{
+        ns / second, ns % second, if (live != null) "&wick_retries=1" else "",
+    }) else "";
     var width: usize = 0;
     for (sources) |s| width = @max(width, s.service.len + 1 + std.fmt.count("{d}", .{s.number}));
     for (sources, fds[0..sources.len], decoders) |source, *entry, *decoder| {

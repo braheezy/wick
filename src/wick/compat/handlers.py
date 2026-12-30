@@ -7,7 +7,7 @@ COMPOSE = {
     "config": "format images networks no-env-resolution profiles quiet services volumes",
     "down": "dry-run remove-orphans timeout volumes",
     "exec": "env index no-tty user workdir",
-    "logs": "follow index no-color no-log-prefix tail timestamps",
+    "logs": "follow index no-color no-log-prefix since tail timestamps",
     "ps": "all format quiet services status",
     "pull": "dry-run ignore-buildable ignore-pull-failures include-deps policy quiet",
     "restart": "dry-run timeout",
