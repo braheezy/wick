@@ -203,15 +203,15 @@ None
 </details>
 
 <details>
-<summary>restart — 2 of 3 flags accepted</summary>
+<summary>restart — 3 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`, `--timeout`
+`--dry-run`, `--no-deps`, `--timeout`
 
 **Unsupported**
 
-`--no-deps`
+None
 
 </details>
 

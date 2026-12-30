@@ -1197,8 +1197,13 @@ failure. The default readiness watchdog applies. The separate
 Run `python3 -B src/wick/harness/compose_start_wait_test.py PATH_TO_WICK`
 to check the native CLI through a disposable engine socket. Append
 `--live` for a guest-backed health and retention check using a signed runtime.
-`wick compose restart [SERVICE...]` also restarts running services. Neither
-creates missing containers or applies configuration changes.
+`wick compose restart [--no-deps] [SERVICE...]` also restarts running services.
+Docker Compose 5.8.1 exposes `--no-deps` to skip dependent restarts. Wick
+already limits restart to selected services (all active services when none
+are named), including when this flag is supplied. Explicitly selected
+services retain dependency order. Restart propagation with
+`depends_on.*.restart: true` remains unsupported. Start and restart neither
+create missing containers nor apply configuration changes.
 
 `working_dir` overrides the image's configured working directory. Inspect
 reports the effective configured value in `Config.WorkingDir`. One-off

@@ -711,7 +711,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
-            .{ .id = .@"no-deps", .kind = .boolean },
+            .{ .id = .@"no-deps", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .progress, .handled = true },
             .{ .id = .timeout, .kind = .signed, .handled = true, .short = 't' },
         },

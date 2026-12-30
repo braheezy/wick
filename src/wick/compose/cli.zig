@@ -316,7 +316,7 @@ const Invocation = struct {
                 .wait, .watch => try self.setWaitWatch(op, flag == .wait, token.value),
                 .@"wait-timeout" => self.wait_timeout_s =
                     std.fmt.parseInt(i64, token.value, 10) catch return error.Usage,
-                .@"no-deps" => self.selection.dependencies = false,
+                .@"no-deps" => self.selection.dependencies = eq(u8, token.value, "false"),
                 .build, .@"no-build" => {
                     if (self.builds.mode != .auto) return error.Usage;
                     self.builds.mode = if (flag == .build) .force else .never;
@@ -706,6 +706,58 @@ test "generated Compose flags preserve service and guest boundaries" {
         try cmd.parse(storage.allocator(), &.{ "down", flag });
         try t.expect(cmd.remove_volumes);
     }
+}
+
+test "Compose restart no-deps retains explicit lifecycle selection and ordering" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const yaml =
+        \\services:
+        \\  web: {depends_on: [app]}
+        \\  app: {depends_on: [db]}
+        \\  db: {}
+    ;
+    for ([_]Args{
+        &.{ "restart", "--no-deps", "app", "-t0" },
+        &.{ "restart", "app", "--no-deps=true", "--timeout=0" },
+        &.{ "restart", "--no-deps", "--no-deps=false", "app", "-t0" },
+    }, 0..) |args, index| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try t.expectEqual(index == 2, cmd.selection.dependencies);
+        try t.expectEqual(@as(?u8, 0), cmd.timeout_s);
+        const project = try model.normalize(arena, yaml, .{
+            .fallback = "demo",
+            .selection = &cmd.selection,
+            .scope = cmd.scope(),
+        });
+        const services = project.object.get("services").?.object;
+        try t.expectEqual(1, services.count());
+        try t.expect(services.contains("app"));
+        try t.expect(!services.get("app").?.object.contains("depends_on"));
+    }
+    for ([_]Args{
+        &.{ "restart", "--no-deps", "app", "db", "web" },
+        &.{ "restart", "--no-deps" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        const project = try model.normalize(arena, yaml, .{
+            .fallback = "demo",
+            .selection = &cmd.selection,
+            .scope = cmd.scope(),
+        });
+        const services = project.object.get("services").?.object;
+        try t.expectEqual(3, services.count());
+        const order = try model.order(services);
+        try t.expectEqualStrings("db", services.keys()[order[0]]);
+        try t.expectEqualStrings("app", services.keys()[order[1]]);
+        try t.expectEqualStrings("web", services.keys()[order[2]]);
+    }
+    var cmd: Invocation = .{};
+    try t.expectError(error.Usage, cmd.parse(arena, &.{ "restart", "--no-deps=maybe" }));
 }
 
 test "Compose distinguishes unsupported operations from malformed invocations" {

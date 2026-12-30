@@ -58,12 +58,27 @@ def exercise(args, directory):
         assert inspect("job")["State"]["Status"] == "exited"
         ready(1)
         identity = inspect("app")["Id"]
+        job_before = inspect("job")
+        web_before = inspect("web")
         assert call(*compose, "stop", "--dry-run") == "stop web\nstop app\n"
         call(*compose, "stop", "web", "unknown", fail=True)
         assert inspect("web")["State"]["Running"]
         assert call(*compose, "restart", "--timeout=2", "app") == "restart app\n"
         ready(2)
+        assert call(*compose, "restart", "app", "--no-deps", "-t", "0") == "restart app\n"
+        ready(3)
         assert inspect("app")["Id"] == identity
+        for service, before in (("job", job_before), ("web", web_before)):
+            after = inspect(service)
+            assert after["Id"] == before["Id"]
+            assert after["State"] == before["State"]
+        assert call(*compose, "restart", "--no-deps", "--dry-run", "web", "app") == (
+            "restart app\nrestart web\n")
+        assert call(*compose, "restart", "--no-deps=true", "--dry-run") == (
+            "start job\nrestart app\nrestart web\n")
+        assert call(*compose, "restart", "--no-deps=false", "--dry-run", "app") == "restart app\n"
+        call(*compose, "restart", "--no-deps", "app", "unknown", fail=True)
+        ready(3)
         call(*compose, "stop", "app")
         assert inspect("app")["State"]["ExitCode"] == 23
         assert call(*compose, "stop", "-t", "0") == "stop web\n"
