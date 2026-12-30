@@ -124,7 +124,10 @@ alone does not establish engine support.
    global PAX ownership records, larger transfers and containers before first
    start remain unsupported.
    Run `python3 src/wick/harness/list_filters_test.py zig-out/bin/wick`
-   for Docker ps filters across running and exited slots. Name and ID patterns
+   for Docker ps filters and latest-container selection across running and exited slots.
+   `python3 src/wick/harness/container_latest_test.py zig-out/bin/wick`
+   compares latest flag routing and precedence with the pinned Docker CLI using
+   a disposable socket. Name and ID patterns
    handle substrings, anchors and `.*`. Full regex syntax, image ancestry
    beyond the recorded image and exposed ports without published bindings
    remain open.

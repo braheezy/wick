@@ -34,6 +34,10 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         names = ("--format", "{{.Names}}")
         assert run("container", "ls", "--last", "1", *names).splitlines() == ["app-two"]
         assert run("ps", "-n2", *names).splitlines() == ["app-two", "app-one"]
+        assert run("container", "ls", "--latest", *names).splitlines() == ["app-two"]
+        assert run("ps", "-l", "-f", "status=running", "-q").strip() == first[:12]
+        assert run("ps", "--latest=false", *names).splitlines() == ["app-one"]
+        assert run("ps", "-l", "-n2", *names).splitlines() == ["app-two", "app-one"]
         assert run("ps", "--last=1", "-f", "status=running", "-q").strip() == first[:12]
         for count in ("0", "-1"):
             assert run("ps", "--last", count, *names).splitlines() == ["app-one"]
@@ -61,5 +65,6 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         run("rm", "-f", "app-one")
         run("create", "--name", "app-three", "alpine", "true")
         assert run("container", "ls", "-an2", *names).splitlines() == ["app-three", "app-two"]
+        assert run("container", "list", "-l", *names).splitlines() == ["app-three"]
     finally:
         run("engine", "stop")

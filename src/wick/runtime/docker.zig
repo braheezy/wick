@@ -190,7 +190,11 @@ fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]c
     var route: Str = if (images) "/images/json" else if (all) "/containers/json?all=1" else "/containers/json";
     // docker/cli v29.10.2 container/list.go and Moby client/container_list.go
     // send ContainerList.limit only for positive counts.
-    const last = if (images) 0 else options.last orelse -1;
+    var last: i64 = if (images) 0 else options.last orelse -1;
+    if (!images) {
+        // The latest flag supplies a count only when last retains its default.
+        if ((options.latest orelse false) and last == -1) last = 1;
+    }
     if (last > 0) {
         route = try fmt(a, "{s}{s}limit={d}", .{ route, if (all) "&" else "?", last });
     }
