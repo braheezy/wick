@@ -59,6 +59,7 @@ const Invocation = struct {
     wait_ready: bool = false,
     wait_timeout_s: i64 = 0,
     foreground: bool = false,
+    abort_on_exit: bool = false,
     progress: ?report.Mode = null,
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
@@ -305,6 +306,7 @@ const Invocation = struct {
                     if (!startup and op != .down) return error.Usage;
                     self.remove_orphans = true;
                 },
+                .@"abort-on-container-exit" => self.abort_on_exit = eq(u8, token.value, "true"),
                 .detach => {
                     if (detached) return error.Usage;
                     detached = true;
@@ -352,6 +354,10 @@ const Invocation = struct {
     }
 
     fn finishLifecycle(self: *Invocation, op: plan.Command, detached: bool) !void {
+        if (self.abort_on_exit) {
+            if (detached or self.wait_ready) return error.Usage;
+            if (self.watch.enabled) return error.NotYetSupported;
+        }
         if (self.watch.enabled) {
             if (detached or self.wait_ready or self.preserve) return error.Usage;
             if (self.watch.standalone and self.builds.mode == .auto) self.builds.mode = .force;
@@ -458,6 +464,7 @@ pub fn run(
             .wait_ready = options.wait_ready,
             .wait_timeout_s = @intCast(@max(0, options.wait_timeout_s)),
             .foreground = options.foreground,
+            .abort_on_exit = options.abort_on_exit,
             .timeout_s = options.timeout_s,
             .selection = selection,
             .scales = options.scales,
@@ -1483,4 +1490,27 @@ test "down image removal retains selected image metadata and composes with volum
     var empty = Invocation{};
     try empty.parse(arena, &.{ "down", "--rmi=" });
     try t.expectEqual(removal.Mode.none, empty.remove_images);
+}
+
+test "up abort on exit accepts booleans and rejects detached readiness modes" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--abort-on-container-exit", "job" });
+    try t.expect(cmd.foreground and cmd.abort_on_exit);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--abort-on-container-exit=true", "--dry-run" });
+    try t.expect(cmd.dry and cmd.abort_on_exit and !cmd.foreground);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--abort-on-container-exit=false", "-d" });
+    try t.expect(!cmd.foreground and !cmd.abort_on_exit);
+    for ([_]Args{
+        &.{ "up", "--abort-on-container-exit", "-d" },
+        &.{ "up", "--wait", "--abort-on-container-exit" },
+        &.{ "up", "--abort-on-container-exit=bad" },
+    }) |args| {
+        cmd = .{};
+        try t.expectError(error.Usage, cmd.parse(storage.allocator(), args));
+    }
 }

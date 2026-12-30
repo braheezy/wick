@@ -33,6 +33,7 @@ pub const Options = struct {
     wait_ready: bool = false,
     wait_timeout_s: u64 = 0,
     foreground: bool = false,
+    abort_on_exit: bool = false,
     timeout_s: ?u8 = null,
     selection: *const @import("profiles.zig").Selection,
     scales: @import("replicas.zig").Overrides,
@@ -150,7 +151,7 @@ pub fn run(
                 .detach = options.commands.detach,
             }, out);
         } else if (options.foreground) {
-            try foreground(arena, steps, &engine, limits, &entries, options.commands);
+            try foreground(arena, steps, &engine, limits, &entries, options);
         } else {
             try detached(arena, steps, &engine, limits, options, &entries);
         }
@@ -363,7 +364,15 @@ const Entry = struct {
 
 // Retain the exact IDs from apply, including kept replicas. A replacement
 // created by another invocation must never receive this client's stop.
-fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engine, limits: Limits, entries: *[wire.slots]Entry, logs: @import("commands.zig").Options) !void {
+fn foreground(
+    arena: std.mem.Allocator,
+    steps: []const plan.Step,
+    engine: *Engine,
+    limits: Limits,
+    entries: *[wire.slots]Entry,
+    options: Options,
+) !void {
+    const logs = options.commands;
     const Signals = @import("Signals.zig");
     const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (pipe) |fd| {
@@ -377,13 +386,20 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
     const active = try apply(steps, engine, limits, null, entries);
     try endpoints(arena, engine, active);
     report.finish();
+    var abort_code: ?u8 = null;
+    const targets = &options.selection.targets;
     if (!Signals.stopping.load(.acquire)) {
         const stream = @import("stream.zig");
         const sources = try arena.alloc(stream.LogSource, active.len);
         for (active, sources) |*entry, *source| {
-            source.* = .{ .id = &entry.id, .service = entry.service, .number = entry.number };
+            source.* = .{
+                .id = &entry.id,
+                .service = entry.service,
+                .number = entry.number,
+                .abort_selected = targets.count() == 0 or targets.contains(entry.service),
+            };
         }
-        stream.follow(arena, engine.path, &engine.response, sources, .{
+        abort_code = stream.follow(arena, engine.path, &engine.response, sources, .{
             .follow = true,
             .timestamps = logs.timestamps,
             .prefix = logs.prefix,
@@ -392,11 +408,16 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
         }, .{
             .since = since,
             .cancel = pipe[0],
-        }) catch |err| {
-            if (err != error.Cancelled) return err;
+            .abort_on_exit = options.abort_on_exit,
+        }) catch |err| switch (err) {
+            error.Cancelled => null,
+            else => return err,
         };
     }
-    if (!Signals.stopping.load(.acquire)) return;
+    const interrupted = Signals.stopping.load(.acquire);
+    if (abort_code) |code| {
+        options.code.* = code;
+    } else if (!interrupted) return;
     // A closed terminal must not prevent service shutdown.
     report.restart();
     var i = active.len;
@@ -405,6 +426,9 @@ fn foreground(arena: std.mem.Allocator, steps: []const plan.Step, engine: *Engin
         i -= 1;
         const entry = &active[i];
         if (entry.completed) continue;
+        // Compose v5.8.1 up.go stopApplication passes the explicit service
+        // targets to stop.go. Dependencies outside those targets stay running.
+        if (!interrupted and targets.count() != 0 and !targets.contains(entry.service)) continue;
         const task = report.start("stop", entry.service, entry.number);
         engine.mutate(.stop, &entry.id, entry.grace_s) catch |err| {
             if (err == error.RequestRejected and engine.response.status == 304) {

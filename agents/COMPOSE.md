@@ -34,6 +34,24 @@ The timeout has no effect without `--wait`.
 Run `python3 -B src/wick/harness/compose_wait_timeout_test.py PATH_TO_WICK`
 against a signed runtime to exercise expiry, reuse, replacement and teardown.
 
+With Compose 5.8.1's `up --abort-on-container-exit`, the first selected
+container to exit triggers the same graceful stop of the selected project
+containers, and its exit status becomes the command status. This includes
+successful jobs and exits followed by restart policy backoff. If services
+are explicitly named, only those services trigger the cascade and receive
+the stop, as in Compose 5.8.1. Wick matches full container IDs and replays
+Engine v1.52 `die` events from the beginning
+of startup, so short-lived jobs can trigger teardown after reconciliation.
+The flag conflicts with `--detach` and `--wait`. Set
+`--abort-on-container-exit=false` to disable the behavior.
+Combining the flag with `--watch` is unsupported. Dependency gates finish
+before the foreground event loop starts. Event replay is limited to the
+engine's 256 recent events. Shutdown closes the foreground log followers;
+remaining output is available through `compose logs`.
+Run `python3 -B src/wick/harness/compose_abort_on_exit_test.py PATH_TO_WICK`
+for the disposable socket regression, or add `--runtime` for the signed
+runtime test of startup, reuse, selective replacement and teardown.
+
 For interactive filtering, run `wick compose up --log-filter` or
 `wick compose logs -f --log-filter` in a terminal. Type `/?` to list services,
 `/db` to focus on db or `/` to show all services again. Press Enter after

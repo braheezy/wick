@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 // A read may split the header or body anywhere. Never allocate from the
 // declared frame size. Prefix each logical log line, even across packets.
 const progress = @import("../progress/report.zig");
+const ExitEvents = @import("ExitEvents.zig");
 const Filter = @import("LogFilter.zig");
 const Terminal = @import("../runtime/terminal.zig");
 pub const Decoder = struct {
@@ -70,16 +71,23 @@ pub const Decoder = struct {
     }
 };
 
-fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter) !void {
+fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter, events: ?*ExitEvents) !void {
     const sockets = fds.len - @as(usize, @intFromBool(filter != null));
+    const event_index = sockets - @as(usize, @intFromBool(events != null));
     var active = decoders.len;
     var buffer: [32768]u8 = undefined;
-    while (active != 0) {
-        if (std.c.poll(fds.ptr, @intCast(fds.len), -1) < 0) {
+    while (active != 0 or events != null) {
+        // If all logs have closed, give the independent events stream time
+        // to deliver its final exit notification before treating it as lost.
+        const exited = if (events) |e| e.code != null else false;
+        const timeout_ms: i32 = if (exited) 0 else if (active == 0) 5000 else -1;
+        const ready = std.c.poll(fds.ptr, @intCast(fds.len), timeout_ms);
+        if (ready < 0) {
             if (std.c.errno(-1) == .INTR) continue;
             return error.PollFailed;
         }
-        if (sockets > decoders.len and fds[decoders.len].revents != 0) return error.Cancelled;
+        if (ready == 0 and !exited) return error.MissingExitEvent;
+        if (event_index > decoders.len and fds[decoders.len].revents != 0) return error.Cancelled;
         if (filter) |input| {
             if (fds[sockets].revents != 0) try input.read(&fds[sockets]);
         }
@@ -94,11 +102,20 @@ fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter) !void {
                 active -= 1;
             } else try decoder.feed(buffer[0..@intCast(count)]);
         }
+        if (events) |e| {
+            if (e.code == null and fds[event_index].revents != 0) try e.read(fds[event_index].fd);
+            if (e.code != null) return;
+        }
     }
 }
 
-pub const LogSource = struct { id: Str, service: Str, number: u16 };
-const Live = struct { since: u64, cancel: i32 };
+pub const LogSource = struct {
+    id: Str,
+    service: Str,
+    number: u16,
+    abort_selected: bool = true,
+};
+const Live = struct { since: u64, cancel: i32, abort_on_exit: bool = false };
 
 pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []const wire.Container, opts: Options) !void {
     const sources = try arena.alloc(LogSource, records.len);
@@ -106,17 +123,34 @@ pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []
         const owner = record.owner.?;
         source.* = .{ .id = record.id, .service = owner.service, .number = owner.number };
     }
-    try follow(arena, path, response, sources, opts, null);
+    const exit_code = try follow(arena, path, response, sources, opts, null);
+    std.debug.assert(exit_code == null);
 }
 
 // Wick pool v1 extends ContainerLogs for native up. Start from this
 // invocation's timestamp so a resumed root never replays an earlier run.
-pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: []const LogSource, opts: Options, live: ?Live) !void {
+pub fn follow(
+    arena: Allocator,
+    path: Str,
+    response: *client.Response,
+    sources: []const LogSource,
+    opts: Options,
+    live: ?Live,
+) !?u8 {
     var filter = Filter{ .sources = sources };
     const input = if (opts.log_filter) &filter else null;
-    const sockets = sources.len + @as(usize, @intFromBool(live != null));
+    if (sources.len == 0) return null;
+    const abort = if (live) |session| session.abort_on_exit else false;
+    if (abort) {
+        // An explicitly selected service with zero replicas has no exit to observe.
+        for (sources) |source| {
+            if (source.abort_selected) break;
+        } else return null;
+    }
+    const sockets = sources.len + @as(usize, @intFromBool(live != null)) +
+        @as(usize, @intFromBool(abort));
     const fds = try arena.alloc(std.c.pollfd, sockets + @as(usize, @intFromBool(opts.log_filter)));
-    if (opts.log_filter and sources.len != 0) {
+    if (opts.log_filter) {
         fds[sockets] = .{ .fd = 0, .events = std.c.POLL.IN };
         try Filter.intro();
     }
@@ -150,7 +184,17 @@ pub fn follow(arena: Allocator, path: Str, response: *client.Response, sources: 
         }
         try decoder.feed(response.data[0..response.len]);
     }
-    try drain(fds, decoders, input);
+    var events = ExitEvents{ .sources = sources };
+    const event_fd = if (abort)
+        try events.open(path, response, live.?.since)
+    else
+        -1;
+    defer if (event_fd >= 0) {
+        _ = c.close(event_fd);
+    };
+    if (event_fd >= 0) fds[sockets - 1] = .{ .fd = event_fd, .events = std.c.POLL.IN };
+    try drain(fds, decoders, input, if (event_fd >= 0) &events else null);
+    return events.code;
 }
 
 // Keep a single outstanding stdin chunk. A command can write more than the
@@ -317,7 +361,7 @@ fn attached(arena: Allocator, path: Str, response: *client.Response, id: Str, ca
     const start = try response.post(path, id, "/start", "", 204);
     _ = c.close(start);
     var decoders = [_]Decoder{.{}};
-    try drain(&fds, &decoders, null);
+    try drain(&fds, &decoders, null, null);
     try wait.finish(waiter);
     const result = try std.json.parseFromSliceLeaky(struct { StatusCode: u8 }, arena, wait.data[0..wait.len], .{});
     return result.StatusCode;
