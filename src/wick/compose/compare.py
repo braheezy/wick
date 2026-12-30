@@ -960,7 +960,7 @@ second'
         args = ["-p", "override", "-f", file.name] if name == "override" else []
         if name == "explicit-files":
             args = ["--env-file", "first.env", "--env-file=second.env"]
-        modes = [["--format", "json"], ["--services"], ["--images"], ["--volumes"], ["--networks"], ["-q"]]
+        modes = [["--format", "json"], ["--services"], ["--images"], ["--volumes"], ["--networks"], ["-q"], ["--hash", "*"]]
         if name.startswith("profiles-"):
             modes.append(["--profiles"])
             args = {
@@ -973,6 +973,7 @@ second'
             modes.append(["--format", "json", "--dry-run"])
         if name in ("variables", "labels"):
             modes.append(["--format", "json", "--no-env-resolution"])
+            modes.append(["--hash", "*", "--no-env-resolution"])
         for flags in modes:
             command = [*args, "config", *flags]
             outputs = [invoke(cli, command, cwd) for cli in (docker, wick)]
@@ -988,6 +989,35 @@ second'
                 services = json.loads(outputs[0]).get("services", {})
                 evidence["projects"][name]["service_fields"] = sorted({
                     key for service in services.values() for key in service})
+    # Hash selection validates every requested name before writing stdout.
+    file.write_text("""name: demo
+services:
+  z: {image: alpine, stdin_open: false, mem_limit: 0}
+  a: {image: alpine, depends_on: [z], scale: 2, pull_policy: always}
+  dev: {image: alpine, profiles: [dev], cpus: 0.000000001, environment: {Z: last, A: '$$VALUE<&'}}
+""")
+    for args in (
+        ["--hash", "*"], ["--hash=z,a"], ["--hash", "z,z"],
+        ["--hash", "z,*"], ["--hash", "*", "missing"],
+        ["--hash", "*", "--output", "hash-output.txt"],
+        ["--hash", "*", "--format", "json"], ["--hash", "*", "--services"],
+    ):
+        expected, actual = [invoke(cli, ["config", *args], cwd) for cli in (docker, wick)]
+        if "--services" in args:
+            assert sorted(expected.splitlines()) == sorted(actual.splitlines())
+        else:
+            assert expected == actual, (args, expected, actual)
+    assert not (cwd / "hash-output.txt").exists()
+    assert invoke(wick, ["config", "--hash", "z,a"], cwd) == (
+        "a 1401a92039735b8870d9d445faadb5d72e9aa67ac7e0da35dfd665f96546bc41\n"
+        "z 1401a92039735b8870d9d445faadb5d72e9aa67ac7e0da35dfd665f96546bc41\n"
+    )
+    args = ["--profile", "dev", "config", "--hash", "dev"]
+    assert invoke(docker, args, cwd) == invoke(wick, args, cwd)
+    for name in ("missing", "dev", "z,missing", "z,"):
+        for cli in (docker, wick):
+            invoke(cli, ["config", "--hash", name], cwd, invalid=True)
+    evidence["rejected"].append("config-hash-unknown-service")
     # Resource selectors skip missing service env files and omit inactive resources.
     file.write_text("""name: probe
 services:

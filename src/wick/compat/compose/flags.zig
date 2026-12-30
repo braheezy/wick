@@ -454,7 +454,7 @@ pub const tables = [_]Table{
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .environment, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .format, .handled = true },
-            .{ .id = .hash },
+            .{ .id = .hash, .handled = true },
             .{ .id = .images, .kind = .boolean, .handled = true },
             .{ .id = .@"lock-image-digests", .kind = .boolean },
             .{ .id = .models, .kind = .boolean },

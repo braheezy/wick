@@ -14,7 +14,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "bridge-memberships": {
@@ -30,7 +31,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "build": {
@@ -50,7 +52,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "build-secrets": {
@@ -66,7 +69,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "custom-bridge": {
@@ -82,7 +86,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "develop": {
@@ -99,7 +104,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "explicit-files": {
@@ -116,7 +122,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "external-driver": {
@@ -132,7 +139,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "health": {
@@ -150,7 +158,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "image-pull-policies": {
@@ -168,6 +177,7 @@
         "--volumes",
         "--networks",
         "-q",
+        "--hash *",
         "--format json --dry-run"
       ]
     },
@@ -184,7 +194,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "json": {
@@ -200,7 +211,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "json-document": {
@@ -216,7 +228,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "labels": {
@@ -235,7 +248,9 @@
         "--volumes",
         "--networks",
         "-q",
-        "--format json --no-env-resolution"
+        "--hash *",
+        "--format json --no-env-resolution",
+        "--hash * --no-env-resolution"
       ]
     },
     "lifecycle": {
@@ -254,7 +269,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "multiple-ports": {
@@ -275,7 +291,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "named-network": {
@@ -293,7 +310,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "nested-mounts": {
@@ -310,7 +328,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "override": {
@@ -326,7 +345,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "pair": {
@@ -344,7 +364,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "pid-modes": {
@@ -362,7 +383,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "private-ports": {
@@ -379,7 +401,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "profiles-all": {
@@ -398,6 +421,7 @@
         "--volumes",
         "--networks",
         "-q",
+        "--hash *",
         "--profiles"
       ]
     },
@@ -415,6 +439,7 @@
         "--volumes",
         "--networks",
         "-q",
+        "--hash *",
         "--profiles"
       ]
     },
@@ -427,6 +452,7 @@
         "--volumes",
         "--networks",
         "-q",
+        "--hash *",
         "--profiles"
       ]
     },
@@ -446,6 +472,7 @@
         "--volumes",
         "--networks",
         "-q",
+        "--hash *",
         "--profiles"
       ]
     },
@@ -465,6 +492,7 @@
         "--volumes",
         "--networks",
         "-q",
+        "--hash *",
         "--profiles"
       ]
     },
@@ -482,6 +510,7 @@
         "--volumes",
         "--networks",
         "-q",
+        "--hash *",
         "--profiles"
       ]
     },
@@ -501,6 +530,7 @@
         "--volumes",
         "--networks",
         "-q",
+        "--hash *",
         "--profiles"
       ]
     },
@@ -518,7 +548,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "resources": {
@@ -537,7 +568,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "restart-policies": {
@@ -554,7 +586,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "runtime-secrets": {
@@ -571,7 +604,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "scalar-commands": {
@@ -588,7 +622,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "service-alias": {
@@ -606,7 +641,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "service-fragments": {
@@ -624,7 +660,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "service-limits": {
@@ -645,7 +682,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "service-users": {
@@ -662,7 +700,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     },
     "variables": {
@@ -681,7 +720,9 @@
         "--volumes",
         "--networks",
         "-q",
-        "--format json --no-env-resolution"
+        "--hash *",
+        "--format json --no-env-resolution",
+        "--hash * --no-env-resolution"
       ]
     },
     "yaml-scalars": {
@@ -699,7 +740,8 @@
         "--images",
         "--volumes",
         "--networks",
-        "-q"
+        "-q",
+        "--hash *"
       ]
     }
   },
@@ -711,6 +753,7 @@
     "bad-interpolation",
     "both-files",
     "both-networks",
+    "config-hash-unknown-service",
     "cycle",
     "duplicate",
     "invalid-labels",
@@ -741,5 +784,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "3fc0d4a8f02e175392eefeaf1be0ab4980d0f256cbb875bb584c95535f1fe126"
+  "suite_sha256": "85f8f49899289c1424ae34d1cbacd9a9c8db3ffbc7b03230ce60e1c0e34c12cb"
 }

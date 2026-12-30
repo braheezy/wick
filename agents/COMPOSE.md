@@ -127,6 +127,14 @@ configuration renderer supports JSON only. As in Docker Compose 5.8.1,
 `config --dry-run` performs normal configuration rendering and validation,
 including selectors and explicit output files, without contacting the engine.
 
+`wick compose config --hash '*'` prints sorted service names and SHA-256
+hashes of the normalized service configuration. Supply a comma-separated
+list of active service names to limit output. Profiles and environment
+resolution follow the usual config rules. The selector runs offline
+and ignores the output file option. Hashes follow the pinned Compose
+5.8.1 format for supported configuration fields. Wick's container
+replacement checks continue to use the existing runtime configuration hash.
+
 ## Startup previews
 
 `wick compose plan` reads the engine snapshot and previews startup. The

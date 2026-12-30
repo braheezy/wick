@@ -31,7 +31,7 @@ const Scanner = @import("../compat/parser.zig").Compose;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const report = @import("../progress/report.zig");
-const Output = enum { json, profiles, services, images, volumes, networks, quiet, environment };
+const Output = enum { json, profiles, services, images, volumes, networks, quiet, environment, hash };
 
 // Arguments and parsed strings borrow argv or the invocation arena.
 // Complete validation before project discovery, environment reads or I/O.
@@ -66,6 +66,7 @@ const Invocation = struct {
     resolve_files: bool = true,
     output: Output = .json,
     output_path: Str = "",
+    hash_services: Str = "",
     preview: @import("preview.zig").Options = .{},
 
     fn parse(self: *Invocation, arena: Allocator, args: Args) !void {
@@ -163,7 +164,7 @@ const Invocation = struct {
             .images => .images,
             .volumes => .volumes,
             .networks => .networks,
-            .json, .quiet, .environment => .config,
+            .json, .quiet, .environment, .hash => .config,
         };
     }
 
@@ -248,6 +249,10 @@ const Invocation = struct {
                 self.resolve_files = false;
                 continue;
             }
+            if (flag == .hash) {
+                self.hash_services = token.value;
+                continue;
+            }
             if (flag == .output) {
                 self.output_path = token.value;
                 continue;
@@ -264,6 +269,13 @@ const Invocation = struct {
                 .quiet => .quiet,
                 else => return error.NotYetSupported,
             };
+        }
+        if (self.hash_services.len != 0) {
+            switch (self.output) {
+                .services, .networks, .volumes => {},
+                else => self.output = .hash,
+            }
+            self.selection.targets = .empty;
         }
         if (self.selection.targets.count() != 0) {
             if (!environment) return error.Usage;
@@ -541,6 +553,12 @@ fn renderConfig(
                 try out.print("{s}\n", .{text});
             }
         },
+        .hash => try @import("config_hash.zig").render(
+            arena,
+            result.object.get("services").?.object,
+            options.hash_services,
+            out,
+        ),
         .environment => try vars.writeEnvironment(out),
         .quiet => {},
     }

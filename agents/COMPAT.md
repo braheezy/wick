@@ -125,15 +125,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>config — 11 of 20 flags accepted</summary>
+<summary>config — 12 of 20 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`, `--environment`, `--format`, `--images`, `--networks`, `--no-env-resolution`, `--output`, `--profiles`, `--quiet`, `--services`, `--volumes`
+`--dry-run`, `--environment`, `--format`, `--hash`, `--images`, `--networks`, `--no-env-resolution`, `--output`, `--profiles`, `--quiet`, `--services`, `--volumes`
 
 **Unsupported**
 
-`--hash`, `--lock-image-digests`, `--models`, `--no-consistency`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--resolve-image-digests`, `--variables`
+`--lock-image-digests`, `--models`, `--no-consistency`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--resolve-image-digests`, `--variables`
 
 </details>
 
@@ -1562,8 +1562,8 @@ See the [image process policy](DETACHED.md#image-process-policy) for capability 
 ## What we tested
 
 The [comparison suite](../src/wick/compose/compare.py) matched 40 projects across
-250 configuration comparisons. Both tools rejected
-35 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
+292 configuration comparisons. Both tools rejected
+36 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
 See [recorded cases and output fields](../src/wick/compat/compose/evidence.json).
 
 ## Reproduce
