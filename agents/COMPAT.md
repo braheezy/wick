@@ -113,15 +113,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>build — 11 of 19 flags accepted</summary>
+<summary>build — 12 of 19 flags accepted</summary>
 
 **Accepted**
 
-`--build-arg`, `--builder`, `--check`, `--compress`, `--dry-run`, `--force-rm`, `--no-cache`, `--print`, `--progress`, `--pull`, `--with-dependencies`
+`--build-arg`, `--builder`, `--check`, `--compress`, `--dry-run`, `--force-rm`, `--memory`, `--no-cache`, `--print`, `--progress`, `--pull`, `--with-dependencies`
 
 **Unsupported**
 
-`--memory`, `--no-rm`, `--parallel`, `--provenance`, `--push`, `--quiet`, `--sbom`, `--ssh`
+`--no-rm`, `--parallel`, `--provenance`, `--push`, `--quiet`, `--sbom`, `--ssh`
 
 </details>
 

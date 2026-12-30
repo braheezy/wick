@@ -1695,6 +1695,11 @@ wick compose up -d --no-build
   Compose 5.8.1. Both retain BuildKit's normal cleanup and cache behavior.
   The disposable-engine regression is
   `src/wick/harness/compose_build_force_rm_test.py`.
+- `build --memory SIZE` (or `-m SIZE`) validates byte sizes as Compose 5.8.1
+  does for its classic builder. Wick uses BuildKit, so the option leaves
+  Bake output and build execution unchanged and does not impose a memory
+  limit. The disposable-engine regression is
+  `src/wick/harness/compose_build_memory_test.py`.
 - `build --check` requests Dockerfile linting from BuildKit without running
   build steps or exporting service images. Dockerfile warnings and errors fail
   the command. Linked `service:` build contexts are currently unsupported in

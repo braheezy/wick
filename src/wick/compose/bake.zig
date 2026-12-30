@@ -52,6 +52,8 @@ pub const Options = struct {
                 // Compose v5.8.1 build --force-rm is a legacy builder option.
                 // BuildKit manages build execution and cleanup for both values.
                 .@"force-rm" => {},
+                // Compose v5.8.1 accepts this classic-builder limit, but Bake ignores it.
+                .memory => try validateMemory(arena, arg),
                 .@"dry-run" => self.dry = true,
                 .@"with-dependencies" => self.dependencies = true,
                 .pull => self.pull = true,
@@ -67,6 +69,52 @@ pub const Options = struct {
         }
     }
 };
+
+// Docker go-units v0.5.0 size.go, RAMInBytes/parseSize. Only validate
+// the spelling here because the classic-builder byte count is unused by Bake.
+fn validateMemory(arena: Allocator, raw: Str) !void {
+    const split = std.mem.lastIndexOfAny(u8, raw, "0123456789. ") orelse return error.Usage;
+    const number_end = if (raw[split] == ' ') split else split + 1;
+    try validateMemoryNumber(arena, raw[0..number_end]);
+
+    const unit = raw[split + 1 ..];
+    if (unit.len == 0 or std.ascii.eqlIgnoreCase(unit, "b")) return;
+    if (std.mem.indexOfScalar(u8, "kmgtp", std.ascii.toLower(unit[0])) == null)
+        return error.Usage;
+    const suffix = unit[1..];
+    if (suffix.len == 0) return;
+    if (std.ascii.eqlIgnoreCase(suffix, "b")) return;
+    if (std.ascii.eqlIgnoreCase(suffix, "ib")) return;
+    return error.Usage;
+}
+
+// Go's strconv.ParseFloat requires a binary exponent for hexadecimal floats
+// and allows one underscore immediately after the hexadecimal prefix.
+fn validateMemoryNumber(arena: Allocator, number: Str) !void {
+    if (number.len == 0) return error.Usage;
+    const sign_len: usize = if (number[0] == '+' or number[0] == '-') 1 else 0;
+    const unsigned = number[sign_len..];
+    var normalized = number;
+    if (std.ascii.startsWithIgnoreCase(unsigned, "0x")) {
+        if (std.mem.indexOfAny(u8, unsigned, "pP") == null) return error.Usage;
+        if (std.ascii.startsWithIgnoreCase(unsigned, "0x_")) {
+            if (unsigned.len < 4 or !std.ascii.isHex(unsigned[3])) return error.Usage;
+            normalized = try std.mem.concat(arena, u8, &.{
+                number[0 .. sign_len + 2],
+                unsigned[3..],
+            });
+        }
+    }
+    const amount = std.fmt.parseFloat(f64, normalized) catch return error.Usage;
+    if (amount < 0) return error.Usage;
+    if (std.math.isFinite(amount)) return;
+    // The upstream byte parser also accepts explicit non-finite literals
+    // before a space separator. No numeric conversion is needed for Bake.
+    if (std.ascii.eqlIgnoreCase(number, "nan")) return;
+    if (std.ascii.eqlIgnoreCase(unsigned, "inf")) return;
+    if (std.ascii.eqlIgnoreCase(unsigned, "infinity")) return;
+    return error.Usage;
+}
 
 pub const Selection = struct {
     selected: [model.services_max]bool = @splat(false),

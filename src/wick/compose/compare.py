@@ -1081,6 +1081,20 @@ services:
             actual = json.loads(invoke(cli, ["build", "--print", flag, "app"], cwd))
             assert actual == baseline, (cli, flag, actual)
         invoke(cli, ["build", "--print", "--force-rm=invalid", "app"], cwd, invalid=True)
+    # Classic-builder memory is validated but has no effect on the Bake document.
+    for cli in (docker, wick):
+        baseline = json.loads(invoke(cli, ["build", "--print", "app"], cwd))
+        for flags in (["--memory", "0"], ["--memory=64m"], ["-m", "1.5GiB"],
+                      ["-m32MB"], ["-m=1e3"], ["--memory=1 mb"],
+                      ["--memory=1", "--memory=2k"], ["--memory=+1"],
+                      ["--memory=0x_1p2"], ["--memory=NaN b"]):
+            actual = json.loads(invoke(cli, ["build", "--print", "app", *flags], cwd))
+            assert actual == baseline, (cli, flags, actual)
+        for flags in (["--memory"], ["--memory="], ["-m-1"], ["--memory=bad"],
+                      ["--memory=1ki"], ["--memory=1.2.3m"], ["--memory=1m "],
+                      ["--memory=1e309"], ["--memory=0x1"], ["--memory=0x_.1p2"],
+                      ["--memory=bad", "--memory=1m"]):
+            invoke(cli, ["build", "--print", "app", *flags], cwd, invalid=True)
     file.write_text("""name: demo
 services:
   tool:
