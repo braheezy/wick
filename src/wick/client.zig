@@ -195,17 +195,47 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .body = body.buffered(),
         .image = image,
         .policy = policy,
+        .cidfile = metadata.cidfile,
     }, response, environ);
 }
 
-// Docker CLI v29.10.2 cli/command/container/create.go. Retry only a
-// rejected image transfer. Never repeat an ambiguous container create.
-pub fn createWithPull(path: Str, options: struct {
+const CreateOptions = struct {
     route: Str,
     body: Str,
     image: Str,
     policy: @import("runtime/pull_policy.zig").Policy,
-}, response: *Response, env: std.process.Environ) ![64]u8 {
+    cidfile: Str,
+};
+
+// Docker CLI v29.10.2 cli/command/container/create.go, CID file lifecycle.
+pub fn createWithPull(
+    path: Str,
+    options: CreateOptions,
+    response: *Response,
+    env: std.process.Environ,
+) ![64]u8 {
+    if (options.cidfile.len == 0) return createWithPullInternal(path, options, response, env);
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{ .environ = env });
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cwd = std.Io.Dir.cwd();
+    const file = try cwd.createFile(io, options.cidfile, .{ .exclusive = true });
+    errdefer cwd.deleteFile(io, options.cidfile) catch |err| {
+        std.log.warn("could not remove CID file {s} ({t})", .{ options.cidfile, err });
+    };
+    defer file.close(io);
+    const id = try createWithPullInternal(path, options, response, env);
+    try file.writeStreamingAll(io, &id);
+    return id;
+}
+
+// Retry only a rejected image transfer. Never repeat an ambiguous container create.
+fn createWithPullInternal(
+    path: Str,
+    options: CreateOptions,
+    response: *Response,
+    env: std.process.Environ,
+) ![64]u8 {
     for (0..200) |_| {
         if (options.policy != .always) {
             if (createLocal(path, options.route, options.body, response)) |id| {

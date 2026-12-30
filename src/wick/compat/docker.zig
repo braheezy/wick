@@ -19,6 +19,7 @@ labels: kv.Input = .{},
 extra_hosts: []const Str = &.{},
 restart_policy: RestartPolicy = .{},
 start_attachment: ?StartAttachment = null,
+cidfile: Str = "",
 
 pub const StartAttachment = struct {
     target: Str,
@@ -30,6 +31,7 @@ pub const ProcessMetadata = struct {
     labels: std.json.ObjectMap,
     extra_hosts: []const Str,
     restart_policy: RestartPolicy,
+    cidfile: Str,
 };
 
 pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.process.Environ) !ProcessMetadata {
@@ -38,6 +40,7 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .labels = try kv.resolveLabels(arena, self.labels),
         .extra_hosts = self.extra_hosts,
         .restart_policy = self.restart_policy,
+        .cidfile = self.cidfile,
     };
 }
 
@@ -60,6 +63,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
 
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     var pull_index: ?usize = null;
+    var cidfile: Str = "";
     var environment: kv.Input = .{};
     var labels: kv.Input = .{};
     var extra_hosts: std.ArrayList(Str) = .empty;
@@ -71,6 +75,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
             if (try collectKeyValue(arena, target, id, token.value, &environment, &labels)) continue;
             if (id == .@"add-host") {
                 try appendHost(arena, &extra_hosts, token.value);
+                continue;
+            }
+            if (id == .cidfile) {
+                cidfile = token.value;
                 continue;
             }
             if (id == .restart) {
@@ -126,6 +134,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .labels = labels,
         .extra_hosts = extra_hosts.items,
         .restart_policy = restart_policy,
+        .cidfile = cidfile,
         .start_attachment = try startAttachment(arena, target, argv.items[1..]),
     };
 }
@@ -350,4 +359,24 @@ test "Docker start attachment flags require one target across aliases" {
     try t.expect((try parse(a, &.{ "start", "first", "second" })).start_attachment == null);
     try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "-a", "first", "second" }));
     try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "-i" }));
+}
+
+// The path belongs to the client and must never be forwarded as process argv.
+test "Docker run collects only the last host cidfile flag" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try parse(arena.allocator(), &.{
+        "container", "run",    "--cidfile=first", "--cidfile",       "second",
+        "--rm",      "alpine", "echo",            "--cidfile=guest",
+    });
+    try t.expectEqualStrings("second", result.cidfile);
+    const expected: Args = &.{ "run", "--rm", "alpine", "echo", "--cidfile=guest" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+    const empty = try parse(arena.allocator(), &.{ "run", "--cidfile=", "alpine" });
+    try t.expectEqualStrings("", empty.cidfile);
+    try t.expectError(error.NotYetSupported, parse(arena.allocator(), &.{
+        "create", "--cidfile=other", "alpine",
+    }));
 }

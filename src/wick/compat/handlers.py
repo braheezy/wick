@@ -57,7 +57,7 @@ DOCKER = {
     "restart": "signal time timeout",
     "rm": "force",
     "rmi": "force",
-    "run": CREATE + " detach",
+    "run": CREATE + " cidfile detach",
     "save": "output",
     "start": "attach interactive",
     "stats": "format no-stream",

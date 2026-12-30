@@ -238,6 +238,19 @@ Run `python3 -B src/wick/harness/run_pull_policy_test.py zig-out/bin/wick`
 with a signed runtime. The fixture temporarily retags Alpine as BusyBox in a
 disposable home to verify cache reuse and forced refresh.
 
+## Run container ID files
+
+`wick run` and `wick container run` accept `--cidfile PATH`. The client
+reserves the file exclusively before container creation, writes the full
+container ID without a newline before attachment or start, and removes an
+unwritten file if creation fails. The file persists after start failure,
+container exit and automatic container removal. An empty path disables the
+file, and the last flag wins. Existing files and symlinks are rejected.
+
+Run `python3 -B src/wick/harness/run_cidfile_test.py zig-out/bin/wick`
+to check both foreground launch paths and detached runs through a disposable
+Unix-socket fixture.
+
 ## Docker environment files
 
 `wick run`, `wick create` and `wick exec` accept repeated `--env-file FILE`

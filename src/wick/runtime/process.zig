@@ -268,6 +268,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .body = body,
         .image = target,
         .policy = o.pull_policy,
+        .cidfile = metadata.cidfile,
     }, r, env);
     if (!create and !o.detach) return o.foreground(a, path, &id, r, true);
     if (!create) _ = c.close(try r.post(path, &id, "/start", "", 204));
