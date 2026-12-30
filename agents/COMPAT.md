@@ -525,15 +525,15 @@ None
 </details>
 
 <details>
-<summary>container stats — 2 of 4 flags accepted</summary>
+<summary>container stats — 3 of 4 flags accepted</summary>
 
 **Accepted**
 
-`--format`, `--no-stream`
+`--all`, `--format`, `--no-stream`
 
 **Unsupported**
 
-`--all`, `--no-trunc`
+`--no-trunc`
 
 </details>
 
@@ -1065,15 +1065,15 @@ None
 </details>
 
 <details>
-<summary>stats — 2 of 4 flags accepted</summary>
+<summary>stats — 3 of 4 flags accepted</summary>
 
 **Accepted**
 
-`--format`, `--no-stream`
+`--all`, `--format`, `--no-stream`
 
 **Unsupported**
 
-`--all`, `--no-trunc`
+`--no-trunc`
 
 </details>
 

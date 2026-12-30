@@ -1362,7 +1362,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .all, .kind = .boolean, .short = 'a' },
+            .{ .id = .all, .kind = .boolean, .handled = true, .allow_false = true, .short = 'a' },
             .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .@"no-stream", .kind = .boolean, .handled = true },
@@ -3171,7 +3171,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .all, .kind = .boolean, .short = 'a' },
+            .{ .id = .all, .kind = .boolean, .handled = true, .allow_false = true, .short = 'a' },
             .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .@"no-stream", .kind = .boolean, .handled = true },

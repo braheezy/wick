@@ -35,11 +35,31 @@ fn count(path: []const u8) !u8 {
 }
 
 pub fn request(self: *Stats, server: *Server, fd: i32, path: []const u8) !void {
+    const n = try count(path);
+    // Engine v1.52 ContainerStats returns identity and zero counters for
+    // stopped containers. No guest request or retained socket is needed.
+    if (server.state == .created or server.state == .exited) {
+        var buffer: [1024]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try writeStopped(server, &writer);
+        return Server.respond(fd, "200 OK", writer.buffered());
+    }
     if (server.pool == null) return error.UnsupportedQuery;
     if (server.state != .running or server.detached.restarting or server.detached.control >= @import("../transport/protocol.zig").Lifecycle.restart or self.fd >= 0)
         return Server.respond(fd, "409 Conflict", "{\"message\":\"stats unavailable\"}");
-    const n = try count(path);
     self.* = .{ .fd = fd, .pending = n, .remaining = n };
+}
+
+fn writeStopped(server: *const Server, writer: *std.Io.Writer) !void {
+    const d = &server.detached;
+    try std.json.Stringify.value(.{
+        .id = &server.identity,
+        .name = d.name[0..d.name_len],
+        .cpu_stats = Cpu{},
+        .precpu_stats = Cpu{},
+        .memory_stats = .{ .usage = @as(u64, 0), .limit = @as(u64, 0) },
+        .pids_stats = .{ .current = @as(u64, 0), .limit = @as(u64, 0) },
+    }, .{}, writer);
 }
 
 fn complete(self: *Stats, status: []const u8, body: []const u8) void {
@@ -95,4 +115,53 @@ test "stats requires explicit non-streaming mode" {
     try std.testing.expectEqual(1, try count("/stats?one-shot=true&stream=0"));
     for ([_][]const u8{ "/stats", "/stats?stream=true", "/stats?one-shot=true", "/stats?stream=false&stream=0" }) |path|
         try std.testing.expectError(error.UnsupportedQuery, count(path));
+}
+
+test "created and exited stats respond without retaining the client" {
+    const t = std.testing;
+    const c = @import("c");
+    var server = Server{ .listener = -1, .state = .created };
+    server.identity = @splat('a');
+    server.detached.name[0..4].* = "idle".*;
+    server.detached.name_len = 4;
+    for ([_]@TypeOf(server.state){ .created, .exited }) |state| {
+        server.state = state;
+        var pair: [2]i32 = .{ -1, -1 };
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer Server.close(pair[1]);
+        defer Server.close(pair[0]);
+        const stats = &server.detached.stats;
+        try stats.request(&server, pair[0], "/stats?stream=false");
+        try t.expectEqual(-1, stats.fd);
+        try t.expectEqual(0, stats.pending);
+        try t.expectEqual(0, stats.remaining);
+        Server.close(pair[0]);
+        pair[0] = -1;
+
+        var buffer: [1024]u8 = undefined;
+        var len: usize = 0;
+        while (len < buffer.len) {
+            const bytes = c.read(pair[1], buffer[len..].ptr, buffer.len - len);
+            try t.expect(bytes >= 0);
+            if (bytes == 0) break;
+            len += @intCast(bytes);
+        }
+        const response = buffer[0..len];
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 200 OK"));
+        const body = std.mem.indexOf(u8, response, "\r\n\r\n") orelse return error.BadResponse;
+        const parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            t.allocator,
+            response[body + 4 ..],
+            .{},
+        );
+        defer parsed.deinit();
+        const fields = parsed.value.object;
+        try t.expectEqualStrings(&server.identity, fields.get("id").?.string);
+        try t.expectEqualStrings("idle", fields.get("name").?.string);
+        try t.expectEqual(0, fields.get("memory_stats").?.object.get("usage").?.integer);
+        try t.expectEqual(0, fields.get("pids_stats").?.object.get("current").?.integer);
+        try t.expectEqual(0, fields.get("cpu_stats").?.object.get("system_cpu_usage").?.integer);
+        try t.expectError(error.UnsupportedQuery, stats.request(&server, -1, "/stats"));
+    }
 }

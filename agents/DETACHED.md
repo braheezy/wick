@@ -488,6 +488,14 @@ the low 16 bits. WINCH uses the same signal path as other kill requests.
 
 ## Service statistics
 
+Docker CLI v29.10.2 `container stats --all --no-stream` lists running,
+created and exited containers. With explicit names, only those targets
+are sampled. Stopped containers return identity and zero counters from
+the engine without scheduling guest work. Wick's native stats command
+uses its existing JSON rendering. The disposable regression is
+`python3 -B src/wick/harness/stats_all_test.py zig-out/bin/wick`.
+The guest-free wire regression is `stats_all_wire_test.py` in the same directory.
+
 For running pooled services, `docker stats --no-stream NAME...` uses
 Engine API v1.52 ContainerStats with `stream=false`. One request per slot
 can wait for samples. A second concurrent request or an exit during

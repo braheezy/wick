@@ -54,6 +54,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
     }
     if (eq(u8, o.cmd, "events")) return archive.stream(io, path, "/events", "-", r);
     if (eq(u8, o.cmd, "load")) return archive.load(io, path, o.file);
+    if (eq(u8, o.cmd, "stats")) return o.stats(names);
     if (names.len == 0) return error.MissingTarget;
     if (u.is(o.cmd, "rm", "rmi")) {
         for (names) |name| {
@@ -131,6 +132,8 @@ fn parse(o: *Options, args: *u.Args) !void {
             o.force = true;
         } else if (u.is(arg, "-a", "--all")) {
             o.all = true;
+        } else if (eq(u8, arg, "--all=false") and eq(u8, o.cmd, "stats")) {
+            o.all = false;
         } else if (u.is(arg, "-q", "--quiet")) {
             o.quiet = true;
         } else if (eq(u8, k, "--no-trunc")) {
@@ -238,12 +241,28 @@ fn prune(o: Options, base: Str) !void {
     if (eq(u8, o.group, "volume") and !o.all)
         try u.line(o.a, "Named volumes kept. Use wick volume prune -a to include unreferenced named volumes.");
 }
+// Docker CLI v29.10.2 cli/command/container/stats.go lists containers only
+// when no explicit targets were supplied.
+fn stats(o: Options, names: []const Str) !void {
+    if (names.len != 0) {
+        for (names) |name| try o.statsOne(name);
+        return;
+    }
+    const route = if (o.all) "/containers/json?all=1" else "/containers/json";
+    const rows = try o.call("GET", route, "");
+    for (try u.items(rows)) |row| try o.statsOne(try u.field(row, "Id"));
+}
+
+fn statsOne(o: Options, name: Str) !void {
+    const route = try fmt(o.a, "/containers/{s}/stats?stream=false", .{name});
+    try o.render(try o.call("GET", route, ""));
+}
+
 fn container(o: Options, names: []const Str) !void {
-    const cmd = std.meta.stringToEnum(enum { top, stats, wait, diff, port, rename }, o.cmd) orelse return error.UnsupportedOperation;
+    const cmd = std.meta.stringToEnum(enum { top, wait, diff, port, rename }, o.cmd) orelse return error.UnsupportedOperation;
     const action: Str = switch (cmd) {
         .diff => "changes",
         .port => "json",
-        .stats => "stats?stream=false",
         .rename => if (names.len == 2) try fmt(o.a, "rename?name={s}", .{names[1]}) else return error.MissingName,
         else => o.cmd,
     };
