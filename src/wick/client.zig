@@ -286,9 +286,18 @@ pub fn createLocal(path: Str, route: Str, body: Str, response: *Response) ![64]u
     const fd = try response.post(path, "", route, body, 201);
     defer _ = c.close(fd);
     try response.finish(fd);
-    const result = try std.json.parseFromSlice(struct { Id: Str }, std.heap.page_allocator, response.data[0..response.len], .{ .ignore_unknown_fields = true });
+    const result = try std.json.parseFromSlice(struct {
+        Id: Str,
+        Warnings: ?[]const Str = null,
+    }, std.heap.page_allocator, response.data[0..response.len], .{ .ignore_unknown_fields = true });
     defer result.deinit();
-    return parseId(result.value.Id);
+    const id = try parseId(result.value.Id);
+    for (result.value.Warnings orelse &.{}) |warning| {
+        try writeAll(2, "WARNING: ");
+        try writeAll(2, warning);
+        try writeAll(2, "\n");
+    }
+    return id;
 }
 
 fn parseId(id: Str) ![64]u8 {
@@ -649,6 +658,7 @@ test {
     _ = @import("compat/docker.zig");
     _ = @import("compat/parser.zig");
     _ = @import("runtime/manifests.zig");
+    _ = @import("runtime/process.zig");
     _ = @import("copy/files.zig");
     _ = @import("copy/ownership.zig");
     _ = @import("runtime/disk.zig");

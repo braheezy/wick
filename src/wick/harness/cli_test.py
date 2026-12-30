@@ -239,6 +239,37 @@ def policy_runs(docker, env, stage):
         cli("rm", "svc")
 
 
+def blkio_weight_runs(docker, env, stage):
+    def cli(*args, status=0):
+        result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=25)
+        if result.returncode != status:
+            raise RuntimeError(result)
+        return result.stdout, result.stderr
+
+    service = ("wick-test", "service")
+    for weight in ("-1", "65536", "bad"):
+        cli("container", "create", "--name", "weight", f"--blkio-weight={weight}",
+            *service, status=125)
+        if (Path(stage) / "launch").exists():
+            raise RuntimeError("invalid weight staged a container")
+    # The pinned guest lacks both weight schedulers. Docker discards a
+    # nonzero weight with a warning and reports the effective default.
+    weight_warning = b"Your kernel does not support Block I/O weight"
+    for weight in (500, 0):
+        _, warning = cli("container", "create", "--name", "weight",
+                         f"--blkio-weight={weight}", *service)
+        if (weight_warning in warning) != (weight != 0):
+            raise RuntimeError(("unexpected create warning", weight, warning))
+        cli("start", "weight")
+        actual, _ = cli("inspect", "-f", "{{.HostConfig.BlkioWeight}}", "weight")
+        if actual != b"0\n":
+            raise RuntimeError(("unexpected effective weight", actual))
+        cli("exec", "weight", "check", "cpu")
+        cli("stop", "-t", "0", "weight")
+        cli("rm", "weight")
+    print("Verified block IO weight create warning, effective inspect value and cleanup")
+
+
 def resource_runs(docker, env, stage, live):
     def cli(*args, status=0):
         result = subprocess.run([docker, *args], env=env, capture_output=True, timeout=25)
@@ -698,7 +729,7 @@ def run(probe, image, *options):
     pair = qualification or mode in ("--pair", "--pair-idle", "--native-pair")
     serving = project or pair or mode in ("--serve", "--serve-idle", "--serve-pull")
     detached = serving or executing or networking or resources or mode in (
-        "--detached", "--detached-pull", "--detached-limits", "--policy")
+        "--blkio-weight", "--detached", "--detached-pull", "--detached-limits", "--policy")
     if detached and "--connected" in options:
         raise ValueError("detached clients require a named socket")
     cases = () if detached else commands(program, mode)
@@ -777,6 +808,8 @@ def run(probe, image, *options):
                     serve_test.run(vm, docker, env, stage, mode)
                 elif mode == "--policy":
                     policy_runs(docker, env, stage)
+                elif mode == "--blkio-weight":
+                    blkio_weight_runs(docker, env, stage)
                 elif resources:
                     resource_runs(docker, env, stage, live_pull)
                 elif executing:

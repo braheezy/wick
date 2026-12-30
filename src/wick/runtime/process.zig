@@ -107,6 +107,8 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         if (o.address != null) return error.DuplicateIPAddress;
         _ = try @import("../network/ipam.zig").parse(value);
         o.address = value;
+    } else if (eq(u8, key, "--blkio-weight")) {
+        o.resources.BlkioWeight = try Limits.blkioWeight(value);
     } else if (eq(u8, key, "--memory")) {
         o.resources.Memory = @intCast(try Limits.memory(value));
     } else if (eq(u8, key, "--cpus")) {
@@ -281,6 +283,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .AttachStderr = selected.stderr,
         .StdinOnce = create and o.stdin,
         .HostConfig = .{
+            .BlkioWeight = o.resources.BlkioWeight,
             .Memory = o.resources.Memory,
             .NanoCpus = o.resources.NanoCpus,
             .PidsLimit = o.resources.PidsLimit,
@@ -352,4 +355,16 @@ pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, sta
     try stream.duplexWithDetach(fd, &decoder, term, o.stdin, r, keys);
     try wait.finish(waiter);
     return (try std.json.parseFromSliceLeaky(struct { StatusCode: u8 }, a, wait.data[0..wait.len], .{ .ignore_unknown_fields = true })).StatusCode;
+}
+
+test "create parses the unsigned 16-bit block IO weight" {
+    const t = std.testing;
+    var options = Options{};
+    for ([_][]const u8{ "0", "10", "1000", "65535" }, [_]u16{ 0, 10, 1000, 65535 }) |raw, weight| {
+        try options.createOption(t.allocator, "--blkio-weight", raw);
+        try t.expectEqual(weight, options.resources.BlkioWeight);
+    }
+    for ([_][]const u8{ "-1", "65536", "1.5", "bad", "" }) |raw| {
+        try t.expectError(error.InvalidLimits, options.createOption(t.allocator, "--blkio-weight", raw));
+    }
 }

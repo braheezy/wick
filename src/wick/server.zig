@@ -441,11 +441,16 @@ pub fn assignId(self: *Server, next: u8) !void {
 }
 
 pub fn created(self: *const Server, fd: i32) !void {
-    var result: [128]u8 = undefined;
+    var result: [256]u8 = undefined;
+    const warning = if (self.detached.blkio_weight_discarded)
+        "\"Your kernel does not support Block I/O weight or the cgroup is not mounted. " ++
+            "Weight discarded.\""
+    else
+        "";
     const body = try std.fmt.bufPrint(
         &result,
-        "{{\"Id\":\"{s}\",\"Warnings\":[]}}",
-        .{&self.identity},
+        "{{\"Id\":\"{s}\",\"Warnings\":[{s}]}}",
+        .{ &self.identity, warning },
     );
     try respond(fd, "201 Created", body);
     if (self.pool) |pool| pool.events.lifecycle(self, .create);
@@ -2259,6 +2264,37 @@ test "edit fixture requires the read-only export and exclusive build volume" {
     ;
     try server.handle(pair[0], request);
     try std.testing.expect(server.fixture == .edits and server.plan == .build);
+}
+
+test "create replies with a block IO warning only for a discarded weight" {
+    const t = std.testing;
+    for ([_]u16{ 0, 9, 500, 1001, 65535 }) |weight| {
+        var server = Server{ .listener = -1 };
+        var pair: [2]i32 = undefined;
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+        defer close(pair[0]);
+        defer close(pair[1]);
+        var body: [160]u8 = undefined;
+        const request_body = try std.fmt.bufPrint(
+            &body,
+            "{{\"Image\":\"wick-fixture:latest\",\"HostConfig\":{{\"NetworkMode\":\"none\"," ++
+                "\"BlkioWeight\":{d}}}}}",
+            .{weight},
+        );
+        try server.handle(pair[0], .{
+            .method = "POST",
+            .path = "/containers/create",
+            .body = request_body,
+        });
+        var received: [512]u8 = undefined;
+        const count = c.recv(pair[1], &received, received.len, c.MSG_DONTWAIT);
+        try t.expect(count > 0);
+        const reply = received[0..@intCast(count)];
+        try t.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 201"));
+        try t.expect(server.state == .created);
+        try t.expectEqual(weight != 0, server.detached.blkio_weight_discarded);
+        try t.expectEqual(weight != 0, std.mem.find(u8, reply, "Weight discarded.") != null);
+    }
 }
 
 test "Docker CLI create accepts empty Volumes and keeps rejected requests stateless" {

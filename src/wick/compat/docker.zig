@@ -138,6 +138,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 }
                 pull_index = argv.items.len + 1;
             }
+            if (id == .@"blkio-weight") {
+                _ = @import("../container/Limits.zig").blkioWeight(token.value) catch
+                    return error.Usage;
+            }
             if (token.boolean and std.mem.eql(u8, token.value, "false")) {
                 try argv.append(arena, try std.fmt.allocPrintSentinel(
                     arena,
@@ -334,6 +338,26 @@ test "Docker env file flags are collected only before the process target" {
     const expected: Args = &.{ "exec", "app", "echo", "--env-file", "guest" };
     try t.expectEqual(expected.len, result.args.len);
     for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+}
+
+test "Docker container create forwards block IO weight before the image" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try parse(arena.allocator(), &.{
+        "container", "create", "--blkio-weight=500", "alpine", "--blkio-weight=guest",
+    });
+    const expected: Args = &.{ "create", "--blkio-weight", "500", "alpine", "--blkio-weight=guest" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+    try t.expectError(error.NotYetSupported, parse(arena.allocator(), &.{
+        "container", "run", "--blkio-weight=500", "alpine",
+    }));
+    for ([_]Text{ "-1", "65536", "bad" }) |bad| {
+        try t.expectError(error.Usage, parse(arena.allocator(), &.{
+            "container", "create", "--blkio-weight", bad, "alpine",
+        }));
+    }
 }
 
 test "Docker run and create validate pull policy before engine startup" {

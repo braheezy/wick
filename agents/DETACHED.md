@@ -604,6 +604,14 @@ controller unlimited within the VM. A PID limit of -1 also means unlimited.
 Use the three flags above. Custom CPU periods, quotas, shares, CPU sets,
 swap limits, memory reservations and cgroup parents are rejected.
 
+Container create accepts `--blkio-weight` (unsigned 16-bit value).
+The pinned Linux 7.4 kernel profile lacks BFQ and I/O cost scheduling.
+A nonzero weight produces a create warning and inspect reports zero,
+matching [Moby v25.0.0-rc.2 `daemon/daemon_unix.go`](https://fuchsia.googlesource.com/third_party/github.com/moby/moby/+/refs/tags/v25.0.0-rc.2/daemon/daemon_unix.go) (controller availability
+is checked before the normal 10–1000 range). Relative I/O scheduling
+remains unavailable with this kernel. Run the disposable image fixture
+with the `--blkio-weight` mode of `wick-cli` to verify create and cleanup.
+
 PID 1 mounts cgroup v2 outside the container root. Each pooled service and
 each limited serial workload gets a fresh group. The launcher joins after extraction and before dropping
 privileges. Staging memory and existing tmpfs image pages remain outside the

@@ -31,6 +31,7 @@ pub const HostConfig = struct {
     CgroupnsMode: []const u8 = "",
     ReadonlyRootfs: bool = false,
     Sysctls: ?std.json.Value = null,
+    BlkioWeight: u16 = 0,
     Memory: i64 = 0,
     MemorySwap: i64 = 0,
     MemoryReservation: i64 = 0,

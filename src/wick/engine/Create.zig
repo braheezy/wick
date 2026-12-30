@@ -213,6 +213,9 @@ fn network(ctx: *Create) !Progress {
     ctx.online = online;
     ctx.bindings = bindings;
     ctx.detached.limits = limits;
+    // Moby v25.0.0-rc.2 daemon/daemon_unix.go checks controller availability
+    // before the weight range. The pinned guest lacks BFQ and IOCOST.
+    ctx.detached.blkio_weight_discarded = value.HostConfig.BlkioWeight != 0;
     return .proceed;
 }
 

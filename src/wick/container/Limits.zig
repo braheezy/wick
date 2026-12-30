@@ -130,6 +130,40 @@ pub fn cpus(raw: []const u8) !u64 {
     return scaled(raw, 1_000_000_000, true);
 }
 
+// Docker CLI v29.10.2, vendor/github.com/spf13/pflag/uint16.go:
+// ParseUint with base zero accepts explicit radix prefixes and legacy octal.
+pub fn blkioWeight(raw: []const u8) !u16 {
+    if (raw.len == 0 or !std.ascii.isDigit(raw[0])) return error.InvalidLimits;
+    if (std.mem.find(u8, raw, "__") != null) return error.InvalidLimits;
+    var base: u8 = 10;
+    var digits = raw;
+    if (raw.len > 1 and raw[0] == '0') {
+        base = switch (std.ascii.toLower(raw[1])) {
+            'b' => 2,
+            'o' => 8,
+            'x' => 16,
+            else => return std.fmt.parseInt(u16, raw, 8) catch error.InvalidLimits,
+        };
+        digits = raw[2..];
+        if (digits.len != 0 and digits[0] == '_') digits = digits[1..];
+        if (digits.len == 0 or !std.ascii.isHex(digits[0])) return error.InvalidLimits;
+    }
+    return std.fmt.parseInt(u16, digits, base) catch error.InvalidLimits;
+}
+
+test "Docker block IO weight uses unsigned 16-bit pflag syntax" {
+    const t = std.testing;
+    const valid = [_][]const u8{ "0", "500", "65535", "0x1f4", "0X_1F4", "0764", "5_00" };
+    const weights = [_]u16{ 0, 500, 65535, 500, 500, 500, 500 };
+    for (valid, weights) |raw, weight| {
+        try t.expectEqual(weight, try blkioWeight(raw));
+    }
+    const invalid = [_][]const u8{ "-0", "+1", "65536", "1.5", "bad", "", "0x", "0x+1", "09", "1__0" };
+    for (invalid) |raw| {
+        try t.expectError(error.InvalidLimits, blkioWeight(raw));
+    }
+}
+
 pub fn pidLimit(raw: []const u8) !i64 {
     if (std.mem.eql(u8, raw, "-1")) return -1;
     for (raw) |c| if (!std.ascii.isDigit(c)) return error.InvalidLimits;
