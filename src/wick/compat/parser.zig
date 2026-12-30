@@ -144,7 +144,8 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
                 const negative_supported = if (compose)
                     spec.id == .prune
                 else
-                    spec.id == .@"read-only" or spec.id == .digests;
+                    spec.id == .@"read-only" or spec.id == .digests or
+                        (self.table.target == .@"network ls" and spec.id == .@"no-trunc");
                 if (self.check_support and !negative_supported) {
                     if (self.diagnostic) |d| d.record(.negative, @tagName(spec.id), short);
                     return error.NotYetSupported;

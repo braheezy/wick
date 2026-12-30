@@ -27,6 +27,7 @@ template: ?Str = null,
 all: bool = false,
 force: bool = false,
 quiet: bool = false,
+no_trunc: bool = false,
 filters: V = .{ .object = .empty },
 labels: V = .{ .object = .empty },
 
@@ -133,6 +134,8 @@ fn parse(o: *Options, args: *u.Args) !void {
             o.all = true;
         } else if (u.is(arg, "-q", "--quiet")) {
             o.quiet = true;
+        } else if (eq(u8, k, "--no-trunc")) {
+            o.no_trunc = !eq(u8, arg, "--no-trunc=false");
         } else if (!eq(u8, arg, "--no-stream")) return error.InvalidOption;
     }
 }
@@ -156,6 +159,7 @@ fn list(o: Options, base: Str) !void {
     const data = try o.call("GET", try o.query(if (eq(u8, o.group, "image")) "/images/json" else base, o.filters), "");
     const rows = u.get(data, "Volumes") orelse data;
     if (rows == .null) return;
+    if (eq(u8, o.group, "network")) return o.listNetworks(try u.items(rows));
     if (eq(u8, o.group, "volume") and !o.quiet and o.template == null) {
         try u.line(o.a, "DRIVER    VOLUME NAME");
         for (try u.items(rows)) |row| try u.line(o.a, try fmt(o.a, "{s:<10}{s}", .{ try u.field(row, "Driver"), try u.field(row, "Name") }));
@@ -165,6 +169,51 @@ fn list(o: Options, base: Str) !void {
         if (o.quiet) try u.line(o.a, u.field(row, "Name") catch try u.field(row, "Id")) else try o.render(row);
     }
 }
+// Docker CLI v29.10.2 cli/command/network/list.go and formatter/network.go.
+// Truncation is a presentation choice; the Engine returns complete IDs.
+fn listNetworks(o: Options, rows: []const V) !void {
+    if (o.quiet or o.template != null) {
+        for (rows) |row| {
+            const full_id = try u.field(row, "Id");
+            const id = if (o.no_trunc) full_id else full_id[0..@min(full_id.len, 12)];
+            if (o.quiet) {
+                try u.line(o.a, id);
+            } else {
+                var formatted = row;
+                try u.put(o.a, &formatted, "ID", .{ .string = id });
+                try o.render(formatted);
+            }
+        }
+        return;
+    }
+    const headers = [_]Str{ "NETWORK ID", "NAME", "DRIVER", "SCOPE" };
+    var widths = [3]usize{ headers[0].len, headers[1].len, headers[2].len };
+    for (rows) |row| {
+        const id = try u.field(row, "Id");
+        widths[0] = @max(widths[0], if (o.no_trunc) id.len else @min(id.len, 12));
+        widths[1] = @max(widths[1], (try u.field(row, "Name")).len);
+        widths[2] = @max(widths[2], (try u.field(row, "Driver")).len);
+    }
+    var out: std.Io.Writer.Allocating = .init(o.a);
+    try networkRow(&out.writer, headers, widths);
+    for (rows) |row| {
+        const full_id = try u.field(row, "Id");
+        const id = if (o.no_trunc) full_id else full_id[0..@min(full_id.len, 12)];
+        try networkRow(&out.writer, .{
+            id, try u.field(row, "Name"), try u.field(row, "Driver"), try u.field(row, "Scope"),
+        }, widths);
+    }
+    try client.writeAll(1, out.written());
+}
+
+fn networkRow(out: *std.Io.Writer, fields: [4]Str, widths: [3]usize) !void {
+    for (fields[0..3], widths) |field, width| {
+        try out.writeAll(field);
+        try out.splatByteAll(' ', width - field.len + 3);
+    }
+    try out.print("{s}\n", .{fields[3]});
+}
+
 fn prune(o: Options, base: Str) !void {
     if (o.names.items.len != 0) return error.InvalidArguments;
     if (eq(u8, o.group, "volume") and o.filters.object.contains("all")) return error.UnsupportedFilter;

@@ -82,6 +82,7 @@ for group in ("network", "volume"):
     DOCKER[group + " rm"] = "force"
 
 DOCKER["network create"] += " subnet gateway"
+DOCKER["network ls"] += " no-trunc"
 
 # Equivalent entry points use a single handler and flag policy.
 REDIRECT = {"container ls": "ps", "image ls": "images", "image rm": "rmi",

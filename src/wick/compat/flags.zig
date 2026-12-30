@@ -2200,7 +2200,7 @@ pub const tables = [_]Table{
             .{ .id = .filter, .kind = .many, .handled = true, .short = 'f' },
             .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .@"no-trunc", .kind = .boolean },
+            .{ .id = .@"no-trunc", .kind = .boolean, .handled = true },
             .{ .id = .quiet, .kind = .boolean, .handled = true, .short = 'q' },
         },
     },

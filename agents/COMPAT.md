@@ -914,15 +914,15 @@ None
 </details>
 
 <details>
-<summary>network ls — 3 of 4 flags accepted</summary>
+<summary>network ls — 4 of 4 flags accepted</summary>
 
 **Accepted**
 
-`--filter`, `--format`, `--quiet`
+`--filter`, `--format`, `--no-trunc`, `--quiet`
 
 **Unsupported**
 
-`--no-trunc`
+None
 
 </details>
 
