@@ -803,6 +803,7 @@ container IDs across repeated startup, forced replacement and teardown.
 wick compose ps -a
 wick compose ps -q api
 wick compose ps --format json
+wick compose ps --no-trunc --format json
 wick compose ps --filter status=exited
 wick compose logs -f --since 15m --tail 20 api db
 wick compose exec -T --index 2 api sh -c 'pwd && env'
@@ -824,7 +825,14 @@ ExecInspect, ContainerAttach and ContainerWait.
   Repeated `--filter` uses the last value. Other filter keys are unsupported.
   States are limited to the pool snapshot (created, running, exited and
   restarting). JSON emits one object per line with ID,
-  Name, Project, Service and State. The disposable runtime regression is
+  Name, Project, Service and State. JSON IDs default to 12 characters.
+  Use `--no-trunc` to show the full ID, matching Compose v5.8.1
+  `cmd/compose/ps.go` and `cmd/formatter/container.go`. Quiet output always
+  prints full IDs. The table currently shows name, service, state and ports
+  without truncation. Command display and other reference formatter fields
+  remain unsupported. The disposable socket regression is
+  `python3 -B src/wick/harness/compose_ps_dry_run_test.py PATH_TO_WICK`.
+  The disposable runtime regression is
   `python3 -B src/wick/harness/compose_ps_filter_test.py PATH_TO_WICK`.
 - `logs` reads retained output and `-f` follows the selected containers
   concurrently. `--dry-run` before or after `logs` still reads the Engine

@@ -15,6 +15,7 @@ fn eq(a: Str, b: Str) bool {
 
 pub const Options = struct {
     all: bool = false,
+    no_trunc: bool = false,
     format: enum { table, quiet, services, json } = .table,
     statuses: std.ArrayList(Str) = .empty,
     follow: bool = false,
@@ -64,6 +65,7 @@ pub const Options = struct {
             };
             switch (flag) {
                 .all => self.all = true,
+                .@"no-trunc" => self.no_trunc = eq(value, "true"),
                 .quiet => self.format = .quiet,
                 .services => self.format = .services,
                 .format => self.format = if (eq(value, "json")) .json else return error.Usage,
@@ -335,7 +337,16 @@ pub const Options = struct {
                     try out.print("{s}\n", .{owner.service});
                 },
                 .json => {
-                    try std.json.Stringify.value(.{ .ID = record.id, .Name = record.name, .Project = name, .Service = owner.service, .State = state }, .{}, out);
+                    // Compose v5.8.1 cmd/formatter/container.go ID:
+                    // JSON uses the formatter's truncation setting; quiet always uses full IDs.
+                    const id = if (self.no_trunc) record.id else record.id[0..@min(12, record.id.len)];
+                    try std.json.Stringify.value(.{
+                        .ID = id,
+                        .Name = record.name,
+                        .Project = name,
+                        .Service = owner.service,
+                        .State = state,
+                    }, .{}, out);
                     try out.writeByte('\n');
                 },
                 .table => {

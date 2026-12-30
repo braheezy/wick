@@ -651,7 +651,7 @@ pub const tables = [_]Table{
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .filter, .handled = true },
             .{ .id = .format, .handled = true },
-            .{ .id = .@"no-trunc", .kind = .boolean },
+            .{ .id = .@"no-trunc", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .orphans, .kind = .boolean },
             .{ .id = .quiet, .kind = .boolean, .handled = true, .short = 'q' },
             .{ .id = .services, .kind = .boolean, .handled = true },

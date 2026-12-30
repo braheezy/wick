@@ -86,7 +86,8 @@ def commands(wick, config, env, compose, invoke, inspect):
     original = {name: inspect(name)["Id"] for name in services}
     assert compose("ps", "-q", "app").strip() == original["app"]
     assert set(compose("ps", "--services").splitlines()) == set(services)
-    assert json.loads(compose("ps", "--format", "json", "db"))["ID"] == original["db"]
+    assert json.loads(compose("ps", "--format", "json", "db"))["ID"] == original["db"][:12]
+    assert json.loads(compose("ps", "--no-trunc", "--format", "json", "db"))["ID"] == original["db"]
     args = ["-T", "-w", "/tmp", "-e", "VALUE=changed", "app", "sh", "-c",
             'echo "$VALUE:$PWD"; echo problem >&2; exit 17']
     assert command("exec", "--index", "1", *args, status=17) == ("changed:/tmp\n", "problem\n")

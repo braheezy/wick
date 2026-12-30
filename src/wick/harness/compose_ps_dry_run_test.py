@@ -1,4 +1,4 @@
-"""Verify Compose ps dry-run against a disposable read-only engine socket."""
+"""Verify Compose ps dry-run and no-trunc against a disposable engine socket."""
 import json
 import select
 import socket
@@ -51,8 +51,30 @@ def exercise(wick, root, listener):
                      ["--dry-run=false", "ps", *flags]):
             assert list_containers(wick, root, listener, snapshot, args) == expected, args
 
+    # Compose v5.8.1 cmd/compose/ps.go and cmd/formatter/container.go:
+    # quiet IDs are always full; formatted JSON IDs honor the final boolean.
+    for flags, full in (
+        ([], False),
+        (["--no-trunc"], True),
+        (["--no-trunc=true"], True),
+        (["--no-trunc=false"], False),
+        (["--no-trunc", "--no-trunc=false"], False),
+        (["--no-trunc=false", "--no-trunc"], True),
+    ):
+        def ps(*args):
+            return list_containers(wick, root, listener, snapshot, ["ps", *flags, *args])
+
+        rows = [json.loads(line) for line in ps("-a", "--format=json").splitlines()]
+        assert {row["ID"] for row in rows} == {key * (64 if full else 12) for key in "ab"}
+        assert set(ps("-aq").splitlines()) == {b"a" * 64, b"b" * 64}
+        assert ps("--services", "--filter=status=exited") == b"db\n"
+        row = json.loads(ps("db", "--filter=status=exited", "--format=json"))
+        assert row["ID"] == "b" * (64 if full else 12)
+        assert ps() == b"NAME\tSERVICE\tSTATE\tPORTS\ndemo-app-1\tapp\trunning\t\n"
+        assert ps("app", "--filter=status=exited", "--format=json") == b""
+
     env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
-    for args in (["ps", "--dry-run=invalid"],
+    for args in (["ps", "--no-trunc=invalid"], ["ps", "--dry-run=invalid"],
                  ["ps", "--dry-run", "--filter=name=app"]):
         result = subprocess.run([wick, "compose", *args], cwd=root, env=env,
                                 capture_output=True, timeout=5)
@@ -68,4 +90,4 @@ if __name__ == "__main__":
         listener.settimeout(5)
         listener.listen()
         exercise(Path(sys.argv[1]).resolve(), root, listener)
-    print("Compose ps dry-run matches normal inspection without mutations")
+    print("Compose ps dry-run and no-trunc match inspection without mutations")
