@@ -447,6 +447,8 @@ pub const Response = struct {
 
     status: u16 = 0,
     archive_directory: bool = false,
+    archive_link: [@import("copy/wire.zig").path_max]u8 = @splat(0),
+    archive_link_len: usize = 0,
     raw: bool = false,
     receive_timeout_s: u16 = default_timeout_s,
     deadline_ns: ?u64 = null,
@@ -623,7 +625,7 @@ pub const Response = struct {
         self.status = status;
         self.raw = std.mem.indexOf(u8, self.data[0..end], "application/vnd.docker.raw-stream") != null;
         try self.checkStatus(fd, end, route, expected);
-        if (std.mem.eql(u8, method, "HEAD")) self.archive_directory = try @import("runtime/archive.zig").directory(self.data[0..end]);
+        if (std.mem.eql(u8, method, "HEAD")) try @import("runtime/archive.zig").pathStat(self.data[0..end], self);
         self.len -= end + 4;
         std.mem.copyForwards(u8, self.data[0..self.len], self.data[end + 4 ..][0..self.len]);
         return fd;

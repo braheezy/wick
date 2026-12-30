@@ -1,5 +1,5 @@
 // Docker Engine v1.52 archive path stat and POSIX ustar. All calls run
-// after chroot in a disposable helper. Never follow archive path links.
+// after chroot in a disposable helper. Extraction never follows archive links.
 const std = @import("std");
 const Io = std.Io;
 const Str = []const u8;
@@ -18,6 +18,10 @@ pub fn perform(io: Io, bytes: []u8, n: usize) !usize {
     if (std.mem.cutSuffix(u8, path, "/.")) |dir| path = dir;
     if (path.len == 0) path = ".";
     if (!std.mem.eql(u8, path, ".")) try root.safe(path);
+    var read_path: [wire.path_max]u8 = undefined;
+    if (verb == 'H' or verb == 'G') {
+        path = try resolveReadPath(io, .cwd(), path, &read_path, false);
+    }
     const parent = try root.walkParent(io, .cwd(), path, false);
     defer parent.close(io);
     const leaf = if (std.mem.indexOfScalar(u8, path, '/') != null) std.fs.path.basename(path) else path;
@@ -43,14 +47,32 @@ pub fn perform(io: Io, bytes: []u8, n: usize) !usize {
     const stat = try parent.statFile(io, leaf, .{ .follow_symlinks = false });
     var out = Io.Writer.fixed(bytes);
     try out.writeByte('+');
+    var link_path: [wire.path_max]u8 = undefined;
+    const link_target = if (stat.kind == .sym_link and verb == 'H')
+        resolveReadPath(io, .cwd(), path, &link_path, true) catch
+            return error.UnsupportedLinkTarget
+    else
+        "";
     const mode: u32 = switch (stat.kind) {
         .directory => 1 << 31,
         .file => 0,
+        .sym_link => if (verb == 'H') 1 << 27 else return error.UnsupportedType,
         else => return error.UnsupportedType,
     };
     var timestamp: [31]u8 = undefined;
     const stamp = @import("../engine/timestamp.zig").stamp(@intCast(std.math.clamp(stat.mtime.nanoseconds, 0, std.math.maxInt(u64))), &timestamp);
-    try std.json.Stringify.value(.{ .name = leaf, .size = stat.size, .mode = mode | (stat.permissions.toMode() & 0o777), .mtime = stamp[0 .. stamp.len - 1], .linkTarget = "" }, .{}, &out);
+    var absolute: [wire.path_max + 1]u8 = undefined;
+    const link = if (link_target.len != 0)
+        try std.fmt.bufPrint(&absolute, "/{s}", .{link_target})
+    else
+        "";
+    try std.json.Stringify.value(.{
+        .name = leaf,
+        .size = stat.size,
+        .mode = mode | (stat.permissions.toMode() & 0o777),
+        .mtime = stamp[0 .. stamp.len - 1],
+        .linkTarget = link,
+    }, .{}, &out);
     try out.writeByte('\n');
     if (verb == 'G') {
         var archive = Archive{ .writer = .{ .underlying_writer = &out } };
@@ -58,6 +80,65 @@ pub fn perform(io: Io, bytes: []u8, n: usize) !usize {
         try archive.writer.finishPedantically();
     }
     return out.buffered().len;
+}
+
+// Resolve read-side symlinks as text beneath the container root. Every
+// filesystem lookup uses no-follow directory traversal, including after a
+// concurrent rename. Absolute link targets restart at the container root.
+fn resolveReadPath(
+    io: Io,
+    dir: Io.Dir,
+    path: Str,
+    output: []u8,
+    follow_leaf: bool,
+) !Str {
+    var pending: [wire.path_max]u8 = undefined;
+    std.debug.assert(path.len <= wire.path_max);
+    std.debug.assert(output.len >= wire.path_max);
+    @memcpy(pending[0..path.len], path);
+    var rest = pending[0..path.len];
+    var used: usize = 0;
+    var links: usize = 0;
+    for (0..wire.path_max * 40) |_| {
+        const component = std.mem.sliceTo(rest, '/');
+        rest = if (component.len == rest.len) rest[rest.len..] else rest[component.len + 1 ..];
+        if (component.len == 0 or std.mem.eql(u8, component, ".")) {
+            if (rest.len == 0) break;
+            continue;
+        }
+        if (std.mem.eql(u8, component, "..")) {
+            used = if (std.mem.lastIndexOfScalar(u8, output[0..used], '/')) |index| index else 0;
+            if (rest.len == 0) break;
+            continue;
+        }
+        try root.safe(component);
+        const previous = used;
+        const separator: Str = if (used == 0) "" else "/";
+        const candidate = try std.fmt.bufPrint(output[used..], "{s}{s}", .{ separator, component });
+        used += candidate.len;
+        try root.safe(output[0..used]);
+        const parent = try root.walkParent(io, dir, output[0..used], false);
+        defer parent.close(io);
+        const stat = try parent.statFile(io, component, .{ .follow_symlinks = false });
+        if (stat.kind == .sym_link and (follow_leaf or rest.len != 0)) {
+            if (links == 40) return error.TooManyLinks;
+            links += 1;
+            var target: [wire.path_max]u8 = undefined;
+            const size = try parent.readLink(io, component, &target);
+            if (size == 0 or size == target.len) return error.BadPath;
+            used = if (target[0] == '/') 0 else previous;
+            const suffix = if (rest.len == 0) "" else "/";
+            var next: [wire.path_max]u8 = undefined;
+            const remaining = try std.fmt.bufPrint(&next, "{s}{s}{s}", .{ target[0..size], suffix, rest });
+            @memcpy(pending[0..remaining.len], remaining);
+            rest = pending[0..remaining.len];
+            continue;
+        }
+        if (rest.len == 0) break;
+        if (stat.kind != .directory) return error.NotDir;
+    } else return error.BadPath;
+    if (used == 0) return ".";
+    return output[0..used];
 }
 
 pub const Archive = struct {
@@ -97,7 +178,20 @@ pub const Archive = struct {
     }
 };
 
+pub const Rebase = struct { source: Str, target: Str };
+
 pub fn extract(io: Io, dest: Io.Dir, input: Str, write: bool, preserve_owner: bool) !void {
+    return extractRebased(io, dest, input, write, preserve_owner, null);
+}
+
+pub fn extractRebased(
+    io: Io,
+    dest: Io.Dir,
+    input: Str,
+    write: bool,
+    preserve_owner: bool,
+    rebase: ?Rebase,
+) !void {
     if (input.len < 1024 or input.len % 512 != 0) return error.InvalidTar;
     var reader = Io.Reader.fixed(input);
     var names: [1024]u8 = undefined;
@@ -123,6 +217,14 @@ pub fn extract(io: Io, dest: Io.Dir, input: Str, write: bool, preserve_owner: bo
         entry_offset = payload_offset + padded;
         if (item.kind == .directory and std.mem.eql(u8, path, ".")) continue;
         try root.safe(path);
+        var rebased: [wire.path_max]u8 = undefined;
+        if (rebase) |mapping| {
+            try root.safe(mapping.target);
+            const first = std.mem.sliceTo(path, '/');
+            if (!std.mem.eql(u8, first, mapping.source)) return error.InvalidTar;
+            path = try std.fmt.bufPrint(&rebased, "{s}{s}", .{ mapping.target, path[first.len..] });
+            try root.safe(path);
+        }
         if (!write) continue;
         const dir = try root.walkParent(io, dest, path, true);
         defer dir.close(io);
@@ -164,4 +266,35 @@ test "archive ownership preflight checks every entry" {
     try testing.expectError(error.InvalidCopyOwner, extract(testing.io, tmp.dir, writer.buffered(), false, true));
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, "valid", .{}));
     try extract(testing.io, tmp.dir, writer.buffered(), false, false);
+}
+
+// A relative or absolute link is interpreted within the supplied directory,
+// even when its target attempts to walk above that directory.
+test "archive read links resolve within the root and reject cycles" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "data", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "data/file", .data = "contents" });
+    try tmp.dir.symLink(io, "data", "parent", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "/parent/file", "absolute", .{});
+    try tmp.dir.symLink(io, "../../absolute", "data/relative", .{});
+    try tmp.dir.symLink(io, "cycle", "cycle", .{});
+    try tmp.dir.symLink(io, "missing", "dangling", .{});
+    var buffer: [wire.path_max]u8 = undefined;
+    try testing.expectEqualStrings(
+        "data/file",
+        try resolveReadPath(io, tmp.dir, "parent/file", &buffer, false),
+    );
+    try testing.expectEqualStrings(
+        "data/file",
+        try resolveReadPath(io, tmp.dir, "data/relative", &buffer, true),
+    );
+    try testing.expectEqualStrings(
+        "absolute",
+        try resolveReadPath(io, tmp.dir, "absolute", &buffer, false),
+    );
+    try testing.expectError(error.TooManyLinks, resolveReadPath(io, tmp.dir, "cycle", &buffer, true));
+    try testing.expectError(error.FileNotFound, resolveReadPath(io, tmp.dir, "dangling", &buffer, true));
 }

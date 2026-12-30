@@ -92,6 +92,31 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         with tarfile.open(fileobj=io.BytesIO(result)) as tar:
             item = tar.getmember("different-owner")
             assert (item.uid, item.gid) == (12345, 23456)
+        (home / "local-link").symlink_to(src.name)
+        run("container", "cp", "-L", "local-link", "test:/tmp")
+        assert run("exec", "test", "test", "-f", "/tmp/local-link") == ""
+        run("exec", "test", "ln", "-s", "data", "/tmp/relative-link")
+        run("exec", "test", "ln", "-s", "/tmp/relative-link", "/tmp/absolute-link")
+        run("exec", "test", "ln", "-s", "tree", "/tmp/tree-link")
+        run("exec", "test", "ln", "-s", "missing", "/tmp/dangling")
+        run("exec", "test", "ln", "-s", "cycle", "/tmp/cycle")
+        (home / "links").mkdir()
+        run("container", "cp", "--follow-link", "test:/tmp/absolute-link", "links")
+        assert (home / "links/absolute-link").read_bytes() == src.read_bytes()
+        subprocess.run([*docker, "container", "cp", "-L", "test:/tmp/absolute-link",
+                        "stock-link"], cwd=tmp, env=env, timeout=45,
+                       check=True, capture_output=True)
+        assert (home / "stock-link").read_bytes() == src.read_bytes()
+        run("cp", "-L", "test:/tmp/tree-link", "links")
+        assert (home / "links/tree-link/nested/file").read_text() == "hello"
+        run("cp", "-L", "test:/tmp/tree-link/nested/file", "through-link")
+        assert (home / "through-link").read_text() == "hello"
+        for link in ("dangling", "cycle"):
+            run("cp", "-L", f"test:/tmp/{link}", "failed-link", fail=True)
+            assert not (home / "failed-link").exists()
+        run("cp", "--follow-link=false", "test:/tmp/relative-link", "failed-link", fail=True)
+        run("cp", "-L", src, "test:/tmp/relative-link", fail=True)
+        assert run("exec", "test", "readlink", "/tmp/relative-link").strip() == "data"
         run("cp", "test:/missing", "missing", fail=True)
         assert upload(b"x" * 1024) == b"400"
         assert upload(archive("would-write", "../escape")) == b"400"
@@ -106,6 +131,8 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         run("stop", "-t", "1", "test")
         run("cp", "test:/tmp/data", "stopped")
         assert src.read_bytes() == (home / "stopped").read_bytes()
+        run("cp", "-L", "test:/tmp/absolute-link", "stopped-link")
+        assert src.read_bytes() == (home / "stopped-link").read_bytes()
         run("cp", "--archive", tree / "nested/file", "test:/tmp/data")
         run("start", "test")
         assert run("exec", "test", "cat", "/tmp/data") == "hello"

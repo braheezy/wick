@@ -21,6 +21,12 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
     source.write_bytes(b"archive contents")
     source_stat = source.stat()
     records = []
+    (home / "link").symlink_to("source")
+    (home / "dir").mkdir()
+    (home / "dir/file").write_bytes(b"nested")
+    (home / "dir-link").symlink_to("dir", target_is_directory=True)
+    (home / "dangling").symlink_to("missing")
+    (home / "cycle").symlink_to("cycle")
 
     def tar_bytes(uid, gid):
         result = io.BytesIO()
@@ -35,6 +41,16 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
 
     same_owner = tar_bytes(source_stat.st_uid, source_stat.st_gid)
     foreign_owner = tar_bytes(12345, 23456)
+    result = io.BytesIO()
+    with tarfile.open(fileobj=result, mode="w") as tar:
+        item = tarfile.TarInfo("dir")
+        item.type = tarfile.DIRTYPE
+        item.mode = 0o755
+        tar.addfile(item)
+        item = tarfile.TarInfo("dir/file")
+        item.size = 6
+        tar.addfile(item, io.BytesIO(b"nested"))
+    directory_archive = result.getvalue()
     metadata = base64.b64encode(json.dumps({"mode": 1 << 31}).encode())
 
     def serve(listener):
@@ -55,10 +71,17 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
                 query = parse_qs(urlsplit(route).query)
                 records.append((method, query, body))
                 response = b""
+                stat = metadata
+                links = {"/alias": "file", "/dir-alias": "/dir", "/bad-alias": "/wrong"}
+                remote = query["path"][0]
+                if method == "HEAD" and remote in links:
+                    stat = base64.b64encode(json.dumps(
+                        {"mode": 1 << 27, "linkTarget": links[remote]}).encode())
                 if method == "GET":
-                    response = foreign_owner if query["path"] == ["/foreign"] else same_owner
+                    response = {"/foreign": foreign_owner,
+                                "/dir": directory_archive}.get(remote, same_owner)
                 conn.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
-                             b"X-Docker-Container-Path-Stat: " + metadata + b"\r\n"
+                             b"X-Docker-Container-Path-Stat: " + stat + b"\r\n"
                              + f"Content-Length: {len(response)}\r\n\r\n".encode() + response)
 
     def run(*args, data=None, fail=False):
@@ -97,7 +120,43 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
             run("cp", "-a", "test:/foreign", "received", fail=True)
             assert received.read_bytes() == b"keep old"
         assert run("cp", "-a", "test:/foreign", "-") == foreign_owner
+        for flag in ("--follow-link", "-L", "--follow-link=true"):
+            run("container", "cp", flag, "link", "test:/dest")
+            with tarfile.open(fileobj=io.BytesIO(records[-1][2])) as tar:
+                item = tar.getmember("link")
+                assert item.isfile() and tar.extractfile(item).read() == source.read_bytes()
+        run("cp", "-aL", "link", "test:/dest")
+        assert records[-1][1]["copyUIDGID"] == ["1"]
+        run("cp", "-L", "-", "test:/dest", data=same_owner)
+        assert records[-1][2] == same_owner
+        run("cp", "-L", "source", "test:/alias", fail=True)
+        assert records[-1][0] == "HEAD"
+        run("cp", "-L", "dir-link", "test:/dest")
+        with tarfile.open(fileobj=io.BytesIO(records[-1][2])) as tar:
+            assert tar.getmember("dir-link").isdir()
+            assert tar.extractfile("dir-link/file").read() == b"nested"
+        for args in (("--follow-link=false", "link"), ("-L", "dangling"), ("-L", "cycle")):
+            run("cp", *args, "test:/dest", fail=True)
+            assert records[-1][0] == "HEAD"
+        output = home / "output"
+        output.mkdir()
+        run("container", "cp", "-L", "test:/alias", "output")
+        assert (output / "alias").read_bytes() == b"payload"
+        assert not (output / "file").exists()
+        assert [(method, query["path"]) for method, query, _ in records[-3:]] == [
+            ("HEAD", ["/alias"]), ("HEAD", ["/file"]), ("GET", ["/file"])]
+        assert run("cp", "-L", "test:/alias", "-") == same_owner
+        run("cp", "-L", "test:/dir-alias", "output")
+        assert (output / "dir-alias/file").read_bytes() == b"nested"
+        run("cp", "-L", "test:/dir-alias", "renamed")
+        assert (home / "renamed/file").read_bytes() == b"nested"
+        run("cp", "-L", "test:/bad-alias", "output", fail=True)
+        assert not (output / "bad-alias").exists() and not (output / "file").exists()
+        run("container", "cp", "--follow-link=false", "test:/alias", "ordinary")
+        assert records[-1][0] == "GET" and records[-1][1]["path"] == ["/alias"]
         count = len(records)
+        run("cp", "--follow-link=invalid", "link", "test:/dest", fail=True)
+        assert len(records) == count
         run("container", "cp", "--archive=invalid", "source", "test:/dest", fail=True)
         assert len(records) == count
-print("Archive flag routing, numeric tar metadata and host ownership checked")
+print("Archive routing, source links, numeric tar metadata and host ownership checked")

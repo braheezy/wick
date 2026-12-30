@@ -8,7 +8,7 @@ const client = @import("../client.zig");
 const files = @import("../copy/files.zig");
 const limit = @import("../copy/wire.zig").limit;
 
-pub fn directory(head: Str) !bool {
+pub fn pathStat(head: Str, response: *client.Response) !void {
     const key = "X-Docker-Container-Path-Stat: ";
     const at = std.mem.indexOf(u8, head, key) orelse return error.MissingPathStat;
     const data = std.mem.sliceTo(head[at + key.len ..], '\r');
@@ -17,9 +17,17 @@ pub fn directory(head: Str) !bool {
     const n = try dec.calcSizeForSlice(data);
     if (n > tmp.len) return error.InvalidPathStat;
     try dec.decode(tmp[0..n], data);
-    const stat = try std.json.parseFromSlice(struct { mode: u32 }, std.heap.page_allocator, tmp[0..n], .{ .ignore_unknown_fields = true });
+    const stat = try std.json.parseFromSlice(struct { mode: u32, linkTarget: Str = "" }, std.heap.page_allocator, tmp[0..n], .{ .ignore_unknown_fields = true });
     defer stat.deinit();
-    return stat.value.mode & (1 << 31) != 0;
+    response.archive_directory = stat.value.mode & (1 << 31) != 0;
+    response.archive_link_len = 0;
+    if (stat.value.mode & (1 << 27) != 0) {
+        const link = stat.value.linkTarget;
+        if (link.len == 0 or link.len > response.archive_link.len or
+            std.mem.findScalar(u8, link, 0) != null) return error.InvalidPathStat;
+        @memcpy(response.archive_link[0..link.len], link);
+        response.archive_link_len = link.len;
+    }
 }
 pub fn load(io: std.Io, path: Str, source: Str) !void {
     const stdin = u.eq(u8, source, "-");
@@ -50,7 +58,16 @@ pub fn stream(io: std.Io, path: Str, route: Str, output: Str, r: *client.Respons
     }
 }
 
-pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response, preserve_owner: bool) !void {
+const CopyOptions = struct { preserve_owner: bool, follow_link: bool };
+
+pub fn copy(
+    a: A,
+    io: std.Io,
+    path: Str,
+    args: []const Str,
+    r: *client.Response,
+    options: CopyOptions,
+) !void {
     if (args.len != 2) return error.ExpectedCopyPaths;
     const receive = std.mem.findScalar(u8, args[0], ':') != null;
     if (receive == (std.mem.findScalar(u8, args[1], ':') != null)) return error.ExpectedContainerPath;
@@ -62,6 +79,16 @@ pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response,
     const base = try u.fmt(a, "/containers/{s}/archive?path=", .{name});
     var route = try u.fmt(a, "{s}{s}", .{ base, try u.encode(a, target) });
     if (receive) {
+        var rebase: ?files.Rebase = null;
+        if (options.follow_link) {
+            if (try followedSource(a, path, base, target, r)) |resolved| {
+                route = try u.fmt(a, "{s}{s}", .{ base, try u.encode(a, resolved) });
+                rebase = .{
+                    .source = std.fs.path.basename(resolved),
+                    .target = std.fs.path.basename(target),
+                };
+            }
+        }
         if (u.eq(u8, local, "-")) return stream(io, path, route, local, r);
         const fd = try r.open(path, "GET", route, "", 200);
         defer _ = c.close(fd);
@@ -72,7 +99,7 @@ pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response,
         while (n <= limit) {
             const count = c.read(fd, buf[n..].ptr, buf.len - n);
             if (count < 0) return error.ReadFailed;
-            if (count == 0) return extract(a, io, local, buf[0..n], preserve_owner);
+            if (count == 0) return extract(a, io, local, buf[0..n], options.preserve_owner, rebase);
             n += @intCast(count);
         }
         return error.ArchiveTooLarge;
@@ -83,6 +110,7 @@ pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response,
                 if (r.status == 404) break :exists false;
                 return err;
             };
+            if (r.archive_link_len != 0) return error.UnsupportedType;
             break :exists r.archive_directory;
         };
         const leaf = std.fs.path.basename(if (dir) local else target);
@@ -90,16 +118,46 @@ pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response,
         if (!dir) route = try u.fmt(a, "{s}{s}", .{ base, try u.encode(a, std.fs.path.dirname(target) orelse ".") });
         var writer = std.Io.Writer.fixed(try a.alloc(u8, limit));
         var archive = files.Archive{ .writer = .{ .underlying_writer = &writer } };
-        try archive.add(io, u.cwd, local, leaf, 0);
+        const source = if (options.follow_link)
+            try u.cwd.realPathFileAlloc(io, local, a)
+        else
+            local;
+        try archive.add(io, u.cwd, source, leaf, 0);
         try archive.writer.finishPedantically();
         break :blk writer.buffered();
     };
-    if (preserve_owner) route = try u.fmt(a, "{s}&copyUIDGID=1", .{route});
+    if (options.preserve_owner) route = try u.fmt(a, "{s}&copyUIDGID=1", .{route});
     const fd = try r.openWith(path, "PUT", route, data, 200, .{ .tar = true });
     defer _ = c.close(fd);
     try r.finish(fd);
 }
-fn extract(a: A, io: std.Io, local: Str, bytes: Str, preserve_owner: bool) !void {
+// Docker CLI v29.10.2 cli/command/container/cp.go uses ContainerArchiveInfo,
+// then fetches the target archive. For stdout the original tar is streamed.
+fn followedSource(a: A, socket: Str, base: Str, source: Str, r: *client.Response) !?Str {
+    var target = source;
+    for (0..40) |_| {
+        const route = try u.fmt(a, "{s}{s}", .{ base, try u.encode(a, target) });
+        _ = try r.request(socket, "HEAD", route, 200);
+        if (r.archive_link_len == 0) return if (u.eq(u8, target, source)) null else target;
+        const link = r.archive_link[0..r.archive_link_len];
+        target = if (std.fs.path.isAbsolutePosix(link))
+            try a.dupe(u8, link)
+        else
+            try std.fs.path.resolveAllocPosix(a, &.{
+                std.fs.path.dirname(target) orelse "/", link,
+            });
+    }
+    return error.TooManyLinks;
+}
+
+fn extract(
+    a: A,
+    io: std.Io,
+    local: Str,
+    bytes: Str,
+    preserve_owner: bool,
+    rebase: ?files.Rebase,
+) !void {
     const existing = u.cwd.openDir(io, local, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => null,
         else => return err,
@@ -108,8 +166,8 @@ fn extract(a: A, io: std.Io, local: Str, bytes: Str, preserve_owner: bool) !void
     defer if (tmp) |t| u.removeTemp(io, t);
     const dest = existing orelse try u.cwd.openDir(io, tmp.?, .{ .iterate = true });
     defer dest.close(io);
-    try files.extract(io, dest, bytes, false, preserve_owner);
-    try files.extract(io, dest, bytes, true, preserve_owner);
+    try files.extractRebased(io, dest, bytes, false, preserve_owner, rebase);
+    try files.extractRebased(io, dest, bytes, true, preserve_owner, rebase);
     if (tmp != null) {
         var it = dest.iterate();
         const entry = try it.next(io) orelse return error.EmptyArchive;

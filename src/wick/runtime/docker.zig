@@ -93,7 +93,7 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
                 path,
                 try convert(a, names.items),
                 r,
-                options.archive orelse false,
+                .{ .preserve_owner = options.archive orelse false, .follow_link = options.@"follow-link" orelse false },
             );
         },
         .start => {
