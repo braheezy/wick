@@ -10,7 +10,7 @@ from pathlib import Path
 
 def list_containers(wick, root, listener, snapshot, args):
     env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
-    with subprocess.Popen([wick, "compose", "-p", "demo", *args], cwd=root,
+    with subprocess.Popen([wick, "compose", "-p", "demo", "-f", root / "compose.yaml", *args], cwd=root,
                           env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         try:
             with listener.accept()[0] as conn:
@@ -82,6 +82,63 @@ def exercise(wick, root, listener):
         assert not select.select([listener], [], [], 0)[0], args
 
 
+def exercise_orphans(wick, root, listener):
+    # Compose v5.8.1 cmd/compose/ps.go runPs uses the selected project services
+    # only when requested by name or when --orphans=false.
+    containers = []
+    for identity, project, service, state, owner_key in (
+        ("a", "demo", "app", "running", "owner"),
+        ("b", "demo", "removed", "running", "owner"),
+        ("c", "demo", "finished", "exited", "owner"),
+        ("d", "demo", "debug", "running", "owner"),
+        ("e", "other", "app", "running", "owner"),
+        ("f", "demo", "external", "running", "external"),
+    ):
+        record = dict(id=identity * 64, name=f"{project}-{service}-1", state=state,
+                      owner=None, digest=None, private=False, published=False, bound=False)
+        record[owner_key] = dict(project=project, service=service, number=1, hash="c" * 64)
+        containers.append(record)
+    snapshot = json.dumps(dict(capacity=32, containers=containers, images=[], volumes=False,
+                               publish=False, export_path=None, writable=False)).encode()
+    (root / "compose.yaml").write_text("""services:
+  app: {image: alpine}
+  debug: {image: alpine, profiles: [debug]}
+""")
+
+    def ps(*args, profile=False):
+        flags = ["--profile", "debug"] if profile else []
+        return list_containers(wick, root, listener, snapshot, [*flags, "ps", *args])
+
+    for flags, expected in (
+        ([], "abdf"),
+        (["--orphans"], "abdf"),
+        (["--orphans=true"], "abdf"),
+        (["--orphans=false"], "a"),
+        (["--orphans", "--orphans=false"], "a"),
+        (["--orphans=false", "--orphans"], "abdf"),
+    ):
+        assert set(ps(*flags, "-q").splitlines()) == {key.encode() * 64 for key in expected}
+        assert ps(*flags, "-q", "app") == b"a" * 64 + b"\n"
+    assert set(ps("-aq").splitlines()) == {key.encode() * 64 for key in "abcdf"}
+    assert ps("-aq", "--orphans=false") == b"a" * 64 + b"\n"
+    assert ps("--filter=status=exited", "--services") == b"finished\n"
+    assert not ps("--filter=status=exited", "--orphans=false", "-q")
+    assert set(ps("--orphans=false", "--services", profile=True).splitlines()) == {b"app", b"debug"}
+    assert ps("--orphans=false", "--services", "debug") == b"debug\n"
+    assert b"demo-removed-1" in ps("--orphans")
+    assert b"demo-removed-1" not in ps("--orphans=false")
+    rows = [json.loads(line) for line in ps("--format=json", "--dry-run").splitlines()]
+    assert {row["Service"] for row in rows} == {"app", "removed", "debug", "external"}
+    rows = [json.loads(line) for line in ps("--format=json", "--orphans=false").splitlines()]
+    assert [row["Service"] for row in rows] == ["app"]
+
+    env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
+    result = subprocess.run([wick, "compose", "ps", "--orphans=invalid"], cwd=root,
+                            env=env, capture_output=True, timeout=5)
+    assert result.returncode == 1 and not result.stdout, result
+    assert not select.select([listener], [], [], 0)[0]
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
         root = Path(directory)
@@ -89,5 +146,7 @@ if __name__ == "__main__":
         listener.bind(str(root / "sock"))
         listener.settimeout(5)
         listener.listen()
-        exercise(Path(sys.argv[1]).resolve(), root, listener)
-    print("Compose ps dry-run and no-trunc match inspection without mutations")
+        wick = Path(sys.argv[1]).resolve()
+        exercise(wick, root, listener)
+        exercise_orphans(wick, root, listener)
+    print("Compose ps dry-run, no-trunc and orphan filtering match inspection without mutations")

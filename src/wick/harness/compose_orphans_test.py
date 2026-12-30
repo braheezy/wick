@@ -72,6 +72,13 @@ services:
         assert identity("stable") == stable and identity("foo") == foo
         run(*stack, "up", "-d")
         assert identity("worker") == worker
+        listing = (*stack, "-f", base, "ps")
+        assert set(run(*listing, "-aq").splitlines()) == {foo, stable, worker, identity("finished")}
+        assert set(run(*listing, "--orphans", "-q").splitlines()) == {foo, stable, worker}
+        assert run(*listing, "--orphans=false", "-aq").strip() == stable
+        assert run(*listing, "--orphans", "-q", "stable").strip() == stable
+        assert set(run(*stack, "--profile", "foo", "-f", base, "ps",
+                       "--orphans=false", "-aq").splitlines()) == {foo, stable}
         preview = run(*stack, "--dry-run", "up", "-d", "--remove-orphans")
         assert "remove worker" in preview and "remove finished" in preview, preview
         assert "remove foo" not in preview and identity("worker") == worker

@@ -16,6 +16,7 @@ fn eq(a: Str, b: Str) bool {
 pub const Options = struct {
     all: bool = false,
     no_trunc: bool = false,
+    include_orphans: bool = true,
     format: enum { table, quiet, services, json } = .table,
     statuses: std.ArrayList(Str) = .empty,
     follow: bool = false,
@@ -68,6 +69,7 @@ pub const Options = struct {
             switch (flag) {
                 .all => self.all = true,
                 .@"no-trunc" => self.no_trunc = eq(value, "true"),
+                .orphans => self.include_orphans = eq(value, "true"),
                 .quiet => self.format = .quiet,
                 .services => self.format = .services,
                 .format => self.format = if (eq(value, "json")) .json else return error.Usage,
@@ -95,6 +97,8 @@ pub const Options = struct {
                 else => return error.NotYetSupported,
             }
         }
+        // Compose v5.8.1 cmd/compose/ps.go runPs: explicit services always limit ps.
+        if (selection.targets.count() != 0) self.include_orphans = false;
         try self.addStatusFilter(arena, filter);
     }
 
@@ -322,7 +326,10 @@ pub const Options = struct {
         if (op == .ps and self.format == .table) try out.writeAll("NAME\tSERVICE\tSTATE\tPORTS\n");
         for (snapshot.containers) |record| {
             const owner = record.owner orelse (if (op == .ps) record.external else null) orelse continue;
-            if (!eq(owner.project, name) or !services.contains(owner.service)) continue;
+            if (!eq(owner.project, name)) continue;
+            if (op != .ps or !self.include_orphans) {
+                if (!services.contains(owner.service)) continue;
+            }
             if (self.index) |index| if (owner.number != index) continue;
             if (op == .exec and owner.number != (self.index orelse 1)) continue;
             if (op != .ps) {
@@ -479,16 +486,16 @@ test "compose ps status filter selects snapshot rows before formatting" {
     response.* = .{};
     for ([_]struct { args: []const [:0]const u8, expected: Str }{
         .{ .args = &.{ "-q", "--filter", "status=exited" }, .expected = "db\n" },
-        .{ .args = &.{ "-aq", "--filter=status=running" }, .expected = "app\n" },
+        .{ .args = &.{ "-aq", "--filter=status=running" }, .expected = "app\nother\n" },
         .{ .args = &.{ "--services", "--filter=status=created" }, .expected = "pending\n" },
         .{ .args = &.{ "-q", "--filter=status=restarting" }, .expected = "loop\n" },
         .{
             .args = &.{ "-q", "--status=running", "--filter=status=exited" },
-            .expected = "app\ndb\n",
+            .expected = "app\ndb\nother\n",
         },
         .{
             .args = &.{ "-q", "--status=running", "--status=created", "--filter=status=exited" },
-            .expected = "app\ndb\npending\n",
+            .expected = "app\ndb\npending\nother\n",
         },
         .{
             .args = &.{ "-q", "--filter=status=running", "--filter=status=exited" },
@@ -503,7 +510,11 @@ test "compose ps status filter selects snapshot rows before formatting" {
             .expected = "{\"ID\":\"db\",\"Name\":\"db\",\"Project\":\"trial\"," ++
                 "\"Service\":\"db\",\"State\":\"exited\"}\n",
         },
-        .{ .args = &.{ "-q", "--filter=" }, .expected = "app\n" },
+        .{ .args = &.{ "-q", "--filter=" }, .expected = "app\nother\n" },
+        .{
+            .args = &.{ "-aq", "--orphans=false", "--filter=status=running" },
+            .expected = "app\n",
+        },
         .{ .args = &.{ "-aq", "--filter=status=" }, .expected = "" },
         .{ .args = &.{ "-aq", "--filter=status=unknown" }, .expected = "" },
     }) |case| {

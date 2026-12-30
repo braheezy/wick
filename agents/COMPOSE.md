@@ -840,6 +840,11 @@ ExecInspect, ContainerAttach and ContainerWait.
   stopped containers without `-a` and combines with `--status` by union.
   `--dry-run` before or after `ps` queries the current snapshot and returns
   the same listing as ordinary `ps`, matching Compose v5.8.1.
+  `--orphans` defaults to true and includes containers whose service is
+  absent from the loaded project, including inactive profiles. Use
+  `--orphans=false` for active services only. Explicit service arguments
+  still restrict the listing. This follows Compose 5.8.1 `cmd/compose/ps.go`
+  for file-based projects. Wick still requires a Compose file for `ps`.
   Repeated `--filter` uses the last value. Other filter keys are unsupported.
   States are limited to the pool snapshot (created, running, exited and
   restarting). JSON emits one object per line with ID,
@@ -852,6 +857,8 @@ ExecInspect, ContainerAttach and ContainerWait.
   `python3 -B src/wick/harness/compose_ps_dry_run_test.py PATH_TO_WICK`.
   The disposable runtime regression is
   `python3 -B src/wick/harness/compose_ps_filter_test.py PATH_TO_WICK`.
+  Orphan listing and removal share the disposable runtime regression
+  `python3 -B src/wick/harness/compose_orphans_test.py PATH_TO_WICK`.
 - `logs` reads retained output and `-f` follows the selected containers
   concurrently. `--dry-run` before or after `logs` still reads the Engine
   and streams output, as in Docker Compose v5.8.1. Explicit `--dry-run=false`

@@ -177,15 +177,15 @@ None
 </details>
 
 <details>
-<summary>ps — 8 of 9 flags accepted</summary>
+<summary>ps — 9 of 9 flags accepted</summary>
 
 **Accepted**
 
-`--all`, `--dry-run`, `--filter`, `--format`, `--no-trunc`, `--quiet`, `--services`, `--status`
+`--all`, `--dry-run`, `--filter`, `--format`, `--no-trunc`, `--orphans`, `--quiet`, `--services`, `--status`
 
 **Unsupported**
 
-`--orphans`
+None
 
 </details>
 

@@ -652,7 +652,7 @@ pub const tables = [_]Table{
             .{ .id = .filter, .handled = true },
             .{ .id = .format, .handled = true },
             .{ .id = .@"no-trunc", .kind = .boolean, .handled = true, .allow_false = true },
-            .{ .id = .orphans, .kind = .boolean },
+            .{ .id = .orphans, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .quiet, .kind = .boolean, .handled = true, .short = 'q' },
             .{ .id = .services, .kind = .boolean, .handled = true },
             .{ .id = .status, .kind = .many, .handled = true },
