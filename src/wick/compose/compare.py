@@ -970,6 +970,13 @@ services:
             doc = json.loads(invoke(cli, ["build", "--print", flag, "app"], cwd))
             target = next(iter(doc["target"].values()))
             assert target.get("call") == expected, (cli, flag, target)
+    # The hidden legacy compression switch does not change Bake output.
+    for cli in (docker, wick):
+        baseline = json.loads(invoke(cli, ["build", "--print", "app"], cwd))
+        for flag in ("--compress", "--compress=true", "--compress=false"):
+            actual = json.loads(invoke(cli, ["build", "--print", flag, "app"], cwd))
+            assert actual == baseline, (cli, flag, actual)
+        invoke(cli, ["build", "--print", "--compress=invalid", "app"], cwd, invalid=True)
     file.write_text("""name: demo
 services:
   tool:

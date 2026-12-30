@@ -1603,6 +1603,10 @@ wick compose up -d --no-build
   dependencies. `--pull` refreshes base images and `--no-cache` bypasses
   cached steps. Repeat `--build-arg KEY=VALUE` to override YAML values. A bare
   `--build-arg KEY` takes its value from the project environment.
+- The hidden legacy `build --compress` flag accepts true and false, matching
+  Compose 5.8.1. Both use the usual BuildKit context transfer and leave the
+  Bake document unchanged. The disposable-engine regression is
+  `src/wick/harness/compose_build_compress_test.py`.
 - `build --check` requests Dockerfile linting from BuildKit without running
   build steps or exporting service images. Dockerfile warnings and errors fail
   the command. Linked `service:` build contexts are currently unsupported in

@@ -46,6 +46,9 @@ pub const Options = struct {
                 },
                 .print => self.print = true,
                 .check => self.check = eq(u8, arg, "true"),
+                // Compose v5.8.1 build --print ignores this legacy flag.
+                // BuildKit owns context transfer.
+                .compress => {},
                 .@"dry-run" => self.dry = true,
                 .@"with-dependencies" => self.dependencies = true,
                 .pull => self.pull = true,
