@@ -78,6 +78,9 @@ async function post(action, options = {}) {
     return true;
   } catch (e) { error(e.message); return false; }
 }
+function displayStatus(job) {
+  return job.state === "Working" && job.conflict ? "Resolving" : job.state;
+}
 function active() {
   return state.jobs.filter(j => !["Merged","Skipped"].includes(j.state));
 }
@@ -113,7 +116,8 @@ function render() {
     if (!jobs.length) $("jobs").append(el("p","No pending work. Edit the suggested gaps or enter a failing workflow."));
     for (const j of state.jobs) {
       const b = el("button",j.title);
-      b.prepend(el("small", j.state + (j.commit ? " · "+j.commit.slice(0,8) : ""),j.state));
+      const status = displayStatus(j);
+      b.prepend(el("small", status + (j.commit ? " · "+j.commit.slice(0,8) : ""),status));
       b.setAttribute("aria-current",j.id === selected);
       b.onclick = () => select(j.id);
       (jobs.includes(j) ? $("jobs") : history).append(b);
@@ -127,7 +131,8 @@ function render() {
   if (JSON.stringify(job) !== lastSummary) {
     lastSummary = JSON.stringify(job);
     const s = job.state;
-    $("summary").replaceChildren(el("p",[s,job.title,job.model,job.effort].join(" · "),s),el("h2",job.subject || job.title));
+    const status = displayStatus(job);
+    $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),status),el("h2",job.subject || job.title));
     if (s !== "Merged") $("summary").append(el("code",job.path));
     if (job.notes) $("summary").append(el("p",job.notes));
     if (s === "Accepted") $("summary").append(el("p","Waiting for the current check or merge to finish."));
