@@ -95,7 +95,9 @@ YAML
 normalized JSON to a host file relative to the current working directory,
 replacing existing content after successful configuration. Resource selectors
 and `--quiet` keep their usual behavior and do not write the file. Wick's
-configuration renderer supports JSON only.
+configuration renderer supports JSON only. As in Docker Compose 5.8.1,
+`config --dry-run` performs normal configuration rendering and validation,
+including selectors and explicit output files, without contacting the engine.
 
 ## Startup previews
 

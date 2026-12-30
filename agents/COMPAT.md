@@ -125,15 +125,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>config — 9 of 20 flags accepted</summary>
+<summary>config — 10 of 20 flags accepted</summary>
 
 **Accepted**
 
-`--format`, `--images`, `--networks`, `--no-env-resolution`, `--output`, `--profiles`, `--quiet`, `--services`, `--volumes`
+`--dry-run`, `--format`, `--images`, `--networks`, `--no-env-resolution`, `--output`, `--profiles`, `--quiet`, `--services`, `--volumes`
 
 **Unsupported**
 
-`--dry-run`, `--environment`, `--hash`, `--lock-image-digests`, `--models`, `--no-consistency`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--resolve-image-digests`, `--variables`
+`--environment`, `--hash`, `--lock-image-digests`, `--models`, `--no-consistency`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--resolve-image-digests`, `--variables`
 
 </details>
 
@@ -1562,7 +1562,7 @@ See the [image process policy](DETACHED.md#image-process-policy) for capability 
 ## What we tested
 
 The [comparison suite](../src/wick/compose/compare.py) matched 40 projects across
-249 configuration comparisons. Both tools rejected
+250 configuration comparisons. Both tools rejected
 35 invalid inputs. Error wording can differ. These fixtures do not test VM startup.
 See [recorded cases and output fields](../src/wick/compat/compose/evidence.json).
 

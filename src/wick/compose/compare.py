@@ -810,6 +810,14 @@ def compare_output(docker, wick, directory):
     expected = json.loads(invoke(docker, ["config", "--format", "json"], cwd))
     for cli in (docker, wick):
         stdout = invoke(cli, ["config", "--format", "json"], cwd)
+        for dry in (["config", "--dry-run"], ["config", "--dry-run=true"],
+                    ["config", "--dry-run=false"], ["--dry-run", "config"]):
+            assert invoke(cli, [*dry, "--format", "json"], cwd) == stdout
+            for selector in ("--services", "--images", "--profiles", "--networks", "--volumes", "-q"):
+                assert invoke(cli, [*dry, selector], cwd) == invoke(cli, ["config", selector], cwd)
+            assert invoke(cli, [*dry, "--format", "json", "-o", destination.name], cwd) == ""
+            assert json.loads(destination.read_text()) == expected
+        invoke(cli, ["config", "--dry-run=invalid"], cwd, invalid=True)
         for flags in (["--output", destination.name], ["-o", str(destination)],
                       [f"--output={destination.name}"], [f"-o{destination.name}"]):
             destination.write_text(original)
@@ -839,12 +847,13 @@ def compare_output(docker, wick, directory):
         assert json.loads((cwd / "-").read_text()) == expected
     project.write_text("services: [")
     for cli in (docker, wick):
-        invoke(cli, ["config", "--format", "json", "-o", destination.name], cwd, invalid=True)
-        assert destination.read_text() == original
+        for flags in ([], ["--dry-run"]):
+            invoke(cli, ["config", *flags, "--format", "json", "-o", destination.name], cwd, invalid=True)
+            assert destination.read_text() == original
         absent = cwd / "absent.json"
         invoke(cli, ["config", "--format", "json", "-o", absent.name], cwd, invalid=True)
         assert not absent.exists()
-    print("Matched config output paths, overwrite, selectors and errors")
+    print("Matched config output paths, dry-run, overwrite, selectors and errors")
 
 def compare(wick, cwd):
     reference = os.environ.get("WICK_COMPOSE_REFERENCE")
@@ -893,6 +902,8 @@ second'
                 "profiles-env": ["--env-file", "profiles.env"],
                 "profiles-override": ["--env-file", "profiles.env", "--profile", "dev"],
             }.get(name, [])
+        if name == "image-pull-policies":
+            modes.append(["--format", "json", "--dry-run"])
         if name in ("variables", "labels"):
             modes.append(["--format", "json", "--no-env-resolution"])
         for flags in modes:

@@ -142,7 +142,8 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
                     return error.Usage;
                 }
                 const negative_supported = if (compose)
-                    spec.id == .prune
+                    spec.id == .prune or
+                        (self.table.target == .config and spec.id == .@"dry-run")
                 else
                     spec.id == .@"read-only" or spec.id == .digests or
                         (self.table.target == .exec and spec.id == .detach) or

@@ -223,6 +223,8 @@ const Invocation = struct {
         var scanner = Scanner.init(.config, flags).reportTo(self.diagnostic);
         while (try scanner.next()) |token| {
             const flag = token.id orelse return error.Usage;
+            // Compose v5.8.1 cmd/compose/config.go renders config in dry-run mode.
+            if (flag == .@"dry-run") continue;
             if (flag == .@"no-env-resolution") {
                 self.resolve_files = false;
                 continue;
@@ -611,6 +613,7 @@ test "compose rejects incomplete or conflicting flags before project discovery" 
         &.{ "build", "--progress" },
         &.{ "--parallel=2", "--parallel", "3", "plan" },
         &.{ "config", "--format" },
+        &.{ "config", "--dry-run=invalid" },
         &.{ "config", "--services", "--images" },
         &.{ "start", "-t", "1" },
         &.{ "stop", "--remove-orphans" },

@@ -450,7 +450,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .@"dry-run", .kind = .boolean },
+            .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
             .{ .id = .environment, .kind = .boolean },
             .{ .id = .format, .handled = true },
             .{ .id = .hash },
