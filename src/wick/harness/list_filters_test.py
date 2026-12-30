@@ -31,6 +31,13 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
                     "-v", "state:/cache", "alpine", "sleep", "120").strip()
         run("run", "-d", "--name", "app-two", "alpine", "sh", "-c", "exit 7")
         assert run("wait", "app-two").strip() == "7"
+        names = ("--format", "{{.Names}}")
+        assert run("container", "ls", "--last", "1", *names).splitlines() == ["app-two"]
+        assert run("ps", "-n2", *names).splitlines() == ["app-two", "app-one"]
+        assert run("ps", "--last=1", "-f", "status=running", "-q").strip() == first[:12]
+        for count in ("0", "-1"):
+            assert run("ps", "--last", count, *names).splitlines() == ["app-one"]
+        run("container", "ls", "--last", "bad", fail=True)
         host = run("port", "app-one", "8080").strip().split(":")[-1]
         check("app-one app-two", "name=app")
         check("app-one", "name=^/app-one$")
@@ -50,5 +57,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         check("app-two", "since=" + first[:12])
         for bad in ("expose=80-70", "health=unknown", "before=missing", "unknown=foo"):
             run("ps", "-a", "--filter", bad, fail=True)
+        # Reuse an earlier slot so reversing the pool cannot pass as creation order.
+        run("rm", "-f", "app-one")
+        run("create", "--name", "app-three", "alpine", "true")
+        assert run("container", "ls", "-an2", *names).splitlines() == ["app-three", "app-two"]
     finally:
         run("engine", "stop")

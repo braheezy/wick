@@ -439,15 +439,15 @@ None
 </details>
 
 <details>
-<summary>container ls — 5 of 8 flags accepted</summary>
+<summary>container ls — 6 of 8 flags accepted</summary>
 
 **Accepted**
 
-`--all`, `--filter`, `--format`, `--no-trunc`, `--quiet`
+`--all`, `--filter`, `--format`, `--last`, `--no-trunc`, `--quiet`
 
 **Unsupported**
 
-`--last`, `--latest`, `--size`
+`--latest`, `--size`
 
 </details>
 
@@ -955,15 +955,15 @@ None
 - pause — no local flags
 - port — no local flags
 <details>
-<summary>ps — 5 of 8 flags accepted</summary>
+<summary>ps — 6 of 8 flags accepted</summary>
 
 **Accepted**
 
-`--all`, `--filter`, `--format`, `--no-trunc`, `--quiet`
+`--all`, `--filter`, `--format`, `--last`, `--no-trunc`, `--quiet`
 
 **Unsupported**
 
-`--last`, `--latest`, `--size`
+`--latest`, `--size`
 
 </details>
 

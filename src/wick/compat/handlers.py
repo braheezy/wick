@@ -51,7 +51,7 @@ DOCKER = {
     "logs": "follow since tail timestamps until",
     "pause": "",
     "port": "",
-    "ps": LIST,
+    "ps": LIST + " last",
     "pull": "quiet",
     "rename": "",
     "restart": "signal time timeout",

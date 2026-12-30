@@ -72,6 +72,7 @@ fn validateExternal(map: Map, name: Str, display: *wire.Identity) !External {
 const List = @import("list_filters.zig");
 pub const Query = struct {
     all: bool = false,
+    limit: ?usize = null,
     extra: List = .{},
     statuses: std.EnumSet(Status) = .empty,
 
@@ -79,7 +80,7 @@ pub const Query = struct {
     count: usize = 0,
 
     pub fn includes(self: *const Query, state: Str, running: bool) bool {
-        if (self.statuses.count() == 0) return self.all or running;
+        if (self.statuses.count() == 0) return self.all or self.limit != null or running;
         return self.statuses.contains(std.meta.stringToEnum(Status, state) orelse return false);
     }
 
@@ -96,6 +97,15 @@ pub const Query = struct {
             if (!result.all and std.mem.eql(u8, field, "all=1")) {
                 result.all = true;
                 continue;
+            }
+            if (resource == .containers) {
+                if (std.mem.cutPrefix(u8, field, "limit=")) |value| {
+                    if (result.limit != null) return error.UnsupportedListFilter;
+                    result.limit = std.fmt.parseInt(usize, value, 10) catch
+                        return error.UnsupportedListFilter;
+                    if (result.limit == 0) return error.UnsupportedListFilter;
+                    continue;
+                }
             }
             const raw = std.mem.cutPrefix(u8, field, "filters=") orelse return error.UnsupportedListFilter;
             if (seen or raw.len > bytes_max) return error.UnsupportedListFilter;
@@ -355,4 +365,23 @@ test "container filters accept arrays and sets without broadening other list rou
         "?filters={\"since\":[\"a\",\"b\"]}",
         "?filters={\"volume\":[\"data\"]}&filters={\"name\":[\"app\"]}",
     }) |invalid| try t.expectError(error.UnsupportedListFilter, Query.parseFor(a, invalid, .containers));
+}
+
+test "ContainerList limit includes stopped containers and respects explicit status" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const limited = try Query.parseFor(a, "?limit=2", .containers);
+    try t.expectEqual(@as(?usize, 2), limited.limit);
+    try t.expect(limited.includes("created", false));
+    const path = "?all=1&limit=1&filters={\"status\":[\"exited\"]}";
+    const filtered = try Query.parseFor(a, path, .containers);
+    try t.expect(filtered.includes("exited", false));
+    try t.expect(!filtered.includes("running", true));
+    for ([_]Str{ "?limit=", "?limit=-1", "?limit=0", "?limit=x", "?limit=1&limit=2" }) |bad| {
+        try t.expectError(error.UnsupportedListFilter, Query.parseFor(a, bad, .containers));
+    }
+    try t.expectError(error.UnsupportedListFilter, Query.parse(a, "?limit=1"));
+    try t.expectError(error.UnsupportedListFilter, Query.parseFor(a, "?limit=1", .networks));
 }

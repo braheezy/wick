@@ -160,10 +160,17 @@ fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]c
     const r = try a.create(client.Response);
     r.* = .{};
     var route: Str = if (images) "/images/json" else if (all) "/containers/json?all=1" else "/containers/json";
+    // docker/cli v29.10.2 container/list.go and Moby client/container_list.go
+    // send ContainerList.limit only for positive counts.
+    const last = if (images) 0 else options.last orelse -1;
+    if (last > 0) {
+        route = try fmt(a, "{s}{s}limit={d}", .{ route, if (all) "&" else "?", last });
+    }
     if (filters.count() != 0) {
         const json = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = filters }, .{});
         var out: std.Io.Writer.Allocating = .init(a);
-        try out.writer.print("{s}{s}filters=", .{ route, if (all and !images) "&" else "?" });
+        const separator = if (std.mem.indexOfScalar(u8, route, '?') != null) "&" else "?";
+        try out.writer.print("{s}{s}filters=", .{ route, separator });
         for (json) |ch| try out.writer.print("%{X:0>2}", .{ch});
         route = out.written();
     }

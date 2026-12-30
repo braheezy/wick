@@ -294,6 +294,10 @@ fn listState(self: *const Detached, server: *const Server) []const u8 {
     return if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state);
 }
 
+fn newestFirst(_: void, a: *const Server, b: *const Server) bool {
+    return a.detached.created_ns > b.detached.created_ns;
+}
+
 pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
@@ -303,7 +307,7 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     const slots: []const *const Server = if (server.pool) |pool| pool.all() else &single;
     query.extra.resolve(slots) catch
         return Server.respond(fd, "400 Bad Request", "{\"message\":\"unknown or ambiguous filter container\"}");
-    const count = if (server.pool) |pool| pool.all().len else 1;
+    const count = slots.len;
     // An extra ContainerList port object fits in 80 bytes. VIP replicas
     // still carry at most one entry each in the original 1 KiB budget.
     var extra: usize = @import("../network/publish.zig").per_pool * 80 + self.entryExtra();
@@ -314,14 +318,25 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
     defer std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');
+    // Sort a bounded snapshot so slot reuse cannot change creation order.
+    const selected = try arena.allocator().alloc(*const Server, slots.len);
+    var matched: usize = 0;
     for (slots) |slot| {
         if (slot.warming or slot.state == .empty) continue;
         const d = &slot.detached;
         if (!query.includes(d.listState(slot), slot.state == .running)) continue;
         if (!query.extra.matches(slot)) continue;
         if (!try query.matches(d.labels, d.identity)) continue;
+        selected[matched] = slot;
+        matched += 1;
+    }
+    if (query.limit) |limit| {
+        std.mem.sort(*const Server, selected[0..matched], {}, newestFirst);
+        matched = @min(matched, limit);
+    }
+    for (selected[0..matched]) |slot| {
         if (result.buffered().len > 1) try result.writeByte(',');
-        try d.writeEntry(slot, &result);
+        try slot.detached.writeEntry(slot, &result);
     }
     try result.writeByte(']');
     try Server.respond(fd, "200 OK", result.buffered());
