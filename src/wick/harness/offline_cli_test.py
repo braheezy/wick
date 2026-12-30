@@ -188,6 +188,53 @@ services:
                             env=env, capture_output=True, timeout=5)
     assert result.returncode and b"InvalidReleaseDigest" in result.stderr, result.stderr
     assert not disk.exists() and not Path(home, "cache.ext4.qemu-x86_64").exists()
+    assert run("context", "ls", "--format", "{{.Name}}|{{.Current}}") == "default|true\n"
+    assert run("context", "ls", "--format=") == (
+        "NAME        DESCRIPTION                               DOCKER ENDPOINT               ERROR\n"
+        "default *   Current DOCKER_HOST based configuration   unix:///var/run/docker.sock   \n")
+    run("context", "create", "ci")
+    assert "ci" in run("context", "ls").splitlines()
+    run("context", "create", "alpha", "--description", "Local test",
+        "--docker", "host=unix:///tmp/context-alpha.sock")
+    run("context", "use", "ci")
+    assert run("context", "ls", "--format", "{{.Name}}") == "alpha\nci\ndefault\n"
+    rows = [json.loads(line) for line in run("context", "list", "--format=json").splitlines()]
+    assert rows == [
+        dict(Name="alpha", Current=False, Description="Local test",
+             DockerEndpoint="unix:///tmp/context-alpha.sock", Error=""),
+        dict(Name="ci", Current=True, Description="",
+             DockerEndpoint="unix:///var/run/docker.sock", Error=""),
+        dict(Name="default", Current=False, Description="Current DOCKER_HOST based configuration",
+             DockerEndpoint="unix:///var/run/docker.sock", Error=""),
+    ]
+    assert run("context", "ls", "--format", "{{json .}}") == run(
+        "context", "ls", "--format=json")
+    assert run("context", "list", "--format", r"{{.Name}}\t{{.Current}}") == (
+        "alpha\tfalse\nci\ttrue\ndefault\tfalse\n")
+    assert run("context", "ls", "--format", r"table {{.Name}}\t{{.DockerEndpoint}}") == (
+        "NAME      DOCKER ENDPOINT\nalpha     unix:///tmp/context-alpha.sock\n"
+        "ci        unix:///var/run/docker.sock\ndefault   unix:///var/run/docker.sock\n")
+    for options in (("--format", "{{.Unknown}}"), ("--format", "{{.Name"),
+                    ("--format",), ("--format", "{{.Name}}", "extra"), ("--quiet",)):
+        invalid = subprocess.run([wick, "context", "ls", *options], env=env,
+                                 capture_output=True, timeout=5)
+        assert invalid.returncode and not invalid.stdout, invalid
+    env["DOCKER_CONTEXT"] = "alpha"
+    assert run("context", "ls", "--format", "{{.Current}}") == "true\nfalse\nfalse\n"
+    del env["DOCKER_CONTEXT"]
+    env["DOCKER_HOST"] = "tcp://localhost:1234"
+    assert run("context", "ls", "--format", "{{.Current}}|{{.DockerEndpoint}}") == (
+        "false|unix:///tmp/context-alpha.sock\nfalse|unix:///var/run/docker.sock\n"
+        "true|tcp://localhost:1234\n")
+    env["DOCKER_CONTEXT"] = "alpha"
+    assert run("context", "ls", "--format", "{{.Current}}") == "false\nfalse\ntrue\n"
+    del env["DOCKER_HOST"]
+    env["DOCKER_CONTEXT"] = ""
+    assert run("context", "ls", "--format", "{{.Current}}") == "false\ntrue\nfalse\n"
+    del env["DOCKER_CONTEXT"]
+    run("context", "use", "default")
+    run("context", "rm", "alpha")
+    run("context", "rm", "ci")
     run("context", "create", "ci", "--docker", "host=unix:///tmp/ci.sock",
         "--description", "CI context")
     assert "ci" in run("context", "ls").splitlines()

@@ -585,15 +585,15 @@ None
 </details>
 
 <details>
-<summary>context ls — 0 of 2 flags accepted</summary>
+<summary>context ls — 1 of 2 flags accepted</summary>
 
 **Accepted**
 
-None
+`--format`
 
 **Unsupported**
 
-`--format`, `--quiet`
+`--quiet`
 
 </details>
 

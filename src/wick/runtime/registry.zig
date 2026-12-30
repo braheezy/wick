@@ -44,26 +44,146 @@ fn save(cfg: Config) !void {
     _ = try u.cwd.createDirPathStatus(cfg.io, cfg.root, .fromMode(0o700));
     try u.write(cfg.io, cfg.file, try u.json(cfg.a, cfg.doc), true);
 }
-fn listContexts(cfg: Config, base: Str, current: Str) !void {
+// Docker CLI v29.10.2 cli/command/context/list.go and cli/command/formatter/context.go.
+const ContextRow = struct {
+    Current: bool,
+    Description: Str = "",
+    DockerEndpoint: Str = "",
+    Error: Str = "",
+    Name: Str,
+
+    fn lessThan(_: void, left: ContextRow, right: ContextRow) bool {
+        return std.mem.lessThan(u8, left.Name, right.Name);
+    }
+};
+
+fn contextRows(cfg: Config, base: Str, current: Str, host: Str) ![]ContextRow {
     const a = cfg.a;
-    try u.line(a, if (eq(u8, current, "default")) "default *" else "default");
+    var rows: std.ArrayList(ContextRow) = .empty;
+    try rows.append(a, .{
+        .Current = eq(u8, current, "default"),
+        .Description = "Current DOCKER_HOST based configuration",
+        .DockerEndpoint = host,
+        .Name = "default",
+    });
     const dir = u.cwd.openDir(cfg.io, base, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound => return,
+        error.FileNotFound => return rows.items,
         else => return err,
     };
     defer dir.close(cfg.io);
     var it = dir.iterate();
     for (0..1024) |_| {
-        const entry = try it.next(cfg.io) orelse return;
+        const entry = try it.next(cfg.io) orelse return rows.items;
         if (entry.kind != .directory or entry.name.len != 64) continue;
-        const data = u.read(a, cfg.io, try fmt(a, "{s}/{s}/meta.json", .{ base, entry.name }), limit) catch |err| switch (err) {
+        const path = try fmt(a, "{s}/{s}/meta.json", .{ base, entry.name });
+        const data = u.read(a, cfg.io, path, limit) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
-        const label = try u.field(try u.parse(a, data), "Name");
-        try u.line(a, if (eq(u8, current, label)) try fmt(a, "{s} *", .{label}) else label);
+        const doc = try u.parse(a, data);
+        const label = try u.field(doc, "Name");
+        const metadata = u.get(doc, "Metadata") orelse V.null;
+        const endpoints = u.get(doc, "Endpoints") orelse V.null;
+        const docker = u.get(endpoints, "docker") orelse V.null;
+        try rows.append(a, .{
+            .Current = eq(u8, current, label),
+            .Description = u.field(metadata, "Description") catch "",
+            .DockerEndpoint = u.field(docker, "Host") catch "",
+            .Name = label,
+        });
     }
     return error.TooManyContexts;
+}
+
+fn renderContextTable(a: A, lines: []const Str) !void {
+    var widths: [64]usize = @splat(0);
+    for (lines) |line| {
+        var cells = std.mem.splitScalar(u8, line, '\t');
+        var column: usize = 0;
+        while (cells.next()) |cell| : (column += 1) {
+            if (column == widths.len) return error.UnsupportedFormat;
+            widths[column] = @max(widths[column], cell.len);
+        }
+    }
+    var out: std.Io.Writer.Allocating = .init(a);
+    for (lines) |line| {
+        var cells = std.mem.splitScalar(u8, line, '\t');
+        var column: usize = 0;
+        while (cells.next()) |cell| : (column += 1) {
+            try out.writer.writeAll(cell);
+            if (cells.peek() != null) {
+                try out.writer.splatByteAll(' ', widths[column] - cell.len + 3);
+            }
+        }
+        try out.writer.writeByte('\n');
+    }
+    try client.writeAll(1, out.written());
+}
+
+fn renderContextLine(a: A, value: V, template: Str) !Str {
+    var out: std.Io.Writer.Allocating = .init(a);
+    try @import("inspect.zig").render(&out.writer, value, template);
+    return out.written();
+}
+
+fn renderContexts(a: A, rows: []ContextRow, pattern: Str) !void {
+    std.mem.sort(ContextRow, rows, {}, ContextRow.lessThan);
+    const expanded = try std.mem.replaceOwned(u8, a, pattern, "\\t", "\t");
+    const template = try std.mem.replaceOwned(u8, a, expanded, "\\n", "\n");
+    const table = std.mem.cutPrefix(u8, template, "table ");
+    var lines: std.ArrayList(Str) = .empty;
+    if (table) |body| {
+        const header = try u.parse(a, try u.json(a, .{
+            .Name = "NAME",
+            .Current = "<no value>",
+            .Description = "DESCRIPTION",
+            .DockerEndpoint = "DOCKER ENDPOINT",
+            .Error = "ERROR",
+        }));
+        try lines.append(a, try renderContextLine(a, header, body));
+    }
+    for (rows) |row| {
+        const value = try u.parse(a, try u.json(a, row));
+        try lines.append(a, try renderContextLine(a, value, table orelse template));
+    }
+    if (table != null) return renderContextTable(a, lines.items);
+    for (lines.items) |line| try u.line(a, line);
+}
+
+fn listContexts(cfg: Config, base: Str, current: Str, env: std.process.Environ, args: *u.Args) !void {
+    var pattern: ?Str = null;
+    while (args.list.len != 0) {
+        const arg = try args.next();
+        if (!eq(u8, u.key(arg), "--format")) return error.InvalidArguments;
+        pattern = try args.value(arg);
+    }
+    const raw_host = env.getPosix("DOCKER_HOST") orelse "";
+    const host = if (raw_host.len == 0) "unix:///var/run/docker.sock" else raw_host;
+    const context_override: Str = env.getPosix("DOCKER_CONTEXT") orelse "";
+    var selected = current;
+    if (pattern != null) {
+        if (context_override.len == 0) {
+            const configured = u.field(cfg.doc, "currentContext") catch "";
+            selected = if (configured.len == 0) "default" else configured;
+        }
+        if (raw_host.len != 0) {
+            selected = "default";
+            try client.writeAll(2, "Warning: DOCKER_HOST environment variable overrides the active context. " ++
+                "To use a context, either set the global --context flag, or unset DOCKER_HOST environment variable.\n");
+        }
+    }
+    const rows = try cfg.contextRows(base, selected, host);
+    if (pattern) |value| {
+        if (value.len != 0) return renderContexts(cfg.a, rows, value);
+        for (rows) |*row| {
+            if (row.Current) row.Name = try fmt(cfg.a, "{s} *", .{row.Name});
+        }
+        return renderContexts(cfg.a, rows, "table {{.Name}}\t{{.Description}}\t{{.DockerEndpoint}}\t{{.Error}}");
+    }
+    for (rows) |row| {
+        const name = if (row.Current) try fmt(cfg.a, "{s} *", .{row.Name}) else row.Name;
+        try u.line(cfg.a, name);
+    }
 }
 // Docker CLI v29.10.2 cli/context/store stores endpoints under the hashed name.
 // Never redirect a named context for another daemon to the managed worker.
@@ -241,7 +361,7 @@ fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
     const current = if (active.len == 0) "default" else active;
     if (eq(u8, action, "rm")) return cfg.removeContexts(env, base, args.list);
     if (eq(u8, action, "show")) return u.line(a, current);
-    if (u.is(action, "ls", "list")) return cfg.listContexts(base, current);
+    if (u.is(action, "ls", "list")) return cfg.listContexts(base, current, env, &args);
     if (eq(u8, action, "inspect")) return cfg.inspectContexts(current, args.list);
     var host: ?Str = null;
     var from: ?Str = null;

@@ -1499,7 +1499,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .format },
+            .{ .id = .format, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .quiet, .kind = .boolean, .short = 'q' },
         },

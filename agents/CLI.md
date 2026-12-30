@@ -37,6 +37,17 @@ Run the relevant disposable runtime harness to verify the command reaches
 the container and check cleanup. For Compose file changes, also update the
 configuration parity fixtures and recorded evidence as described below.
 
+### Context listing formats
+
+With Docker CLI 29.10.2, `context ls --format` and its `context list`
+alias accept field expressions (`Name`, `Current`, `Description`,
+`DockerEndpoint`, `Error`), newline-delimited JSON, and tab-separated table
+templates. Wick uses its existing field renderer, so general Go template
+control flow and functions outside that renderer remain unsupported.
+Context listing reads local Docker configuration without starting an engine.
+The offline CLI fixture checks both aliases, format errors, and current
+context selection.
+
 ## Refresh upstream inventories
 
 [The lock file](../src/wick/compat/pins.json) records the reviewed Docker CLI,
