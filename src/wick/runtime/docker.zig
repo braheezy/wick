@@ -248,6 +248,12 @@ fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]c
     if (last > 0) {
         route = try fmt(a, "{s}{s}limit={d}", .{ route, if (all) "&" else "?", last });
     }
+    const size = if (images) false else options.size orelse
+        (std.mem.indexOf(u8, template orelse "", "{{.Size}}") != null);
+    if (size) {
+        const separator = if (std.mem.indexOfScalar(u8, route, '?') != null) "&" else "?";
+        route = try fmt(a, "{s}{s}size=1", .{ route, separator });
+    }
     if (filters.count() != 0) {
         const json = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = filters }, .{});
         var out: std.Io.Writer.Allocating = .init(a);
@@ -263,7 +269,7 @@ fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]c
     {
         return imageDigests(a, data, quiet, full, template, show_digests);
     }
-    return renderRows(a, data, images, quiet, full, template);
+    return renderRows(a, data, images, quiet, full, template, size);
 }
 
 // Docker CLI v29.10.2 cli/command/formatter/image.go, imageFormatTaggedAndDigest.
@@ -377,7 +383,7 @@ test "ps ports distinguish published and exposed ports" {
     try std.testing.expectEqualStrings("127.0.0.1:51001->8080/tcp, 53/udp", out.written());
 }
 
-fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: ?Str) !void {
+fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: ?Str, size: bool) !void {
     const Row = struct {
         Id: Str,
         Names: []const Str = &.{},
@@ -386,10 +392,12 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
         State: Str = "",
         RepoTags: ?[]const Str = null,
         Ports: ?[]const ListPort = null,
+        SizeRw: i64 = 0,
+        SizeRootFs: i64 = 0,
     };
     const rows = try std.json.parseFromSliceLeaky([]Row, a, data, .{ .ignore_unknown_fields = true });
     var out: std.Io.Writer.Allocating = .init(a);
-    if (!quiet and template == null) try out.writer.writeAll(if (images) "IMAGE ID      REPOSITORY:TAG\n" else "CONTAINER ID  IMAGE  STATUS  NAMES\n");
+    if (!quiet and template == null) try out.writer.writeAll(if (images) "IMAGE ID      REPOSITORY:TAG\n" else if (size) "CONTAINER ID  IMAGE  STATUS  NAMES  SIZE\n" else "CONTAINER ID  IMAGE  STATUS  NAMES\n");
     for (rows) |row| {
         const id = if (!full and std.mem.startsWith(u8, row.Id, "sha256:")) row.Id[7..] else row.Id;
         const short = if (full) id else id[0..@min(id.len, 12)];
@@ -406,6 +414,9 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
                 try formatPorts(&ports.writer, row.Ports orelse &.{});
                 text = try std.mem.replaceOwned(u8, a, text, "{{.Ports}}", ports.written());
             }
+            if (!images and std.mem.indexOf(u8, pattern, "{{.Size}}") != null) {
+                text = try std.mem.replaceOwned(u8, a, text, "{{.Size}}", try listSize(a, row.SizeRw, row.SizeRootFs));
+            }
             if (std.mem.indexOf(u8, text, "{{") != null) return error.UnsupportedFormat;
             try out.writer.print("{s}\n", .{text});
             continue;
@@ -416,10 +427,42 @@ fn renderRows(a: A, data: Str, images: bool, quiet: bool, full: bool, template: 
                 for (row.RepoTags orelse &.{}) |tag| try out.writer.print("  {s}", .{tag});
             } else try out.writer.print("  {s}  {s}  {s}", .{ row.Image, row.Status, if (row.Names.len == 0) "" else std.mem.trimStart(u8, row.Names[0], "/") });
         }
+        if (!quiet and size) try out.writer.print("  {s}", .{try listSize(a, row.SizeRw, row.SizeRootFs)});
         try out.writer.writeByte('\n');
     }
     try client.writeAll(1, out.written());
 }
+
+// Docker CLI v29.10.2 cli/command/formatter/container.go uses decimal units
+// with three significant digits for both the writable and virtual sizes.
+fn decimalBytes(a: A, bytes: i64) !Str {
+    if (bytes < 0) return fmt(a, "{d}B", .{bytes});
+    const units = [_]Str{ "B", "kB", "MB", "GB", "TB", "PB", "EB" };
+    var value: f64 = @floatFromInt(bytes);
+    var index: usize = 0;
+    while (index + 1 < units.len and value >= 1000) : (index += 1) value /= 1000;
+    if (index == 0) return fmt(a, "{d}B", .{bytes});
+    const number = if (value >= 100)
+        try fmt(a, "{d:.0}", .{value})
+    else if (value >= 10)
+        try fmt(a, "{d:.1}", .{value})
+    else
+        try fmt(a, "{d:.2}", .{value});
+    // Go general-format switches to exponent notation at three digits.
+    if (eq(u8, number, "1000")) return fmt(a, "1e+03{s}", .{units[index]});
+    const trimmed = if (std.mem.indexOfScalar(u8, number, '.') != null)
+        std.mem.trimEnd(u8, std.mem.trimEnd(u8, number, "0"), ".")
+    else
+        number;
+    return fmt(a, "{s}{s}", .{ trimmed, units[index] });
+}
+
+fn listSize(a: A, writable: i64, root: i64) !Str {
+    const written = try decimalBytes(a, writable);
+    if (root <= 0) return written;
+    return fmt(a, "{s} (virtual {s})", .{ written, try decimalBytes(a, root) });
+}
+
 fn logs(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     var name: Str = "";
     var query: Str = "stdout=1&stderr=1";

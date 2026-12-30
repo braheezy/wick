@@ -443,15 +443,15 @@ None
 </details>
 
 <details>
-<summary>container ls — 7 of 8 flags accepted</summary>
+<summary>container ls — 8 of 8 flags accepted</summary>
 
 **Accepted**
 
-`--all`, `--filter`, `--format`, `--last`, `--latest`, `--no-trunc`, `--quiet`
+`--all`, `--filter`, `--format`, `--last`, `--latest`, `--no-trunc`, `--quiet`, `--size`
 
 **Unsupported**
 
-`--size`
+None
 
 </details>
 
@@ -959,15 +959,15 @@ None
 - pause — no local flags
 - port — no local flags
 <details>
-<summary>ps — 7 of 8 flags accepted</summary>
+<summary>ps — 8 of 8 flags accepted</summary>
 
 **Accepted**
 
-`--all`, `--filter`, `--format`, `--last`, `--latest`, `--no-trunc`, `--quiet`
+`--all`, `--filter`, `--format`, `--last`, `--latest`, `--no-trunc`, `--quiet`, `--size`
 
 **Unsupported**
 
-`--size`
+None
 
 </details>
 

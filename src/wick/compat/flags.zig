@@ -1161,7 +1161,7 @@ pub const tables = [_]Table{
             .{ .id = .latest, .kind = .boolean, .handled = true, .allow_false = true, .short = 'l' },
             .{ .id = .@"no-trunc", .kind = .boolean, .handled = true },
             .{ .id = .quiet, .kind = .boolean, .handled = true, .short = 'q' },
-            .{ .id = .size, .kind = .boolean, .short = 's' },
+            .{ .id = .size, .kind = .boolean, .handled = true, .allow_false = true, .short = 's' },
         },
     },
     .{
@@ -2484,7 +2484,7 @@ pub const tables = [_]Table{
             .{ .id = .latest, .kind = .boolean, .handled = true, .allow_false = true, .short = 'l' },
             .{ .id = .@"no-trunc", .kind = .boolean, .handled = true },
             .{ .id = .quiet, .kind = .boolean, .handled = true, .short = 'q' },
-            .{ .id = .size, .kind = .boolean, .short = 's' },
+            .{ .id = .size, .kind = .boolean, .handled = true, .allow_false = true, .short = 's' },
         },
     },
     .{

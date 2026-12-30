@@ -1,10 +1,11 @@
-"""ContainerInspect size on a fresh Wick engine with native and stock clients."""
+"""ContainerInspect and ContainerList sizes on a disposable Wick engine."""
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from urllib.parse import quote
 
 wick = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
@@ -26,15 +27,31 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         row, = json.loads(run("container", "inspect", *flags, container, prefix=client))
         assert "SizeRw" not in row and "SizeRootFs" not in row, row
 
+    def listed(socket, query):
+        return json.loads(run("--fail", "--silent", "--unix-socket",
+                              socket.removeprefix("unix://"),
+                              f"http://localhost/v1.52/containers/json{query}",
+                              prefix=("curl",)))
+
+    def list_sizes(socket, query):
+        return {row["Id"]: (row["SizeRw"], row["SizeRootFs"])
+                for row in listed(socket, query)}
+
     try:
         run("pull", "alpine")
-        docker = ("docker", "-H", run("engine", "socket"))
+        socket = run("engine", "socket")
+        docker = ("docker", "-H", socket)
         clients = ((wick,), docker)
         run("volume", "create", "size-data")
         container = run("container", "create", "--name", "size-test",
                         "-v", "size-data:/data", "alpine", "sleep", "300")
         created = sizes(clients[0], container)
         assert created[0] == 0 and created[1] > 0, created
+        assert list_sizes(socket, "?size=1") == {}
+        assert list_sizes(socket, "?all=1&size=1") == {container: created}
+        for query in ("?all=1", "?all=1&size=false"):
+            row, = listed(socket, query)
+            assert "SizeRw" not in row and "SizeRootFs" not in row, row
         for client in clients:
             assert sizes(client, "size-test", "-s") == created
             assert sizes(client, container, "--size=true") == created
@@ -57,15 +74,26 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
             assert sizes(client, container) == changed
             omitted(client, container, "--size=false")
         run("pause", container)
+        assert list_sizes(socket, "?size=1") == {container: changed}
         for client in clients:
             assert sizes(client, container) == changed
         run("unpause", container)
         peer = run("create", "alpine", "sleep", "300")
+        assert list_sizes(socket, "?all=1&size=1") == {container: changed, peer: created}
+        assert list_sizes(socket, "?size=1") == {container: changed}
+        assert list_sizes(socket, "?limit=1&size=1") == {peer: created}
+        filters = quote(json.dumps({"name": {"size-test": True}}))
+        assert list_sizes(socket, f"?all=1&size=1&filters={filters}") == {container: changed}
+        pattern = "{{.Names}} {{.Size}}"
+        outputs = [run("container", "ls", "-as", "--format", pattern, prefix=client)
+                   for client in clients]
+        assert sorted(outputs[0].splitlines()) == sorted(outputs[1].splitlines()), outputs
         for client in clients:
             rows = json.loads(run("container", "inspect", "-s", container, peer, prefix=client))
             assert [(row["SizeRw"], row["SizeRootFs"]) for row in rows] == [changed, created]
         run("rm", peer)
         run("stop", "-t", "0", container)
+        assert list_sizes(socket, "?all=1&size=1") == {container: changed}
         for client in clients:
             assert sizes(client, container) == changed
         run("start", container)
@@ -76,8 +104,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         run("rm", "-f", container)
         next_container = run("create", "alpine", "sleep", "300")
         assert sizes(clients[1], next_container) == created
+        assert list_sizes(socket, "?all=1&size=1") == {next_container: created}
         run("rm", next_container)
         run("volume", "rm", "size-data")
     finally:
         run("engine", "stop")
-    print("Verified inspect size flags, lifecycle, hardlinks, symlinks, volume exclusion and slot reuse")
+    print("Verified inspect and list sizes, lifecycle, hardlinks, symlinks, volume exclusion and slot reuse")

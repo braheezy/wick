@@ -99,6 +99,8 @@ pub const Query = struct {
                 continue;
             }
             if (resource == .containers) {
+                // ContainerList size is validated separately before selecting slots.
+                if (std.mem.startsWith(u8, field, "size=")) continue;
                 if (std.mem.cutPrefix(u8, field, "limit=")) |value| {
                     if (result.limit != null) return error.UnsupportedListFilter;
                     result.limit = std.fmt.parseInt(usize, value, 10) catch

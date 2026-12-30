@@ -310,32 +310,40 @@ fn listState(self: *const Detached, server: *const Server) []const u8 {
     return if (self.restarting) "restarting" else if (self.paused) "paused" else @tagName(server.state);
 }
 
-fn newestFirst(_: void, a: *const Server, b: *const Server) bool {
+fn newestFirst(_: void, a: *Server, b: *Server) bool {
     return a.detached.created_ns > b.detached.created_ns;
 }
 
-pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const u8) !void {
+pub fn list(self: *const Detached, server: *Server, fd: i32, path: []const u8) !void {
+    const size = @import("../container/inspect_size.zig").requested(path) catch
+        return Server.respond(fd, "400 Bad Request", "{\"message\":\"invalid size query\"}");
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
     var query = @import("../container/labels.zig").Query.parseFor(arena.allocator(), path, .containers) catch
         return Server.respond(fd, "400 Bad Request", "{\"message\":\"invalid container list filter\"}");
-    const single = [_]*const Server{server};
-    const slots: []const *const Server = if (server.pool) |pool| pool.all() else &single;
+    const single = [_]*Server{server};
+    const slots: []const *Server = if (server.pool) |pool| pool.all() else &single;
     query.extra.resolve(slots) catch
         return Server.respond(fd, "400 Bad Request", "{\"message\":\"unknown or ambiguous filter container\"}");
     const count = slots.len;
+    const List = @import("InspectSize.zig").List;
     // An extra ContainerList port object fits in 80 bytes. VIP replicas
     // still carry at most one entry each in the original 1 KiB budget.
     var extra: usize = @import("../network/publish.zig").per_pool * 80 + self.entryExtra();
     if (server.pool) |pool| {
         for (pool.extra) |*peer| extra += peer.detached.entryExtra();
     }
-    const bytes = try std.heap.page_allocator.alloc(u8, count * (1024 + (64 + mounts_api.name_max) * mounts_api.limit) + extra);
-    defer std.heap.page_allocator.free(bytes);
+    const size_extra = if (size) count * List.entry_extra else 0;
+    const bytes = try std.heap.page_allocator.alloc(
+        u8,
+        count * (1024 + (64 + mounts_api.name_max) * mounts_api.limit) + extra + size_extra,
+    );
+    var transferred = false;
+    defer if (!transferred) std.heap.page_allocator.free(bytes);
     var result = std.Io.Writer.fixed(bytes);
     try result.writeByte('[');
     // Sort a bounded snapshot so slot reuse cannot change creation order.
-    const selected = try arena.allocator().alloc(*const Server, slots.len);
+    const selected = try arena.allocator().alloc(*Server, slots.len);
     var matched: usize = 0;
     for (slots) |slot| {
         if (slot.warming or slot.state == .empty) continue;
@@ -347,14 +355,23 @@ pub fn list(self: *const Detached, server: *const Server, fd: i32, path: []const
         matched += 1;
     }
     if (query.limit) |limit| {
-        std.mem.sort(*const Server, selected[0..matched], {}, newestFirst);
+        std.mem.sort(*Server, selected[0..matched], {}, newestFirst);
         matched = @min(matched, limit);
     }
+    const snapshot = if (size and matched != 0) try List.create(bytes) else null;
+    defer if (snapshot) |pending| {
+        if (!transferred) pending.destroy(false);
+    };
     for (selected[0..matched]) |slot| {
         if (result.buffered().len > 1) try result.writeByte(',');
         try slot.detached.writeEntry(slot, &result);
+        if (snapshot) |pending| try pending.append(slot, &result);
     }
     try result.writeByte(']');
+    if (snapshot) |pending| {
+        transferred = try pending.start(fd, result.end);
+        return;
+    }
     try Server.respond(fd, "200 OK", result.buffered());
 }
 

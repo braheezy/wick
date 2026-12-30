@@ -61,6 +61,7 @@ op: enum {
     archive,
     inspect_size,
 } = .idle,
+list_size: ?*@import("../engine/InspectSize.zig").List = null,
 copy: @import("../copy/Transaction.zig") = .{},
 fd: i32 = -1,
 pending: Name = .{},
@@ -93,6 +94,8 @@ pub fn clear(self: *Volumes) void {
     self.count = 0;
     self.pending.tags.clear();
     self.copy.clear();
+    if (self.list_size) |pending| pending.destroy(true);
+    self.list_size = null;
 }
 
 pub fn begin(self: *Volumes) void {
@@ -338,6 +341,21 @@ fn replyQuery(self: *Volumes, server: *Server, data: []const u8) !void {
 
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     if (self.op == .idle) return error.UnexpectedVolumeReply;
+    if (self.list_size) |pending| {
+        std.debug.assert(self.op == .inspect_size);
+        const more = pending.reply(self.fd, data) catch |err| blk: {
+            std.log.warn("size list response failed: {s}", .{@errorName(err)});
+            break :blk false;
+        };
+        if (more) return;
+        pending.destroy(true);
+        self.list_size = null;
+        Server.close(self.fd);
+        self.fd = -1;
+        self.slot_index = 0;
+        self.op = .idle;
+        return;
+    }
     if (self.op == .grow or self.op == .usage or self.op == .inspect_size)
         return self.replyQuery(server, data);
     if (self.op == .archive) {

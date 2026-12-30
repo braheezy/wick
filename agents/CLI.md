@@ -319,6 +319,16 @@ the measurement. Non-managed or discarded roots cannot be measured.
 Run `python3 -B src/wick/harness/inspect_size_test.py zig-out/bin/wick`
 with a signed managed runtime.
 
+`docker container ls --size` (`-s`) and its aliases use the same scan for
+selected containers after applying filters and limits. The Engine v1.52
+ContainerList response includes both sizes when requested, and the CLI
+renders decimal byte units in the `SIZE` column and `{{.Size}}` template.
+Explicit false omits the scan. Requests for unavailable roots fail with
+409 and scan failures return 500. The inspect size harness also checks
+list accounting across created, running and stopped containers.
+Run `python3 -B src/wick/harness/container_list_size_test.py zig-out/bin/wick`
+for pinned Docker CLI routing and formatting parity on a disposable socket.
+
 ### Docker label files
 
 Docker run and create, including their container aliases, accept repeated
