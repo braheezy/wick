@@ -751,7 +751,7 @@ pub const tables = [_]Table{
             .{ .id = .@"no-tty", .kind = .boolean, .handled = true, .short = 'T' },
             .{ .id = .publish, .kind = .many, .handled = true, .short = 'p' },
             .{ .id = .pull, .handled = true },
-            .{ .id = .quiet, .kind = .boolean, .short = 'q' },
+            .{ .id = .quiet, .kind = .boolean, .handled = true, .allow_false = true, .short = 'q' },
             .{ .id = .@"quiet-build", .kind = .boolean },
             .{ .id = .@"quiet-pull", .kind = .boolean },
             .{ .id = .@"remove-orphans", .kind = .boolean },

@@ -40,6 +40,7 @@ pub const Options = struct {
     interactive: bool = true,
     detach: bool = false,
     privileged: bool = false,
+    quiet: bool = false,
     detach_keys: Str = "",
     dry: bool = false,
     remove: bool = false,
@@ -160,6 +161,7 @@ pub const Options = struct {
                 .detach => self.detach = eq(value, "true"),
                 // Compose v5.8.1 cmd/compose/exec.go: ExecOptions.Privileged.
                 .privileged => self.privileged = eq(value, "true"),
+                .quiet => self.quiet = eq(value, "true"),
                 .@"dry-run" => self.dry = eq(value, "true"),
                 .@"no-tty" => self.no_tty = true,
                 .interactive => self.interactive = eq(value, "true"),

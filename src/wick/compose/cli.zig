@@ -769,10 +769,13 @@ fn beginProgress(options: *Invocation, project: Str, environ: std.process.Enviro
     const live = if (options.pull) |p| !p.dry else if (command) |op| switch (op) {
         .up, .start, .stop, .down, .restart, .build => !options.dry and !builds.print,
         .logs => options.progress == .json,
+        .run => !options.dry and (options.commands.quiet or options.progress != null),
         else => false,
     } else false;
     if (live) {
-        const quiet = if (options.pull) |p| p.quiet else false;
+        // Compose v5.8.1 cmd/compose/run.go PreRunE selects quiet display.
+        // Container stdout, stderr and detached IDs bypass the progress reporter.
+        const quiet = if (options.pull) |p| p.quiet else options.commands.quiet;
         const mode = if (quiet) report.Mode.quiet else options.progress orelse .auto;
         if (mode == .quiet) builds.quiet = true;
         report.begin(mode, project, environ, colors);

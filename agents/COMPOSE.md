@@ -963,6 +963,15 @@ ExecInspect, ContainerAttach and ContainerWait.
   detached lifecycle regression. The companion `compose_run_detach_wire_test.py`
   exercises create, start and failed-start cleanup through a disposable
   Engine API socket without a VM.
+- `run --quiet` (or `-q`) selects the quiet progress display, as in
+  Compose 5.8.1 `cmd/compose/run.go`. Guest stdout, stderr, exit status and
+  detached container IDs are preserved. `--quiet=false` restores the
+  selected progress mode. Dry-run previews retain Wick’s action output.
+  The disposable socket regression in `compose_run_interactive_test.py`
+  covers dependency startup and both output streams. The managed
+  `compose_run_detach_test.py` also checks quiet runs and dependency reuse.
+  The separate upstream
+  flags `--quiet-build` and `--quiet-pull` remain unsupported.
 - `run --dry-run` (or `--dry-run run`) previews the one-off startup using
   the current engine snapshot. It accepts attached and detached requests,
   including attached previews without `--rm`. It lists pulls, dependency

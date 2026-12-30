@@ -220,15 +220,15 @@ None
 </details>
 
 <details>
-<summary>run — 21 of 27 flags accepted</summary>
+<summary>run — 22 of 27 flags accepted</summary>
 
 **Accepted**
 
-`--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--rm`, `--service-ports`, `--user`, `--volume`, `--workdir`
+`--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--quiet`, `--rm`, `--service-ports`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--tty`, `--use-aliases`
+`--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--tty`, `--use-aliases`
 
 </details>
 

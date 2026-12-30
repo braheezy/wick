@@ -41,25 +41,38 @@ def frame(channel, payload):
     return struct.pack(">B3xI", channel, len(payload)) + payload
 
 
-def exercise(wick, root, listener, options, interactive, detached=False, cancel=False):
+def exercise(wick, root, listener, options, interactive, detached=False, cancel=False,
+             progress=None, dependency=False, quiet=False):
     env = dict(HOME=str(root), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{root}/sock")
     # A file avoids blocking the test driver while the CLI waits for create/start.
     with tempfile.TemporaryFile() as input_file:
         input_file.write(PAYLOAD)
         input_file.seek(0)
-        args = [wick, "compose", "-p", "wire", "run", "--rm", "-T", *options,
-                "app", "echo", "--interactive=false"]
+        args = [wick, "compose", "-p", "wire"]
+        if progress:
+            args += ["--progress", progress]
+        args += ["run", "--rm", "-T", *options, "app", "echo", "--interactive=false", "--quiet"]
         with subprocess.Popen(args, cwd=root, env=env, stdin=input_file,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
-                conn, _ = request(listener, "GET", "/v1.52/wick/compose/v1?images=busybox")
-                reply(conn, "200 OK", json.dumps(dict(containers=[], images=[dict(
-                    name="busybox", digest="sha256:" + "b" * 64)], volumes=False,
+                images = [dict(name="busybox", digest="sha256:" + "b" * 64)]
+                if dependency:
+                    images *= 2
+                query = "/v1.52/wick/compose/v1?images=" + ",".join(i["name"] for i in images)
+                conn, _ = request(listener, "GET", query)
+                reply(conn, "200 OK", json.dumps(dict(capacity=32, containers=[], images=images, volumes=False,
                     publish=False, export_path=None, writable=False)).encode())
+                if dependency:
+                    dep_id = "c" * 64
+                    conn, body = request(listener, "POST", "/v1.52/containers/create?name=wire-dep-1")
+                    assert json.loads(body)["WickCompose"]["service"] == "dep"
+                    reply(conn, "201 Created", json.dumps({"Id": dep_id}).encode())
+                    conn, _ = request(listener, "POST", f"/v1.52/containers/{dep_id}/start")
+                    reply(conn, "204 No Content")
                 conn, body = request(listener, "POST", "/v1.52/containers/create?name=wire-run-")
                 create = json.loads(body)
                 assert create.get("OpenStdin", False) == interactive, create
-                assert create["Cmd"] == ["echo", "--interactive=false"]
+                assert create["Cmd"] == ["echo", "--interactive=false", "--quiet"]
                 assert create["HostConfig"]["AutoRemove"]
                 reply(conn, "201 Created", json.dumps({"Id": IDENTITY}).encode())
                 if detached:
@@ -96,8 +109,15 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                     stdout, stderr = proc.communicate(timeout=5)
                     assert proc.returncode == (143 if cancel else 17), (stdout, stderr)
                     if not cancel:
-                        assert (stdout, stderr) == (b"ready\n", b"warning\n")
+                        expected = b"ready\n"
+                        if dependency and not quiet:
+                            expected = b"create dep\nstart dep\n" + expected
+                        assert (stdout, stderr) == (expected, b"warning\n"), (stdout, stderr)
                 assert not select.select([listener], [], [], 0)[0]
+            except socket.timeout:
+                if proc.poll() is not None:
+                    raise AssertionError(proc.communicate())
+                raise
             finally:
                 if proc.poll() is None:
                     proc.kill()
@@ -121,9 +141,22 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket
     exercise(wick, root, listener, ["-d", "--interactive=false"], False, detached=True)
     exercise(wick, root, listener, ["-d", "-i"], True, detached=True)
     exercise(wick, root, listener, ["-i"], True, cancel=True)
+    # Compare quiet with explicit plain progress while exercising dependency startup.
+    (root / "compose.yaml").write_text("services: {app: {image: busybox, network_mode: none, "
+                                      "depends_on: [dep]}, dep: {image: busybox, network_mode: none}}\n")
+    for flags, quiet in ((["--quiet"], True), (["-q"], True), (["--quiet=true"], True),
+                         (["-q", "--quiet=false"], False),
+                         (["--quiet=false", "-q"], True)):
+        exercise(wick, root, listener, flags, True, progress="plain", dependency=True, quiet=quiet)
+    (root / "compose.yaml").write_text("services: {app: {image: busybox, network_mode: none}}\n")
+    exercise(wick, root, listener, ["-dq"], True, detached=True, quiet=True)
+    exercise(wick, root, listener, ["-q"], True, cancel=True, quiet=True)
     env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
     invalid = subprocess.run([wick, "compose", "run", "--rm", "--interactive=invalid", "app"],
                              cwd=root, env=env, capture_output=True, timeout=5)
     assert invalid.returncode == 1 and not invalid.stdout
+    invalid = subprocess.run([wick, "compose", "run", "--rm", "--quiet=invalid", "app"],
+                             cwd=root, env=env, capture_output=True, timeout=5)
+    assert invalid.returncode == 1 and not invalid.stdout
     assert not select.select([listener], [], [], 0)[0]
-    print("Verified Compose run stdin options, binary input, EOF, exit status and cancellation")
+    print("Verified Compose run quiet progress, stdin options, output, exit status and cancellation")

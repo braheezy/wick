@@ -225,6 +225,7 @@ fn runOneOff(
         steps[last + 1].action != .start) return error.InvalidRunPlan;
     _ = try apply(steps[0..last], engine, limits, null, entries);
     const request = target.request.?;
+    report.finish();
     if (options.detach) {
         try runDetached(engine, request, out);
         return 0;

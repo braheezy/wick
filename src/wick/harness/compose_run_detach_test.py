@@ -45,8 +45,18 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         assert not run(*stack, "ps", "-q", "dep")
         run("rm", short)
 
+        # Quiet progress leaves both guest streams and the exit code intact.
+        quiet = subprocess.run([wick, *stack, "--progress=plain", "run", "--quiet",
+                                "--rm", "-T", "--name", "quiet-job", "app", "sh", "-c",
+                                "echo output; echo warning >&2; exit 23"], cwd=home, env=env,
+                               timeout=90, capture_output=True, text=True)
+        assert (quiet.returncode, quiet.stdout, quiet.stderr) == (23, "output\n", "warning\n"), quiet
+        run("inspect", "quiet-job", fail=True)
+        quiet_dep = run(*stack, "ps", "-q", "dep")
+        assert quiet_dep and inspect(quiet_dep)["State"]["Running"]
+
         # The job cannot finish until another client releases it.
-        job = run(*stack, "run", "--detach", "--name", "job", "app", "sh", "-ec",
+        job = run(*stack, "run", "--detach", "-q", "--name", "job", "app", "sh", "-ec",
                   "echo started; while [ ! -f /tmp/release ]; do sleep 0.1; done; exit 17")
         assert re.fullmatch(r"[0-9a-f]{64}", job), job
         row = inspect(job)
@@ -54,7 +64,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         assert row["State"]["Running"] and not row["HostConfig"]["AutoRemove"]
         assert not run(*stack, "run", "-d", "--name", "job", "app", "true", fail=True)
         dep = run(*stack, "ps", "-q", "dep")
-        assert dep and inspect(dep)["State"]["Running"]
+        assert dep == quiet_dep and inspect(dep)["State"]["Running"]
         assert not run(*stack, "ps", "-q", "app")
         run(*stack, "up", "-d")
         main = run(*stack, "ps", "-q", "app")
