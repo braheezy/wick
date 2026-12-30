@@ -205,9 +205,12 @@ pub fn prepare(io: Io, volume: mounts.Named) !i32 {
 // before chroot, without recursively importing any guest submounts.
 fn guestTree(entry: mounts.Named, slot: u16) !i32 {
     const kind = mounts.Guest.parse(entry.name).?;
+    const cgroup = @import("../guest/cgroup.zig");
+    // SAFETY: slotPath initializes the returned sentinel-terminated path.
+    var cgroup_path: cgroup.PathBuffer = undefined;
     const source_path: [*:0]const u8 = switch (kind) {
         .socket => if (entry.control()) @import("../guest/Control.zig").paths[slot].ptr else @import("../monitor/observer.zig").path,
-        .cgroup => @import("../guest/cgroup.zig").groups[slot].ptr,
+        .cgroup => cgroup.slotPath(slot, "", &cgroup_path).ptr,
         .proc, .sys => "/mnt",
     };
     // work<N> starts at 0700. Grant traversal only on this slot's

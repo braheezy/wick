@@ -31,7 +31,7 @@ DOCKER = registrations(HERE / "docker")
 
 # Equivalent entry points use a single handler and flag policy.
 REDIRECT = {"container ls": "ps", "image ls": "images", "image rm": "rmi",
-            "system info": "info", "system events": "events"}
+            "builder build": "build", "system info": "info", "system events": "events"}
 for group, commands in {
     "container": ("attach cp create diff exec export kill logs pause port rename "
                   "restart rm run start stats stop top unpause wait"),

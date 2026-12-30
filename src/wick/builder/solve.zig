@@ -32,6 +32,10 @@ pub fn run(a: A, config: Buildx, cmd: profiles.Command, argv: []const Str, input
     const io = threaded.io();
     const building = cmd == .build or cmd == .bake;
     var opts = if (building) try Options.parse(a, argv) else Options{};
+    if (opts.@"cgroup-parent") |parent| {
+        if (cmd != .build) return error.InvalidBuildOption;
+        _ = try @import("../container/CgroupParent.zig").parse(parent);
+    }
     var targets = empty;
     // Matrix expansion can multiply even small input files. Keep a separate
     // virtual allocation alive while jobs borrow the evaluated targets.
@@ -175,6 +179,8 @@ const Job = struct {
         try j.opt("platform", opts.platform orelse try joined(a, try u.list(j.target, "platforms")));
         try j.opt("target", opts.target orelse (u.field(j.target, "target") catch ""));
         try j.opt("force-network-mode", opts.network orelse (u.field(j.target, "network") catch ""));
+        // BuildKit v0.26.2 frontend/dockerui/config.go and executor/oci/spec.go.
+        try j.opt("cgroup-parent", opts.@"cgroup-parent" orelse "");
         for ([_]Str{ "build-arg", "label" }, [_]Str{ "args", "labels" }, [_][]const Str{ opts.@"build-arg".items, opts.label.items }) |flag, key, extra| {
             const fields = try u.map(u.get(j.target, key) orelse empty);
             for (fields.keys(), fields.values()) |name, v| try j.opt(try fmt(a, "{s}:{s}", .{ flag, name }), if (v == .string) v.string else try u.json(a, v));
@@ -269,4 +275,73 @@ fn spec(a: A, value: V) !Str {
         try parts.append(a, try fmt(a, "\"{s}={s}\"", .{ k, raw }));
     }
     return std.mem.join(a, ",", parts.items);
+}
+
+test "build parent reaches Dockerfile frontend without changing default placement" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { []const Str, ?Str }{
+        .{ &.{"."}, null },
+        .{ &.{ "--cgroup-parent", "ci", "--cgroup-parent=/ci/build", "." }, "/ci/build" },
+        .{ &.{ "--cgroup-parent=ci", "--cgroup-parent=", "." }, null },
+    };
+    for (cases) |case| {
+        var solve = Solve{
+            .a = a,
+            .worker = .{
+                .a = a,
+                .io = t.io,
+                .dir = "",
+                .current = "",
+                .environ = .empty,
+                .endpoint = "",
+                .lock = -1,
+            },
+            .opts = try Options.parse(a, case[0]),
+            .builder = "",
+            .engine = "",
+            .env = .empty,
+            .dir = null,
+        };
+        var job = Job{
+            .s = &solve,
+            .target = empty,
+            .stage = "",
+            .req = Request.init(a, t.io, .empty, null),
+        };
+        try job.frontend();
+        if (case[1]) |parent| {
+            try t.expectEqualStrings(parent, job.req.attrs.get("cgroup-parent").?);
+            const proto = @import("../buildkit/proto.zig");
+            const encoded = try job.req.encode("ref", "session");
+            const attr = try proto.get(encoded, proto.tags.SolveRequest.FrontendAttrs);
+            try t.expectEqualStrings("cgroup-parent", try proto.get(attr, 10));
+            try t.expectEqualStrings(parent, try proto.get(attr, 18));
+        } else {
+            try t.expect(job.req.attrs.get("cgroup-parent") == null);
+        }
+    }
+}
+
+test "invalid build parent and unsupported Bake flag fail before worker startup" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const config = Buildx{ .host = "", .environ = .empty };
+    try t.expectError(error.InvalidCgroupParent, run(
+        arena.allocator(),
+        config,
+        .build,
+        &.{ "--cgroup-parent=../escape", "." },
+        null,
+    ));
+    try t.expectError(error.InvalidBuildOption, run(
+        arena.allocator(),
+        config,
+        .bake,
+        &.{ "--cgroup-parent=ci", "--print" },
+        null,
+    ));
 }

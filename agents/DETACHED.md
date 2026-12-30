@@ -606,8 +606,21 @@ docker rm svc
 
 These ranges are Wick probe policy. Omission or zero leaves the corresponding
 controller unlimited within the VM. A PID limit of -1 also means unlimited.
-Use the three flags above. Custom CPU periods, quotas, shares, CPU sets,
-swap limits, memory reservations and cgroup parents are rejected.
+Custom CPU periods, quotas, shares, CPU sets, swap limits and memory
+reservations are rejected.
+
+`docker container create/run --cgroup-parent` (also `docker create/run`) accepts a
+cgroupfs parent in the managed guest. Relative and absolute spellings address
+the same hierarchy beneath the guest cgroup root. Inspect preserves the
+supplied spelling. An empty value or `/` uses the default root. Parent paths
+are limited to 96 bytes and four components of ASCII letters, digits, `-`
+and `_`, excluding the reserved `work` and `work-` slot names. The supervisor
+creates shared parents and removes them when the last leaf is retired.
+Resource limits and exec operations continue to target the individual leaf.
+Systemd slice syntax and explicit cgroup namespace selection remain unsupported.
+Verify create, run and Compose routing and placement with
+`python3 -B src/wick/harness/cgroup_parent_test.py zig-out/bin/wick` and
+repeat with `--live` on a signed runtime.
 
 Container create accepts `--blkio-weight` (unsigned 16-bit value).
 The pinned Linux 7.4 kernel profile lacks BFQ and I/O cost scheduling.

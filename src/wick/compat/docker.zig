@@ -376,6 +376,42 @@ test "Docker container create forwards block IO weight before the image" {
     }
 }
 
+test "container create forwards a cgroup parent and preserves guest arguments" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try parse(arena.allocator(), &.{
+        "container", "create", "--cgroup-parent=/team/build", "alpine", "--cgroup-parent=guest",
+    });
+    const expected: Args = &.{ "create", "--cgroup-parent", "/team/build", "alpine", "--cgroup-parent=guest" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+    for ([_]Args{ &.{"run"}, &.{ "container", "run" }, &.{"create"} }) |command| {
+        const args = try std.mem.concat(arena.allocator(), Text, &.{
+            command, &.{ "--cgroup-parent=team", "alpine", "--cgroup-parent=guest" },
+        });
+        const routed = try parse(arena.allocator(), args);
+        try t.expectEqualStrings("--cgroup-parent", routed.args[1]);
+        try t.expectEqualStrings("team", routed.args[2]);
+        try t.expectEqualStrings("--cgroup-parent=guest", routed.args[4]);
+    }
+}
+
+test "Docker build aliases route cgroup parent to the shared BuildKit options" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]Args{ &.{"build"}, &.{ "image", "build" }, &.{ "builder", "build" } }) |command| {
+        const args = try std.mem.concat(arena.allocator(), Text, &.{
+            command, &.{ "--cgroup-parent=/ci/build", "." },
+        });
+        const routed = try parse(arena.allocator(), args);
+        try t.expectEqual(.build, routed.handler);
+        try t.expectEqualStrings("--cgroup-parent=/ci/build", routed.args[1]);
+        try t.expectEqualStrings(".", routed.args[2]);
+    }
+}
+
 test "Docker run and create validate pull policy before engine startup" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);

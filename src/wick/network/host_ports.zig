@@ -86,8 +86,11 @@ pub const Scan = struct {
     pub fn owned(self: *const Scan, io: Io, slot: usize) Set {
         var result = Set{};
         var buf: [2048]u8 = undefined;
-        const paths = comptime @import("../transport/slots.zig").paths("/wick-cgroup/work", false, "/cgroup.procs");
-        const bytes = Io.Dir.cwd().readFile(io, paths[slot], &buf) catch return result;
+        const cgroup = @import("../guest/cgroup.zig");
+        // SAFETY: slotPath initializes the returned sentinel-terminated path.
+        var path_buffer: cgroup.PathBuffer = undefined;
+        const path = cgroup.slotPath(slot, "/cgroup.procs", &path_buffer);
+        const bytes = Io.Dir.cwd().readFile(io, path, &buf) catch return result;
         var pids = std.mem.tokenizeScalar(u8, bytes, '\n');
         var budget: usize = 2048;
         for (0..128) |_| {

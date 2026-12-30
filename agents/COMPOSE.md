@@ -2243,3 +2243,10 @@ output destination untouched. The lock can be supplied as a second Compose file.
 
 Run `python3 -B src/wick/harness/compose_lock_image_digests_test.py zig-out/bin/wick`
 with Docker Compose 5.8.1 to compare the override against a disposable socket.
+
+### Cgroup parent
+
+Service `cgroup_parent` accepts the same managed-pool cgroupfs paths as
+[container create and run](DETACHED.md). It is preserved in config, included
+in the service hash and sent on up and one-off run. Changes recreate
+the targeted service. Explicit cgroup namespace selection remains unsupported.

@@ -92,6 +92,8 @@ pub fn handle(self: *Server, fd: i32, request: Server.Request) !void {
     defer create.detached.clearMetadata();
     if (try create.authorize() != .proceed) return;
     if (try create.network() != .proceed) return;
+    if (create.detached.limits.parent != null and self.pool == null)
+        return Server.respond(fd, "400 Bad Request", "{\"message\":\"cgroup parent requires a managed pool\"}");
     try create.mountsPlan();
     if (try create.metadata(request.path) != .proceed) return;
     if (try create.endpoints() != .proceed) return;

@@ -113,6 +113,8 @@ fn createOption(o: *Options, a: A, key: Str, value: Str) !void {
         o.address = value;
     } else if (eq(u8, key, "--blkio-weight")) {
         o.resources.BlkioWeight = try Limits.blkioWeight(value);
+    } else if (eq(u8, key, "--cgroup-parent")) {
+        o.resources.CgroupParent = value;
     } else if (eq(u8, key, "--memory")) {
         o.resources.Memory = @intCast(try Limits.memory(value));
     } else if (eq(u8, key, "--cpus")) {
@@ -293,6 +295,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .StdinOnce = o.stdin and selected.stdin,
         .HostConfig = .{
             .BlkioWeight = o.resources.BlkioWeight,
+            .CgroupParent = o.resources.CgroupParent,
             .Memory = o.resources.Memory,
             .NanoCpus = o.resources.NanoCpus,
             .PidsLimit = o.resources.PidsLimit,

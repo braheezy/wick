@@ -666,6 +666,7 @@
     },
     "service-limits": {
       "fields": [
+        "cgroup_parent",
         "command",
         "cpus",
         "entrypoint",
@@ -784,5 +785,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "ef9e9d3320e2a194fb892fb7e41d5215efb2f372163081384eb5ed9207d88837"
+  "suite_sha256": "e96e642c40fce7e2c9699e9ae3e0e4562da7d8e2c72d7f7a66a1674f0827ab5d"
 }

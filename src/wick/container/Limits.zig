@@ -2,11 +2,13 @@
 // Linux 6.12.121 Documentation/admin-guide/cgroup-v2.rst, CPU, Memory and PID.
 const std = @import("std");
 const Limits = @This();
+const Parent = @import("CgroupParent.zig");
 const HostConfig = @import("mount.zig").HostConfig;
 
 memory_bytes: u64 = 0,
 nano_cpus: u64 = 0,
 pids: ?u32 = null,
+parent: ?Parent = null,
 
 pub const period_us = 100_000;
 const nano_per_us = @divExact(1_000_000_000, period_us);
@@ -14,7 +16,7 @@ const nano_per_us = @divExact(1_000_000_000, period_us);
 pub fn parse(host: HostConfig) !Limits {
     if (host.MemorySwap != 0 or host.MemoryReservation != 0 or host.CpuPeriod != 0 or
         host.CpuQuota != 0 or host.CpuShares != 0 or host.CpusetCpus.len != 0 or
-        host.CpusetMems.len != 0 or host.CgroupParent.len != 0 or
+        host.CpusetMems.len != 0 or
         (host.OomKillDisable orelse false))
     {
         return error.UnsupportedLimits;
@@ -27,12 +29,14 @@ pub fn parse(host: HostConfig) !Limits {
         .memory_bytes = @intCast(host.Memory),
         .nano_cpus = @intCast(host.NanoCpus),
         .pids = if (count > 0) @intCast(count) else null,
+        .parent = if (host.CgroupParent.len != 0) try Parent.parse(host.CgroupParent) else null,
     };
     try limits.validate();
     return limits;
 }
 
 pub fn validate(self: Limits) !void {
+    if (self.parent) |parent| try parent.validate();
     if (self.pids) |count| {
         if (count == 0 or count > 4096) return error.InvalidLimits;
     }
@@ -45,7 +49,7 @@ pub fn validate(self: Limits) !void {
 }
 
 pub fn enabled(self: Limits) bool {
-    return self.memory_bytes != 0 or self.nano_cpus != 0 or self.pids != null;
+    return self.memory_bytes != 0 or self.nano_cpus != 0 or self.pids != null or self.parent != null;
 }
 
 pub fn quotaUs(self: Limits) u64 {
@@ -66,6 +70,22 @@ test "Docker limits preserve units and reject ambiguous or unsupported budgets" 
     try t.expectEqual(16 << 20, limits.memory_bytes);
     host.CpuQuota = 25_000;
     try t.expectError(error.UnsupportedLimits, parse(host));
+}
+
+test "cgroup parent survives launch settings and validates API input" {
+    const t = std.testing;
+    const limits = try parse(.{ .NetworkMode = "default", .CgroupParent = "/ci/build" });
+    try t.expect(limits.enabled());
+    const encoded = try std.json.Stringify.valueAlloc(t.allocator, limits, .{});
+    defer t.allocator.free(encoded);
+    const decoded = try std.json.parseFromSlice(Limits, t.allocator, encoded, .{});
+    defer decoded.deinit();
+    try decoded.value.validate();
+    try t.expectEqualStrings("/ci/build", decoded.value.parent.?.get());
+    try t.expectError(error.InvalidCgroupParent, parse(.{
+        .NetworkMode = "default",
+        .CgroupParent = "../escape",
+    }));
 }
 
 test "reject invalid signed Docker limits before narrowing or staging" {

@@ -582,6 +582,7 @@ pub fn inspect(
             .SecurityOpt = &[_][]const u8{"no-new-privileges"},
             .PidsLimit = self.limits.pids,
             .BlkioWeight = @as(u16, 0),
+            .CgroupParent = if (self.limits.parent) |*parent| parent.get() else "",
             .Memory = self.limits.memory_bytes,
             .NanoCpus = self.limits.nano_cpus,
         },

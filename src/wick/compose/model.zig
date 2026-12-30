@@ -247,7 +247,7 @@ fn normalizeService(
             .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
-            .labels, .label_file, .profiles, .environment, .env_file, .scale, .mem_limit, .cpus, .pids_limit => {},
+            .labels, .label_file, .profiles, .environment, .env_file, .scale, .mem_limit, .cpus, .pids_limit, .cgroup_parent => {},
             else => return error.UnsupportedServiceField,
         }
     }

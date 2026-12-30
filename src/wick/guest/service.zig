@@ -129,6 +129,12 @@ const Live = struct {
             try live.service.send(try std.fmt.bufPrint(&frame, "1 g {c} {s}\n", .{ live.service.id, message[1..25] }));
             return;
         }
+        if (count > 1 and count <= message.len and message[0] == cgroup.parent_request) {
+            const result = cgroup.reserve(live.service.slot_index, message[1..count]);
+            const reply = if (result) |_| "+" else |_| "-";
+            _ = linux.sendto(live.ready, reply, 1, linux.MSG.NOSIGNAL, null, 0);
+            return;
+        }
         if (count == 1 and (message[0] == '?' or message[0] == 'D')) {
             const opened = if (message[0] == '?') pool.monitor.open() else pool.control.open(live.service.slot_index);
             opened catch {

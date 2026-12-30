@@ -7,12 +7,68 @@ const linux = std.os.linux;
 const Limits = @import("../container/Limits.zig");
 const root = "/wick-cgroup";
 const slots = @import("../transport/slots.zig");
-pub const groups = slots.paths(root ++ "/work", false, "");
-const pids = slots.paths(root ++ "/work", false, "/pids.max");
-const memory = slots.paths(root ++ "/work", false, "/memory.max");
-const cpu = slots.paths(root ++ "/work", false, "/cpu.max");
-const procs = slots.paths(root ++ "/work", false, "/cgroup.procs");
+const Parent = @import("../container/CgroupParent.zig");
+const leaves = slots.paths("work", false, "");
 const control = root ++ "/cgroup.subtree_control";
+pub const PathBuffer = [root.len + Parent.max + 64]u8;
+// Wick pool setup v1. A launcher requests reservation before joining its leaf.
+pub const parent_request: u8 = '#';
+
+// PID 1 publishes a slot's parent before acknowledging the setup request.
+// Trusted fork children inherit this mapping, including exec and probes.
+var parents: ?*[slots.max]Parent = null;
+
+pub fn slotPath(index: usize, comptime suffix: []const u8, buffer: *PathBuffer) [:0]const u8 {
+    const relative = if (parents) |table| table[index].relative() else "";
+    const separator = if (relative.len == 0) "" else "/";
+    comptime std.debug.assert(suffix.len <= 32);
+    return std.fmt.bufPrintSentinel(buffer, root ++ "/{s}{s}{s}{s}", .{
+        relative, separator, leaves[index], suffix,
+    }, 0) catch @panic("cgroup path exceeds fixed buffer");
+}
+
+// Only the supervisor creates shared parents and their slot leaves, so
+// another slot's cleanup cannot remove a directory during startup.
+pub fn reserve(index: u16, raw: []const u8) !void {
+    const parent = try Parent.parse(raw);
+    const table = parents orelse return error.CgroupRoot;
+    if (raw.len == 0 or table[index].len != 0) return error.CgroupCreate;
+    table[index] = parent;
+    errdefer cleanup(index) catch std.process.exit(66);
+    try set(control, "+pids +memory +cpu", .{});
+    const relative = parent.relative();
+    var components = std.mem.splitScalar(u8, relative, '/');
+    var length: usize = 0;
+    while (components.next()) |name| {
+        if (name.len == 0) break;
+        length += name.len;
+        // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+        var buffer: PathBuffer = undefined;
+        const directory = try std.fmt.bufPrintSentinel(&buffer, root ++ "/{s}", .{relative[0..length]}, 0);
+        const result = linux.mkdirat(linux.AT.FDCWD, directory.ptr, 0o700);
+        if (result != 0 and linux.errno(result) != .EXIST) return error.CgroupCreate;
+        const subtree = try std.fmt.bufPrintSentinel(&buffer, root ++ "/{s}/cgroup.subtree_control", .{relative[0..length]}, 0);
+        try set(subtree, "+pids +memory +cpu", .{});
+        length += 1;
+    }
+    // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+    var buffer: PathBuffer = undefined;
+    if (linux.mkdirat(linux.AT.FDCWD, slotPath(index, "", &buffer).ptr, 0o700) != 0)
+        return error.CgroupCreate;
+}
+
+fn requestParent(fd: i32, parent: Parent) !void {
+    // SAFETY: Only the initialized prefix is sent to the supervisor.
+    var message: [Parent.max + 1]u8 = undefined;
+    message[0] = parent_request;
+    const raw = parent.get();
+    @memcpy(message[1..][0..raw.len], raw);
+    const len = 1 + raw.len;
+    if (linux.sendto(fd, &message, len, linux.MSG.NOSIGNAL, null, 0) != len)
+        return error.CgroupCreate;
+    var reply: [1]u8 = undefined;
+    if (linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.CgroupCreate;
+}
 
 pub fn init() !void {
     if (linux.mkdirat(linux.AT.FDCWD, root, 0o700) != 0) return error.CgroupRoot;
@@ -44,22 +100,28 @@ fn set(path: [*:0]const u8, comptime fmt: []const u8, args: anytype) !void {
 
 // Open the membership file before chroot. Charge the workload after
 // staging so that tar buffers do not consume the application budget.
-pub fn prepare(limits: Limits, slot_index: u16, pooled: bool, supervised: bool) !?i32 {
-    const group = groups[slot_index];
+pub fn prepare(limits: Limits, slot_index: u16, setup: ?i32, supervised: bool) !?i32 {
+    const pooled = setup != null;
+    // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+    var buffer: PathBuffer = undefined;
     try limits.validate();
     if (!supervised and !limits.enabled()) return null;
     if (!pooled and limits.pids != null) try set(control, "+pids", .{});
     if (!pooled and limits.memory_bytes != 0) try set(control, "+memory", .{});
     if (limits.nano_cpus != 0) try set(control, "+cpu", .{});
-    if (linux.mkdirat(linux.AT.FDCWD, group.ptr, 0o700) != 0) return error.CgroupCreate;
-    if (limits.pids) |count| try set(pids[slot_index].ptr, "{d}", .{count});
+    if (limits.parent) |parent| {
+        try requestParent(setup orelse return error.CgroupCreate, parent);
+    } else if (linux.mkdirat(linux.AT.FDCWD, slotPath(slot_index, "", &buffer).ptr, 0o700) != 0) {
+        return error.CgroupCreate;
+    }
+    if (limits.pids) |count| try set(slotPath(slot_index, "/pids.max", &buffer), "{d}", .{count});
     if (limits.memory_bytes != 0) {
-        try set(memory[slot_index].ptr, "{d}", .{limits.memory_bytes});
+        try set(slotPath(slot_index, "/memory.max", &buffer), "{d}", .{limits.memory_bytes});
     }
     if (limits.nano_cpus != 0) {
-        try set(cpu[slot_index].ptr, "{d} {d}", .{ limits.quotaUs(), Limits.period_us });
+        try set(slotPath(slot_index, "/cpu.max", &buffer), "{d} {d}", .{ limits.quotaUs(), Limits.period_us });
     }
-    return try open(procs[slot_index].ptr);
+    return try open(slotPath(slot_index, "/cgroup.procs", &buffer));
 }
 
 pub fn join(fd: i32) !void {
@@ -68,19 +130,38 @@ pub fn join(fd: i32) !void {
 }
 
 pub fn cleanup(slot_index: u16) !void {
-    const group = groups[slot_index];
-    const result = linux.unlinkat(linux.AT.FDCWD, group.ptr, linux.AT.REMOVEDIR);
+    // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+    var buffer: PathBuffer = undefined;
+    const result = linux.unlinkat(linux.AT.FDCWD, slotPath(slot_index, "", &buffer).ptr, linux.AT.REMOVEDIR);
     if (result != 0 and linux.errno(result) != .NOENT) return error.CgroupBusy;
+    const table = parents orelse return;
+    var relative = table[slot_index].relative();
+    while (relative.len != 0) {
+        const directory = try std.fmt.bufPrintSentinel(&buffer, root ++ "/{s}", .{relative}, 0);
+        const removed = linux.unlinkat(linux.AT.FDCWD, directory.ptr, linux.AT.REMOVEDIR);
+        switch (linux.errno(removed)) {
+            .SUCCESS, .NOENT => {},
+            .BUSY, .NOTEMPTY => break,
+            else => return error.CgroupBusy,
+        }
+        relative = relative[0 .. std.mem.lastIndexOfScalar(u8, relative, '/') orelse 0];
+    }
+    table[slot_index] = .{};
 }
 
 // Linux 6.12.121 include/uapi/linux/sched.h, struct clone_args version 2.
 // Migration via cgroup.procs can exceed pids.max. Fork directly into the
 // service group so the kernel accounts the child before it starts.
 pub fn forkExec(slot_index: u16) !i32 {
-    const group = groups[slot_index];
+    // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+    var buffer: PathBuffer = undefined;
+    const group = slotPath(slot_index, "", &buffer);
     const flags = linux.O{ .DIRECTORY = true, .CLOEXEC = true, .NOFOLLOW = true };
     const raw = linux.openat(linux.AT.FDCWD, group.ptr, flags, 0);
     if (linux.errno(raw) == .NOENT) {
+        if (parents) |table| {
+            if (table[slot_index].len != 0) return error.CgroupOpen;
+        }
         const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
         if (pid > std.math.maxInt(i32)) return error.ForkFailed;
         return @intCast(pid);
@@ -113,6 +194,13 @@ pub fn forkExec(slot_index: u16) !i32 {
 pub fn initPool() !void {
     try init();
     try set(control, "+pids +memory", .{});
+    const raw = linux.mmap(null, @sizeOf([slots.max]Parent), .{ .READ = true, .WRITE = true }, .{
+        .TYPE = .SHARED,
+        .ANONYMOUS = true,
+    }, -1, 0);
+    if (linux.errno(raw) != .SUCCESS or raw == 0) return error.CgroupRoot;
+    parents = @ptrFromInt(raw);
+    parents.?.* = @splat(.{});
 }
 
 fn counter(path: [*:0]const u8, prefix: []const u8) !u64 {
@@ -133,39 +221,40 @@ fn counter(path: [*:0]const u8, prefix: []const u8) !u64 {
 }
 
 pub fn sample(index: u16, kind: enum { baseline, current }) !@import("../transport/protocol.zig").Sample {
-    const usage = slots.paths(root ++ "/work", false, "/cpu.stat");
-    const resident = slots.paths(root ++ "/work", false, "/memory.current");
-    const tasks = slots.paths(root ++ "/work", false, "/pids.current");
-    const cpu_us = std.math.cast(u48, try counter(usage[index].ptr, "usage_usec ")) orelse
+    // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+    var buffer: PathBuffer = undefined;
+    const cpu_us = std.math.cast(u48, try counter(slotPath(index, "/cpu.stat", &buffer), "usage_usec ")) orelse
         return error.Overflow;
     // Docker Engine v1.52 ContainerStats consumes only CPU for precpu_stats.
     if (kind == .baseline) return .{ .cpu_us = cpu_us, .memory_kib = 0, .pids = 0 };
     return .{
         .cpu_us = cpu_us,
-        .memory_kib = std.math.cast(u32, (try counter(resident[index].ptr, "")) / 1024) orelse return error.Overflow,
-        .pids = std.math.cast(u16, try counter(tasks[index].ptr, "")) orelse return error.Overflow,
+        .memory_kib = std.math.cast(u32, (try counter(slotPath(index, "/memory.current", &buffer), "")) / 1024) orelse return error.Overflow,
+        .pids = std.math.cast(u16, try counter(slotPath(index, "/pids.current", &buffer), "")) orelse return error.Overflow,
     };
 }
 
 // Linux 6.12.121 Documentation/admin-guide/cgroup-v2.rst, cgroup.freeze.
 // A successful write requests a transition. cgroup.events confirms it.
 pub fn freeze(index: u16, enabled: bool) !void {
-    const paths = slots.paths(root ++ "/work", false, "/cgroup.freeze");
-    try set(paths[index].ptr, "{d}", .{@intFromBool(enabled)});
+    // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+    var buffer: PathBuffer = undefined;
+    try set(slotPath(index, "/cgroup.freeze", &buffer), "{d}", .{@intFromBool(enabled)});
 }
 
 // Linux 6.12.121 Documentation/admin-guide/cgroup-v2.rst,
 // cgroup.kill and cgroup.events. A PID namespace joiner is not init.
 // Kill only its descendants and wait for migration/exit accounting.
 pub fn drain(index: u16) !bool {
-    const kill_paths = slots.paths(root ++ "/work", false, "/cgroup.kill");
-    const events = slots.paths(root ++ "/work", false, "/cgroup.events");
-    if (try counter(events[index].ptr, "populated ") == 0) return true;
-    try set(kill_paths[index].ptr, "1", .{});
+    // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+    var buffer: PathBuffer = undefined;
+    if (try counter(slotPath(index, "/cgroup.events", &buffer), "populated ") == 0) return true;
+    try set(slotPath(index, "/cgroup.kill", &buffer), "1", .{});
     return false;
 }
 
 pub fn frozen(index: u16) !bool {
-    const paths = slots.paths(root ++ "/work", false, "/cgroup.events");
-    return try counter(paths[index].ptr, "frozen ") == 1;
+    // SAFETY: Path formatting initializes the returned sentinel-terminated slice.
+    var buffer: PathBuffer = undefined;
+    return try counter(slotPath(index, "/cgroup.events", &buffer), "frozen ") == 1;
 }

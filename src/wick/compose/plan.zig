@@ -484,6 +484,10 @@ const HostConfig = struct {
             try writer.objectField("PortBindings");
             try writer.write(self.PortBindings);
         }
+        if (self.limits.parent) |parent| {
+            try writer.objectField("CgroupParent");
+            try writer.write(parent.get());
+        }
         if (self.limits.memory_bytes != 0) {
             try writer.objectField("Memory");
             try writer.write(self.limits.memory_bytes);

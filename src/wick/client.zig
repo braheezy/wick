@@ -655,6 +655,7 @@ test {
     _ = @import("builder/hcl.zig");
     _ = @import("builder/plan.zig");
     _ = @import("builder/options.zig");
+    _ = @import("builder/solve.zig");
     _ = @import("compat/docker.zig");
     _ = @import("compat/parser.zig");
     _ = @import("runtime/manifests.zig");

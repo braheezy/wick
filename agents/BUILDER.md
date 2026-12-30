@@ -276,3 +276,15 @@ Unix HTTP POST with Content-Length after one warmup gave median times of
 27.64 ms before and 0.92 ms after over ten repeats each. This isolates
 redundant inflation on a highly compressible layer. It excludes build,
 registry, CLI and container startup time.
+
+### Build cgroup parent
+
+Docker build aliases and Buildx build pass `--cgroup-parent` as the BuildKit
+v0.26.2 Dockerfile frontend attribute of the same name. The executor creates
+RUN cgroups under the parent in the builder VM (executor/oci/spec.go).
+Empty values retain BuildKit defaults. Wick accepts bounded cgroupfs paths
+using the container parent validator. Systemd slice syntax and the Buildx
+DAP debugger remain unsupported. Run the disposable build workflow with
+`python3 -B src/wick/harness/cgroup_parent_test.py zig-out/bin/wick --build`.
+BuildKit uses private cgroup namespaces, so the RUN process does not expose
+the parent name in its cgroup file.

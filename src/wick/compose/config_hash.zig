@@ -61,7 +61,7 @@ const Shape = enum {
 
     fn fields(self: Shape) Str {
         return switch (self) {
-            .service => "develop cap_add cap_drop cpus command container_name entrypoint" ++
+            .service => "develop cap_add cap_drop cgroup_parent cpus command container_name entrypoint" ++
                 " environment env_file expose extra_hosts healthcheck hostname image labels" ++
                 " label_file mem_limit network_mode networks pid pids_limit platform ports" ++
                 " read_only restart secrets stdin_open stop_grace_period stop_signal tmpfs" ++

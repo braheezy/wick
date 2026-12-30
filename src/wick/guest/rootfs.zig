@@ -1036,7 +1036,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
     try prepareImage(io, &settings, saved, setup);
     try validateHost(nat, saved, settings);
 
-    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup != null, saved != null);
+    const group = try @import("cgroup.zig").prepare(settings.limits, slot_index, setup, saved != null);
     // Pin every source before entering the image. Keep descriptors owned
     // here through partial setup, then release them before execve.
     const volumes = @import("../volumes/volume_guest.zig");

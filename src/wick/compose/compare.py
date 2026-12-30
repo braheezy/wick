@@ -409,11 +409,16 @@ services:
     mem_limit: 1.5G
     cpus: "0.5"
     pids_limit: 64
+    cgroup_parent: /ci/build
   worker:
     image: alpine
     mem_limit: 256MiB
     cpus: "0.25"
     pids_limit: 32
+    cgroup_parent: ci/build
+  default:
+    image: alpine
+    cgroup_parent: ""
 """,
     "resources": """name: trial
 services:

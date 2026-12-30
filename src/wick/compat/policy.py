@@ -21,14 +21,14 @@ PROJECT = {
 # The up --attach CLI registration is independent of the unsupported YAML attach field.
 SERVICE = {
     "partial": """
-        build cap_add cap_drop command container_name cpus depends_on develop
+        build cap_add cap_drop cgroup_parent command container_name cpus depends_on develop
         entrypoint env_file environment expose extends extra_hosts healthcheck
         hostname image label_file labels mem_limit network_mode networks pid
         pids_limit platform ports profiles pull_policy restart scale secrets
         read_only tmpfs stdin_open stop_grace_period stop_signal user volumes working_dir
     """,
     "unsupported": """
-        annotations attach cgroup cgroup_parent configs cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
+        annotations attach cgroup configs cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
         cpuset device_cgroup_rules devices dns dns_opt dns_search
         domainname external_links group_add init ipc isolation links logging
         mac_address mem_reservation mem_swappiness memswap_limit oom_kill_disable
@@ -39,6 +39,7 @@ SERVICE = {
     "excluded": "blkio_config cpu_count cpu_percent credential_spec deploy gpus models runtime",
 }
 LIMITS = {
+    "cgroup_parent": "Managed pool cgroupfs paths, up to 96 bytes and four components.",
     "tmpfs": "Only /tmp without options, limited to 16 MiB per container.",
     "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",
     "cap_drop": "Only ALL.",
@@ -86,7 +87,7 @@ CREATE = {
     },
     "HostConfig": {
         "partial": """NetworkMode RestartPolicy ExtraHosts Binds Mounts CapAdd CapDrop SecurityOpt
-            ReadonlyRootfs AutoRemove PortBindings PidMode Tmpfs Memory NanoCpus PidsLimit Annotations BlkioWeight""",
+            ReadonlyRootfs AutoRemove PortBindings PidMode Tmpfs Memory NanoCpus PidsLimit Annotations BlkioWeight CgroupParent""",
         "excluded": """CpuCount CpuPercent IOMaximumBandwidth IOMaximumIOps Runtime
             BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceReadIOps BlkioDeviceWriteBps BlkioDeviceWriteIOps""",
         "unsupported": """Privileged GroupAdd Devices DeviceRequests DeviceCgroupRules
@@ -96,7 +97,7 @@ CREATE = {
 
 # builder/{buildx,profiles,options,worker}.zig and runtime/manifests.zig.
 BUILDX = {
-    "build": """build-arg build-context builder cache-from cache-to file label load metadata-file
+    "build": """build-arg build-context builder cache-from cache-to cgroup-parent file label load metadata-file
                 network no-cache output platform progress pull push quiet secret ssh tag target""",
     "bake": "builder file load metadata-file no-cache print progress pull push set",
     "create": "bootstrap driver name use",
