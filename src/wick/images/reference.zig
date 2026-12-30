@@ -14,8 +14,13 @@ pub const Ref = struct {
         if (std.mem.findScalar(u8, raw, '@')) |at| {
             const tag = raw[at + 1 ..];
             _ = key(tag) catch return error.InvalidReference;
-            return init(raw[0..at], tag);
+            const named = try parseTagged(raw[0..at]);
+            return init(named.name, tag);
         }
+        return parseTagged(raw);
+    }
+
+    fn parseTagged(raw: Str) !Ref {
         if (std.mem.findScalar(u8, raw, ':')) |at| {
             if (std.mem.findScalar(u8, raw[at + 1 ..], ':') != null) return error.InvalidReference;
             return init(raw[0..at], raw[at + 1 ..]);

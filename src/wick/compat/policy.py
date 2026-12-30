@@ -59,6 +59,7 @@ HANDLERS = {
     "engine/Exec.zig": "ExecStart ExecInspect ExecResize",
     "copy/Transaction.zig": "ContainerArchiveInfo ContainerArchive PutContainerArchive",
     "engine/prune.zig": "BuildPrune ContainerPrune NetworkPrune",
+    "images/distribution.zig": "DistributionInspect",
     "images/catalog.zig": "ImageList ImageInspect ImageTag ImageDelete",
     "images/archive.zig": "ImageGetAll ImageLoad",
     "images/Prune.zig": "ImagePrune",

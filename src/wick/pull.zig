@@ -422,6 +422,46 @@ pub const Registry = struct {
         }
     }
 
+    // DistributionInspect resolves the registry root, including a multi-platform index.
+    // It never publishes a reference or downloads configs and layers.
+    pub fn inspect(self: *Registry, store: image.Store, ref: image.Ref, buffer: []u8) !usize {
+        const Io = std.Io;
+        const Result = union(enum) { manifest: anyerror!usize, timer: Io.Cancelable!void };
+        var progress = Progress{ .last_ms = .init(Io.Clock.awake.now(store.io).toMilliseconds()) };
+        var results: [2]Result = undefined;
+        var pending = Io.Select(Result).init(store.io, &results);
+        defer pending.cancelDiscard();
+        try pending.concurrent(.timer, Progress.watch, .{ &progress, store.io, null });
+        try pending.concurrent(.manifest, fetchRoot, .{ self, store, ref, buffer });
+        switch (try pending.await()) {
+            .manifest => |result| return result,
+            .timer => |result| {
+                try result;
+                return error.PullTimeout;
+            },
+        }
+    }
+
+    fn fetchRoot(self: *Registry, store: image.Store, ref: image.Ref, buffer: []u8) anyerror!usize {
+        try ref.validate();
+        std.debug.assert(self.client == null);
+        self.client = .{
+            .io = store.io,
+            .allocator = store.allocator,
+            .write_buffer_size = token_max + 2 * 1024,
+        };
+        try self.authenticate(store, ref, std.Io.Clock.boot.now(store.io).nanoseconds);
+        var path: [512]u8 = undefined;
+        const url = try std.fmt.bufPrint(&path, "{s}{s}{s}/manifests/{s}", .{
+            ref.endpoint(), ref.prefix(), ref.remoteName(), ref.tag,
+        });
+        const headers = [_]std.http.Header{
+            .{ .name = "Authorization", .value = self.auth[0..self.auth_len] },
+            .{ .name = "Accept", .value = accept },
+        };
+        return fetch(&self.client.?, url, &headers, buffer, false);
+    }
+
     fn fetchImage(self: *Registry, store: image.Store, ref: image.Ref, progress: *Progress) anyerror![64]u8 {
         const reused = self.client != null and self.basic.len == 0;
         return self.attempt(store, ref, progress) catch |err| {

@@ -1110,6 +1110,15 @@ services:
     for flags, expected in [([], {"tool", "base"}), (["--with-dependencies"], {"tool", "base", "worker"})]:
         doc = json.loads(invoke(wick, ["build", "--print", *flags, "tool"], cwd))
         assert {key.split("-", 2)[2] for key in doc["target"]} == expected
+    # Pinned images and build-only services can be locked without a daemon.
+    file.write_text("services:\n  app: {image: alpine:3@sha256:" + "a" * 64 +
+                    "}\n  build: {build: .}\n")
+    for flags in ([], ["app"], ["build"]):
+        args = ["config", "--lock-image-digests", "--format", "json", *flags]
+        expected, actual = [json.loads(invoke(cli, args, cwd)) for cli in (docker, wick)]
+        assert expected == actual, (args, expected, actual)
+    for cli in (docker, wick):
+        invoke(cli, ["config", "--lock-image-digests=invalid"], cwd, invalid=True)
     compare_layers(docker, wick, cwd)
     compare_extends(docker, wick, cwd)
     compare_include(docker, wick, cwd)

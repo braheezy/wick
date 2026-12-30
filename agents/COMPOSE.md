@@ -2172,3 +2172,18 @@ The initial matrix exposed a partial console TX frame racing a queued
 start. The VM owner now checks the same readiness condition as the console
 before taking a pending command. Only completed runs after this change
 contribute to the table.
+
+### Image digest locks
+
+`wick compose config --lock-image-digests` writes a service-only YAML override.
+Use `--format json` for JSON or `-o FILE` to save the lock. Active profiles and
+selected services determine the override. Tagged image names are resolved to
+registry manifest or index digests, repeated references share a lookup, and
+already pinned images and build-only services need no registry request.
+The Engine v1.52 `DistributionInspect` route fetches only the manifest root
+from Docker Hub or GitLab.com. Platform inventory is currently empty and other
+registries remain unsupported by the local engine. A failed lookup leaves the
+output destination untouched. The lock can be supplied as a second Compose file.
+
+Run `python3 -B src/wick/harness/compose_lock_image_digests_test.py zig-out/bin/wick`
+with Docker Compose 5.8.1 to compare the override against a disposable socket.

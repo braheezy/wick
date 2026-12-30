@@ -1,0 +1,117 @@
+"""Compare digest locks with pinned Compose on a disposable Engine socket."""
+import base64
+import json
+import os
+from pathlib import Path
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler
+
+DIGEST = "sha256:" + "a" * 64
+PINNED = "sha256:" + "b" * 64
+
+
+class Engine(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        self.reply()
+
+    def do_HEAD(self):
+        self.reply()
+
+    def reply(self):
+        if self.path == "/_ping":
+            data = b"OK"
+            status = 200
+        else:
+            route = self.path.removeprefix("/v1.52")
+            self.server.seen.append(route)
+            self.server.auth = self.headers.get("X-Registry-Auth")
+            status = 404 if "missing" in route else 200
+            digest = "invalid" if self.server.bad_digest else DIGEST
+            data = json.dumps({"Descriptor": {"digest": digest}, "Platforms": []}).encode()
+        self.send_response(status)
+        self.send_header("API-Version", "1.52")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+
+binary = Path(sys.argv[1]).resolve()
+with tempfile.TemporaryDirectory(dir="/tmp") as temp:
+    root = Path(temp)
+    sock = root / "api.sock"
+    env = dict(HOME=temp, PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{sock}")
+    (root / "compose.yaml").write_text(f"""services:
+  app: {{image: alpine:3}}
+  alias: {{image: docker.io/library/alpine:3}}
+  build: {{build: .}}
+  pinned: {{image: alpine@{PINNED}}}
+  tagged: {{image: alpine:3@{PINNED}}}
+  disabled: {{image: missing, profiles: [dev]}}
+""")
+    with socketserver.UnixStreamServer(str(sock), Engine) as server:
+        server.seen = []
+        server.bad_digest = False
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def invoke(cli, *flags, fail=False):
+            server.seen.clear()
+            result = subprocess.run([*cli, "config", *flags], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=20)
+            assert bool(result.returncode) == fail, (result.stdout, result.stderr)
+            return result.stdout
+
+        native = [binary, "compose"]
+        reference = [os.environ.get("WICK_COMPOSE_REFERENCE", "docker-compose")]
+        for targets in ([], ["app"], ["pinned", "tagged"], ["build"]):
+            flags = ["--lock-image-digests", "--format", "json", *targets]
+            expected = json.loads(invoke(reference, *flags))
+            actual = json.loads(invoke(native, *flags))
+            assert actual == expected, (actual, expected)
+            assert server.seen == (["/distribution/docker.io/library/alpine:3/json"]
+                                   if not targets or targets == ["app"] else [])
+
+        assert invoke(native, "--lock-image-digests", "--format", "yaml", "-o", "lock.yaml") == ""
+        merged = subprocess.run([*native, "-f", "compose.yaml", "-f", "lock.yaml",
+                                 "config", "--format", "json"], cwd=root, env=env,
+                                capture_output=True, text=True, check=True)
+        assert json.loads(merged.stdout)["services"]["app"]["image"] == (
+            "docker.io/library/alpine:3@" + DIGEST)
+        assert invoke(native, "--lock-image-digests=false", "--format", "json")
+        assert server.seen == []
+        assert invoke(native, "--lock-image-digests", "--images")
+        assert server.seen == []
+        assert invoke(native, "--lock-image-digests", "--quiet") == ""
+        assert len(server.seen) == 1
+        previous = (root / "lock.yaml").read_bytes()
+        assert invoke(native, "--lock-image-digests", "--output", "lock.yaml", "disabled",
+                      fail=True) == ""
+        assert (root / "lock.yaml").read_bytes() == previous
+        server.bad_digest = True
+        assert invoke(native, "--lock-image-digests", "-o", "lock.yaml", "app", fail=True) == ""
+        assert (root / "lock.yaml").read_bytes() == previous
+        server.bad_digest = False
+        config = root / ".docker"
+        config.mkdir(exist_ok=True)
+        (config / "config.json").write_text(json.dumps({"auths": {
+            "https://index.docker.io/v1/": {"auth": base64.b64encode(b"fixture:dummy").decode()}
+        }}))
+        invoke(native, "--lock-image-digests", "app")
+        credentials = json.loads(base64.urlsafe_b64decode(server.auth))
+        assert credentials == {"username": "fixture", "password": "dummy",
+                               "serveraddress": "https://index.docker.io/v1/"}
+        assert invoke(native, "--lock-image-digests=bad", fail=True) == ""
+        assert server.seen == []
+        server.shutdown()
+    assert not (root / ".wick").exists()
+print("Compose digest locks match the pinned client on a disposable socket")

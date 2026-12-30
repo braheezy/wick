@@ -1,1 +1,1 @@
-{"flags": ["dry-run", "environment", "format", "hash", "images", "networks", "no-env-resolution", "output", "profiles", "quiet", "services", "volumes"], "allow_false": ["dry-run", "environment"]}
+{"flags": ["dry-run", "environment", "format", "hash", "images", "lock-image-digests", "networks", "no-env-resolution", "output", "profiles", "quiet", "services", "volumes"], "allow_false": ["dry-run", "environment", "lock-image-digests"]}

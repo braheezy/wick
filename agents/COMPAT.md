@@ -129,15 +129,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>config — 12 of 20 flags accepted</summary>
+<summary>config — 13 of 20 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`, `--environment`, `--format`, `--hash`, `--images`, `--networks`, `--no-env-resolution`, `--output`, `--profiles`, `--quiet`, `--services`, `--volumes`
+`--dry-run`, `--environment`, `--format`, `--hash`, `--images`, `--lock-image-digests`, `--networks`, `--no-env-resolution`, `--output`, `--profiles`, `--quiet`, `--services`, `--volumes`
 
 **Unsupported**
 
-`--lock-image-digests`, `--models`, `--no-consistency`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--resolve-image-digests`, `--variables`
+`--models`, `--no-consistency`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--resolve-image-digests`, `--variables`
 
 </details>
 
@@ -1466,7 +1466,7 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 </details>
 
 <details>
-<summary>Partial operations (49)</summary>
+<summary>Partial operations (50)</summary>
 
 | Request | Operation |
 | --- | --- |
@@ -1491,6 +1491,7 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 | `POST /containers/{id}/stop` | [ContainerStop](../src/wick/engine/Detached.zig) |
 | `POST /containers/{id}/unpause` | [ContainerUnpause](../src/wick/engine/Detached.zig) |
 | `POST /containers/{id}/wait` | [ContainerWait](../src/wick/server.zig) |
+| `GET /distribution/{name}/json` | [DistributionInspect](../src/wick/images/distribution.zig) |
 | `GET /exec/{id}/json` | [ExecInspect](../src/wick/engine/Exec.zig) |
 | `POST /exec/{id}/resize` | [ExecResize](../src/wick/engine/Exec.zig) |
 | `POST /exec/{id}/start` | [ExecStart](../src/wick/engine/Exec.zig) |
@@ -1523,14 +1524,13 @@ The [upstream inventory](../src/wick/compat/engine.json) includes request and re
 </details>
 
 <details>
-<summary>Unclassified operations (20)</summary>
+<summary>Unclassified operations (19)</summary>
 
 | Request | Operation |
 | --- | --- |
 | `GET /containers/{id}/changes` | ContainerChanges |
 | `GET /containers/{id}/export` | ContainerExport |
 | `GET /containers/{id}/top` | ContainerTop |
-| `GET /distribution/{name}/json` | DistributionInspect |
 | `GET /plugins/privileges` | GetPluginPrivileges |
 | `POST /build` | ImageBuild |
 | `GET /images/{name}/get` | ImageGet |

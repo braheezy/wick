@@ -741,6 +741,10 @@ pub fn handle(self: *Server, fd: i32, request: Request) !void {
             if (std.mem.eql(u8, path, "/events") and std.mem.eql(u8, request.method, "GET"))
                 return pool.events.subscribe(fd, request.path);
         }
+        if (std.mem.eql(u8, request.method, "GET")) {
+            if (std.mem.startsWith(u8, path, "/distribution/"))
+                return @import("images/distribution.zig").handle(store, fd, request, path);
+        }
         if (post and std.mem.startsWith(u8, path, "/images/")) self.catalog.clear();
         if (std.mem.eql(u8, path, "/system/df") and std.mem.eql(u8, request.method, "GET"))
             return @import("images/disk_usage.zig").request(self, store, fd, request.path);

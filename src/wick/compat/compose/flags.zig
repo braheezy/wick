@@ -456,7 +456,7 @@ pub const tables = [_]Table{
             .{ .id = .format, .handled = true },
             .{ .id = .hash, .handled = true },
             .{ .id = .images, .kind = .boolean, .handled = true },
-            .{ .id = .@"lock-image-digests", .kind = .boolean },
+            .{ .id = .@"lock-image-digests", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .models, .kind = .boolean },
             .{ .id = .networks, .kind = .boolean, .handled = true },
             .{ .id = .@"no-consistency", .kind = .boolean },

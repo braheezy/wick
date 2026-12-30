@@ -168,13 +168,17 @@ pub fn encode(a: A, creds: Credentials) !Str {
     const enc = std.base64.standard.Encoder;
     return enc.encode(try a.alloc(u8, enc.calcSize(data.len)), data);
 }
-fn pull(cfg: Config, path: Str, image: Str, route: Str) !void {
-    const ref = try @import("../images/reference.zig").Ref.parseName(image);
+pub fn authHeader(cfg: Config, ref: @import("../images/reference.zig").Ref) !Str {
     const server: Str = if (ref.gitlab()) "registry.gitlab.com" else hub;
     const creds = try cfg.credentials(server);
     const data = try u.json(cfg.a, .{ .username = creds.username, .password = creds.password, .serveraddress = server });
     const enc = std.base64.url_safe.Encoder;
-    const header = enc.encode(try cfg.a.alloc(u8, enc.calcSize(data.len)), data);
+    return enc.encode(try cfg.a.alloc(u8, enc.calcSize(data.len)), data);
+}
+
+fn pull(cfg: Config, path: Str, image: Str, route: Str) !void {
+    const ref = try @import("../images/reference.zig").Ref.parseName(image);
+    const header = try cfg.authHeader(ref);
     var r = client.Response{ .receive_timeout_s = 300 };
     const fd = try r.openWith(path, "POST", route, "", 200, .{ .auth = header });
     defer _ = c.close(fd);

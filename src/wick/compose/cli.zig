@@ -68,6 +68,8 @@ const Invocation = struct {
     resolve_files: bool = true,
     output: Output = .json,
     output_path: Str = "",
+    lock_digests: bool = false,
+    config_json: bool = false,
     hash_services: Str = "",
     preview: @import("preview.zig").Options = .{},
 
@@ -235,12 +237,17 @@ const Invocation = struct {
     fn config(self: *Invocation, arena: Allocator, flags: Args) !void {
         var selected = false;
         var environment = false;
+        var yaml_format = false;
         var scanner = Scanner.init(.config, flags).reportTo(self.diagnostic);
         while (try scanner.next()) |token| {
             const flag = token.id orelse {
                 try self.selection.targets.put(arena, token.value, .null);
                 continue;
             };
+            if (flag == .@"lock-image-digests") {
+                self.lock_digests = eq(u8, token.value, "true");
+                continue;
+            }
             if (flag == .environment) {
                 environment = eq(u8, token.value, "true");
                 continue;
@@ -261,8 +268,13 @@ const Invocation = struct {
             }
             if (selected) return error.Usage;
             selected = true;
+            if (flag == .format) {
+                self.config_json = eq(u8, token.value, "json");
+                yaml_format = eq(u8, token.value, "yaml");
+                if (!self.config_json and !yaml_format) return error.Usage;
+            }
             self.output = switch (flag) {
-                .format => if (eq(u8, token.value, "json")) .json else return error.Usage,
+                .format => .json,
                 .services => .services,
                 .profiles => .profiles,
                 .images => .images,
@@ -272,6 +284,7 @@ const Invocation = struct {
                 else => return error.NotYetSupported,
             };
         }
+        if (yaml_format and !self.lock_digests) return error.Usage;
         if (self.hash_services.len != 0) {
             switch (self.output) {
                 .services, .networks, .volumes => {},
@@ -280,7 +293,7 @@ const Invocation = struct {
             self.selection.targets = .empty;
         }
         if (self.selection.targets.count() != 0) {
-            if (!environment) return error.Usage;
+            if (!environment and !self.lock_digests) return error.Usage;
             self.selection.mode = .startup;
         }
         // Resource selectors and quiet take precedence over environment output.
@@ -530,6 +543,14 @@ pub fn run(
             return @import("watch.zig").run(arena, result.object, execution, options.watch);
         }
         return execute.run(arena, result.object, execution, out);
+    }
+    if (options.lock_digests and (options.output == .json or options.output == .quiet)) {
+        return @import("lock_images.zig").run(arena, result, .{
+            .environ = environ,
+            .json = options.config_json,
+            .quiet = options.output == .quiet,
+            .path = options.output_path,
+        }, out);
     }
     return renderConfig(arena, &options, &vars, &result, out);
 }
