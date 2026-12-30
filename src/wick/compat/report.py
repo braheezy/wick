@@ -127,6 +127,8 @@ def details(data):
         "Skip them when choosing compatibility work. Other gaps have no implied delivery date.", "",
         "- Swarm cluster management is outside the local runtime. Local Compose secrets and configs are separate.",
         "- Native Compose rejects `deploy`. Set `scale`, `mem_limit`, `cpus` and `pids_limit` directly on services.",
+        "- Docker Model Runner is outside Wick’s scope, including `docker model`,",
+        "  `compose config --models` and Compose project and service `models` declarations.",
         "- Windows CPU and I/O controls and Windows credential specs do not apply to Linux containers.",
         "- Wick manages the container runtime and offers no GPU passthrough or physical disk controls.",
         "  Compose blkio_config is excluded as a whole for now. Guest resource limits remain relevant.", "",
@@ -142,7 +144,8 @@ def details(data):
         *[f"- `{key}` — {text}" for key, text in sorted(model["limitations"].items())], "",
         "**Unsupported project fields**", "", names(group(model["project"], "unsupported")), "",
         "**Ignored project fields**", "", names(group(model["project"], "ignored")), "",
-        "**Outside Wick’s scope**", "", names(group(model["service"], "excluded")), "",
+        "**Project fields outside Wick’s scope**", "", names(group(model["project"], "excluded")), "",
+        "**Service fields outside Wick’s scope**", "", names(group(model["service"], "excluded")), "",
         "**Unsupported service fields**", "", names(group(model["service"], "unsupported")), "",
         "**Partially supported service fields**", "", names(group(model["service"], "partial")),
     ])

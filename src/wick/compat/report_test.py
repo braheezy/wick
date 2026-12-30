@@ -59,6 +59,17 @@ class Reports(unittest.TestCase):
         self.assertEqual(ops["SecretList"]["status"], "excluded")
         self.assertEqual(ops["ContainerCreate"]["request_fields"]["HostConfig"]["Runtime"], "excluded")
 
+    def test_model_runner_is_excluded(self):
+        config = self.data["compose"]["commands"]["config"]
+        self.assertIn("models", config["excluded_flags"])
+        self.assertIn("models", config["unsupported"])
+        model = self.data["model"]
+        for scope in ("project", "service"):
+            self.assertEqual(model[scope]["models"], "excluded")
+        for field in ("model.name", "model.model", "model.context_size", "model.runtime_flags",
+                      "container_spec.models.endpoint_var", "container_spec.models.model_var"):
+            self.assertEqual(model["nested"][field], "excluded")
+
     def test_readme_boundary(self):
         text = "before\n" + START + "\nold\n" + END + "\nafter"
         small = summary(self.data)

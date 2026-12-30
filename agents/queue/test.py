@@ -89,6 +89,24 @@ test ! -f ../fail
         self.queue.action(dict(action="accept", id=job["id"], commit=job["commit"]))
         self.wait(job, expected)
 
+    def test_model_runner_is_out_of_scope(self):
+        q = self.queue
+        q.gaps = []
+        (self.root / "agents/COMPAT.md").write_text(
+            "<summary>Compose 5.8.1 commands and flags</summary>\n"
+            "<summary>config — 0 of 2 flags accepted</summary>\n"
+            "**Unsupported**\n\n`--models`, `--variables`\n")
+        git(self.root, "commit", "-am", "old inventory")
+        view = json.loads(q.snapshot(""))
+        self.assertNotIn("docker compose config --models", view["families"])
+        self.assertEqual(view["gaps"], ["feature: variables"])
+        q.jobs["old"] = dict(title="feature: models", state="Queued")
+        q.action(dict(action="start", batch="docker model run\ndocker compose config --models\n"
+                      "feature: models\ndocker compose config --variables", limit=0))
+        self.assertEqual(q.jobs["old"]["state"], "Skipped")
+        self.assertEqual([j["title"] for j in q.jobs.values() if j["state"] == "Queued"],
+                         ["docker compose config --variables"])
+
     def test_feature_batch(self):
         q = self.queue
         titles = ["docker container run -a", "docker run --attach", "docker compose up --attach",

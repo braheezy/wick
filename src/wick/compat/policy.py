@@ -3,6 +3,8 @@
 # Docker Swarm management is separate from local Compose secrets and configs.
 SWARM_GROUPS = {"config", "node", "secret", "service", "stack", "swarm"}
 SWARM_PATHS = {"configs", "nodes", "secrets", "services", "swarm", "tasks"}
+EXCLUDED_COMPOSE_FLAGS = {"models"}
+EXCLUDED_NESTED = ("deployment.", "model.", "container_spec.models.")
 EXCLUDED_FLAGS = set("""
     cpu-count cpu-percent io-maxbandwidth io-maxiops gpus runtime
     blkio-weight-device device-read-bps device-read-iops device-write-bps device-write-iops
@@ -13,7 +15,8 @@ EXCLUDED_FLAGS = set("""
 PROJECT = {
     "partial": "services volumes networks secrets include name",
     "ignored": "version",
-    "unsupported": "models jobs configs",
+    "unsupported": "jobs configs",
+    "excluded": "models",
 }
 # The up --attach CLI registration is independent of the unsupported YAML attach field.
 SERVICE = {
@@ -28,12 +31,12 @@ SERVICE = {
         annotations attach cgroup cgroup_parent configs cpu_period cpu_quota cpu_rt_period cpu_rt_runtime cpu_shares
         cpuset device_cgroup_rules devices dns dns_opt dns_search
         domainname external_links group_add init ipc isolation links logging
-        mac_address mem_reservation mem_swappiness memswap_limit models oom_kill_disable
+        mac_address mem_reservation mem_swappiness memswap_limit oom_kill_disable
         oom_score_adj post_start pre_start pre_stop privileged provider pull_refresh_after
         security_opt shm_size storage_opt sysctls tty ulimits
         umask use_api_socket userns_mode uts volumes_from
     """,
-    "excluded": "blkio_config cpu_count cpu_percent credential_spec deploy gpus runtime",
+    "excluded": "blkio_config cpu_count cpu_percent credential_spec deploy gpus models runtime",
 }
 LIMITS = {
     "tmpfs": "Only /tmp without options, limited to 16 MiB per container.",

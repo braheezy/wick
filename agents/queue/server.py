@@ -19,6 +19,7 @@ CONFIG = json.loads((HERE / "config.json").read_text())
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT))
 from src.wick.compat.handlers import COMPOSE, DOCKER, REDIRECT
+from src.wick.compat.policy import EXCLUDED_COMPOSE_FLAGS
 
 GENERATED = {"agents/COMPAT.md", "src/wick/compat/flags.zig", "src/wick/compat/compose/flags.zig"}
 PRIORITY = """docker container ls --last
@@ -62,6 +63,15 @@ def task_key(title):
     return TASK_KEYS.get(" ".join(title.split()), title)
 
 
+def excluded(title):
+    key = " ".join(title.split()).removeprefix("feature: ")
+    if key == "docker model" or key.startswith("docker model "):
+        return True
+    if key.startswith("docker compose "):
+        key = key.rpartition(" --")[2].partition("=")[0]
+    return key.removeprefix("--") in EXCLUDED_COMPOSE_FLAGS
+
+
 def feature_catalog():
     families = json.loads((HERE / "features.json").read_text())
     names = {}
@@ -74,6 +84,8 @@ def feature_catalog():
     routes.update(("docker attach", "docker compose attach", "docker compose"))
     features = {}
     for key in sorted(set(TASK_KEYS.values())):
+        if excluded(key):
+            continue
         command, sep, flag = key.partition(" --")
         if command in ("docker attach", "docker compose attach"):
             family = "attach"
@@ -174,7 +186,8 @@ def inventory(root, sha):
             gaps.extend(prefix + command + " " + f for f in re.findall(r"`(--[\w-]+)`", missing))
     unique = {}
     for gap in [g for g in PRIORITY if g in gaps] + gaps:
-        unique.setdefault(task_key(gap), gap)
+        if not excluded(gap):
+            unique.setdefault(task_key(gap), gap)
     return scores, list(unique.values())
 
 
@@ -237,7 +250,9 @@ class Queue:
                 continue
             title = job["title"]
             key = work_key(title)
-            if not job.get("retry_from") and (key in claimed or task_key(title) in completed):
+            if excluded(title):
+                job.update(state="Skipped", notes="Outside Wick’s compatibility scope.")
+            elif not job.get("retry_from") and (key in claimed or task_key(title) in completed):
                 job.update(state="Skipped", notes="Already covered by " + claimed.get(key, task_key(title)))
             else:
                 claimed[key] = title
@@ -338,6 +353,8 @@ class Queue:
                         if j["state"] not in ("Merged", "Skipped", "Covered")}
                 completed = self.completed()
                 for title in titles:
+                    if excluded(title):
+                        continue
                     if work_key(title) in used or task_key(title) in completed or work_key(title) in completed:
                         continue
                     used.add(work_key(title))

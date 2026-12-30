@@ -33,17 +33,16 @@ def cli(compose):
                               accepted=sorted(row["handled"]),
                               unsupported=[] if delegated else sorted(flags - row["handled"]),
                               delegated=sorted(flags) if delegated else [])
-        if not compose:
-            item = commands[path]
-            if path.split()[0] in policy.SWARM_GROUPS:
-                if item["handler"] != "unsupported":
-                    raise ValueError(f"Review Swarm command: {path}")
-                item["scope"] = "excluded"
-            excluded = flags & policy.EXCLUDED_FLAGS
-            if excluded:
-                if not excluded.issubset(item["unsupported"]):
-                    raise ValueError(f"Review excluded flags: {path}")
-                item["excluded_flags"] = sorted(excluded)
+        item = commands[path]
+        if not compose and path.split()[0] in policy.SWARM_GROUPS:
+            if item["handler"] != "unsupported":
+                raise ValueError(f"Review Swarm command: {path}")
+            item["scope"] = "excluded"
+        excluded = flags & (policy.EXCLUDED_COMPOSE_FLAGS if compose else policy.EXCLUDED_FLAGS)
+        if excluded:
+            if not excluded.issubset(item["unsupported"]):
+                raise ValueError(f"Review excluded flags: {path}")
+            item["excluded_flags"] = sorted(excluded)
     return dict(version=version("compose" if compose else "docker"), commands=commands,
                 snapshot=str(directory.relative_to(ROOT) / "commands.json"))
 
@@ -88,7 +87,7 @@ def nested_fields(inventory):
         name = ".".join(key for kind, key in zip(parts, parts[1:]) if kind in ("$defs", "properties"))
         if name in result:
             raise ValueError(f"Ambiguous Compose field: {path}")
-        if name.startswith("deployment."):
+        if name.startswith(policy.EXCLUDED_NESTED):
             row["status"] = "excluded"
         elif name in reviewed:
             row["status"] = "partial"

@@ -36,7 +36,8 @@ and implement it through to a working container. A reported failing project
 comes first. Otherwise check [the generated inventory](COMPAT.md) against
 the current code and prefer a common local workflow where Wick already
 implements part of the behavior. Skip [deliberately unsupported features](COMPAT.md#deliberately-unsupported-features)
-when picking gaps. Keep Deploy expansion out of scope.
+when picking gaps. Skip Deploy expansion and Docker Model Runner, including
+Compose `models` declarations and `config --models`.
 
 [Read-only roots](COMPOSE.md#read-only-root-filesystems) are implemented.
 Run `python3 -B src/wick/harness/compose_read_only_test.py PATH_TO_WICK`
