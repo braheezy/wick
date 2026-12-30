@@ -684,7 +684,7 @@ pub const tables = [_]Table{
             .{ .id = .@"ignore-pull-failures", .kind = .boolean, .handled = true },
             .{ .id = .@"include-deps", .kind = .boolean, .handled = true },
             .{ .id = .@"no-parallel", .kind = .boolean, .handled = true, .allow_false = true },
-            .{ .id = .parallel, .kind = .boolean },
+            .{ .id = .parallel, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .policy, .handled = true },
             .{ .id = .preview, .kind = .boolean, .handled = true },
             .{ .id = .progress, .handled = true },

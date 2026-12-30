@@ -395,6 +395,7 @@ fn runWithoutProject(options: *const Invocation, environ: std.process.Environ, c
         return true;
     }
     const pull = options.pull orelse return false;
+    pull.warnDeprecated();
     if (!pull.preview) return false;
     const mode = if (pull.quiet) report.Mode.quiet else options.progress orelse .auto;
     try @import("../progress/preview.zig").run(mode, environ, colors);

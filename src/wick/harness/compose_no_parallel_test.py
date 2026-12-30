@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 
 IMAGES = ["alpine:3.22", "busybox:1.37"]
+WARNING = "option '--parallel' is DEPRECATED and will be ignored."
 
 
 class Engine(BaseHTTPRequestHandler):
@@ -67,23 +68,42 @@ def exercise(binary, home):
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
-            for flags, peak in (
-                ((), 2),
-                (("--no-parallel",), 1),
-                (("--no-parallel=true",), 1),
-                (("--no-parallel", "--no-parallel=false"), 2),
-                (("--no-parallel=false", "--no-parallel"), 1),
+            for limit, flags, peak, warnings in (
+                (4, (), 2, 0),
+                (4, ("--no-parallel",), 1, 0),
+                (4, ("--no-parallel=true",), 1, 0),
+                (4, ("--no-parallel", "--no-parallel=false"), 2, 0),
+                (4, ("--no-parallel=false", "--no-parallel"), 1, 0),
+                (4, ("--parallel",), 2, 1),
+                (4, ("--parallel=true",), 2, 1),
+                (4, ("--parallel=false",), 2, 1),
+                (4, ("--parallel=false", "--parallel"), 2, 1),
+                (1, ("--parallel",), 1, 1),
+                (4, ("service0", "--parallel", "service1"), 1, 1),
+                (4, ("--no-parallel", "--parallel"), 1, 1),
+                (4, ("--parallel", "--no-parallel"), 1, 1),
             ):
                 server.seen = []
                 server.active = server.peak = 0
-                result = subprocess.run([binary, "compose", "--parallel=4", "pull", *flags],
+                result = subprocess.run([binary, "compose", f"--parallel={limit}", "pull", *flags],
                                         cwd=home, env=env, timeout=15, capture_output=True, text=True)
                 assert result.returncode == 0, result.stderr
                 assert sorted(server.seen) == sorted(IMAGES), server.seen
-                assert server.peak == peak, (flags, server.peak)
-            result = subprocess.run([binary, "compose", "pull", "--no-parallel=invalid"],
-                                    cwd=home, env=env, timeout=10, capture_output=True)
-            assert result.returncode != 0, result
+                assert server.peak == peak, (limit, flags, server.peak)
+                assert result.stderr.count(WARNING) == warnings, result.stderr
+                assert WARNING not in result.stdout, result.stdout
+            server.seen = []
+            for flag in ("--no-parallel=invalid", "--parallel=invalid"):
+                result = subprocess.run([binary, "compose", "pull", flag],
+                                        cwd=home, env=env, timeout=10, capture_output=True, text=True)
+                assert result.returncode != 0, result
+                assert WARNING not in result.stderr, result.stderr
+            result = subprocess.run([binary, "compose", "pull", "--parallel=false", "--dry-run"],
+                                    cwd=home, env=env, timeout=10, capture_output=True, text=True)
+            assert result.returncode == 0, result.stderr
+            assert result.stderr.count(WARNING) == 1, result.stderr
+            assert sorted(result.stdout.splitlines()) == sorted(f"Would pull {image}" for image in IMAGES)
+            assert not server.seen, server.seen
             assert not (home / ".wick").exists()
         finally:
             server.shutdown()
@@ -93,4 +113,4 @@ def exercise(binary, home):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir="/private/tmp") as directory:
         exercise(Path(sys.argv[1]).resolve(), Path(directory))
-    print("Compose pull --no-parallel scheduling passed")
+    print("Compose pull parallel flag scheduling passed")

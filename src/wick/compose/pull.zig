@@ -15,6 +15,7 @@ pub const Options = struct {
     progress_mode: ?[]const u8 = null,
     skip_build: bool = false,
     no_parallel: bool = false,
+    legacy_parallel: bool = false,
     ignore_errors: bool = false,
     policy: ?Policy = null,
     dry: bool = false,
@@ -37,12 +38,20 @@ pub const Options = struct {
                 .@"include-deps" => selection.dependencies = true,
                 .@"ignore-buildable" => self.skip_build = true,
                 .@"no-parallel" => self.no_parallel = eq(u8, token.value, "true"),
+                .parallel => self.legacy_parallel = true,
                 .@"ignore-pull-failures" => self.ignore_errors = true,
                 .@"dry-run" => self.dry = true,
                 .quiet => self.quiet = true,
                 .policy => self.policy = std.meta.stringToEnum(Policy, token.value) orelse return error.Usage,
                 else => return error.NotYetSupported,
             }
+        }
+    }
+
+    // cmd/compose/pull.go PreRunE warns once whenever the hidden flag is supplied.
+    pub fn warnDeprecated(self: Options) void {
+        if (self.legacy_parallel) {
+            std.log.warn("option '--parallel' is DEPRECATED and will be ignored.", .{});
         }
     }
 

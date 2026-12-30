@@ -2021,7 +2021,10 @@ distinct images concurrently. The default is four. Use `--parallel 2` to
 limit concurrency to two or `--parallel -1` for the maximum of eight.
 Use `wick compose pull --no-parallel` to pull sequentially even when the
 global parallel limit is greater than one. `--no-parallel=false` restores
-the ordinary limit. With explicit services, pulls run sequentially,
+the ordinary limit. The hidden `pull --parallel[=true|false]` flag is accepted
+with a deprecation warning and leaves scheduling unchanged, matching
+Compose v5.8.1's [pull command](https://github.com/docker/compose/blob/v5.8.1/cmd/compose/pull.go).
+With explicit services, pulls run sequentially,
 including dependencies.
 On pull failure Wick stops scheduling new pulls and waits for active requests
 before returning, unless `pull --ignore-pull-failures` was requested.
