@@ -7,7 +7,31 @@ import time
 import unittest
 from unittest.mock import patch
 
-from server import Queue, feature_prompt, git, session_id, task_key, work_key
+from server import Queue, feature_prompt, git, session_id, task_key, work_key, worker_command, worker_error
+
+
+class WorkerCommandTest(unittest.TestCase):
+    def test_resume_omits_fresh_only_switches(self):
+        job = dict(model="gpt-6.2-sol", effort="medium")
+        fresh = worker_command(job, "result")
+        self.assertIn("--no-subagents", fresh)
+        self.assertNotIn("resume", fresh)
+        job["session"] = "12345678-1234-1234-1234-123456789abc"
+        resumed = worker_command(job, "result")
+        self.assertIn("resume", resumed)
+        self.assertNotIn("--no-subagents", resumed)
+        self.assertNotIn("--subagents", resumed)
+        self.assertEqual(resumed[-2:], [job["session"], "-"])
+        self.assertEqual(resumed[2:4], ["--sandbox", "workspace-write"])
+
+    def test_only_current_startup_error_is_shown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "job.log"
+            previous = b"Error: previous attempt\n"
+            log.write_bytes(previous + b"Error: fresh prompt required\n")
+            self.assertEqual(worker_error(log, len(previous), 1), "Codex exited 1. fresh prompt required")
+            log.write_bytes(previous + b"OpenAI Codex v0.180.0\nError: in prompt\n")
+            self.assertEqual(worker_error(log, len(previous), 1), "Codex exited 1. See log.")
 
 
 class QueueTest(unittest.TestCase):

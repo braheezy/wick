@@ -173,14 +173,27 @@ def session_id(path, tree, offset=None):
 
 
 def worker_command(job, result):
-    cmd = ["codex", "exec", "--sandbox", "workspace-write", "--no-subagents"]
+    cmd = ["codex", "exec", "--sandbox", "workspace-write"]
     session = job.get("session")
-    if session:
-        cmd.append("resume")
+    # Codex 0.180.0 inherits the subagent setting on resume and rejects
+    # either subagent switch outside a fresh local exec.
+    cmd.append("resume" if session else "--no-subagents")
     cmd.extend(["--model", job["model"], "--effort", job["effort"], "-o", str(result)])
     if session:
         cmd.append(session)
     return [*cmd, "-"]
+
+
+def worker_error(log_path, offset, returncode):
+    with log_path.open("rb") as stream:
+        stream.seek(offset)
+        header = stream.read(4096).decode(errors="replace")
+    for line in header.splitlines():
+        if line.startswith("OpenAI Codex"):
+            break
+        if line.startswith("Error: "):
+            return f"Codex exited {returncode}. {line[7:][:500]}"
+    return f"Codex exited {returncode}. See log."
 
 
 def worker_result(message):
@@ -611,8 +624,10 @@ in this turn for scope and reporting. Do not repeat completed work unnecessarily
                         if not session:
                             job["session"] = session_id(log_path, tree, job["log_offset"])
                         self.save()
-            if job["cancelled"] or p.returncode:
-                raise ValueError("Stopped" if job["cancelled"] else f"Codex exited {p.returncode}. See log.")
+            if job["cancelled"]:
+                raise ValueError("Stopped")
+            if p.returncode:
+                raise ValueError(worker_error(log_path, job["log_offset"], p.returncode))
             subject, notes, unverified = worker_result(result.read_text())
             if git(tree, "rev-parse", "HEAD") != head or git(tree, "branch", "--show-current"):
                 raise ValueError("Agent changed Git HEAD.")
