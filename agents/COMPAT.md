@@ -229,15 +229,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>start — 1 of 3 flags accepted</summary>
+<summary>start — 2 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`
+`--dry-run`, `--wait`
 
 **Unsupported**
 
-`--wait`, `--wait-timeout`
+`--wait-timeout`
 
 </details>
 

@@ -36,7 +36,7 @@ pub const Options = struct {
     scales: @import("replicas.zig").Overrides,
 
     fn waitTimeout(self: Options) ?u64 {
-        return if (self.wait_ready) self.wait_timeout_s else null;
+        return if (self.wait_ready and self.command != .start) self.wait_timeout_s else null;
     }
 
     fn limits(self: Options, parallelism: u8) Limits {
@@ -159,11 +159,26 @@ pub fn run(
         } else if (options.foreground) {
             try foreground(arena, steps, &engine, limits, &entries, options.commands);
         } else {
-            const active = try apply(steps, &engine, limits, options.waitTimeout(), &entries);
-            if (options.command == .up) try endpoints(arena, &engine, active);
+            try detached(arena, steps, &engine, limits, options, &entries);
         }
     }
     try anonymous.removeVolumes(&engine, removals, options.dry, out);
+}
+
+fn detached(
+    arena: std.mem.Allocator,
+    steps: []const plan.Step,
+    engine: *Engine,
+    limits: Limits,
+    options: Options,
+    entries: *[wire.slots]Entry,
+) !void {
+    const active = try apply(steps, engine, limits, options.waitTimeout(), entries);
+    if (options.command == .start and options.wait_ready) {
+        // Readiness failure leaves existing services available for inspection.
+        try waitReady(engine, active);
+    }
+    if (options.command == .up) try endpoints(arena, engine, active);
 }
 
 const Startup = struct {

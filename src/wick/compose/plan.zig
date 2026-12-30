@@ -148,7 +148,7 @@ const Inventory = struct {
         return budget;
     }
 
-    fn remaining(self: *const Inventory, arena: Allocator, command: Command, grace_s: u8, startup: *std.ArrayList(Step), teardown: *std.ArrayList(Step)) !void {
+    fn remaining(self: *const Inventory, arena: Allocator, command: Command, grace_s: u8, wait_existing: bool, startup: *std.ArrayList(Step), teardown: *std.ArrayList(Step)) !void {
         // Unclaimed records are replacements or surplus replicas. Explicit
         // lifecycle commands visit all existing numbers regardless of scale.
         for (self.by_number[0..self.highest]) |item| {
@@ -162,8 +162,10 @@ const Inventory = struct {
             };
             if (command == .start or command == .restart) {
                 if (old.state == .running) {
-                    if (command == .start) continue;
-                    step.action = .restart;
+                    if (command == .start) {
+                        if (!wait_existing) continue;
+                        step.action = .keep;
+                    } else step.action = .restart;
                 } else {
                     if (old.state == .exited and !old.resumable) return error.ContainerNotResumable;
                     step.action = .start;
@@ -282,6 +284,7 @@ fn validatePid(services: Map, service: Map, supported: bool, host_allowed: bool)
 pub const Recreate = struct {
     force: ?Map = null,
     preserve: bool = false,
+    wait_existing: bool = false,
     declared: ?Map = null,
 };
 
@@ -386,7 +389,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
                 if (step.action == .create) replacing[index] = true;
             }
         }
-        try inventory.remaining(arena, command, grace_s, &startup, &teardown);
+        try inventory.remaining(arena, command, grace_s, policy.wait_existing, &startup, &teardown);
     }
     std.mem.reverse(Step, teardown.items);
     try steps.appendSlice(arena, inventory.orphans.items);
@@ -1021,6 +1024,14 @@ test "plan deduplicates pulls, retains equivalent settings and detects changed i
     const kept = try build(arena, reordered.object, snapshot, .up);
     try std.testing.expectEqual(1, kept.len);
     try std.testing.expectEqual(Action.keep, kept[0].action);
+    // Plain start skips running containers. Start --wait checks their readiness.
+    try std.testing.expectEqual(0, (try build(arena, reordered.object, snapshot, .start)).len);
+    const waiting = try reconcile(arena, reordered.object, snapshot, .start, .{
+        .wait_existing = true,
+    }, null);
+    try std.testing.expectEqual(1, waiting.len);
+    try std.testing.expectEqual(Action.keep, waiting[0].action);
+    try std.testing.expectEqualStrings(&id, waiting[0].id.?);
     var stopped = db;
     stopped.state = .exited;
     stopped.resumable = true;

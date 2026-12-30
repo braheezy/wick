@@ -781,7 +781,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
             .{ .id = .progress, .handled = true },
-            .{ .id = .wait, .kind = .boolean },
+            .{ .id = .wait, .kind = .boolean, .handled = true },
             .{ .id = .@"wait-timeout", .kind = .signed },
         },
     },

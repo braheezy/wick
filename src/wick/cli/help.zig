@@ -127,6 +127,24 @@ const Page = struct {
         try self.option("    --no-build", "Skip image builds");
     }
 
+    fn composeStartupOptions(self: Page, command: []const u8) !void {
+        if (eq(u8, command, "start"))
+            try self.option("    --wait", "Wait for running or healthy services");
+        if (eq(u8, command, "up")) {
+            try self.option("-w, --watch", "Watch files using each service’s develop rules");
+            try self.option("-d, --detach", "Run in the background");
+            try self.option("    --wait", "Wait for running or healthy services (implies -d)");
+            try self.option("-V, --renew-anon-volumes", "Use fresh anonymous volumes when recreating containers");
+            try self.option("    --force-recreate", "Replace selected containers");
+            try self.option("    --no-recreate", "Keep existing containers despite changes");
+            try self.option("    --build", "Build images before starting");
+            try self.option("    --no-build", "Skip image builds");
+            try self.option("    --no-deps", "Skip dependencies");
+            try self.option("    --scale SERVICE=N", "Set the replica count");
+            try self.option("-t, --timeout SECONDS", "Override the stop grace period");
+        }
+    }
+
     fn composeOptions(self: Page, item: Row) !void {
         if (eq(u8, item.name, "cat")) return self.catOptions();
         if (eq(u8, item.name, "exec"))
@@ -146,19 +164,7 @@ const Page = struct {
             try self.option("    --prune", "Prune dangling images after rebuilding");
             try self.option("    --dry-run", "Print active rules without starting the engine");
         }
-        if (eq(u8, item.name, "up")) {
-            try self.option("-w, --watch", "Watch files using each service’s develop rules");
-            try self.option("-d, --detach", "Run in the background");
-            try self.option("    --wait", "Wait for running or healthy services (implies -d)");
-            try self.option("-V, --renew-anon-volumes", "Use fresh anonymous volumes when recreating containers");
-            try self.option("    --force-recreate", "Replace selected containers");
-            try self.option("    --no-recreate", "Keep existing containers despite changes");
-            try self.option("    --build", "Build images before starting");
-            try self.option("    --no-build", "Skip image builds");
-            try self.option("    --no-deps", "Skip dependencies");
-            try self.option("    --scale SERVICE=N", "Set the replica count");
-            try self.option("-t, --timeout SECONDS", "Override the stop grace period");
-        }
+        try self.composeStartupOptions(item.name);
         if (eq(u8, item.name, "version")) {
             try self.option("    --short", "Print only the version number");
             try self.option("-f, --format FORMAT", "Select pretty or json output");

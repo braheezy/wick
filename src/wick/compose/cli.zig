@@ -311,7 +311,7 @@ const Invocation = struct {
                     if (self.force) return error.Usage;
                     self.preserve = true;
                 },
-                .wait, .watch => try self.setWaitWatch(op, flag == .wait),
+                .wait, .watch => try self.setWaitWatch(op, flag == .wait, token.value),
                 .@"wait-timeout" => self.wait_timeout_s =
                     std.fmt.parseInt(i64, token.value, 10) catch return error.Usage,
                 .@"no-deps" => self.selection.dependencies = false,
@@ -330,7 +330,11 @@ const Invocation = struct {
         self.timeout_s = try @import("lifecycle.zig").seconds(value);
     }
 
-    fn setWaitWatch(self: *Invocation, op: plan.Command, wait: bool) !void {
+    fn setWaitWatch(self: *Invocation, op: plan.Command, wait: bool, value: Str) !void {
+        if (op == .start and wait) {
+            self.wait_ready = eq(u8, value, "true");
+            return;
+        }
         if (op != .up or self.watch.standalone) return error.Usage;
         if (wait) self.wait_ready = true else self.watch.enabled = true;
     }
@@ -434,6 +438,7 @@ pub fn run(
             .policy = .{
                 .force = if (options.force) selection.targets else null,
                 .preserve = options.preserve,
+                .wait_existing = options.wait_ready,
                 .declared = if (options.remove_orphans) selection.all_services else null,
             },
             .wait_ready = options.wait_ready,
@@ -1287,4 +1292,25 @@ test "Compose run volume rejects bad names, targets, modes and mount budgets" {
         .fallback = "probe",
         .run_volumes = .{ .target = "app", .mounts = &.{tmp} },
     }));
+}
+
+test "compose start wait selects existing containers without foreground startup" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    for ([_]Args{
+        &.{ "start", "--wait" },
+        &.{ "start", "api", "--wait=true" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(storage.allocator(), args);
+        try t.expect(cmd.wait_ready);
+        try t.expect(!cmd.foreground);
+        try t.expectEqual(.lifecycle, cmd.selection.mode);
+    }
+    var cmd: Invocation = .{};
+    try cmd.parse(storage.allocator(), &.{ "start", "--wait", "--wait=false" });
+    try t.expect(!cmd.wait_ready);
+    cmd = .{};
+    try t.expectError(error.Usage, cmd.parse(storage.allocator(), &.{ "start", "--wait=bad" }));
 }

@@ -12,7 +12,7 @@ COMPOSE = {
     "pull": "dry-run ignore-buildable ignore-pull-failures include-deps policy quiet",
     "restart": "dry-run timeout",
     "run": "build cap-add cap-drop entrypoint env env-from-file label name no-deps no-recreate no-tty publish pull rm service-ports user volume workdir",
-    "start": "dry-run",
+    "start": "dry-run wait",
     "stop": "dry-run timeout",
     "up": ("build detach dry-run force-recreate no-build no-deps no-recreate "
            "no-color no-log-prefix pull remove-orphans renew-anon-volumes scale timeout timestamps wait wait-timeout watch"),
