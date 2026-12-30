@@ -248,6 +248,28 @@ test "exec scope rejects stale replies and retains status across later serials" 
     try std.testing.expectEqual(125, exec.codes[11]);
 }
 
+test "exec start rejects missing output attachments for attached execution" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .running };
+    const exec = &server.execution;
+    var key: [64]u8 = @splat(0);
+    var route_buffer: [80]u8 = @splat(0);
+    const route = try std.fmt.bufPrint(&route_buffer, "/exec/{s}/start", .{
+        id(&server.identity, 1, &key),
+    });
+    exec.* = .{ .state = .created, .serial = 1, .sequence = 1, .attached_output = false };
+    try t.expectError(error.UnsupportedExec, exec.handle(&server, -1, .{
+        .method = "POST",
+        .path = route,
+        .body = "{}",
+    }, route));
+    try t.expectEqual(.exited, exec.state);
+    try t.expect(!exec.pending);
+    try t.expectEqual(0, exec.last_started);
+    try t.expectEqual(-1, exec.fd);
+    try t.expectEqual(125, exec.codes[1]);
+}
+
 test "reject unsupported exec options and invalid arguments before staging" {
     const valid = protocol.ExecConfig{
         .Cmd = &.{ "echo", "hi" },
@@ -261,6 +283,11 @@ test "reject unsupported exec options and invalid arguments before staging" {
         try std.testing.expectError(error.UnsupportedExec, invalid.validate());
     }
     var cfg = valid;
+    cfg.AttachStdout = false;
+    try std.testing.expectError(error.UnsupportedExec, cfg.validate());
+    cfg.AttachStderr = false;
+    try cfg.validate();
+    cfg = valid;
     cfg.Env = &.{"UNSET_ME"};
     try cfg.validate();
     cfg.Env = &.{"=missing_key"};
@@ -317,6 +344,18 @@ test "detached exec start returns HTTP 200 and retains the exit status" {
     try t.expect(std.mem.indexOf(u8, bytes, "Content-Length: 0\r\n") != null);
     try t.expect(exec.state == .running and exec.pending and exec.inline_exec.detached);
     try t.expectEqual(-1, exec.fd);
+    try t.expectEqual(1, exec.last_started);
+    var transfer: @import("Attach.zig").Transfer = .{
+        .frame = .{ .kind = 'o', .size = 2 },
+    };
+    @memcpy(transfer.packet[8..10], "hi");
+    try t.expectEqual(1, (try exec.exchange(&transfer, false)).?);
+    transfer.frame.kind = 'e';
+    try t.expectEqual(1, (try exec.exchange(&transfer, false)).?);
+    try t.expectEqual(0, exec.stream.pending.len);
+    transfer.frame = .{ .kind = 'J', .size = 0 };
+    try t.expectError(error.BadExecFrame, exec.exchange(&transfer, false));
+    try exec.frame(&server, 'o', "01 6869");
     try exec.frame(&server, 'x', "01 23");
     try t.expect(exec.state == .exited and !exec.awaiting_inspect);
     try t.expectEqual(23, exec.codes[1]);

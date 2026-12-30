@@ -788,6 +788,7 @@ wick compose ps --format json
 wick compose ps --filter status=exited
 wick compose logs -f --since 15m --tail 20 api db
 wick compose exec -T --index 2 api sh -c 'pwd && env'
+wick compose exec -d api ./background-task
 wick compose run --rm -T -e MODE=test -w /app api ./test
 ```
 
@@ -821,6 +822,11 @@ ExecInspect, ContainerAttach and ContainerWait.
   with `wick exec -it` for raw mode, resize and restoration.
   Use `-T` or `--no-TTY` to force native pipe streaming. Redirecting either
   stream also selects pipes. Disconnecting does not signal the guest command.
+  Use `-d` or `--detach` to submit a command without attaching its streams
+  or waiting for its exit. The command receives no client input and its
+  output is discarded. Wick permits one active exec per container.
+  Run `python3 -B src/wick/harness/compose_exec_detach_test.py PATH_TO_WICK`
+  to check detached execution, replica selection and cleanup.
 - `run --rm` creates one temporary container on the service network with
   its own generated DNS alias. It inherits the service environment, mounts,
   secrets and entrypoint. Arguments replace the command. Use `-u USER[:GROUP]`
@@ -850,7 +856,7 @@ ExecInspect, ContainerAttach and ContainerWait.
   the override and cleanup paths.
   SIGINT and SIGTERM during the attached run request forced removal using
   the temporary container ID.
-- Both commands propagate guest exit status and accept `-T`, `-w DIR` and
+- Attached exec and run propagate guest exit status and accept `-T`, `-w DIR` and
   repeated `-e KEY=VALUE` or `-e KEY` to inherit a shell or project value.
   One-off runs also accept `--env-from-file FILE`. Exec accepts piped stdin.
   Compose run still uses separate stdout and stderr without terminal allocation.

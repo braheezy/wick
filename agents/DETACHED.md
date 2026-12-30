@@ -525,12 +525,15 @@ zig build wick-cli -Dwick=true -Dtree=true -Dfs-root="$work" -Doptimize=ReleaseS
 ```
 
 Docker Engine API v1.52 ExecCreate, ExecStart and ExecInspect support one
-attached command at a time inside a detached service. Both output streams
-must be attached. Managed pools support stdin with `exec -i` and a private
-pseudo-terminal with `exec -t` or `exec -it`. Privileged execution and
-detached exec are unsupported. The command inherits the image environment
-and working directory. Use `-e NAME=value` and `-w /absolute/path` to override
-them. Exec inherits the resolved service UID and GID by default.
+command at a time inside a detached service. Attached execution uses both
+output streams. Detached Docker and Compose exec create with all attach flags false
+and starts with `Detach: true`, receiving HTTP 200 before guest completion.
+The guest discards output and retains the usual exit status for inspection.
+Managed pools support stdin with `exec -i` and a private pseudo-terminal
+with `exec -t` or `exec -it`. Privileged exec is unsupported. The command
+inherits the image environment and working directory. Use `-e NAME=value`
+and `-w /absolute/path` to override them. Exec inherits the resolved service
+UID and GID by default.
 Use `-u USER[:GROUP]` to override them for a single command. See
 [service users](COMPOSE.md#service-users) for account resolution and restrictions.
 

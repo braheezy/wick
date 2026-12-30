@@ -212,7 +212,8 @@ pub fn duplex(fd: i32, decoder: *Decoder, tty: ?Terminal, stdin: bool, response:
 extern "c" fn isatty(fd: c_int) c_int;
 
 pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
-    return execute(arena, path, response, id, opts, true, !opts.no_tty and isatty(0) == 1 and isatty(1) == 1, false);
+    const tty = !opts.no_tty and isatty(0) == 1 and isatty(1) == 1;
+    return execute(arena, path, response, id, opts, !opts.detach, tty, opts.detach);
 }
 
 pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options, stdin: bool, tty: bool, detached: bool) !u8 {

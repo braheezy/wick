@@ -34,6 +34,7 @@ pub const Options = struct {
     directory: Str = "",
     user: Str = "",
     no_tty: bool = false,
+    detach: bool = false,
     build: bool = false,
     preserve_dependencies: bool = false,
     pull_policy: ?@import("startup_pull.zig").Policy = null,
@@ -141,6 +142,7 @@ pub const Options = struct {
                 },
                 .@"no-deps" => selection.dependencies = false,
                 .@"no-recreate" => self.preserve_dependencies = true,
+                .detach => self.detach = eq(value, "true"),
                 .@"no-tty" => self.no_tty = true,
                 .user => {
                     const identity = @import("../container/identity.zig");
@@ -369,6 +371,26 @@ test "compose command validation stops at the guest command" {
     }) |case| {
         var invalid: Options = .{};
         try std.testing.expectError(error.Usage, invalid.parse(arena, case[0], case[1], &selection, null));
+    }
+}
+
+test "compose exec detach accepts both spellings and explicit false" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    for ([_]struct { []const [:0]const u8, bool }{
+        .{ &.{ "-d", "web", "echo", "--detach" }, true },
+        .{ &.{ "--detach", "web", "echo", "--detach" }, true },
+        .{ &.{ "--detach=true", "web", "echo", "--detach" }, true },
+        .{ &.{ "-d=false", "web", "echo", "--detach" }, false },
+        .{ &.{ "-dT", "web", "echo", "--detach" }, true },
+        .{ &.{ "-d", "--detach=false", "web", "echo", "--detach" }, false },
+        .{ &.{ "web", "echo", "--detach" }, false },
+    }) |case| {
+        var selection: @import("profiles.zig").Selection = .{};
+        var opts: Options = .{};
+        try opts.parse(storage.allocator(), .exec, case[0], &selection, null);
+        try std.testing.expectEqual(case[1], opts.detach);
+        try std.testing.expectEqualStrings("--detach", opts.argv[1]);
     }
 }
 

@@ -64,7 +64,7 @@ pub const compose = [_]Row{
     .{ .name = "Inspect and run", .summary = "" },
     .{ .name = "ps", .summary = "List service containers", .syntax = "[-a] [-q | --services | --format json] [--status STATE] [--filter status=STATE] [SERVICE...]" },
     .{ .name = "logs", .summary = "Read service output", .syntax = "[-f] [-t] [--tail N] [--since TIME] [--index N] [--no-log-prefix] [SERVICE...]" },
-    .{ .name = "exec", .summary = "Run a command in a service", .syntax = "[-T] [-u USER[:GROUP]] [--index N] [-e KEY=VALUE] [-w DIR] SERVICE COMMAND..." },
+    .{ .name = "exec", .summary = "Run a command in a service", .syntax = "[-d] [-T] [-u USER[:GROUP]] [--index N] [-e KEY=VALUE] [-w DIR] SERVICE COMMAND..." },
     .{ .name = "run", .summary = "Run a one-off container", .syntax = "--rm [-T] [--no-deps] [-e KEY=VALUE] [-w DIR] SERVICE [COMMAND...]" },
 };
 pub const imagetools = [_]Row{

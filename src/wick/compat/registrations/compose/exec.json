@@ -1,1 +1,1 @@
-{"flags": ["env", "index", "no-tty", "user", "workdir"]}
+{"flags": ["detach", "env", "index", "no-tty", "user", "workdir"], "allow_false": ["detach"]}
