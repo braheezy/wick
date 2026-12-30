@@ -255,7 +255,17 @@ fn stats(o: Options, names: []const Str) !void {
 
 fn statsOne(o: Options, name: Str) !void {
     const route = try fmt(o.a, "/containers/{s}/stats?stream=false", .{name});
-    try o.render(try o.call("GET", route, ""));
+    var sample = try o.call("GET", route, "");
+    // Docker CLI v29.10.2 cli/command/container/formatter_stats.go.
+    // Preserve the engine fields and expose the Docker presentation identity.
+    const full_id = try u.field(sample, "id");
+    const id = if (o.no_trunc) full_id else full_id[0..@min(full_id.len, 12)];
+    const full_name = try u.field(sample, "name");
+    const display_name = std.mem.cutPrefix(u8, full_name, "/") orelse full_name;
+    try u.put(o.a, &sample, "ID", .{ .string = id });
+    try u.put(o.a, &sample, "Container", .{ .string = name });
+    try u.put(o.a, &sample, "Name", .{ .string = display_name });
+    try o.render(sample);
 }
 
 fn container(o: Options, names: []const Str) !void {

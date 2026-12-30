@@ -492,7 +492,11 @@ Docker CLI v29.10.2 `container stats --all --no-stream` lists running,
 created and exited containers. With explicit names, only those targets
 are sampled. Stopped containers return identity and zero counters from
 the engine without scheduling guest work. Wick's native stats command
-uses its existing JSON rendering. The disposable regression is
+uses JSON rendering with Docker CLI v29.10.2 presentation fields
+`ID`, `Container` and `Name`. The `ID` field defaults to 12 characters.
+`--no-trunc` exposes the full ID, and `--no-trunc=false` restores truncation.
+The engine's lowercase `id` and other raw statistics remain available.
+The disposable regression is
 `python3 -B src/wick/harness/stats_all_test.py zig-out/bin/wick`.
 The guest-free wire regression is `stats_all_wire_test.py` in the same directory.
 

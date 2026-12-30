@@ -23,6 +23,14 @@ class Engine(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_HEAD(self):
+        assert self.path == "/_ping"
+        self.send_response(200)
+        self.send_header("API-Version", "1.52")
+        self.send_header("OSType", "linux")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         route = urlsplit(self.path)
         path = route.path.removeprefix("/v1.52")
@@ -36,7 +44,8 @@ class Engine(BaseHTTPRequestHandler):
             assert (kind, action, route.query) == ("containers", "stats", "stream=false")
             row = next(row for row in self.server.containers
                        if name in (row["Id"], row["Names"][0][1:]))
-            value = dict(id=row["Id"], name=row["Names"][0][1:])
+            value = dict(id=row["Id"], name=row["Names"][0][1:],
+                         pids_stats=dict(current=1))
         body = json.dumps(value).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -78,6 +87,34 @@ def exercise(wick, root):
                 run(command, ["active", "finished"], ["active", "finished"],
                     [("/containers/active/stats", "stream=false"),
                      ("/containers/finished/stats", "stream=false")])
+                full_id = CONTAINERS[0]["Id"]
+                for flags, expected in (
+                    ([], full_id[:12]),
+                    (["--no-trunc"], full_id),
+                    (["--no-trunc=true"], full_id),
+                    (["--no-trunc=false"], full_id[:12]),
+                    (["--no-trunc", "--no-trunc=false"], full_id[:12]),
+                    (["--no-trunc=false", "--no-trunc"], full_id),
+                ):
+                    for binary in (wick, "docker"):
+                        server.requests = []
+                        output = subprocess.check_output(
+                            [binary, *command, "--no-stream", "active", *flags,
+                             "--format", "{{.ID}}|{{.Container}}|{{.Name}}"],
+                            env=env, text=True, timeout=10,
+                        )
+                        assert output.strip() == f"{expected}|active|active", output
+                        assert server.requests == [("/containers/active/stats", "stream=false")]
+                    server.requests = []
+                    output = subprocess.check_output(
+                        [wick, *command, "--no-stream", "--format=json", *flags],
+                        env=env, text=True, timeout=10,
+                    )
+                    sample = json.loads(output)
+                    assert sample["ID"] == expected and sample["id"] == full_id, sample
+                    assert sample["pids_stats"]["current"] == 1, sample
+                    assert sample["Container"] == full_id, sample
+                    assert server.requests == running, server.requests
             server.containers = []
             run(("container", "stats"), ["--all"], [], [("/containers/json", "all=1")])
         finally:
@@ -87,4 +124,4 @@ def exercise(wick, root):
 
 with tempfile.TemporaryDirectory(dir="/private/tmp") as root:
     exercise(Path(sys.argv[1]).resolve(), Path(root))
-print("Verified stats target selection and flag aliases on a disposable socket")
+print("Verified stats selection, ID truncation and Docker parity on a disposable socket")

@@ -29,7 +29,8 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         for prefix, field in zip(clients, fields):
             assert stats(prefix, field, "--all") == set()
 
-        run(wick, "run", "-d", "--name", "active", "busybox:1.37", "sleep", "120")
+        active_id = run(wick, "run", "-d", "--name", "active",
+                        "busybox:1.37", "sleep", "120")
         run(wick, "run", "--name", "finished", "busybox:1.37", "true")
         run(wick, "create", "--name", "pending", "busybox:1.37", "true")
 
@@ -41,6 +42,11 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
             assert stats(prefix, field, "--all=false", "-a") == {"active", "finished", "pending"}
             assert stats(prefix, field, "--all", "pending") == {"pending"}
             assert stats(prefix, field, "active", "finished") == {"active", "finished"}
+            assert stats(prefix, "ID", "active") == {active_id[:12]}
+            assert stats(prefix, "ID", "--no-trunc", "active") == {active_id}
+            assert stats(prefix, "ID", "--no-trunc", "--no-trunc=false", "active") == {
+                active_id[:12]
+            }
 
         rows = [json.loads(row) for row in run(
             wick, "stats", "--no-stream", "--all", "--format", "{{json .}}"

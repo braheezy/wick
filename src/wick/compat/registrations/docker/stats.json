@@ -1,1 +1,1 @@
-{"flags": ["all", "format", "no-stream"], "allow_false": ["all"]}
+{"flags": ["all", "format", "no-stream", "no-trunc"], "allow_false": ["all", "no-trunc"]}
