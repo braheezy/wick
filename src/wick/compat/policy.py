@@ -15,6 +15,7 @@ PROJECT = {
     "ignored": "version",
     "unsupported": "models jobs configs",
 }
+# The up --attach CLI registration is independent of the unsupported YAML attach field.
 SERVICE = {
     "partial": """
         build cap_add cap_drop command container_name cpus depends_on develop

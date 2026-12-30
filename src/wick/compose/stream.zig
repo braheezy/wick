@@ -16,6 +16,7 @@ const Filter = @import("LogFilter.zig");
 const Terminal = @import("../runtime/terminal.zig");
 pub const Decoder = struct {
     raw: bool = false,
+    visible: bool = true,
     header: [8]u8 = undefined,
     used: usize = 0,
     remaining: u32 = 0,
@@ -50,6 +51,7 @@ pub const Decoder = struct {
     }
 
     fn output(self: *Decoder, fd: u8, data: Str) !void {
+        if (!self.visible) return;
         if (self.source) |src| return progress.log(src.service, src.number, fd, data);
         const prefix = self.prefixes[fd - 1];
         if (prefix.len == 0 and self.filter == null) return client.writeAll(fd, data);
@@ -116,6 +118,7 @@ pub const LogSource = struct {
     service: Str,
     number: u16,
     abort_selected: bool = true,
+    visible: bool = true,
     completed: bool = false,
 };
 const Live = struct { since: u64, cancel: i32, abort: ExitEvents.Mode = .none };
@@ -177,7 +180,9 @@ pub fn follow(
         .{ ns / second, ns % second },
     ) else "";
     var width: usize = 0;
-    for (sources) |s| width = @max(width, s.service.len + 1 + std.fmt.count("{d}", .{s.number}));
+    for (sources) |s| {
+        if (s.visible) width = @max(width, s.service.len + 1 + std.fmt.count("{d}", .{s.number}));
+    }
     for (sources, fds[0..sources.len], decoders) |source, *entry, *decoder| {
         const route = try std.fmt.allocPrint(
             arena,
@@ -186,10 +191,10 @@ pub fn follow(
         );
         entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
         opened += 1;
-        decoder.* = .{ .filter = input, .service = source.service };
-        if (progress.json()) {
+        decoder.* = .{ .filter = input, .service = source.service, .visible = source.visible };
+        if (source.visible and progress.json()) {
             decoder.source = source;
-        } else if (opts.prefix) {
+        } else if (source.visible and opts.prefix) {
             const styles = opts.log_styles;
             const stdout = try progress.prefix(arena, source.service, source.number, width, styles[0]);
             const stderr = if (styles[0] == styles[1]) stdout else try progress.prefix(arena, source.service, source.number, width, styles[1]);

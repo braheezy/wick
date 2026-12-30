@@ -40,6 +40,7 @@ fn command(self: *Filter) !void {
     if (std.mem.eql(u8, line, "/?")) {
         try intro();
         for (self.sources, 0..) |source, i| {
+            if (!source.visible) continue;
             for (self.sources[0..i]) |prior| {
                 if (std.mem.eql(u8, prior.service, source.service)) break;
             } else {
@@ -51,6 +52,7 @@ fn command(self: *Filter) !void {
         return;
     }
     for (self.sources) |source| {
+        if (!source.visible) continue;
         if (line[0] != '/' or !std.mem.eql(u8, line[1..], source.service)) continue;
         self.selected = source.service;
         try write(1, "  Showing only ");

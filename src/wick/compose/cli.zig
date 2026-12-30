@@ -61,6 +61,7 @@ const Invocation = struct {
     wait_ready: bool = false,
     wait_timeout_s: i64 = 0,
     foreground: bool = false,
+    attach: std.json.ObjectMap = .empty,
     abort_on_exit: bool = false,
     abort_on_failure: bool = false,
     progress: ?report.Mode = null,
@@ -339,9 +340,7 @@ const Invocation = struct {
                 .timestamps => self.commands.timestamps = true,
                 .@"no-up" => self.watch.no_up = true,
                 .quiet => self.watch.quiet = true,
-                .prune => self.watch.prune = if (eq(u8, token.value, "true"))
-                    true
-                else if (eq(u8, token.value, "false")) false else return error.Usage,
+                .prune => try self.setWatchPrune(token.value),
                 .timeout => try self.setStopTimeout(op, token.value),
                 .volumes => self.remove_volumes = true,
                 .rmi => self.remove_images = try @import("remove_images.zig").Mode.parse(token.value),
@@ -352,6 +351,7 @@ const Invocation = struct {
                 .@"abort-on-container-exit", .@"abort-on-container-failure" => {
                     self.setAbort(flag == .@"abort-on-container-failure", token.value);
                 },
+                .attach => try self.attach.put(arena, token.value, .null),
                 .detach => {
                     if (detached) return error.Usage;
                     detached = true;
@@ -366,14 +366,24 @@ const Invocation = struct {
                 .@"wait-timeout" => self.wait_timeout_s =
                     std.fmt.parseInt(i64, token.value, 10) catch return error.Usage,
                 .@"no-deps" => self.selection.dependencies = eq(u8, token.value, "false"),
-                .build, .@"no-build" => {
-                    if (self.builds.mode != .auto) return error.Usage;
-                    self.builds.mode = if (flag == .build) .force else .never;
-                },
+                .build, .@"no-build" => try self.setBuildMode(flag),
                 else => return error.NotYetSupported,
             }
         }
         try self.finishLifecycle(op, detached);
+    }
+
+    fn setWatchPrune(self: *Invocation, value: Str) !void {
+        if (eq(u8, value, "true")) {
+            self.watch.prune = true;
+        } else if (eq(u8, value, "false")) {
+            self.watch.prune = false;
+        } else return error.Usage;
+    }
+
+    fn setBuildMode(self: *Invocation, flag: ComposeFlag) !void {
+        if (self.builds.mode != .auto) return error.Usage;
+        self.builds.mode = if (flag == .build) .force else .never;
     }
 
     fn setAbort(self: *Invocation, failure_only: bool, value: Str) void {
@@ -413,6 +423,10 @@ const Invocation = struct {
     }
 
     fn finishLifecycle(self: *Invocation, op: plan.Command, detached: bool) !void {
+        if (self.attach.count() != 0) {
+            if (detached or self.wait_ready) return error.Usage;
+            if (self.watch.enabled) return error.NotYetSupported;
+        }
         if (self.force_dependencies and self.preserve) return error.Usage;
         if (self.abort_on_exit and self.abort_on_failure) return error.Usage;
         if (self.abort_on_exit or self.abort_on_failure) {
@@ -492,6 +506,11 @@ pub fn run(
         .diagnostic = &diagnostic.location,
         .run_volumes = run_volumes,
     });
+    // Compose v5.8.1 cmd/compose/up.go attachedServices validates against
+    // the selected project, including runtime dependencies, before startup.
+    for (options.attach.keys()) |service| {
+        if (!selection.runtime.contains(service)) return error.UnknownService;
+    }
     const live = beginProgress(&options, result.object.get("name").?.string, environ, colors);
     defer if (live) report.finish();
     if (options.pull) |pull| {
@@ -528,6 +547,7 @@ pub fn run(
             .wait_ready = options.wait_ready,
             .wait_timeout_s = @intCast(@max(0, options.wait_timeout_s)),
             .foreground = options.foreground,
+            .attach = options.attach,
             .abort = if (options.abort_on_exit) .exit else if (options.abort_on_failure)
                 .failure
             else
@@ -1733,4 +1753,26 @@ test "Compose up always-recreate-deps accepts explicit booleans and rejects pres
     var preview: Invocation = .{};
     try preview.parse(arena, &.{ "plan", "--offline", "--always-recreate-deps=true", "app" });
     try t.expect(preview.force_dependencies and preview.preview.offline);
+}
+
+test "Compose up attach accepts repeated service names without selecting startup targets" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "up", "--attach", "web", "--attach=worker", "--attach=web" });
+    try t.expect(cmd.foreground);
+    try t.expectEqual(@as(usize, 2), cmd.attach.count());
+    try t.expect(cmd.attach.contains("web"));
+    try t.expect(cmd.attach.contains("worker"));
+    try t.expectEqual(@as(usize, 0), cmd.selection.targets.count());
+    for ([_]Args{
+        &.{ "up", "--attach" },
+        &.{ "up", "--attach=web", "-d" },
+        &.{ "up", "--wait", "--attach=web" },
+    }) |args| {
+        cmd = .{};
+        try t.expectError(error.Usage, cmd.parse(arena, args));
+    }
 }

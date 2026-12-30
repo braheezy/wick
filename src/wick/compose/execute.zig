@@ -33,6 +33,7 @@ pub const Options = struct {
     wait_ready: bool = false,
     wait_timeout_s: u64 = 0,
     foreground: bool = false,
+    attach: std.json.ObjectMap = .empty,
     abort: @import("ExitEvents.zig").Mode = .none,
     timeout_s: ?u8 = null,
     selection: *const @import("profiles.zig").Selection,
@@ -392,16 +393,7 @@ fn foreground(
     const targets = &options.selection.targets;
     if (!Signals.stopping.load(.acquire)) {
         const stream = @import("stream.zig");
-        const sources = try arena.alloc(stream.LogSource, active.len);
-        for (active, sources) |*entry, *source| {
-            source.* = .{
-                .id = &entry.id,
-                .service = entry.service,
-                .number = entry.number,
-                .abort_selected = targets.count() == 0 or targets.contains(entry.service),
-                .completed = entry.completed,
-            };
-        }
+        const sources = try logSources(arena, active, options);
         abort_code = stream.follow(arena, engine.path, &engine.response, sources, .{
             .follow = true,
             .timestamps = logs.timestamps,
@@ -446,6 +438,34 @@ fn foreground(
         task.done();
     }
     if (failed) return error.StopFailed;
+}
+
+// Compose v5.8.1 pkg/compose/up.go monitors explicit service targets when
+// present, otherwise the attached services. Keep hidden target followers
+// for lifecycle observation without printing their output.
+fn logSources(
+    arena: std.mem.Allocator,
+    active: []const Entry,
+    options: Options,
+) ![]const @import("stream.zig").LogSource {
+    const sources = try arena.alloc(@import("stream.zig").LogSource, active.len);
+    const targets = options.selection.targets;
+    var count: usize = 0;
+    for (active) |*entry| {
+        const visible = options.attach.count() == 0 or options.attach.contains(entry.service);
+        const selected = targets.count() == 0 or targets.contains(entry.service);
+        if (!visible and (targets.count() == 0 or !selected)) continue;
+        sources[count] = .{
+            .id = &entry.id,
+            .service = entry.service,
+            .number = entry.number,
+            .abort_selected = selected,
+            .completed = entry.completed,
+            .visible = visible,
+        };
+        count += 1;
+    }
+    return sources[0..count];
 }
 
 // Detect missing descendants before replacement. The engine repeats

@@ -24,6 +24,22 @@ Run `wick compose up` to follow output from the selected services. Ctrl+C
 or SIGTERM stops those containers in reverse dependency order. Check the
 stopped containers with `wick compose ps -a`. Use `up -d` to detach or
 `up --wait` to return once the services are running or healthy.
+Use `up --attach web --attach worker` to restrict foreground logs to
+those services, including every replica. The flags accept one service
+name each. An explicit attachment must belong to the selected runtime
+project, including dependencies. Startup still reconciles the entire
+selected project. When no startup services are named, the session follows
+only the attached services and returns when those followers finish.
+With explicit startup service targets, Wick also follows hidden targets
+internally for lifecycle observation. Ctrl+C uses the ordinary foreground
+shutdown. The flag conflicts with `--detach` and `--wait`. Combining it
+with `--watch` remains unsupported. The Compose YAML `attach` setting and
+the `--attach-dependencies` and `--no-attach` flags remain unsupported.
+See Compose v5.8.1 `cmd/compose/up.go` and `pkg/compose/up.go`.
+Run `python3 -B src/wick/harness/compose_attach_test.py PATH_TO_WICK`
+for the disposable socket regression, or add `--runtime` for the signed
+runtime test of reuse, replacement and teardown.
+
 With Compose 5.8.1's `up --wait-timeout SECONDS`, a positive timeout
 limits the final readiness phase across all selected replicas. The clock
 starts after reconciliation and dependency gates. Probe progress does
