@@ -11,14 +11,19 @@ for a batch or edit [config.json](config.json) and restart for new defaults.
 Each job keeps its selections through retries, revisions and conflict resolution,
 independent of the global Codex configuration.
 
-1. Edit the suggested batch. Each line is one task. Suggestions pull missing
-   flags from the generated inventory on local main, starting with common
-   workflows. You can also enter a Compose field or a reproducer in plain text.
+1. Edit the suggested batch. Each feature gets one agent and one commit.
+   The preview lists gaps on local main. The agent also sees related command
+   paths that already have support so it can preserve their behavior.
+   For example, `feature: attach`, `docker run -a`, and `docker compose up --attach`
+   select the same assignment. Enter a specific reproducer as plain text
+   to investigate a separate bug.
 2. Choose 1–8 parallel agents and start the batch. Each worker gets a detached
    worktree at the main commit current when it starts. The queue copies an
    existing zig-pkg directory and points the agent at the main checkout's
    kernel directory. Codex runs in workspace-write mode. Network, hardware
    or cache restrictions can leave checks unverified. Read the agent notes.
+   A worker that confirms existing coverage without changing files can report
+   `ALREADY_SUPPORTED` with evidence. These jobs appear as Covered in history.
 3. Review the subject, diff and test results. Request changes in the same
    worktree or accept the commit. Approvals run in click order. You can
    withdraw a waiting approval. Leave main clean and checked out while merging.
@@ -40,6 +45,14 @@ Use this only on a trusted, single-user machine. The loopback server checks
 the browser origin but has no login. Local processes can control it. Jobs
 use local Codex credentials and Git configuration. Git hooks and accepted
 build scripts run on the host. Don't put secrets in tasks or logs.
+
+The queue groups matching flag names across routed commands. It reads redirects
+from Wick's handler registry and command aliases and short options from the
+pinned snapshots. [features.json](features.json) groups related options with
+different names. Workers must inspect shared behavior, cover all applicable
+paths and explain exceptions. Restart after changing the mappings.
+Startup and dispatch skip duplicate pending assignments. Existing worktrees
+and review history remain available.
 
 One dedicated conflict agent runs outside the feature limit. Waiting
 resolutions also use free feature slots before new features start. When

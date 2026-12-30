@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from server import Queue, git
+from server import Queue, feature_prompt, git, task_key, work_key
 
 
 class QueueTest(unittest.TestCase):
@@ -35,6 +35,11 @@ class QueueTest(unittest.TestCase):
 echo "$@" >> "../$(basename "$PWD").args"
 prompt=$(cat)
 feature=$(echo "$prompt" | head -1 | awk '{print $NF}')
+if [ "$feature" = covered ]; then
+    while [ "$1" != "-o" ]; do shift; done
+    printf 'ALREADY_SUPPORTED\nExisting regression covers the workflow.\n' > "$2"
+    exit 0
+fi
 if echo "$prompt" | grep -q 'Resolve the current'; then
     echo resolved > shared
 elif echo "$prompt" | grep -q 'Reviewer feedback: fix'; then
@@ -60,8 +65,9 @@ test ! -f ../fail
 
     def wait(self, job, expected):
         for _ in range(300):
-            if job["state"] not in ("Working", "Merging", "Queued", "Accepted", "Rebasing", "Waiting"):
-                break
+            with self.queue.lock:
+                if job["state"] not in ("Working", "Merging", "Queued", "Accepted", "Rebasing", "Waiting"):
+                    break
             time.sleep(.05)
         self.assertEqual(job["state"], expected, job)
 
@@ -82,6 +88,45 @@ test ! -f ../fail
     def accept(self, job, expected="Merged"):
         self.queue.action(dict(action="accept", id=job["id"], commit=job["commit"]))
         self.wait(job, expected)
+
+    def test_feature_batch(self):
+        q = self.queue
+        titles = ["docker container run -a", "docker run --attach", "docker compose up --attach",
+                  "docker start --attach", "feature: attach", "docker attach --sig-proxy",
+                  "docker container attach --detach-keys", "docker create --attach"]
+        q.action(dict(action="start", batch="\n".join(titles), limit=0))
+        q.action(dict(action="start", batch="docker compose up --no-attach", limit=0))
+        job, = q.jobs.values()
+        prompt = feature_prompt(job["title"], job["scope"])
+        for title in titles:
+            if not title.startswith("feature:"):
+                self.assertIn(title, prompt)
+        self.assertNotIn("docker network create --attachable", prompt)
+        self.assertEqual(task_key("docker container list -n"), "docker ps --last")
+        self.assertEqual(work_key("docker create --dns"), work_key("docker run --dns-opt"))
+        self.assertNotEqual(work_key("docker run --attach"), work_key("docker run --detach"))
+        self.assertNotEqual(work_key("docker run --attach fails on EOF"), work_key("docker run --attach"))
+
+    def test_existing_alias_and_sibling(self):
+        q = self.queue
+        q.action(dict(action="start", batch="docker container attach --sig-proxy", limit=0))
+        original, = q.jobs.values()
+        original.update(state="Merged")
+        q.action(dict(action="start", batch="docker attach --sig-proxy\ndocker run --attach", limit=0))
+        self.assertEqual(len(q.jobs), 2)
+        q.jobs["old"] = dict(title="docker container run -a", state="Queued")
+        q.schedule()
+        self.assertEqual(q.jobs["old"]["state"], "Skipped")
+        self.assertEqual(original["state"], "Merged")
+
+    def test_already_supported(self):
+        q = self.queue
+        q.action(dict(action="start", batch="covered", limit=1))
+        job, = q.jobs.values()
+        self.wait(job, "Covered")
+        self.assertNotIn("commit", job)
+        self.assertFalse(Path(job["path"]).exists())
+        self.assertIn("Existing regression", job["notes"])
 
     def test_generated(self):
         b = self.pair("one\ntwo\none")

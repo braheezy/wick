@@ -38,12 +38,13 @@
   <aside><div id="jobs"></div></aside>
   <article id="batch" hidden>
     <h2>Queue a batch</h2>
-    <p>One feature per line. Each Codex agent gets a separate worktree from local main.</p>
+    <p>One agent per feature. Related flags and aliases share a worktree and a commit.</p>
     <div class="row">
       <label>Model <select id="model"></select></label>
       <label>Effort <select id="effort"></select></label>
     </div>
     <textarea id="tasks" rows="8" spellcheck="false" aria-label="Compatibility tasks"></textarea>
+    <p id="scope" hidden></p>
     <div class="row">
       <button id="suggest">Suggest more</button>
       <input id="gap" list="gaps" placeholder="Find a missing flag…" aria-label="Find a missing flag">

@@ -46,6 +46,7 @@ footer{padding:18px 0}
 .Failed,.Conflict,#error,.error{color:var(--red)}
 .Working,.Merging,.Rebasing{color:#26559a}
 #autoRebase{min-width:0;width:auto;accent-color:var(--green)}
+#scope{white-space:pre-wrap;font-size:13px;line-height:1.6;max-height:12rem;overflow:auto}
 #jobs strong{display:block;padding:12px 18px;background:var(--paper)}
 .Resolving,.Waiting{color:#7626a8}
 textarea{width:100%;resize:vertical;margin:8px 0 14px;font:14px/1.8 Menlo,monospace}

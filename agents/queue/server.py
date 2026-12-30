@@ -17,6 +17,9 @@ import time
 HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / "config.json").read_text())
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT))
+from src.wick.compat.handlers import COMPOSE, DOCKER, REDIRECT
+
 GENERATED = {"agents/COMPAT.md", "src/wick/compat/flags.zig", "src/wick/compat/compose/flags.zig"}
 PRIORITY = """docker container ls --last
 docker compose logs --since
@@ -30,6 +33,99 @@ docker image pull --platform
 docker compose run --volume
 docker container exec --detach
 docker compose start --wait""".splitlines()
+
+
+def task_keys():
+    """Group equivalent CLI entry points without conflating different commands."""
+    keys = {}
+    for prefix, filename in (("docker ", "commands.json"), ("docker compose ", "compose/commands.json")):
+        rows = json.loads((ROOT / "src/wick/compat" / filename).read_text())
+        for command, row in rows.items():
+            path = command.removeprefix(prefix)
+            target = prefix + REDIRECT.get(path, path) if prefix == "docker " and command != "docker" else command
+            parent = command.rpartition(" ")[0]
+            for spelling in [command, *(parent + " " + a for a in row["aliases"] or [])]:
+                keys[spelling] = target
+                for name, flag in row["flags"].items():
+                    key = target + " --" + name
+                    keys[spelling + " --" + name] = key
+                    if flag["short"]:
+                        keys[spelling + " -" + flag["short"]] = key
+    return keys
+
+
+TASK_KEYS = task_keys()
+ALIASES = {k: v for k, v in TASK_KEYS.items() if k != v}
+
+
+def task_key(title):
+    return TASK_KEYS.get(" ".join(title.split()), title)
+
+
+def feature_catalog():
+    families = json.loads((HERE / "features.json").read_text())
+    names = {}
+    for family, flags in families.items():
+        for flag in flags:
+            if flag in names:
+                raise ValueError(f"Duplicate feature mapping for --{flag}")
+            names[flag] = family
+    routes = {"docker " + c for c in DOCKER} | {"docker compose " + c for c in COMPOSE}
+    routes.update(("docker attach", "docker compose attach", "docker compose"))
+    features = {}
+    for key in sorted(set(TASK_KEYS.values())):
+        command, sep, flag = key.partition(" --")
+        if command in ("docker attach", "docker compose attach"):
+            family = "attach"
+        elif sep and command in routes:
+            family = names.get(flag, flag)
+        else:
+            continue
+        features.setdefault(family, []).append(key)
+    return features
+
+
+FEATURES = feature_catalog()
+BY_PATH = {path: name for name, paths in FEATURES.items() for path in paths}
+
+
+def family_of(title):
+    key = task_key(title)
+    name = key.removeprefix("feature: ").removeprefix("--")
+    return name if name in FEATURES else BY_PATH.get(key)
+
+
+def work_key(title):
+    family = family_of(title)
+    return "feature: " + family if family else task_key(title)
+
+
+def feature_prompt(title, scope):
+    paths = []
+    for key in scope:
+        aliases = sorted(k for k, v in ALIASES.items() if v == key)
+        paths.append(" / ".join([key, *aliases]))
+    return f"""Investigate and close the compatibility gap behind this request: {title}
+Command paths to cover together, with aliases on the same line:
+{chr(10).join(paths)}
+Inspect every routed use of this feature in Docker and Compose, including existing
+support. Implement all applicable missing uses together in the initial commit.
+Design the common behavior first, then wire each CLI entry point to it. Include
+companion options and preserve command-specific defaults and semantics.
+If a spelling has unrelated semantics or is out of scope,
+explain the exception. Report implementation and verification per command.
+Start with the user workflow. Follow agents/PLAN.md. Inspect the pinned upstream
+behavior, current implementation, tests and registration before editing. Check
+whether this is already supported, partly supported, or missing in a shared layer.
+If the workflow already works with adequate coverage, return ALREADY_SUPPORTED
+on the first line with evidence below. Do not manufacture a change.
+Trace parsing, defaults, related options,
+validation, execution and observable results. Fix the shared cause where appropriate.
+Include all equivalent command paths and short flags, their regression coverage
+and registration in this same commit. Check sibling commands for shared semantics
+and preserve intentional differences. Avoid unrelated expansion or parser-only credit.
+Run task compat:check and applicable quality checks. Explain scope and remaining limits.
+"""
 
 
 def git(cwd, *args):
@@ -76,7 +172,10 @@ def inventory(root, sha):
             command = title.split(" — ")[0]
             missing = block.partition("**Unsupported**\n\n")[2].partition("\n")[0]
             gaps.extend(prefix + command + " " + f for f in re.findall(r"`(--[\w-]+)`", missing))
-    return scores, list(dict.fromkeys([g for g in PRIORITY if g in gaps] + gaps))
+    unique = {}
+    for gap in [g for g in PRIORITY if g in gaps] + gaps:
+        unique.setdefault(task_key(gap), gap)
+    return scores, list(unique.values())
 
 
 def clean_main(root):
@@ -118,7 +217,31 @@ class Queue:
                 job.update(state="Review")
             if job["state"] in ("Working", "Merging", "Rebasing"):
                 job.update(state="Failed", error="Interrupted. Inspect the worktree before retrying.")
+        self.skip_duplicates()
         self.save()
+
+    def claimed(self):
+        # A historical single-command commit covers its aliases, not every sibling.
+        return {work_key(j["title"]): j["title"] for j in self.jobs.values()
+                if j["state"] not in ("Skipped", "Queued", "Merged", "Covered")}
+
+    def completed(self):
+        return {task_key(j["title"]) for j in self.jobs.values()
+                if j["state"] in ("Merged", "Covered")}
+
+    def skip_duplicates(self):
+        claimed = self.claimed()
+        completed = self.completed()
+        for job in self.jobs.values():
+            if job["state"] != "Queued":
+                continue
+            title = job["title"]
+            key = work_key(title)
+            if not job.get("retry_from") and (key in claimed or task_key(title) in completed):
+                job.update(state="Skipped", notes="Already covered by " + claimed.get(key, task_key(title)))
+            else:
+                claimed[key] = title
+                job.setdefault("scope", FEATURES.get(family_of(title), [task_key(title)]))
 
     def save(self):
         tmp = self.file.with_suffix(".tmp")
@@ -146,8 +269,15 @@ class Queue:
                         if j["id"] == selected:
                             staged_diff = patch
                 jobs.append(j)
-            used = {j["title"] for j in self.jobs.values() if j["state"] != "Skipped"}
-            data = dict(main=sha, scores=self.scores, gaps=[g for g in self.gaps if g not in used],
+            used = {work_key(j["title"]) for j in jobs if j["state"] not in ("Merged", "Skipped", "Covered")}
+            completed = self.completed()
+            groups = {}
+            for gap in self.gaps:
+                key = work_key(gap)
+                if key not in used and task_key(gap) not in completed and key not in completed:
+                    groups.setdefault(key, []).append(gap)
+            data = dict(main=sha, scores=self.scores, aliases=ALIASES, families=BY_PATH,
+                        groups=groups, gaps=list(groups),
                         limit=self.limit, resolver=True, cancelQueued=True, config=CONFIG, jobs=jobs)
             data["autoRebase"] = self.auto_rebase
             data["check"] = self.check.copy()
@@ -204,9 +334,13 @@ class Queue:
                 if limit and self.rebase_preference is None:
                     self.auto_rebase = True
                 self.limit = limit
+                used = {work_key(j["title"]) for j in self.jobs.values()
+                        if j["state"] not in ("Merged", "Skipped", "Covered")}
+                completed = self.completed()
                 for title in titles:
-                    if any(j["title"] == title and j["state"] != "Skipped" for j in self.jobs.values()):
+                    if work_key(title) in used or task_key(title) in completed or work_key(title) in completed:
                         continue
+                    used.add(work_key(title))
                     key = secrets.token_hex(6)
                     self.jobs[key] = dict(id=key, title=title, state="Queued", path=str(self.home / key),
                                           model=model, effort=effort)
@@ -292,6 +426,7 @@ class Queue:
                     threading.Thread(target=self.rebase, args=(job, base)).start()
 
     def schedule(self):
+        self.skip_duplicates()
         if self.accepted and self.check["state"] != "Running" and not any(j["state"] == "Merging" for j in self.jobs.values()):
             job = self.accepted.pop(0)
             job.update(state="Merging")
@@ -345,10 +480,7 @@ provisioning. The queue regenerates tables and reports. Missing runtime tests
 are not a blocker. Report the resolution and any outstanding verification.
 """
             else:
-                prompt = f"""Implement exactly this Wick compatibility gap: {job['title']}
-Follow agents/PLAN.md, use the pinned inventory and add focused regression coverage.
-Run task compat:check and applicable quality checks.
-"""
+                prompt = feature_prompt(job["title"], job.get("scope", [task_key(job["title"])]))
             prompt += f"""Follow AGENTS.md. Stay in this worktree. Do not commit, switch branches,
 merge, push, or edit Git metadata. The queue stages and commits your files.
 Use disposable engines only. Shared read-only kernels: {self.root}/zig-out/share/wick.
@@ -389,6 +521,12 @@ If blocked or incomplete begin with BLOCKED instead.
             if job.get("conflict"):
                 with (self.home / (key + ".log")).open("ab") as log:
                     self.regenerate(tree, log)
+            if subject == "ALREADY_SUPPORTED" and not job.get("commit"):
+                if git(tree, "status", "--porcelain") or not notes.strip():
+                    raise ValueError("Already supported requires a clean tree and evidence.")
+                git(self.root, "worktree", "remove", str(tree))
+                self.finish(job, "Covered", notes=notes.strip())
+                return
             git(tree, "add", "-A")
             git(tree, "diff", "--cached", "--check", job["base"])
             if not git(tree, "diff", "--cached", "--name-only", job["base"]):

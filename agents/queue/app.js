@@ -59,10 +59,11 @@ async function refresh() {
       }
     }
     if (!state || next.gaps.join() !== state.gaps.join()) {
-      $("gaps").replaceChildren(...next.gaps.map(g => new Option(g, g)));
+      $("gaps").replaceChildren(...next.gaps.map(g => new Option(next.groups?.[g]?.join(", ") || g, g)));
     }
     const first = !state;
     state = next;
+    if (first || !selected) preview();
     if (first && active().length) return select(active()[0].id);
     if (first) suggest();
     render();
@@ -92,7 +93,7 @@ function rebaseProgress(job) {
   return job.target === job.base ? "Rebased onto " + job.base.slice(0,8) : "";
 }
 function active() {
-  return state.jobs.filter(j => !["Merged","Skipped"].includes(j.state));
+  return state.jobs.filter(j => !["Merged","Skipped","Covered"].includes(j.state));
 }
 function select(id) {
   selected = id;
@@ -158,7 +159,12 @@ function render() {
     const s = job.state;
     const status = displayStatus(job);
     $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),status),el("h2",job.subject || job.title));
-    if (s !== "Merged") $("summary").append(el("code",job.path));
+    if (!["Merged","Covered"].includes(s)) $("summary").append(el("code",job.path));
+    if (job.scope?.length > 1) {
+      const scope = el("details","");
+      scope.append(el("summary","Feature scope"),el("pre",job.scope.join("\n")));
+      $("summary").append(scope);
+    }
     if (job.notes) $("summary").append(el("p",job.notes));
     if (s === "Accepted") $("summary").append(el("p","Waiting for the current check or merge to finish."));
     if (progress) $("summary").append(el("p",progress));
@@ -210,14 +216,34 @@ function render() {
     else if (bottom) box.scrollTop = box.scrollHeight;
   }
 }
+function workKey(line) {
+  const text = line.trim().replace(/\s+/g," ");
+  const path = state.aliases?.[text] || text;
+  const family = state.families?.[path];
+  if (family) return "feature: " + family;
+  const key = "feature: " + path.replace(/^--/,"");
+  return state.groups?.[key] ? key : path;
+}
+function preview() {
+  if (!state) return;
+  const keys = new Set($("tasks").value.split("\n").filter(t => t.trim()).map(workKey));
+  const lines = [...keys].map(k => {
+    const gaps = state.groups?.[k];
+    return gaps ? k + " — " + gaps.join(", ") : k;
+  });
+  $("scope").textContent = lines.join("\n");
+  $("scope").hidden = !lines.length;
+}
+$("tasks").oninput = preview;
 function append(lines) {
   $("tasks").value = [$("tasks").value.trim(), ...lines].filter(Boolean).join("\n");
+  preview();
 }
 function suggest() {
   const lines = $("tasks").value.split("\n");
-  const seen = new Set(lines.concat(active().map(j => j.title)).map(g => g.split(" --")[0]));
+  const seen = new Set(lines.concat(active().map(j => j.title)).map(workKey));
   const suggestions = state.gaps.filter(g => {
-    const cmd = g.split(" --")[0];
+    const cmd = workKey(g);
     if (seen.has(cmd)) return false;
     seen.add(cmd);
     return true;
@@ -234,9 +260,11 @@ $("run").onclick = async () => {
   const batch = $("tasks").value.trim();
   if (!batch) return error("Enter a feature to queue.");
   if (await start(batch)) {
+    const requested = new Set(batch.split("\n").map(workKey));
+    const first = active().find(j => requested.has(workKey(j.title)));
+    if (!first) return error("These tasks are already covered. Describe a specific missing behavior to reopen the work.");
     $("tasks").value = "";
-    const first = active().find(j => j.title === batch.split("\n")[0].trim());
-    if (first) select(first.id);
+    select(first.id);
   }
 };
 $("limit").onchange = () => { if (state.limit) start(); };
