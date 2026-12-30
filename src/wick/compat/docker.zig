@@ -28,6 +28,7 @@ pub const Attachment = struct {
     target: Str,
     interactive: bool,
     keys: Str,
+    sig_proxy: bool = false,
 };
 
 pub const StartAttachment = struct {
@@ -170,6 +171,7 @@ fn attachmentOptions(arena: std.mem.Allocator, target: schema.Command, args: Arg
     return .{
         .target = names.items[0],
         .interactive = !(options.@"no-stdin" orelse false),
+        .sig_proxy = options.@"sig-proxy" orelse true,
         .keys = try @import("../runtime/detach_keys.zig").parse(
             arena,
             options.@"detach-keys" orelse "",
@@ -416,6 +418,23 @@ test "Docker attach keys use the final flag and remain scoped to attach" {
     }));
     try t.expectError(error.ExpectedContainer, parse(a, &.{ "attach", "one", "two" }));
     try t.expectError(error.NotYetSupported, parse(a, &.{ "run", "--detach-keys=a", "alpine" }));
+}
+
+test "Docker attach signal proxy defaults on and the final boolean wins" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    try t.expect((try parse(a, &.{ "attach", "demo" })).attachment.?.sig_proxy);
+    try t.expect(!(try parse(a, &.{
+        "container", "attach", "demo", "--sig-proxy=false",
+    })).attachment.?.sig_proxy);
+    try t.expect((try parse(a, &.{
+        "attach", "--sig-proxy=false", "demo", "--sig-proxy",
+    })).attachment.?.sig_proxy);
+    try t.expectError(error.NotYetSupported, parse(a, &.{
+        "run", "--sig-proxy=false", "alpine",
+    }));
 }
 
 // The path belongs to the client and must never be forwarded as process argv.

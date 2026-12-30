@@ -368,6 +368,24 @@ Run `python3 -B src/wick/harness/docker_attach_detach_keys_test.py zig-out/bin/w
 for disposable socket and PTY checks. Add `--runtime` with a signed runtime
 for the native and stock Docker reattachment regression.
 
+### Docker attach signal proxy
+
+`wick attach` and `wick container attach` default to `--sig-proxy=true`.
+On non-TTY attachments, the client forwards received signals through
+Engine API v1.52 ContainerKill using the inspected container ID and signal
+name, including with `--no-stdin`. Explicit `--sig-proxy=false` leaves local
+signal handling in effect. TTY attachments rely on terminal input for
+control characters and do not install the proxy. Docker CLI 29.10.2
+`cli/command/container/attach.go` and `signals.go` define these rules.
+The proxy skips CHLD, PIPE and URG. Host hardware faults and fault signals
+that Darwin cannot distinguish from hardware faults terminate the client.
+Failed kill requests, including signals without a Linux equivalent, do not
+interrupt attachment.
+
+Non-TTY running attachments remain unsupported by Wick's engine. Run
+`python3 -B src/wick/harness/docker_attach_sig_proxy_test.py zig-out/bin/wick`
+for disposable Engine API socket coverage of forwarding and exit status.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys

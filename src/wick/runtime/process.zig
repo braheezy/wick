@@ -16,6 +16,7 @@ tty: bool = false,
 stdin: bool = false,
 detach: bool = false,
 detach_keys: Str = "",
+sig_proxy: bool = false,
 remove: bool = false,
 pull_policy: @import("pull_policy.zig").Policy = .missing,
 name: Str = "",
@@ -209,6 +210,7 @@ fn attachContainer(
         .tty = obj.Config.Tty,
         .stdin = obj.Config.OpenStdin and attachment.interactive,
         .detach_keys = attachment.keys,
+        .sig_proxy = attachment.sig_proxy,
         .remove = obj.HostConfig.AutoRemove,
     };
     return options.foreground(a, path, id, r, start);
@@ -302,6 +304,11 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
 
 pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, start: bool) !u8 {
     const prefix = try fmt(a, "/containers/{s}", .{id});
+    const proxy = if (o.sig_proxy and !o.tty)
+        try @import("signal_proxy.zig").init(a, path, id)
+    else
+        null;
+    defer if (proxy) |p| p.deinit();
     const term = if (o.tty) try Terminal.init(path, prefix, o.stdin) else null;
     defer if (term) |t| t.deinit();
     const fd = try r.post(path, id, if (o.stdin) "/attach?stream=1&stdin=1&stdout=1&stderr=1" else "/attach?stream=1&stdout=1&stderr=1", "", 101);
