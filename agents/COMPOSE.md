@@ -807,7 +807,9 @@ ExecInspect, ContainerAttach and ContainerWait.
   Name, Project, Service and State. The disposable runtime regression is
   `python3 -B src/wick/harness/compose_ps_filter_test.py PATH_TO_WICK`.
 - `logs` reads retained output and `-f` follows the selected containers
-  concurrently. `--since TIME` includes lines at or after a shared cutoff.
+  concurrently. `--dry-run` before or after `logs` still reads the Engine
+  and streams output, as in Docker Compose v5.8.1. Explicit `--dry-run=false`
+  remains unsupported. `--since TIME` includes lines at or after a shared cutoff.
   Use a duration such as `42m` or `1h30m`, nonnegative Unix seconds, or a UTC
   timestamp ending in `Z` copied from `logs -t`. Timestamps accept up to nine
   fractional digits. Local dates, numeric zone offsets and `--until` remain

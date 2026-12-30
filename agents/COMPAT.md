@@ -164,15 +164,15 @@ None
 </details>
 
 <details>
-<summary>logs — 7 of 9 flags accepted</summary>
+<summary>logs — 8 of 9 flags accepted</summary>
 
 **Accepted**
 
-`--follow`, `--index`, `--no-color`, `--no-log-prefix`, `--since`, `--tail`, `--timestamps`
+`--dry-run`, `--follow`, `--index`, `--no-color`, `--no-log-prefix`, `--since`, `--tail`, `--timestamps`
 
 **Unsupported**
 
-`--dry-run`, `--until`
+`--until`
 
 </details>
 

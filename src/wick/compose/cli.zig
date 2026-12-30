@@ -180,7 +180,7 @@ const Invocation = struct {
         };
         switch (op) {
             .logs, .ps, .exec, .run => {
-                if (self.dry) return error.Usage;
+                if (self.dry and op != .logs) return error.Usage;
                 try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
                 if (self.commands.build) self.builds.mode = .force;
                 // Compose v5.8.1 pkg/compose/run.go startDependencies:
@@ -806,6 +806,23 @@ test "Compose global and command shorthands use separate scopes" {
     cmd = .{};
     try cmd.parse(storage.allocator(), &.{ "watch", "--build", "--prune", "--prune=false", "--quiet" });
     try t.expect(cmd.watch.quiet and !cmd.watch.prune and cmd.builds.mode == .force);
+}
+
+test "Compose logs accepts inherited dry-run in either flag position" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    for ([_]Args{
+        &.{ "--dry-run", "logs", "api", "-f" },
+        &.{ "logs", "--dry-run", "api", "-f" },
+        &.{ "logs", "api", "--dry-run=true", "-f" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(storage.allocator(), args);
+        try std.testing.expectEqual(plan.Command.logs, cmd.command.?);
+        try std.testing.expect(cmd.commands.follow);
+        try std.testing.expect(cmd.selection.targets.contains("api"));
+        try std.testing.expect(!cmd.offline());
+    }
 }
 
 test "Compose run only rebuilds and publishes when requested before the service" {

@@ -103,9 +103,9 @@ def log_frame(fd, payload):
     return struct.pack(">B3xI", fd, len(payload)) + payload
 
 
-def exercise_logs(binary, cwd, listener, flags=(), mode="auto", tty=1):
+def exercise_logs(binary, cwd, listener, flags=(), mode="auto", tty=1, global_flags=()):
     env = dict(HOME=str(cwd), TERM="xterm-256color", DOCKER_HOST=f"unix://{cwd}/sock")
-    command = [binary, "compose", "-p", "demo", "--progress", mode, "logs", *flags]
+    command = [binary, "compose", "-p", "demo", "--progress", mode, *global_flags, "logs", *flags]
     containers = []
     for i, (name, number) in enumerate([("db", 1), ("web", 12)]):
         owner = dict(project="demo", service=name, number=number, hash="c"*64)
@@ -120,7 +120,9 @@ def exercise_logs(binary, cwd, listener, flags=(), mode="auto", tty=1):
                     conn.sendall(json.dumps(dict(containers=containers, images=[], volumes=False,
                                                  publish=False, export_path=None, writable=False)).encode())
                 for record in containers:
-                    with respond(listener, b"/containers/" + record["id"].encode() + b"/logs?") as conn:
+                    requests = []
+                    with respond(listener, b"/containers/" + record["id"].encode() + b"/logs?", requests) as conn:
+                        assert (b"follow=true" in requests[0]) == ("-f" in flags)
                         conn.sendall(log_frame(1, b"he") + log_frame(2, b"warn\n") +
                                      log_frame(1, b"llo\nagain\n"))
                 result = list(proc.communicate(timeout=5))
@@ -237,6 +239,8 @@ if __name__ == "__main__":
         (home / "compose.yaml").write_text("services: {db: {image: alpine}, web: {image: alpine}}\n")
         exercise_logs(binary_path, home, server)
         exercise_logs(binary_path, home, server, tty=2)
+        exercise_logs(binary_path, home, server, flags=["--dry-run", "-f"], tty=0)
+        exercise_logs(binary_path, home, server, global_flags=["--dry-run"], tty=0)
         exercise_logs(binary_path, home, server, flags=["--no-color"])
         exercise_logs(binary_path, home, server, flags=["--no-log-prefix"])
         exercise_logs(binary_path, home, server, mode="plain")

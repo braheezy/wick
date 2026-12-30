@@ -596,7 +596,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .@"dry-run", .kind = .boolean },
+            .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
             .{ .id = .follow, .kind = .boolean, .handled = true, .short = 'f' },
             .{ .id = .index, .kind = .signed, .handled = true },
             .{ .id = .@"log-filter", .kind = .boolean, .handled = true },

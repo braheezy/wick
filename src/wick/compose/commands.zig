@@ -71,6 +71,8 @@ pub const Options = struct {
                 },
                 .filter => filter = value,
                 .index => try self.setIndex(value),
+                // Compose v5.8.1 pkg/compose/logs.go: dry-run still reads logs.
+                .@"dry-run" => {},
                 .follow => self.follow = true,
                 .@"log-filter" => self.log_filter = true,
                 .@"no-log-prefix" => self.prefix = false,
