@@ -16,6 +16,7 @@ from parity_bench import Bench, MATRIX, summary
 
 ROOT = Path(__file__).resolve().parents[3]
 WICK = ROOT / "zig-out/bench-runtime/bin/wick"
+KIRI_DISK_GIB = 16
 ENGINES = ("colima", "wick", "kiri")
 NAMES = sum(MATRIX.values(), ())
 
@@ -37,8 +38,16 @@ def kiri_hvf(home, log):
     # enabled_by_env. The daemon reads the switch, not the Docker client.
     path = home / ".kiri/run/docker.sock"
     path.parent.mkdir(parents=True)
+    # Kiri 0.3.4 docs/development.md, VM disk and swap. KIRI_DISK_GB
+    # only grows the 64 GiB template. Supply a fresh sparse ext4 filesystem.
+    disk = home / "data/vm/data.img"
+    disk.parent.mkdir(parents=True)
+    with disk.open("xb") as image:
+        image.truncate(KIRI_DISK_GIB << 30)
+    subprocess.run(["mke2fs", "-q", "-t", "ext4", str(disk)], check=True, timeout=60)
     env = dict(PATH=os.environ["PATH"], HOME=str(home), KIRI_DATA_DIR=str(home / "data"),
-               KIRI_SOCKET=str(path), KIRI_VMM="hvf", KIRI_MEMORY_MIB="8192", KIRI_CPUS="2")
+               KIRI_SOCKET=str(path), KIRI_VMM="hvf", KIRI_MEMORY_MIB="8192", KIRI_CPUS="2",
+               KIRI_DISK_GB=str(KIRI_DISK_GIB))
     with log.open("x") as stream:
         proc = subprocess.Popen(["kiri", "daemon"], env=env, stdout=stream, stderr=stream)
         try:
@@ -52,6 +61,8 @@ def kiri_hvf(home, log):
                 raise TimeoutError("Kiri socket missing")
             subprocess.run(["kiri", "engine", "start"], env=env, check=True, timeout=120)
             try:
+                if disk.stat().st_size != KIRI_DISK_GIB << 30:
+                    raise RuntimeError("Unexpected Kiri benchmark disk capacity")
                 yield str(path), None
             finally:
                 subprocess.run(["kiri", "engine", "stop"], env=env, check=True, timeout=60)
@@ -164,7 +175,7 @@ def metadata():
     return dict(date=date.today().isoformat(), host=read("sysctl", "-n", "machdep.cpu.brand_string"),
                 wick=read("git", "rev-parse", "--short", "HEAD"),
                 docker=read("docker", "--version").split()[2].rstrip(","),
-                kiri=read("kiri", "--version").split()[-1],
+                kiri=read("kiri", "--version").split()[-1], kiri_disk_gib=KIRI_DISK_GIB,
                 colima=read("colima", "version").splitlines()[0].split()[-1],
                 iperf=read("iperf3", "--version").splitlines()[0].split()[1])
 
@@ -181,6 +192,8 @@ def main():
     for tool in ("docker", "docker-buildx", "iperf3", "kiri", "colima"):
         if not shutil.which(tool):
             raise SystemExit(f"Missing {tool}")
+    if args.engine in (None, "kiri") and not shutil.which("mke2fs"):
+        raise SystemExit("Missing mke2fs from e2fsprogs")
     if not args.engine:
         with (args.output / "run.json").open("x") as f:
             json.dump(metadata(), f)

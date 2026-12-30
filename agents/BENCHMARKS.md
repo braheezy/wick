@@ -1125,6 +1125,12 @@ It starts a dedicated Kiri daemon with `KIRI_VMM=hvf`, `KIRI_CPUS=2` and
 `KIRI_MEMORY_MIB=8192`, then checks the daemon log for HVF. It leaves the
 default Colima profile, Docker context and regular Kiri daemon alone.
 
+New HVF runs use `mke2fs` from e2fsprogs to format a fresh sparse 16 GiB
+ext4 image inside the temporary home. This differs from historical runs with
+Kiri’s 64 GiB template and can affect storage performance. Kiri 0.3.4 can
+still report a 64 GB limit. The harness checks the file size after startup.
+The temporary home is removed after the run.
+
 The task retains local raw logs under `zig-out`, collects the numeric samples
 and updates both Markdown tables, Pages and the downloadable CSV. Check failed
 workloads in the logs before committing. Use `task benchmarks:render` to

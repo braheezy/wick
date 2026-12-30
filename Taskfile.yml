@@ -63,6 +63,13 @@ tasks:
     cmds:
       - python3 -B site/build.py
 
+  compat:queue:
+    desc: Open the local Docker and Compose worktree review queue
+    vars:
+      PORT: '{{.PORT | default "8092"}}'
+    cmds:
+      - python3 -B agents/queue/server.py {{.PORT | shellQuote}}
+
   compat:check:
     desc: Check pinned inventories, generated reports and Compose config parity
     cmds:

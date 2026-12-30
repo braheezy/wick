@@ -1,0 +1,204 @@
+const $ = id => document.getElementById(id);
+let state, selected = "", tab = "", generation = 0, lastJobs, lastOutput, lastSummary;
+function el(tag, text, cls = "") {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = cls;
+  return node;
+}
+function error(message) {
+  $("error").textContent = message;
+  $("error").hidden = !message;
+}
+async function refresh() {
+  const version = ++generation;
+  try {
+    const res = await fetch("/state?" + selected);
+    const next = await res.json();
+    if (version !== generation) return;
+    if (!next.config) {
+      error("Previous server running. Restart task compat:queue after active work finishes, then reload to choose a model and effort.");
+      $("model").parentElement.hidden = $("effort").parentElement.hidden = true;
+      $("run").disabled = true;
+    } else if (!state || !state.config) {
+      $("model").parentElement.hidden = $("effort").parentElement.hidden = false;
+      $("run").disabled = false;
+      error("");
+      for (const key of ["model","effort"]) {
+        for (const value of next.config[key+"s"]) $(key).add(new Option(value, value));
+        $(key).value = next.config[key];
+      }
+    }
+    if (next.limit) $("limit").value = next.limit;
+    if (!state || state.main !== next.main) {
+      $("main").textContent = "main · " + next.main.slice(0, 8);
+      $("scores").replaceChildren();
+      for (const [name, rows] of Object.entries(next.scores)) {
+        rows.forEach(([n, total], i) => {
+          const block = el("div", name + (i ? " flags" : rows.length === 1 ? " fields" : " commands"), "score");
+          const line = el("div", " / " + total);
+          line.prepend(el("b", n));
+          const bar = el("progress", "");
+          bar.max = total;
+          bar.value = n;
+          block.append(line, bar);
+          $("scores").append(block);
+        });
+      }
+    }
+    if (!state || next.gaps.join() !== state.gaps.join()) {
+      $("gaps").replaceChildren(...next.gaps.map(g => new Option(g, g)));
+    }
+    const first = !state;
+    state = next;
+    if (first && active().length) return select(active()[0].id);
+    if (first) suggest();
+    render();
+  } catch (e) {
+    error("Queue unavailable. Check the local server. " + e.message);
+  }
+}
+async function post(action, options = {}) {
+  error("");
+  try {
+    const res = await fetch("/action", {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action, id:selected, ...options})});
+    if (!res.ok) throw Error((await res.json()).error);
+    await refresh();
+    return true;
+  } catch (e) { error(e.message); return false; }
+}
+function active() {
+  return state.jobs.filter(j => !["Merged","Skipped"].includes(j.state));
+}
+function select(id) {
+  selected = id;
+  state.diff = state.log = "";
+  tab = "";
+  $("feedback").value = "";
+  $("revise").hidden = true;
+  lastSummary = lastOutput = null;
+  render();
+  refresh();
+}
+function render() {
+  const jobs = active(), count = s => state.jobs.filter(j => j.state === s).length;
+  $("counts").textContent = [count("Working")+" running",count("Queued")+" queued",
+    count("Review")+" to review",count("Merged")+" merged"].join("  ·  ");
+  $("pause").hidden = !jobs.length;
+  $("pause").textContent = state.limit ? "Pause queue" : "Resume queue";
+  $("pause").title = "Running agents continue. Pause prevents new starts.";
+  $("cancel").hidden = !count("Queued");
+  $("cancel").textContent = "Cancel queued (" + count("Queued") + ")";
+  $("cancel").disabled = !state.cancelQueued && !!state.limit;
+  $("cancel").title = $("cancel").disabled ? "Pause the queue first on this server" : "Keep running agents and reviews";
+  $("new").hidden = !selected;
+  const key = JSON.stringify([state.jobs, selected]);
+  if (key !== lastJobs) {
+    lastJobs = key;
+    const history = el("details", "");
+    history.open = !!$("jobs").querySelector("details[open]");
+    history.append(el("summary","History (" + (state.jobs.length - jobs.length) + ")"));
+    $("jobs").replaceChildren();
+    if (!jobs.length) $("jobs").append(el("p","No pending work. Edit the suggested gaps or enter a failing workflow."));
+    for (const j of state.jobs) {
+      const b = el("button",j.title);
+      b.prepend(el("small", j.state + (j.commit ? " · "+j.commit.slice(0,8) : ""),j.state));
+      b.setAttribute("aria-current",j.id === selected);
+      b.onclick = () => select(j.id);
+      (jobs.includes(j) ? $("jobs") : history).append(b);
+    }
+    if (history.childElementCount > 1) $("jobs").append(history);
+  }
+  const job = state.jobs.find(j => j.id === selected);
+  $("batch").hidden = !!job;
+  $("review").hidden = !job;
+  if (!job) return;
+  if (JSON.stringify(job) !== lastSummary) {
+    lastSummary = JSON.stringify(job);
+    const s = job.state;
+    $("summary").replaceChildren(el("p",[s,job.title,job.model,job.effort].join(" · "),s),el("h2",job.subject || job.title));
+    if (s !== "Merged") $("summary").append(el("code",job.path));
+    if (job.notes) $("summary").append(el("p",job.notes));
+    if (s === "Accepted") $("summary").append(el("p","Waiting for the previous merge to finish."));
+    if (s === "Merging") $("summary").append(el("p","Checking compatibility against local main…"));
+    if (job.error) $("summary").append(el("p",job.error,"error"));
+    $("actions").replaceChildren();
+    function button(label, fn, cls) {
+      const b = el("button",label,cls);
+      b.onclick = fn;
+      $("actions").append(b);
+    }
+    if (s === "Review") {
+      button("Accept into main", () => post("accept",{commit:job.commit}),"primary");
+      button("Request changes", () => { $("revise").hidden = false; $("feedback").focus(); });
+    } else $("revise").hidden = true;
+    if (s === "Failed" || s === "Conflict")
+      button(job.conflict ? "Handle merge conflict" : "Retry agent", () => post("retry"),"primary");
+    if (s === "Working") button("Stop agent", () => post("stop"));
+    if (s === "Accepted") button("Withdraw approval", () => post("withdraw"));
+    if (["Queued","Failed","Conflict","Review"].includes(s)) button("Skip", () => post("skip"));
+  }
+  const showDiff = tab !== "log" && !!state.diff;
+  $("diff").disabled = !state.diff;
+  $("diff").setAttribute("aria-pressed",showDiff);
+  $("log").setAttribute("aria-pressed",!showDiff);
+  const output = (showDiff ? state.diff : state.log) || "Waiting for output…";
+  if (lastOutput !== output) {
+    lastOutput = output;
+    const box = $("output");
+    const bottom = box.scrollHeight - box.clientHeight - box.scrollTop < 20;
+    if (showDiff) box.replaceChildren(...output.split("\n").map(line =>
+      el("span",line,line.startsWith("+") ? "plus" : line.startsWith("-") ? "minus" : "")));
+    else box.textContent = output;
+    if (showDiff) box.scrollTop = 0;
+    else if (bottom) box.scrollTop = box.scrollHeight;
+  }
+}
+function append(lines) {
+  $("tasks").value = [$("tasks").value.trim(), ...lines].filter(Boolean).join("\n");
+}
+function suggest() {
+  const lines = $("tasks").value.split("\n");
+  const seen = new Set(lines.concat(active().map(j => j.title)).map(g => g.split(" --")[0]));
+  const suggestions = state.gaps.filter(g => {
+    const cmd = g.split(" --")[0];
+    if (seen.has(cmd)) return false;
+    seen.add(cmd);
+    return true;
+  });
+  append(suggestions.slice(0, 6));
+}
+function start(batch = "", limit = Number($("limit").value)) {
+  return post("start", {batch,limit,model:$("model").value,effort:$("effort").value});
+}
+$("suggest").onclick = suggest;
+$("add").onclick = () => { append([$("gap").value.trim()]); $("gap").value = ""; };
+$("new").onclick = () => { select(""); if (!$("tasks").value) suggest(); };
+$("run").onclick = async () => {
+  const batch = $("tasks").value.trim();
+  if (!batch) return error("Enter a feature to queue.");
+  if (await start(batch)) {
+    $("tasks").value = "";
+    const first = active().find(j => j.title === batch.split("\n")[0].trim());
+    if (first) select(first.id);
+  }
+};
+$("limit").onchange = () => { if (state.limit) start(); };
+$("cancel").onclick = async () => {
+  const ids = state.jobs.filter(j => j.state === "Queued").map(j => j.id);
+  if (!ids.length || !confirm(`Cancel ${ids.length} queued task(s)? Running agents and reviews will continue.`)) return;
+  if (state.cancelQueued) {
+    await post("cancelQueued", {ids});
+  } else {
+    // Support paused batches on the original server without restarting live agents.
+    for (const id of ids) {
+      if (state.limit || !await post("skip", {id})) break;
+    }
+  }
+};
+$("pause").onclick = () => state.limit ? start("",0) : start();
+$("send").onclick = () => post("retry",{feedback:$("feedback").value});
+for (const id of ["log","diff"]) $(id).onclick = () => {tab = id; render();};
+refresh();
+setInterval(refresh,2500);

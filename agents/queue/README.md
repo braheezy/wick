@@ -1,0 +1,48 @@
+# Local compatibility queue
+
+Run `task compat:queue` from the main checkout and open
+[127.0.0.1:8092](http://127.0.0.1:8092). Override the port with
+`task compat:queue PORT=8093`. Use Python 3.9+, a signed-in Codex CLI,
+a configured Git identity, and the usual Wick build tools. Run
+`task compat:check` once to warm the local Zig dependencies.
+
+The batch form defaults to `gpt-6.2-sol` with `medium` effort. Change either
+for a batch or edit [config.json](config.json) and restart for new defaults.
+Each job keeps its selections through retries, revisions and conflict resolution,
+independent of the global Codex configuration.
+
+1. Edit the suggested batch. Each line is one task. Suggestions pull missing
+   flags from the generated inventory on local main, starting with common
+   workflows. You can also enter a Compose field or a reproducer in plain text.
+2. Choose 1–8 parallel agents and start the batch. Each worker gets a detached
+   worktree at the main commit current when it starts. The queue copies an
+   existing zig-pkg directory and points the agent at the main checkout's
+   kernel directory. Codex runs in workspace-write mode. Network, hardware
+   or cache restrictions can leave checks unverified. Read the agent notes.
+3. Review the subject, diff and test results. Request changes in the same
+   worktree or accept the commit. Approvals run in click order. You can
+   withdraw a waiting approval. Leave main clean and checked out while merging.
+4. The queue replays stale patches in the job worktree, regenerates tables
+   and reports, and runs `task compat:check` before fast-forwarding local main.
+   A source conflict stops that job. **Handle merge conflict** asks an agent
+   to resolve it and returns the result for another review. Nothing is pushed.
+
+Use this only on a trusted, single-user machine. The loopback server checks
+the browser origin but has no login. Local processes can control it. Jobs
+use local Codex credentials and Git configuration. Git hooks and accepted
+build scripts run on the host. Don't put secrets in tasks or logs.
+
+**Pause queue** prevents new starts. **Cancel queued** moves waiting tasks to
+skipped history and restores pending revisions to their prior state. Active workers and approved merges
+continue. Closing the tab leaves the server running. Ctrl-C stops agents,
+cancels waiting approvals and lets a merge in progress finish. Restarting
+leaves the queue paused. Inspect interrupted work before retrying.
+
+State, recent agent responses, logs and worktrees live in a private sibling
+directory named `.wick-compat-queue` for a checkout named `wick`. Successful
+merges remove their worktrees. Skip retains files for manual inspection.
+After checking a skipped tree, use `git worktree remove <path>` to reclaim
+disk space. Logs remain in the sibling directory.
+
+Run `python3 -B agents/queue/test.py` for disposable Git integration tests.
+They use stand-ins for Codex and Task and never touch the real branch.

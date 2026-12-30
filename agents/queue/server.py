@@ -1,0 +1,384 @@
+"""Local, single-user compatibility review queue. Run with task compat:queue."""
+import fcntl
+import http.server
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+
+HERE = Path(__file__).resolve().parent
+CONFIG = json.loads((HERE / "config.json").read_text())
+ROOT = HERE.parents[1]
+GENERATED = {"agents/COMPAT.md", "src/wick/compat/flags.zig", "src/wick/compat/compose/flags.zig"}
+PRIORITY = """docker container ls --last
+docker compose logs --since
+docker image ls --digests
+docker compose up --wait-timeout
+docker network ls --no-trunc
+docker compose config --output
+docker container run --cidfile
+docker compose ps --filter
+docker image pull --platform
+docker compose run --volume
+docker container exec --detach
+docker compose start --wait""".splitlines()
+
+
+def git(cwd, *args):
+    p = subprocess.run(["git", *args], cwd=cwd, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, text=True, errors="replace", timeout=90)
+    if p.returncode:
+        raise RuntimeError(p.stderr.strip() or p.stdout.strip() or "Git command failed")
+    return p.stdout.rstrip("\n")
+
+
+def inventory(root, sha):
+    readme = git(root, "show", sha + ":README.md")
+    scores = {}
+    for line in readme.splitlines():
+        name = line.split("|")[1].strip() if line.startswith("|") else ""
+        if name in ("Docker", "Compose") or name.startswith("Compose YAML"):
+            scores[name.split(" ·")[0]] = re.findall(r"\((\d+)/(\d+)\)", line)
+    # The generated report separates excluded flags from unsupported flags.
+    gaps = []
+    prefix = None
+    report = git(root, "show", sha + ":agents/COMPAT.md")
+    for block in report.split("<summary>"):
+        title = block.partition("</summary>")[0]
+        if title.endswith("commands and flags"):
+            prefix = {"Docker": "docker ", "Compose": "docker compose "}.get(title.split()[0])
+        elif prefix and " — " in title and not title.startswith("Global flags"):
+            command = title.split(" — ")[0]
+            missing = block.partition("**Unsupported**\n\n")[2].partition("\n")[0]
+            gaps.extend(prefix + command + " " + f for f in re.findall(r"`(--[\w-]+)`", missing))
+    return scores, list(dict.fromkeys([g for g in PRIORITY if g in gaps] + gaps))
+
+
+def clean_main(root):
+    if git(root, "branch", "--show-current") != "main" or git(root, "status", "--porcelain"):
+        raise ValueError("Switch to main and commit or stash local changes before accepting.")
+    return git(root, "rev-parse", "HEAD")
+
+
+class Queue:
+    def __init__(self, root):
+        self.root = root
+        self.home = root.with_name("." + root.name + "-compat-queue")
+        self.home.mkdir(mode=0o700, exist_ok=True)
+        self.guard = (self.home / "lock").open("a")
+        fcntl.flock(self.guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.lock = threading.RLock()
+        self.file = self.home / "queue.json"
+        self.jobs = json.loads(self.file.read_text()) if self.file.exists() else {}
+        self.limit = 0
+        self.accepted = []
+        self.processes = {}
+        self.sha = None
+        for job in self.jobs.values():
+            job.setdefault("model", CONFIG["model"])
+            job.setdefault("effort", CONFIG["effort"])
+            if job["state"] == "Accepted":
+                job.update(state="Review")
+            if job["state"] in ("Working", "Merging"):
+                job.update(state="Failed", error="Interrupted. Inspect the worktree before retrying.")
+        self.save()
+
+    def save(self):
+        tmp = self.file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.jobs))
+        tmp.replace(self.file)
+
+    def snapshot(self, selected):
+        with self.lock:
+            sha = git(self.root, "rev-parse", "refs/heads/main")
+            if sha != self.sha:
+                self.scores, self.gaps = inventory(self.root, sha)
+                self.sha = sha
+            used = {j["title"] for j in self.jobs.values() if j["state"] != "Skipped"}
+            data = dict(main=sha, scores=self.scores, gaps=[g for g in self.gaps if g not in used],
+                        limit=self.limit, cancelQueued=True, config=CONFIG, jobs=list(self.jobs.values()))
+            if selected in self.jobs:
+                job = self.jobs[selected]
+                log = self.home / (selected + ".log")
+                if log.exists():
+                    with log.open("rb") as f:
+                        f.seek(max(0, log.stat().st_size - 24000))
+                        data["log"] = f.read().decode(errors="replace")
+                if job["state"] in ("Review", "Merged", "Conflict") and job.get("commit"):
+                    data["diff"] = git(self.root, "show", "--format=", "--stat", "--patch",
+                                       "--no-ext-diff", "--no-color", job["commit"])
+            return json.dumps(data).encode()
+
+    def action(self, req):
+        with self.lock:
+            action = req["action"]
+            if action == "cancelQueued":
+                for key in req["ids"]:
+                    job = self.jobs.get(key)
+                    if job and job["state"] == "Queued":
+                        job["state"] = job.pop("retry_from", "Skipped")
+            elif action == "start":
+                titles = list(dict.fromkeys(t.strip() for t in req["batch"].splitlines() if t.strip()))
+                limit = req["limit"]
+                if type(limit) != int or not 0 <= limit <= 8 or len(titles) > 40 or any(len(t) > 500 for t in titles):
+                    raise ValueError("Use 0–8 agents and up to 40 tasks of 500 characters each.")
+                model = req.get("model", CONFIG["model"])
+                effort = req.get("effort", CONFIG["effort"])
+                if model not in CONFIG["models"] or effort not in CONFIG["efforts"]:
+                    raise ValueError("Choose a configured model and effort.")
+                self.limit = limit
+                for title in titles:
+                    if any(j["title"] == title and j["state"] != "Skipped" for j in self.jobs.values()):
+                        continue
+                    key = secrets.token_hex(6)
+                    self.jobs[key] = dict(id=key, title=title, state="Queued", path=str(self.home / key),
+                                          model=model, effort=effort)
+            else:
+                job = self.jobs[req["id"]]
+                state = job["state"]
+                if action == "accept" and state == "Review" and req["commit"] == job["commit"]:
+                    clean_main(self.root)
+                    job.update(state="Accepted", error="")
+                    self.accepted.append(job)
+                elif action == "withdraw" and state == "Accepted":
+                    self.accepted.remove(job)
+                    job.update(state="Review")
+                elif action == "retry" and state in ("Failed", "Conflict", "Review"):
+                    job.update(state="Queued", retry_from=state, feedback=req.get("feedback", "")[:2000], error="")
+                elif action == "skip" and state in ("Queued", "Failed", "Conflict", "Review"):
+                    job.update(state="Skipped")
+                elif action == "stop" and state == "Working":
+                    self.stop(job)
+                else:
+                    raise ValueError("Job changed. Refresh before trying again.")
+            self.schedule()
+
+    def stop(self, job):
+        job["cancelled"] = True
+        p = self.processes.get(job["id"])
+        if p and p.poll() is None:
+            os.killpg(p.pid, signal.SIGTERM)
+
+    def schedule(self):
+        if self.accepted and not any(j["state"] == "Merging" for j in self.jobs.values()):
+            job = self.accepted.pop(0)
+            job.update(state="Merging")
+            threading.Thread(target=self.merge, args=(job,)).start()
+        slots = self.limit - sum(j["state"] == "Working" for j in self.jobs.values())
+        for job in self.jobs.values():
+            if slots > 0 and job["state"] == "Queued":
+                job.update(state="Working", cancelled=False)
+                threading.Thread(target=self.work, args=(job,)).start()
+                slots -= 1
+        self.save()
+
+    def finish(self, job, state, **fields):
+        with self.lock:
+            job.update(state=state, **fields)
+            self.schedule()
+
+    def work(self, job):
+        key, tree = job["id"], Path(job["path"])
+        try:
+            if not tree.exists():
+                base = git(self.root, "rev-parse", "refs/heads/main")
+                git(self.root, "worktree", "add", "--detach", str(tree), base)
+                with self.lock:
+                    job.update(base=base)
+                    self.save()
+                if (self.root / "zig-pkg").is_dir():
+                    shutil.copytree(self.root / "zig-pkg", tree / "zig-pkg", dirs_exist_ok=True)
+            head = git(tree, "rev-parse", "HEAD")
+            if head not in (job["base"], job.get("commit")):
+                raise ValueError("Unexpected worktree HEAD. Inspect it manually.")
+            prompt = f"""Implement exactly this Wick compatibility gap: {job['title']}
+Follow AGENTS.md and agents/PLAN.md, use the pinned inventory and add focused regression
+coverage. Check the existing diff first. Stay in this worktree. Do not commit, switch
+branches, merge, push, or edit Git metadata. The queue stages and commits your files.
+Run task compat:check and applicable quality checks. Use disposable engines only.
+If needed the shared read-only kernel directory is {self.root}/zig-out/share/wick.
+Report checks and untested paths separately. Begin your final response with one plain
+conventional commit subject line, followed by a newline and your review notes.
+If blocked or incomplete begin with BLOCKED instead.
+"""
+            if job.get("conflict"):
+                prompt += """Resolve the current cherry-pick conflicts against main in place.
+HEAD is main. Preserve both features. Regenerate reports from merged inputs. Leave staging
+and committing to the queue. Verify the combined behavior.\n"""
+            prompt += "Reviewer feedback: " + job.get("feedback", "")
+            result = self.home / (key + ".txt")
+            result.write_text("")
+            with (self.home / (key + ".log")).open("ab") as log:
+                with self.lock:
+                    if job["cancelled"]:
+                        raise ValueError("Stopped")
+                    p = subprocess.Popen(["codex", "exec", "--sandbox", "workspace-write",
+                                          "--model", job["model"], "--effort", job["effort"],
+                                         "--no-subagents", "-o", str(result), "-"],
+                                         cwd=tree, stdin=subprocess.PIPE, stdout=log, stderr=log,
+                                         env=dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(tree / ".zig-cache/global")),
+                                         start_new_session=True)
+                    self.processes[key] = p
+                try:
+                    p.communicate(prompt.encode(), timeout=5400)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+                    raise
+                finally:
+                    with self.lock:
+                        self.processes.pop(key, None)
+            if job["cancelled"] or p.returncode:
+                raise ValueError("Stopped" if job["cancelled"] else f"Codex exited {p.returncode}. See log.")
+            subject, _, notes = result.read_text().strip().partition("\n")
+            if not subject or subject.startswith("BLOCKED"):
+                raise ValueError(subject + "\n" + notes or "Missing agent response")
+            if git(tree, "rev-parse", "HEAD") != head or git(tree, "branch", "--show-current"):
+                raise ValueError("Agent changed Git HEAD.")
+            git(tree, "add", "-A")
+            git(tree, "diff", "--cached", "--check", job["base"])
+            if not git(tree, "diff", "--cached", "--name-only", job["base"]):
+                raise ValueError("No changes. " + notes)
+            args = ["--amend"] if head != job["base"] else []
+            git(tree, "commit", *args, "-m", subject)
+            self.finish(job, "Review", commit=git(tree, "rev-parse", "HEAD"),
+                        subject=subject, notes=notes.strip(), conflict=False)
+        except Exception as e:
+            self.finish(job, "Failed", error=str(e))
+
+    def replay(self, job, tree, base, log):
+        previous = job["commit"]
+        git(tree, "switch", "--detach", base)
+        with self.lock:
+            job.update(base=base, conflict=True)
+            self.save()
+        conflicts = set()
+        try:
+            git(tree, "cherry-pick", "--no-commit", previous)
+        except RuntimeError:
+            conflicts = set(git(tree, "diff", "--name-only", "--diff-filter=U").splitlines())
+            if not conflicts:
+                git(tree, "switch", "--detach", previous)
+                with self.lock:
+                    job.update(base=git(tree, "rev-parse", "HEAD^"), conflict=False)
+                raise
+        if "README.md" in conflicts:
+            # Discard only the generated score block, never prose changes.
+            def prose(ref):
+                return re.sub(r"<!-- wick-compat:start -->.*?<!-- wick-compat:end -->", "",
+                              git(tree, "show", ref + ":README.md"), flags=re.S)
+            if prose(previous) == prose(previous + "^"):
+                git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", "README.md")
+                conflicts.remove("README.md")
+        if conflicts - GENERATED:
+            raise ValueError("Conflicts in " + ", ".join(sorted(conflicts)))
+        if conflicts:
+            git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", *sorted(conflicts))
+        subprocess.run(["task", "compat:generate"], cwd=tree, stdout=log, stderr=log, check=True)
+        git(tree, "add", "-u")
+        git(tree, "diff", "--cached", "--check")
+        git(tree, "commit", "-C", previous)
+        with self.lock:
+            job.update(commit=git(tree, "rev-parse", "HEAD"), conflict=False)
+            self.save()
+
+    def merge(self, job):
+        tree = Path(job["path"])
+        try:
+            base = clean_main(self.root)
+            if git(tree, "rev-parse", "HEAD") != job["commit"] or git(tree, "status", "--porcelain"):
+                raise ValueError("Worktree changed after review.")
+            with (self.home / (job["id"] + ".log")).open("ab") as log:
+                if job["base"] != base:
+                    self.replay(job, tree, base, log)
+                subprocess.run(["task", "compat:check"], cwd=tree, stdout=log, stderr=log, check=True)
+            if clean_main(self.root) != base or git(tree, "rev-parse", "HEAD^") != base:
+                raise ValueError("Main changed during checks. Accept again to retry.")
+            if git(tree, "rev-parse", "HEAD") != job["commit"] or git(tree, "status", "--porcelain"):
+                raise ValueError("Worktree changed during checks.")
+            git(self.root, "merge", "--ff-only", job["commit"])
+        except Exception as e:
+            self.finish(job, "Conflict" if job.get("conflict") else "Review", error=str(e))
+            return
+        try:
+            git(self.root, "worktree", "remove", str(tree))
+            self.finish(job, "Merged")
+        except Exception as e:
+            self.finish(job, "Merged", error="Worktree cleanup failed. " + str(e))
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def reply(self, data, mime="application/json", code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.headers.get("Host") != self.server.local:
+            return self.send_error(403)
+        path, _, key = self.path.partition("?")
+        assets = {"/": (HERE / "index.html", "text/html; charset=utf-8"),
+                  "/app.js": (HERE / "app.js", "text/javascript"),
+                  "/app.css": (HERE / "app.css", "text/css"),
+                  "/candle.svg": (ROOT / "site/candle.svg", "image/svg+xml"),
+                  "/font": (ROOT / "site/bricolage-grotesque.woff2", "font/woff2")}
+        if path == "/state":
+            self.reply(self.server.queue.snapshot(key))
+        elif path in assets:
+            file, mime = assets[path]
+            self.reply(file.read_bytes(), mime)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        host = self.server.local
+        if (self.path != "/action" or self.headers.get("Host") != host or
+                self.headers.get("Origin") != "http://" + host or
+                self.headers.get("Content-Type") != "application/json"):
+            return self.send_error(403)
+        try:
+            length = int(self.headers["Content-Length"])
+            if not 0 < length <= 65536:
+                raise ValueError("Invalid request length")
+            self.server.queue.action(json.loads(self.rfile.read(length)))
+            self.reply(b"{}")
+        except Exception as e:
+            self.reply(json.dumps({"error": str(e)}).encode(), code=400)
+
+
+def serve(root, port):
+    queue = Queue(root)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        server.queue = queue
+        server.local = f"127.0.0.1:{server.server_port}"
+        print("http://" + server.local, flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            with queue.lock:
+                queue.limit = 0
+                for job in queue.accepted:
+                    job.update(state="Review")
+                queue.accepted.clear()
+                queue.save()
+                for job in queue.jobs.values():
+                    if job["state"] == "Working":
+                        queue.stop(job)
+
+
+if __name__ == "__main__":
+    serve(ROOT, int(sys.argv[1]) if len(sys.argv) > 1 else 8092)

@@ -27,6 +27,10 @@ only for compilation checks without kernels.
 
 ## Choosing the next Compose feature
 
+For parallel Docker CLI and Compose work, run `task compat:queue` to open
+the [local worktree review queue](queue/README.md). Each agent follows the
+same single-feature workflow below.
+
 When the request is simply “work on Compose compatibility”, pick one gap
 and implement it through to a working container. A reported failing project
 comes first. Otherwise check [the generated inventory](COMPAT.md) against
