@@ -347,15 +347,15 @@ None
 </details>
 
 <details>
-<summary>container cp — 2 of 3 flags accepted</summary>
+<summary>container cp — 3 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--archive`, `--follow-link`
+`--archive`, `--follow-link`, `--quiet`
 
 **Unsupported**
 
-`--quiet`
+None
 
 </details>
 
@@ -612,15 +612,15 @@ None
 - context show — no local flags
 - context use — no local flags
 <details>
-<summary>cp — 2 of 3 flags accepted</summary>
+<summary>cp — 3 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--archive`, `--follow-link`
+`--archive`, `--follow-link`, `--quiet`
 
 **Unsupported**
 
-`--quiet`
+None
 
 </details>
 

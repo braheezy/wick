@@ -1,1 +1,1 @@
-{"flags": ["archive", "follow-link"], "allow_false": ["archive", "follow-link"]}
+{"flags": ["archive", "follow-link", "quiet"], "allow_false": ["archive", "follow-link"]}

@@ -74,6 +74,10 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
                 stat = metadata
                 links = {"/alias": "file", "/dir-alias": "/dir", "/bad-alias": "/wrong"}
                 remote = query["path"][0]
+                if remote == "/missing":
+                    conn.sendall(b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n"
+                                 b"Content-Length: 0\r\n\r\n")
+                    continue
                 if method == "HEAD" and remote in links:
                     stat = base64.b64encode(json.dumps(
                         {"mode": 1 << 27, "linkTarget": links[remote]}).encode())
@@ -84,10 +88,12 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
                              b"X-Docker-Container-Path-Stat: " + stat + b"\r\n"
                              + f"Content-Length: {len(response)}\r\n\r\n".encode() + response)
 
-    def run(*args, data=None, fail=False):
+    def run(*args, data=None, fail=False, quiet=False):
         result = subprocess.run([binary, *args], cwd=tmp, env=env, input=data,
                                 capture_output=True, timeout=10)
         assert (result.returncode != 0) == fail, (args, result)
+        if quiet:
+            assert bool(result.stderr) == fail, (args, result)
         return result.stdout
 
     with socket.socket(socket.AF_UNIX) as listener:
@@ -95,6 +101,23 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         listener.listen()
         worker = threading.Thread(target=serve, args=(listener,), daemon=True)
         worker.start()
+        # Quiet is a client output option. Archive requests and bytes stay identical.
+        assert run("container", "cp", "--quiet", "source", "test:/dest", quiet=True) == b""
+        method, query, body = records[-1]
+        assert method == "PUT" and query == {"path": ["/dest"]}
+        with tarfile.open(fileobj=io.BytesIO(body)) as tar:
+            assert tar.extractfile("source").read() == source.read_bytes()
+        assert run("cp", "-q", "test:/same", "quiet-received", quiet=True) == b""
+        assert (home / "quiet-received").read_bytes() == b"payload"
+        assert run("container", "cp", "test:/same", "-", "--quiet=true", quiet=True) == same_owner
+        assert run("cp", "-aq", "-", "test:/dest", data=foreign_owner, quiet=True) == b""
+        assert records[-1] == ("PUT", {"path": ["/dest"], "copyUIDGID": ["1"]}, foreign_owner)
+        assert run("cp", "-q", "test:/missing", "quiet-missing", fail=True, quiet=True) == b""
+        assert not (home / "quiet-missing").exists()
+        count = len(records)
+        for flag in ("--quiet=invalid", "--quiet=false"):
+            run("container", "cp", flag, "source", "test:/dest", fail=True)
+            assert len(records) == count
         for args, preserve in ((["container", "cp", "--archive"], True),
                                (["cp", "-a"], True),
                                (["cp", "--archive=false"], False),

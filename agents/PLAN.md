@@ -116,7 +116,11 @@ alone does not establish engine support.
    `--follow-link` (`-L`), stopped roots,
    restart persistence and rejected uploads. The offline
    `copy_archive_cli_test.py` checks flag routing and host ownership using a
-   disposable socket. The pool handles one archive at
+   disposable socket, including `--quiet` (`-q`) in both copy directions and
+   with stdin and stdout archives. Wick already copies silently. Docker CLI
+   29.10.2 `cli/command/container/cp.go` uses explicit `--quiet=false` to
+   request progress output, which remains unsupported in Wick.
+   The pool handles one archive at
    a time with a 16 MiB budget including framing. Archive copy preserves file
    and directory IDs where the destination filesystem permits ownership changes.
    Following an explicit source link copies its regular file or directory target.
