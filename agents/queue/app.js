@@ -34,9 +34,8 @@ async function refresh() {
       next.jobs.some(j => ["Accepted","Merging"].includes(j.state));
     $("check").textContent = check?.state === "Running" ? "Checking…" : "Check main";
     $("main").className = check?.state || "";
-    $("result").hidden = check?.state === "Unchecked";
-    $("status").textContent = check ? "Compatibility · " + check.state + " · " + (check.sha || "").slice(0,8)
-      : "Restart task compat:queue to enable manual checks and faster merges.";
+    $("result").hidden = !check?.sha;
+    $("status").textContent = check?.sha ? "Compatibility · " + check.state + " · " + check.sha.slice(0,8) : "";
     $("status").className = check?.state === "Passed" ? "Merged" : check?.state || "";
     const output = [check?.log,check?.error].filter(Boolean).join("\n");
     if ($("checkLog").textContent !== output) $("checkLog").textContent = output;
