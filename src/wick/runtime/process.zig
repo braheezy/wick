@@ -15,6 +15,7 @@ opts: @import("../compose/commands.zig").Options = .{},
 tty: bool = false,
 stdin: bool = false,
 detach: bool = false,
+detach_keys: Str = "",
 remove: bool = false,
 pull_policy: @import("pull_policy.zig").Policy = .missing,
 name: Str = "",
@@ -162,17 +163,36 @@ fn parseMount(a: A, spec: Str) !@import("../container/mount.zig").Mount {
     return result;
 }
 
-pub fn attach(a: A, path: Str, args: []const Str, r: *client.Response) !u8 {
-    const no_input = args.len == 2 and eq(u8, args[0], "--no-stdin");
-    if (!no_input and args.len != 1) return error.ExpectedContainer;
-    return attachContainer(a, path, args[args.len - 1], r, !no_input, false);
+pub fn attach(
+    a: A,
+    path: Str,
+    attachment: @import("../compat/docker.zig").Attachment,
+    r: *client.Response,
+) !u8 {
+    return attachContainer(a, path, attachment, r, false) catch |err| {
+        if (err != error.Detached) return err;
+        // Docker CLI v29.10.2 attach reports the escape after restoring the TTY.
+        try client.writeAll(2, "read escape sequence\n");
+        return 1;
+    };
 }
 
 pub fn startAttached(a: A, path: Str, attachment: @import("../compat/docker.zig").StartAttachment, r: *client.Response) !u8 {
-    return attachContainer(a, path, attachment.target, r, attachment.interactive, true);
+    return attachContainer(a, path, .{
+        .target = attachment.target,
+        .interactive = attachment.interactive,
+        .keys = "",
+    }, r, true);
 }
 
-fn attachContainer(a: A, path: Str, name: Str, r: *client.Response, input: bool, start: bool) !u8 {
+fn attachContainer(
+    a: A,
+    path: Str,
+    attachment: @import("../compat/docker.zig").Attachment,
+    r: *client.Response,
+    start: bool,
+) !u8 {
+    const name = attachment.target;
     try @import("docker.zig").validateName(name);
     const route = try fmt(a, "/containers/{s}/json", .{name});
     const Config = struct { Tty: bool, OpenStdin: bool };
@@ -187,7 +207,8 @@ fn attachContainer(a: A, path: Str, name: Str, r: *client.Response, input: bool,
     const id = try a.dupe(u8, obj.Id);
     const options = Options{
         .tty = obj.Config.Tty,
-        .stdin = obj.Config.OpenStdin and input,
+        .stdin = obj.Config.OpenStdin and attachment.interactive,
+        .detach_keys = attachment.keys,
         .remove = obj.HostConfig.AutoRemove,
     };
     return options.foreground(a, path, id, r, start);
@@ -307,7 +328,8 @@ pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, sta
     if (term) |t| t.resize(r) catch |err| {
         if (err != error.RequestRejected) return err;
     };
-    try stream.duplex(fd, &decoder, term, o.stdin, r);
+    const keys = if (o.tty and o.stdin) o.detach_keys else "";
+    try stream.duplexWithDetach(fd, &decoder, term, o.stdin, r, keys);
     try wait.finish(waiter);
     return (try std.json.parseFromSliceLeaky(struct { StatusCode: u8 }, a, wait.data[0..wait.len], .{ .ignore_unknown_fields = true })).StatusCode;
 }

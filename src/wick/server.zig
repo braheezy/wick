@@ -1061,7 +1061,7 @@ fn unknownEndpoint(fd: i32) !void {
 
 // A failed pre-start attachment can leave its socket behind until the client
 // closes it. Do not mistake a stdin half-close for a disconnected reader.
-fn reapClosedPeer(fd: *i32) void {
+pub fn reapClosedPeer(fd: *i32) void {
     if (fd.* < 0) return;
     // Darwin poll(2) reports a hangup for a read-side EOF as well.
     // Request write readiness to distinguish a fully closed peer.
@@ -1073,12 +1073,19 @@ fn reapClosedPeer(fd: *i32) void {
 }
 
 fn canAttach(self: *Server) bool {
-    if (self.state == .created or self.state == .exited) reapClosedPeer(&self.attached);
+    const live_terminal = self.pool != null and self.detached.attach.mode.terminal();
+    if (self.state == .created or self.state == .exited or live_terminal)
+        reapClosedPeer(&self.attached);
     if (self.attached >= 0) return false;
+    if (live_terminal) {
+        // A pending packet belongs to the previous subscriber. Retire it on
+        // the guest's next retry without delivering its tail to the new peer.
+        self.detached.attach.sent = self.detached.attach.pending.len;
+    }
     return switch (self.state) {
         .created => true,
         .exited => self.root_saved,
-        .running => self.scheduled,
+        .running => self.scheduled or live_terminal,
         else => false,
     };
 }

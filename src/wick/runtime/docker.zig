@@ -73,7 +73,7 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
     r.* = .{};
     switch (invocation.target) {
         .inspect, .info, .version, .@"container inspect", .@"image inspect", .@"network inspect", .@"volume inspect" => try @import("inspect.zig").run(a, path, r, list),
-        .attach => std.process.exit(try @import("process.zig").attach(a, path, list[1..], r)),
+        .attach => std.process.exit(try @import("process.zig").attach(a, path, invocation.attachment.?, r)),
         .run, .create, .exec => std.process.exit(try @import("process.zig").run(a, env, path, list, r, metadata)),
         inline .ps, .images => |cmd| try status(cmd, a, path, invocation.args[1..]),
         .logs => try logs(a, path, list[1..], r),

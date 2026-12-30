@@ -196,9 +196,9 @@ pub fn setNameAndImage(self: *Detached, path: []const u8, image: []const u8) !vo
 }
 
 // Docker Engine API v1.52 ContainerAttach, non-TTY multiplexed streams.
-// Subscribe before start. The worker owns the upgraded socket until exit.
+// A running TTY with open stdin retains an input channel between attachments.
 pub fn streamMode(self: *const Detached, attached: bool) @import("../transport/stream_wire.zig").Mode {
-    if (self.tty) return if (self.attach_stdin) .interactive else .tty;
+    if (self.tty) return if (self.open_stdin) .interactive else .tty;
     if (!attached) return .detached(self.open_stdin);
     if (self.attach_stdin) return .duplex;
     return if (self.open_stdin) .output_open else .output;
@@ -211,6 +211,7 @@ pub fn selectStreams(self: *Detached, path: []const u8) !void {
     var input = false;
     var out = false;
     var err = false;
+    var keys_seen = false;
     while (fields.next()) |field| {
         if (!stream and std.mem.eql(u8, field, "stream=1")) {
             stream = true;
@@ -220,6 +221,12 @@ pub fn selectStreams(self: *Detached, path: []const u8) !void {
             out = true;
         } else if (!err and std.mem.eql(u8, field, "stderr=1")) {
             err = true;
+        } else if (!keys_seen and std.mem.startsWith(u8, field, "detachKeys=")) {
+            const keys = @import("../runtime/detach_keys.zig");
+            var scratch: [keys.count_max]u8 = undefined;
+            // Docker CLI v29.10.2 filters its TTY input before sending it.
+            _ = try keys.parseQuery(field["detachKeys=".len..], &scratch);
+            keys_seen = true;
         } else return error.UnsupportedQuery;
     }
     if (!stream or (!out and !err)) return error.MissingStream;
@@ -797,7 +804,10 @@ test "pooled attach rejects unsupported streams and distinguishes log truncation
     service.used = protocol.log_limit;
     try t.expectEqual(7, try service.exitStatus("7!", true));
     try t.expectError(error.BadGuestFrame, service.exitStatus("0!", false));
-    try service.selectStreams("/attach?stderr=1&stream=1");
+    try t.expectError(error.InvalidDetachKeys, service.selectStreams(
+        "/attach?stderr=1&stream=1&detachKeys=ctrl-invalid",
+    ));
+    try service.selectStreams("/attach?stderr=1&stream=1&detachKeys=ctrl-a%2Cb");
     try t.expect(!service.attach_stdout and service.attach_stderr);
     try t.expectEqual(7, try service.exitStatus("7", true));
     try t.expectEqual(125, try service.exitStatus("0!", true));

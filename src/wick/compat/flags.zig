@@ -648,7 +648,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .@"detach-keys" },
+            .{ .id = .@"detach-keys", .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .@"no-stdin", .kind = .boolean, .handled = true },
             .{ .id = .@"sig-proxy", .kind = .boolean },
@@ -929,7 +929,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .@"detach-keys" },
+            .{ .id = .@"detach-keys", .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .@"no-stdin", .kind = .boolean, .handled = true },
             .{ .id = .@"sig-proxy", .kind = .boolean },

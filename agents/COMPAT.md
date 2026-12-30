@@ -317,28 +317,28 @@ None
 </details>
 
 <details>
-<summary>attach — 1 of 3 flags accepted</summary>
+<summary>attach — 2 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--no-stdin`
+`--detach-keys`, `--no-stdin`
 
 **Unsupported**
 
-`--detach-keys`, `--sig-proxy`
+`--sig-proxy`
 
 </details>
 
 <details>
-<summary>container attach — 1 of 3 flags accepted</summary>
+<summary>container attach — 2 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--no-stdin`
+`--detach-keys`, `--no-stdin`
 
 **Unsupported**
 
-`--detach-keys`, `--sig-proxy`
+`--sig-proxy`
 
 </details>
 

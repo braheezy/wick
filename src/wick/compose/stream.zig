@@ -200,6 +200,19 @@ pub fn follow(
 // Keep a single outstanding stdin chunk. A command can write more than the
 // socket capacity before consuming input, so service both directions together.
 pub fn duplex(fd: i32, decoder: *Decoder, tty: ?Terminal, stdin: bool, response: *client.Response) !void {
+    return duplexWithDetach(fd, decoder, tty, stdin, response, "");
+}
+
+const DetachKeys = @import("../runtime/detach_keys.zig");
+
+pub fn duplexWithDetach(
+    fd: i32,
+    decoder: *Decoder,
+    tty: ?Terminal,
+    stdin: bool,
+    response: *client.Response,
+    keys: Str,
+) !void {
     // Darwin can block a large AF_UNIX send after POLLOUT even with
     // MSG_DONTWAIT. Set O_NONBLOCK on this dedicated upgraded descriptor.
     const flags = c.fcntl(fd, c.F_GETFL);
@@ -208,14 +221,18 @@ pub fn duplex(fd: i32, decoder: *Decoder, tty: ?Terminal, stdin: bool, response:
     const yes: c_int = 1;
     if (stdin and c.setsockopt(fd, c.SOL_SOCKET, c.SO_NOSIGPIPE, &yes, @sizeOf(c_int)) != 0)
         return error.SocketFailed;
-    var input: [32768]u8 = undefined;
+    var input: [32768 + DetachKeys.count_max]u8 = undefined;
+    var retained: usize = 0;
+    var detached = false;
+    var suffix: Str = "";
+    var half_closed = false;
     var output: [32768]u8 = undefined;
     var pending: Str = "";
     var eof = !stdin;
     while (true) {
         var polls = [_]std.c.pollfd{
             .{ .fd = fd, .events = std.c.POLL.IN },
-            .{ .fd = if (eof or pending.len != 0) -1 else 0, .events = std.c.POLL.IN },
+            .{ .fd = if (eof or detached or pending.len != 0) -1 else 0, .events = std.c.POLL.IN },
             .{ .fd = if (tty) |t| t.pipe[0] else -1, .events = std.c.POLL.IN },
         };
         if (pending.len != 0) polls[0].events |= std.c.POLL.OUT;
@@ -233,13 +250,20 @@ pub fn duplex(fd: i32, decoder: *Decoder, tty: ?Terminal, stdin: bool, response:
             try decoder.feed(output[0..@intCast(n)]);
         }
         if (polls[1].revents != 0) {
-            const n = c.read(0, &input, input.len);
+            std.debug.assert(retained <= DetachKeys.count_max);
+            const n = c.read(0, input[retained..].ptr, 32768);
             if (n < 0) return error.ReadFailed;
             if (n == 0) {
                 eof = true;
-                if (c.shutdown(fd, c.SHUT_WR) != 0 and std.c._errno().* != c.ENOTCONN)
-                    return error.Shutdown;
-            } else pending = input[0..@intCast(n)];
+                pending = input[0..retained];
+                retained = 0;
+            } else {
+                const result = DetachKeys.scan(keys, input[0 .. retained + @as(usize, @intCast(n))]);
+                pending = input[0..result.send];
+                retained = result.retain;
+                suffix = input[result.send..][0..retained];
+                detached = result.detached;
+            }
         }
         if (pending.len != 0 and polls[0].revents & std.c.POLL.OUT != 0) {
             const n = c.send(fd, pending.ptr, pending.len, c.MSG_DONTWAIT);
@@ -247,8 +271,24 @@ pub fn duplex(fd: i32, decoder: *Decoder, tty: ?Terminal, stdin: bool, response:
                 if (std.c._errno().* == c.EAGAIN or std.c._errno().* == c.EINTR) continue;
                 if (std.c._errno().* != c.EPIPE) return error.WriteFailed;
                 eof = true;
+                half_closed = true;
+                retained = 0;
                 pending = "";
             } else pending = pending[@intCast(n)..];
+        }
+        if (pending.len == 0) {
+            if (detached) return error.Detached;
+            if (retained != 0) {
+                // The retained suffix is always at the end of the last read.
+                // Move it only after all earlier bytes have been sent.
+                std.mem.copyForwards(u8, input[0..retained], suffix);
+                suffix = input[0..retained];
+            }
+            if (eof and stdin and !half_closed) {
+                if (c.shutdown(fd, c.SHUT_WR) != 0 and std.c._errno().* != c.ENOTCONN)
+                    return error.Shutdown;
+                half_closed = true;
+            }
         }
     }
 }

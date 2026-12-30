@@ -344,13 +344,29 @@ container and returns the new process exit code. Add `-i` to forward
 stdin when the container was created with open stdin. Either attachment
 flag requires one container. Detached starts still accept multiple
 container names. Attached starts use the existing foreground stream
-handling, including TTY resizing. Attaching new clients to running managed
-containers, custom detach keys and non-TTY host signal forwarding remain
-unsupported.
+handling, including TTY resizing. Custom detach keys for attached start
+and non-TTY host signal forwarding remain unsupported.
 
 Run `python3 -B src/wick/harness/docker_start_attach_test.py zig-out/bin/wick`
 with a signed runtime to compare both Docker clients and verify failed
 start recovery.
+
+### Docker attach detach keys
+
+`wick attach --detach-keys=ctrl-a,b CONTAINER` and its container alias
+accept comma-separated single-byte keys, `DEL` and Docker control-key names.
+An empty value uses Ctrl-P followed by Ctrl-Q. Up to 256 keys are accepted.
+Interactive TTY attachments consume the sequence locally, restore the
+terminal and report `read escape sequence` with status 1, matching Docker
+CLI 29.10.2, without waiting for the container to exit.
+A managed TTY with open stdin remains available for another attachment.
+Non-TTY running attachments remain unsupported. Docker CLI clients send
+`detachKeys` on ContainerAttach and filter their terminal input locally.
+Direct Engine API clients must likewise perform escape detection locally.
+
+Run `python3 -B src/wick/harness/docker_attach_detach_keys_test.py zig-out/bin/wick`
+for disposable socket and PTY checks. Add `--runtime` with a signed runtime
+for the native and stock Docker reattachment regression.
 
 ## Compose resource listings and one-off runs
 

@@ -86,10 +86,17 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
     if (frame.kind == 'I') {
         if (!self.mode.input()) return error.BadStreamFrame;
         if (stopping) return 0;
-        const n = readInput(server.attached, server.detached.tty, transfer) orelse {
+        const terminal = server.detached.tty;
+        if (terminal and (!server.detached.attach_stdin or server.attached < 0)) return null;
+        const n = readInput(server.attached, terminal, transfer) orelse {
             self.retries +|= 1;
             return null;
         };
+        if (terminal and n == 0) {
+            // A detached terminal remains available to the next attachment.
+            Server.reapClosedPeer(&server.attached);
+            if (server.attached < 0) return null;
+        }
         self.total +|= n;
         return n;
     }
@@ -109,7 +116,8 @@ pub fn exchange(self: *Attach, server: *Server, transfer: *Transfer) !?usize {
 
 pub fn retry(self: *Attach, fd: *i32, stopping: bool) !?usize {
     if (self.pending.len == 0) return error.BadStreamFrame;
-    self.sent += write(fd, self.pending[self.sent..]);
+    std.debug.assert(self.sent <= self.pending.len);
+    if (self.sent < self.pending.len) self.sent += write(fd, self.pending[self.sent..]);
     if (self.sent < self.pending.len) {
         if (!stopping) return null;
         // A stalled reader must not veto shutdown. Keep draining the
@@ -153,4 +161,37 @@ test "a blocked stream can retire without consuming a different slot's data" {
     a.truncated = true;
     try t.expectEqual(125, try server.detached.exitStatus("0", true));
     try t.expectEqual(137, try server.detached.exitStatus("137", true));
+}
+
+test "TTY input survives a closed attachment and accepts a replacement" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .running };
+    server.detached.tty = true;
+    server.detached.open_stdin = true;
+    server.detached.attach_stdin = true;
+    const attach = &server.detached.attach;
+    attach.mode = server.detached.streamMode(false);
+    var transfer: Transfer = .{ .frame = try wire.Frame.decode("I0") };
+    try t.expectEqual(.interactive, attach.mode);
+    try t.expectEqual(null, try attach.exchange(&server, &transfer));
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    server.attached = pair[0];
+    Server.close(pair[1]);
+    try t.expectEqual(null, try attach.exchange(&server, &transfer));
+    try t.expectEqual(-1, server.attached);
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    server.attached = pair[0];
+    defer Server.close(server.attached);
+    defer Server.close(pair[1]);
+    try t.expectEqual(1, c.write(pair[1], "x", 1));
+    try t.expectEqual(1, (try attach.exchange(&server, &transfer)).?);
+    try t.expectEqual('x', transfer.packet[8]);
+    // A retry from the old subscriber must leave the new socket open.
+    attach.pending = try std.heap.page_allocator.dupe(u8, "old tail");
+    defer attach.clear();
+    attach.sent = attach.pending.len;
+    try t.expectEqual(1, (try attach.retry(&server.attached, false)).?);
+    try t.expectEqual(pair[0], server.attached);
+    try t.expectEqual(0, attach.pending.len);
 }

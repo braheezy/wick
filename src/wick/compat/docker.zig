@@ -19,7 +19,14 @@ labels: kv.Input = .{},
 extra_hosts: []const Str = &.{},
 restart_policy: RestartPolicy = .{},
 start_attachment: ?StartAttachment = null,
+attachment: ?Attachment = null,
 cidfile: Str = "",
+
+pub const Attachment = struct {
+    target: Str,
+    interactive: bool,
+    keys: Str,
+};
 
 pub const StartAttachment = struct {
     target: Str,
@@ -136,6 +143,22 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .restart_policy = restart_policy,
         .cidfile = cidfile,
         .start_attachment = try startAttachment(arena, target, argv.items[1..]),
+        .attachment = try attachmentOptions(arena, target, argv.items[1..]),
+    };
+}
+
+fn attachmentOptions(arena: std.mem.Allocator, target: schema.Command, args: Args) !?Attachment {
+    if (target != .attach) return null;
+    var names: std.ArrayList(Text) = .empty;
+    const options = try Scanner.parse(.attach, arena, args, &names);
+    if (names.items.len != 1) return error.ExpectedContainer;
+    return .{
+        .target = names.items[0],
+        .interactive = !(options.@"no-stdin" orelse false),
+        .keys = try @import("../runtime/detach_keys.zig").parse(
+            arena,
+            options.@"detach-keys" orelse "",
+        ),
     };
 }
 
@@ -359,6 +382,25 @@ test "Docker start attachment flags require one target across aliases" {
     try t.expect((try parse(a, &.{ "start", "first", "second" })).start_attachment == null);
     try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "-a", "first", "second" }));
     try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "-i" }));
+}
+
+test "Docker attach keys use the final flag and remain scoped to attach" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const attach = try parse(a, &.{
+        "container",  "attach", "--detach-keys=a", "demo", "--detach-keys", "ctrl-b,c",
+        "--no-stdin",
+    });
+    try t.expectEqualStrings("demo", attach.attachment.?.target);
+    try t.expectEqualStrings("\x02c", attach.attachment.?.keys);
+    try t.expect(!attach.attachment.?.interactive);
+    try t.expectError(error.InvalidDetachKeys, parse(a, &.{
+        "attach", "--detach-keys=a,", "demo",
+    }));
+    try t.expectError(error.ExpectedContainer, parse(a, &.{ "attach", "one", "two" }));
+    try t.expectError(error.NotYetSupported, parse(a, &.{ "run", "--detach-keys=a", "alpine" }));
 }
 
 // The path belongs to the client and must never be forwarded as process argv.

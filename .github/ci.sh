@@ -31,6 +31,7 @@ python3 -B src/wick/harness/offline_cli_test.py zig-out/bin/wick
 python3 -B src/wick/harness/compose_ps_dry_run_test.py zig-out/bin/wick
 python3 -B src/wick/harness/registry_test.py zig-out/bin/wick
 python3 -B src/wick/harness/run_cidfile_test.py zig-out/bin/wick
+python3 -B src/wick/harness/docker_attach_detach_keys_test.py zig-out/bin/wick
 
 echo "Comparing configuration with pinned Docker Compose"
 export WICK_COMPOSE_REFERENCE="$scratch/docker-compose"
