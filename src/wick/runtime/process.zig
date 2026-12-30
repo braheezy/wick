@@ -63,8 +63,10 @@ fn flag(o: *Options, key: Str, exec: bool) bool {
         o.resources.ReadonlyRootfs = true;
     } else if (!exec and eq(u8, key, "--read-only=false")) {
         o.resources.ReadonlyRootfs = false;
-    } else if (!exec and eq(u8, key, "--privileged")) {
+    } else if (eq(u8, key, "--privileged")) {
         o.privileged = true;
+    } else if (exec and eq(u8, key, "--privileged=false")) {
+        o.privileged = false;
     } else {
         if (key.len < 2 or std.mem.indexOfNone(u8, key[1..], "itd") != null) return false;
         for (key[1..]) |ch| switch (ch) {
@@ -246,6 +248,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
     const target = args[i];
     o.opts.argv = args[i + 1 ..];
     if (exec) {
+        o.opts.privileged = o.privileged;
         try @import("docker.zig").validateName(target);
         return stream.execute(a, path, r, target, o.opts, o.stdin, o.tty, o.detach) catch |err| {
             if (err != error.Detached) return err;

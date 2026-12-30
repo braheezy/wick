@@ -442,6 +442,23 @@ Run `python3 -B src/wick/harness/docker_exec_detach_keys_test.py zig-out/bin/wic
 for socket and PTY coverage. Add `--runtime` with a signed runtime to
 check native and stock Docker exec continuation in a disposable engine.
 
+### Docker exec privileged flag
+
+`wick container exec --privileged` and its `wick exec` alias accept the
+pinned Docker CLI 29.10.2 boolean flag (`cli/command/container/exec.go`)
+and forward `Privileged` in the
+Engine v1.52 ExecCreate request. Explicit false and repeated flags follow
+Docker's last-value-wins behavior. A configured external Engine can honor
+the request. Wick's managed engine grants the four reviewed capability
+additions for that command in a managed image container with private PID
+and network namespaces, as described in
+[Privileged exec](COMPOSE.md#privileged-exec).
+Other targets reject true before staging or replacing an exec. False uses
+the regular exec policy.
+
+Run `python3 -B src/wick/harness/docker_exec_privileged_test.py zig-out/bin/wick`
+for offline request routing and exit-status coverage.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys

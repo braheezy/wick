@@ -233,8 +233,9 @@ def policy_runs(docker, env, stage):
         if cli("logs", "svc") != (b"restricted\n", b""):
             raise RuntimeError("service policy failed")
         cli("exec", "--privileged", "svc", "check", "policy", status=1)
-        if cli("exec", "svc", "check", "policy") != (b"restricted\n", b""):
-            raise RuntimeError("exec policy failed")
+        for flags in ((), ("--privileged=false",), ("--privileged", "--privileged=false")):
+            if cli("exec", *flags, "svc", "check", "policy") != (b"restricted\n", b""):
+                raise RuntimeError("exec policy failed")
         cli("stop", "-t", "0", "svc")
         cli("rm", "svc")
 

@@ -326,6 +326,34 @@ test "exec start rejects missing output attachments for attached execution" {
     try t.expectEqual(125, exec.codes[1]);
 }
 
+// Reject elevation before consulting staging state or replacing an existing exec.
+test "denied privileged exec leaves the previous request intact" {
+    const t = std.testing;
+    const c = @import("c");
+    var server = Server{ .listener = -1, .state = .running };
+    const exec = &server.execution;
+    exec.* = .{ .state = .created, .sequence = 1, .serial = 1 };
+    var pair: [2]i32 = @splat(-1);
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer Server.close(pair[0]);
+    defer Server.close(pair[1]);
+    try exec.create(&server, pair[0], "{\"Cmd\":[\"true\"],\"Privileged\":true}");
+    try t.expectEqual(.created, exec.state);
+    try t.expectEqual(1, exec.sequence);
+    try t.expectEqual(1, exec.serial);
+    try t.expect(!exec.staged);
+    try t.expect(!exec.pending);
+    var response: [512]u8 = @splat(0);
+    const len = c.recv(pair[1], &response, response.len, c.MSG_DONTWAIT);
+    try t.expect(len > 0);
+    try t.expect(std.mem.startsWith(u8, response[0..@intCast(len)], "HTTP/1.1 403"));
+    try t.expect(std.mem.find(
+        u8,
+        response[0..@intCast(len)],
+        "privileged exec requires private PID and network namespaces",
+    ) != null);
+}
+
 test "reject unsupported exec options and invalid arguments before staging" {
     const valid = protocol.ExecConfig{
         .Cmd = &.{ "echo", "hi" },
