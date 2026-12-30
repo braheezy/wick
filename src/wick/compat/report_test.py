@@ -5,6 +5,8 @@ from pathlib import Path
 import tempfile
 from unittest.mock import patch
 
+from handlers import registrations
+from generate import tree
 from diff import changes
 from discover import latest
 from engine_snapshot import project
@@ -18,6 +20,27 @@ class Reports(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.data = inventory()
+
+    def test_command_registrations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "exec.json"
+            for row in ({"flags": ["tty", "tty"]}, {"flags": [], "allow_false": ["tty"]},
+                        {"flags": ["tty"], "allow_fales": []}, {"flags": "tty"}):
+                path.write_text(json.dumps(row))
+                with self.assertRaises(ValueError):
+                    registrations(root)
+        with patch.dict("generate.DOCKER", {"exec": {"flags": ["user"], "allow_false": ["user"]}}):
+            with self.assertRaisesRegex(ValueError, "must be boolean"):
+                tree(False)
+
+    def test_independent_command_policy(self):
+        with patch.dict("generate.DOCKER", {"exec": {"flags": ["tty"], "allow_false": ["tty"]}}):
+            _, rows = tree(False)
+            for name in ("exec", "container exec"):
+                self.assertEqual(rows[name]["handled"], {"tty"})
+                self.assertEqual(rows[name]["allow_false"], {"tty"})
+            self.assertNotEqual(rows["run"]["handled"], {"tty"})
 
     def test_scope_is_separate_from_runtime_support(self):
         docker = self.data["docker"]["commands"]

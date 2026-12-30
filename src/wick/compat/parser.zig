@@ -141,15 +141,7 @@ fn Parser(comptime schema: type, comptime compose: bool) type {
                     if (self.diagnostic) |d| d.record(.boolean, @tagName(spec.id), short);
                     return error.Usage;
                 }
-                const negative_supported = if (compose)
-                    spec.id == .prune or spec.id == .check or
-                        (self.table.target == .config and spec.id == .@"dry-run") or
-                        (self.table.target == .start and spec.id == .wait)
-                else
-                    spec.id == .@"read-only" or spec.id == .digests or
-                        (self.table.target == .exec and spec.id == .detach) or
-                        (self.table.target == .@"network ls" and spec.id == .@"no-trunc");
-                if (self.check_support and !negative_supported) {
+                if (self.check_support and !spec.allow_false) {
                     if (self.diagnostic) |d| d.record(.negative, @tagName(spec.id), short);
                     return error.NotYetSupported;
                 }
@@ -242,6 +234,15 @@ test "every command edge, alias and local or inherited flag resolves in scope" {
                 var storage: [128]u8 = undefined;
                 const name = try std.fmt.bufPrintSentinel(&storage, "--{s}", .{@tagName(spec.id)}, 0);
                 try checkSpelling(scanner, command, spec, name);
+                if (spec.kind == .boolean and spec.handled) {
+                    const arg = try std.fmt.bufPrintSentinel(&storage, "--{s}=false", .{@tagName(spec.id)}, 0);
+                    var scan = scanner.init(command, &.{arg});
+                    if (spec.allow_false) {
+                        try std.testing.expectEqualStrings("false", (try scan.next()).?.value);
+                    } else {
+                        try std.testing.expectError(error.NotYetSupported, scan.next());
+                    }
+                }
                 if (spec.short != 0) {
                     const short = [_:0]u8{ '-', spec.short };
                     try checkSpelling(scanner, command, spec, &short);

@@ -219,6 +219,7 @@ pub const Spec = struct {
     id: Flag,
     kind: Kind = .text,
     handled: bool = false,
+    allow_false: bool = false,
     short: u8 = 0,
     implicit: [:0]const u8 = "",
 };
@@ -411,7 +412,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .@"build-arg", .kind = .many, .handled = true },
             .{ .id = .builder, .handled = true },
-            .{ .id = .check, .kind = .boolean, .handled = true },
+            .{ .id = .check, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .compress, .kind = .boolean },
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
             .{ .id = .@"force-rm", .kind = .boolean },
@@ -450,7 +451,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
+            .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .environment, .kind = .boolean },
             .{ .id = .format, .handled = true },
             .{ .id = .hash },
@@ -781,7 +782,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
             .{ .id = .progress, .handled = true },
-            .{ .id = .wait, .kind = .boolean, .handled = true },
+            .{ .id = .wait, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"wait-timeout", .kind = .signed },
         },
     },
@@ -914,7 +915,7 @@ pub const tables = [_]Table{
             .{ .id = .@"no-deps", .kind = .boolean, .handled = true },
             .{ .id = .@"no-up", .kind = .boolean, .handled = true },
             .{ .id = .progress, .handled = true },
-            .{ .id = .prune, .kind = .boolean, .handled = true },
+            .{ .id = .prune, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .quiet, .kind = .boolean, .handled = true },
             .{ .id = .@"remove-orphans", .kind = .boolean, .handled = true },
             .{ .id = .scale, .kind = .many, .handled = true },

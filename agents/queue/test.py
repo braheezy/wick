@@ -103,6 +103,8 @@ test ! -f ../fail
     def test_conflict(self):
         b = self.pair("left\nright")
         self.accept(b, "Conflict")
+        self.assertEqual(b["error"], "Conflicts in shared")
+        self.assertEqual(git(b["path"], "diff", "--name-only", "--diff-filter=U"), "shared")
         self.assertEqual((self.root / "shared").read_text(), "left\n")
         self.queue.action(dict(action="start", batch="pending", limit=0))
         self.queue.action(dict(action="retry", id=b["id"]))

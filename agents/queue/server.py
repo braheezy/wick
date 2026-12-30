@@ -246,20 +246,25 @@ class Queue:
             head = git(tree, "rev-parse", "HEAD")
             if head not in (job["base"], job.get("commit")):
                 raise ValueError("Unexpected worktree HEAD. Inspect it manually.")
-            prompt = f"""Implement exactly this Wick compatibility gap: {job['title']}
-Follow AGENTS.md and agents/PLAN.md, use the pinned inventory and add focused regression
-coverage. Check the existing diff first. Stay in this worktree. Do not commit, switch
-branches, merge, push, or edit Git metadata. The queue stages and commits your files.
-Run task compat:check and applicable quality checks. Use disposable engines only.
-If needed the shared read-only kernel directory is {self.root}/zig-out/share/wick.
+            if job.get("conflict"):
+                prompt = f"""Resolve the current cherry-pick conflicts for {job['title']}
+HEAD is main. Keep both features. Inspect the unmerged paths and staged changes.
+For pre-migration patches, move flag additions from handlers.py and parser.zig
+into the corresponding registrations JSON (flags and allow_false) if present.
+Run task compat:generate after resolving inputs. Verify the affected behavior.
+"""
+            else:
+                prompt = f"""Implement exactly this Wick compatibility gap: {job['title']}
+Follow agents/PLAN.md, use the pinned inventory and add focused regression coverage.
+Run task compat:check and applicable quality checks.
+"""
+            prompt += f"""Follow AGENTS.md. Stay in this worktree. Do not commit, switch branches,
+merge, push, or edit Git metadata. The queue stages and commits your files.
+Use disposable engines only. Shared read-only kernels: {self.root}/zig-out/share/wick.
 Report checks and untested paths separately. Begin your final response with one plain
 conventional commit subject line, followed by a newline and your review notes.
 If blocked or incomplete begin with BLOCKED instead.
 """
-            if job.get("conflict"):
-                prompt += """Resolve the current cherry-pick conflicts against main in place.
-HEAD is main. Preserve both features. Regenerate reports from merged inputs. Leave staging
-and committing to the queue. Verify the combined behavior.\n"""
             prompt += "Reviewer feedback: " + job.get("feedback", "")
             result = self.home / (key + ".txt")
             result.write_text("")
@@ -325,10 +330,11 @@ and committing to the queue. Verify the combined behavior.\n"""
             if prose(previous) == prose(previous + "^"):
                 git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", "README.md")
                 conflicts.remove("README.md")
-        if conflicts - GENERATED:
-            raise ValueError("Conflicts in " + ", ".join(sorted(conflicts)))
-        if conflicts:
-            git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", *sorted(conflicts))
+        generated = conflicts & GENERATED
+        if generated:
+            git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", *sorted(generated))
+        if conflicts - generated:
+            raise ValueError("Conflicts in " + ", ".join(sorted(conflicts - generated)))
         subprocess.run(["task", "compat:generate"], cwd=tree, stdout=log, stderr=log, check=True)
         git(tree, "add", "-u")
         git(tree, "diff", "--cached", "--check")

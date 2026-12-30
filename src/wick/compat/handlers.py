@@ -1,88 +1,33 @@
 """Explicit Wick routes and accepted flag names. Missing entries fail closed."""
-
-# A handler accepts at least one form. Values and combinations remain policy.
-COMPOSE = {
-    "global": "dry-run env-file file parallel profile progress project-name",
-    "build": "build-arg builder check dry-run no-cache print progress pull with-dependencies",
-    "config": "dry-run format images networks no-env-resolution output profiles quiet services volumes",
-    "down": "dry-run remove-orphans rmi timeout volumes",
-    "exec": "env index no-tty user workdir",
-    "logs": "follow index no-color no-log-prefix since tail timestamps",
-    "ps": "all filter format quiet services status",
-    "pull": "dry-run ignore-buildable ignore-pull-failures include-deps policy quiet",
-    "restart": "dry-run timeout",
-    "run": "build cap-add cap-drop entrypoint env env-from-file label name no-deps no-recreate no-tty publish pull rm service-ports user volume workdir",
-    "start": "dry-run wait",
-    "stop": "dry-run timeout",
-    "up": ("build detach dry-run force-recreate no-build no-deps no-recreate "
-           "no-color no-log-prefix pull remove-orphans renew-anon-volumes scale timeout timestamps wait wait-timeout watch"),
-    "version": "dry-run format short",
-    "watch": "dry-run no-up prune quiet",
-}
+import json
+from pathlib import Path
 
 
-PROCESS = "env env-file interactive tty user workdir"
-CREATE = PROCESS + " add-host memory cpus pids-limit hostname ip cap-add cap-drop stop-signal entrypoint label label-file name net network pid platform privileged publish pull read-only restart rm tmpfs volume mount"
-LIST = "all filter format no-trunc quiet"
-DOCKER = {
-    "attach": "no-stdin",
-    "build": "",  # Buildx handles its extended grammar.
-    "context": "",
-    "context create": "description docker",
-    "context inspect": "",
-    "context ls": "",
-    "context rm": "",
-    "context show": "",
-    "context use": "",
-    "cp": "",
-    "create": CREATE,
-    "diff": "",
-    "events": "",
-    "exec": PROCESS + " detach",
-    "export": "output",
-    "history": "format",
-    "images": LIST + " digests",
-    "info": "format",
-    "inspect": "format type",
-    "kill": "signal",
-    "load": "input",
-    "login": "password password-stdin username",
-    "logout": "",
-    "logs": "follow since tail timestamps until",
-    "pause": "",
-    "port": "",
-    "ps": LIST + " last",
-    "pull": "platform quiet",
-    "rename": "",
-    "restart": "signal time timeout",
-    "rm": "force",
-    "rmi": "force",
-    "run": CREATE + " cidfile detach",
-    "save": "output",
-    "start": "attach interactive",
-    "stats": "format no-stream",
-    "stop": "signal time timeout",
-    "tag": "",
-    "top": "",
-    "unpause": "",
-    "version": "format",
-    "wait": "",
-    "container prune": "filter force",
-    "image prune": "all filter force",
-    "network prune": "filter force",
-    "system df": "format verbose",
-    "system prune": "all filter force volumes",
-    "volume prune": "all filter force",
-}
-for group in ("container", "image", "network", "volume"):
-    DOCKER[group + " inspect"] = "format"
-for group in ("network", "volume"):
-    DOCKER[group + " create"] = "driver label"
-    DOCKER[group + " ls"] = "filter format quiet"
-    DOCKER[group + " rm"] = "force"
+def registrations(directory):
+    commands = {}
+    for path in sorted(directory.rglob("*.json")):
+        parts = path.relative_to(directory).with_suffix("").parts
+        name = " ".join(parts)
+        row = json.loads(path.read_text())
+        if name.split() != list(parts) or name in commands:
+            raise ValueError(f"Invalid command path: {path}")
+        if not isinstance(row, dict) or set(row) - {"flags", "allow_false"} or "flags" not in row:
+            raise ValueError(f"Invalid registration: {path}")
+        for flags in row.values():
+            if (not isinstance(flags, list) or not all(isinstance(f, str) for f in flags)
+                    or len(flags) != len(set(flags))):
+                raise ValueError(f"Expected unique flag names: {path}")
+        if not set(row.get("allow_false", [])).issubset(row["flags"]):
+            raise ValueError(f"Unregistered flag in allow_false: {path}")
+        commands[name] = row
+    if not commands:
+        raise ValueError(f"No registrations in {directory}")
+    return commands
 
-DOCKER["network create"] += " subnet gateway"
-DOCKER["network ls"] += " no-trunc"
+
+HERE = Path(__file__).resolve().parent / "registrations"
+COMPOSE = registrations(HERE / "compose")
+DOCKER = registrations(HERE / "docker")
 
 # Equivalent entry points use a single handler and flag policy.
 REDIRECT = {"container ls": "ps", "image ls": "images", "image rm": "rmi",
@@ -94,6 +39,10 @@ for group, commands in {
 }.items():
     for name in commands.split():
         REDIRECT[group + " " + name] = name
+
+
+if REDIRECT.keys() & DOCKER.keys() or set(REDIRECT.values()) - DOCKER.keys():
+    raise ValueError("Docker redirects must reference one canonical registration")
 
 
 def route(name, compose):

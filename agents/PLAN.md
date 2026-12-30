@@ -50,8 +50,8 @@ replacement and the matching run and create flags.
 2. Follow a similar field such as `hostname` through `src/wick/compose/model.zig`
    and `plan.zig` to container creation and inspect. Check overrides, invalid
    input, offline planning and commands that only need project metadata.
-   For flags, update `src/wick/compat/handlers.py` and regenerate with
-   `task compat:generate`.
+   For flags, edit the command JSON under `src/wick/compat/registrations/`
+   (including `allow_false` for explicit false) and run `task compat:generate`.
 3. Add configuration parity cases to `src/wick/compose/compare.py` for file
    changes and a runtime regression under `src/wick/harness/`. Use a disposable engine
    and test startup, inspect, a second unchanged up, replacement and down.

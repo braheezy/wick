@@ -8,7 +8,7 @@ python3 src/wick/compat/inventory.py --command 'container ls'
 ```
 
 The inventory counts a top-level name if it has a registered handler or
-at least one registered descendant in `src/wick/compat/handlers.py`.
+at least one registered descendant in `src/wick/compat/registrations/`.
 It includes delegated builds. See the parser matrices below for individual
 paths, including groups with only some subcommands routed.
 
@@ -193,10 +193,20 @@ An index reported after merging refers to the resulting list.
 1. Find the canonical path and local flags with the inventory. The generator
    adds inherited persistent flags, applies local shadowing and records
    aliases on their parent. New command paths default to `NotYetSupported`.
-2. In `src/wick/compat/handlers.py`, add the canonical path to DOCKER or
-   COMPOSE with the space-separated names of flags the handler accepts.
-   Use REDIRECT for a Docker path with equivalent behavior and arguments.
-   Keep feature policy in the handler. Regenerate both tables.
+2. Edit the command file in `src/wick/compat/registrations/{docker,compose}/`.
+   Use one path component per command word, such as `docker/network/ls.json`.
+   Put canonical flag names without dashes in `flags`. An empty array registers
+   a command with no supported flags. For boolean options accepting explicit
+   false, include the name in both `flags` and `allow_false`. For example,
+   `compose/start.json` accepts `--wait=false` with this registration.
+
+   ```json
+   {"flags": ["dry-run", "wait"], "allow_false": ["wait"]}
+   ```
+
+   Docker redirects in `handlers.py` inherit the target registration. Edit
+   `docker/ps.json` for both `ps` and `container ls`. Keep value and combination
+   checks in the implementation. Run `task compat:generate` for tables and reports.
 3. Connect the implementation to the indicated handler family. Docker
    dispatch starts in `src/wick/client.zig`. Engine calls enter
    `runtime/docker.zig`, offline registry calls enter `runtime/registry.zig`,

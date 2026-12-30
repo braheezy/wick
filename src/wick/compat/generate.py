@@ -22,7 +22,7 @@ def ident(name):
     return name
 
 
-def spec(name, flag, handled):
+def spec(name, flag, handled, allow_false):
     fields = [".id = ." + ident(name)]
     kind = flag["type"]
     if kind == "bool":
@@ -41,6 +41,8 @@ def spec(name, flag, handled):
         fields.append(".implicit = " + json.dumps(flag["implicit"]))
     if name in handled:
         fields.append(".handled = true")
+    if name in allow_false:
+        fields.append(".allow_false = true")
     if flag["short"]:
         if not re.fullmatch("[a-zA-Z]", flag["short"]):
             raise ValueError(name)
@@ -65,11 +67,15 @@ def tree(compose):
         flags = {**inherited.get(parent, {}), **row["flags"]}
         inherited[path] = {k: v for k, v in flags.items() if v["persistent"]}
         target = name if compose else REDIRECT.get(name, name)
-        supported = (COMPOSE if compose else DOCKER).get(target, "")
-        handled = set(supported.split())
+        registration = (COMPOSE if compose else DOCKER).get(target, {})
+        handled = set(registration.get("flags", []))
+        allow_false = set(registration.get("allow_false", []))
+        for key in allow_false:
+            if key not in flags or flags[key]["type"] != "bool":
+                raise ValueError(f"{path}: --{key} in allow_false must be boolean")
         if handled - flags.keys() or row["disableParsing"]:
             raise ValueError((name, handled - flags.keys()))
-        rows[name] = dict(flags=flags, handled=handled, children={}, target=target,
+        rows[name] = dict(flags=flags, handled=handled, allow_false=allow_false, children={}, target=target,
                           handler=route(name, compose), interspersed=row["interspersed"])
     missing = (COMPOSE.keys() if compose else DOCKER.keys() | REDIRECT.keys()) - rows.keys()
     if missing:
@@ -97,7 +103,8 @@ def extensions(rows, compose):
         flags = dict(up["flags"], offline=dict(type="bool", short="", implicit="true"),
                      format=dict(type="string", short="", implicit=""))
         handled = up["handled"] - {"detach", "wait", "watch", "log-filter"}
-        rows["plan"] = dict(up, target="plan", flags=flags, handled=handled | {"offline", "format"})
+        rows["plan"] = dict(up, target="plan", flags=flags, handled=handled | {"offline", "format"},
+                            allow_false=up["allow_false"] & handled)
     else:
         rows["run"]["flags"]["secret"] = dict(type="list", short="", implicit="")
         rows["run"]["handled"].add("secret")
@@ -123,6 +130,7 @@ def generate(rows, compose):
         "    id: Flag,",
         "    kind: Kind = .text,",
         "    handled: bool = false,",
+        "    allow_false: bool = false,",
         "    short: u8 = 0,",
         '    implicit: [:0]const u8 = "",',
         "};",
@@ -155,7 +163,7 @@ def generate(rows, compose):
         if flags:
             lines.append("        .flags = &.{")
             for key, flag in sorted(flags.items()):
-                lines.append("    " + spec(key, flag, row["handled"]))
+                lines.append("    " + spec(key, flag, row["handled"], row["allow_false"]))
             lines.append("        },")
         else:
             lines.append("        .flags = &.{},")
