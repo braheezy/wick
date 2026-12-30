@@ -921,7 +921,6 @@ test "Compose distinguishes unsupported operations from malformed invocations" {
         &.{"scale"},
         &.{ "down", "--volumes=false" },
         &.{ "up", "--no-start" },
-        &.{ "exec", "--privileged", "api", "sh" },
         &.{ "up", "--detach=false" },
     }) |args| {
         var cmd: Invocation = .{};

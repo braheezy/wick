@@ -539,7 +539,8 @@ output streams. Detached Docker and Compose exec create with all attach flags fa
 and starts with `Detach: true`, receiving HTTP 200 before guest completion.
 The guest discards output and retains the usual exit status for inspection.
 Managed pools support stdin with `exec -i` and a private pseudo-terminal
-with `exec -t` or `exec -it`. Privileged exec is unsupported. The command
+with `exec -t` or `exec -it`. Compose privileged exec grants the reviewed
+[capability additions](COMPOSE.md#privileged-exec). The command
 inherits the image environment and working directory. Use `-e NAME=value`
 and `-w /absolute/path` to override them. Exec inherits the resolved service
 UID and GID by default.
@@ -756,8 +757,9 @@ Docker inspection reports the configured user, capability additions, drops and n
 setting. The [create policy](../src/wick/container/policy.zig) accepts explicit
 `--user=65534:65534 --cap-drop=ALL --security-opt=no-new-privileges`.
 It rejects privileged mode, unlisted capabilities, host IPC/UTS sharing,
-custom seccomp profiles, devices and additional groups. Exec rejects
-privileged mode and zero IDs for host PID mode and PID namespace joiners.
+custom seccomp profiles, devices and additional groups. Privileged exec
+requires private PID and network namespaces. Exec rejects zero IDs for
+host PID mode and PID namespace joiners.
 
 Run the offline checks on the pinned kernel with the stock Docker CLI.
 
@@ -772,7 +774,7 @@ done
 
 The fixture reads kernel state after execve and checks the responses to
 `unshare(0)` and `clone3`. The detached check also verifies rejection before
-staging, inspection, service reuse and denial of privileged exec.
+staging, inspection, service reuse and denial of privileged fixture exec.
 The pure tests evaluate the generated instructions against ARM64 and
 mismatched ABI inputs without hypervisor access.
 

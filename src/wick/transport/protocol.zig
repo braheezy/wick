@@ -246,7 +246,7 @@ pub const InlineExec = struct {
             return tty_exec;
         }
         if (config.AttachStdin) return .{ .stdin = true };
-        if (config.User.len != 0) return .{};
+        if (config.User.len != 0 or config.Privileged) return .{};
         if (config.WorkingDir.len != 0 or (config.Env != null and config.Env.?.len != 0)) return .{};
         var result: InlineExec = .{};
         for (config.Cmd) |arg| {
@@ -324,6 +324,10 @@ test "inline exec preserves argument boundaries or stages the entire request" {
     try t.expectEqual(0, interactive.len);
     try t.expect((try InlineExec.decode(interactive.suffix())).stdin);
     config.AttachStdin = false;
+    config.Privileged = true;
+    try t.expectEqual(0, InlineExec.pack(config).len);
+    try config.validate();
+    config.Privileged = false;
     for ([_][]const u8{ "", "a b", "a\n", "1234567890" }) |arg| {
         config.Cmd = &.{ "echo", arg };
         try t.expectEqual(0, InlineExec.pack(config).len);
@@ -366,7 +370,6 @@ pub const ExecConfig = struct {
 
     pub fn validate(self: ExecConfig) !void {
         if (self.Cmd.len == 0 or self.Cmd.len > 32 or self.Cmd[0].len == 0 or
-            self.Privileged or
             self.Detach or self.AttachStdout != self.AttachStderr) return error.UnsupportedExec;
         if (self.User.len != 0) _ = try @import("../container/identity.zig").execSpec(self.User);
         if (self.WorkingDir.len != 0 and self.WorkingDir[0] != '/') return error.InvalidDirectory;

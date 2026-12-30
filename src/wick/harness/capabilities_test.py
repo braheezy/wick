@@ -23,11 +23,12 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
             raise RuntimeError((args, result.returncode, result.stdout, result.stderr))
         return result.stdout
 
-    def check(mask, *command):
+    def check(mask, *command, root=False):
         status = run(*command, "cat", "/proc/self/status")
         fields = dict(line.split(":", 1) for line in status.splitlines() if ":" in line)
         for key in ("CapBnd", "CapPrm", "CapEff", "CapAmb", "CapInh"):
-            assert int(fields[key], 16) == mask, (key, mask, fields[key])
+            expected = 0 if root and key in ("CapAmb", "CapInh") else mask
+            assert int(fields[key], 16) == expected, (key, expected, fields[key])
         assert fields["NoNewPrivs"].strip() == "1"
         assert fields["Seccomp"].strip() == "2"
 
@@ -45,6 +46,14 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
   plain:
     image: busybox:1.37
     cap_add: [SYS_NICE]
+    command: ["sleep", "180"]
+  hostnet:
+    image: busybox:1.37
+    network_mode: host
+    command: ["sleep", "180"]
+  sharedpid:
+    image: busybox:1.37
+    pid: "service:plain"
     command: ["sleep", "180"]
 """)
     one_off = (*stack, "run", "--rm", "-T", "--no-deps")
@@ -96,6 +105,52 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         child = None
         run("inspect", "cap-probe", fail=True)
 
+        # Privileged exec adds only the reviewed capabilities for one command.
+        run(*stack, "up", "-d", "plain")
+        exec_plain = (*stack, "exec", "-T", "--interactive=false")
+        check(1 << 23, *exec_plain, "plain")
+        plain_before = json.loads(run("inspect", "trial-plain-1"))[0]
+        main_caps = run(*exec_plain, "plain", "grep", "^Cap", "/proc/1/status")
+        elevated = mask | (1 << 10)
+        check(elevated, *exec_plain, "--privileged", "plain")
+        check(elevated, *exec_plain, "--privileged=true", "-u", "123:456", "plain")
+        assert run(*exec_plain, "--privileged", "-u", "123:456", "plain", "id", "-u").strip() == "123"
+        check(elevated, *exec_plain, "--privileged", "-u", "root", "plain", root=True)
+        run(*stack, "up", "-d", "plain")
+        plain_after = json.loads(run("inspect", "trial-plain-1"))[0]
+        assert plain_before["Id"] == plain_after["Id"]
+        assert plain_before["HostConfig"] == plain_after["HostConfig"]
+        assert run(*exec_plain, "plain", "grep", "^Cap", "/proc/1/status") == main_caps
+        check(1 << 23, *exec_plain, "--privileged=false", "plain")
+        run(*exec_plain, "--privileged", "plain", "ifconfig", "lo", "mtu", "65000")
+        routes = run(*exec_plain, "plain", "ip", "route", "show")
+        run(*exec_plain, "--privileged", "plain", "ip", "route", "add",
+            "192.0.2.0/24", "dev", "lo", fail=True)
+        assert run(*exec_plain, "plain", "ip", "route", "show") == routes
+        check(1 << 23, *exec_plain, "plain")
+        assert run(*exec_plain, "plain", "echo", "--privileged").strip() == "--privileged"
+
+        run(*exec_plain, "-d", "--privileged", "plain", "sh", "-ec",
+            "grep '^CapEff:' /proc/self/status >/tmp/privileged-mask")
+        for _ in range(30):
+            result = subprocess.run([binary, *exec_plain, "plain", "cat", "/tmp/privileged-mask"],
+                                    cwd=tmp, env=env, capture_output=True, text=True, timeout=10)
+            if result.returncode == 0:
+                assert result.stdout == f"CapEff:\t{elevated:016x}\n", result
+                break
+            time.sleep(.1)
+        else:
+            raise AssertionError("detached privileged exec did not complete")
+        check(1 << 23, *exec_plain, "plain")
+
+        # A request against a shared namespace must never launch its command.
+        run(*stack, "up", "-d", "hostnet", "sharedpid")
+        for service in ("hostnet", "sharedpid"):
+            check(0, *exec_plain, service)
+            run(*exec_plain, "--privileged", service, "touch", "/tmp/elevated", fail=True)
+            run(*exec_plain, service, "test", "!", "-e", "/tmp/elevated")
+            check(0, *exec_plain, service)
+
         # The existing service retains its identity, grants and configuration.
         check(mask, "exec", name)
         assert json.loads(run("inspect", name))[0]["HostConfig"] == cfg
@@ -131,4 +186,4 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
                 child.terminate()
             child.communicate(timeout=10)
         run("engine", "stop")
-    print("Verified Compose one-off capability merging, inspect, guest masks, service stability and cleanup")
+    print("Verified Compose capability merging, privileged exec, guest masks, namespace rejection and cleanup")

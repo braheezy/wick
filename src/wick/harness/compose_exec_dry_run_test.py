@@ -132,13 +132,29 @@ def exercise(wick, root, server):
         assert not server.config["Tty"]
         assert server.command == ["echo", "--interactive=false"]
 
+    for flags, privileged in (([], False), (["--privileged"], True),
+                              (["--privileged=true"], True), (["--privileged=false"], False),
+                              (["--privileged", "--privileged=false"], False),
+                              (["--privileged=false", "--privileged"], True)):
+        run(["exec", "-d", *flags, "--index", "2", "app", "echo", "--privileged"], 0, writes)
+        assert server.config["Privileged"] is privileged
+        assert server.command == ["echo", "--privileged"]
+    server.requests = []
+    result = subprocess.run([wick, "compose", "-p", "demo", "exec", "-T", "--privileged",
+                             "--interactive=false", "--index", "2", "app", "true"],
+                            cwd=root, env=env, capture_output=True, input=b"", timeout=5)
+    assert (result.returncode, result.stdout, result.stderr) == (23, b"ok\n", b"err\n")
+    assert server.requests == attached and server.config["Privileged"]
+    run(["exec", "--dry-run", "-d", "--privileged", "app", "true"], 0, read)
+    run(["exec", "--privileged=invalid", "app", "true"], 1, [])
+
     # Disabling input must keep terminal output and avoid changing host termios.
     master, slave = pty.openpty()
     try:
         saved = termios.tcgetattr(slave)
         server.requests = []
         result = subprocess.run([wick, "compose", "-p", "demo", "exec", "-i=false",
-                                 "--index", "2", "app", "true"], cwd=root, env=env,
+                                 "--privileged", "--index", "2", "app", "true"], cwd=root, env=env,
                                 stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=5)
         assert (result.returncode, result.stderr) == (23, b""), result
         assert select.select([master], [], [], 1)[0]
@@ -146,6 +162,7 @@ def exercise(wick, root, server):
         assert termios.tcgetattr(slave) == saved
         assert server.requests == attached
         assert server.config["Tty"] and not server.config["AttachStdin"]
+        assert server.config["Privileged"]
     finally:
         os.close(master)
         os.close(slave)
@@ -172,4 +189,4 @@ if __name__ == "__main__":
             finally:
                 server.shutdown()
                 worker.join()
-    print("Compose exec dry-run and interactive input flags passed")
+    print("Compose exec dry-run, interactive input and privileged flags passed")

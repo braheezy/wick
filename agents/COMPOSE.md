@@ -431,6 +431,19 @@ The [guest policy](DETACHED.md#image-process-policy) requires private
 PIDs, limits network administration and priority changes, and keeps
 VM clock changes blocked even with SYS_TIME.
 
+### Privileged exec
+
+Compose exec accepts `--privileged`, including explicit true and false.
+The flag grants all four reviewed capability additions to that command
+in a managed image container with private PID and network namespaces.
+The service identity, capability configuration and existing processes
+are preserved. Explicit user overrides can request the same additions.
+Wick retains its syscall filter, no-new-privileges, mount policy and
+network route guard. Docker's unrestricted capability set and disabled
+security profiles are unavailable. Host network and shared PID targets
+reject the request. Run `src/wick/harness/capabilities_test.py` to check
+the capability masks and isolation limits.
+
 ## Service users
 
 ```yaml

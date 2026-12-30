@@ -45,6 +45,9 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
             return Server.respond(fd, "403 Forbidden", "{\"message\":\"root exec requires a private PID namespace\"}");
     }
     try parsed.value.validate();
+    if (parsed.value.Privileged and !allowsPrivileged(server)) {
+        return Server.respond(fd, "403 Forbidden", "{\"message\":\"privileged exec requires private PID and network namespaces\"}");
+    }
 
     if ((parsed.value.AttachStdin or parsed.value.Tty) and (!server.primary().streams or server.pool == null))
         return Server.respond(fd, "400 Bad Request", "{\"message\":\"interactive exec requires managed streams\"}");
@@ -76,6 +79,12 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     const key = id(&server.identity, self.sequence, &buffer);
     const result = try std.fmt.bufPrint(&response, "{{\"Id\":\"{s}\"}}", .{key});
     try Server.respond(fd, "201 Created", result);
+}
+
+fn allowsPrivileged(server: *Server) bool {
+    const detached = &server.detached;
+    return server.pool != null and server.primary().streams and detached.image_len != 0 and
+        !detached.host_pid and detached.pid_peer == null and !detached.host_network;
 }
 
 pub fn lookup(self: *const Exec, run: *const [64]u8, rest: []const u8) ?u64 {
@@ -231,6 +240,42 @@ pub fn finish(self: *Exec, server: *Server, code: u8) void {
     self.state = .exited;
 }
 
+// Admission must reject elevation before an exec request can be staged.
+test "privileged exec requires a managed image and private namespaces" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .streams = true };
+    try t.expect(!allowsPrivileged(&server));
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &server, 1);
+    defer pool.deinit(t.allocator);
+    try t.expect(!allowsPrivileged(&server));
+    server.detached.image_len = 1;
+    try t.expect(allowsPrivileged(&server));
+    server.detached.host_pid = true;
+    try t.expect(!allowsPrivileged(&server));
+    server.detached.host_pid = false;
+    server.detached.host_network = true;
+    try t.expect(!allowsPrivileged(&server));
+    server.state = .running;
+    var pair: [2]i32 = @splat(-1);
+    try t.expectEqual(0, @import("c").socketpair(@import("c").AF_UNIX, @import("c").SOCK_STREAM, 0, &pair));
+    defer Server.close(pair[0]);
+    defer Server.close(pair[1]);
+    try server.execution.create(&server, pair[0], "{\"Cmd\":[\"true\"],\"Privileged\":true}");
+    var response: [256]u8 = @splat(0);
+    const len = @import("c").read(pair[1], &response, response.len);
+    try t.expect(len > 0);
+    try t.expect(std.mem.startsWith(u8, response[0..@intCast(len)], "HTTP/1.1 403"));
+    try t.expectEqual(.empty, server.execution.state);
+    try t.expect(!server.execution.staged);
+    server.detached.host_network = false;
+    server.detached.pid_peer = .{ .index = 0, .id = server.identity };
+    try t.expect(!allowsPrivileged(&server));
+    server.detached.pid_peer = null;
+    server.streams = false;
+    try t.expect(!allowsPrivileged(&server));
+}
+
 test "exec scope rejects stale replies and retains status across later serials" {
     var server = Server{ .listener = -1 };
     const exec = &server.execution;
@@ -288,11 +333,9 @@ test "reject unsupported exec options and invalid arguments before staging" {
         .AttachStderr = true,
     };
     try valid.validate();
-    inline for (.{ "Detach", "Privileged" }) |name| {
-        var invalid = valid;
-        @field(invalid, name) = true;
-        try std.testing.expectError(error.UnsupportedExec, invalid.validate());
-    }
+    var invalid = valid;
+    invalid.Detach = true;
+    try std.testing.expectError(error.UnsupportedExec, invalid.validate());
     var cfg = valid;
     cfg.AttachStdout = false;
     try std.testing.expectError(error.UnsupportedExec, cfg.validate());

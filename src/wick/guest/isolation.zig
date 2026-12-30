@@ -254,18 +254,40 @@ fn startupCaps(storage: InitStorage) !u32 {
     };
 }
 
+pub const IdentityMode = enum { inherit, override, privileged_override };
+
+const CapabilitySets = struct { mask: u32, ambient: u32 };
+
+fn capabilitySets(
+    ids: @import("../container/identity.zig").Ids,
+    mode: IdentityMode,
+    image_init: bool,
+    requested: u32,
+    storage: InitStorage,
+) !CapabilitySets {
+    const exec_override = mode != .inherit;
+    if (!exec_override and !image_init and ids.uid == 0) return error.RootIdentity;
+    const supported = @import("../container/capabilities.zig").supported;
+    if (requested & ~supported != 0) return error.InvalidCapabilities;
+    if (mode == .privileged_override) std.debug.assert(requested == supported);
+    const additions = if (mode == .override) 0 else requested;
+    const mask = if (image_init and !exec_override and ids.uid == 0)
+        (try startupCaps(storage)) | additions
+    else
+        additions;
+    return .{ .mask = mask, .ambient = if (ids.uid != 0) additions else 0 };
+}
+
 pub fn restrict(
     ids: @import("../container/identity.zig").Ids,
-    exec_override: bool,
+    mode: IdentityMode,
     image_init: bool,
     requested: u32,
     storage: InitStorage,
 ) !void {
-    if (!exec_override and !image_init and ids.uid == 0) return error.RootIdentity;
-    if (requested & ~@import("../container/capabilities.zig").supported != 0) return error.InvalidCapabilities;
-    const additions = if (exec_override) 0 else requested;
-    const mask: u32 = if (image_init and !exec_override and ids.uid == 0) (try startupCaps(storage)) | additions else additions;
-    const ambient: u32 = if (ids.uid != 0) additions else 0;
+    const sets = try capabilitySets(ids, mode, image_init, requested, storage);
+    const mask = sets.mask;
+    const ambient = sets.ambient;
     // Linux 6.12.121 fs/file.c sysctl_nr_open defaults to 1 << 20.
     // Set the workload limits before dropping CAP_SYS_RESOURCE. This
     // changes neither the supervisor's poll budget nor the macOS limits.
@@ -419,6 +441,29 @@ test "image init can drop capabilities without namespace privileges" {
         try t.expectEqual(deny, try evaluate(arch, @intCast(@backingInt(call)), 0));
         try t.expectEqual(seccomp.RET.ALLOW, try evaluateArgs(programFor(init_caps), arch, @intCast(@backingInt(call)), @splat(0)));
     }
+}
+
+// Elevation preserves the selected identity and the reviewed capability ceiling.
+test "privileged exec retains reviewed capabilities across identity overrides" {
+    const t = std.testing;
+    const supported = @import("../container/capabilities.zig").supported;
+    const user = @import("../container/identity.zig").Ids{ .uid = 123, .gid = 456 };
+    const root = @import("../container/identity.zig").Ids{ .uid = 0, .gid = 0 };
+    const elevated_user = CapabilitySets{ .mask = supported, .ambient = supported };
+    const elevated_root = CapabilitySets{ .mask = supported, .ambient = 0 };
+    const no_caps = CapabilitySets{ .mask = 0, .ambient = 0 };
+    try t.expectEqual(elevated_user, try capabilitySets(user, .inherit, false, supported, .private));
+    try t.expectEqual(elevated_user, try capabilitySets(user, .privileged_override, false, supported, .private));
+    try t.expectEqual(elevated_root, try capabilitySets(root, .privileged_override, false, supported, .private));
+    try t.expectEqual(no_caps, try capabilitySets(user, .override, false, supported, .private));
+    try t.expectEqual(no_caps, try capabilitySets(root, .override, false, supported, .private));
+    try t.expectError(error.InvalidCapabilities, capabilitySets(
+        user,
+        .privileged_override,
+        false,
+        supported | 1,
+        .private,
+    ));
 }
 
 test "capability filters preserve routes, shared clock and self-only nice" {

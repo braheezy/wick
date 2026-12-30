@@ -334,7 +334,13 @@ fn outputOwners(ids: identity.Ids) !void {
     }
 }
 
-fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, saved: ?*LaunchRecord, override: bool) !noreturn {
+fn execute(
+    a: std.mem.Allocator,
+    settings: launch.Settings,
+    ids: identity.Ids,
+    saved: ?*LaunchRecord,
+    mode: @import("isolation.zig").IdentityMode,
+) !noreturn {
     var argv: [32:null]?[*:0]const u8 = @splat(null);
     var env: [65:null]?[*:0]const u8 = @splat(null);
     if (settings.argv.len == 0 or settings.argv.len > argv.len or settings.env.len >= env.len)
@@ -354,7 +360,7 @@ fn execute(a: std.mem.Allocator, settings: launch.Settings, ids: identity.Ids, s
     }
     try outputOwners(ids);
     const storage = @import("../container/mount.zig").initStorage(settings.mounts);
-    try @import("isolation.zig").restrict(ids, override, settings.image_init, settings.cap_add, storage);
+    try @import("isolation.zig").restrict(ids, mode, settings.image_init, settings.cap_add, storage);
     if (linux.chdir(try terminated(a, settings.cwd)) != 0) return error.BadWorkingDirectory;
     if (saved) |slot| {
         slot.timing = if (settings.probe) |cfg| try @import("../container/health.zig").Timing.init(cfg) else null;
@@ -1122,7 +1128,7 @@ pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecor
                 linux.read(fd, &reply, 1) != 1 or reply[0] != '+') return error.RestartRoot;
         }
     }
-    return execute(a, settings, ids, saved, false);
+    return execute(a, settings, ids, saved, .inherit);
 }
 
 test "reject traversal and whiteouts targeting parent directories" {
@@ -1182,6 +1188,11 @@ pub fn execExisting(
     if (inline_exec) |request| {
         if (config.Tty != request.tty or config.AttachStdin != request.stdin) return error.InvalidExecStream;
     }
+    // Extend only this launch using the existing capability and namespace policy.
+    if (config.Privileged) {
+        if (saved.sharesPid() or saved.host_network) return error.InvalidCapabilities;
+        settings.cap_add = @import("../container/capabilities.zig").supported;
+    }
     for (settings.mounts) |volume| {
         if (volume.source == .disk) try @import("../workspace/disk_guest.zig").refresh(io);
         if (volume.source == .replica) try @import("../workspace/replica_guest.zig").refresh(io);
@@ -1213,7 +1224,13 @@ pub fn execExisting(
         saved.ids
     else
         try saved.accounts.exec(config.User, saved.sharesPid());
-    return execute(a, settings, ids, null, config.User.len != 0);
+    const mode: @import("isolation.zig").IdentityMode = if (config.User.len == 0)
+        .inherit
+    else if (config.Privileged)
+        .privileged_override
+    else
+        .override;
+    return execute(a, settings, ids, null, mode);
 }
 
 const mergeEnv = @import("../container/launch.zig").mergeEnv;

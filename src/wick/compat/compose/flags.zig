@@ -551,7 +551,7 @@ pub const tables = [_]Table{
             .{ .id = .index, .kind = .signed, .handled = true },
             .{ .id = .interactive, .kind = .boolean, .handled = true, .allow_false = true, .short = 'i' },
             .{ .id = .@"no-tty", .kind = .boolean, .handled = true, .short = 'T' },
-            .{ .id = .privileged, .kind = .boolean },
+            .{ .id = .privileged, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .tty, .kind = .boolean, .short = 't' },
             .{ .id = .user, .handled = true, .short = 'u' },
             .{ .id = .workdir, .handled = true, .short = 'w' },

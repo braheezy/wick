@@ -332,6 +332,7 @@ pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str,
     const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
         .User = opts.user,
+        .Privileged = opts.privileged,
         .AttachStdin = stdin and !detached,
         .Tty = tty,
         .WorkingDir = opts.directory,
