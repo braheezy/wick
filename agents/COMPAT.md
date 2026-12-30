@@ -156,15 +156,15 @@ None
 </details>
 
 <details>
-<summary>exec — 9 of 10 flags accepted</summary>
+<summary>exec — 10 of 10 flags accepted</summary>
 
 **Accepted**
 
-`--detach`, `--dry-run`, `--env`, `--index`, `--interactive`, `--no-tty`, `--privileged`, `--user`, `--workdir`
+`--detach`, `--dry-run`, `--env`, `--index`, `--interactive`, `--no-tty`, `--privileged`, `--tty`, `--user`, `--workdir`
 
 **Unsupported**
 
-`--tty`
+None
 
 </details>
 

@@ -83,9 +83,11 @@ services:
         session("docker", "--host", socket, "exec", "-it", *args, "terminal-web-1", "sh", "-c", script)
         session(wick, "exec", "-it", *args, "terminal-web-1", "sh", "-c", script)
         session(*stack, "exec", *args, "web", "sh", "-c", script)
+        session(*stack, "exec", "--tty=false", *args, "web", "sh", "-c", script)
         session(wick, "run", "--rm", "-it", *args, "busybox:1.37", "sh", "-c", script)
         assert run(wick, "exec", "-t", "terminal-web-1", "sh", "-c", "test -t 1 && echo tty") == b"tty\r\n"
-        assert run(*stack, "exec", "-T", "web", "sh", "-c", "test ! -t 1 && echo pipe") == b"pipe\n"
+        for flags in (("-T",), ("--tty",), ("-T", "-t")):
+            assert run(*stack, "exec", *flags, "web", "sh", "-c", "test ! -t 1 && echo pipe") == b"pipe\n"
         run(*stack, "down")
     except Exception:
         print(run(wick, "engine", "logs")[-600:])

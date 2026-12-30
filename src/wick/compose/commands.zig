@@ -164,6 +164,9 @@ pub const Options = struct {
                 .quiet => self.quiet = eq(value, "true"),
                 .@"dry-run" => self.dry = eq(value, "true"),
                 .@"no-tty" => self.no_tty = true,
+                // Compose v5.8.1 cmd/compose/exec.go registers hidden tty
+                // independently of noTty and never reads its value.
+                .tty => {},
                 .interactive => self.interactive = eq(value, "true"),
                 .user => {
                     const identity = @import("../container/identity.zig");

@@ -57,6 +57,8 @@ HANDLERS = {
     # ExecStart accepts attached streams or detached exec, one active
     # command per container. ExecInspect retains bounded exit history.
     # Docker exec detach keys are consumed by the CLI on interactive TTY streams.
+    # Compose exec accepts the hidden tty flag without changing terminal selection
+    # (v5.8.1 cmd/compose/exec.go).
     # Native and Compose exec forward the privileged flag. Managed exec grants
     # only the four reviewed capability additions in private PID and network namespaces.
     "engine/Exec.zig": "ExecStart ExecInspect ExecResize",

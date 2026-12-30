@@ -167,6 +167,42 @@ def exercise(wick, root, server):
         os.close(master)
         os.close(slave)
 
+    # Compose 5.8.1 accepts the hidden tty flag but only no-tty controls TTY.
+    # Exercise the same spellings with redirected streams and a host terminal.
+    for flags in (["--tty"], ["-t"], ["--tty=true"], ["--tty=false"],
+                  ["-t=false"], ["-t=false", "--tty"], ["--tty", "-t=false"],
+                  ["-T", "--tty"], ["--tty", "-T"]):
+        command = [wick, "compose", "-p", "demo", "exec", *flags,
+                   "-i=false", "--index", "2", "app", "echo", "--tty=false"]
+        server.requests = []
+        result = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=5)
+        assert (result.returncode, result.stdout, result.stderr) == (23, b"ok\n", b"err\n")
+        assert server.requests == attached and not server.config["Tty"]
+        assert server.command == ["echo", "--tty=false"]
+
+        master, slave = pty.openpty()
+        try:
+            saved = termios.tcgetattr(slave)
+            server.requests = []
+            result = subprocess.run(command, cwd=root, env=env, stdin=slave, stdout=slave,
+                                    stderr=subprocess.PIPE, timeout=5)
+            tty = "-T" not in flags
+            assert (result.returncode, result.stderr) == (23, b"" if tty else b"err\n")
+            assert select.select([master], [], [], 1)[0]
+            assert os.read(master, 1024) == b"ok\r\n"
+            assert termios.tcgetattr(slave) == saved
+            assert server.requests == attached and server.config["Tty"] is tty
+            assert not server.config["AttachStdin"]
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    for flag in ("--tty", "--tty=false", "-t=false"):
+        run(["exec", "-d", flag, "--index", "2", "app", "true"], 0, writes)
+        assert not server.config["Tty"]
+    run(["exec", "--tty=invalid", "app", "true"], 1, [])
+    run(["exec", "-t=invalid", "app", "true"], 1, [])
+
     for flag in ("--interactive=true", "--interactive=false"):
         run(["exec", "-d", flag, "--index", "2", "app", "true"], 0, writes)
         assert not any(server.config[key] for key in ("AttachStdin", "AttachStdout", "AttachStderr"))
@@ -189,4 +225,4 @@ if __name__ == "__main__":
             finally:
                 server.shutdown()
                 worker.join()
-    print("Compose exec dry-run, interactive input and privileged flags passed")
+    print("Compose exec dry-run, interactive input, privileged and tty flags passed")
