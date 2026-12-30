@@ -36,6 +36,7 @@ pub const Options = struct {
     directory: Str = "",
     user: Str = "",
     no_tty: bool = false,
+    interactive: bool = true,
     detach: bool = false,
     detach_keys: Str = "",
     dry: bool = false,
@@ -154,6 +155,7 @@ pub const Options = struct {
                 .detach => self.detach = eq(value, "true"),
                 .@"dry-run" => self.dry = eq(value, "true"),
                 .@"no-tty" => self.no_tty = true,
+                .interactive => self.interactive = eq(value, "true"),
                 .user => {
                     const identity = @import("../container/identity.zig");
                     if (op == .exec) {

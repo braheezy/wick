@@ -49,6 +49,13 @@ services:
         result = subprocess.run([binary, *cmd, "bash"], cwd=tmp, env=env, timeout=10,
                                 capture_output=True, text=True, input="echo stdin-ok\n")
         assert result.returncode == 0 and result.stdout == "stdin-ok\n", result
+        for flag, expected in (("--interactive=false", ""), ("-i=false", ""),
+                               ("--interactive=true", "stdin-ok\n"), ("-i", "stdin-ok\n")):
+            result = subprocess.run([binary, *stack, "exec", "-T", flag, "web-blue",
+                                     "sh", "-c", "cat; echo stderr >&2; exit 23"],
+                                    cwd=tmp, env=env, timeout=10, capture_output=True,
+                                    text=True, input="stdin-ok\n")
+            assert (result.returncode, result.stdout, result.stderr) == (23, expected, "stderr\n"), result
         assert run(*cmd, "curl", "-s", "http://localhost:8080/health") == "healthy\n"
         assert run(*stack, "exec", "web-blue", "/entrypoint.sh") == "script-ok\n"
         run(*stack, "down")

@@ -873,7 +873,10 @@ ExecInspect, ContainerAttach and ContainerWait.
   are terminals, Wick resolves the container and shares the Zig terminal path
   with `wick exec -it` for raw mode, resize and restoration.
   Use `-T` or `--no-TTY` to force native pipe streaming. Redirecting either
-  stream also selects pipes. Disconnecting does not signal the guest command.
+  stream also selects pipes. Input is attached by default. Use
+  `--interactive=false` (or `-i=false`) to disable forwarding client stdin
+  while keeping output streaming and exit status. `--interactive` and `-i` enable input.
+  Disconnecting does not signal the guest command.
   Use `-d` or `--detach` to submit a command without attaching its streams
   or waiting for its exit. The command receives no client input and its
   output is discarded. Wick permits one active exec per container.
@@ -881,7 +884,8 @@ ExecInspect, ContainerAttach and ContainerWait.
   exec creation and startup. Detached previews return success without output.
   Attached previews (including `-T`) fail, matching Compose v5.8.1.
   Explicit `--dry-run=false` performs ordinary exec. Verify the read-only
-  preview and false override with `compose_exec_dry_run_test.py`.
+  preview, false override and interactive input flags with
+  `compose_exec_dry_run_test.py`.
   Run `python3 -B src/wick/harness/compose_exec_detach_test.py PATH_TO_WICK`
   to check detached execution, replica selection and cleanup.
 - `run --rm` creates one temporary container on the service network with

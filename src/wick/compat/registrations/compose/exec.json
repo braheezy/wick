@@ -1,1 +1,1 @@
-{"flags": ["detach", "dry-run", "env", "index", "no-tty", "user", "workdir"], "allow_false": ["detach", "dry-run"]}
+{"flags": ["detach", "dry-run", "env", "index", "interactive", "no-tty", "user", "workdir"], "allow_false": ["detach", "dry-run", "interactive"]}

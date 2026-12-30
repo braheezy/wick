@@ -310,7 +310,8 @@ extern "c" fn isatty(fd: c_int) c_int;
 
 pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
     const tty = !opts.no_tty and isatty(0) == 1 and isatty(1) == 1;
-    return execute(arena, path, response, id, opts, !opts.detach, tty, opts.detach);
+    // Compose v5.8.1 cmd/compose/exec.go defaults Interactive to true.
+    return execute(arena, path, response, id, opts, opts.interactive, tty, opts.detach);
 }
 
 pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options, stdin: bool, tty: bool, detached: bool) !u8 {

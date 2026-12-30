@@ -1,10 +1,15 @@
-"""Verify Compose exec dry-run against a disposable Engine API socket."""
+"""Verify Compose exec dry-run and interactive input against a disposable Engine API socket."""
 import http.server
 import json
+import os
+import pty
+import select
+import socket
 import socketserver
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 from pathlib import Path
 
@@ -28,16 +33,43 @@ class Engine(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.requests.append(("GET", self.path))
-        self.reply(200, self.server.snapshot)
+        if self.path == f"/v1.52/exec/{EXEC_ID}/json":
+            self.reply(200, {"Running": False, "ExitCode": 23})
+        else:
+            self.reply(200, self.server.snapshot)
 
     def do_POST(self):
         self.server.requests.append(("POST", self.path))
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == f"/v1.52/containers/{'b' * 64}/exec":
             self.server.command = body["Cmd"]
+            self.server.config = body
             self.reply(201, {"Id": EXEC_ID})
         elif self.path == f"/v1.52/exec/{EXEC_ID}/start":
-            self.reply(200 if body["Detach"] else 400)
+            if body.get("Detach"):
+                self.reply(200)
+            else:
+                self.send_response(101)
+                self.send_header("Connection", "Upgrade")
+                self.send_header("Upgrade", "tcp")
+                self.end_headers()
+                self.connection.settimeout(0.2 if not self.server.config["AttachStdin"] else 3)
+                self.server.input = b""
+                try:
+                    while len(self.server.input) < 1024:
+                        data = self.connection.recv(1024)
+                        if not data:
+                            break
+                        self.server.input += data
+                except socket.timeout:
+                    pass
+                assert body.get("Tty", False) == self.server.config["Tty"]
+                if body.get("Tty"):
+                    self.wfile.write(b"ok\n")
+                else:
+                    self.wfile.write(b"\x01\0\0\0\0\0\0\x03ok\n"
+                                     b"\x02\0\0\0\0\0\0\x04err\n")
+                self.close_connection = True
         else:
             self.reply(400)
 
@@ -81,7 +113,49 @@ def exercise(wick, root, server):
                   ["exec", "--dry-run", "--dry-run=false"]):
         run([*flags, "-d", "--index", "2", "app", "echo", "--dry-run"], 0, writes)
         assert server.command == ["echo", "--dry-run"]
+    # The last boolean wins, while the guest arguments remain untouched.
+    attached = writes + [("GET", f"/v1.52/exec/{EXEC_ID}/json")]
+    for flags, interactive in (([], True), (["--interactive"], True),
+                               (["--interactive=true"], True), (["-i"], True),
+                               (["--interactive=false"], False), (["-i=false"], False),
+                               (["-i=false", "-i"], True),
+                               (["-i", "--interactive=false"], False)):
+        server.requests = []
+        result = subprocess.run([wick, "compose", "-p", "demo", "exec", "-T", *flags,
+                                 "--index", "2", "app", "echo", "--interactive=false"],
+                                cwd=root, env=env, capture_output=True, input=b"input\n", timeout=5)
+        assert (result.returncode, result.stdout, result.stderr) == (23, b"ok\n", b"err\n"), result
+        assert server.requests == attached, (flags, server.requests)
+        assert server.config["AttachStdin"] is interactive, (flags, server.config)
+        assert server.input == (b"input\n" if interactive else b""), (flags, server.input)
+        assert server.config["AttachStdout"] and server.config["AttachStderr"]
+        assert not server.config["Tty"]
+        assert server.command == ["echo", "--interactive=false"]
+
+    # Disabling input must keep terminal output and avoid changing host termios.
+    master, slave = pty.openpty()
+    try:
+        saved = termios.tcgetattr(slave)
+        server.requests = []
+        result = subprocess.run([wick, "compose", "-p", "demo", "exec", "-i=false",
+                                 "--index", "2", "app", "true"], cwd=root, env=env,
+                                stdin=slave, stdout=slave, stderr=subprocess.PIPE, timeout=5)
+        assert (result.returncode, result.stderr) == (23, b""), result
+        assert select.select([master], [], [], 1)[0]
+        assert os.read(master, 1024) == b"ok\r\n"
+        assert termios.tcgetattr(slave) == saved
+        assert server.requests == attached
+        assert server.config["Tty"] and not server.config["AttachStdin"]
+    finally:
+        os.close(master)
+        os.close(slave)
+
+    for flag in ("--interactive=true", "--interactive=false"):
+        run(["exec", "-d", flag, "--index", "2", "app", "true"], 0, writes)
+        assert not any(server.config[key] for key in ("AttachStdin", "AttachStdout", "AttachStderr"))
+
     for args in (["exec", "--dry-run=invalid", "app", "true"],
+                 ["exec", "--interactive=invalid", "app", "true"],
                  ["exec", "--dry-run", "app"]):
         run(args, 1, [])
 
@@ -98,4 +172,4 @@ if __name__ == "__main__":
             finally:
                 server.shutdown()
                 worker.join()
-    print("Compose exec dry-run validates replicas without creating or starting an exec")
+    print("Compose exec dry-run and interactive input flags passed")
