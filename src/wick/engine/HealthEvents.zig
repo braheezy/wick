@@ -15,6 +15,9 @@ const Action = enum { create, start, die, destroy, health_status };
 const Event = struct {
     ns: u64,
     kind: Action,
+    action: Str,
+    image: [256]u8,
+    image_len: usize,
     id: [64]u8,
     name: [64]u8,
     name_len: usize,
@@ -61,6 +64,9 @@ const Event = struct {
         return .{
             .ns = ns,
             .kind = kind,
+            .action = action,
+            .image = d.image,
+            .image_len = image.len,
             .id = server.identity,
             .name = d.name,
             .name_len = name.len,
@@ -70,19 +76,26 @@ const Event = struct {
     }
 };
 
+// Docker Engine v1.52 SystemEvents. Alternatives within a filter group
+// are ORed; independent groups and label predicates must all match.
+const FilterKind = enum { event, type, container, image, scope };
+const Rule = struct { kind: FilterKind, value: Str };
 const Subscriber = struct {
     fd: i32 = -1,
     arena: std.heap.ArenaAllocator = .init(storage),
-    key: Str = "",
-    kind: ?Action = null,
+    rules: [32]Rule = @splat(.{ .kind = .event, .value = "" }),
+    count: usize = 0,
+    required: std.EnumSet(FilterKind) = .empty,
     since: ?u64 = null,
     query: labels.Query = .{},
 
     fn matches(self: *const Subscriber, event: Event) !bool {
-        if (self.kind) |kind| if (kind != event.kind) return false;
         if (self.since) |ns| if (event.ns < ns) return false;
-        if (self.key.len > 0 and !std.mem.eql(u8, self.key, event.name[0..event.name_len]) and
-            !std.mem.startsWith(u8, &event.id, self.key)) return false;
+        var missing = self.required;
+        for (self.rules[0..self.count]) |rule| {
+            if (ruleMatches(rule, event)) missing.remove(rule.kind);
+        }
+        if (missing.count() != 0) return false;
         return self.query.matches(.{ .json = event.metadata }, .{});
     }
 
@@ -119,14 +132,44 @@ pub fn disconnected(fd: i32) bool {
     return n == 0 or (n < 0 and std.c._errno().* != c.EAGAIN and std.c._errno().* != c.EINTR);
 }
 
-fn single(value: std.json.Value) !Str {
-    if (value == .array and value.array.items.len == 1 and value.array.items[0] == .string)
-        return value.array.items[0].string;
-    if (value == .object and value.object.count() == 1) {
-        const enabled = value.object.values()[0];
-        if (enabled == .bool and enabled.bool) return value.object.keys()[0];
+fn ruleMatches(rule: Rule, event: Event) bool {
+    const value = rule.value;
+    const eq = std.mem.eql;
+    return switch (rule.kind) {
+        .event => eq(u8, value, @tagName(event.kind)) or eq(u8, value, event.action),
+        .type => eq(u8, value, "container"),
+        .scope => eq(u8, value, "local"),
+        .container => eq(u8, value, event.name[0..event.name_len]) or
+            std.mem.startsWith(u8, &event.id, value),
+        .image => eq(u8, value, event.image[0..event.image_len]),
+    };
+}
+
+fn addRule(sub: *Subscriber, kind: FilterKind, value: Str) !void {
+    if (sub.count == sub.rules.len or value.len == 0) return error.InvalidEventFilter;
+    sub.rules[sub.count] = .{ .kind = kind, .value = value };
+    sub.count += 1;
+    sub.required.insert(kind);
+}
+
+fn collectRules(sub: *Subscriber, kind: FilterKind, values: std.json.Value) !void {
+    switch (values) {
+        .object => |set| {
+            if (set.count() == 0) return error.InvalidEventFilter;
+            for (set.keys(), set.values()) |key, enabled| {
+                if (enabled != .bool or !enabled.bool) return error.InvalidEventFilter;
+                try addRule(sub, kind, key);
+            }
+        },
+        .array => |items| {
+            if (items.items.len == 0) return error.InvalidEventFilter;
+            for (items.items) |item| {
+                if (item != .string) return error.InvalidEventFilter;
+                try addRule(sub, kind, item.string);
+            }
+        },
+        else => return error.InvalidEventFilter,
     }
-    return error.InvalidEventFilter;
 }
 
 fn filters(sub: *Subscriber, raw: Str) !void {
@@ -135,24 +178,17 @@ fn filters(sub: *Subscriber, raw: Str) !void {
     const bytes = try a.dupe(u8, raw);
     std.mem.replaceScalar(u8, bytes, '+', ' ');
     const data = std.Uri.percentDecodeInPlace(bytes);
-    const Filters = struct {
-        event: ?std.json.Value = null,
-        type: ?std.json.Value = null,
-        container: ?std.json.Value = null,
-        label: ?std.json.Value = null,
-    };
-    const filter = try std.json.parseFromSliceLeaky(Filters, a, data, .{});
-    if (filter.event) |v| {
-        sub.kind = std.meta.stringToEnum(Action, try single(v)) orelse return error.InvalidEventFilter;
+    const filter = try std.json.parseFromSliceLeaky(std.json.Value, a, data, .{});
+    if (filter != .object) return error.InvalidEventFilter;
+    for (filter.object.keys(), filter.object.values()) |key, values| {
+        if (std.mem.eql(u8, key, "label")) {
+            try sub.query.collect(values, .label);
+        } else {
+            const kind = std.meta.stringToEnum(FilterKind, key) orelse
+                return error.InvalidEventFilter;
+            try collectRules(sub, kind, values);
+        }
     }
-    if (filter.type) |v| {
-        if (!std.mem.eql(u8, try single(v), "container")) return error.InvalidEventFilter;
-    }
-    if (filter.container) |v| {
-        sub.key = try single(v);
-        if (sub.key.len == 0 or sub.key.len > 64) return error.InvalidEventFilter;
-    }
-    if (filter.label) |v| try sub.query.collect(v, .label);
 }
 
 // Compose 5.8.1 reads /info before starting services. A process can exit
@@ -256,4 +292,86 @@ test "Compose label and timestamp filters survive the request and slot" {
     defer health_sub.close();
     try t.expect(!try health_sub.matches(event));
     try t.expectError(error.InvalidEventFilter, subscription("/events?since=1&since=2"));
+}
+
+// Exercise alternatives, intersections and snapshots for both live and replay matching.
+test "event filter groups select only matching container snapshots" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .identity = @splat('a') };
+    @memcpy(server.detached.name[0..3], "app");
+    server.detached.name_len = 3;
+    @memcpy(server.detached.image[0..6], "alpine");
+    server.detached.image_len = 6;
+    server.detached.labels.json = "{\"tier\":\"a+b & c=d\",\"ready\":\"yes\"}";
+    const event = try Event.init(&server, .start, "start");
+    defer event.deinit();
+    server.detached.name_len = 0;
+    server.detached.image_len = 0;
+    server.detached.labels.json = "";
+
+    const path = "/events?filters={\"event\":{\"start\":true,\"die\":true}," ++
+        "\"type\":[\"image\",\"container\"],\"container\":[\"other\",\"aaa\"]," ++
+        "\"image\":[\"alpine\"],\"scope\":[\"local\"]," ++
+        "\"label\":[\"tier=a%2Bb+%26+c=d\",\"ready\"]}";
+    var sub = try subscription(path);
+    defer sub.close();
+    try t.expect(try sub.matches(event));
+    for ([_]Str{
+        "{\"event\":[\"destroy\",\"die\"]}",
+        "{\"type\":[\"image\"]}",
+        "{\"container\":[\"other\",\"ap\"]}",
+        "{\"image\":[\"busybox\"]}",
+        "{\"scope\":[\"swarm\"]}",
+        "{\"label\":[\"ready\",\"missing\"]}",
+    }) |raw| {
+        var buffer: [256]u8 = undefined;
+        var rejected = try subscription(try std.fmt.bufPrint(&buffer, "/events?filters={s}", .{raw}));
+        defer rejected.close();
+        try t.expect(!try rejected.matches(event));
+    }
+    for ([_]Str{
+        "/events?filters={\"event\":[]}",
+        "/events?filters={\"container\":{\"app\":false}}",
+        "/events?filters={\"type\":[1]}",
+        "/events?filters={\"event\":[\"\"]}",
+        "/events?filters={\"unsupported\":[\"x\"]}",
+    }) |invalid| try t.expectError(error.InvalidEventFilter, subscription(invalid));
+    for (0..sub.rules.len - sub.count) |_| try addRule(&sub, .event, "create");
+    try t.expectError(error.InvalidEventFilter, addRule(&sub, .event, "destroy"));
+}
+
+// Replay and live events pass through the same filter over a disposable socket.
+test "filtered subscription streams matching replay and live events" {
+    const t = std.testing;
+    var events = Events{};
+    defer events.deinit();
+    var server = Server{ .listener = -1 };
+    events.lifecycle(&server, .create);
+    events.lifecycle(&server, .start);
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer Server.close(pair[1]);
+    try events.subscribe(pair[0], "/events?since=0&filters={\"event\":[\"start\",\"die\"]}");
+    try t.expect(events.retains(pair[0]));
+    events.lifecycle(&server, .destroy);
+    events.lifecycle(&server, .die);
+    var bytes: [8192]u8 = undefined;
+    events.clients[0].close();
+    var used: usize = 0;
+    while (used < bytes.len) {
+        const count = c.recv(pair[1], bytes[used..].ptr, bytes.len - used, 0);
+        if (count == 0) break;
+        try t.expect(count > 0);
+        used += @intCast(count);
+    }
+    const body = std.mem.indexOf(u8, bytes[0..used], "\r\n\r\n") orelse
+        return error.MissingHeader;
+    var lines = std.mem.tokenizeScalar(u8, bytes[body + 4 .. used], '\n');
+    for ([_]Str{ "start", "die" }) |action| {
+        const line = lines.next() orelse return error.MissingEvent;
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, line, .{});
+        defer parsed.deinit();
+        try t.expectEqualStrings(action, parsed.value.object.get("Action").?.string);
+    }
+    try t.expect(lines.next() == null);
 }

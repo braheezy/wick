@@ -1683,7 +1683,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .filter, .kind = .many, .short = 'f' },
+            .{ .id = .filter, .kind = .many, .handled = true, .short = 'f' },
             .{ .id = .format },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .since },
@@ -3360,7 +3360,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .filter, .kind = .many, .short = 'f' },
+            .{ .id = .filter, .kind = .many, .handled = true, .short = 'f' },
             .{ .id = .format },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .since },

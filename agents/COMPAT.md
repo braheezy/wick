@@ -644,15 +644,15 @@ None
 
 - diff — no local flags
 <details>
-<summary>events — 0 of 4 flags accepted</summary>
+<summary>events — 1 of 4 flags accepted</summary>
 
 **Accepted**
 
-None
+`--filter`
 
 **Unsupported**
 
-`--filter`, `--format`, `--since`, `--until`
+`--format`, `--since`, `--until`
 
 </details>
 
@@ -1108,15 +1108,15 @@ None
 </details>
 
 <details>
-<summary>system events — 0 of 4 flags accepted</summary>
+<summary>system events — 1 of 4 flags accepted</summary>
 
 **Accepted**
 
-None
+`--filter`
 
 **Unsupported**
 
-`--filter`, `--format`, `--since`, `--until`
+`--format`, `--since`, `--until`
 
 </details>
 

@@ -52,7 +52,10 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
         if (o.template != null) return o.render(data);
         return cleanup.disk(a, data, o.verbose);
     }
-    if (eq(u8, o.cmd, "events")) return archive.stream(io, path, "/events", "-", r);
+    if (eq(u8, o.cmd, "events")) {
+        if (names.len != 0) return error.InvalidArguments;
+        return archive.stream(io, path, try o.query("/events", o.filters), "-", r);
+    }
     if (eq(u8, o.cmd, "load")) return archive.load(io, path, o.file);
     if (eq(u8, o.cmd, "stats")) return o.stats(names);
     if (names.len == 0) return error.MissingTarget;
@@ -110,7 +113,7 @@ fn parse(o: *Options, args: *u.Args) !void {
             dest.* = try args.value(arg);
         } else if (u.is(k, "-o", "--output") or u.is(k, "-i", "--input")) {
             o.file = try args.value(arg);
-        } else if (eq(u8, k, "--filter") or (eq(u8, k, "-f") and eq(u8, o.cmd, "ls"))) {
+        } else if (eq(u8, k, "--filter") or (eq(u8, k, "-f") and u.is(o.cmd, "ls", "events"))) {
             const pair = try args.value(arg);
             const key = u.key(pair);
             if (pair.len <= key.len or key.len == 0) return error.InvalidFilter;

@@ -1501,9 +1501,15 @@ group. Failures during the start period are ignored until the first success.
 In-place restart resets readiness and the retry count.
 
 Use `docker inspect` for the resolved check, status and failing streak.
-Probe output is discarded. `docker events -f event=health_status` streams
-healthy and unhealthy transitions live, with optional container and type
-filters. The pool permits four subscribers and drops slow readers.
+Probe output is discarded. `wick events -f event=health_status` and
+`docker events -f event=health_status` stream healthy and unhealthy
+transitions live. Wick accepts repeated `--filter` / `-f` options for
+`event`, `type`, `container` (name or ID prefix), `image` (exact recorded
+reference), `scope` and `label`. Values within an event, type, container,
+image or scope group are alternatives. Different groups and all label
+predicates must match. Other filter keys are rejected. The native CLI
+streams newline-delimited JSON. The pool permits four subscribers and
+drops slow readers.
 
 Docker Compose 5.8.1 reads `SystemTime` from `/info` before foreground
 startup. Its `/events` subscription uses a Unix `since` timestamp and
