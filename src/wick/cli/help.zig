@@ -104,7 +104,13 @@ const Page = struct {
             try self.option("    --use", "Select this builder for future builds");
             try self.option("    --bootstrap", "Start BuildKit and check the worker");
         }
-        if (path.len > 0 and eq(u8, path[0], "compose")) try self.composeOptions(item);
+        if (path.len > 0 and eq(u8, path[0], "compose")) {
+            if (eq(u8, item.name, "run")) {
+                try self.option("-d, --detach", "Start in the background and print the container ID");
+                try self.option("    --rm", "Remove the container on exit (required for attached runs)");
+            }
+            try self.composeOptions(item);
+        }
         try self.heading("Global options");
         try self.option("    --color WHEN", "Color terminal output (auto, always, never)");
     }
@@ -215,7 +221,13 @@ const Page = struct {
         } else if (eq(u8, item.name, "bake")) {
             try self.out.writeAll("\n  wick buildx bake -f docker-bake.hcl --print web\n");
         } else if (eq(u8, item.name, "run")) {
-            try self.out.writeAll("\n  wick run --rm alpine uname -m\n  wick run --rm --secret id=NAME,env=VAR IMAGE\n");
+            if (path.len == 2 and eq(u8, path[0], "compose")) {
+                try self.out.writeAll("\n  wick compose run --rm app ./test\n" ++
+                    "  wick compose run -d app ./worker\n");
+            } else {
+                try self.out.writeAll("\n  wick run --rm alpine uname -m\n" ++
+                    "  wick run --rm --secret id=NAME,env=VAR IMAGE\n");
+            }
         }
     }
 };

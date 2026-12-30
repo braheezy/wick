@@ -286,6 +286,7 @@ pub const Recreate = struct {
     preserve: bool = false,
     wait_existing: bool = false,
     declared: ?Map = null,
+    remove_one_off: bool = true,
 };
 
 // Engine names are case insensitive. Check the complete desired set before
@@ -377,6 +378,7 @@ pub fn reconcile(arena: std.mem.Allocator, project: Map, snapshot: wire.Snapshot
             const first = startup.items.len;
             try template.expand(arena, &startup, &inventory, budget.reserved, .{
                 .temporary_alias = if (one_off) alias else null,
+                .auto_remove = one_off and policy.remove_one_off,
                 .desired = desired,
                 .digest = local,
                 // An empty target set means the entire active project.
@@ -569,6 +571,7 @@ const Template = struct {
         desired: u16,
         digest: ?Str,
         temporary_alias: ?Str,
+        auto_remove: bool,
         force: bool,
         peer_changed: bool,
         preserve: bool = false,
@@ -616,7 +619,7 @@ const Template = struct {
                 .action = .create,
                 .replacement = reason,
                 .previous_id = if (inventory.by_number[i]) |old| old.id else null,
-                .request = try self.create(arena, number, reserved, target.temporary_alias),
+                .request = try self.create(arena, number, reserved, target),
                 .grace_s = target.grace_s,
             });
             try startup.append(arena, .{
@@ -627,7 +630,8 @@ const Template = struct {
         }
     }
 
-    fn create(self: *const Template, arena: Allocator, number: u16, reserved: Names, alias: ?Str) !Request {
+    fn create(self: *const Template, arena: Allocator, number: u16, reserved: Names, target: Target) !Request {
+        const alias = target.temporary_alias;
         var owner = self.request.owner;
         if (owner.allocation) |req| {
             if (req.ip != 0 and (number != 1 or alias != null)) return error.DuplicateIPAddress;
@@ -644,7 +648,7 @@ const Template = struct {
         if (reserved.count() != 0 and reserved.contains(std.ascii.lowerString(&folded, name)))
             return error.NameInUse;
         result.route = try std.fmt.allocPrint(arena, "/create?name={s}", .{name});
-        config.HostConfig.AutoRemove = alias != null;
+        config.HostConfig.AutoRemove = target.auto_remove;
         for (result.mounts_list) |entry| {
             if (entry.Source.len != 0) continue;
             const pending = try arena.create(Pending);
@@ -1394,6 +1398,41 @@ test "service labels require capable engines and enter regular and one-off reque
         const labels = decoded.object.get("Labels").?.object;
         try t.expectEqualStrings("api", labels.get("tier").?.string);
         try t.expectEqualStrings("", labels.get("flag").?.string);
+    }
+}
+
+test "one-off alias is independent of the auto-remove policy" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try model.normalize(
+        arena,
+        "services: {app: {image: alpine}}",
+        .{ .fallback = "demo" },
+    );
+    const snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = null }},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    for ([_]bool{ false, true }) |remove| {
+        const steps = try reconcile(
+            arena,
+            project.object,
+            snapshot,
+            .run,
+            .{ .remove_one_off = remove },
+            "app",
+        );
+        const req = steps[1].request.?;
+        try t.expect(std.mem.startsWith(u8, req.owner.service, "run-"));
+        const decoded = try std.json.parseFromSliceLeaky(Value, arena, req.body, .{});
+        const host = decoded.object.get("HostConfig").?.object;
+        try t.expectEqual(remove, if (host.get("AutoRemove")) |value| value.bool else false);
     }
 }
 

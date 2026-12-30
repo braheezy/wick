@@ -35,6 +35,7 @@ pub const Options = struct {
     user: Str = "",
     no_tty: bool = false,
     detach: bool = false,
+    remove: bool = false,
     build: bool = false,
     preserve_dependencies: bool = false,
     pull_policy: ?@import("startup_pull.zig").Policy = null,
@@ -115,15 +116,14 @@ pub const Options = struct {
     fn process(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
         selection.mode = if (op == .run) .startup else .lifecycle;
         var scanner = @import("../compat/parser.zig").Compose.init(if (op == .run) .run else .exec, args).reportTo(diagnostic);
-        var remove = false;
         while (try scanner.next()) |token| {
             const value = token.value;
             const flag = token.id orelse {
-                return self.finishProcess(arena, op, selection, value, scanner.rest, remove);
+                return self.finishProcess(arena, op, selection, value, scanner.rest);
             };
             switch (flag) {
                 .index => try self.setIndex(value),
-                .rm => remove = true,
+                .rm => self.remove = true,
                 .build => self.build = true,
                 .pull => self.pull_policy = try @import("startup_pull.zig").Policy.parse(value),
                 .name => {
@@ -181,9 +181,8 @@ pub const Options = struct {
         selection: *@import("profiles.zig").Selection,
         target: Str,
         args: []const [:0]const u8,
-        remove: bool,
     ) !void {
-        if (op == .run and !remove) return error.Usage;
+        if (op == .run and !self.remove and !self.detach) return error.Usage;
         if (op == .exec and args.len == 0) return error.Usage;
         if (self.labels.count() != 0) try @import("../container/labels.zig").validate(self.labels);
         try self.normalizePublishedPorts(arena);

@@ -145,16 +145,10 @@ pub fn run(
         }
         var entries: [wire.slots]Entry = undefined;
         if (temporary) |key| {
-            // The target is the sole root of this dependency closure. Keep its
-            // create/start pair out of detached parallel batches.
-            if (steps.len < 2) return error.InvalidRunPlan;
-            const last = steps.len - 2;
-            const target = steps[last];
-            if (target.action != .create or !std.mem.eql(u8, key, target.service) or
-                steps[last + 1].action != .start) return error.InvalidRunPlan;
-            _ = try apply(steps[0..last], &engine, limits, null, &entries);
-            defer anonymous.cleanup(&engine, target.request.?.mounts_list);
-            options.code.* = try @import("stream.zig").run(arena, engine.path, &engine.response, target.request.?);
+            options.code.* = try runOneOff(arena, &engine, steps, &entries, limits, .{
+                .key = key,
+                .detach = options.commands.detach,
+            }, out);
         } else if (options.foreground) {
             try foreground(arena, steps, &engine, limits, &entries, options.commands);
         } else {
@@ -208,6 +202,54 @@ const Cleanup = struct {
         try images;
     }
 };
+
+const OneOff = struct { key: Str, detach: bool };
+
+fn runOneOff(
+    arena: std.mem.Allocator,
+    engine: *Engine,
+    steps: []plan.Step,
+    entries: *[wire.slots]Entry,
+    limits: Limits,
+    options: OneOff,
+    out: *std.Io.Writer,
+) !u8 {
+    // The target is the sole root of this dependency closure. Keep its
+    // create/start pair out of detached parallel batches.
+    if (steps.len < 2) return error.InvalidRunPlan;
+    const last = steps.len - 2;
+    const target = steps[last];
+    if (target.action != .create or !std.mem.eql(u8, options.key, target.service) or
+        steps[last + 1].action != .start) return error.InvalidRunPlan;
+    _ = try apply(steps[0..last], engine, limits, null, entries);
+    const request = target.request.?;
+    if (options.detach) {
+        try runDetached(engine, request, out);
+        return 0;
+    }
+    defer anonymous.cleanup(engine, request.mounts_list);
+    return @import("stream.zig").run(arena, engine.path, &engine.response, request);
+}
+
+// A detached run returns the full Engine ID after startup succeeds. On a
+// failed start, delete only the container created by this invocation.
+fn runDetached(engine: *Engine, request: plan.Request, out: *std.Io.Writer) !void {
+    const id = client.createLocal(engine.path, request.route, request.body, &engine.response) catch |err| {
+        anonymous.cleanup(engine, request.mounts_list);
+        return err;
+    };
+    engine.startContainer(&id, request.owner.service, request.owner.number) catch |err| {
+        var buffer: [128]u8 = undefined;
+        const route = try std.fmt.bufPrint(&buffer, "/containers/{s}?force=1", .{&id});
+        _ = engine.response.request(engine.path, "DELETE", route, 204) catch |failure| {
+            if (failure != error.RequestRejected or engine.response.status != 404)
+                std.log.warn("one-off cleanup {s} failed with {t}", .{ &id, failure });
+        };
+        anonymous.cleanup(engine, request.mounts_list);
+        return err;
+    };
+    try out.print("{s}\n", .{&id});
+}
 
 const Startup = struct {
     project: std.json.ObjectMap,

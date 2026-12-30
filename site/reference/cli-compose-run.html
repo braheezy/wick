@@ -1,5 +1,5 @@
 <p>Use <code>--pull=always</code> to refresh service images, <code>--pull=missing</code> to fetch absent images, or <code>--pull=never</code> for local images. The override applies to selected services and dependencies.</p>
-<p>Wick requires <code>--rm</code> for one-off Compose runs. The service's dependencies start first unless you specify <code>--no-deps</code>.</p>
+<p>Wick supports <code>--detach</code> (<code>-d</code>) for one-off Compose runs. It prints the container ID after startup. Attached runs require <code>--rm</code>. The service's dependencies start first unless you specify <code>--no-deps</code>.</p>
 <p>Use <code>-u USER[:GROUP]</code> or <code>--user</code> to override the service user for this run. Explicit UID zero is rejected.</p>
 <p>Use <code>--entrypoint</code> to replace the entrypoint. Supply a command after the service name or run the replacement entrypoint directly.</p>
 <p>Use <code>--name NAME</code> to assign a temporary container name and repeat <code>-l KEY=VALUE</code> to override service labels.</p>

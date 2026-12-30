@@ -1,1 +1,1 @@
-{"flags": ["build", "cap-add", "cap-drop", "entrypoint", "env", "env-from-file", "label", "name", "no-deps", "no-recreate", "no-tty", "publish", "pull", "rm", "service-ports", "user", "volume", "workdir"]}
+{"flags": ["build", "cap-add", "cap-drop", "detach", "entrypoint", "env", "env-from-file", "label", "name", "no-deps", "no-recreate", "no-tty", "publish", "pull", "rm", "service-ports", "user", "volume", "workdir"], "allow_false": ["detach"]}

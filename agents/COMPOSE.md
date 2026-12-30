@@ -852,14 +852,27 @@ ExecInspect, ContainerAttach and ContainerWait.
   Declared volume keys use the project volume name. Other named sources use
   the engine volume name. Relative CLI bind sources resolve from the current
   directory. Anonymous destinations receive temporary storage removed with
-  the one-off container. Short syntax supports `ro` and `rw`; existing bind
-  grants and the eight-mount limit apply, including up to eight CLI flags.
+  the attached one-off container. Short syntax supports `ro` and `rw`;
+  existing bind grants and the eight-mount limit apply, including up to eight CLI flags.
   Engine names reserved for generated
   anonymous volumes are rejected. Run `python3 -B
   src/wick/harness/compose_run_volume_test.py zig-out/bin/wick` to exercise
   the override and cleanup paths.
   SIGINT and SIGTERM during the attached run request forced removal using
   the temporary container ID.
+- `run --detach` (or `-d`) returns the full container ID after startup.
+  Without `--rm`, the job and its logs remain available through Docker
+  inspect, logs, wait and rm. `--rm` removes the container on exit.
+  Detached auto-removal leaves generated anonymous volumes for volume prune.
+  One-off containers use Wick’s generated service alias and are excluded
+  from ordinary service reconciliation. Remove retained jobs explicitly
+  by ID or with `compose down --remove-orphans`.
+  Attached runs still require `--rm`. Both modes omit the service restart
+  policy and health check. Run `python3 -B
+  src/wick/harness/compose_run_detach_test.py zig-out/bin/wick` for the
+  detached lifecycle regression. The companion `compose_run_detach_wire_test.py`
+  exercises create, start and failed-start cleanup through a disposable
+  Engine API socket without a VM.
 - Attached exec and run propagate guest exit status and accept `-T`, `-w DIR` and
   repeated `-e KEY=VALUE` or `-e KEY` to inherit a shell or project value.
   One-off runs also accept `--env-from-file FILE`. Exec accepts piped stdin.

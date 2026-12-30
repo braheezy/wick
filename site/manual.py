@@ -57,7 +57,7 @@ COMPOSE = {
     "ps": ("List service containers", "[OPTIONS] [SERVICE...]"),
     "pull": ("Pull service images", "[OPTIONS] [SERVICE...]"),
     "restart": ("Restart services", "[OPTIONS] [SERVICE...]"),
-    "run": ("Run a one-off container", "--rm [OPTIONS] SERVICE [COMMAND...]"),
+    "run": ("Run a one-off container", "(--rm | -d [--rm]) [OPTIONS] SERVICE [COMMAND...]"),
     "start": ("Start existing containers", "[SERVICE...]"),
     "stop": ("Stop services", "[OPTIONS] [SERVICE...]"),
     "up": ("Create and start services", "[OPTIONS] [SERVICE...]"),

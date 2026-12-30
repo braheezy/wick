@@ -63,7 +63,7 @@ pub fn resolve(arena: Allocator, engine: *Engine, request: *Request, previous_id
     try request.finishMounts(arena, list);
 }
 
-// Native compose run always uses --rm. Remove only the one-off's generated
+// After attached --rm or failed detached startup, remove only the generated
 // volumes after the container has released them. The engine checks all pins.
 pub fn cleanup(engine: *Engine, list: []const mounts.Mount) void {
     for (list) |item| {

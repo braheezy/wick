@@ -453,6 +453,7 @@ pub fn run(
                 .preserve = options.preserve,
                 .wait_existing = options.wait_ready,
                 .declared = if (options.remove_orphans) selection.all_services else null,
+                .remove_one_off = options.commands.remove,
             },
             .wait_ready = options.wait_ready,
             .wait_timeout_s = @intCast(@max(0, options.wait_timeout_s)),
@@ -760,6 +761,32 @@ test "Compose restart no-deps retains explicit lifecycle selection and ordering"
     try t.expectError(error.Usage, cmd.parse(arena, &.{ "restart", "--no-deps=maybe" }));
 }
 
+test "Compose detached run accepts both spellings and preserves guest arguments" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "run", "--detach", "api" },
+        &.{ "run", "-d", "api" },
+        &.{ "run", "--detach=true", "api" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try t.expect(cmd.commands.detach);
+        try t.expect(!cmd.commands.remove);
+    }
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "run", "-d", "--rm", "api", "echo", "--detach" });
+    try t.expect(cmd.commands.detach and cmd.commands.remove);
+    try t.expectEqualStrings("--detach", cmd.commands.argv[1]);
+    cmd = .{};
+    try cmd.parse(arena, &.{ "run", "-d", "--detach=false", "--rm", "api" });
+    try t.expect(!cmd.commands.detach and cmd.commands.remove);
+    cmd = .{};
+    try t.expectError(error.Usage, cmd.parse(arena, &.{ "run", "--detach=false", "api" }));
+}
+
 test "Compose distinguishes unsupported operations from malformed invocations" {
     const t = std.testing;
     var storage = std.heap.ArenaAllocator.init(t.allocator);
@@ -769,7 +796,6 @@ test "Compose distinguishes unsupported operations from malformed invocations" {
         &.{ "down", "--volumes=false" },
         &.{ "up", "--no-start" },
         &.{ "exec", "--privileged", "api", "sh" },
-        &.{ "run", "--rm", "--detach", "api" },
         &.{ "up", "--detach=false" },
     }) |args| {
         var cmd: Invocation = .{};
