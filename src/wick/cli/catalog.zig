@@ -57,7 +57,7 @@ pub const compose = [_]Row{
         .name = "build",
         .summary = "Build service images",
         .syntax = "[--builder NAME] [--with-dependencies] [--check] [--print] " ++
-            "[--pull] [--no-cache] [--build-arg KEY=VALUE] [--memory SIZE] [SERVICE...]",
+            "[--pull] [--push] [--no-cache] [--build-arg KEY=VALUE] [--memory SIZE] [SERVICE...]",
     },
     .{ .name = "Lifecycle", .summary = "" },
     .{ .name = "watch", .summary = "Watch local files and update running services", .syntax = "[--no-up] [--quiet] [--prune] [SERVICE...]" },

@@ -32,7 +32,7 @@ func main() {
 	}
 
 	store := registry.New(registry.WithBlobHandler(registry.NewDiskBlobHandler(dir)))
-	tags := []string{"arm64", "amd64", "bake"}
+	tags := []string{"arm64", "amd64", "bake", "compose", "compose-extra"}
 	if !guest {
 		for _, tag := range tags {
 			data, err := os.ReadFile(dir + "/" + tag)

@@ -1107,6 +1107,46 @@ services:
                       ["--memory=1e309"], ["--memory=0x1"], ["--memory=0x_.1p2"],
                       ["--memory=bad", "--memory=1m"]):
             invoke(cli, ["build", "--print", "app", *flags], cwd, invalid=True)
+    # Compose chooses an exporter per service, even for linked build contexts.
+    file.write_text("""name: demo
+services:
+  app:
+    image: test/demo:app
+    build:
+      context: .
+      tags: [test/demo:extra]
+      additional_contexts: {base: 'service:base'}
+  base: {build: {context: ., tags: ['test/demo:base']}}
+  dependent: {build: ., depends_on: [worker]}
+  worker: {image: 'test/demo:worker', build: .}
+  external: {image: alpine}
+""")
+    cases = (
+        ([], {"app": "type=docker", "base": "type=docker"}),
+        (["--push"], {"app": "type=registry", "base": "type=docker"}),
+        (["--push=true"], {"app": "type=registry", "base": "type=docker"}),
+        (["--push", "--push=false"], {"app": "type=docker", "base": "type=docker"}),
+        (["--push", "--check"], {"app": None, "base": None}),
+    )
+    for flags, expected in cases:
+        for cli in (docker, wick):
+            doc = json.loads(invoke(cli, ["build", "--print", *flags, "app"], cwd))
+            targets = {key.split("-", 2)[-1]: value for key, value in doc["target"].items()}
+            assert {key: value.get("output", [None])[0] for key, value in targets.items()} == expected, (cli, flags, targets)
+            assert set(targets["app"]["tags"]) == {"test/demo:app", "test/demo:extra"}
+    for cli in (docker, wick):
+        invoke(cli, ["build", "--print", "--push=invalid", "app"], cwd, invalid=True)
+    for cli in (docker, wick):
+        doc = json.loads(invoke(cli, ["build", "--print", "--push", "--with-dependencies", "dependent"], cwd))
+        targets = {key.split("-", 2)[-1]: value["output"][0] for key, value in doc["target"].items()}
+        assert targets == {"dependent": "type=docker", "worker": "type=registry"}
+    # Registry-only exports may use a private authority, unlike local images.
+    file.write_text("services: {app: {image: '127.0.0.1:5019/test/image:dev', build: .}}\n")
+    for cli in (docker, wick):
+        doc = json.loads(invoke(cli, ["build", "--print", "--push", "app"], cwd))
+        assert next(iter(doc["target"].values()))["output"] == ["type=registry"]
+    invoke(wick, ["build", "--print", "--push=false", "app"], cwd, invalid=True)
+
     file.write_text("""name: demo
 services:
   tool:

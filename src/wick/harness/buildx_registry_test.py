@@ -115,6 +115,39 @@ target "checks" {
             run("bake", "--builder", current, "--set", "web.platform=linux/arm64", "web")
             run("bake", "-f", "docker-bake.hcl", "ci-php")
             assert (root / "checked/checked").read_text() == "fixture"
+            (root / "Dockerfile.compose").write_text("FROM scratch\nCOPY --from=base /marker /marker\n")
+            (root / "compose.yaml").write_text(f"""name: push-fixture
+services:
+  app:
+    image: {repo}:compose
+    build:
+      context: .
+      dockerfile: Dockerfile.compose
+      tags: [{repo}:compose-extra]
+      additional_contexts: {{base: 'service:base'}}
+  base:
+    build:
+      context: .
+      dockerfile: .gitlab/ci-image/Dockerfile
+      tags: [test/no-push:base]
+""")
+
+            def cli(*args):
+                result = subprocess.run([wick, *args], cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=120)
+                assert result.returncode == 0, result
+                return result.stdout
+
+            private_project = (root / "compose.yaml").read_text()
+            (root / "compose.yaml").write_text(private_project.replace(repo, "test/compose"))
+            cli("compose", "build", "--push", "--push=false", "app")
+            cli("image", "inspect", "test/compose:compose")
+            cli("image", "inspect", "test/compose:compose-extra")
+            (root / "compose.yaml").write_text(private_project)
+            cli("compose", "build", "--push", "app")
+            cli("image", "inspect", "push-fixture-base")
+            cli("image", "inspect", "test/no-push:base")
+            assert not cli("ps", "-aq").strip()
             run("bake", "-f", "docker-bake.hcl", "ci-amd64")
             run("bake", "-f", "docker-bake.hcl", "--set", "web-arm64.output=type=registry", "ci-arm64")
             _, errors = server.communicate(timeout=30)
@@ -143,6 +176,7 @@ target "checks" {
         index = inspect("latest")
         assert index == inspect("ci")
         assert inspect("bake") == inspect("arm64")
+        assert inspect("compose") == inspect("compose-extra")
         for entry in index["manifests"]:
             source = root / "store" / entry["platform"]["architecture"]
             assert entry["digest"] == "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()

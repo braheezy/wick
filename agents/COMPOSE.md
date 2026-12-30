@@ -1733,6 +1733,15 @@ wick compose up -d --no-build
   dependencies. `--pull` refreshes base images and `--no-cache` bypasses
   cached steps. Repeat `--build-arg KEY=VALUE` to override YAML values. A bare
   `--build-arg KEY` takes its value from the project environment.
+- `build --push` exports each selected service with an explicit `image:`
+  to its registry, including additional build tags. Services without an
+  explicit image still load locally, including linked build inputs. This
+  matches Compose 5.8.1 `pkg/compose/build_bake.go`. `--push=false` restores
+  local export, `--print` shows the target exporters, and `--check` exports
+  nothing. Registry uploads use the existing BuildKit session and credentials.
+  Registry-only tags permit DNS/IPv4 authorities and optional ports. Local
+  image storage still accepts only Docker Hub and GitLab references.
+  The disposable registry regression is `src/wick/harness/buildx_registry_test.py`.
 - The hidden legacy `build --compress` flag accepts true and false, matching
   Compose 5.8.1. Both use the usual BuildKit context transfer and leave the
   Bake document unchanged. The disposable-engine regression is

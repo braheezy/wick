@@ -424,7 +424,7 @@ pub const tables = [_]Table{
             .{ .id = .progress, .handled = true },
             .{ .id = .provenance },
             .{ .id = .pull, .kind = .boolean, .handled = true },
-            .{ .id = .push, .kind = .boolean },
+            .{ .id = .push, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .quiet, .kind = .boolean, .short = 'q' },
             .{ .id = .sbom },
             .{ .id = .ssh },

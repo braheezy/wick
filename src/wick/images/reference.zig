@@ -20,6 +20,50 @@ pub const Ref = struct {
         return parseTagged(raw);
     }
 
+    // BuildKit registry exports do not enter the local image store. Accept
+    // explicit DNS/IPv4 authorities with optional ports for those exports.
+    // distribution/reference v0.6.0, regexp.go (domainAndPort, remoteName).
+    pub fn buildTag(a: std.mem.Allocator, raw: Str, push: bool) !Str {
+        if (parseName(raw)) |ref| {
+            if (ref.pinned()) return error.InvalidBuildTag;
+            return std.fmt.allocPrint(a, "{s}:{s}", .{ ref.name, ref.tag });
+        } else |err| {
+            if (!push) return err;
+        }
+        if (raw.len > 384 or std.mem.findScalar(u8, raw, '@') != null)
+            return error.InvalidReference;
+        const slash = std.mem.findScalar(u8, raw, '/') orelse return error.InvalidReference;
+        const authority = raw[0..slash];
+        const domain = std.mem.sliceTo(authority, ':');
+        if (domain.len == 0) return error.InvalidReference;
+        if (domain.len != authority.len) {
+            const raw_port = authority[domain.len + 1 ..];
+            for (raw_port) |ch| if (!std.ascii.isDigit(ch)) return error.InvalidReference;
+            const port = std.fmt.parseInt(u16, raw_port, 10) catch return error.InvalidReference;
+            if (port == 0) return error.InvalidReference;
+        } else if (std.mem.findScalar(u8, domain, '.') == null and
+            !std.mem.eql(u8, domain, "localhost")) return error.InvalidReference;
+        var labels = std.mem.splitScalar(u8, domain, '.');
+        while (labels.next()) |part| {
+            if (part.len == 0 or part.len > 63) return error.InvalidReference;
+            if (!std.ascii.isAlphanumeric(part[0])) return error.InvalidReference;
+            if (!std.ascii.isAlphanumeric(part[part.len - 1])) return error.InvalidReference;
+            for (part) |ch| {
+                if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '-')
+                    return error.InvalidReference;
+            }
+        }
+        const remote = std.mem.sliceTo(raw[slash + 1 ..], ':');
+        var parts = std.mem.splitScalar(u8, remote, '/');
+        while (parts.next()) |part| try component(part);
+        const name = raw[0 .. slash + 1 + remote.len];
+        if (name.len > 255) return error.InvalidReference;
+        const tag = if (name.len == raw.len) "latest" else raw[name.len + 1 ..];
+        if (std.mem.findScalar(u8, tag, ':') != null) return error.InvalidReference;
+        _ = try init("tag", tag);
+        return std.fmt.allocPrint(a, "{s}:{s}", .{ name, tag });
+    }
+
     fn parseTagged(raw: Str) !Ref {
         if (std.mem.findScalar(u8, raw, ':')) |at| {
             if (std.mem.findScalar(u8, raw[at + 1 ..], ':') != null) return error.InvalidReference;
@@ -166,5 +210,23 @@ test "GitLab paths stay distinct from Hub refs and reject authority tricks" {
     try std.testing.expectEqualStrings("registry.gitlab.com/team/subgroup/project/app:dev", try ref.label(&label_buf));
     for ([_]Str{ "registry.gitlab.com/team", "registry.gitlab.com/team//repo", "registry.gitlab.com/group/../app", "registry.gitlab.com.evil/team/app", "docker.io/registry.gitlab.com/team/app", "registry.gitlab.com/team/repo?x=1" }) |bad| {
         try std.testing.expectError(error.InvalidReference, Ref.parseName(bad));
+    }
+}
+
+test "registry build tags allow private push destinations without expanding local refs" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const name = "127.0.0.1:5019/team/image";
+    try t.expectEqualStrings(name ++ ":latest", try Ref.buildTag(arena, name, true));
+    try t.expectError(error.InvalidReference, Ref.buildTag(arena, name, false));
+    try t.expectEqualStrings("alpine:latest", try Ref.buildTag(arena, "docker.io/alpine", true));
+    for ([_]Str{
+        "example.org:0/a",        "example.org:+443/a",    "example.org:65536/a",
+        "example.org/foo/../bar", "example.org/a:bad,tag", "example.org/a@sha256:bad",
+        "example.org/a:",         "example.org/a//b",      "example.org:abc/a",
+    }) |bad| {
+        try t.expectError(error.InvalidReference, Ref.buildTag(arena, bad, true));
     }
 }

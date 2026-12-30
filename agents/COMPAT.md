@@ -124,15 +124,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>build — 14 of 19 flags accepted</summary>
+<summary>build — 15 of 19 flags accepted</summary>
 
 **Accepted**
 
-`--build-arg`, `--builder`, `--check`, `--compress`, `--dry-run`, `--force-rm`, `--memory`, `--no-cache`, `--no-rm`, `--parallel`, `--print`, `--progress`, `--pull`, `--with-dependencies`
+`--build-arg`, `--builder`, `--check`, `--compress`, `--dry-run`, `--force-rm`, `--memory`, `--no-cache`, `--no-rm`, `--parallel`, `--print`, `--progress`, `--pull`, `--push`, `--with-dependencies`
 
 **Unsupported**
 
-`--provenance`, `--push`, `--quiet`, `--sbom`, `--ssh`
+`--provenance`, `--quiet`, `--sbom`, `--ssh`
 
 </details>
 

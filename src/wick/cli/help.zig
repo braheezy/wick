@@ -158,6 +158,8 @@ const Page = struct {
         if (eq(u8, item.name, "exec"))
             try self.option("-T, --no-TTY", "Disable automatic terminal allocation");
         if (eq(u8, item.name, "down")) try self.downOptions();
+        if (eq(u8, item.name, "build"))
+            try self.option("    --push", "Publish builds with an explicit service image");
         if (eq(u8, item.name, "plan")) try self.planOptions();
         if (eq(u8, item.name, "up") or eq(u8, item.name, "down") or eq(u8, item.name, "plan"))
             try self.option("    --remove-orphans", "Remove project containers for services absent from all files");

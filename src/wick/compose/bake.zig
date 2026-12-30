@@ -18,6 +18,7 @@ pub const Options = struct {
     directory: Str = ".",
     print: bool = false,
     check: bool = false,
+    push: bool = false,
     quiet: bool = false,
     progress_mode: ?Str = null,
     dry: bool = false,
@@ -46,6 +47,7 @@ pub const Options = struct {
                 },
                 .print => self.print = true,
                 .check => self.check = eq(u8, arg, "true"),
+                .push => self.push = eq(u8, arg, "true"),
                 // Compose v5.8.1 build --print ignores this legacy flag.
                 // BuildKit owns context transfer.
                 .compress => {},
@@ -208,10 +210,8 @@ fn targetName(arena: Allocator, services: Map, i: usize) !Str {
     return id;
 }
 
-fn addTag(arena: Allocator, tags: *std.json.Array, seen: *Map, name: Str) !void {
-    const ref = try Ref.parseName(name);
-    if (ref.pinned()) return error.InvalidBuildTag;
-    const canonical = try std.fmt.allocPrint(arena, "{s}:{s}", .{ ref.name, ref.tag });
+fn addTag(arena: Allocator, tags: *std.json.Array, seen: *Map, name: Str, push: bool) !void {
+    const canonical = try Ref.buildTag(arena, name, push);
     if (seen.contains(canonical)) return error.DuplicateBuildTag;
     try seen.putNoClobber(arena, canonical, .null);
     try tags.append(.{ .string = name });
@@ -228,15 +228,16 @@ pub fn document(arena: Allocator, project: Map, selection: Selection, opts: Opti
         try names.append(.{ .string = id });
         const build = service.object.get("build").?.object;
         var target: Map = .empty;
-        if (opts.check) try target.put(arena, "call", .{ .string = "lint" });
+        const push = opts.push and service.object.contains("image");
+        try buildOutput(arena, &target, opts.check, push);
         if (build.get("secrets")) |grants| {
             const secrets = try @import("secrets.zig").descriptors(arena, project, grants);
             try target.put(arena, "secret", secrets);
         }
         var tags = std.json.Array.init(arena);
-        try addTag(arena, &tags, &seen, try model.imageName(arena, project, name));
+        try addTag(arena, &tags, &seen, try model.imageName(arena, project, name), push);
         if (build.get("tags")) |extra| {
-            for (extra.array.items) |tag| try addTag(arena, &tags, &seen, tag.string);
+            for (extra.array.items) |tag| try addTag(arena, &tags, &seen, tag.string, push);
         }
         try target.put(arena, "tags", .{ .array = tags });
         var platforms = std.json.Array.init(arena);
@@ -285,6 +286,19 @@ pub fn document(arena: Allocator, project: Map, selection: Selection, opts: Opti
         return error.UnsupportedInterpolation;
     }
     return bytes;
+}
+
+// Compose v5.8.1 pkg/compose/build_bake.go selects registry output only
+// for services with an explicit image. Build tags alone do not enable a push.
+fn buildOutput(arena: Allocator, target: *Map, check: bool, push: bool) !void {
+    if (check) return target.put(arena, "call", .{ .string = "lint" });
+    const exporter = if (push)
+        "type=registry"
+    else
+        "type=docker";
+    var outputs = std.json.Array.init(arena);
+    try outputs.append(.{ .string = exporter });
+    try target.put(arena, "output", .{ .array = outputs });
 }
 
 // Buildx v0.39.1 rejects --jobs below the target count for linked
@@ -375,13 +389,9 @@ pub const Solve = struct {
         };
         var buf: [4]u8 = undefined;
         const base = [_]Str{ "--file", "-" };
-        var argv: [base.len + 4 + model.services_max]Str = undefined;
+        var argv: [base.len + 3 + model.services_max]Str = undefined;
         @memcpy(argv[0..base.len], &base);
         var count: usize = base.len;
-        if (!self.opts.check) {
-            argv[count] = "--load";
-            count += 1;
-        }
         if (self.opts.quiet) {
             argv[count] = "--quiet";
             count += 1;

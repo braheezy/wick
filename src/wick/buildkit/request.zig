@@ -236,3 +236,26 @@ test "lint solve uses frontend subrequest without image exporters" {
     try std.testing.expect(found_request);
     try std.testing.expect(found_capability);
 }
+
+test "registry image exporter carries both tags without a local import destination" {
+    const testing = std.testing;
+    var storage = std.heap.ArenaAllocator.init(testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var request = Request.init(a, testing.io, .empty, null);
+    const names = "127.0.0.1:5019/test/image:dev,127.0.0.1:5019/test/image:extra";
+    try testing.expect(!try request.imageOutput("type=registry", names, "/tmp/result"));
+    try testing.expectEqual(1, request.outputs.items.len);
+    try testing.expectEqual(null, request.outputs.items[0]);
+    const data = try request.encode("ref", "session");
+    const exporter = try p.get(data, t.SolveRequest.Exporters);
+    try testing.expectEqualStrings("image", try p.get(exporter, t.Exporter.Type));
+    var rows = p.Decode{ .rest = exporter };
+    var attributes: Map = .empty;
+    while (try rows.next()) |row| {
+        if (row.tag != t.Exporter.Attrs) continue;
+        try attributes.put(a, try p.get(row.data, 10), try p.get(row.data, 18));
+    }
+    try testing.expectEqualStrings(names, attributes.get("name").?);
+    try testing.expectEqualStrings("true", attributes.get("push").?);
+}
