@@ -969,7 +969,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .@"add-host", .kind = .many, .handled = true },
             .{ .id = .annotation, .kind = .many, .handled = true },
-            .{ .id = .attach, .kind = .many, .short = 'a' },
+            .{ .id = .attach, .kind = .many, .handled = true, .short = 'a' },
             .{ .id = .@"blkio-weight", .kind = .unsigned },
             .{ .id = .@"blkio-weight-device", .kind = .many },
             .{ .id = .@"cap-add", .kind = .many, .handled = true },
@@ -1563,7 +1563,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .@"add-host", .kind = .many, .handled = true },
             .{ .id = .annotation, .kind = .many, .handled = true },
-            .{ .id = .attach, .kind = .many, .short = 'a' },
+            .{ .id = .attach, .kind = .many, .handled = true, .short = 'a' },
             .{ .id = .@"blkio-weight", .kind = .unsigned },
             .{ .id = .@"blkio-weight-device", .kind = .many },
             .{ .id = .@"cap-add", .kind = .many, .handled = true },

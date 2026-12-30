@@ -18,6 +18,7 @@ args: Args,
 environment: kv.Input = .{},
 labels: kv.Input = .{},
 annotations: std.json.ObjectMap = .empty,
+create_streams: ?CreateStreams = null,
 extra_hosts: []const Str = &.{},
 restart_policy: RestartPolicy = .{},
 start_attachment: ?StartAttachment = null,
@@ -37,10 +38,28 @@ pub const StartAttachment = struct {
     interactive: bool,
 };
 
+// Docker CLI v29.10.2 container/opts.go validateAttach and parse.
+pub const CreateStreams = struct {
+    stdin: bool = false,
+    stdout: bool = false,
+    stderr: bool = false,
+
+    fn add(self: *CreateStreams, value: Str) !void {
+        if (std.ascii.eqlIgnoreCase(value, "stdin")) {
+            self.stdin = true;
+        } else if (std.ascii.eqlIgnoreCase(value, "stdout")) {
+            self.stdout = true;
+        } else if (std.ascii.eqlIgnoreCase(value, "stderr")) {
+            self.stderr = true;
+        } else return error.InvalidAttachStream;
+    }
+};
+
 pub const ProcessMetadata = struct {
     environment: std.ArrayList(Str),
     labels: std.json.ObjectMap,
     annotations: std.json.ObjectMap,
+    create_streams: ?CreateStreams,
     extra_hosts: []const Str,
     restart_policy: RestartPolicy,
     cidfile: Str,
@@ -52,6 +71,7 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .environment = try kv.resolve(arena, env, self.environment),
         .labels = try kv.resolveLabels(arena, self.labels),
         .annotations = self.annotations,
+        .create_streams = self.create_streams,
         .extra_hosts = self.extra_hosts,
         .restart_policy = self.restart_policy,
         .cidfile = self.cidfile,
@@ -70,11 +90,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     // Buildx accepts a superset of the legacy Docker build options.
     if (matched.handler == .build) return .{ .handler = .build, .target = target, .args = args[args.len - matched.rest.len - 1 ..] };
     var argv: std.ArrayList(Text) = .empty;
-    const path = @tagName(target);
-    if (std.mem.findScalar(u8, path, ' ')) |space| {
-        try argv.append(arena, try arena.dupeSentinel(u8, path[0..space], 0));
-        try argv.append(arena, path[space + 1 ..]);
-    } else try argv.append(arena, path);
+    try appendCommand(arena, &argv, target);
 
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     var pull_index: ?usize = null;
@@ -83,6 +99,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var environment: kv.Input = .{};
     var labels: kv.Input = .{};
     var annotations: std.json.ObjectMap = .empty;
+    var create_streams: ?CreateStreams = null;
     var extra_hosts: std.ArrayList(Str) = .empty;
     var restart_text: Str = "no";
     var auto_remove = false;
@@ -94,6 +111,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 try Annotations.append(arena, &annotations, token.value);
                 continue;
             }
+            if (try collectCreateStream(target, id, token.value, &create_streams)) continue;
             if (id == .@"add-host") {
                 try appendHost(arena, &extra_hosts, token.value);
                 continue;
@@ -157,6 +175,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .environment = environment,
         .labels = labels,
         .annotations = annotations,
+        .create_streams = create_streams,
         .extra_hosts = extra_hosts.items,
         .restart_policy = restart_policy,
         .cidfile = cidfile,
@@ -174,6 +193,26 @@ fn parseRestartPolicy(text: Str, options: struct { auto_remove: bool, tty: bool 
     if (policy.mode != .no and (options.auto_remove or options.tty))
         return error.RestartRequiresPersistentContainer;
     return policy;
+}
+
+fn appendCommand(arena: std.mem.Allocator, argv: *std.ArrayList(Text), target: schema.Command) !void {
+    const path = @tagName(target);
+    if (std.mem.findScalar(u8, path, ' ')) |space| {
+        try argv.append(arena, try arena.dupeSentinel(u8, path[0..space], 0));
+        try argv.append(arena, path[space + 1 ..]);
+    } else try argv.append(arena, path);
+}
+
+fn collectCreateStream(
+    target: schema.Command,
+    id: schema.Flag,
+    value: Str,
+    streams: *?CreateStreams,
+) !bool {
+    if (target != .create or id != .attach) return false;
+    if (streams.* == null) streams.* = .{};
+    try streams.*.?.add(value);
+    return true;
 }
 
 fn validateCreateOptions(annotations: std.json.ObjectMap, pull_index: ?usize, argv: Args) !void {
@@ -550,4 +589,26 @@ test "Docker exec detach keys use the final option and preserve command argument
     try t.expectError(error.InvalidDetachKeys, parse(a, &.{
         "exec", "--detach-keys=a,", "app", "echo",
     }));
+}
+
+test "Docker create collects explicit streams before the image" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try parse(a, &.{
+        "container", "create", "-iaSTDERR",      "--attach=stdin", "-astderr",
+        "alpine",    "echo",   "--attach=guest",
+    });
+    try t.expectEqual(CreateStreams{ .stdin = true, .stderr = true }, result.create_streams.?);
+    const expected: Args = &.{ "create", "--interactive", "alpine", "echo", "--attach=guest" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+    try t.expect((try parse(a, &.{ "create", "alpine" })).create_streams == null);
+    for ([_]Text{ "", "stdout,stderr", "invalid", " stdout" }) |invalid| {
+        try t.expectError(error.InvalidAttachStream, parse(a, &.{
+            "create", "--attach", invalid, "alpine",
+        }));
+    }
+    try t.expectError(error.NotYetSupported, parse(a, &.{ "run", "-a", "stdout", "alpine" }));
 }

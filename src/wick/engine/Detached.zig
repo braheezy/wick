@@ -49,6 +49,12 @@ enabled: bool = false,
 attach: @import("Attach.zig") = .{},
 tty: bool = false,
 open_stdin: bool = false,
+// Creation configuration is independent of the current attachment connection.
+configured_streams: struct {
+    stdin: bool = false,
+    stdout: bool = false,
+    stderr: bool = false,
+} = .{},
 attach_stdin: bool = false,
 attach_stdout: bool = false,
 attach_stderr: bool = false,
@@ -526,6 +532,9 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .Healthcheck = self.probe.load(&health_args),
             .Tty = self.tty,
             .OpenStdin = self.open_stdin,
+            .AttachStdin = self.configured_streams.stdin,
+            .AttachStdout = self.configured_streams.stdout,
+            .AttachStderr = self.configured_streams.stderr,
             .Labels = self.labels.view(self.identity),
             .Image = self.image[0..self.image_len],
             .User = self.user.get(),
@@ -817,6 +826,21 @@ test "pooled attach rejects unsupported streams and distinguishes log truncation
     try t.expectEqual(7, try service.exitStatus("7", true));
     try t.expectEqual(125, try service.exitStatus("0!", true));
     try t.expectError(error.BadGuestFrame, service.exitStatus("256", true));
+}
+
+test "attachment subscriptions preserve the configured streams" {
+    const t = std.testing;
+    var service: Detached = .{
+        .configured_streams = .{ .stdin = true, .stdout = true },
+    };
+    try service.selectStreams("/attach?stream=1&stderr=1");
+    try t.expect(service.configured_streams.stdin);
+    try t.expect(service.configured_streams.stdout);
+    try t.expect(!service.configured_streams.stderr);
+    try t.expect(!service.open_stdin);
+    try t.expect(!service.attach_stdin);
+    try t.expect(!service.attach_stdout);
+    try t.expect(service.attach_stderr);
 }
 
 // Engine API v1.52 ContainerResize. Pack two Linux winsize fields.

@@ -70,7 +70,7 @@ MISSING = """NetworkConnect NetworkDisconnect ContainerUpdate ContainerAttachWeb
 # Only for POST /containers/create. Do not transfer these judgments to inspect.
 CREATE = {
     "ContainerConfig": {
-        "partial": "Image Cmd Entrypoint Env User Hostname WorkingDir Healthcheck Labels StopSignal Tty OpenStdin AttachStdin",
+        "partial": "Image Cmd Entrypoint Env User Hostname WorkingDir Healthcheck Labels StopSignal Tty OpenStdin AttachStdin AttachStdout AttachStderr",
         "unsupported": "Volumes",
     },
     "HostConfig": {

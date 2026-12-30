@@ -527,3 +527,19 @@ annotations have no runtime-specific side effects.
 Run `python3 -B src/wick/harness/create_annotation_test.py zig-out/bin/wick`
 for stock Docker and native CLI wire parity. Supply `--live` with a signed
 runtime to verify creation, start, inspect, exit and removal on a disposable engine.
+
+## Container create attachment streams
+
+`wick container create` and `wick create` accept repeated `-a` or `--attach`
+options selecting `stdin`, `stdout` and `stderr` case-insensitively. Docker CLI
+29.10.2 `cli/command/container/opts.go` validates one stream per option and
+selects both output streams by default. `-i` adds stdin and keeps it open.
+Selecting stdin alone does not keep it open. Engine API v1.52 container
+inspect reports the selected streams as creation metadata, independent of
+later attach requests. Existing attached start and log retrieval use their
+respective stream subscriptions. Wick does not implement `StdinOnce` as a
+separate lifecycle policy.
+
+Run `python3 -B src/wick/harness/create_attach_test.py zig-out/bin/wick`
+for stock Docker and native CLI wire parity. Supply `--live` with a signed
+runtime to verify creation, inspection, exit, logs and removal.

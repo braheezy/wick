@@ -69,7 +69,7 @@ pub fn handle(self: *Server, fd: i32, request: Server.Request) !void {
     defer config.deinit();
     const value = &config.value;
     const streaming = self.primary().streams;
-    if (!streaming and self.pool != null and (value.AttachStdin or value.OpenStdin))
+    if (!streaming and self.pool != null and value.OpenStdin)
         return error.UnsupportedStdin;
     const connected = std.mem.eql(u8, value.HostConfig.NetworkMode, "wick-local");
     const args = value.Cmd orelse &.{};
@@ -303,7 +303,12 @@ fn metadata(ctx: *Create, path: []const u8) !Progress {
     detached.pid_peer = ctx.peer;
     detached.host_pid = ctx.host_pid;
     detached.explicit_private_pid = std.mem.eql(u8, host.PidMode, "private");
-    detached.open_stdin = value.OpenStdin or value.AttachStdin;
+    detached.open_stdin = value.OpenStdin;
+    detached.configured_streams = .{
+        .stdin = value.AttachStdin,
+        .stdout = value.AttachStdout,
+        .stderr = value.AttachStderr,
+    };
     const container_name = detached.name[0..detached.name_len];
     if (value.WickCompose) |owner| {
         if (self.pool == null or !image_run) return error.RequiresPair;

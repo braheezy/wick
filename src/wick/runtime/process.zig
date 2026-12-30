@@ -10,6 +10,7 @@ const A = std.mem.Allocator;
 const fmt = std.fmt.allocPrint;
 const Options = @This();
 const Limits = @import("../container/Limits.zig");
+const CreateStreams = @import("../compat/docker.zig").CreateStreams;
 const eq = std.mem.eql;
 opts: @import("../compose/commands.zig").Options = .{},
 tty: bool = false,
@@ -258,6 +259,10 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
     }
     _ = try Limits.parse(o.resources);
     const route = if (o.name.len == 0) "/create" else try fmt(a, "/create?name={s}", .{o.name});
+    const selected: CreateStreams = metadata.create_streams orelse .{
+        .stdout = !o.detach,
+        .stderr = !o.detach,
+    };
     const body = try std.json.Stringify.valueAlloc(a, .{
         .NetworkingConfig = try o.networking(a),
         .Image = target,
@@ -269,11 +274,12 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .Env = o.opts.env.items,
         .Entrypoint = o.entry,
         .Labels = std.json.Value{ .object = o.labels },
-        .AttachStdin = o.stdin and !o.detach,
+        .AttachStdin = selected.stdin or (o.stdin and !o.detach),
         .OpenStdin = o.stdin,
         .Tty = o.tty,
-        .AttachStdout = !o.detach,
-        .AttachStderr = !o.detach,
+        .AttachStdout = selected.stdout,
+        .AttachStderr = selected.stderr,
+        .StdinOnce = create and o.stdin,
         .HostConfig = .{
             .Memory = o.resources.Memory,
             .NanoCpus = o.resources.NanoCpus,
