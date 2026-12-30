@@ -42,7 +42,7 @@ def frame(channel, payload):
 
 
 def exercise(wick, root, listener, options, interactive, detached=False, cancel=False,
-             progress=None, dependency=False, quiet=False):
+             progress=None, dependency=False, quiet=False, missing=False, quiet_pull=False):
     env = dict(HOME=str(root), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{root}/sock")
     # A file avoids blocking the test driver while the CLI waits for create/start.
     with tempfile.TemporaryFile() as input_file:
@@ -55,13 +55,17 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
         with subprocess.Popen(args, cwd=root, env=env, stdin=input_file,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
             try:
-                images = [dict(name="busybox", digest="sha256:" + "b" * 64)]
+                images = [dict(name="busybox", digest=None if missing else "sha256:" + "b" * 64)]
                 if dependency:
                     images *= 2
                 query = "/v1.52/wick/compose/v1?images=" + ",".join(i["name"] for i in images)
                 conn, _ = request(listener, "GET", query)
                 reply(conn, "200 OK", json.dumps(dict(capacity=32, containers=[], images=images, volumes=False,
                     publish=False, export_path=None, writable=False)).encode())
+                if missing:
+                    conn, _ = request(listener, "POST", "/v1.52/images/create?fromImage=busybox&tag=latest")
+                    reply(conn, "200 OK", b'{"id":"abcdefabcdef","status":"Already exists"}\n' +
+                          b'{"status":"Digest: sha256:' + b'b' * 64 + b'"}\n')
                 if dependency:
                     dep_id = "c" * 64
                     conn, body = request(listener, "POST", "/v1.52/containers/create?name=wire-dep-1")
@@ -112,6 +116,9 @@ def exercise(wick, root, listener, options, interactive, detached=False, cancel=
                         expected = b"ready\n"
                         if dependency and not quiet:
                             expected = b"create dep\nstart dep\n" + expected
+                        if missing and not quiet_pull and not quiet:
+                            assert stdout.startswith(b"pull "), stdout
+                            expected = stdout.splitlines(keepends=True)[0] + expected
                         assert (stdout, stderr) == (expected, b"warning\n"), (stdout, stderr)
                 assert not select.select([listener], [], [], 0)[0]
             except socket.timeout:
@@ -144,6 +151,10 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket
     # Compare quiet with explicit plain progress while exercising dependency startup.
     (root / "compose.yaml").write_text("services: {app: {image: busybox, network_mode: none, "
                                       "depends_on: [dep]}, dep: {image: busybox, network_mode: none}}\n")
+    exercise(wick, root, listener, ["--quiet-build", "--quiet-pull"], True,
+             progress="plain", dependency=True, missing=True, quiet_pull=True)
+    exercise(wick, root, listener, ["--quiet-pull", "--quiet-pull=false"], True,
+             progress="plain", dependency=True, missing=True)
     for flags, quiet in ((["--quiet"], True), (["-q"], True), (["--quiet=true"], True),
                          (["-q", "--quiet=false"], False),
                          (["--quiet=false", "-q"], True)):

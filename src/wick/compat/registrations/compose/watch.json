@@ -1,1 +1,1 @@
-{"flags": ["dry-run", "no-up", "prune", "quiet"], "allow_false": ["prune"]}
+{"flags": ["dry-run", "no-up", "prune", "quiet"], "allow_false": ["prune", "quiet"]}

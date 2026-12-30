@@ -1,1 +1,1 @@
-{"flags": ["build-arg", "builder", "check", "compress", "dry-run", "force-rm", "memory", "no-cache", "no-rm", "parallel", "print", "progress", "pull", "push", "with-dependencies"], "allow_false": ["check", "compress", "force-rm", "no-rm", "parallel", "push"]}
+{"flags": ["build-arg", "builder", "check", "compress", "dry-run", "force-rm", "memory", "no-cache", "no-rm", "parallel", "print", "progress", "pull", "push", "quiet", "with-dependencies"], "allow_false": ["check", "compress", "force-rm", "no-rm", "parallel", "push", "quiet"]}

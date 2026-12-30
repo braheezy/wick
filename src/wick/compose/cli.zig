@@ -200,6 +200,7 @@ const Invocation = struct {
                 try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
                 if (op == .exec or op == .run) self.dry = self.commands.dry;
                 if (self.commands.build) self.builds.mode = .force;
+                self.builds.quiet = self.commands.quiet_build;
                 // Compose v5.8.1 pkg/compose/run.go startDependencies:
                 // only dependencies participate in recreation. The planner
                 // always excludes the temporary service from reuse.
@@ -244,6 +245,7 @@ const Invocation = struct {
 
     fn config(self: *Invocation, arena: Allocator, flags: Args) !void {
         var selected = false;
+        var quiet = false;
         var environment = false;
         var yaml_format = false;
         var scanner = Scanner.init(.config, flags).reportTo(self.diagnostic);
@@ -274,6 +276,10 @@ const Invocation = struct {
                 self.hash_services = token.value;
                 continue;
             }
+            if (flag == .quiet) {
+                quiet = eq(u8, token.value, "true");
+                continue;
+            }
             if (flag == .output) {
                 self.output_path = token.value;
                 continue;
@@ -292,11 +298,11 @@ const Invocation = struct {
                 .images => .images,
                 .volumes => .volumes,
                 .networks => .networks,
-                .quiet => .quiet,
                 else => return error.NotYetSupported,
             };
         }
-        if (yaml_format and !self.lock_digests) return error.Usage;
+        if (quiet and self.output == .json) self.output = .quiet;
+        if (yaml_format and !self.lock_digests and !quiet) return error.Usage;
         if (self.hash_services.len != 0) {
             switch (self.output) {
                 .services, .networks, .volumes => {},
@@ -357,7 +363,7 @@ const Invocation = struct {
                 .@"no-log-prefix" => self.commands.prefix = false,
                 .timestamps => self.commands.timestamps = true,
                 .@"no-up" => self.watch.no_up = true,
-                .quiet => self.watch.quiet = true,
+                .quiet, .@"quiet-build", .@"quiet-pull" => self.setQuiet(flag, token.value),
                 .prune => try self.setWatchPrune(token.value),
                 .timeout => try self.setStopTimeout(op, token.value),
                 .volumes => self.remove_volumes = true,
@@ -389,6 +395,16 @@ const Invocation = struct {
             }
         }
         try self.finishLifecycle(op, detached);
+    }
+
+    fn setQuiet(self: *Invocation, flag: ComposeFlag, value: Str) void {
+        const enabled = eq(u8, value, "true");
+        switch (flag) {
+            .quiet => self.watch.quiet = enabled,
+            .@"quiet-build" => self.builds.quiet = enabled,
+            .@"quiet-pull" => self.commands.quiet_pull = enabled,
+            else => unreachable,
+        }
     }
 
     fn setWatchPrune(self: *Invocation, value: Str) !void {
@@ -817,7 +833,7 @@ fn beginProgress(options: *Invocation, project: Str, environ: std.process.Enviro
     if (live) {
         // Compose v5.8.1 cmd/compose/run.go PreRunE selects quiet display.
         // Container stdout, stderr and detached IDs bypass the progress reporter.
-        const quiet = if (options.pull) |p| p.quiet else options.commands.quiet;
+        const quiet = if (options.pull) |p| p.quiet else options.commands.quiet or (command == .build and builds.quiet);
         const mode = if (quiet) report.Mode.quiet else options.progress orelse .auto;
         if (mode == .quiet) builds.quiet = true;
         report.begin(mode, project, environ, colors);
@@ -1058,6 +1074,13 @@ test "Compose global and command shorthands use separate scopes" {
     cmd = .{};
     try cmd.parse(storage.allocator(), &.{ "watch", "--build", "--prune", "--prune=false", "--quiet" });
     try t.expect(cmd.watch.quiet and !cmd.watch.prune and cmd.builds.mode == .force);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "watch", "--quiet", "--quiet=false" });
+    try t.expect(!cmd.watch.quiet);
+    cmd = .{};
+    try cmd.parse(storage.allocator(), &.{ "up", "--watch", "--quiet-build", "--quiet-pull" });
+    try t.expect(cmd.watch.enabled and !cmd.watch.quiet);
+    try t.expect(cmd.builds.quiet and cmd.commands.quiet_pull);
 }
 
 test "Compose logs accepts inherited dry-run in either flag position" {

@@ -172,6 +172,18 @@ const Page = struct {
             try self.option("    --dry-run", "Print active rules without starting the engine");
         }
         try self.composeStartupOptions(item.name);
+        if (eq(u8, item.name, "up") or eq(u8, item.name, "run")) {
+            try self.option("    --quiet-build", "Suppress build progress");
+            try self.option("    --quiet-pull", "Suppress pull progress");
+        }
+        if (eq(u8, item.name, "run"))
+            try self.option("-q, --quiet", "Suppress progress output");
+        if (eq(u8, item.name, "build"))
+            try self.option("-q, --quiet", "Suppress build progress");
+        if (eq(u8, item.name, "config"))
+            try self.option("-q, --quiet", "Validate configuration without printing it");
+        if (eq(u8, item.name, "ps"))
+            try self.option("-q, --quiet", "Only show container IDs");
         if (eq(u8, item.name, "version")) {
             try self.option("    --short", "Print only the version number");
             try self.option("-f, --format FORMAT", "Select pretty or json output");

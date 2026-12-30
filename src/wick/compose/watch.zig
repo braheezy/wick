@@ -153,7 +153,7 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
     }
     if (config.dry) return;
     var opts = config;
-    opts.builds.quiet = options.quiet;
+    opts.builds.quiet = opts.builds.quiet or options.quiet;
     if (opts.host.len == 0) {
         opts.host = if (options.no_up)
             try u.fmt(a, "unix://{s}/.wick/docker.sock", .{
@@ -162,7 +162,7 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
         else
             try @import("../runtime/local.zig").manage(a, opts.environ, .start);
     }
-    if (!options.no_up) try launch(a, project, opts);
+    if (!options.no_up) try launch(a, project, opts, options.quiet);
     const engine = try a.create(execute.Engine);
     engine.* = try execute.Engine.init(opts.host, opts.environ);
     var session = Session{
@@ -182,14 +182,14 @@ pub fn run(a: A, project: Map, config: execute.Options, options: Options) !void 
         opts.command = .stop;
         opts.policy = .{};
         opts.scales = .{};
-        try launch(a, project, opts);
+        try launch(a, project, opts, options.quiet);
     }
 }
 
-fn launch(a: A, project: Map, opts: execute.Options) !void {
+fn launch(a: A, project: Map, opts: execute.Options, quiet: bool) !void {
     var output: std.Io.Writer.Allocating = .init(a);
     try execute.run(a, project, opts, &output.writer);
-    if (!opts.builds.quiet) try client.writeAll(1, output.written());
+    if (!quiet) try client.writeAll(1, output.written());
 }
 
 const Signals = @import("Signals.zig");
@@ -307,12 +307,12 @@ fn rebuild(s: *Session, a: A, services: Map) !void {
     var opts = s.config;
     opts.command = .build;
     opts.builds.names = services;
-    try launch(a, s.project, opts);
+    try launch(a, s.project, opts, s.options.quiet);
     opts.command = .up;
     opts.builds.mode = .never;
     opts.policy = .{ .force = services };
     opts.scales = .{};
-    try launch(a, s.project, opts);
+    try launch(a, s.project, opts, s.options.quiet);
     if (s.options.prune) {
         _ = try s.engine.response.request(s.engine.path, "POST", "/images/prune", 200);
     }

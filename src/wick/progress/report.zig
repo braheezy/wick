@@ -154,7 +154,10 @@ fn line(e: Event, out: *std.Io.Writer) !void {
     try out.writeByte('\n');
 }
 
+pub threadlocal var suppress_progress: bool = false;
+
 pub fn emit(e: Event) void {
+    if (suppress_progress) return;
     if (mode == .quiet or (mode == .auto and display == null)) return;
     lock();
     defer unlock();
@@ -290,7 +293,7 @@ pub fn diagnostic(fd: i32, bytes: Str) !void {
 }
 
 pub fn builderStatus(comptime text: Str) !void {
-    if (mode == .quiet) return;
+    if (mode == .quiet or suppress_progress) return;
     if (!rich()) return write(2, text ++ "...\n");
     emit(.{ .action = "engine", .name = "BuildKit", .phase = .progress, .detail = text });
 }

@@ -313,6 +313,75 @@ fn inspect(store: Store, arena: Allocator, response: Response, digest: image.Dig
     });
 }
 
+// Engine API v1.52 ImageHistoryResponseItem and OCI Image Spec v1.1.1
+// config.md History. Only the final image configuration has an identified
+// image ID; earlier history entries may lack independently stored configs.
+const HistoryEntry = struct {
+    created: ?Str = null,
+    created_by: Str = "",
+    comment: Str = "",
+    empty_layer: bool = false,
+};
+
+const HistoryRow = struct {
+    Id: Str = "<missing>",
+    Created: i64,
+    CreatedBy: Str,
+    Comment: Str,
+    Tags: []const Str = &.{},
+    Size: u64,
+};
+
+fn historyRows(
+    arena: Allocator,
+    m: image.Manifest,
+    bytes: Str,
+    tags: []const Str,
+) ![]HistoryRow {
+    const Info = struct { history: ?[]const HistoryEntry = null };
+    const info = try std.json.parseFromSliceLeaky(Info, arena, bytes, .{
+        .ignore_unknown_fields = true,
+    });
+    const entries_list = info.history orelse return &.{};
+    if (entries_list.len > 1024) return error.InvalidConfig;
+    const rows = try arena.alloc(HistoryRow, entries_list.len);
+    var layer: usize = 0;
+    for (entries_list, 0..) |entry, index| {
+        // As with ImageList, the size is the stored layer blob size. Metadata
+        // inspection never opens or decompresses the layer.
+        var size: u64 = 0;
+        if (!entry.empty_layer) {
+            if (layer == m.layers.len) return error.InvalidConfig;
+            size = m.layers[layer].size;
+            layer += 1;
+        }
+        rows[entries_list.len - index - 1] = .{
+            .Created = created(entry.created),
+            .CreatedBy = entry.created_by,
+            .Comment = entry.comment,
+            .Size = size,
+        };
+    }
+    if (layer != m.layers.len) return error.InvalidConfig;
+    if (rows.len != 0) {
+        rows[0].Id = m.config.digest;
+        rows[0].Tags = tags;
+    }
+    return rows;
+}
+
+fn history(store: Store, arena: Allocator, response: Response, digest: image.Digest) !void {
+    const m = try manifest(store, arena, digest);
+    const bytes = try metadata(store, arena, try image.key(m.config.digest));
+    var tags: std.ArrayList(Str) = .empty;
+    for (try entries(store, arena)) |entry| {
+        if (!std.mem.eql(u8, &entry.digest, &digest)) continue;
+        const ref = try image.Ref.parseName(entry.label);
+        if (!ref.pinned()) try tags.append(arena, entry.label);
+    }
+    try response.json(try historyRows(arena, m, bytes, tags.items));
+}
+
 pub fn handle(server: *Server, store: Store, fd: i32, req: Server.Request) !void {
     const rest = req.path["/images/".len..];
     const path = std.mem.sliceTo(rest, '?');
@@ -332,6 +401,11 @@ pub fn handle(server: *Server, store: Store, fd: i32, req: Server.Request) !void
     var fixed = std.heap.FixedBufferAllocator.init(buf);
     const arena = fixed.allocator();
     if (get and std.mem.eql(u8, path, "json")) return list(store, arena, response, query);
+    if (get and std.mem.endsWith(u8, path, "/history")) {
+        if (query.len != 0) return error.UnsupportedFilter;
+        const name = path[0 .. path.len - "/history".len];
+        return history(store, arena, response, try store.resolve(name));
+    }
     const read = get and std.mem.endsWith(u8, path, "/json");
     const tag = std.mem.eql(u8, req.method, "POST") and std.mem.endsWith(u8, path, "/tag");
     if (!read and !tag) return error.UnknownImageOperation;
@@ -351,4 +425,36 @@ pub fn handle(server: *Server, store: Store, fd: i32, req: Server.Request) !void
 test "Docker creation time retains UTC seconds through leap days" {
     try std.testing.expectEqual(0, created("1970-01-01T00:00:00Z"));
     try std.testing.expectEqual(1709164801, created("2024-02-29T00:00:01.123Z"));
+}
+
+test "OCI history returns latest ID, missing ancestors and empty-layer ordering" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const descriptor = image.Descriptor{
+        .digest = "sha256:" ++ @as([64]u8, @splat('a')),
+        .mediaType = "",
+        .size = 12,
+    };
+    const m = image.Manifest{
+        .schemaVersion = 2,
+        .config = descriptor,
+        .layers = &.{descriptor},
+    };
+    const bytes =
+        \\{"history":[{"created_by":"COPY /base /base"},{"created_by":"CMD", "empty_layer":true}]}
+    ;
+    const rows = try historyRows(arena, m, bytes, &.{"test:latest"});
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings(m.config.digest, rows[0].Id);
+    try std.testing.expectEqualStrings("CMD", rows[0].CreatedBy);
+    try std.testing.expectEqual(@as(u64, 0), rows[0].Size);
+    try std.testing.expectEqualStrings("<missing>", rows[1].Id);
+    try std.testing.expectEqual(@as(u64, 12), rows[1].Size);
+    try std.testing.expectError(error.InvalidConfig, historyRows(
+        arena,
+        m,
+        "{\"history\":[{\"empty_layer\":true}]}",
+        &.{},
+    ));
 }

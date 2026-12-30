@@ -42,6 +42,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
         o.cmd = try args.next();
     }
     try o.parse(&args);
+    o.normalizeTemplate();
     r.receive_timeout_s = 300;
     const names = o.names.items;
     const base = try fmt(a, "/{s}s", .{if (o.group.len == 0) "image" else o.group});
@@ -56,7 +57,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
         if (names.len != 0) return error.InvalidArguments;
         return archive.stream(io, path, try o.query("/events", o.filters), "-", r);
     }
-    if (eq(u8, o.cmd, "load")) return archive.load(io, path, o.file);
+    if (eq(u8, o.cmd, "load")) return archive.load(io, path, o.file, .{ .quiet = o.quiet, .show_result = true });
     if (eq(u8, o.cmd, "stats")) return o.stats(names);
     if (names.len == 0) return error.MissingTarget;
     if (u.is(o.cmd, "rm", "rmi")) {
@@ -82,9 +83,36 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
         const data = try o.call("POST", try fmt(a, "{s}/create", .{base}), try o.createBody(names[0], driver));
         return u.line(a, u.field(data, "Id") catch names[0]);
     }
-    if (eq(u8, o.cmd, "history")) return o.render(try o.call("GET", try fmt(a, "/images/{s}/history", .{names[0]}), ""));
+    if (eq(u8, o.cmd, "history")) return o.history(names);
     try o.container(names);
 }
+// Docker CLI v29.10.2 cli/command/image/formatter_history.go.
+fn normalizeTemplate(o: *Options) void {
+    if (!o.quiet) return;
+    const pattern = o.template orelse return;
+    if (u.is(pattern, "", "table")) o.template = null;
+}
+
+fn history(o: Options, names: []const Str) !void {
+    if (names.len != 1) return error.InvalidArguments;
+    const data = try o.call("GET", try fmt(o.a, "/images/{s}/history", .{names[0]}), "");
+    if (!o.quiet and o.template == null) return o.render(data);
+    for (try u.items(data)) |row| {
+        const id = try u.field(row, "Id");
+        const raw = std.mem.cutPrefix(u8, id, "sha256:") orelse id;
+        const formatted_id = if (o.no_trunc) id else raw[0..@min(raw.len, 12)];
+        if (o.template) |pattern| {
+            if (!eq(u8, pattern, "table")) {
+                var formatted = row;
+                try u.put(o.a, &formatted, "ID", .{ .string = formatted_id });
+                try o.render(formatted);
+                continue;
+            }
+        }
+        try u.line(o.a, formatted_id);
+    }
+}
+
 fn createBody(o: *Options, name: Str, driver: Str) !Str {
     if (o.subnet) |subnet| {
         const ipam = @import("../network/ipam.zig");
@@ -137,8 +165,8 @@ fn parse(o: *Options, args: *u.Args) !void {
             o.all = true;
         } else if (eq(u8, arg, "--all=false") and eq(u8, o.cmd, "stats")) {
             o.all = false;
-        } else if (u.is(arg, "-q", "--quiet")) {
-            o.quiet = true;
+        } else if (u.is(k, "-q", "--quiet")) {
+            o.quiet = !eq(u8, arg, "--quiet=false");
         } else if (eq(u8, k, "--no-trunc")) {
             o.no_trunc = !eq(u8, arg, "--no-trunc=false");
         } else if (!eq(u8, arg, "--no-stream")) return error.InvalidOption;
@@ -171,7 +199,7 @@ fn list(o: Options, base: Str) !void {
         return;
     }
     for (try u.items(rows)) |row| {
-        if (o.quiet) try u.line(o.a, u.field(row, "Name") catch try u.field(row, "Id")) else try o.render(row);
+        if (o.quiet and o.template == null) try u.line(o.a, u.field(row, "Name") catch try u.field(row, "Id")) else try o.render(row);
     }
 }
 // Docker CLI v29.10.2 cli/command/network/list.go and formatter/network.go.
@@ -181,7 +209,7 @@ fn listNetworks(o: Options, rows: []const V) !void {
         for (rows) |row| {
             const full_id = try u.field(row, "Id");
             const id = if (o.no_trunc) full_id else full_id[0..@min(full_id.len, 12)];
-            if (o.quiet) {
+            if (o.quiet and o.template == null) {
                 try u.line(o.a, id);
             } else {
                 var formatted = row;

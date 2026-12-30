@@ -24,6 +24,7 @@ restart_policy: RestartPolicy = .{},
 start_attachment: ?StartAttachment = null,
 attachment: ?Attachment = null,
 cidfile: Str = "",
+quiet_pull: bool = false,
 exec_detach_keys: Str = "",
 
 pub const Attachment = struct {
@@ -65,6 +66,7 @@ pub const ProcessMetadata = struct {
     extra_hosts: []const Str,
     restart_policy: RestartPolicy,
     cidfile: Str,
+    quiet_pull: bool = false,
     exec_detach_keys: Str,
 };
 
@@ -77,6 +79,7 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .extra_hosts = self.extra_hosts,
         .restart_policy = self.restart_policy,
         .cidfile = self.cidfile,
+        .quiet_pull = self.quiet_pull,
         .exec_detach_keys = self.exec_detach_keys,
     };
 }
@@ -97,6 +100,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     var pull_index: ?usize = null;
     var cidfile: Str = "";
+    var quiet_pull = false;
     var exec_keys: Str = "";
     var environment: kv.Input = .{};
     var labels: kv.Input = .{};
@@ -124,6 +128,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 exec_keys = token.value;
                 continue;
             }
+            if (id == .quiet and (target == .run or target == .create)) {
+                quiet_pull = std.mem.eql(u8, token.value, "true");
+                continue;
+            }
             if (id == .cidfile) {
                 cidfile = token.value;
                 continue;
@@ -145,17 +153,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
                 _ = @import("../container/Limits.zig").blkioWeight(token.value) catch
                     return error.Usage;
             }
-            if (token.boolean and std.mem.eql(u8, token.value, "false")) {
-                try argv.append(arena, try std.fmt.allocPrintSentinel(
-                    arena,
-                    "--{s}=false",
-                    .{@tagName(id)},
-                    0,
-                ));
-                continue;
-            }
-            try argv.append(arena, try std.fmt.allocPrintSentinel(arena, "--{s}", .{@tagName(id)}, 0));
-            if (!token.boolean) try argv.append(arena, token.value);
+            try appendFlag(arena, &argv, id, token.boolean, token.value);
         } else {
             // Never reinterpret a literal after -- as a handler flag.
             if (token.value.len > 1 and token.value[0] == '-') return error.Usage;
@@ -187,6 +185,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .extra_hosts = extra_hosts.items,
         .restart_policy = restart_policy,
         .cidfile = cidfile,
+        .quiet_pull = quiet_pull,
         .exec_detach_keys = if (target == .exec)
             try @import("../runtime/detach_keys.zig").parse(arena, exec_keys)
         else
@@ -194,6 +193,20 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .start_attachment = try startAttachment(arena, target, argv.items[1..]),
         .attachment = try attachmentOptions(arena, target, argv.items[1..]),
     };
+}
+
+fn appendFlag(arena: std.mem.Allocator, argv: *std.ArrayList(Text), id: schema.Flag, boolean: bool, value: Text) !void {
+    if (boolean and std.mem.eql(u8, value, "false")) {
+        try argv.append(arena, try std.fmt.allocPrintSentinel(
+            arena,
+            "--{s}=false",
+            .{@tagName(id)},
+            0,
+        ));
+        return;
+    }
+    try argv.append(arena, try std.fmt.allocPrintSentinel(arena, "--{s}", .{@tagName(id)}, 0));
+    if (!boolean) try argv.append(arena, value);
 }
 
 fn parseRestartPolicy(text: Str, options: struct { auto_remove: bool, tty: bool }) !RestartPolicy {

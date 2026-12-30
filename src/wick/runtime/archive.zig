@@ -29,17 +29,31 @@ pub fn pathStat(head: Str, response: *client.Response) !void {
         response.archive_link_len = link.len;
     }
 }
-pub fn load(io: std.Io, path: Str, source: Str) !void {
+pub fn load(io: std.Io, path: Str, source: Str, options: struct { quiet: bool, show_result: bool }) !void {
     const stdin = u.eq(u8, source, "-");
     const file = if (stdin) std.Io.File.stdin() else try u.cwd.openFile(io, source, .{});
     defer if (!stdin) file.close(io);
     var buffer: [8192]u8 = undefined;
     var reader = file.readerStreaming(io, &buffer);
     var r = client.Response{ .receive_timeout_s = 300 };
-    const fd = try r.openWith(path, "POST", "/images/load?quiet=1", "", 200, .{ .tar = true, .archive = &reader.interface });
+    const route = if (options.quiet or c.isatty(1) != 1)
+        "/images/load?quiet=1"
+    else
+        "/images/load";
+    const fd = try r.openWith(path, "POST", route, "", 200, .{ .tar = true, .archive = &reader.interface });
     defer _ = c.close(fd);
     try r.finish(fd);
-    if (std.mem.indexOf(u8, r.data[0..r.len], "\"error\"") != null) return error.ImageLoadFailed;
+    var lines = std.mem.tokenizeScalar(u8, r.data[0..r.len], '\n');
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    while (lines.next()) |line| {
+        const message = try u.parse(arena.allocator(), line);
+        if (u.get(message, "error") != null) return error.ImageLoadFailed;
+        if (options.show_result) {
+            if (u.get(message, "stream")) |value| try client.writeAll(1, try u.str(value));
+        }
+        _ = arena.reset(.retain_capacity);
+    }
 }
 pub fn stream(io: std.Io, path: Str, route: Str, output: Str, r: *client.Response) !void {
     r.receive_timeout_s = 300;

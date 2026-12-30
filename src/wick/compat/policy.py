@@ -70,7 +70,7 @@ HANDLERS = {
     "copy/Transaction.zig": "ContainerArchiveInfo ContainerArchive PutContainerArchive",
     "engine/prune.zig": "BuildPrune ContainerPrune NetworkPrune",
     "images/distribution.zig": "DistributionInspect",
-    "images/catalog.zig": "ImageList ImageInspect ImageTag ImageDelete",
+    "images/catalog.zig": "ImageList ImageInspect ImageTag ImageDelete ImageHistory",
     "images/archive.zig": "ImageGetAll ImageLoad",
     "images/Prune.zig": "ImagePrune",
     "volumes/Volumes.zig": "VolumeList VolumeCreate VolumeInspect VolumeDelete VolumePrune",
@@ -96,6 +96,8 @@ CREATE = {
 }
 
 # builder/{buildx,profiles,options,worker}.zig and runtime/manifests.zig.
+# Quiet build still reports the exported image identifier; Compose Bake
+# uses its quiet mode internally to suppress only build progress.
 BUILDX = {
     "build": """build-arg build-context builder cache-from cache-to cgroup-parent file label load metadata-file
                 network no-cache output platform progress pull push quiet secret ssh tag target""",

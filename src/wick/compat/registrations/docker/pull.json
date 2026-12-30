@@ -1,1 +1,1 @@
-{"flags": ["platform", "quiet"]}
+{"flags": ["platform", "quiet"], "allow_false": ["quiet"]}

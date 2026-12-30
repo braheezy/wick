@@ -683,3 +683,28 @@ Selecting stdin without `-i` leaves guest stdin closed.
 Run `python3 -B src/wick/harness/run_attach_test.py zig-out/bin/wick` for
 wire parity with the pinned Docker CLI, or supply `--live` for a disposable
 engine check of output, stdin, inspect, logs, exit status and removal.
+
+
+## Quiet output
+
+Docker CLI v29.10.2 and Compose v5.8.1 distinguish result output from
+progress. Quiet container creation retains the ID, and quiet run retains
+the guest streams and exit status. Quiet image load retains the loaded
+image result, and quiet context listing omits the active-context marker.
+Compose startup flags independently control build and pull progress.
+
+Quiet image history reports the final config ID and missing ancestor IDs
+from OCI history. History size reflects stored blob sizes, and earlier
+configs are not individually resolved. Default non-quiet history uses
+the existing JSON renderer; Docker's formatted history table and platform
+selection remain open.
+Copy accepts quiet mode because transfers currently have no progress UI;
+explicit `--quiet=false` remains unsupported.
+
+Run `python3 -B src/wick/harness/quiet_cli_test.py zig-out/bin/wick` for
+quiet list, history, pull, load, create and detached run aliases on a
+disposable socket, including formatted output and explicit false. The
+Compose images fixture checks exported build IDs and quiet startup builds
+against a disposable runtime. The Compose run interactive, ps dry-run,
+copy archive and offline CLI fixtures cover the remaining quiet output
+and argument boundaries.

@@ -1,1 +1,1 @@
-{"flags": ["input"]}
+{"flags": ["input", "quiet"], "allow_false": ["quiet"]}

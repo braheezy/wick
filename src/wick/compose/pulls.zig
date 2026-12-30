@@ -38,7 +38,7 @@ pub fn prefix(steps: []const @import("plan.zig").Step, engine: *Engine, width: u
 pub fn run(engine: *Engine, jobs: []Job, width: usize, ignore_errors: bool) !void {
     if (jobs.len == 0) return;
     std.debug.assert(width > 0 and width <= wire.parallel_max);
-    var queue = Queue{ .eager = engine.eager, .jobs = jobs, .ignore_errors = ignore_errors };
+    var queue = Queue{ .eager = engine.eager, .jobs = jobs, .ignore_errors = ignore_errors, .quiet = engine.quiet_pull };
     var threads: [wire.parallel_max - 1]std.Thread = undefined;
     var count: usize = 0;
     while (count + 1 < @min(width, jobs.len)) : (count += 1) {
@@ -58,6 +58,7 @@ const Queue = struct {
     eager: ?*@import("eager.zig") = null,
     jobs: []Job,
     ignore_errors: bool,
+    quiet: bool,
     next: std.atomic.Value(usize) = .init(0),
 
     fn worker(self: *Queue, path: []const u8, env: ?std.process.Environ) void {
@@ -68,6 +69,9 @@ const Queue = struct {
     // Each claim grants exclusive access to a job until join. Close admission
     // on failure and let outstanding requests finish before returning.
     fn drain(self: *Queue, engine: *Engine) void {
+        const previous = report.suppress_progress;
+        report.suppress_progress = previous or self.quiet;
+        defer report.suppress_progress = previous;
         for (0..self.jobs.len) |_| {
             const i = self.next.fetchAdd(1, .monotonic);
             if (i >= self.jobs.len) return;

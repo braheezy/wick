@@ -1,1 +1,1 @@
-{"flags": ["format"]}
+{"flags": ["format", "no-trunc", "quiet"], "allow_false": ["no-trunc", "quiet"]}

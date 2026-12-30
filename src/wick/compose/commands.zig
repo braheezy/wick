@@ -41,6 +41,8 @@ pub const Options = struct {
     detach: bool = false,
     privileged: bool = false,
     quiet: bool = false,
+    quiet_build: bool = false,
+    quiet_pull: bool = false,
     detach_keys: Str = "",
     dry: bool = false,
     remove: bool = false,
@@ -62,6 +64,7 @@ pub const Options = struct {
         selection.mode = .lifecycle;
         var scanner = @import("../compat/parser.zig").Compose.init(if (op == .ps) .ps else .logs, args).reportTo(diagnostic);
         var filter: Str = "";
+        var quiet = false;
         while (try scanner.next()) |token| {
             const value = token.value;
             const flag = token.id orelse {
@@ -72,7 +75,7 @@ pub const Options = struct {
                 .all => self.all = true,
                 .@"no-trunc" => self.no_trunc = eq(value, "true"),
                 .orphans => self.include_orphans = eq(value, "true"),
-                .quiet => self.format = .quiet,
+                .quiet => quiet = eq(value, "true"),
                 .services => self.format = .services,
                 .format => self.format = if (eq(value, "json")) .json else return error.Usage,
                 .status => {
@@ -101,6 +104,7 @@ pub const Options = struct {
         }
         // Compose v5.8.1 cmd/compose/ps.go runPs: explicit services always limit ps.
         if (selection.targets.count() != 0) self.include_orphans = false;
+        if (quiet) self.format = .quiet;
         try self.addStatusFilter(arena, filter);
     }
 
@@ -124,6 +128,26 @@ pub const Options = struct {
     fn setIndex(self: *Options, raw: Str) !void {
         self.index = try decimal(u16, raw);
         if (self.index.? == 0 or self.index.? > wire.slots) return error.Usage;
+    }
+
+    pub fn setQuiet(self: *Options, flag: @import("../compat/compose/flags.zig").Flag, value: Str) void {
+        const enabled = eq(value, "true");
+        switch (flag) {
+            .quiet => self.quiet = enabled,
+            .@"quiet-build" => self.quiet_build = enabled,
+            .@"quiet-pull" => self.quiet_pull = enabled,
+            else => unreachable,
+        }
+    }
+
+    fn setUser(self: *Options, op: plan.Command, value: Str) !void {
+        const identity = @import("../container/identity.zig");
+        if (op == .exec) {
+            _ = try identity.execSpec(value);
+        } else {
+            _ = try identity.Spec.parse(value);
+        }
+        self.user = value;
     }
 
     fn process(self: *Options, arena: Allocator, op: plan.Command, args: []const [:0]const u8, selection: *@import("profiles.zig").Selection, diagnostic: ?*@import("../compat/Diagnostic.zig")) !void {
@@ -161,22 +185,14 @@ pub const Options = struct {
                 .detach => self.detach = eq(value, "true"),
                 // Compose v5.8.1 cmd/compose/exec.go: ExecOptions.Privileged.
                 .privileged => self.privileged = eq(value, "true"),
-                .quiet => self.quiet = eq(value, "true"),
+                .quiet, .@"quiet-build", .@"quiet-pull" => self.setQuiet(flag, value),
                 .@"dry-run" => self.dry = eq(value, "true"),
                 .@"no-tty" => self.no_tty = true,
                 // Compose v5.8.1 cmd/compose/exec.go registers hidden tty
                 // independently of noTty and never reads its value.
                 .tty => {},
                 .interactive => self.interactive = eq(value, "true"),
-                .user => {
-                    const identity = @import("../container/identity.zig");
-                    if (op == .exec) {
-                        _ = try identity.execSpec(value);
-                    } else {
-                        _ = try identity.Spec.parse(value);
-                    }
-                    self.user = value;
-                },
+                .user => try self.setUser(op, value),
                 .entrypoint => {
                     self.entrypoint = try @import("command.zig").normalize(arena, .{ .string = value });
                 },

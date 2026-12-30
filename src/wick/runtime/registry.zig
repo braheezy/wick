@@ -152,10 +152,14 @@ fn renderContexts(a: A, rows: []ContextRow, pattern: Str) !void {
 
 fn listContexts(cfg: Config, base: Str, current: Str, env: std.process.Environ, args: *u.Args) !void {
     var pattern: ?Str = null;
+    var quiet = false;
     while (args.list.len != 0) {
         const arg = try args.next();
-        if (!eq(u8, u.key(arg), "--format")) return error.InvalidArguments;
-        pattern = try args.value(arg);
+        if (eq(u8, u.key(arg), "--format")) {
+            pattern = try args.value(arg);
+        } else if (eq(u8, u.key(arg), "--quiet")) {
+            quiet = !eq(u8, arg, "--quiet=false");
+        } else return error.InvalidArguments;
     }
     const raw_host = env.getPosix("DOCKER_HOST") orelse "";
     const host = if (raw_host.len == 0) "unix:///var/run/docker.sock" else raw_host;
@@ -173,6 +177,7 @@ fn listContexts(cfg: Config, base: Str, current: Str, env: std.process.Environ, 
         }
     }
     const rows = try cfg.contextRows(base, selected, host);
+    if (quiet) return renderContexts(cfg.a, rows, "{{.Name}}");
     if (pattern) |value| {
         if (value.len != 0) return renderContexts(cfg.a, rows, value);
         for (rows) |*row| {

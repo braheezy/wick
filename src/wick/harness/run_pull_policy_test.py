@@ -32,12 +32,13 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         run("run", "-d", "--pull=never", alpine, "true", fail=True)
         run("create", "--pull=", alpine, "true", fail=True)
         assert not run("images", "-q") and not run("ps", "-aq")
-        assert run("run", "--rm", "--pull=missing", alpine, "echo", "pulled") == "pulled"
+        assert run("run", "--rm", "--quiet", "--pull=missing", alpine, "echo", "pulled") == "pulled"
         original = image_id(alpine)
-        assert run("run", "--rm", "--pull=never", alpine, "echo", "--pull=guest") == "--pull=guest"
+        assert run("container", "run", "-q", "--rm", "--pull=never",
+                   alpine, "echo", "--quiet") == "--quiet"
         run("run", "--rm", "--pull=never", "--secret", "id=probe,env=WICK_POLICY_TEST",
             alpine, "sh", "-ec", 'test "$(cat /run/secrets/probe)" = synthetic')
-        run("run", "--rm", "--secret", "id=probe,env=WICK_POLICY_TEST", "--pull=never",
+        run("run", "--rm", "-q", "--secret", "id=probe,env=WICK_POLICY_TEST", "--pull=never",
             alpine, "sh", "-ec", 'test "$(cat /run/secrets/probe)" = synthetic')
 
         # Deliberately put the wrong local image under a real registry tag.

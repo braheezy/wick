@@ -1,1 +1,1 @@
-{"flags": ["filter", "format", "quiet"]}
+{"flags": ["filter", "format", "quiet"], "allow_false": ["quiet"]}

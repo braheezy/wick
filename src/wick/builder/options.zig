@@ -49,8 +49,13 @@ pub fn parse(a: u.A, argv: []const Str) !Options {
                         const dest = &@field(opts, field);
                         switch (@TypeOf(dest.*)) {
                             bool => {
-                                if (arg.len != key.len) return error.InvalidBuildOption;
-                                dest.* = true;
+                                if (arg.len == key.len) {
+                                    dest.* = true;
+                                } else if (std.mem.eql(u8, field, "quiet")) {
+                                    const value = arg[key.len + 1 ..];
+                                    if (!u.is(value, "true", "false")) return error.InvalidBuildOption;
+                                    dest.* = u.eq(u8, value, "true");
+                                } else return error.InvalidBuildOption;
                             },
                             ?Str => dest.* = try args.value(arg),
                             List => try dest.append(a, try args.value(arg)),
@@ -61,6 +66,12 @@ pub fn parse(a: u.A, argv: []const Str) !Options {
                 }
             }
             return error.InvalidBuildOption;
+        }
+    }
+    // Buildx v0.39.1 commands/build.go permits quiet with auto or quiet display.
+    if (opts.quiet) {
+        if (opts.progress) |mode| {
+            if (!u.is(mode, "auto", "quiet")) return error.InvalidBuildOption;
         }
     }
     return opts;
@@ -86,6 +97,12 @@ test "build arguments retain repeated options and embedded equals signs" {
     try std.testing.expectEqualStrings("KEY=a=b", opts.@"build-arg".items[0]);
     try std.testing.expectError(error.MissingValue, parse(a, &.{"--file"}));
     try std.testing.expectError(error.InvalidBuildOption, parse(a, &.{"--names=x"}));
+    try std.testing.expect((try parse(a, &.{ "--quiet=false", "-q", "." })).quiet);
+    try std.testing.expect(!(try parse(a, &.{ "-q", "--quiet=false", "." })).quiet);
+    try std.testing.expectError(error.InvalidBuildOption, parse(a, &.{"--quiet=invalid"}));
+    try std.testing.expect((try parse(a, &.{ "-q", "--progress=auto", "." })).quiet);
+    try std.testing.expect((try parse(a, &.{ "-q", "--progress=quiet", "." })).quiet);
+    try std.testing.expectError(error.InvalidBuildOption, parse(a, &.{ "-q", "--progress=plain", "." }));
 }
 
 test "Bake preview respects option boundaries" {

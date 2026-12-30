@@ -49,31 +49,20 @@ fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const [:0]cons
         std.process.exit(code);
     }
     const command = args[0];
-    const progress = reportsProgress(args);
-    if (progress) report.begin(.auto, "wick", env, mode);
-    defer if (progress) report.finish();
     if (std.mem.eql(u8, command, "buildx")) {
         diagnostic.path = "buildx";
         return @import("builder/buildx.zig").cli(a, env, args[1..]);
     }
-    if (std.mem.eql(u8, command, "engine")) {
-        if (args.len >= 2 and std.mem.eql(u8, args[1], "provision")) {
-            var threaded = std.Io.Threaded.init(a, .{ .environ = env });
-            defer threaded.deinit();
-            return @import("builder/provision.zig").run(threaded.io(), args[2..]);
-        }
-        const cmd = std.meta.stringToEnum(local.Command, args[1]) orelse return error.InvalidEngineCommand;
-        if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
-        if (cmd != .start and cmd != .restart and cmd != .config and cmd != .autostart and args.len != 2) return error.InvalidArguments;
-        _ = try local.command(a, env, cmd, args[2..]);
-        return;
-    }
+    if (std.mem.eql(u8, command, "engine")) return engineCommand(a, env, args[1..], mode);
     if (args.len == 2 and std.mem.eql(u8, args[0], "docker") and std.mem.eql(u8, args[1], "setup")) {
         _ = try local.manage(a, env, .setup);
         return;
     }
     const invocation = try @import("compat/docker.zig").parseReporting(a, args, diagnostic);
     args = invocation.args;
+    const progress = try commandProgress(a, invocation);
+    if (progress) report.begin(.auto, "wick", env, mode);
+    defer if (progress) report.finish();
     const metadata = try invocation.resolveMetadata(a, env);
     switch (invocation.handler) {
         .offline => return docker.config(a, env, args),
@@ -104,6 +93,24 @@ fn invoke(a: std.mem.Allocator, env: std.process.Environ, argv: []const [:0]cons
         std.process.exit(125);
     };
     std.process.exit(code);
+}
+
+fn engineCommand(a: std.mem.Allocator, env: std.process.Environ, args: []const [:0]const u8, mode: @import("cli/help.zig").Color) !void {
+    const local = @import("runtime/local.zig");
+    if (args.len == 0) return error.InvalidEngineCommand;
+    if (std.mem.eql(u8, args[0], "provision")) {
+        var threaded = std.Io.Threaded.init(a, .{ .environ = env });
+        defer threaded.deinit();
+        return @import("builder/provision.zig").run(threaded.io(), args[1..]);
+    }
+    const cmd = std.meta.stringToEnum(local.Command, args[0]) orelse return error.InvalidEngineCommand;
+    if (cmd == .setup or cmd == .builder) return error.InvalidEngineCommand;
+    if (cmd != .start and cmd != .restart and cmd != .config and cmd != .autostart and args.len != 1)
+        return error.InvalidArguments;
+    const progress = cmd == .start or cmd == .restart;
+    if (progress) report.begin(.auto, "wick", env, mode);
+    defer if (progress) report.finish();
+    _ = try local.command(a, env, cmd, args[1..]);
 }
 
 fn buildCommand(args: []const [:0]const u8, host: Str, environ: std.process.Environ) !void {
@@ -196,6 +203,7 @@ fn createRun(host: Str, argv: []const [:0]const u8, environ: std.process.Environ
         .image = image,
         .policy = policy,
         .cidfile = metadata.cidfile,
+        .quiet_pull = metadata.quiet_pull,
     }, response, environ);
 }
 
@@ -205,6 +213,7 @@ const CreateOptions = struct {
     image: Str,
     policy: @import("runtime/pull_policy.zig").Policy,
     cidfile: Str,
+    quiet_pull: bool = false,
 };
 
 // Docker CLI v29.10.2 cli/command/container/create.go, CID file lifecycle.
@@ -242,8 +251,15 @@ fn createWithPullInternal(
                 return id;
             } else |err| {
                 if (err != error.MissingImage or options.policy == .never) return err;
+                if (!options.quiet_pull) {
+                    try missingImageNotice(options.image);
+                }
             }
         }
+        const progress = @import("progress/pull.zig");
+        const previous = progress.stderr_progress;
+        progress.stderr_progress = !options.quiet_pull;
+        defer progress.stderr_progress = previous;
         pull(path, options.image, response, env) catch |err| {
             if (err != error.ImageTransferBusy) return err;
             _ = c.poll(null, 0, 100);
@@ -252,6 +268,19 @@ fn createWithPullInternal(
         return createLocal(path, options.route, options.body, response);
     }
     return error.ImageTransferBusy;
+}
+
+// Docker CLI v29.10.2 cli/command/container/create.go uses the familiar
+// reference, including the default tag, before an implicit pull.
+fn missingImageNotice(image: Str) !void {
+    var label_buffer: [193]u8 = @splat(0);
+    const label = if (@import("images/reference.zig").Ref.parseName(image)) |ref|
+        try ref.label(&label_buffer)
+    else |_|
+        image;
+    try report.diagnostic(2, "Unable to find image '");
+    try report.diagnostic(2, label);
+    try report.diagnostic(2, "' locally\n");
 }
 
 fn run(host: Str, argv: []const [:0]const u8, environ: std.process.Environ, metadata: @import("compat/docker.zig").ProcessMetadata) !u8 {
@@ -688,15 +717,26 @@ test {
     _ = @import("compose/build_config.zig");
 }
 
-fn reportsProgress(args: []const [:0]const u8) bool {
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "-q") or std.mem.eql(u8, arg, "--quiet") or
-            std.mem.eql(u8, std.mem.sliceTo(arg, '='), "--progress")) return false;
+// Derive progress from parsed flags so a flag-looking value or a later explicit
+// false does not change the display unexpectedly.
+fn commandProgress(a: std.mem.Allocator, invocation: @import("compat/docker.zig")) !bool {
+    if (invocation.target == .pull) {
+        var images: std.ArrayList([:0]const u8) = .empty;
+        const opts = try @import("compat/parser.zig").Docker.parse(
+            .pull,
+            a,
+            invocation.args[1..],
+            &images,
+        );
+        return !(opts.quiet orelse false);
     }
-    const command = args[0];
-    return std.mem.eql(u8, command, "pull") or std.mem.eql(u8, command, "build") or
-        (args.len > 1 and ((std.mem.eql(u8, command, "image") and std.mem.eql(u8, args[1], "pull")) or
-            (std.mem.eql(u8, command, "engine") and (std.mem.eql(u8, args[1], "start") or std.mem.eql(u8, args[1], "restart")))));
+    if (invocation.handler == .build) {
+        const args = try a.alloc(Str, invocation.args.len - 1);
+        for (args, invocation.args[1..]) |*dest, arg| dest.* = arg;
+        const opts = try @import("builder/options.zig").parse(a, args);
+        return !opts.quiet and opts.progress == null;
+    }
+    return false;
 }
 
 // Docker Engine v1.52 ImageLoad, RFC 9112 §7.1 chunked transfer coding.

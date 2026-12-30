@@ -41,7 +41,7 @@ pub const Options = struct {
                 .parallel => self.legacy_parallel = true,
                 .@"ignore-pull-failures" => self.ignore_errors = true,
                 .@"dry-run" => self.dry = true,
-                .quiet => self.quiet = true,
+                .quiet => self.quiet = eq(u8, token.value, "true"),
                 .policy => self.policy = std.meta.stringToEnum(Policy, token.value) orelse return error.Usage,
                 else => return error.NotYetSupported,
             }

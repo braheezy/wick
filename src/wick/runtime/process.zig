@@ -320,6 +320,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .body = body,
         .image = target,
         .policy = o.pull_policy,
+        .quiet_pull = metadata.quiet_pull,
         .cidfile = metadata.cidfile,
     }, r, env);
     if (!create and !o.detach) {

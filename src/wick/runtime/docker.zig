@@ -117,6 +117,7 @@ fn pullImages(a: A, env: std.process.Environ, args: []const [:0]const u8) !void 
     var images: std.ArrayList([:0]const u8) = .empty;
     const options = try @import("../compat/parser.zig").Docker.parse(.pull, a, args, &images);
     const platform = options.platform orelse env.getPosix("DOCKER_DEFAULT_PLATFORM") orelse "";
+    const quiet = options.quiet orelse false;
     try @import("../images/image.zig").validatePullPlatform(platform);
     if (images.items.len == 0) return error.MissingImage;
     const path = try socketPath(a, env);
@@ -124,10 +125,23 @@ fn pullImages(a: A, env: std.process.Environ, args: []const [:0]const u8) !void 
     response.* = .{};
     for (images.items) |image| {
         const progress = @import("../progress/report.zig");
-        const task = if (progress.rich()) progress.start("image", image, 1) else null;
+        const task = if (!quiet and progress.rich()) progress.start("image", image, 1) else null;
+        const previous = progress.suppress_progress;
+        progress.suppress_progress = previous or quiet;
+        defer progress.suppress_progress = previous;
         errdefer if (task) |t| t.fail(error.PullFailed);
         try client.pullPlatform(path, image, platform, response, env);
-        if (task) |t| t.done() else try client.writeAll(1, try fmt(a, "{s}\n", .{image}));
+        if (task) |t| t.done() else {
+            if (quiet) {
+                const ref = try @import("../images/reference.zig").Ref.parseName(image);
+                const registry_prefix = if (ref.gitlab()) "" else "docker.io/";
+                const label = try fmt(a, "{s}{s}{s}{c}{s}\n", .{
+                    registry_prefix,                         ref.prefix(), ref.name,
+                    @as(u8, if (ref.pinned()) '@' else ':'), ref.tag,
+                });
+                try client.writeAll(1, label);
+            } else try client.writeAll(1, try fmt(a, "{s}\n", .{image}));
+        }
     }
 }
 
@@ -237,6 +251,17 @@ fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     }
 }
 
+fn listTemplate(command: schema.Command, quiet: bool, requested: ?Str) !?Str {
+    if (!quiet) return requested;
+    const template = requested orelse return null;
+    if (template.len == 0) return null;
+    if (command == .ps) try client.writeAll(
+        2,
+        "WARNING: Ignoring custom format, because both --format and --quiet are set.\n",
+    );
+    return if (eq(u8, template, "table")) null else template;
+}
+
 fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]const u8) !void {
     var names: std.ArrayList([:0]const u8) = .empty;
     const options = try @import("../compat/parser.zig").Docker.parse(command, a, args, &names);
@@ -244,7 +269,7 @@ fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]c
     const all = options.all orelse false;
     const quiet = options.quiet orelse false;
     const full = options.@"no-trunc" orelse false;
-    const template = options.format;
+    const template = try listTemplate(command, quiet, options.format);
     var filters: std.json.ObjectMap = .empty;
     for (options.filter.items) |value| {
         const key = std.mem.sliceTo(value, '=');
@@ -268,7 +293,7 @@ fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]c
         route = try fmt(a, "{s}{s}limit={d}", .{ route, if (all) "&" else "?", last });
     }
     const size = if (images) false else options.size orelse
-        (std.mem.indexOf(u8, template orelse "", "{{.Size}}") != null);
+        (!quiet and std.mem.indexOf(u8, template orelse "", "{{.Size}}") != null);
     if (size) {
         const separator = if (std.mem.indexOfScalar(u8, route, '?') != null) "&" else "?";
         route = try fmt(a, "{s}{s}size=1", .{ route, separator });
@@ -283,7 +308,7 @@ fn status(comptime command: schema.Command, a: A, path: Str, args: []const [:0]c
     }
     const data = try r.request(path, "GET", route, 200);
     const show_digests = if (images) options.digests orelse false else false;
-    if (images and (show_digests or
+    if (images and (quiet or show_digests or
         std.mem.indexOf(u8, template orelse "", "{{.Digest}}") != null))
     {
         return imageDigests(a, data, quiet, full, template, show_digests);

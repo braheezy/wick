@@ -70,6 +70,12 @@ with tempfile.TemporaryDirectory() as home:
     environment: {TOKEN: never-render-this}
     ports: ["127.0.0.1:9080:80"]
 """)
+    config = ("compose", "-f", str(preview), "config")
+    for flag in ("-q", "--quiet", "--quiet=true"):
+        assert run(*config, flag) == ""
+    assert run(*config, "-q", "--quiet=false") == run(*config)
+    assert run(*config, "-q", "--format=json") == ""
+    assert run(*config, "-q", "--services") == "app\n"
     plan = ("compose", "-f", str(preview), "plan", "--offline")
     assert run(*plan) == "pull app\ncreate app\nstart app\n"
     rich = run("--color=always", *plan)
@@ -215,10 +221,15 @@ services:
         "NAME      DOCKER ENDPOINT\nalpha     unix:///tmp/context-alpha.sock\n"
         "ci        unix:///var/run/docker.sock\ndefault   unix:///var/run/docker.sock\n")
     for options in (("--format", "{{.Unknown}}"), ("--format", "{{.Name"),
-                    ("--format",), ("--format", "{{.Name}}", "extra"), ("--quiet",)):
+                    ("--format",), ("--format", "{{.Name}}", "extra"),):
         invalid = subprocess.run([wick, "context", "ls", *options], env=env,
                                  capture_output=True, timeout=5)
         assert invalid.returncode and not invalid.stdout, invalid
+    for command in ("ls", "list"):
+        for flag in ("-q", "--quiet", "--quiet=true"):
+            assert run("context", command, flag) == "alpha\nci\ndefault\n"
+        assert run("context", command, "-q", "--quiet=false") == run("context", command)
+        assert run("context", command, "-q", "--format", "{{.Current}}") == "alpha\nci\ndefault\n"
     env["DOCKER_CONTEXT"] = "alpha"
     assert run("context", "ls", "--format", "{{.Current}}") == "true\nfalse\nfalse\n"
     del env["DOCKER_CONTEXT"]

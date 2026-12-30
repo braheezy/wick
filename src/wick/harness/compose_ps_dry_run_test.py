@@ -67,6 +67,9 @@ def exercise(wick, root, listener):
         rows = [json.loads(line) for line in ps("-a", "--format=json").splitlines()]
         assert {row["ID"] for row in rows} == {key * (64 if full else 12) for key in "ab"}
         assert set(ps("-aq").splitlines()) == {b"a" * 64, b"b" * 64}
+        assert ps("--quiet") == b"a" * 64 + b"\n"
+        assert ps("--quiet=true") == ps("-q")
+        assert ps("-q", "--quiet=false") == ps()
         assert ps("--services", "--filter=status=exited") == b"db\n"
         row = json.loads(ps("db", "--filter=status=exited", "--format=json"))
         assert row["ID"] == "b" * (64 if full else 12)

@@ -102,7 +102,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         worker = threading.Thread(target=serve, args=(listener,), daemon=True)
         worker.start()
         # Quiet is a client output option. Archive requests and bytes stay identical.
-        assert run("container", "cp", "--quiet", "source", "test:/dest", quiet=True) == b""
+        for command in (("cp",), ("container", "cp")):
+            for flag in ("--quiet", "-q"):
+                assert run(*command, flag, "source", "test:/dest", quiet=True) == b""
         method, query, body = records[-1]
         assert method == "PUT" and query == {"path": ["/dest"]}
         with tarfile.open(fileobj=io.BytesIO(body)) as tar:

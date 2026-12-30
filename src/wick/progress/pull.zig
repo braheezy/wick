@@ -5,6 +5,9 @@ const report = @import("report.zig");
 const Str = []const u8;
 const Decoder = @This();
 const Transfer = @import("transfer.zig");
+
+// Container creation reports implicit transfer progress to stderr.
+pub threadlocal var stderr_progress: bool = false;
 const Message = struct {
     status: Str = "",
     wickTransfer: ?Transfer = null,
@@ -45,6 +48,7 @@ fn consume(self: *Decoder) !void {
         if (hex.len != 64) return error.InvalidPullMessage;
         for (hex) |ch| if (!std.ascii.isHex(ch)) return error.InvalidPullMessage;
         self.digest = true;
+        if (stderr_progress) try statusLine("", m.status);
         return;
     }
     if (m.status.len == 0 or m.id.len != 12) return error.InvalidPullMessage;
@@ -58,7 +62,17 @@ fn consume(self: *Decoder) !void {
         if (self.start_ms == null and sample.total > 0 and !std.mem.eql(u8, m.status, "Already exists")) self.start_ms = ms;
         estimate = sample.estimate(ms -| (self.start_ms orelse ms));
     }
+    if (stderr_progress) try statusLine(m.id, m.status);
     report.emit(.{ .transfer = m.wickTransfer, .estimate = estimate, .action = "layer", .phase = .progress, .name = self.image, .detail = m.status, .layer = m.id, .current = if (detail) |d| d.current else 0, .total = if (detail) |d| d.total else 0 });
+}
+
+fn statusLine(id: Str, status: Str) !void {
+    var storage: [2048]u8 = @splat(0);
+    const bytes = if (id.len == 0)
+        try std.fmt.bufPrint(&storage, "{s}\n", .{status})
+    else
+        try std.fmt.bufPrint(&storage, "{s}: {s}\n", .{ id, status });
+    try report.diagnostic(2, bytes);
 }
 
 test "fragmented pull messages require a final digest and propagate late failures" {

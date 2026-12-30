@@ -989,7 +989,8 @@ ExecInspect, ContainerAttach and ContainerWait.
   covers dependency startup and both output streams. The managed
   `compose_run_detach_test.py` also checks quiet runs and dependency reuse.
   The separate upstream
-  flags `--quiet-build` and `--quiet-pull` remain unsupported.
+  flags `--quiet-build` and `--quiet-pull` suppress the corresponding startup
+  progress for run and up. Container output and lifecycle progress remain visible.
 - `run --dry-run` (or `--dry-run run`) previews the one-off startup using
   the current engine snapshot. It accepts attached and detached requests,
   including attached previews without `--rm`. It lists pulls, dependency

@@ -33,8 +33,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         run("pull", "alpine")
         compose("up", "-d")
         app, db = (compose("ps", "-q", name) for name in ("app", "db"))
-        compose("up", "-d")
-        assert set(compose("ps", "-q").splitlines()) == {app, db}
+        compose("up", "-d", "--quiet-build", "--quiet-pull")
+        assert set(compose("ps", "--quiet").splitlines()) == {app, db}
+        assert compose("ps", "-q", "--quiet=false") == compose("ps")
         compose("stop", "-t", "0", "db")
         assert compose("ps", "--filter", "status=exited", "-q") == db
         assert compose("ps", "--dry-run", "--filter=status=exited", "-q") == db

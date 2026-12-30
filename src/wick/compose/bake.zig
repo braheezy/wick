@@ -46,6 +46,7 @@ pub const Options = struct {
                     self.progress_mode = token.value;
                 },
                 .print => self.print = true,
+                .quiet => self.quiet = eq(u8, arg, "true"),
                 .check => self.check = eq(u8, arg, "true"),
                 .push => self.push = eq(u8, arg, "true"),
                 // Compose v5.8.1 build --print ignores this legacy flag.

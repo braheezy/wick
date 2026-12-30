@@ -104,6 +104,7 @@ pub fn run(
         return preview.run(arena, build_project, project, empty, options, out);
     }
     var engine = try Engine.init(options.host, options.environ);
+    engine.quiet_pull = options.commands.quiet_pull;
     var snapshot = try engine.read(arena, query.buffered());
     if (options.command == .ps or options.command == .logs or options.command == .exec) {
         options.code.* = try options.commands.inspect(arena, options.command, project, snapshot, engine.path, &engine.response, out);
@@ -554,6 +555,7 @@ pub fn supportsSecrets(host: Str) !bool {
 }
 
 pub const Engine = struct {
+    quiet_pull: bool = false,
     path: Str,
     response: client.Response = .{},
     eager: ?*Eager = null,

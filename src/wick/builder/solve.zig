@@ -58,6 +58,10 @@ pub fn run(a: A, config: Buildx, cmd: profiles.Command, argv: []const Str, input
         try u.put(a, &target, "context", .{ .string = opts.names.items[0] });
         try u.put(a, &targets, "build", target);
     }
+    const report = @import("../progress/report.zig");
+    const previous = report.suppress_progress;
+    report.suppress_progress = previous or opts.quiet or eq(u8, opts.progress orelse "", "quiet");
+    defer report.suppress_progress = previous;
     try config.start(a, cmd);
     const worker = try Worker.init(a, io, config.environ, cmd);
     defer worker.deinit();
@@ -67,6 +71,12 @@ pub fn run(a: A, config: Buildx, cmd: profiles.Command, argv: []const Str, input
     const engine = std.mem.cutPrefix(u8, config.host, "unix://") orelse return error.ExpectedWickSocket;
     var s = Solve{ .check = config.check, .eager = config.eager, .a = a, .worker = worker, .opts = opts, .builder = builder, .engine = engine, .env = config.environ, .dir = config.directory };
     try s.execute(targets);
+    if (cmd == .build and opts.quiet and !config.check) {
+        const result = u.get(s.results, "build") orelse return error.MissingResult;
+        const id = u.field(result, "containerimage.config.digest") catch
+            try u.field(result, "containerimage.digest");
+        try u.line(a, id);
+    }
     if (opts.@"metadata-file") |path| {
         const result = if (cmd == .build) u.get(s.results, "build") orelse return error.MissingResult else s.results;
         try u.write(io, path, try u.json(a, result), true);
@@ -243,7 +253,7 @@ const Job = struct {
         const load = try j.outputs(tar);
         if (layout) |path| try j.req.output(try fmt(a, "type=oci,tar=false,dest={s}", .{path}));
         const data = try @import("../buildkit/control.zig").solve(&j.req, s.worker.endpoint, s.builder);
-        if (load) try @import("../runtime/archive.zig").load(io, s.engine, tar);
+        if (load) try @import("../runtime/archive.zig").load(io, s.engine, tar, .{ .quiet = true, .show_result = false });
         return data;
     }
     const Provider = enum { secret, @"cache-from", @"cache-to", ssh };

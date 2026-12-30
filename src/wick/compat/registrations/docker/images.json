@@ -1,1 +1,1 @@
-{"flags": ["all", "digests", "filter", "format", "no-trunc", "quiet"], "allow_false": ["digests"]}
+{"flags": ["all", "digests", "filter", "format", "no-trunc", "quiet"], "allow_false": ["digests", "quiet"]}

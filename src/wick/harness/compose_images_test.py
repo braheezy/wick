@@ -64,12 +64,41 @@ services:
         assert not run(*stack, "pull", "--policy=missing", "traefik")
         assert not run(*stack, "pull", "--include-deps", "-q", "traefik")
         run("image", "inspect", "alpine:3.22")
-        run(*stack, "build", "node", "node_worker")
+        assert not run(*stack, "build", "--quiet", "node", "node_worker")
         run("image", "inspect", "test/node:dev")
         run("image", "inspect", "test/worker:dev")
         run("image", "inspect", "test/other:dev", fail=True)
-        run(*stack, "build")
+        assert not run(*stack, "build", "-q")
         run("image", "inspect", "test/other:dev")
+        for command in (("build",), ("image", "build")):
+            for flag in ("--quiet", "-q"):
+                tag = "test/quiet:dev"
+                result = run(*command, flag, "-t", tag, ".").strip()
+                inspected, = json.loads(run("image", "inspect", tag))
+                assert result == inspected["Id"], result
+                for history in (("history",), ("image", "history")):
+                    ids = run(*history, "-q", "--no-trunc", tag).splitlines()
+                    assert ids[0] == inspected["Id"], ids
         assert not run("ps", "-aq").strip()
+
+        # Force actual builds through startup, and keep lifecycle/guest output.
+        (home / "Dockerfile").write_text("FROM alpine:3.22\nCOPY marker /marker\n")
+        (home / "compose.yaml").write_text("""
+services:
+  app:
+    image: test/quiet-start:dev
+    build: .
+    command: [sleep, "300"]
+""")
+        quiet_stack = (*stack, "--progress=plain")
+        output = run(*quiet_stack, "run", "--build", "--quiet-build", "--rm", "-T",
+                     "app", "cat", "/marker")
+        assert "local" in output and "build app" not in output, output
+        output = run(*quiet_stack, "up", "-d", "--build", "--quiet-build")
+        assert "build app" not in output and "start app" in output, output
+        assert run(*stack, "exec", "-T", "app", "cat", "/marker") == "local"
+        output = run(*quiet_stack, "up", "-d", "--build", "--quiet-build", "--quiet-build=false")
+        assert "build app" in output, output
+        run(*stack, "down")
     finally:
         run("engine", "stop")

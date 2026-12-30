@@ -1,1 +1,1 @@
-{"flags": ["all", "filter", "format", "last", "latest", "no-trunc", "quiet", "size"], "allow_false": ["latest", "size"]}
+{"flags": ["all", "filter", "format", "last", "latest", "no-trunc", "quiet", "size"], "allow_false": ["latest", "quiet", "size"]}
