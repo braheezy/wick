@@ -48,7 +48,7 @@ def exercise(wick, home, listener):
         assert result.returncode != 0, result
         assert not select.select([listener], [], [], 0)[0]
 
-    def attach(args, first, mismatch, finish, forwarded):
+    def attach(args, first, mismatch, finish_prefix, finish_suffix, forwarded):
         master, slave = pty.openpty()
         saved = termios.tcgetattr(slave)
         child = subprocess.Popen([wick, *args], env=env, stdin=slave, stdout=slave,
@@ -67,7 +67,12 @@ def exercise(wick, home, listener):
                     assert not select.select([stream], [], [], .1)[0], 'leaked partial key'
                     os.write(master, mismatch)
                     received(stream, forwarded)
-                    os.write(master, finish)
+                    # Force a successful escape across separate reads. The
+                    # preceding byte must arrive before the escape completes.
+                    os.write(master, b'!' + finish_prefix)
+                    received(stream, b'!')
+                    assert not select.select([stream], [], [], .1)[0], 'leaked escape prefix'
+                    os.write(master, finish_suffix + b'tail')
                     assert child.wait(timeout=5) == 1
                     assert select.select([master], [], [], 5)[0]
                     assert b'read escape sequence' in os.read(master, 4096)
@@ -81,10 +86,10 @@ def exercise(wick, home, listener):
             os.close(master)
 
     attach(['attach', 'demo', '--detach-keys=ctrl-a,b'], b'\x01', b'x',
-           b'\x01b', b'\x01x')
+           b'\x01', b'b', b'\x01x')
     attach(['container', 'attach', '--detach-keys', 'x', '--detach-keys', 'a,a,b', 'demo'],
-           b'aa', b'x', b'aab', b'aax')
-    attach(['attach', 'demo'], b'\x10', b'x', b'\x10\x11', b'\x10x')
+           b'aa', b'x', b'aa', b'b', b'aax')
+    attach(['attach', 'demo'], b'\x10', b'x', b'\x10', b'\x11', b'\x10x')
 
 
     # The same bytes are literal input for non-TTY streams, which still
