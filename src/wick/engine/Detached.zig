@@ -452,8 +452,8 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     var args_buffer: [Command.count_max][]const u8 = undefined;
     const argv = self.command.argv(&args_buffer);
     const parts = self.command.parts(argv);
-    // The settings limit bounds argv and env together. Inspect emits argv
-    // twice and the pre-encoded environment once.
+    // The settings limit bounds argv, env and cwd together. Inspect emits
+    // argv twice and the pre-encoded environment and directory once.
     var buffer: [
         24576 + @import("../container/labels.zig").bytes_max + 5120 +
             2 * @import("../container/launch.zig").settings_max
@@ -495,6 +495,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .Entrypoint = parts.entrypoint,
             .Cmd = parts.cmd,
             .Env = self.environment,
+            .WorkingDir = parts.working_dir,
             .Hostname = self.hostname[0..self.hostname_len],
             .Healthcheck = self.probe.load(&health_args),
             .Tty = self.tty,

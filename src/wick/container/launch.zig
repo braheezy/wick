@@ -202,6 +202,8 @@ pub const Builder = struct {
         if (count == 0 or count > argv.len or env.len > 64) return error.InvalidArguments;
         @memcpy(argv[0..entry.len], entry);
         @memcpy(argv[entry.len..count], args);
+        // Moby v28.5.1 daemon/commit.go merge. Preserve the configured
+        // working directory for inspect; the launch fallback is "/" only.
         const cwd = if (self.cwd.len > 0) self.cwd else defaults.WorkingDir;
         const probe = if (override.resolved != null)
             try health.Config.resolve(defaults.Healthcheck, override.probe)
@@ -256,7 +258,7 @@ pub const Builder = struct {
         // Capture the effective image defaults and overrides only after
         // the serialized launch record has passed the settings size bound.
         if (override.stored_command) |command| {
-            try command.save(.{ .entrypoint = entrypoint, .cmd = cmd });
+            try command.save(.{ .entrypoint = entrypoint, .cmd = cmd, .working_dir = cwd });
         }
         if (override.stored_environment) |environment| try environment.save(env);
     }
@@ -466,7 +468,7 @@ test "entrypoint initialization checks every mount and identity override" {
     try t.expect(!imageInit(opts, "", entry, &.{}));
 }
 
-test "inspect metadata captures resolved defaults, environment and entrypoint reset" {
+test "inspect metadata captures resolved defaults, environment, directory and entrypoint reset" {
     const t = std.testing;
     var record: Serialized = .{ .bytes = undefined };
     var command: Command = .{};
@@ -489,21 +491,26 @@ test "inspect metadata captures resolved defaults, environment and entrypoint re
         .Entrypoint = &.{ "sh", "-c" },
         .Cmd = &.{"echo default"},
         .Env = &.{ "A=image", "REMOVE=image", "EMPTY=image", "KEEP=default" },
+        .WorkingDir = "/work",
     };
     var buffer: [Command.count_max]Str = undefined;
     try builder.start(defaults, 0);
     const inherited = command.parts(command.argv(&buffer));
     try t.expectEqualStrings("sh", inherited.entrypoint.?[0]);
     try t.expectEqualStrings("echo default", inherited.cmd.?[0]);
+    try t.expectEqualStrings("/work", inherited.working_dir);
     try t.expectEqualStrings("[\"A=override\",\"EMPTY=\",\"KEEP=default\"]", environment.json);
     const settings = try std.json.parseFromSlice(Settings, t.allocator, record.bytes[settings_offset..record.len], .{});
     defer settings.deinit();
+    try t.expectEqualStrings(inherited.working_dir, settings.value.cwd);
+    try t.expect(settings.value.image_workdir);
     const encoded_env = try std.json.Stringify.valueAlloc(t.allocator, settings.value.env, .{});
     defer t.allocator.free(encoded_env);
     try t.expectEqualStrings(environment.json, encoded_env);
     command.clear();
     environment.clear();
     builder.overrides.entrypoint = &.{""};
+    builder.cwd = "/tmp";
     builder.overrides.cmd = &.{ "echo", "two words", "" };
     try builder.start(defaults, 0);
     const reset = command.parts(command.argv(&buffer));
@@ -511,4 +518,14 @@ test "inspect metadata captures resolved defaults, environment and entrypoint re
     try t.expectEqualStrings("echo", reset.cmd.?[0]);
     try t.expectEqualStrings("two words", reset.cmd.?[1]);
     try t.expectEqualStrings("", reset.cmd.?[2]);
+    try t.expectEqualStrings("/tmp", reset.working_dir);
+    command.clear();
+    environment.clear();
+    builder.cwd = "";
+    try builder.start(.{}, 0);
+    try t.expectEqualStrings("", command.working_dir);
+    const root_settings = try std.json.parseFromSlice(Settings, t.allocator, record.bytes[settings_offset..record.len], .{});
+    defer root_settings.deinit();
+    try t.expectEqualStrings("/", root_settings.value.cwd);
+    try t.expect(!root_settings.value.image_workdir);
 }

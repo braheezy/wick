@@ -264,6 +264,14 @@ environment entries are excluded. Run
 `python3 -B src/wick/harness/inspect_environment_test.py zig-out/bin/wick`
 with a signed runtime to check both clients and runtime secret exclusion.
 
+Container inspect also reports `Config.WorkingDir` from the image default
+or explicit creation override. If neither specifies a directory, the field
+is empty and the process starts at the guest root. Per-exec working
+directory overrides do not change the stored container configuration.
+Run `python3 -B src/wick/harness/inspect_workdir_test.py zig-out/bin/wick`
+with a signed runtime to verify image inheritance, overrides and lifecycle
+behavior.
+
 ### Docker label files
 
 Docker run and create, including their container aliases, accept repeated

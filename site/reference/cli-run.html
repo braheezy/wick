@@ -19,3 +19,4 @@ wick run --rm --secret id=key,src=key.txt,type=env,target=API_KEY alpine</pre>
 <p>Use repeated <code>--add-host NAME:ADDRESS</code> flags to add IPv4 or IPv6 entries to the container hosts file. Use <code>host-gateway</code> on a Wick private bridge or named bridge to reference its gateway.</p>
 <p>Use <code>--restart=on-failure:3</code>, <code>--restart=always</code>, or <code>--restart=unless-stopped</code> to retry container exits within the current VM session. These policies require a pool container without auto-remove or a TTY.</p>
 <p>Container inspect exposes the resolved image and creation environment through <code>Config.Env</code>. Wick runtime secret variables are injected in the guest and excluded from this field.</p>
+<p>Container inspect reports <code>Config.WorkingDir</code> from the image or <code>--workdir</code> at creation. A missing configured directory is represented by an empty string and the process runs from the guest root.</p>

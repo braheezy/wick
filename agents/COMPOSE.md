@@ -1127,6 +1127,11 @@ existing stopped services in dependency order and skips running services.
 `wick compose restart [SERVICE...]` also restarts running services. Neither
 creates missing containers or applies configuration changes.
 
+`working_dir` overrides the image's configured working directory. Inspect
+reports the effective configured value in `Config.WorkingDir`. One-off
+`run --workdir` and `exec --workdir` apply to the temporary container and
+exec process respectively.
+
 `hostname` sets the container's Linux hostname independently of its service
 name and `container_name`. Wick accepts dot-separated hostname labels up to
 63 bytes each and 64 bytes total. Omitting it uses the short container ID.
