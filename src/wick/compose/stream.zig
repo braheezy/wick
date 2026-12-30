@@ -226,6 +226,18 @@ pub fn duplexWithDetach(
     response: *client.Response,
     keys: Str,
 ) !void {
+    return duplexPoll(fd, decoder, tty, stdin, response, keys, -1);
+}
+
+fn duplexPoll(
+    fd: i32,
+    decoder: *Decoder,
+    tty: ?Terminal,
+    stdin: bool,
+    response: *client.Response,
+    keys: Str,
+    cancel: i32,
+) !void {
     // Darwin can block a large AF_UNIX send after POLLOUT even with
     // MSG_DONTWAIT. Set O_NONBLOCK on this dedicated upgraded descriptor.
     const flags = c.fcntl(fd, c.F_GETFL);
@@ -247,6 +259,7 @@ pub fn duplexWithDetach(
             .{ .fd = fd, .events = std.c.POLL.IN },
             .{ .fd = if (eof or detached or pending.len != 0) -1 else 0, .events = std.c.POLL.IN },
             .{ .fd = if (tty) |t| t.pipe[0] else -1, .events = std.c.POLL.IN },
+            .{ .fd = cancel, .events = std.c.POLL.IN },
         };
         if (pending.len != 0) polls[0].events |= std.c.POLL.OUT;
         const ready = std.c.poll(&polls, polls.len, -1);
@@ -254,6 +267,7 @@ pub fn duplexWithDetach(
             if (std.c.errno(-1) == .INTR) continue;
             return error.PollFailed;
         }
+        if (polls[3].revents != 0) return error.Cancelled;
         if (polls[2].revents != 0) try tty.?.resize(response);
         if (polls[0].revents & ~@as(i16, std.c.POLL.OUT) != 0) {
             const n = c.read(fd, &output, output.len);
@@ -366,7 +380,13 @@ fn interrupt(signal: std.posix.SIG) callconv(.c) void {
     _ = c.write(fd, "x", 1);
 }
 
-pub fn run(arena: Allocator, path: Str, response: *client.Response, req: @import("plan.zig").Request) !u8 {
+pub fn run(
+    arena: Allocator,
+    path: Str,
+    response: *client.Response,
+    req: @import("plan.zig").Request,
+    stdin: bool,
+) !u8 {
     const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
     defer for (pipe) |fd| {
         _ = c.close(fd);
@@ -387,7 +407,7 @@ pub fn run(arena: Allocator, path: Str, response: *client.Response, req: @import
     posix.sigaction(.PIPE, &ignore, &old_pipe);
     defer posix.sigaction(.PIPE, &old_pipe, null);
     const id = try client.createLocal(path, req.route, req.body, response);
-    return attached(arena, path, response, &id, pipe[0]) catch |err| {
+    return attached(arena, path, response, &id, pipe[0], stdin) catch |err| {
         var buf: [128]u8 = undefined;
         const route = try std.fmt.bufPrint(&buf, "/containers/{s}?force=1", .{&id});
         _ = response.request(path, "DELETE", route, 204) catch |failure| {
@@ -399,14 +419,20 @@ pub fn run(arena: Allocator, path: Str, response: *client.Response, req: @import
     };
 }
 
-fn attached(arena: Allocator, path: Str, response: *client.Response, id: Str, cancel: i32) !u8 {
-    var fds = [_]std.c.pollfd{
-        .{ .fd = try response.post(path, id, "/attach?stream=1&stdout=1&stderr=1", "", 101), .events = std.c.POLL.IN },
-        .{ .fd = cancel, .events = std.c.POLL.IN },
-    };
-    defer if (fds[0].fd >= 0) {
-        _ = c.close(fds[0].fd);
-    };
+fn attached(
+    arena: Allocator,
+    path: Str,
+    response: *client.Response,
+    id: Str,
+    cancel: i32,
+    stdin: bool,
+) !u8 {
+    const route = if (stdin)
+        "/attach?stream=1&stdin=1&stdout=1&stderr=1"
+    else
+        "/attach?stream=1&stdout=1&stderr=1";
+    const fd = try response.post(path, id, route, "", 101);
+    defer _ = c.close(fd);
     if (response.len != 0) return error.EarlyOutput;
     const wait = try arena.create(client.Response);
     wait.* = .{};
@@ -415,10 +441,15 @@ fn attached(arena: Allocator, path: Str, response: *client.Response, id: Str, ca
     if (interrupted.load(.acquire) != 0) return error.Cancelled;
     const start = try response.post(path, id, "/start", "", 204);
     _ = c.close(start);
-    var decoders = [_]Decoder{.{}};
-    try drain(&fds, &decoders, null, null);
+    var decoder: Decoder = .{};
+    try duplexPoll(fd, &decoder, null, stdin, response, "", cancel);
     try wait.finish(waiter);
-    const result = try std.json.parseFromSliceLeaky(struct { StatusCode: u8 }, arena, wait.data[0..wait.len], .{});
+    const result = try std.json.parseFromSliceLeaky(
+        struct { StatusCode: u8 },
+        arena,
+        wait.data[0..wait.len],
+        .{},
+    );
     return result.StatusCode;
 }
 

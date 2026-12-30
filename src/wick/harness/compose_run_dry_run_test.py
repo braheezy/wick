@@ -45,7 +45,8 @@ def exercise(wick, root, listener):
     expected = ["create db", "start db", "create app", "start app"]
     for args in (["run", "--dry-run"], ["--dry-run", "run"],
                  ["run", "--dry-run=true", "--rm"], ["run", "--dry-run", "-d"],
-                 ["--dry-run=false", "run", "--dry-run"]):
+                 ["--dry-run=false", "run", "--dry-run"],
+                 ["run", "--dry-run", "--interactive=false"]):
         assert preview(wick, root, listener, [*args, "app", "echo", "--dry-run=false"],
                        ["alpine", "busybox"], cached=True) == expected
     assert preview(wick, root, listener, ["run", "--dry-run", "--no-deps", "app"],

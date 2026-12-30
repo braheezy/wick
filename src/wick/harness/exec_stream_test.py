@@ -82,6 +82,18 @@ services:
                                     input=data, capture_output=True, env=env, cwd=tmp, timeout=20)
             assert result.returncode == 0, result.stderr[:300]
             assert result.stdout == bytes(300000) + data, len(result.stdout)
+        one_off = [binary, "compose", "-p", "duplex", "run", "--rm", "-T"]
+        for flags in ([], ["-i"], ["--interactive"], ["--interactive=true"]):
+            data = os.urandom(512345)
+            result = subprocess.run([*one_off, *flags, "web", "sh", "-c",
+                                     "head -c 300000 /dev/zero; cat; exit 23"],
+                                    input=data, capture_output=True, env=env, cwd=tmp, timeout=45)
+            assert result.returncode == 23, result.stderr[-300:]
+            assert result.stdout == bytes(300000) + data
+        result = subprocess.run([*one_off, "--interactive=false", "web", "cat"],
+                                input=b"ignored", capture_output=True, env=env, cwd=tmp, timeout=45)
+        assert result.returncode == 0 and result.stdout == b"", result
+        assert len(run("compose", "-p", "duplex", "ps", "-aq", "web").splitlines()) == 1
         run("compose", "-p", "duplex", "down")
     except Exception as err:
         if isinstance(err, subprocess.TimeoutExpired):

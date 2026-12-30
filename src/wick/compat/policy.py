@@ -39,6 +39,7 @@ LIMITS = {
     "cap_add": "Only NET_ADMIN, NET_BIND_SERVICE, SYS_NICE and SYS_TIME.",
     "cap_drop": "Only ALL.",
     "network_mode": "Only host and none.",
+    "stdin_open": "Pipe input only. Compose run overrides this field with --interactive.",
     "depends_on": "Optional dependencies and restart propagation are unsupported.",
     "volumes": "Up to eight mounts per container.",
     "user": "Explicit UID zero is rejected.",

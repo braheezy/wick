@@ -1,0 +1,129 @@
+"""Exercise Compose run stdin, EOF and cancellation on a disposable Engine socket."""
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+IDENTITY = "a" * 64
+PREFIX = f"/v1.52/containers/{IDENTITY}"
+PAYLOAD = b"input\x00with\nnewline\n" * 4096
+
+
+def request(listener, method, route):
+    conn, _ = listener.accept()
+    conn.settimeout(5)
+    with conn.makefile("rb") as reader:
+        line = reader.readline().decode().rstrip()
+        headers = {}
+        while (header := reader.readline()) != b"\r\n":
+            assert header, line
+            key, value = header.decode().split(":", 1)
+            headers[key.lower()] = value.strip()
+        body = reader.read(int(headers.get("content-length", 0)))
+    assert line.startswith(f"{method} {route}"), line
+    return conn, body
+
+
+def reply(conn, status, data=b""):
+    conn.sendall(f"HTTP/1.1 {status}\r\nConnection: close\r\n"
+                 f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+    conn.close()
+
+
+def frame(channel, payload):
+    return struct.pack(">B3xI", channel, len(payload)) + payload
+
+
+def exercise(wick, root, listener, options, interactive, detached=False, cancel=False):
+    env = dict(HOME=str(root), PATH=os.environ["PATH"], DOCKER_HOST=f"unix://{root}/sock")
+    # A file avoids blocking the test driver while the CLI waits for create/start.
+    with tempfile.TemporaryFile() as input_file:
+        input_file.write(PAYLOAD)
+        input_file.seek(0)
+        args = [wick, "compose", "-p", "wire", "run", "--rm", "-T", *options,
+                "app", "echo", "--interactive=false"]
+        with subprocess.Popen(args, cwd=root, env=env, stdin=input_file,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                conn, _ = request(listener, "GET", "/v1.52/wick/compose/v1?images=busybox")
+                reply(conn, "200 OK", json.dumps(dict(containers=[], images=[dict(
+                    name="busybox", digest="sha256:" + "b" * 64)], volumes=False,
+                    publish=False, export_path=None, writable=False)).encode())
+                conn, body = request(listener, "POST", "/v1.52/containers/create?name=wire-run-")
+                create = json.loads(body)
+                assert create.get("OpenStdin", False) == interactive, create
+                assert create["Cmd"] == ["echo", "--interactive=false"]
+                assert create["HostConfig"]["AutoRemove"]
+                reply(conn, "201 Created", json.dumps({"Id": IDENTITY}).encode())
+                if detached:
+                    conn, _ = request(listener, "POST", PREFIX + "/start")
+                    reply(conn, "204 No Content")
+                    assert proc.communicate(timeout=5) == ((IDENTITY + "\n").encode(), b"")
+                    assert proc.returncode == 0
+                else:
+                    route = "/attach?stream=1" + ("&stdin=1" if interactive else "")
+                    attach, _ = request(listener, "POST", PREFIX + route + "&stdout=1&stderr=1")
+                    with attach:
+                        attach.sendall(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+                        waiter, _ = request(listener, "POST", PREFIX + "/wait?condition=removed")
+                        with waiter:
+                            waiter.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                            conn, _ = request(listener, "POST", PREFIX + "/start")
+                            reply(conn, "204 No Content")
+                            if cancel:
+                                proc.send_signal(signal.SIGTERM)
+                                conn, _ = request(listener, "DELETE", PREFIX + "?force=1")
+                                reply(conn, "204 No Content")
+                            else:
+                                attach.sendall(frame(1, b"ready\n") + frame(2, b"warning\n"))
+                                if interactive:
+                                    received = bytearray()
+                                    while (chunk := attach.recv(32768)):
+                                        received.extend(chunk)
+                                        assert len(received) <= len(PAYLOAD)
+                                    assert received == PAYLOAD
+                                else:
+                                    assert not select.select([attach], [], [], 0.1)[0]
+                                attach.shutdown(socket.SHUT_WR)
+                                waiter.sendall(b'{"StatusCode":17}')
+                    stdout, stderr = proc.communicate(timeout=5)
+                    assert proc.returncode == (143 if cancel else 17), (stdout, stderr)
+                    if not cancel:
+                        assert (stdout, stderr) == (b"ready\n", b"warning\n")
+                assert not select.select([listener], [], [], 0)[0]
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+
+with tempfile.TemporaryDirectory(dir="/private/tmp") as directory, socket.socket(socket.AF_UNIX) as listener:
+    root = Path(directory)
+    (root / "compose.yaml").write_text("services: {app: {image: busybox, network_mode: none}}\n")
+    listener.bind(str(root / "sock"))
+    listener.settimeout(5)
+    listener.listen()
+    wick = Path(sys.argv[1]).resolve()
+    for options, expected in (([], True), (["-i"], True), (["--interactive"], True),
+                              (["--interactive=false"], False),
+                              (["--interactive=false", "--interactive=true"], True)):
+        exercise(wick, root, listener, options, expected)
+    # Explicit false overrides service stdin_open; detached jobs never attach.
+    (root / "compose.yaml").write_text("services: {app: {image: busybox, network_mode: none, stdin_open: true}}\n")
+    exercise(wick, root, listener, ["--interactive=false"], False)
+    exercise(wick, root, listener, ["-d", "--interactive=false"], False, detached=True)
+    exercise(wick, root, listener, ["-d", "-i"], True, detached=True)
+    exercise(wick, root, listener, ["-i"], True, cancel=True)
+    env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
+    invalid = subprocess.run([wick, "compose", "run", "--rm", "--interactive=invalid", "app"],
+                             cwd=root, env=env, capture_output=True, timeout=5)
+    assert invalid.returncode == 1 and not invalid.stdout
+    assert not select.select([listener], [], [], 0)[0]
+    print("Verified Compose run stdin options, binary input, EOF, exit status and cancellation")

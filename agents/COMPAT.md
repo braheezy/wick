@@ -39,6 +39,7 @@ Wick handles some forms. The list of restrictions is not exhaustive.
 - `cap_drop` — Only ALL.
 - `depends_on` — Optional dependencies and restart propagation are unsupported.
 - `network_mode` — Only host and none.
+- `stdin_open` — Pipe input only. Compose run overrides this field with --interactive.
 - `tmpfs` — Only /tmp without options, limited to 16 MiB per container.
 - `user` — Explicit UID zero is rejected.
 - `volumes` — Up to eight mounts per container.
@@ -216,15 +217,15 @@ None
 </details>
 
 <details>
-<summary>run — 20 of 27 flags accepted</summary>
+<summary>run — 21 of 27 flags accepted</summary>
 
 **Accepted**
 
-`--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--rm`, `--service-ports`, `--user`, `--volume`, `--workdir`
+`--build`, `--cap-add`, `--cap-drop`, `--detach`, `--dry-run`, `--entrypoint`, `--env`, `--env-from-file`, `--interactive`, `--label`, `--name`, `--no-deps`, `--no-recreate`, `--no-tty`, `--publish`, `--pull`, `--rm`, `--service-ports`, `--user`, `--volume`, `--workdir`
 
 **Unsupported**
 
-`--interactive`, `--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--tty`, `--use-aliases`
+`--quiet`, `--quiet-build`, `--quiet-pull`, `--remove-orphans`, `--tty`, `--use-aliases`
 
 </details>
 

@@ -949,8 +949,14 @@ ExecInspect, ContainerAttach and ContainerWait.
   read-only requests against a disposable socket.
 - Attached exec and run propagate guest exit status and accept `-T`, `-w DIR` and
   repeated `-e KEY=VALUE` or `-e KEY` to inherit a shell or project value.
-  One-off runs also accept `--env-from-file FILE`. Exec accepts piped stdin.
-  Compose run still uses separate stdout and stderr without terminal allocation.
+  One-off runs also accept `--env-from-file FILE`. Exec and run accept piped stdin.
+  Run enables stdin by default, accepts `-i` or `--interactive`, and disables
+  guest input with `--interactive=false`, overriding service `stdin_open`.
+  Detached runs set the container stdin configuration without attaching the
+  client input stream. Compose run uses separate stdout and stderr without
+  terminal allocation. The disposable socket regression is
+  `src/wick/harness/compose_run_interactive_test.py`. The managed stream
+  regression in `src/wick/harness/exec_stream_test.py` checks guest input and EOF.
   Run `python3 src/wick/harness/compose_exec_test.py zig-out/bin/wick` for
   Bash stdin, quoted arguments, executable scripts and curl on port 8080.
   In private network namespaces, services can also bind low ports without

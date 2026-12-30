@@ -149,6 +149,7 @@ pub fn run(
             options.code.* = try runOneOff(arena, &engine, steps, &entries, limits, .{
                 .key = key,
                 .detach = options.commands.detach,
+                .interactive = options.commands.interactive,
             }, out);
         } else if (options.foreground) {
             try foreground(arena, steps, &engine, limits, &entries, options);
@@ -204,7 +205,7 @@ const Cleanup = struct {
     }
 };
 
-const OneOff = struct { key: Str, detach: bool };
+const OneOff = struct { key: Str, detach: bool, interactive: bool };
 
 fn runOneOff(
     arena: std.mem.Allocator,
@@ -229,7 +230,7 @@ fn runOneOff(
         return 0;
     }
     defer anonymous.cleanup(engine, request.mounts_list);
-    return @import("stream.zig").run(arena, engine.path, &engine.response, request);
+    return @import("stream.zig").run(arena, engine.path, &engine.response, request, options.interactive);
 }
 
 // A detached run returns the full Engine ID after startup succeeds. On a

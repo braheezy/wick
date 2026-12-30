@@ -743,7 +743,7 @@ pub const tables = [_]Table{
             .{ .id = .entrypoint, .handled = true },
             .{ .id = .env, .kind = .many, .handled = true, .short = 'e' },
             .{ .id = .@"env-from-file", .kind = .many, .handled = true },
-            .{ .id = .interactive, .kind = .boolean, .short = 'i' },
+            .{ .id = .interactive, .kind = .boolean, .handled = true, .allow_false = true, .short = 'i' },
             .{ .id = .label, .kind = .many, .handled = true, .short = 'l' },
             .{ .id = .name, .handled = true },
             .{ .id = .@"no-deps", .kind = .boolean, .handled = true },

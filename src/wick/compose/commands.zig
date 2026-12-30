@@ -283,6 +283,8 @@ pub const Options = struct {
     pub fn override(self: Options, arena: Allocator, services: Map) !void {
         const service = &services.getPtr(self.target.?).?.object;
         try self.overrideCapabilities(arena, service);
+        // Compose v5.8.1 run overrides the service stdin_open setting.
+        try service.put(arena, "stdin_open", .{ .bool = self.interactive });
         // Compose v5.8.1 cmd/compose/run.go replaces service ports with
         // explicit --publish mappings. -P retains the service bindings.
         if (self.published_ports) |ports| {
