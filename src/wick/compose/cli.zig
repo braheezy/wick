@@ -181,8 +181,10 @@ const Invocation = struct {
         };
         switch (op) {
             .logs, .ps, .exec, .run => {
-                if (self.dry and (op == .exec or op == .run)) return error.Usage;
+                if (self.dry and op == .run) return error.Usage;
+                if (op == .exec) self.commands.dry = self.dry;
                 try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
+                if (op == .exec) self.dry = self.commands.dry;
                 if (self.commands.build) self.builds.mode = .force;
                 // Compose v5.8.1 pkg/compose/run.go startDependencies:
                 // only dependencies participate in recreation. The planner

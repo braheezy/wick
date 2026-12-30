@@ -546,7 +546,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .detach, .kind = .boolean, .handled = true, .allow_false = true, .short = 'd' },
-            .{ .id = .@"dry-run", .kind = .boolean },
+            .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .env, .kind = .many, .handled = true, .short = 'e' },
             .{ .id = .index, .kind = .signed, .handled = true },
             .{ .id = .interactive, .kind = .boolean, .short = 'i' },

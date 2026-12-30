@@ -91,6 +91,7 @@ pub fn isCompatibilityError(err: anyerror) bool {
 
 fn failure(out: *std.Io.Writer, err: anyerror) !void {
     const reason: ?Str = switch (err) {
+        error.InteractiveExecInDryRun => " cannot perform interactive exec in dry-run mode.",
         error.UnsupportedTmpfs => " supports only a private /tmp without mount options.",
         error.UnsupportedPullPlatform => " supports only linux/arm64 and linux/arm64/v8 pulls.",
         error.InvalidReadOnly => " requires read_only to be true or false.",

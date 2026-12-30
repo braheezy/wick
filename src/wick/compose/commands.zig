@@ -35,6 +35,7 @@ pub const Options = struct {
     user: Str = "",
     no_tty: bool = false,
     detach: bool = false,
+    dry: bool = false,
     remove: bool = false,
     build: bool = false,
     preserve_dependencies: bool = false,
@@ -146,6 +147,7 @@ pub const Options = struct {
                 .@"no-deps" => selection.dependencies = false,
                 .@"no-recreate" => self.preserve_dependencies = true,
                 .detach => self.detach = eq(value, "true"),
+                .@"dry-run" => self.dry = eq(value, "true"),
                 .@"no-tty" => self.no_tty = true,
                 .user => {
                     const identity = @import("../container/identity.zig");
@@ -346,6 +348,12 @@ pub const Options = struct {
         }
         if (op == .exec) {
             if (matches.items.len != 1 or matches.items[0].state != .running or matches.items[0].restarting) return error.ServiceNotRunning;
+            // Compose v5.8.1 pkg/compose/exec.go and dry-run API client:
+            // resolve the running container, then skip both exec requests.
+            if (self.dry) {
+                if (!self.detach) return error.InteractiveExecInDryRun;
+                return 0;
+            }
             return stream.exec(arena, path, response, matches.items[0].id, self);
         }
         if (op == .logs) try stream.logs(arena, path, response, matches.items, self);

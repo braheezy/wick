@@ -847,6 +847,11 @@ ExecInspect, ContainerAttach and ContainerWait.
   Use `-d` or `--detach` to submit a command without attaching its streams
   or waiting for its exit. The command receives no client input and its
   output is discarded. Wick permits one active exec per container.
+  `--dry-run` before or after `exec` resolves the running replica but skips
+  exec creation and startup. Detached previews return success without output.
+  Attached previews (including `-T`) fail, matching Compose v5.8.1.
+  Explicit `--dry-run=false` performs ordinary exec. Verify the read-only
+  preview and false override with `compose_exec_dry_run_test.py`.
   Run `python3 -B src/wick/harness/compose_exec_detach_test.py PATH_TO_WICK`
   to check detached execution, replica selection and cleanup.
 - `run --rm` creates one temporary container on the service network with

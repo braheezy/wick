@@ -52,7 +52,7 @@ def exercise(wick, root, listener):
             assert list_containers(wick, root, listener, snapshot, args) == expected, args
 
     env = dict(HOME=str(root), DOCKER_HOST=f"unix://{root}/sock")
-    for args in (["ps", "--dry-run=invalid"], ["--dry-run", "exec", "app", "true"],
+    for args in (["ps", "--dry-run=invalid"],
                  ["ps", "--dry-run", "--filter=name=app"]):
         result = subprocess.run([wick, "compose", *args], cwd=root, env=env,
                                 capture_output=True, timeout=5)
