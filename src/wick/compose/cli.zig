@@ -736,6 +736,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
         .name => "job",
         .scale => "api=2",
         .status => "running",
+        .filter => "status=running",
         .policy, .pull => "missing",
         .workdir => "/tmp",
         .@"env-from-file" => "vars.env",

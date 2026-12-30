@@ -177,15 +177,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>ps — 5 of 9 flags accepted</summary>
+<summary>ps — 6 of 9 flags accepted</summary>
 
 **Accepted**
 
-`--all`, `--format`, `--quiet`, `--services`, `--status`
+`--all`, `--filter`, `--format`, `--quiet`, `--services`, `--status`
 
 **Unsupported**
 
-`--dry-run`, `--filter`, `--no-trunc`, `--orphans`
+`--dry-run`, `--no-trunc`, `--orphans`
 
 </details>
 

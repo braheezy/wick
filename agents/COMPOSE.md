@@ -783,6 +783,7 @@ container IDs across repeated startup, forced replacement and teardown.
 wick compose ps -a
 wick compose ps -q api
 wick compose ps --format json
+wick compose ps --filter status=exited
 wick compose logs -f --since 15m --tail 20 api db
 wick compose exec -T --index 2 api sh -c 'pwd && env'
 wick compose run --rm -T -e MODE=test -w /app api ./test
@@ -795,8 +796,13 @@ ExecInspect, ContainerAttach and ContainerWait.
 
 - `ps` lists running containers by default. Use `-a` for all states,
   `--status` for running, created or exited, `--services` for distinct
-  service names or `-q` for IDs. JSON emits one object per line with ID,
-  Name, Project, Service and State.
+  service names or `-q` for IDs. `--filter status=STATE` includes matching
+  stopped containers without `-a` and combines with `--status` by union.
+  Repeated `--filter` uses the last value. Other filter keys are unsupported.
+  States are limited to the pool snapshot (created, running, exited and
+  restarting). JSON emits one object per line with ID,
+  Name, Project, Service and State. The disposable runtime regression is
+  `python3 -B src/wick/harness/compose_ps_filter_test.py PATH_TO_WICK`.
 - `logs` reads retained output and `-f` follows the selected containers
   concurrently. `--since TIME` includes lines at or after a shared cutoff.
   Use a duration such as `42m` or `1h30m`, nonnegative Unix seconds, or a UTC

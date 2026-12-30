@@ -648,7 +648,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .all, .kind = .boolean, .handled = true, .short = 'a' },
             .{ .id = .@"dry-run", .kind = .boolean },
-            .{ .id = .filter },
+            .{ .id = .filter, .handled = true },
             .{ .id = .format, .handled = true },
             .{ .id = .@"no-trunc", .kind = .boolean },
             .{ .id = .orphans, .kind = .boolean },

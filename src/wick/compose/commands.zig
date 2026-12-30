@@ -16,7 +16,7 @@ fn eq(a: Str, b: Str) bool {
 pub const Options = struct {
     all: bool = false,
     format: enum { table, quiet, services, json } = .table,
-    status: ?Str = null,
+    statuses: std.ArrayList(Str) = .empty,
     follow: bool = false,
     prefix: bool = true,
     no_color: bool = false,
@@ -49,6 +49,7 @@ pub const Options = struct {
         if (op == .exec or op == .run) return self.process(arena, op, args, selection, diagnostic);
         selection.mode = .lifecycle;
         var scanner = @import("../compat/parser.zig").Compose.init(if (op == .ps) .ps else .logs, args).reportTo(diagnostic);
+        var filter: Str = "";
         while (try scanner.next()) |token| {
             const value = token.value;
             const flag = token.id orelse {
@@ -63,8 +64,9 @@ pub const Options = struct {
                 .status => {
                     if (!eq(value, "running") and !eq(value, "created") and
                         !eq(value, "restarting") and !eq(value, "exited")) return error.Usage;
-                    self.status = value;
+                    try self.statuses.append(arena, value);
                 },
+                .filter => filter = value,
                 .index => try self.setIndex(value),
                 .follow => self.follow = true,
                 .@"log-filter" => self.log_filter = true,
@@ -79,6 +81,24 @@ pub const Options = struct {
                 else => return error.NotYetSupported,
             }
         }
+        try self.addStatusFilter(arena, filter);
+    }
+
+    // Compose v5.8.1 cmd/compose/ps.go parseFilter appends the final scalar
+    // filter to the status array. Unknown status values match no container.
+    fn addStatusFilter(self: *Options, arena: Allocator, filter: Str) !void {
+        if (filter.len == 0) return;
+        const split = std.mem.findScalar(u8, filter, '=') orelse return error.Usage;
+        if (!eq(filter[0..split], "status")) return error.UnsupportedFilter;
+        try self.statuses.append(arena, filter[split + 1 ..]);
+    }
+
+    fn matchesStatus(self: Options, record: wire.Container, state: Str) bool {
+        if (self.statuses.items.len == 0) return self.all or record.state == .running;
+        for (self.statuses.items) |status| {
+            if (eq(status, state)) return true;
+        }
+        return false;
     }
 
     fn setIndex(self: *Options, raw: Str) !void {
@@ -277,9 +297,7 @@ pub const Options = struct {
                 continue;
             }
             const state = if (record.restarting) "restarting" else @tagName(record.state);
-            if (self.status) |status| {
-                if (!eq(status, state)) continue;
-            } else if (!self.all and record.state != .running) continue;
+            if (!self.matchesStatus(record, state)) continue;
             switch (self.format) {
                 .quiet => try out.print("{s}\n", .{record.id}),
                 .services => {
@@ -348,5 +366,100 @@ test "compose exec user flags stop at the service name" {
         try opts.parse(storage.allocator(), .exec, args, &selection, null);
         try std.testing.expectEqualStrings("root", opts.user);
         try std.testing.expectEqualStrings("-u", opts.argv[1]);
+    }
+}
+
+test "compose ps status filter selects snapshot rows before formatting" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const project = try std.json.parseFromSliceLeaky(std.json.Value, arena,
+        \\{"name":"trial","services":{"app":{},"db":{},"pending":{},"loop":{}}}
+    , .{});
+    var records: [5]wire.Container = undefined;
+    const names = [_]Str{ "app", "db", "pending", "loop", "other" };
+    for (&records, names, 0..) |*record, name, i| {
+        record.* = .{
+            .id = name,
+            .name = name,
+            .owner = .{ .project = "trial", .service = name, .hash = "" },
+            .state = switch (i) {
+                1, 3 => .exited,
+                2 => .created,
+                else => .running,
+            },
+            .restarting = i == 3,
+            .digest = null,
+            .private = true,
+            .published = false,
+            .bound = false,
+        };
+    }
+    const snapshot: wire.Snapshot = .{
+        .containers = &records,
+        .images = &.{},
+        .volumes = false,
+        .publish = false,
+        .export_path = null,
+        .writable = false,
+    };
+    const response = try arena.create(@import("../client.zig").Response);
+    response.* = .{};
+    for ([_]struct { args: []const [:0]const u8, expected: Str }{
+        .{ .args = &.{ "-q", "--filter", "status=exited" }, .expected = "db\n" },
+        .{ .args = &.{ "-aq", "--filter=status=running" }, .expected = "app\n" },
+        .{ .args = &.{ "--services", "--filter=status=created" }, .expected = "pending\n" },
+        .{ .args = &.{ "-q", "--filter=status=restarting" }, .expected = "loop\n" },
+        .{
+            .args = &.{ "-q", "--status=running", "--filter=status=exited" },
+            .expected = "app\ndb\n",
+        },
+        .{
+            .args = &.{ "-q", "--status=running", "--status=created", "--filter=status=exited" },
+            .expected = "app\ndb\npending\n",
+        },
+        .{
+            .args = &.{ "-q", "--filter=status=running", "--filter=status=exited" },
+            .expected = "db\n",
+        },
+        .{
+            .args = &.{"--filter=status=exited"},
+            .expected = "NAME\tSERVICE\tSTATE\tPORTS\ndb\tdb\texited\t\n",
+        },
+        .{
+            .args = &.{ "--format=json", "--filter=status=exited" },
+            .expected = "{\"ID\":\"db\",\"Name\":\"db\",\"Project\":\"trial\"," ++
+                "\"Service\":\"db\",\"State\":\"exited\"}\n",
+        },
+        .{ .args = &.{ "-q", "--filter=" }, .expected = "app\n" },
+        .{ .args = &.{ "-aq", "--filter=status=" }, .expected = "" },
+        .{ .args = &.{ "-aq", "--filter=status=unknown" }, .expected = "" },
+    }) |case| {
+        var selection: @import("profiles.zig").Selection = .{};
+        var opts: Options = .{};
+        try opts.parse(arena, .ps, case.args, &selection, null);
+        var output: std.Io.Writer.Allocating = .init(arena);
+        try std.testing.expectEqual(0, try opts.inspect(
+            arena,
+            .ps,
+            project.object,
+            snapshot,
+            "",
+            response,
+            &output.writer,
+        ));
+        try std.testing.expectEqualStrings(case.expected, output.written());
+    }
+    for ([_][:0]const u8{ "status", "name=app", "source=local" }) |filter| {
+        var selection: @import("profiles.zig").Selection = .{};
+        var opts: Options = .{};
+        const expected = if (eq(filter, "status")) error.Usage else error.UnsupportedFilter;
+        try std.testing.expectError(expected, opts.parse(
+            arena,
+            .ps,
+            &.{ "--filter", filter },
+            &selection,
+            null,
+        ));
     }
 }

@@ -8,7 +8,7 @@ COMPOSE = {
     "down": "dry-run remove-orphans timeout volumes",
     "exec": "env index no-tty user workdir",
     "logs": "follow index no-color no-log-prefix since tail timestamps",
-    "ps": "all format quiet services status",
+    "ps": "all filter format quiet services status",
     "pull": "dry-run ignore-buildable ignore-pull-failures include-deps policy quiet",
     "restart": "dry-run timeout",
     "run": "build cap-add cap-drop entrypoint env env-from-file label name no-deps no-recreate no-tty publish pull rm service-ports user workdir",
