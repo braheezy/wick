@@ -82,6 +82,15 @@ Use a disposable checkout for `discover.py --write`, verify the proposed
 pins, then run `python3 -B src/wick/compat/refresh.py --candidate` to compute
 the new snapshot hashes. Both scripts live in `src/wick/compat/`.
 
+### Context cloning
+
+`wick context create NAME --from SOURCE` copies the stored context metadata
+and endpoint options. An empty source selects the configured context, honoring
+`DOCKER_CONTEXT` and `DOCKER_HOST`. A nonempty description replaces the copied
+description. The clone is independent of its source and requires no running
+engine. Contexts with stored TLS material and TLS-configured default contexts
+are rejected. Wick's native engine client supports local Unix sockets.
+
 ### Docker CLI extraction
 
 The extractor calls `newDockerCommand` in `cmd/docker/docker.go` and

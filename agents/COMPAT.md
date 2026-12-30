@@ -558,15 +558,15 @@ None
 - container wait — no local flags
 - context — no local flags
 <details>
-<summary>context create — 2 of 3 flags accepted</summary>
+<summary>context create — 3 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--description`, `--docker`
+`--description`, `--docker`, `--from`
 
 **Unsupported**
 
-`--from`
+None
 
 </details>
 

@@ -1461,7 +1461,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .description, .handled = true },
             .{ .id = .docker, .kind = .many, .handled = true },
-            .{ .id = .from },
+            .{ .id = .from, .handled = true },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
         },
     },

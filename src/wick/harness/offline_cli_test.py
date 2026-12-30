@@ -1,4 +1,5 @@
 """Exercise installed command routing without a VM, registry, or user config."""
+import hashlib
 import json
 import os
 import pty
@@ -191,6 +192,71 @@ services:
     assert "ci" in run("context", "ls").splitlines()
     run("context", "rm", "ci")
     assert "ci" not in run("context", "ls").splitlines()
+    # Context cloning uses Docker's hashed metadata store without an engine.
+    def inspect_context(name):
+        return json.loads(run("context", "inspect", name))[0]
+
+    def context_path(name):
+        digest = hashlib.sha256(name.encode()).hexdigest()
+        return Path(home, ".docker", "contexts", "meta", digest, "meta.json")
+
+    run("context", "create", "source", "--description", "original",
+        "--docker", "host=unix:///source.sock")
+    source = inspect_context("source")
+    # Exercise metadata from the Docker CLI's store, including endpoint options.
+    source["Endpoints"]["docker"]["SkipTLSVerify"] = True
+    source["Metadata"]["Extra"] = {"value": 1}
+    context_path("source").write_text(json.dumps(source))
+    run("context", "create", "copy", "--from", "source")
+    assert inspect_context("copy") == dict(source, Name="copy")
+    run("context", "create", "override", "--from=source", "--description", "new")
+    override = inspect_context("override")
+    assert override == dict(source, Name="override",
+                            Metadata=dict(source["Metadata"], Description="new"))
+    run("context", "create", "empty-description", "--from=source", "--description=")
+    assert inspect_context("empty-description") == dict(source, Name="empty-description")
+    run("context", "use", "source")
+    run("context", "create", "current-copy", "--from=")
+    assert inspect_context("current-copy") == dict(source, Name="current-copy")
+    run("context", "create", "default-copy", "--from=default")
+    assert inspect_context("default-copy")["Endpoints"]["docker"] == {
+        "Host": "unix:///var/run/docker.sock", "SkipTLSVerify": False}
+    env["DOCKER_HOST"] = "unix:///other.sock"
+    run("context", "create", "host-copy", "--from=")
+    assert inspect_context("host-copy")["Endpoints"]["docker"]["Host"] == env["DOCKER_HOST"]
+    env["DOCKER_CONTEXT"] = "copy"
+    run("context", "create", "env-copy", "--from=")
+    assert inspect_context("env-copy") == dict(source, Name="env-copy")
+    del env["DOCKER_CONTEXT"], env["DOCKER_HOST"]
+    run("context", "create", "explicit-host", "--from=", "--docker", "host=unix:///explicit.sock")
+    assert inspect_context("explicit-host")["Endpoints"]["docker"]["Host"] == "unix:///explicit.sock"
+    for args in (("missing-copy", "--from", "absent"),
+                 ("conflict", "--from=source", "--docker", "host=unix:///other.sock"),
+                 ("source", "--from=copy"), ("default", "--from=source"),
+                 ("--from=source",), ("missing-value", "--from")):
+        failed = subprocess.run([wick, "context", "create", *args], cwd=home, env=env,
+                                capture_output=True, timeout=5)
+        assert failed.returncode and not failed.stdout, args
+        if args[0] != "source":
+            assert not context_path(args[0]).exists(), args
+    assert inspect_context("source") == source
+    assert run("context", "show").strip() == "source"
+    # TLS cloning is unsupported. Reject it before publishing destination metadata.
+    tls = Path(home, ".docker", "contexts", "tls", context_path("source").parent.name, "docker")
+    tls.mkdir(parents=True)
+    (tls / "ca.pem").write_text("test fixture")
+    failed = subprocess.run([wick, "context", "create", "tls-copy", "--from=source"],
+                            cwd=home, env=env, capture_output=True, timeout=5)
+    assert failed.returncode and not context_path("tls-copy").exists()
+    env["DOCKER_TLS_VERIFY"] = "1"
+    failed = subprocess.run([wick, "context", "create", "tls-default", "--from=default"],
+                            cwd=home, env=env, capture_output=True, timeout=5)
+    assert failed.returncode and not context_path("tls-default").exists()
+    del env["DOCKER_TLS_VERIFY"]
+    run("context", "use", "default")
+    run("context", "rm", "source")
+    assert inspect_context("copy") == dict(source, Name="copy")
+    assert not Path(home, ".wick/docker.sock").exists()
     Path(home, "test.env").write_text("VALUE=test\n")
     Path(home, "docker-compose.yaml").write_text("""
 x-env-files: &env-files

@@ -80,6 +80,111 @@ pub fn matchesEngine(cfg: Config, name: Str, host: Str) !bool {
     return eq(u8, try u.field(docker, "Host"), host);
 }
 
+// Docker CLI v29.10.2 cli/command/context/create.go copies source metadata,
+// retaining its description unless a nonempty override was supplied.
+fn cloneContext(cfg: Config, env: std.process.Environ, options: struct {
+    source: Str,
+    name: Str,
+    description: Str,
+}) !V {
+    const a = cfg.a;
+    const source = options.source;
+    var doc: V = .null;
+    if (eq(u8, source, "default")) {
+        // Wick supports local socket contexts. Reject TLS material rather than
+        // creating a clone with weaker authentication than the source.
+        for ([_]Str{ "DOCKER_TLS_VERIFY", "DOCKER_TLS", "DOCKER_CERT_PATH" }) |key| {
+            if (env.getPosix(key)) |value| {
+                if (value.len != 0) return error.UnsupportedContextTLS;
+            }
+        }
+        const host = env.getPosix("DOCKER_HOST") orelse "";
+        doc = try u.parse(a, try u.json(a, .{
+            .Name = source,
+            .Metadata = .{ .Description = "Current DOCKER_HOST based configuration" },
+            .Endpoints = .{ .docker = .{
+                .Host = if (host.len == 0) "unix:///var/run/docker.sock" else host,
+                .SkipTLSVerify = false,
+            } },
+        }));
+    } else {
+        const hash = u.hash(source);
+        const meta = try fmt(a, "{s}/contexts/meta/{s}/meta.json", .{ cfg.root, &hash });
+        doc = try u.parse(a, try u.read(a, cfg.io, meta, limit));
+        if (!eq(u8, try u.field(doc, "Name"), source)) return error.InvalidContext;
+        const endpoints = u.get(doc, "Endpoints") orelse return error.InvalidContext;
+        const docker = u.get(endpoints, "docker") orelse return error.InvalidContext;
+        if ((try u.field(docker, "Host")).len == 0) return error.InvalidContext;
+        try cfg.rejectContextTLS(source);
+    }
+    try cfg.rejectContextTLS(options.name);
+    try u.put(a, &doc, "Name", .{ .string = options.name });
+    if (options.description.len != 0) {
+        var metadata = u.get(doc, "Metadata") orelse V{ .object = .empty };
+        if (metadata == .null) metadata = .{ .object = .empty };
+        try u.put(a, &metadata, "Description", .{ .string = options.description });
+        try u.put(a, &doc, "Metadata", metadata);
+    }
+    return doc;
+}
+
+fn rejectContextTLS(cfg: Config, name: Str) !void {
+    const tls = try fmt(cfg.a, "{s}/contexts/tls/{s}", .{ cfg.root, &u.hash(name) });
+    if (u.cwd.statFile(cfg.io, tls, .{ .follow_symlinks = false })) |_| {
+        return error.UnsupportedContextTLS;
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+}
+
+fn createContext(cfg: Config, env: std.process.Environ, options: struct {
+    name: Str,
+    current: Str,
+    folder: Str,
+    meta: Str,
+    from: ?Str,
+    host: ?Str,
+    description: Str,
+}) !void {
+    const a = cfg.a;
+    const data = if (options.from != null and options.host == null) blk: {
+        const env_context = env.getPosix("DOCKER_CONTEXT") orelse "";
+        const env_host = env.getPosix("DOCKER_HOST") orelse "";
+        const effective = if (env_context.len == 0 and env_host.len != 0)
+            "default"
+        else if (env_context.len == 0)
+            u.field(cfg.doc, "currentContext") catch "default"
+        else
+            options.current;
+        const from = options.from.?;
+        const source = if (from.len != 0)
+            from
+        else if (effective.len != 0)
+            effective
+        else
+            "default";
+        break :blk try u.json(a, try cfg.cloneContext(env, .{
+            .source = source,
+            .name = options.name,
+            .description = options.description,
+        }));
+    } else blk: {
+        if (options.from) |source| {
+            if (source.len != 0) return error.ConflictingContextFlags;
+        }
+        const host = options.host orelse "host=unix:///var/run/docker.sock";
+        const endpoint = std.mem.cutPrefix(u8, host, "host=") orelse return error.InvalidHost;
+        break :blk try u.json(a, .{
+            .Name = options.name,
+            .Metadata = .{ .Description = options.description },
+            .Endpoints = .{ .docker = .{ .Host = endpoint, .SkipTLSVerify = false } },
+        });
+    };
+    _ = try u.cwd.createDirPathStatus(cfg.io, options.folder, .fromMode(0o700));
+    try u.write(cfg.io, options.meta, data, false);
+}
+
 fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
     const a = cfg.a;
     var args = u.Args{ .list = argv };
@@ -89,12 +194,20 @@ fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
     const current = if (active.len == 0) "default" else active;
     if (eq(u8, action, "show")) return u.line(a, current);
     if (u.is(action, "ls", "list")) return cfg.listContexts(base, current);
-    var host: Str = "host=unix:///var/run/docker.sock";
+    var host: ?Str = null;
+    var from: ?Str = null;
     var description: Str = "";
     var selected: ?Str = null;
     while (args.list.len != 0) {
         const arg = try args.next();
-        if (eq(u8, u.key(arg), "--docker")) host = try args.value(arg) else if (eq(u8, u.key(arg), "--description")) description = try args.value(arg) else if (selected == null) selected = arg else return error.InvalidContext;
+        if (eq(u8, u.key(arg), "--docker")) {
+            host = try args.value(arg);
+        } else if (eq(u8, u.key(arg), "--description")) {
+            description = try args.value(arg);
+        } else if (eq(u8, u.key(arg), "--from")) {
+            if (!eq(u8, action, "create")) return error.InvalidContext;
+            from = try args.value(arg);
+        } else if (selected == null) selected = arg else return error.InvalidContext;
     }
     const name = selected orelse current;
     try @import("docker.zig").validateName(name);
@@ -102,9 +215,16 @@ fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
     const meta = try fmt(a, "{s}/meta.json", .{folder});
     const default = eq(u8, name, "default");
     if (eq(u8, action, "create") and !default) {
-        const endpoint = std.mem.cutPrefix(u8, host, "host=") orelse return error.InvalidHost;
-        _ = try u.cwd.createDirPathStatus(cfg.io, folder, .fromMode(0o700));
-        try u.write(cfg.io, meta, try u.json(a, .{ .Name = name, .Metadata = .{ .Description = description }, .Endpoints = .{ .docker = .{ .Host = endpoint, .SkipTLSVerify = false } } }), false);
+        if (selected == null) return error.InvalidContext;
+        try cfg.createContext(env, .{
+            .name = name,
+            .current = current,
+            .folder = folder,
+            .meta = meta,
+            .from = from,
+            .host = host,
+            .description = description,
+        });
     } else if (eq(u8, action, "use")) {
         if (!default) try u.cwd.access(cfg.io, meta, .{});
         try u.put(a, &cfg.doc, "currentContext", .{ .string = name });
