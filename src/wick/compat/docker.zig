@@ -560,12 +560,38 @@ test "Docker create parses annotations as a last-value-wins map before the image
     const alias = try parse(a, &.{ "create", "--annotation", "=value", "alpine" });
     try t.expectEqualStrings("value", alias.annotations.get("").?.string);
     try t.expectError(error.Usage, parse(a, &.{ "create", "--annotation" }));
-    try t.expectError(error.NotYetSupported, parse(a, &.{
-        "run", "--annotation", "a=b", "alpine",
-    }));
     const large: [Annotations.bytes_max + 1:0]u8 = @splat('x');
     try t.expectError(error.AnnotationsTooLarge, parse(a, &.{
         "create", "--annotation", &large, "alpine",
+    }));
+}
+
+test "Docker run annotations use the create metadata path and preserve guest arguments" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]Args{ &.{ "container", "run" }, &.{"run"} }) |command| {
+        const args = try std.mem.concat(a, Text, &.{ command, &.{
+            "--annotation",        "a=first",      "--annotation=a=last=part", "--annotation", "bare",
+            "--annotation=empty=", "--annotation", "comma=a,b",                "alpine",       "echo",
+            "--annotation=guest",
+        } });
+        const result = try parse(a, args);
+        try t.expectEqual(.run, result.target);
+        try t.expectEqual(4, result.annotations.count());
+        try t.expectEqualStrings("last=part", result.annotations.get("a").?.string);
+        try t.expectEqualStrings("", result.annotations.get("bare").?.string);
+        try t.expectEqualStrings("", result.annotations.get("empty").?.string);
+        try t.expectEqualStrings("a,b", result.annotations.get("comma").?.string);
+        const expected: Args = &.{ "run", "alpine", "echo", "--annotation=guest" };
+        try t.expectEqual(expected.len, result.args.len);
+        for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+    }
+    try t.expectError(error.Usage, parse(a, &.{ "run", "--annotation" }));
+    const large: [Annotations.bytes_max + 1:0]u8 = @splat('x');
+    try t.expectError(error.AnnotationsTooLarge, parse(a, &.{
+        "container", "run", "--annotation", &large, "alpine",
     }));
 }
 

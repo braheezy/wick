@@ -1,4 +1,4 @@
-"""Verify create annotation wire parity on a disposable socket or managed engine."""
+"""Verify create and run annotation wire parity on a disposable socket or managed engine."""
 import argparse
 import http.server
 import json
@@ -19,6 +19,7 @@ CONTAINER_ID = "a" * 64
 
 def socket_fixture(wick, home):
     requests = []
+    starts = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -42,6 +43,15 @@ def socket_fixture(wick, home):
             self.end_headers()
 
         def do_POST(self):
+            if self.path.endswith(f"/containers/{CONTAINER_ID}/wait?condition=next-exit"):
+                self.reply(200, {"StatusCode": 0})
+                return
+            if self.path.endswith(f"/containers/{CONTAINER_ID}/start"):
+                starts.append(self.path)
+                self.send_response(204)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
             assert self.path.endswith("/containers/create"), self.path
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             self.reply(201, {"Id": CONTAINER_ID, "Warnings": []})
@@ -56,23 +66,30 @@ def socket_fixture(wick, home):
         thread.start()
         try:
             for client in (wick, "docker"):
-                for command in (("container", "create"), ("create",)):
+                for command in (("container", "create"), ("create",),
+                                ("container", "run", "-d"), ("run", "-d")):
+                    before = (len(requests), len(starts))
                     result = subprocess.run([client, *command, "--pull=never", *FLAGS, *GUEST],
                                             env=env, capture_output=True, text=True, timeout=10)
                     assert result.returncode == 0, result
                     assert result.stdout.strip() == CONTAINER_ID, result
+                    assert len(requests) == before[0] + 1
+                    assert len(starts) == before[1] + int("run" in command)
                     body = requests[-1]
                     assert body["HostConfig"]["Annotations"] == EXPECTED, body
                     assert body["Labels"] == {"org.example": "label"}, body
                     assert body["Cmd"] == list(GUEST[1:]), body
-            before = len(requests)
-            result = subprocess.run([wick, "create", "--annotation", "large=" + "x" * 4096,
-                                     "alpine"], env=env, capture_output=True, timeout=10)
-            assert result.returncode != 0 and len(requests) == before, result
+            before = (len(requests), len(starts))
+            for command in (("create",), ("container", "run"), ("run",)):
+                for flags in (("--annotation", "large=" + "x" * 4096, "alpine"),
+                              ("--annotation",)):
+                    result = subprocess.run([wick, *command, *flags], env=env,
+                                            capture_output=True, timeout=10)
+                    assert result.returncode != 0 and (len(requests), len(starts)) == before, result
         finally:
             server.shutdown()
             thread.join()
-    print("Verified native and stock Docker create annotation wire parity")
+    print("Verified native and stock Docker create and detached run annotation wire parity")
 
 
 def live_engine(wick, home):
@@ -97,6 +114,16 @@ def live_engine(wick, home):
                     assert run("wait", container, client=client) == "0"
             assert run("logs", container, client=client) == "--annotation=guest"
             run("rm", container, client=client)
+            container = run("container", "run", "-d", *FLAGS, *GUEST, client=client)
+            assert run("wait", container, client=client) == "0"
+            info = json.loads(run("inspect", container, client=client))[0]
+            assert info["State"]["Status"] == "exited", info
+            assert info["HostConfig"]["Annotations"] == EXPECTED, info
+            assert info["Config"]["Labels"] == {"org.example": "label"}, info
+            assert run("logs", container, client=client) == "--annotation=guest"
+            run("rm", container, client=client)
+            assert run("run", "--rm", *FLAGS, *GUEST, client=client) == "--annotation=guest"
+            assert not run("ps", "-aq", client=client)
             plain = run("create", "alpine", "true", client=client)
             info = json.loads(run("inspect", plain, client=client))[0]
             assert not info["HostConfig"].get("Annotations"), info
