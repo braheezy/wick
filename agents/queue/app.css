@@ -43,6 +43,8 @@ p,footer,small,.actions span{color:#625c58}
 footer,.actions span{font-size:13px}
 footer{padding:18px 0}
 .Review,.Merged{color:var(--green)}
+.Unverified{color:#a55909}
+@media(prefers-color-scheme:dark){.Unverified{color:#ffd080}}
 .Failed,.Conflict,#error,.error{color:var(--red)}
 .Working,.Merging,.Rebasing{color:#26559a}
 #autoRebase{min-width:0;width:auto;accent-color:var(--green)}

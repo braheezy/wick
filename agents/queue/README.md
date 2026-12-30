@@ -11,6 +11,21 @@ for a batch or edit [config.json](config.json) and restart for new defaults.
 Each job keeps its selections through retries, revisions and conflict resolution,
 independent of the global Codex configuration.
 
+Retries, revisions and conflict handling resume the job's Codex conversation
+by ID in the same worktree. The queue recovers older IDs from matching
+worktree headers in local logs. Without a known ID, the next attempt starts
+a fresh conversation. If Codex cannot resume a recorded session, use
+**New conversation** to keep the files and start with fresh context.
+The time limit remains 90 minutes per attempt.
+
+**Review · unverified** means the worker reports a complete implementation
+with checks prevented by missing infrastructure or confirmed pre-existing
+failures. Review the listed risks before accepting. Workers report these
+with `REVIEW_UNVERIFIED` on the first line, followed by the subject and
+verification notes. Only the subject becomes the commit message. Incomplete
+work and regressions remain blocked. Existing failed jobs need a retry to
+be reassessed.
+
 1. Edit the suggested batch. Each feature gets one agent and one commit.
    The preview lists gaps on local main. The agent also sees related command
    paths that already have support so it can preserve their behavior.
@@ -49,7 +64,9 @@ build scripts run on the host. Don't put secrets in tasks or logs.
 The queue groups matching flag names across routed commands. It reads redirects
 from Wick's handler registry and command aliases and short options from the
 pinned snapshots. [features.json](features.json) groups related options with
-different names. Workers must inspect shared behavior, cover all applicable
+different names. The attestations family includes provenance, SBOM, generic
+attestations and build push/export handling across Compose and Buildx.
+Standalone image push remains separate. Workers must inspect shared behavior, cover all applicable
 paths and explain exceptions. Restart after changing the mappings.
 Startup and dispatch skip duplicate pending assignments. Existing worktrees
 and review history remain available.

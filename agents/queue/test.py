@@ -7,7 +7,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from server import Queue, feature_prompt, git, task_key, work_key
+from server import Queue, feature_prompt, git, session_id, task_key, work_key
 
 
 class QueueTest(unittest.TestCase):
@@ -33,6 +33,7 @@ class QueueTest(unittest.TestCase):
         self.base = git(self.root, "rev-parse", "HEAD")
         for name, script in [("codex", """
 echo "$@" >> "../$(basename "$PWD").args"
+printf 'OpenAI Codex v0.180.0\n--------\nworkdir: %s\nmodel: fake\nsession id: 12345678-1234-1234-1234-123456789abc\n--------\n' "$PWD"
 prompt=$(cat)
 feature=$(echo "$prompt" | head -1 | awk '{print $NF}')
 if [ "$feature" = covered ]; then
@@ -52,6 +53,14 @@ fi
 echo "$feature" > agents/COMPAT.md
 echo "<!-- wick-compat:start -->$feature<!-- wick-compat:end -->" > README.md
 while [ "$1" != "-o" ]; do shift; done
+if [ "$feature" = unverified ]; then
+    printf 'REVIEW_UNVERIFIED\nfeat: ready\nKernel unavailable\n' > "$2"
+    exit 0
+fi
+if [ "$feature" = incomplete ]; then
+    printf 'BLOCKED\nImplementation missing\n' > "$2"
+    exit 0
+fi
 printf 'feat: %s\nTest notes\n' "$feature" > "$2"
 """), ("task", """
 if [ "$1" = compat:generate ]; then echo generated > agents/COMPAT.md; fi
@@ -106,6 +115,44 @@ test ! -f ../fail
         self.assertEqual(q.jobs["old"]["state"], "Skipped")
         self.assertEqual([j["title"] for j in q.jobs.values() if j["state"] == "Queued"],
                          ["docker compose config --variables"])
+
+    def test_attestations(self):
+        q = self.queue
+        q.action(dict(action="start", limit=0, batch="feature: provenance\nfeature: sbom\n"
+                      "docker build --attest\ndocker compose build --push\ndocker buildx bake --sbom"))
+        job, = q.jobs.values()
+        self.assertEqual(work_key(job["title"]), "feature: attestations")
+        prompt = feature_prompt(job["title"], job["scope"])
+        for path in ("docker build --attest", "docker buildx bake --provenance",
+                     "docker compose build --sbom", "docker compose build --push"):
+            self.assertIn(path, prompt)
+        self.assertNotEqual(work_key("docker push"), work_key(job["title"]))
+        q.jobs["legacy"] = dict(title="feature: sbom", state="Queued", retry_from="Failed")
+        q.schedule()
+        self.assertEqual(q.jobs["legacy"]["state"], "Skipped")
+
+    def test_resume_and_unverified_review(self):
+        q = self.queue
+        q.action(dict(action="start", limit=2, batch="incomplete\nunverified"))
+        failed, ready = q.jobs.values()
+        self.wait(failed, "Failed")
+        self.wait(ready, "Review")
+        self.assertTrue(ready["unverified"])
+        self.assertEqual(ready["notes"], "Kernel unavailable")
+        self.assertEqual(git(ready["path"], "log", "-1", "--format=%B"), "feat: ready")
+        self.assertNotIn("commit", failed)
+        log = q.home / (failed["id"] + ".log")
+        self.assertIsNone(session_id(log, self.root))
+        self.assertEqual(session_id(log, failed["path"]), "12345678-1234-1234-1234-123456789abc")
+        q.action(dict(action="retry", id=failed["id"]))
+        self.wait(failed, "Failed")
+        q.action(dict(action="retry", id=failed["id"], fresh=True))
+        self.wait(failed, "Failed")
+        calls = (q.home / (failed["id"] + ".args")).read_text().splitlines()
+        self.assertEqual(len(calls), 3)
+        self.assertIn(" resume ", calls[1])
+        self.assertTrue(calls[1].endswith("12345678-1234-1234-1234-123456789abc -"))
+        self.assertNotIn(" resume ", calls[2])
 
     def test_feature_batch(self):
         q = self.queue

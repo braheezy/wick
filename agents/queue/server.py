@@ -52,9 +52,21 @@ def task_keys():
                     keys[spelling + " --" + name] = key
                     if flag["short"]:
                         keys[spelling + " -" + flag["short"]] = key
+    # Docker's build entry points delegate these options to Buildx.
+    buildx = json.loads((ROOT / "src/wick/compat/buildx.json").read_text())["commands"]
+    for command in ("docker buildx build", "docker buildx bake"):
+        for flag in buildx[command]["flags"]:
+            if flag not in FAMILIES["attestations"]:
+                continue
+            target = command + " --" + flag
+            keys[target] = target
+            if command == "docker buildx build":
+                for alias in ("docker build", "docker builder build", "docker image build"):
+                    keys[alias + " --" + flag] = target
     return keys
 
 
+FAMILIES = json.loads((HERE / "features.json").read_text())
 TASK_KEYS = task_keys()
 ALIASES = {k: v for k, v in TASK_KEYS.items() if k != v}
 
@@ -73,15 +85,15 @@ def excluded(title):
 
 
 def feature_catalog():
-    families = json.loads((HERE / "features.json").read_text())
     names = {}
-    for family, flags in families.items():
+    for family, flags in FAMILIES.items():
         for flag in flags:
             if flag in names:
                 raise ValueError(f"Duplicate feature mapping for --{flag}")
             names[flag] = family
     routes = {"docker " + c for c in DOCKER} | {"docker compose " + c for c in COMPOSE}
-    routes.update(("docker attach", "docker compose attach", "docker compose"))
+    routes.update(("docker attach", "docker compose attach", "docker compose",
+                   "docker buildx build", "docker buildx bake"))
     features = {}
     for key in sorted(set(TASK_KEYS.values())):
         if excluded(key):
@@ -94,16 +106,17 @@ def feature_catalog():
         else:
             continue
         features.setdefault(family, []).append(key)
-    return features
+    return features, names
 
 
-FEATURES = feature_catalog()
+FEATURES, FLAG_FAMILY = feature_catalog()
 BY_PATH = {path: name for name, paths in FEATURES.items() for path in paths}
 
 
 def family_of(title):
     key = task_key(title)
     name = key.removeprefix("feature: ").removeprefix("--")
+    name = FLAG_FAMILY.get(name, name)
     return name if name in FEATURES else BY_PATH.get(key)
 
 
@@ -138,6 +151,48 @@ and registration in this same commit. Check sibling commands for shared semantic
 and preserve intentional differences. Avoid unrelated expansion or parser-only credit.
 Run task compat:check and applicable quality checks. Explain scope and remaining limits.
 """
+
+
+def session_id(path, tree, offset=None):
+    """Match a Codex startup header for this worktree, not a bare ID in the log."""
+    if not path.is_file():
+        return None
+    with path.open("rb") as stream:
+        if offset is None:
+            # Pre-upgrade jobs have multiple headers in one append-only log.
+            stream.seek(max(0, path.stat().st_size - 8 * 1024 * 1024))
+            data = stream.read().decode(errors="replace")
+        else:
+            stream.seek(offset)
+            data = stream.read(8192).decode(errors="replace")
+    header = (r"(?m)^OpenAI Codex v[^\n]+\n-+\nworkdir: " + re.escape(str(tree)) +
+              r"\n(?:[^\n]+\n){1,12}?session id: "
+              r"([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})\n-+\n")
+    ids = re.findall(header, data)
+    return ids[-1] if ids else None
+
+
+def worker_command(job, result):
+    cmd = ["codex", "exec", "--sandbox", "workspace-write", "--no-subagents"]
+    session = job.get("session")
+    if session:
+        cmd.append("resume")
+    cmd.extend(["--model", job["model"], "--effort", job["effort"], "-o", str(result)])
+    if session:
+        cmd.append(session)
+    return [*cmd, "-"]
+
+
+def worker_result(message):
+    subject, _, notes = message.strip().partition("\n")
+    unverified = subject.strip() == "REVIEW_UNVERIFIED"
+    if unverified:
+        subject, _, notes = notes.strip().partition("\n")
+        if not subject.strip() or not notes.strip() or subject == "ALREADY_SUPPORTED":
+            raise ValueError("Incomplete verification report. Include a subject and outstanding checks.")
+    if not subject or subject.startswith("BLOCKED"):
+        raise ValueError(message.strip() or "Missing agent response")
+    return subject.strip(), notes.strip(), unverified
 
 
 def git(cwd, *args):
@@ -230,13 +285,16 @@ class Queue:
                 job.update(state="Review")
             if job["state"] in ("Working", "Merging", "Rebasing"):
                 job.update(state="Failed", error="Interrupted. Inspect the worktree before retrying.")
+            if job["state"] in ("Failed", "Queued", "Review") and not job.get("session"):
+                log = self.home / (job["id"] + ".log")
+                job["session"] = session_id(log, job["path"], job.get("log_offset"))
         self.skip_duplicates()
         self.save()
 
     def claimed(self):
         # A historical single-command commit covers its aliases, not every sibling.
         return {work_key(j["title"]): j["title"] for j in self.jobs.values()
-                if j["state"] not in ("Skipped", "Queued", "Merged", "Covered")}
+                if j["state"] not in ("Skipped", "Queued", "Merged", "Covered", "Failed")}
 
     def completed(self):
         return {task_key(j["title"]) for j in self.jobs.values()
@@ -252,11 +310,11 @@ class Queue:
             key = work_key(title)
             if excluded(title):
                 job.update(state="Skipped", notes="Outside Wick’s compatibility scope.")
-            elif not job.get("retry_from") and (key in claimed or task_key(title) in completed):
+            elif key in claimed or (not job.get("retry_from") and task_key(title) in completed):
                 job.update(state="Skipped", notes="Already covered by " + claimed.get(key, task_key(title)))
             else:
                 claimed[key] = title
-                job.setdefault("scope", FEATURES.get(family_of(title), [task_key(title)]))
+                job["scope"] = FEATURES.get(family_of(title), [task_key(title)])
 
     def save(self):
         tmp = self.file.with_suffix(".tmp")
@@ -295,6 +353,7 @@ class Queue:
                         groups=groups, gaps=list(groups),
                         limit=self.limit, resolver=True, cancelQueued=True, config=CONFIG, jobs=jobs)
             data["autoRebase"] = self.auto_rebase
+            data["flagFamilies"] = FLAG_FAMILY
             data["check"] = self.check.copy()
             if self.check.get("sha"):
                 if self.check["sha"] != sha and self.check["state"] != "Running":
@@ -383,6 +442,14 @@ class Queue:
                     self.accepted.remove(job)
                     job.update(state="Review")
                 elif action == "retry" and state in ("Failed", "Conflict", "Review"):
+                    if not job.get("conflict") and any(
+                            other is not job and other["state"] in ("Queued", "Working", "Review", "Accepted",
+                                                                     "Rebasing", "Merging", "Waiting")
+                            and work_key(other["title"]) == work_key(job["title"])
+                            for other in self.jobs.values()):
+                        raise ValueError("Another job already covers this feature.")
+                    if req.get("fresh") is True:
+                        job["session"] = None
                     job.update(feedback=req.get("feedback", "")[:2000], error="")
                     if job.get("conflict"):
                         job.update(state="Waiting")
@@ -503,18 +570,31 @@ merge, push, or edit Git metadata. The queue stages and commits your files.
 Use disposable engines only. Shared read-only kernels: {self.root}/zig-out/share/wick.
 Report checks and untested paths separately. Begin your final response with one plain
 conventional commit subject line, followed by a newline and your review notes.
-If blocked or incomplete begin with BLOCKED instead.
+If implementation is complete but verification is limited by unavailable infrastructure
+or confirmed pre-existing failures, put REVIEW_UNVERIFIED alone on line one, the commit
+subject on line two, then evidence, checks passed and specific outstanding risks.
+Do not build kernels or provision missing dependencies. If implementation is incomplete,
+checks fail because of your changes, or you are unsure of the cause, begin with BLOCKED.
+"""
+            if job.get("session"):
+                prompt += """Continue this job in the existing worktree. Inspect its current diff and
+HEAD first, since it may have been rebased. Preserve prior work and use the instructions
+in this turn for scope and reporting. Do not repeat completed work unnecessarily.
 """
             prompt += "Reviewer feedback: " + job.get("feedback", "")
             result = self.home / (key + ".txt")
             result.write_text("")
-            with (self.home / (key + ".log")).open("ab") as log:
+            log_path = self.home / (key + ".log")
+            with log_path.open("ab") as log:
                 with self.lock:
                     if job["cancelled"]:
                         raise ValueError("Stopped")
-                    p = subprocess.Popen(["codex", "exec", "--sandbox", "workspace-write",
-                                          "--model", job["model"], "--effort", job["effort"],
-                                         "--no-subagents", "-o", str(result), "-"],
+                    session = job.get("session")
+                    log.write(b"\n")
+                    log.flush()
+                    job.update(log_offset=log.tell(), resumed=bool(session))
+                    self.save()
+                    p = subprocess.Popen(worker_command(job, result),
                                          cwd=tree, stdin=subprocess.PIPE, stdout=log, stderr=log,
                                          env=dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(tree / ".zig-cache/global")),
                                          start_new_session=True)
@@ -524,15 +604,16 @@ If blocked or incomplete begin with BLOCKED instead.
                 except subprocess.TimeoutExpired:
                     os.killpg(p.pid, signal.SIGKILL)
                     p.wait()
-                    raise
+                    raise ValueError("Agent timed out after 90 minutes. Worktree preserved.")
                 finally:
                     with self.lock:
                         self.processes.pop(key, None)
+                        if not session:
+                            job["session"] = session_id(log_path, tree, job["log_offset"])
+                        self.save()
             if job["cancelled"] or p.returncode:
                 raise ValueError("Stopped" if job["cancelled"] else f"Codex exited {p.returncode}. See log.")
-            subject, _, notes = result.read_text().strip().partition("\n")
-            if not subject or subject.startswith("BLOCKED"):
-                raise ValueError(subject + "\n" + notes or "Missing agent response")
+            subject, notes, unverified = worker_result(result.read_text())
             if git(tree, "rev-parse", "HEAD") != head or git(tree, "branch", "--show-current"):
                 raise ValueError("Agent changed Git HEAD.")
             if job.get("conflict"):
@@ -551,7 +632,8 @@ If blocked or incomplete begin with BLOCKED instead.
             args = ["--amend"] if head != job["base"] else []
             git(tree, "commit", *args, "-m", subject)
             self.finish(job, "Review", commit=git(tree, "rev-parse", "HEAD"),
-                        subject=subject, notes=notes.strip(), conflict=False)
+                        subject=subject, notes=notes.strip(), conflict=False,
+                        unverified=unverified or (job.get("conflict") and job.get("unverified", False)))
         except Exception as e:
             self.finish(job, "Failed", error=str(e))
 

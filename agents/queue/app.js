@@ -82,6 +82,7 @@ async function post(action, options = {}) {
   } catch (e) { error(e.message); return false; }
 }
 function displayStatus(job) {
+  if (job.state === "Review" && job.unverified) return "Review · unverified";
   return job.state === "Working" && job.conflict ? "Resolving" : job.state;
 }
 function rebaseProgress(job) {
@@ -137,7 +138,7 @@ function render() {
       const b = el("button",j.title);
       const status = displayStatus(j);
       const revision = j.resolution ? "staged resolution" : j.commit?.slice(0,8);
-      b.prepend(el("small", status + (revision ? " · "+revision : ""),status));
+      b.prepend(el("small", status + (revision ? " · "+revision : ""),j.unverified ? "Unverified" : status));
       const progress = rebaseProgress(j);
       if (progress) b.append(el("small",progress,j.phase ? "Rebasing" : ""));
       b.setAttribute("aria-current",j.id === selected);
@@ -158,7 +159,9 @@ function render() {
     lastSummary = summaryKey;
     const s = job.state;
     const status = displayStatus(job);
-    $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),status),el("h2",job.subject || job.title));
+    $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),job.unverified ? "Unverified" : status),el("h2",job.subject || job.title));
+    if (job.unverified) $("summary").append(el("strong","Verification incomplete. Review the outstanding checks below.","Unverified"));
+    if (s === "Working" && job.resumed) $("summary").append(el("p","Continuing the previous Codex conversation."));
     if (!["Merged","Covered"].includes(s)) $("summary").append(el("code",job.path));
     if (job.scope?.length > 1) {
       const scope = el("details","");
@@ -187,11 +190,13 @@ function render() {
       button("Mark resolved", () => post("resolved",{resolution:job.resolution}),"primary");
       $("revise").hidden = true;
     } else if (s === "Review") {
-      button("Accept into main", () => post("accept",{commit:job.commit}),"primary");
+      button(job.unverified ? "Accept unverified into main" : "Accept into main", () => post("accept",{commit:job.commit}),"primary");
       button("Request changes", () => { $("revise").hidden = false; $("feedback").focus(); });
     } else $("revise").hidden = true;
-    if (s === "Failed" || s === "Conflict")
-      button(job.conflict ? "Handle merge conflict" : "Retry agent", () => post("retry"),"primary");
+    if (s === "Failed" || s === "Conflict") {
+      button(job.conflict ? "Handle merge conflict" : job.session ? "Resume agent" : "Retry agent", () => post("retry"),"primary");
+      if (s === "Failed" && job.session) button("New conversation", () => post("retry",{fresh:true}));
+    }
     if (s === "Waiting") {
       $("summary").append(el("p","Waiting for an available agent to resolve this conflict."));
       button("Cancel resolution", () => post("withdraw"));
@@ -221,7 +226,8 @@ function workKey(line) {
   const path = state.aliases?.[text] || text;
   const family = state.families?.[path];
   if (family) return "feature: " + family;
-  const key = "feature: " + path.replace(/^--/,"");
+  const name = path.replace(/^(feature: |--)/,"");
+  const key = "feature: " + (state.flagFamilies?.[name] || name);
   return state.groups?.[key] ? key : path;
 }
 function preview() {
