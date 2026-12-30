@@ -110,10 +110,14 @@ alone does not establish engine support.
    `python3 src/wick/harness/inspect_command_test.py zig-out/bin/wick`.
    Run `python3 src/wick/harness/copy_test.py zig-out/bin/wick`
    with a signed runtime to verify Docker cp for regular files and nested
-   directories, stopped roots, restart persistence and rejected uploads.
-   The pool handles one archive at a time with a 16 MiB budget including
-   framing. Remaining gaps include links, ownership preservation (-a),
-   larger transfers and containers before first start.
+   directories, numeric ownership with `--archive` (`-a`), stopped roots,
+   restart persistence and rejected uploads. The offline
+   `copy_archive_cli_test.py` checks flag routing and host ownership using a
+   disposable socket. The pool handles one archive at
+   a time with a 16 MiB budget including framing. Archive copy preserves file
+   and directory IDs where the destination filesystem permits ownership changes.
+   Links, global PAX ownership records, larger transfers and containers before
+   first start remain unsupported.
    Run `python3 src/wick/harness/list_filters_test.py zig-out/bin/wick`
    for Docker ps filters across running and exited slots. Name and ID patterns
    handle substrings, anchors and `.*`. Full regex syntax, image ancestry

@@ -77,6 +77,25 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
         .run, .create, .exec => std.process.exit(try @import("process.zig").run(a, env, path, list, r, metadata)),
         inline .ps, .images => |cmd| try status(cmd, a, path, invocation.args[1..]),
         .logs => try logs(a, path, list[1..], r),
+        .cp => {
+            var names: std.ArrayList([:0]const u8) = .empty;
+            const options = try @import("../compat/parser.zig").Docker.parse(
+                .cp,
+                a,
+                invocation.args[1..],
+                &names,
+            );
+            var threaded = std.Io.Threaded.init(a, .{ .environ = env });
+            defer threaded.deinit();
+            try @import("archive.zig").copy(
+                a,
+                threaded.io(),
+                path,
+                try convert(a, names.items),
+                r,
+                options.archive orelse false,
+            );
+        },
         .start => {
             if (invocation.start_attachment) |attachment|
                 std.process.exit(try @import("process.zig").startAttached(a, path, attachment, r));

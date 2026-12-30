@@ -23,11 +23,11 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
             raise RuntimeError((args, result.returncode, result.stdout, result.stderr))
         return result.stdout
 
-    def upload(body, path="/tmp", missing=0):
+    def upload(body, path="/tmp", missing=0, options=""):
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(6)
             conn.connect(str(home / ".wick/docker.sock"))
-            conn.sendall((f"PUT /v1.52/containers/test/archive?path={path} HTTP/1.1\r\n"
+            conn.sendall((f"PUT /v1.52/containers/test/archive?path={path}{options} HTTP/1.1\r\n"
                           f"Host: localhost\r\nContent-Length: {len(body)+missing}\r\n"
                           "Connection: close\r\n\r\n").encode() + body)
             if missing:
@@ -60,6 +60,38 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         assert run("exec", "test", "cat", "/tmp/tree/nested/file") == "hello"
         run("cp", "test:/tmp/tree", "result")
         assert (home / "result/nested/file").read_text() == "hello"
+        # Archive copies preserve both numeric IDs; ordinary copies use root in the guest.
+        run("container", "cp", "--archive", tree, "test:/tmp/preserved")
+        for local, remote in ((tree, "/tmp/preserved"),
+                              (tree / "nested/file", "/tmp/preserved/nested/file")):
+            stat = local.stat()
+            expected = f"{stat.st_uid}:{stat.st_gid}"
+            assert run("exec", "test", "stat", "-c", "%u:%g", remote).strip() == expected
+        run("cp", "--archive=false", src, "test:/tmp/default-owner")
+        assert run("exec", "test", "stat", "-c", "%u:%g", "/tmp/default-owner").strip() == "0:0"
+        docker = ["docker", "--host", f"unix://{home / '.wick/docker.sock'}"]
+        subprocess.run([*docker, "container", "cp", "--archive", src, "test:/tmp/stock-owner"],
+                       cwd=tmp, env=env, timeout=45, check=True, capture_output=True)
+        assert run("exec", "test", "stat", "-c", "%u:%g", "/tmp/stock-owner").strip() == f"{src.stat().st_uid}:{src.stat().st_gid}"
+        run("cp", "-a", "test:/tmp/preserved", "owned-result")
+        copied = home / "owned-result/nested/file"
+        assert copied.read_text() == "hello"
+        assert (copied.stat().st_uid, copied.stat().st_gid) == (os.getuid(), (tree / "nested/file").stat().st_gid)
+        assert upload(archive("never-write"), options="&copyUIDGID=invalid") == b"400"
+        run("exec", "test", "test", "!", "-e", "/tmp/never-write")
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            item = tarfile.TarInfo("different-owner")
+            item.uid, item.gid, item.mode = 12345, 23456, 0o644
+            item.pax_headers = {"uid": "12345", "gid": "23456"}
+            tar.addfile(item)
+        assert upload(data.getvalue(), options="&copyUIDGID=true") == b"200"
+        assert run("exec", "test", "stat", "-c", "%u:%g", "/tmp/different-owner").strip() == "12345:23456"
+        result = subprocess.check_output([binary, "container", "cp", "-a",
+                                          "test:/tmp/different-owner", "-"], cwd=tmp, env=env, timeout=45)
+        with tarfile.open(fileobj=io.BytesIO(result)) as tar:
+            item = tar.getmember("different-owner")
+            assert (item.uid, item.gid) == (12345, 23456)
         run("cp", "test:/missing", "missing", fail=True)
         assert upload(b"x" * 1024) == b"400"
         assert upload(archive("would-write", "../escape")) == b"400"
@@ -74,9 +106,11 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as tmp:
         run("stop", "-t", "1", "test")
         run("cp", "test:/tmp/data", "stopped")
         assert src.read_bytes() == (home / "stopped").read_bytes()
-        run("cp", tree / "nested/file", "test:/tmp/data")
+        run("cp", "--archive", tree / "nested/file", "test:/tmp/data")
         run("start", "test")
         assert run("exec", "test", "cat", "/tmp/data") == "hello"
+        expected = (tree / "nested/file").stat()
+        assert run("exec", "test", "stat", "-c", "%u:%g", "/tmp/data").strip() == f"{expected.st_uid}:{expected.st_gid}"
         run("rm", "-f", "test")
     except Exception:
         print(run("engine", "logs")[-1500:])

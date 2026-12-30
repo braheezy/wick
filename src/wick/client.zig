@@ -646,6 +646,8 @@ test {
     _ = @import("compat/docker.zig");
     _ = @import("compat/parser.zig");
     _ = @import("runtime/manifests.zig");
+    _ = @import("copy/files.zig");
+    _ = @import("copy/ownership.zig");
     _ = @import("runtime/disk.zig");
     _ = @import("runtime/engine_log.zig");
     _ = @import("builder/provision.zig");

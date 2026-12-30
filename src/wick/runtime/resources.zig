@@ -41,7 +41,6 @@ pub fn run(a: A, env: std.process.Environ, path: Str, argv: []const Str, r: *cli
         o.group = o.cmd;
         o.cmd = try args.next();
     }
-    if (eq(u8, o.cmd, "cp")) return archive.copy(a, io, path, args.list, r);
     try o.parse(&args);
     r.receive_timeout_s = 300;
     const names = o.names.items;

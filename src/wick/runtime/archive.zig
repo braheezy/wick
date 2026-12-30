@@ -50,7 +50,7 @@ pub fn stream(io: std.Io, path: Str, route: Str, output: Str, r: *client.Respons
     }
 }
 
-pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response) !void {
+pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response, preserve_owner: bool) !void {
     if (args.len != 2) return error.ExpectedCopyPaths;
     const receive = std.mem.findScalar(u8, args[0], ':') != null;
     if (receive == (std.mem.findScalar(u8, args[1], ':') != null)) return error.ExpectedContainerPath;
@@ -72,7 +72,7 @@ pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response)
         while (n <= limit) {
             const count = c.read(fd, buf[n..].ptr, buf.len - n);
             if (count < 0) return error.ReadFailed;
-            if (count == 0) return extract(a, io, local, buf[0..n]);
+            if (count == 0) return extract(a, io, local, buf[0..n], preserve_owner);
             n += @intCast(count);
         }
         return error.ArchiveTooLarge;
@@ -94,11 +94,12 @@ pub fn copy(a: A, io: std.Io, path: Str, args: []const Str, r: *client.Response)
         try archive.writer.finishPedantically();
         break :blk writer.buffered();
     };
+    if (preserve_owner) route = try u.fmt(a, "{s}&copyUIDGID=1", .{route});
     const fd = try r.openWith(path, "PUT", route, data, 200, .{ .tar = true });
     defer _ = c.close(fd);
     try r.finish(fd);
 }
-fn extract(a: A, io: std.Io, local: Str, bytes: Str) !void {
+fn extract(a: A, io: std.Io, local: Str, bytes: Str, preserve_owner: bool) !void {
     const existing = u.cwd.openDir(io, local, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => null,
         else => return err,
@@ -107,8 +108,8 @@ fn extract(a: A, io: std.Io, local: Str, bytes: Str) !void {
     defer if (tmp) |t| u.removeTemp(io, t);
     const dest = existing orelse try u.cwd.openDir(io, tmp.?, .{ .iterate = true });
     defer dest.close(io);
-    try files.extract(io, dest, bytes, false);
-    try files.extract(io, dest, bytes, true);
+    try files.extract(io, dest, bytes, false, preserve_owner);
+    try files.extract(io, dest, bytes, true, preserve_owner);
     if (tmp != null) {
         var it = dest.iterate();
         const entry = try it.next(io) orelse return error.EmptyArchive;

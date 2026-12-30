@@ -2183,6 +2183,7 @@ test "Docker CLI create accepts empty Volumes and keeps rejected requests statel
 
 test {
     _ = @import("network/host_ports.zig");
+    _ = @import("copy/Transaction.zig");
     _ = Detached;
     _ = @import("network/Nat.zig");
     _ = @import("pull.zig");

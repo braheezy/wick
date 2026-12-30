@@ -28,6 +28,7 @@ done
 HOME="$scratch" zig-out/bin/wick engine status
 zig-out/bin/wisp-diagnostic
 python3 -B src/wick/harness/offline_cli_test.py zig-out/bin/wick
+python3 -B src/wick/harness/copy_archive_cli_test.py zig-out/bin/wick
 python3 -B src/wick/harness/compose_ps_dry_run_test.py zig-out/bin/wick
 python3 -B src/wick/harness/registry_test.py zig-out/bin/wick
 python3 -B src/wick/harness/run_cidfile_test.py zig-out/bin/wick

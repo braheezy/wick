@@ -17,13 +17,26 @@ pub fn clear(self: *Self) void {
     self.* = .{};
 }
 
-fn pathOf(route: Str, buf: []u8) !Str {
+fn pathOf(route: Str, buf: []u8, preserve: *bool) !Str {
+    preserve.* = false;
     const query = std.mem.findScalar(u8, route, '?') orelse return error.MissingPath;
     var fields = std.mem.splitScalar(u8, route[query + 1 ..], '&');
     var path: ?Str = null;
+    var ownership_seen = false;
     while (fields.next()) |field| {
         const value = std.mem.cutPrefix(u8, field, "path=") orelse {
-            if (std.mem.eql(u8, field, "noOverwriteDirNonDir=1") or std.mem.eql(u8, field, "noOverwriteDirNonDir=true") or std.mem.eql(u8, field, "copyUIDGID=0")) continue;
+            if (std.mem.cutPrefix(u8, field, "copyUIDGID=")) |option| {
+                if (ownership_seen) return error.UnsupportedCopyOption;
+                ownership_seen = true;
+                preserve.* = if (std.mem.eql(u8, option, "1") or std.mem.eql(u8, option, "true"))
+                    true
+                else if (std.mem.eql(u8, option, "0") or std.mem.eql(u8, option, "false"))
+                    false
+                else
+                    return error.UnsupportedCopyOption;
+                continue;
+            }
+            if (std.mem.eql(u8, field, "noOverwriteDirNonDir=1") or std.mem.eql(u8, field, "noOverwriteDirNonDir=true")) continue;
             return error.UnsupportedCopyOption;
         };
         if (path != null or value.len > buf.len) return error.InvalidPath;
@@ -61,12 +74,14 @@ pub fn start(slot: *Server, fd: i32, req: Server.Request) !void {
     else
         return error.BadMethod;
     var path_buf: [wire.path_max * 3]u8 = undefined;
-    const path = try pathOf(req.path, &path_buf);
+    var preserve = false;
+    const path = try pathOf(req.path, &path_buf, &preserve);
+    if (preserve and verb != 'P') return error.UnsupportedCopyOption;
     const self = &catalog.copy;
     self.bytes = try pages.allocPages(wire.limit);
     errdefer self.clear();
     self.verb = verb;
-    self.bytes[0] = verb;
+    self.bytes[0] = if (preserve) 'A' else verb;
     @memcpy(self.bytes[1..][0..path.len], path);
     self.bytes[path.len + 1] = 0;
     self.size = path.len + 2;
@@ -124,8 +139,14 @@ fn reply(self: *Self, fd: i32, ok: bool, socket: ?*Transfer) !void {
 
 test "archive query preserves encoded plus and rejects ambiguous paths" {
     var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("/a b+c", try pathOf("?path=%2Fa+b%2Bc&noOverwriteDirNonDir=true", &buf));
-    try std.testing.expectError(error.InvalidPath, pathOf("?path=a&path=b", &buf));
-    try std.testing.expectError(error.InvalidPath, pathOf("?path=a%00b", &buf));
-    try std.testing.expectError(error.UnsupportedCopyOption, pathOf("?path=a&copyUIDGID=1", &buf));
+    var preserve = false;
+    try std.testing.expectEqualStrings("/a b+c", try pathOf("?path=%2Fa+b%2Bc&noOverwriteDirNonDir=true", &buf, &preserve));
+    try std.testing.expectError(error.InvalidPath, pathOf("?path=a&path=b", &buf, &preserve));
+    try std.testing.expectError(error.InvalidPath, pathOf("?path=a%00b", &buf, &preserve));
+    try std.testing.expectEqualStrings("a", try pathOf("?path=a&copyUIDGID=1", &buf, &preserve));
+    try std.testing.expect(preserve);
+    try std.testing.expectEqualStrings("a", try pathOf("?path=a&copyUIDGID=false", &buf, &preserve));
+    try std.testing.expect(!preserve);
+    try std.testing.expectError(error.UnsupportedCopyOption, pathOf("?path=a&copyUIDGID=2", &buf, &preserve));
+    try std.testing.expectError(error.UnsupportedCopyOption, pathOf("?path=a&copyUIDGID=1&copyUIDGID=0", &buf, &preserve));
 }
