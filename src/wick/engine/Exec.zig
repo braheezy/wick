@@ -165,7 +165,17 @@ pub fn exchange(self: *Exec, transfer: *@import("Attach.zig").Transfer, stopping
         'J' => {
             if (!self.inline_exec.stdin) return error.BadExecFrame;
             if (stopping) return 0;
-            return @import("Attach.zig").readInput(self.fd, self.inline_exec.tty, transfer);
+            const n = @import("Attach.zig").readInput(
+                self.fd,
+                self.inline_exec.tty,
+                transfer,
+            ) orelse return null;
+            if (self.inline_exec.tty and n == 0) {
+                // Detaching closes the socket, while a stdin half-close requests EOF.
+                Server.reapClosedPeer(&self.fd);
+                if (self.fd < 0) return null;
+            }
+            return n;
         },
         'p' => return self.stream.retry(&self.fd, stopping),
         'o', 'e' => return self.stream.output(&self.fd, transfer, kind == 'o'),
@@ -212,6 +222,7 @@ pub fn finish(self: *Exec, server: *Server, code: u8) void {
     }
     self.stream.size = null;
     self.stream.clear();
+    Server.reapClosedPeer(&self.fd);
     if (self.fd >= 0) self.awaiting_inspect = true;
     Server.close(self.fd);
     self.fd = -1;
@@ -358,5 +369,37 @@ test "detached exec start returns HTTP 200 and retains the exit status" {
     try exec.frame(&server, 'o', "01 6869");
     try exec.frame(&server, 'x', "01 23");
     try t.expect(exec.state == .exited and !exec.awaiting_inspect);
+    try t.expectEqual(23, exec.codes[1]);
+}
+
+test "interactive exec detachment preserves the job and distinguishes stdin EOF" {
+    const t = std.testing;
+    const c = @import("c");
+    var server = Server{ .listener = -1, .state = .running };
+    const exec = &server.execution;
+    exec.* = .{ .state = .running, .sequence = 1, .serial = 1 };
+    exec.inline_exec.stdin = true;
+    exec.inline_exec.tty = true;
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    exec.fd = pair[0];
+    defer Server.close(exec.fd);
+    var transfer: @import("Attach.zig").Transfer = .{ .frame = .{ .kind = 'J', .size = 0 } };
+    try t.expectEqual(0, c.shutdown(pair[1], c.SHUT_WR));
+    try t.expectEqual(0, (try exec.exchange(&transfer, false)).?);
+    try t.expectEqual(pair[0], exec.fd);
+    Server.close(pair[1]);
+    try t.expectEqual(null, try exec.exchange(&transfer, false));
+    try t.expectEqual(-1, exec.fd);
+    try t.expectEqual(.running, exec.state);
+    try t.expectEqual(null, try exec.exchange(&transfer, false));
+    try t.expectEqual(0, (try exec.exchange(&transfer, true)).?);
+    // Output continues to drain and exit remains inspectable after detachment.
+    transfer.frame = .{ .kind = 'o', .size = 2 };
+    @memcpy(transfer.packet[8..10], "ok");
+    try t.expectEqual(1, (try exec.exchange(&transfer, false)).?);
+    try exec.frame(&server, 'x', "01 23");
+    try t.expectEqual(.exited, exec.state);
+    try t.expect(!exec.awaiting_inspect);
     try t.expectEqual(23, exec.codes[1]);
 }

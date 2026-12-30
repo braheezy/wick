@@ -219,6 +219,7 @@ fn attachContainer(
 pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *client.Response, metadata: @import("../compat/docker.zig").ProcessMetadata) !u8 {
     var o = Options{};
     o.opts.env = metadata.environment;
+    o.opts.detach_keys = metadata.exec_detach_keys;
     o.labels = metadata.labels;
     const exec = eq(u8, args[0], "exec");
     const create = eq(u8, args[0], "create");
@@ -243,7 +244,11 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
     o.opts.argv = args[i + 1 ..];
     if (exec) {
         try @import("docker.zig").validateName(target);
-        return stream.execute(a, path, r, target, o.opts, o.stdin, o.tty, o.detach);
+        return stream.execute(a, path, r, target, o.opts, o.stdin, o.tty, o.detach) catch |err| {
+            if (err != error.Detached) return err;
+            try client.writeAll(2, "read escape sequence\n");
+            return 1;
+        };
     }
     if (o.name.len != 0) try @import("docker.zig").validateName(o.name);
     if (o.tty) {

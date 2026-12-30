@@ -23,6 +23,7 @@ restart_policy: RestartPolicy = .{},
 start_attachment: ?StartAttachment = null,
 attachment: ?Attachment = null,
 cidfile: Str = "",
+exec_detach_keys: Str = "",
 
 pub const Attachment = struct {
     target: Str,
@@ -43,6 +44,7 @@ pub const ProcessMetadata = struct {
     extra_hosts: []const Str,
     restart_policy: RestartPolicy,
     cidfile: Str,
+    exec_detach_keys: Str,
 };
 
 pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.process.Environ) !ProcessMetadata {
@@ -53,6 +55,7 @@ pub fn resolveMetadata(self: Invocation, arena: std.mem.Allocator, env: std.proc
         .extra_hosts = self.extra_hosts,
         .restart_policy = self.restart_policy,
         .cidfile = self.cidfile,
+        .exec_detach_keys = self.exec_detach_keys,
     };
 }
 
@@ -76,6 +79,7 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
     var scanner = Scanner.init(matched.command, matched.rest).reportTo(diagnostic);
     var pull_index: ?usize = null;
     var cidfile: Str = "";
+    var exec_keys: Str = "";
     var environment: kv.Input = .{};
     var labels: kv.Input = .{};
     var annotations: std.json.ObjectMap = .empty;
@@ -92,6 +96,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
             }
             if (id == .@"add-host") {
                 try appendHost(arena, &extra_hosts, token.value);
+                continue;
+            }
+            if (target == .exec and id == .@"detach-keys") {
+                exec_keys = token.value;
                 continue;
             }
             if (id == .cidfile) {
@@ -133,9 +141,10 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         }
     }
     try validateCreateOptions(annotations, pull_index, argv.items);
-    const restart_policy = try RestartPolicy.parseDocker(restart_text);
-    if (restart_policy.mode != .no and (auto_remove or tty))
-        return error.RestartRequiresPersistentContainer;
+    const restart_policy = try parseRestartPolicy(restart_text, .{
+        .auto_remove = auto_remove,
+        .tty = tty,
+    });
     if (extra_hosts.items.len != 0) {
         // The engine checks whether the chosen network provides a gateway.
         var scratch: [hosts.bytes_max]u8 = undefined;
@@ -151,9 +160,20 @@ pub fn parseReporting(arena: std.mem.Allocator, args: Args, diagnostic: ?*@impor
         .extra_hosts = extra_hosts.items,
         .restart_policy = restart_policy,
         .cidfile = cidfile,
+        .exec_detach_keys = if (target == .exec)
+            try @import("../runtime/detach_keys.zig").parse(arena, exec_keys)
+        else
+            "",
         .start_attachment = try startAttachment(arena, target, argv.items[1..]),
         .attachment = try attachmentOptions(arena, target, argv.items[1..]),
     };
+}
+
+fn parseRestartPolicy(text: Str, options: struct { auto_remove: bool, tty: bool }) !RestartPolicy {
+    const policy = try RestartPolicy.parseDocker(text);
+    if (policy.mode != .no and (options.auto_remove or options.tty))
+        return error.RestartRequiresPersistentContainer;
+    return policy;
 }
 
 fn validateCreateOptions(annotations: std.json.ObjectMap, pull_index: ?usize, argv: Args) !void {
@@ -507,5 +527,27 @@ test "Docker create parses annotations as a last-value-wins map before the image
     const large: [Annotations.bytes_max + 1:0]u8 = @splat('x');
     try t.expectError(error.AnnotationsTooLarge, parse(a, &.{
         "create", "--annotation", &large, "alpine",
+    }));
+}
+
+test "Docker exec detach keys use the final option and preserve command arguments" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try parse(a, &.{
+        "container", "exec", "--detach-keys=invalid", "-it", "--detach-keys", "ctrl-a,b",
+        "app",       "echo", "--detach-keys=guest",
+    });
+    try t.expectEqualStrings("\x01b", result.exec_detach_keys);
+    const expected: Args = &.{
+        "exec", "--interactive", "--tty", "app", "echo", "--detach-keys=guest",
+    };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+    const defaults = try parse(a, &.{ "exec", "--detach-keys=", "app", "echo" });
+    try t.expectEqualStrings("\x10\x11", defaults.exec_detach_keys);
+    try t.expectError(error.InvalidDetachKeys, parse(a, &.{
+        "exec", "--detach-keys=a,", "app", "echo",
     }));
 }

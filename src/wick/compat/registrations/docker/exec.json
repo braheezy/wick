@@ -1,1 +1,1 @@
-{"flags": ["detach", "env", "env-file", "interactive", "tty", "user", "workdir"], "allow_false": ["detach"]}
+{"flags": ["detach", "detach-keys", "env", "env-file", "interactive", "tty", "user", "workdir"], "allow_false": ["detach"]}

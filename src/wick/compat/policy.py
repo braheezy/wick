@@ -54,6 +54,7 @@ HANDLERS = {
         ContainerPause ContainerUnpause ContainerKill ContainerRestart ContainerStop""",
     # ExecStart accepts attached streams or detached exec, one active
     # command per container. ExecInspect retains bounded exit history.
+    # Docker exec detach keys are consumed by the CLI on interactive TTY streams.
     "engine/Exec.zig": "ExecStart ExecInspect ExecResize",
     "copy/Transaction.zig": "ContainerArchiveInfo ContainerArchive PutContainerArchive",
     "engine/prune.zig": "BuildPrune ContainerPrune NetworkPrune",

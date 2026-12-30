@@ -344,7 +344,8 @@ pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str,
     defer _ = c.close(fd);
     var decoder = Decoder{ .raw = tty };
     try decoder.feed(response.data[0..response.len]);
-    try duplex(fd, &decoder, term, stdin, response);
+    const keys = if (tty and stdin) opts.detach_keys else "";
+    try duplexWithDetach(fd, &decoder, term, stdin, response, keys);
     const route = try std.fmt.allocPrint(arena, "/exec/{s}/json", .{&key});
     const status = try response.request(path, "GET", route, 200);
     const result = try std.json.parseFromSliceLeaky(struct { Running: bool, ExitCode: u8 }, arena, status, .{ .ignore_unknown_fields = true });

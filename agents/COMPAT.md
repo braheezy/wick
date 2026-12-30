@@ -374,15 +374,15 @@ None
 
 - container diff — no local flags
 <details>
-<summary>container exec — 7 of 9 flags accepted</summary>
+<summary>container exec — 8 of 9 flags accepted</summary>
 
 **Accepted**
 
-`--detach`, `--env`, `--env-file`, `--interactive`, `--tty`, `--user`, `--workdir`
+`--detach`, `--detach-keys`, `--env`, `--env-file`, `--interactive`, `--tty`, `--user`, `--workdir`
 
 **Unsupported**
 
-`--detach-keys`, `--privileged`
+`--privileged`
 
 </details>
 
@@ -652,15 +652,15 @@ None
 </details>
 
 <details>
-<summary>exec — 7 of 9 flags accepted</summary>
+<summary>exec — 8 of 9 flags accepted</summary>
 
 **Accepted**
 
-`--detach`, `--env`, `--env-file`, `--interactive`, `--tty`, `--user`, `--workdir`
+`--detach`, `--detach-keys`, `--env`, `--env-file`, `--interactive`, `--tty`, `--user`, `--workdir`
 
 **Unsupported**
 
-`--detach-keys`, `--privileged`
+`--privileged`
 
 </details>
 

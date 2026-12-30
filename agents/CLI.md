@@ -386,6 +386,22 @@ Non-TTY running attachments remain unsupported by Wick's engine. Run
 `python3 -B src/wick/harness/docker_attach_sig_proxy_test.py zig-out/bin/wick`
 for disposable Engine API socket coverage of forwarding and exit status.
 
+### Docker exec detach keys
+
+`wick container exec -it --detach-keys=ctrl-a,b CONTAINER COMMAND` and
+`wick exec` accept the same key grammar and default as attach. The final
+flag wins. Interactive TTY exec consumes the escape sequence locally,
+restores the terminal and returns status 1 with `read escape sequence`
+(Docker CLI 29.10.2 `cli/command/container/exec.go` and `hijack.go`).
+The job continues without an injected terminal EOF and its eventual
+exit status remains available via ExecInspect. The existing limit of
+one active exec per container still applies. Non-TTY input forwards the
+same bytes literally. Detached starts retain their usual behavior.
+
+Run `python3 -B src/wick/harness/docker_exec_detach_keys_test.py zig-out/bin/wick`
+for socket and PTY coverage. Add `--runtime` with a signed runtime to
+check native and stock Docker exec continuation in a disposable engine.
+
 ## Compose resource listings and one-off runs
 
 `wick compose config --volumes` and `--networks` print the logical keys

@@ -37,6 +37,7 @@ pub const Options = struct {
     user: Str = "",
     no_tty: bool = false,
     detach: bool = false,
+    detach_keys: Str = "",
     dry: bool = false,
     remove: bool = false,
     build: bool = false,
