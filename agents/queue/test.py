@@ -60,18 +60,23 @@ test ! -f ../fail
 
     def wait(self, job, expected):
         for _ in range(300):
-            if job["state"] not in ("Working", "Merging", "Queued", "Accepted"):
+            if job["state"] not in ("Working", "Merging", "Queued", "Accepted", "Rebasing", "Waiting"):
                 break
             time.sleep(.05)
         self.assertEqual(job["state"], expected, job)
 
-    def pair(self, batch):
+    def pair(self, batch, auto=True):
         self.queue.action(dict(action="start", batch=batch, limit=2))
         a, b = self.queue.jobs.values()
         for job in (a, b):
             self.wait(job, "Review")
         self.assertEqual(git(self.root, "rev-parse", "HEAD"), self.base)
+        self.queue.action(dict(action="autoRebase", enabled=auto))
         self.accept(a)
+        if auto:
+            self.wait(b, "Review")
+            self.assertEqual(b["base"], a["commit"])
+            self.assertEqual(b["target"], a["commit"])
         return b
 
     def accept(self, job, expected="Merged"):
@@ -102,21 +107,44 @@ test ! -f ../fail
 
     def test_conflict(self):
         b = self.pair("left\nright")
-        self.accept(b, "Conflict")
-        self.assertEqual(b["error"], "Conflicts in shared")
-        self.assertEqual(git(b["path"], "diff", "--name-only", "--diff-filter=U"), "shared")
-        self.assertEqual((self.root / "shared").read_text(), "left\n")
-        self.queue.action(dict(action="start", batch="pending", limit=0))
-        self.queue.action(dict(action="retry", id=b["id"]))
-        self.wait(b, "Review")
-        self.assertEqual(list(self.queue.jobs.values())[-1]["state"], "Queued")
+        self.assertFalse(b["conflict"])
+        self.assertEqual((Path(b["path"]) / "shared").read_text(), "resolved\n")
         self.assertEqual((self.root / "shared").read_text(), "left\n")
         self.accept(b)
         self.assertEqual((self.root / "shared").read_text(), "resolved\n")
 
+    def test_approval_does_not_survive_agent_resolution(self):
+        q = self.queue
+        q.action(dict(action="start", batch="left\nright", limit=2))
+        a, b = q.jobs.values()
+        self.wait(a, "Review")
+        self.wait(b, "Review")
+        with q.lock:
+            for job in (a, b):
+                q.action(dict(action="accept", id=job["id"], commit=job["commit"]))
+        self.wait(a, "Merged")
+        self.wait(b, "Review")
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), a["commit"])
+        self.assertEqual((Path(b["path"]) / "shared").read_text(), "resolved\n")
+
+    def test_rebase_preserves_local_edits(self):
+        q = self.queue
+        q.action(dict(action="start", batch="one", limit=1))
+        job, = q.jobs.values()
+        self.wait(job, "Review")
+        tree = Path(job["path"])
+        (tree / "shared").write_text("local changes\n")
+        git(self.root, "commit", "--allow-empty", "-m", "advance")
+        q.refresh_reviews()
+        self.wait(job, "Failed")
+        self.assertEqual((tree / "shared").read_text(), "local changes\n")
+        self.assertEqual(git(tree, "rev-parse", "HEAD"), job["commit"])
+
     def test_manual_resolution(self):
-        job = self.pair("left\nright")
+        job = self.pair("left\nright", auto=False)
         self.accept(job, "Conflict")
+        self.assertEqual(job["error"], "Conflicts in shared")
+        self.assertEqual(git(job["path"], "diff", "--name-only", "--diff-filter=U"), "shared")
         job.update(state="Failed", error="BLOCKED")
         key = job["id"]
         tree = Path(job["path"])
@@ -151,9 +179,38 @@ test ! -f ../fail
             q.action(dict(action="cancelQueued", ids=[a["id"]]))
             self.assertEqual(a["state"], "Waiting")
             q.finish(feature, "Review")
-            self.assertEqual(pending["state"], "Working")
-            q.finish(b, "Review", conflict=False)
             self.assertEqual(a["state"], "Working")
+            self.assertEqual(pending["state"], "Queued")
+            q.finish(b, "Review", conflict=False)
+            self.assertEqual(pending["state"], "Working")
+            self.assertEqual(a["state"], "Working")
+
+    def test_resolvers_can_use_free_workers(self):
+        q = self.queue
+        with patch.object(q, "work"):
+            q.action(dict(action="start", batch="a\nb\nc\nd", limit=0))
+            for job in q.jobs.values():
+                job.update(state="Conflict", conflict=True)
+                q.action(dict(action="retry", id=job["id"]))
+            q.action(dict(action="start", batch="", limit=2))
+            self.assertEqual([j["state"] for j in q.jobs.values()],
+                             ["Working", "Working", "Working", "Waiting"])
+
+    def test_external_main_change(self):
+        q = self.queue
+        q.action(dict(action="start", batch="one", limit=1))
+        job, = q.jobs.values()
+        self.wait(job, "Review")
+        old = job["commit"]
+        git(self.root, "commit", "--allow-empty", "-m", "external")
+        with q.lock:
+            q.refresh_reviews()
+            self.assertEqual(job["state"], "Rebasing")
+            self.assertEqual(job["target"], git(self.root, "rev-parse", "HEAD"))
+        self.wait(job, "Review")
+        self.assertNotEqual(job["commit"], old)
+        with self.assertRaises(ValueError):
+            q.action(dict(action="accept", id=job["id"], commit=old))
 
     def test_batch_settings(self):
         self.queue.action(dict(action="start", batch="one", limit=0))

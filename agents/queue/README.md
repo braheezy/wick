@@ -22,11 +22,15 @@ independent of the global Codex configuration.
 3. Review the subject, diff and test results. Request changes in the same
    worktree or accept the commit. Approvals run in click order. You can
    withdraw a waiting approval. Leave main clean and checked out while merging.
-4. The queue replays stale patches in the job worktree, regenerates tables
-   and reports, then fast-forwards local main without running the full suite.
-   A source conflict stops that job. **Handle merge conflict** asks an agent
-   to resolve it and returns the result for another review. Nothing is pushed.
-
+4. **Auto-rebase** turns on with the first batch or resume. Toggle it directly
+   to refresh pending reviews while feature starts remain paused. The setting
+   resets on server restart. Up to three idle reviews at a time replay their
+   single commit onto local main in separate worktrees. The queue refreshes
+   generated tables and reports. Source conflicts go to agents automatically.
+   The sidebar shows the current step and target commit. A completed rebase
+   shows the new base even when it finished between polls.
+   Acceptances run first, in order. A clean replay during acceptance retains
+   approval. An agent resolution always needs another review. Nothing is pushed.
 5. Click **Check main** after merging to run `task compat:check` on the clean
    checkout. Expand the status for output. New approvals wait until the check
    finishes, even if it fails. Results become stale when main moves and reset
@@ -37,12 +41,14 @@ the browser origin but has no login. Local processes can control it. Jobs
 use local Codex credentials and Git configuration. Git hooks and accepted
 build scripts run on the host. Don't put secrets in tasks or logs.
 
-**Handle merge conflict** uses one extra agent outside the feature limit.
-Resolution requests run in click order, even when the feature queue is
-paused. Cancel a waiting resolution individually. Completed fixes return
-to review. Restarting returns waiting requests to Conflict.
+One dedicated conflict agent runs outside the feature limit. Waiting
+resolutions also use free feature slots before new features start. When
+auto-rebase is off, **Handle merge conflict** queues a resolution manually.
+Turning it off prevents new automatic requests. Work already dispatched
+continues. Cancel a waiting resolution individually. Restarting returns
+waiting requests to Conflict.
 
-**Pause queue** prevents new starts. **Cancel queued** moves waiting tasks to
+**Pause queue** prevents new feature starts. **Cancel queued** moves waiting tasks to
 skipped history and restores pending revisions to their prior state. Active workers and approved merges
 continue. Closing the tab leaves the server running. Ctrl-C stops agents,
 cancels waiting approvals and lets a merge in progress finish. Restarting

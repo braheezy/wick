@@ -30,6 +30,8 @@ async function refresh() {
       }
     }
     const check = next.check;
+    $("autoLabel").hidden = next.autoRebase === undefined;
+    $("autoRebase").checked = !!next.autoRebase;
     $("check").disabled = !check || check.state === "Running" ||
       next.jobs.some(j => ["Accepted","Merging"].includes(j.state));
     $("check").textContent = check?.state === "Running" ? "Checking…" : "Check main";
@@ -81,6 +83,14 @@ async function post(action, options = {}) {
 function displayStatus(job) {
   return job.state === "Working" && job.conflict ? "Resolving" : job.state;
 }
+function rebaseProgress(job) {
+  if (job.phase) return job.phase + " · " + job.target.slice(0,8);
+  if (job.conflict && job.base) return "Against main " + job.base.slice(0,8);
+  if (job.state !== "Review" || job.resolution) return "";
+  if (job.base !== state.main) return state.autoRebase && !job.error
+    ? "Waiting to rebase onto " + state.main.slice(0,8) : "Behind main";
+  return job.target === job.base ? "Rebased onto " + job.base.slice(0,8) : "";
+}
 function active() {
   return state.jobs.filter(j => !["Merged","Skipped"].includes(j.state));
 }
@@ -99,6 +109,7 @@ function render() {
   const resolving = jobs.filter(j => displayStatus(j) === "Resolving").length;
   $("counts").textContent = [(count("Working") - resolving)+" running",count("Queued")+" queued",
     ...(resolving ? [resolving+" resolving"] : []),
+    ...(count("Rebasing") ? [count("Rebasing")+" rebasing"] : []),
     count("Review")+" to review",count("Merged")+" merged"].join("  ·  ");
   $("pause").hidden = !jobs.length;
   $("pause").textContent = state.limit ? "Pause queue" : "Resume queue";
@@ -108,7 +119,7 @@ function render() {
   $("cancel").disabled = !state.cancelQueued && !!state.limit;
   $("cancel").title = $("cancel").disabled ? "Pause the queue first on this server" : "Keep running agents and reviews";
   $("new").hidden = !selected;
-  const key = JSON.stringify([state.jobs, selected]);
+  const key = JSON.stringify([state.jobs, state.main, state.autoRebase, selected]);
   if (key !== lastJobs) {
     lastJobs = key;
     const history = el("details", "");
@@ -126,6 +137,8 @@ function render() {
       const status = displayStatus(j);
       const revision = j.resolution ? "staged resolution" : j.commit?.slice(0,8);
       b.prepend(el("small", status + (revision ? " · "+revision : ""),status));
+      const progress = rebaseProgress(j);
+      if (progress) b.append(el("small",progress,j.phase ? "Rebasing" : ""));
       b.setAttribute("aria-current",j.id === selected);
       b.onclick = () => select(j.id);
       if (!jobs.includes(j)) history.append(b);
@@ -138,15 +151,18 @@ function render() {
   $("batch").hidden = !!job;
   $("review").hidden = !job;
   if (!job) return;
-  if (JSON.stringify(job) !== lastSummary) {
-    lastSummary = JSON.stringify(job);
+  const progress = rebaseProgress(job);
+  const summaryKey = JSON.stringify([job, progress]);
+  if (summaryKey !== lastSummary) {
+    lastSummary = summaryKey;
     const s = job.state;
     const status = displayStatus(job);
     $("summary").replaceChildren(el("p",[status,job.title,job.model,job.effort].join(" · "),status),el("h2",job.subject || job.title));
     if (s !== "Merged") $("summary").append(el("code",job.path));
     if (job.notes) $("summary").append(el("p",job.notes));
     if (s === "Accepted") $("summary").append(el("p","Waiting for the current check or merge to finish."));
-    if (s === "Merging") $("summary").append(el("p","Merging into local main…"));
+    if (progress) $("summary").append(el("p",progress));
+    else if (s === "Merging") $("summary").append(el("p","Merging into local main…"));
     if (job.resolution) {
       $("summary").append(el("p","All conflicts are staged. Mark resolved commits the displayed changes in this worktree. Main stays unchanged."));
       if (job.error) {
@@ -171,7 +187,7 @@ function render() {
     if (s === "Failed" || s === "Conflict")
       button(job.conflict ? "Handle merge conflict" : "Retry agent", () => post("retry"),"primary");
     if (s === "Waiting") {
-      $("summary").append(el("p","Waiting for the dedicated conflict agent."));
+      $("summary").append(el("p","Waiting for an available agent to resolve this conflict."));
       button("Cancel resolution", () => post("withdraw"));
     }
     if (s === "Working") button("Stop agent", () => post("stop"));
@@ -237,8 +253,13 @@ $("cancel").onclick = async () => {
   }
 };
 $("check").onclick = () => post("check");
+$("autoRebase").onchange = () => post("autoRebase", {enabled:$("autoRebase").checked});
 $("pause").onclick = () => state.limit ? start("",0) : start();
 $("send").onclick = () => post("retry",{feedback:$("feedback").value});
 for (const id of ["log","diff"]) $(id).onclick = () => {tab = id; render();};
-refresh();
-setInterval(refresh,2500);
+async function poll() {
+  await refresh();
+  const busy = state?.jobs.some(j => ["Rebasing","Merging","Accepted","Waiting","Working"].includes(j.state));
+  setTimeout(poll, busy ? 400 : 1500);
+}
+poll();

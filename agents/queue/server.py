@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 HERE = Path(__file__).resolve().parent
 CONFIG = json.loads((HERE / "config.json").read_text())
@@ -84,6 +85,10 @@ def clean_main(root):
     return git(root, "rev-parse", "HEAD")
 
 
+class SourceConflict(Exception):
+    pass
+
+
 class Queue:
     def __init__(self, root):
         self.root = root
@@ -97,6 +102,9 @@ class Queue:
         self.limit = 0
         self.accepted = []
         self.resolutions = []
+        self.auto_rebase = False
+        self.rebase_preference = None
+        self.closing = False
         self.processes = {}
         self.sha = None
         self.check = dict(state="Unchecked")
@@ -108,7 +116,7 @@ class Queue:
                 job.update(state="Conflict")
             if job["state"] == "Accepted":
                 job.update(state="Review")
-            if job["state"] in ("Working", "Merging"):
+            if job["state"] in ("Working", "Merging", "Rebasing"):
                 job.update(state="Failed", error="Interrupted. Inspect the worktree before retrying.")
         self.save()
 
@@ -141,6 +149,7 @@ class Queue:
             used = {j["title"] for j in self.jobs.values() if j["state"] != "Skipped"}
             data = dict(main=sha, scores=self.scores, gaps=[g for g in self.gaps if g not in used],
                         limit=self.limit, resolver=True, cancelQueued=True, config=CONFIG, jobs=jobs)
+            data["autoRebase"] = self.auto_rebase
             data["check"] = self.check.copy()
             if self.check.get("sha"):
                 if self.check["sha"] != sha and self.check["state"] != "Running":
@@ -175,7 +184,10 @@ class Queue:
                 self.check = dict(state="Running", sha=sha)
                 threading.Thread(target=self.check_main, args=(sha,)).start()
                 return
-            if action == "cancelQueued":
+            if action == "autoRebase":
+                self.auto_rebase = req["enabled"] is True
+                self.rebase_preference = self.auto_rebase
+            elif action == "cancelQueued":
                 for key in req["ids"]:
                     job = self.jobs.get(key)
                     if job and job["state"] == "Queued":
@@ -189,6 +201,8 @@ class Queue:
                 effort = req.get("effort", CONFIG["effort"])
                 if model not in CONFIG["models"] or effort not in CONFIG["efforts"]:
                     raise ValueError("Choose a configured model and effort.")
+                if limit and self.rebase_preference is None:
+                    self.auto_rebase = True
                 self.limit = limit
                 for title in titles:
                     if any(j["title"] == title and j["state"] != "Skipped" for j in self.jobs.values()):
@@ -208,7 +222,7 @@ class Queue:
                     job.update(state="Review", conflict=False, error="",
                                commit=git(tree, "rev-parse", "HEAD"),
                                notes="Manually resolved. No additional checks ran.\n\n" + job.get("notes", ""))
-                    self.save()
+                    self.schedule()
                     return
                 elif action == "accept" and state == "Review" and req["commit"] == job["commit"]:
                     clean_main(self.root)
@@ -255,26 +269,55 @@ class Queue:
         if p and p.poll() is None:
             os.killpg(p.pid, signal.SIGTERM)
 
+    def refresh_reviews(self):
+        """Coalesce a burst of approvals before refreshing unapproved work."""
+        with self.lock:
+            if not self.auto_rebase or self.closing or self.accepted:
+                return
+            jobs = self.jobs.values()
+            if any(j["state"] == "Merging" for j in jobs):
+                return
+            slots = 3 - sum(j["state"] == "Rebasing" for j in jobs)
+            pending = [j for j in jobs if j["state"] == "Review" and j.get("commit")
+                       and j.get("base") and not j.get("error")]
+            if slots <= 0 or not pending:
+                return
+            base = git(self.root, "rev-parse", "refs/heads/main")
+            stale = [j for j in pending if j["base"] != base][:slots]
+            for job in stale:
+                job.update(state="Rebasing", target=base, phase="Checking worktree")
+            if stale:
+                self.save()
+                for job in stale:
+                    threading.Thread(target=self.rebase, args=(job, base)).start()
+
     def schedule(self):
         if self.accepted and self.check["state"] != "Running" and not any(j["state"] == "Merging" for j in self.jobs.values()):
             job = self.accepted.pop(0)
             job.update(state="Merging")
             threading.Thread(target=self.merge, args=(job,)).start()
         workers = [j for j in self.jobs.values() if j["state"] == "Working"]
-        if self.resolutions and not any(j.get("conflict") for j in workers):
+        # One dedicated resolver plus idle feature slots, never more than limit+1.
+        resolving = any(j.get("conflict") for j in workers)
+        slots = max(0, self.limit - len(workers) + int(resolving))
+        capacity = slots + int(not resolving)
+        while self.resolutions and capacity:
             job = self.resolutions.pop(0)
             job.update(state="Working", cancelled=False)
             threading.Thread(target=self.work, args=(job,)).start()
-        slots = self.limit - sum(not j.get("conflict") for j in workers)
+            capacity -= 1
+        slots = min(slots, capacity)
         for job in self.jobs.values():
             if slots > 0 and job["state"] == "Queued":
                 job.update(state="Working", cancelled=False)
                 threading.Thread(target=self.work, args=(job,)).start()
                 slots -= 1
         self.save()
+        self.refresh_reviews()
 
     def finish(self, job, state, **fields):
         with self.lock:
+            job.pop("phase", None)
             job.update(state=state, **fields)
             self.schedule()
 
@@ -297,7 +340,9 @@ class Queue:
 HEAD is main. Keep both features. Inspect the unmerged paths and staged changes.
 For pre-migration patches, move flag additions from handlers.py and parser.zig
 into the corresponding registrations JSON (flags and allow_false) if present.
-Run task compat:generate after resolving inputs. Verify the affected behavior.
+Resolve only the conflicting changes. Do not run Zig, tests, kernel builds or
+provisioning. The queue regenerates tables and reports. Missing runtime tests
+are not a blocker. Report the resolution and any outstanding verification.
 """
             else:
                 prompt = f"""Implement exactly this Wick compatibility gap: {job['title']}
@@ -341,6 +386,9 @@ If blocked or incomplete begin with BLOCKED instead.
                 raise ValueError(subject + "\n" + notes or "Missing agent response")
             if git(tree, "rev-parse", "HEAD") != head or git(tree, "branch", "--show-current"):
                 raise ValueError("Agent changed Git HEAD.")
+            if job.get("conflict"):
+                with (self.home / (key + ".log")).open("ab") as log:
+                    self.regenerate(tree, log)
             git(tree, "add", "-A")
             git(tree, "diff", "--cached", "--check", job["base"])
             if not git(tree, "diff", "--cached", "--name-only", job["base"]):
@@ -352,11 +400,22 @@ If blocked or incomplete begin with BLOCKED instead.
         except Exception as e:
             self.finish(job, "Failed", error=str(e))
 
+    def regenerate(self, tree, log):
+        subprocess.run(["task", "compat:generate"], cwd=tree, stdout=log, stderr=log, check=True)
+
+    def phase(self, job, base, message):
+        with self.lock:
+            job.update(target=base, phase=message)
+
     def replay(self, job, tree, base, log):
         previous = job["commit"]
+        if (git(tree, "branch", "--show-current") or git(tree, "rev-parse", "HEAD") != previous
+                or git(tree, "rev-parse", "HEAD^") != job["base"] or git(tree, "status", "--porcelain")):
+            raise ValueError("Worktree changed. Inspect it before rebasing.")
+        self.phase(job, base, "Applying feature commit")
         git(tree, "switch", "--detach", base)
         with self.lock:
-            job.update(base=base, conflict=True)
+            job.update(base=base)
             self.save()
         conflicts = set()
         try:
@@ -380,14 +439,36 @@ If blocked or incomplete begin with BLOCKED instead.
         if generated:
             git(tree, "restore", "--source=HEAD", "--staged", "--worktree", "--", *sorted(generated))
         if conflicts - generated:
-            raise ValueError("Conflicts in " + ", ".join(sorted(conflicts - generated)))
-        subprocess.run(["task", "compat:generate"], cwd=tree, stdout=log, stderr=log, check=True)
+            raise SourceConflict("Conflicts in " + ", ".join(sorted(conflicts - generated)))
+        self.phase(job, base, "Refreshing compatibility tables")
+        self.regenerate(tree, log)
+        self.phase(job, base, "Saving rebased commit")
         git(tree, "add", "-u")
         git(tree, "diff", "--cached", "--check")
         git(tree, "commit", "-C", previous)
         with self.lock:
             job.update(commit=git(tree, "rev-parse", "HEAD"), conflict=False)
             self.save()
+
+    def source_conflict(self, job, error):
+        with self.lock:
+            job.update(conflict=True)
+            if self.auto_rebase and not self.closing:
+                self.resolutions.append(job)
+                self.finish(job, "Waiting", error=str(error))
+            else:
+                self.finish(job, "Conflict", error=str(error))
+
+    def rebase(self, job, base):
+        try:
+            with (self.home / (job["id"] + ".log")).open("ab") as log:
+                self.replay(job, Path(job["path"]), base, log)
+        except SourceConflict as e:
+            self.source_conflict(job, e)
+        except Exception as e:
+            self.finish(job, "Failed", error=str(e))
+        else:
+            self.finish(job, "Review", error="")
 
     def merge(self, job):
         tree = Path(job["path"])
@@ -403,6 +484,9 @@ If blocked or incomplete begin with BLOCKED instead.
             if git(tree, "rev-parse", "HEAD") != job["commit"] or git(tree, "status", "--porcelain"):
                 raise ValueError("Worktree changed during merge.")
             git(self.root, "merge", "--ff-only", job["commit"])
+        except SourceConflict as e:
+            self.source_conflict(job, e)
+            return
         except Exception as e:
             self.finish(job, "Conflict" if job.get("conflict") else "Review", error=str(e))
             return
@@ -460,16 +544,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(json.dumps({"error": str(e)}).encode(), code=400)
 
 
+class QueueServer(http.server.ThreadingHTTPServer):
+    next_refresh = 0
+
+    def service_actions(self):
+        # Also notice main advancing outside the dashboard, even with no tab open.
+        now = time.monotonic()
+        if now < self.next_refresh:
+            return
+        self.next_refresh = now + 1
+        try:
+            self.queue.refresh_reviews()
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            print(f"Could not refresh reviews: {e}", file=sys.stderr)
+
+
 def serve(root, port):
     queue = Queue(root)
-    with http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+    with QueueServer(("127.0.0.1", port), Handler) as server:
         server.queue = queue
         server.local = f"127.0.0.1:{server.server_port}"
         print("http://" + server.local, flush=True)
         try:
-            server.serve_forever()
+            server.serve_forever(poll_interval=2)
         except KeyboardInterrupt:
             with queue.lock:
+                queue.closing = True
                 queue.limit = 0
                 for job in queue.accepted:
                     job.update(state="Review")
