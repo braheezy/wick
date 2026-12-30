@@ -1,4 +1,4 @@
-"""Check inclusive Compose log cutoffs on a disposable Wick engine."""
+"""Check inclusive since and exclusive until cutoffs on a disposable Wick engine."""
 import os
 from pathlib import Path
 import select
@@ -54,6 +54,19 @@ def exercise(binary, home):
         assert run(*stack, "logs", "app", "--tail=2", "--index=1", "--since", unix) == "app-1 | after\n"
         assert run(*stack, "logs", "--since=1h", "--no-log-prefix") == "before\nafter\n"
         assert run(*stack, "logs", "--since=2100-01-01T00:00:00Z") == ""
+        assert run(*stack, "logs", "--until", stamp, "--no-log-prefix") == "before\n"
+        assert run(*stack, "logs", "--until=" + unix, "--no-log-prefix") == "before\n"
+        assert run(*stack, "logs", "--until=1h", "--no-log-prefix") == ""
+        assert run(*stack, "logs", "--since=" + unix, "--until=" + stamp, "--no-log-prefix") == ""
+        # A future cutoff must close a silent follower while the service is still running.
+        end = time.time_ns() + 2 * 10**9
+        end_time = f"{end // 10**9}.{end % 10**9:09d}"
+        args = [*stack, "logs", "-f", "--no-log-prefix", f"--until={end_time}"]
+        result = subprocess.run(args, cwd=home, env=env, timeout=10,
+                                capture_output=True, text=True)
+        assert result.returncode == 0 and result.stdout == "before\nafter\n", result
+        assert time.time_ns() >= end
+        run(*stack, "exec", "-T", "app", "true")
         args = [*stack, "logs", "-f", "--no-log-prefix", f"--since={stamp}", "app"]
         with subprocess.Popen(args, cwd=home, env=env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:

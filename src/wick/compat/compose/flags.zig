@@ -605,7 +605,7 @@ pub const tables = [_]Table{
             .{ .id = .since, .handled = true },
             .{ .id = .tail, .handled = true, .short = 'n' },
             .{ .id = .timestamps, .kind = .boolean, .handled = true, .short = 't' },
-            .{ .id = .until },
+            .{ .id = .until, .handled = true },
         },
     },
     .{

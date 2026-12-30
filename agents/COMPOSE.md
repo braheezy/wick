@@ -830,15 +830,19 @@ ExecInspect, ContainerAttach and ContainerWait.
   concurrently. `--dry-run` before or after `logs` still reads the Engine
   and streams output, as in Docker Compose v5.8.1. Explicit `--dry-run=false`
   remains unsupported. `--since TIME` includes lines at or after a shared cutoff.
+  `--until TIME` excludes lines at or after its cutoff and ends live following
+  when that time arrives. Both filters can be combined.
   Use a duration such as `42m` or `1h30m`, nonnegative Unix seconds, or a UTC
   timestamp ending in `Z` copied from `logs -t`. Timestamps accept up to nine
-  fractional digits. Local dates, numeric zone offsets and `--until` remain
-  unsupported. Use `--index N`, `--tail N`, `-t` for timestamps or
-  `--no-log-prefix`. Terminal labels align as in foreground `up`. Use
+  fractional digits. Local dates and numeric zone offsets remain unsupported.
+  Use `--index N`, `--tail N`, `-t` for timestamps or `--no-log-prefix`.
+  Terminal labels align as in foreground `up`. Use
   `--no-color` for monochrome labels or `wick compose --progress=json logs`
   for [base64 stream events](PROGRESS.md). Redirected text keeps the plain
   `service-1 | ` prefix. The pool permits 32 simultaneous live log subscriptions.
-  Interrupting the reader leaves the services running.
+  Interrupting the reader leaves the services running. The disposable socket
+  regression is `src/wick/harness/compose_logs_until_test.py`. The runtime
+  cutoff regression is `src/wick/harness/compose_logs_since_test.py`.
 - `exec` selects replica 1 unless given `--index N`. When stdin and stdout
   are terminals, Wick resolves the container and shares the Zig terminal path
   with `wick exec -it` for raw mode, resize and restoration.

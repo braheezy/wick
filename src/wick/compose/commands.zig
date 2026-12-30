@@ -26,6 +26,7 @@ pub const Options = struct {
     timestamps: bool = false,
     tail: Str = "all",
     since_ns: ?u64 = null,
+    until_ns: ?u64 = null,
     index: ?u16 = null,
     argv: []const Str = &.{},
     entrypoint: ?std.json.Value = null,
@@ -82,6 +83,7 @@ pub const Options = struct {
                 .@"no-color" => self.no_color = true,
                 .timestamps => self.timestamps = true,
                 .since => self.since_ns = try @import("log_since.zig").parse(value),
+                .until => self.until_ns = try @import("log_since.zig").parse(value),
                 .tail => {
                     if (!eq(value, "all")) _ = try decimal(u32, value);
                     self.tail = value;
@@ -377,6 +379,10 @@ test "compose command validation stops at the guest command" {
         .{ .logs, &.{"--tail=1&follow=true"} },
         .{ .logs, &.{"--since=1&follow=true"} },
         .{ .logs, &.{"--since="} },
+        .{ .logs, &.{"--until=1&follow=true"} },
+        .{ .logs, &.{"--until="} },
+        .{ .logs, &.{"--until"} },
+        .{ .logs, &.{"--until=1.1234567890"} },
         .{ .ps, &.{"--status=bad"} },
     }) |case| {
         var invalid: Options = .{};

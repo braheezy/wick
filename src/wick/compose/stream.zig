@@ -164,13 +164,22 @@ pub fn follow(
     }
     const since_ns = if (live) |session| session.since else opts.since_ns;
     const second = std.time.ns_per_s;
-    const extra = if (since_ns) |ns| try std.fmt.allocPrint(arena, "&since={d}.{d:0>9}{s}", .{
+    const since_query = if (since_ns) |ns| try std.fmt.allocPrint(arena, "&since={d}.{d:0>9}{s}", .{
         ns / second, ns % second, if (live != null) "&wick_retries=1" else "",
     }) else "";
+    const until_query = if (opts.until_ns) |ns| try std.fmt.allocPrint(
+        arena,
+        "&until={d}.{d:0>9}",
+        .{ ns / second, ns % second },
+    ) else "";
     var width: usize = 0;
     for (sources) |s| width = @max(width, s.service.len + 1 + std.fmt.count("{d}", .{s.number}));
     for (sources, fds[0..sources.len], decoders) |source, *entry, *decoder| {
-        const route = try std.fmt.allocPrint(arena, "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}", .{ source.id, opts.follow, opts.timestamps, opts.tail, extra });
+        const route = try std.fmt.allocPrint(
+            arena,
+            "/containers/{s}/logs?stdout=1&stderr=1&follow={}&timestamps={}&tail={s}{s}{s}",
+            .{ source.id, opts.follow, opts.timestamps, opts.tail, since_query, until_query },
+        );
         entry.* = .{ .fd = try response.open(path, "GET", route, "", 200), .events = std.c.POLL.IN };
         opened += 1;
         decoder.* = .{ .filter = input, .service = source.service };

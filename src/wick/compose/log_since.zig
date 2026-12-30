@@ -1,4 +1,4 @@
-// Compose 5.8.1 cmd/compose/logs.go --since and Engine v1.52 ContainerLogs.
+// Compose 5.8.1 cmd/compose/logs.go --since and --until and Engine v1.52 ContainerLogs.
 // Resolve relative time once so all selected replicas share the same cutoff.
 const std = @import("std");
 const c = @import("c");
