@@ -118,6 +118,8 @@ def details(data):
         "groups are excluded. Docker build flags count when accepted by the Buildx build parser.",
         "Compose YAML counts each named property at its schema definition, including nested keys.",
         "Bake counts target attributes only. Ignored keys receive no credit.", "",
+        "Docker start --checkpoint is CLI forwarding only. The managed engine rejects restoration.",
+        "See [checkpoint start](CLI.md#docker-checkpoint-start).", "",
         "## Deliberately unsupported features", "",
         "Wick targets local Linux containers in a managed VM on Apple Silicon Macs.",
         "Entries marked **excluded** remain in the totals and receive no credit.",

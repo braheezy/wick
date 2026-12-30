@@ -1349,7 +1349,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .attach, .kind = .boolean, .handled = true, .short = 'a' },
-            .{ .id = .checkpoint },
+            .{ .id = .checkpoint, .handled = true },
             .{ .id = .@"checkpoint-dir" },
             .{ .id = .@"detach-keys" },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
@@ -3158,7 +3158,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .attach, .kind = .boolean, .handled = true, .short = 'a' },
-            .{ .id = .checkpoint },
+            .{ .id = .checkpoint, .handled = true },
             .{ .id = .@"checkpoint-dir" },
             .{ .id = .@"detach-keys" },
             .{ .id = .help, .kind = .boolean, .short = 'h' },

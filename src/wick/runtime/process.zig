@@ -171,7 +171,7 @@ pub fn attach(
     attachment: @import("../compat/docker.zig").Attachment,
     r: *client.Response,
 ) !u8 {
-    return attachContainer(a, path, attachment, r, false) catch |err| {
+    return attachContainer(a, path, attachment, r, null) catch |err| {
         if (err != error.Detached) return err;
         // Docker CLI v29.10.2 attach reports the escape after restoring the TTY.
         try client.writeAll(2, "read escape sequence\n");
@@ -184,7 +184,7 @@ pub fn startAttached(a: A, path: Str, attachment: @import("../compat/docker.zig"
         .target = attachment.target,
         .interactive = attachment.interactive,
         .keys = "",
-    }, r, true);
+    }, r, try @import("docker.zig").startAction(a, attachment.checkpoint));
 }
 
 fn attachContainer(
@@ -192,7 +192,7 @@ fn attachContainer(
     path: Str,
     attachment: @import("../compat/docker.zig").Attachment,
     r: *client.Response,
-    start: bool,
+    start: ?Str,
 ) !u8 {
     const name = attachment.target;
     try @import("docker.zig").validateName(name);
@@ -307,13 +307,13 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
         .policy = o.pull_policy,
         .cidfile = metadata.cidfile,
     }, r, env);
-    if (!create and !o.detach) return o.foreground(a, path, &id, r, true);
+    if (!create and !o.detach) return o.foreground(a, path, &id, r, "/start");
     if (!create) _ = c.close(try r.post(path, &id, "/start", "", 204));
     try client.writeAll(1, try fmt(a, "{s}\n", .{&id}));
     return 0;
 }
 
-pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, start: bool) !u8 {
+pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, start: ?Str) !u8 {
     const prefix = try fmt(a, "/containers/{s}", .{id});
     const proxy = if (o.sig_proxy and !o.tty)
         try @import("signal_proxy.zig").init(a, path, id)
@@ -330,14 +330,15 @@ pub fn foreground(o: Options, a: A, path: Str, id: Str, r: *client.Response, sta
     wait.* = .{};
     const condition = if (o.remove)
         "/wait?condition=removed"
-    else if (start)
+    else if (start != null)
         "/wait?condition=next-exit"
     else
         "/wait?condition=not-running";
     const waiter = try wait.post(path, id, condition, "", 200);
     defer _ = c.close(waiter);
-    if (start) {
-        if (r.post(path, id, "/start", "", 204)) |started| {
+    if (start) |action| {
+        const route = try fmt(a, "{s}{s}", .{ prefix, action });
+        if (r.open(path, "POST", route, "", 204)) |started| {
             _ = c.close(started);
         } else |err| {
             // Another client may have started the slot after attachment.

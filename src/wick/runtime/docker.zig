@@ -99,7 +99,7 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
         .start => {
             if (invocation.start_attachment) |attachment|
                 std.process.exit(try @import("process.zig").startAttached(a, path, attachment, r));
-            try lifecycle(a, path, list, r);
+            try startDetached(a, path, invocation.args[1..], r);
         },
         .rm => try removeContainers(a, path, invocation.args[1..], r),
         .stop, .restart, .pause, .unpause, .kill => try lifecycle(a, path, list, r),
@@ -160,6 +160,30 @@ fn removeContainers(a: A, path: Str, args: []const [:0]const u8, r: *client.Resp
         try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
     }
     if (rejected) return error.RequestRejected;
+}
+
+// Docker CLI v29.10.2 container/start.go RunStart and Moby client ContainerStart.
+pub fn startAction(a: A, checkpoint: Str) !Str {
+    if (checkpoint.len == 0) return "/start";
+    return fmt(a, "/start?checkpoint={s}", .{try @import("util.zig").encode(a, checkpoint)});
+}
+
+fn startDetached(a: A, path: Str, args: []const [:0]const u8, r: *client.Response) !void {
+    var names: std.ArrayList([:0]const u8) = .empty;
+    const options = try @import("../compat/parser.zig").Docker.parse(.start, a, args, &names);
+    if (names.items.len == 0) return error.MissingTarget;
+    const checkpoint = options.checkpoint orelse "";
+    const action = try startAction(a, checkpoint);
+    for (names.items) |name| try validateName(name);
+    for (names.items) |name| {
+        const route = try fmt(a, "/containers/{s}{s}", .{ name, action });
+        _ = r.request(path, "POST", route, 204) catch |err| {
+            // ContainerStart also reports an already running container with 304.
+            if (checkpoint.len != 0 and r.status == 304) return;
+            return err;
+        };
+        if (checkpoint.len == 0) try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
+    }
 }
 
 fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {

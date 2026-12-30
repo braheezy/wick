@@ -36,6 +36,7 @@ pub const Attachment = struct {
 pub const StartAttachment = struct {
     target: Str,
     interactive: bool,
+    checkpoint: Str,
 };
 
 // Docker CLI v29.10.2 container/opts.go validateAttach and parse.
@@ -246,9 +247,11 @@ fn startAttachment(arena: std.mem.Allocator, target: schema.Command, args: Args)
     var names: std.ArrayList(Text) = .empty;
     const options = try Scanner.parse(.start, arena, args, &names);
     const interactive = options.interactive orelse false;
+    const checkpoint = options.checkpoint orelse "";
+    if (checkpoint.len != 0 and names.items.len != 1) return error.ExpectedContainer;
     if (!interactive and !(options.attach orelse false)) return null;
     if (names.items.len != 1) return error.ExpectedContainer;
-    return .{ .target = names.items[0], .interactive = interactive };
+    return .{ .target = names.items[0], .interactive = interactive, .checkpoint = checkpoint };
 }
 
 fn collectKeyValue(
@@ -458,6 +461,28 @@ test "Docker start attachment flags require one target across aliases" {
     try t.expect((try parse(a, &.{ "start", "first", "second" })).start_attachment == null);
     try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "-a", "first", "second" }));
     try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "-i" }));
+}
+
+test "Docker checkpoint starts allow exactly one container and final flag wins" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const attached = try parse(a, &.{
+        "container", "start", "--checkpoint=first", "demo", "-a", "--checkpoint", "final",
+    });
+    try t.expectEqualStrings("final", attached.start_attachment.?.checkpoint);
+    try t.expectError(error.ExpectedContainer, parse(a, &.{
+        "start", "--checkpoint=saved", "first", "second",
+    }));
+    try t.expectError(error.ExpectedContainer, parse(a, &.{ "start", "--checkpoint=saved" }));
+    const normal = try parse(a, &.{
+        "start", "--checkpoint=saved", "--checkpoint=", "first", "second",
+    });
+    try t.expect(normal.start_attachment == null);
+    try t.expectError(error.NotYetSupported, parse(a, &.{
+        "start", "--checkpoint-dir=custom", "demo",
+    }));
 }
 
 test "Docker attach keys use the final flag and remain scoped to attach" {

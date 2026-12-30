@@ -1054,6 +1054,23 @@ fn removeContainer(self: *Server, fd: i32, request: Request) !void {
     return unknownEndpoint(fd);
 }
 
+// Moby client v0.6.3 container_start.go (ContainerStart) sends the experimental
+// checkpoint parameter to request process restoration. Reject before scheduling.
+fn checkpointRequested(path: []const u8) bool {
+    const at = std.mem.indexOfScalar(u8, path, '?') orelse return false;
+    var fields = std.mem.splitScalar(u8, path[at + 1 ..], '&');
+    while (fields.next()) |field| {
+        const key = std.mem.sliceTo(field, '=');
+        if (key.len == field.len or key.len + 1 == field.len) continue;
+        var decoded: ["checkpoint".len * 3]u8 = undefined;
+        if (key.len > decoded.len) continue;
+        @memcpy(decoded[0..key.len], key);
+        if (std.mem.eql(u8, std.Uri.percentDecodeInPlace(decoded[0..key.len]), "checkpoint"))
+            return true;
+    }
+    return false;
+}
+
 fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8, post: bool) !void {
     std.debug.assert(self.state != .empty);
     if (std.mem.eql(u8, request.method, "DELETE")) {
@@ -1074,6 +1091,8 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
         return self.finishReplacement(fd, request.path);
     const starting = post and std.mem.eql(u8, action, "/start");
     const restarting = post and std.mem.eql(u8, action, "/restart");
+    if (starting and checkpointRequested(request.path))
+        return respond(fd, "400 Bad Request", "{\"message\":\"checkpoint restoration is unsupported\"}");
     if ((starting or restarting) and self.detached.labels.external == .replacement)
         return respond(fd, "409 Conflict", "{\"message\":\"replacement pending rename\"}");
     const resume_root = self.state == .exited and (starting or restarting);
@@ -1092,6 +1111,42 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
     if ((starting and self.state == .created) or resume_root)
         return self.startContainer(fd, resume_root, request.extract);
     return unknownEndpoint(fd);
+}
+
+test "checkpoint start rejects restoration before lifecycle changes" {
+    const t = std.testing;
+    try t.expect(!checkpointRequested("/containers/demo/start"));
+    try t.expect(!checkpointRequested("/containers/demo/start?checkpoint="));
+    try t.expect(!checkpointRequested("/containers/demo/start?checkpoint"));
+    try t.expect(!checkpointRequested("/containers/demo/start?other=checkpoint"));
+    try t.expect(checkpointRequested("/containers/demo/start?checkpoint=saved"));
+    try t.expect(checkpointRequested("/containers/demo/start?x=1&%63heckpoint=saved"));
+    try t.expect(checkpointRequested("/containers/demo/start?checkpoint=&checkpoint=saved"));
+    const server = try t.allocator.create(Server);
+    defer t.allocator.destroy(server);
+    server.* = .{ .listener = -1, .state = .created };
+    server.detached = try Detached.init("/containers/create?name=demo", "alpine");
+    for ([_]@TypeOf(server.state){ .created, .exited, .running }) |state| {
+        server.state = state;
+        var sockets: [2]i32 = undefined;
+        try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &sockets));
+        defer close(sockets[0]);
+        defer close(sockets[1]);
+        try server.handle(sockets[0], .{
+            .method = "POST",
+            .path = "/containers/demo/start?checkpoint=saved",
+            .body = "",
+        });
+        try t.expectEqual(state, server.state);
+        try t.expect(!server.start_pending);
+        try t.expect(server.preparation == null);
+        var response: [512]u8 = undefined;
+        const count = c.read(sockets[1], &response, response.len);
+        try t.expect(count > 0);
+        const received = response[0..@intCast(count)];
+        try t.expect(std.mem.startsWith(u8, received, "HTTP/1.1 400"));
+        try t.expect(std.mem.indexOf(u8, received, "checkpoint restoration is unsupported") != null);
+    }
 }
 
 test "slot routing and container actions require a complete path component" {

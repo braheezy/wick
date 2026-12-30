@@ -590,7 +590,8 @@ pub const Response = struct {
         // a large disk-backed root can also outlast a metadata RPC.
         const image_work = std.mem.startsWith(u8, route, "/images/create?") or
             std.mem.startsWith(u8, route, "/containers/create") or
-            (std.mem.startsWith(u8, route, "/containers/") and std.mem.endsWith(u8, route, "/start"));
+            (std.mem.startsWith(u8, route, "/containers/") and
+                std.mem.endsWith(u8, std.mem.sliceTo(route, '?'), "/start"));
         for ([_]i32{ c.SO_RCVTIMEO, c.SO_SNDTIMEO }) |option| {
             if (option == c.SO_RCVTIMEO and image_work) continue;
             const timeout = c.struct_timeval{ .tv_sec = if (option == c.SO_RCVTIMEO) self.receive_timeout_s else 20, .tv_usec = 0 };

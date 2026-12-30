@@ -375,6 +375,22 @@ Run `python3 -B src/wick/harness/docker_start_attach_test.py zig-out/bin/wick`
 with a signed runtime to compare both Docker clients and verify failed
 start recovery.
 
+### Docker checkpoint start
+
+Both `wick start --checkpoint NAME CONTAINER` and its container alias
+forward the checkpoint name on the ContainerStart request, including
+attached starts. A nonempty checkpoint requires a single container.
+Detached checkpoint starts are silent on success, matching Docker CLI
+29.10.2 (`cli/command/container/start.go`). An empty checkpoint uses
+ordinary start semantics. Custom checkpoint directories remain unsupported.
+
+The Wick engine has no process checkpoint restoration backend. It rejects
+nonempty checkpoint requests before starting or changing the container.
+The flag is usable with a checkpoint-capable Engine API server over a
+Unix socket. Run
+`python3 -B src/wick/harness/docker_start_checkpoint_test.py zig-out/bin/wick`
+for socket-level request and cleanup checks.
+
 ### Docker attach detach keys
 
 `wick attach --detach-keys=ctrl-a,b CONTAINER` and its container alias

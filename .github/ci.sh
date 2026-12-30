@@ -38,6 +38,7 @@ python3 -B src/wick/harness/log_details_test.py zig-out/bin/wick
 python3 -B src/wick/harness/registry_test.py zig-out/bin/wick
 python3 -B src/wick/harness/run_cidfile_test.py zig-out/bin/wick
 python3 -B src/wick/harness/docker_attach_detach_keys_test.py zig-out/bin/wick
+python3 -B src/wick/harness/docker_start_checkpoint_test.py zig-out/bin/wick
 python3 -B src/wick/harness/docker_attach_sig_proxy_test.py zig-out/bin/wick
 python3 -B src/wick/harness/docker_exec_detach_keys_test.py zig-out/bin/wick
 
