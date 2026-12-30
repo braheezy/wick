@@ -3,7 +3,7 @@
 # A handler accepts at least one form. Values and combinations remain policy.
 COMPOSE = {
     "global": "dry-run env-file file parallel profile progress project-name",
-    "build": "build-arg builder dry-run no-cache print progress pull with-dependencies",
+    "build": "build-arg builder check dry-run no-cache print progress pull with-dependencies",
     "config": "dry-run format images networks no-env-resolution output profiles quiet services volumes",
     "down": "dry-run remove-orphans timeout volumes",
     "exec": "env index no-tty user workdir",

@@ -235,6 +235,39 @@ fn solveOnce(req: *Request, endpoint: Str, builder: Str, status_code: *u16) !u.V
     }
     try progress.logs.finish(progress.target);
     var output = result orelse return error.MissingResult;
+    if (req.check) return history(req, endpoint, &ref);
     try u.put(a, &output, "buildx.build.ref", .{ .string = try u.fmt(a, "{s}/{s}", .{ builder, &ref }) });
     return output;
+}
+
+// BuildKit v0.26.2 solver/llbsolver/solver.go records all frontend metadata
+// in history. SolveResponse forwards only keys prefixed with "frontend.".
+fn history(req: *Request, endpoint: Str, ref: Str) !u.V {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    var ctl = try open(scratch.allocator(), endpoint);
+    defer ctl.close();
+    var body = p.Encode{ .a = scratch.allocator() };
+    try body.put(t.BuildHistoryRequest.Ref, ref);
+    try body.num(t.BuildHistoryRequest.EarlyExit, 1);
+    const previous = active_socket.swap(ctl.fd, .acq_rel);
+    defer active_socket.store(previous, .release);
+    try ctl.request(1, t.Control.ListenBuildHistory, body.data(), "");
+    var result: ?u.V = null;
+    while (!ctl.streams[0].done) {
+        try ctl.flush();
+        try ctl.read();
+        while (try ctl.h.next()) |raw| {
+            defer ctl.h.finish(raw);
+            const stream = try ctl.accept(raw) orelse continue;
+            while (try stream.rpc.message()) |data| {
+                defer H2.discard(&stream.rpc.rx, data.len + 5);
+                if (try @import("lint.zig").historyRecord(req.a, data, ref)) |metadata| {
+                    if (result != null) return error.DuplicateBuildHistory;
+                    result = metadata;
+                }
+            }
+        }
+    }
+    return result orelse error.MissingBuildHistory;
 }

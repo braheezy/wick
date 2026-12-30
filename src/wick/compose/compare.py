@@ -965,6 +965,11 @@ services:
     target = json.loads(result)["target"]["svc-0-app"]
     assert target["args"] == {"WICK_TEST_PASS": "project", "TAG": "3", "WICK_TEST_SHELL": "shell"}
     assert 'echo "$HOME"' in target["dockerfile-inline"]
+    for flag, expected in (("--check", "lint"), ("--check=false", None)):
+        for cli in (docker, wick):
+            doc = json.loads(invoke(cli, ["build", "--print", flag, "app"], cwd))
+            target = next(iter(doc["target"].values()))
+            assert target.get("call") == expected, (cli, flag, target)
     file.write_text("""name: demo
 services:
   tool:

@@ -45,6 +45,23 @@ message CacheOptionsEntry {
 message SolveResponse {
     map<string, string> ExporterResponse = 1;
 }
+message BuildHistoryRequest {
+    string Ref = 2;
+    bool EarlyExit = 3;
+}
+enum BuildHistoryEventType {
+    STARTED = 0;
+    COMPLETE = 1;
+    DELETED = 2;
+}
+message BuildHistoryEvent {
+    BuildHistoryEventType type = 1;
+    BuildHistoryRecord record = 2;
+}
+message BuildHistoryRecord {
+    string Ref = 1;
+    map<string, string> ExporterResponse = 9;
+}
 message StatusRequest {
     string Ref = 1;
 }

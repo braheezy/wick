@@ -7,7 +7,7 @@ const eq = std.mem.eql;
 pub fn main(init: std.process.Init) !void {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(schema, &digest, .{});
-    if (!eq(u8, &std.fmt.bytesToHex(digest, .lower), "5decfe965f1ea8b80eca65b12ba27986c5ca32883dd3b06b2d4beb135b8fd861")) return error.SchemaDrift;
+    if (!eq(u8, &std.fmt.bytesToHex(digest, .lower), "4454cb373d6c2db8822dd862ada9d74f1a6f93d9ba19a63b2c2939c63e4a458f")) return error.SchemaDrift;
     var buf: [4096]u8 = undefined;
     var writer = std.Io.File.stdout().writer(init.io, &buf);
     const out = &writer.interface;
@@ -39,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
         } else {
             const field = if (eq(u8, first, "repeated") or std.mem.startsWith(u8, first, "map<")) words.next() orelse return error.InvalidSchema else name;
             const id = try std.fmt.parseInt(u29, words.next() orelse return error.InvalidSchema, 10);
-            const scalar = std.meta.stringToEnum(enum { int32, int64, uint32, uint64, bool, PacketType, WriteAction }, first) != null;
+            const scalar = std.meta.stringToEnum(enum { int32, int64, uint32, uint64, bool, PacketType, WriteAction, BuildHistoryEventType }, first) != null;
             try out.print("pub const @\"{s}\":u32={d};\n", .{ field, @as(u32, id) * 8 + @as(u32, if (scalar) 0 else 2) });
         }
     }

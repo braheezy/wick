@@ -53,7 +53,7 @@ pub const compose = [_]Row{
     .{ .name = "cat", .summary = "Show Compose source with terminal highlighting", .syntax = "[-p | --no-page] [FILE]" },
     .{ .name = "config", .summary = "Validate or render the project", .syntax = "[--no-env-resolution] [-o FILE] [--format json | --services | --images | --profiles | -q]" },
     .{ .name = "plan", .summary = "Preview startup", .syntax = "[--offline] [--format text|json] [SERVICE...]" },
-    .{ .name = "build", .summary = "Build service images", .syntax = "[--builder NAME] [--with-dependencies] [--print] [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]" },
+    .{ .name = "build", .summary = "Build service images", .syntax = "[--builder NAME] [--with-dependencies] [--check] [--print] [--pull] [--no-cache] [--build-arg KEY=VALUE] [SERVICE...]" },
     .{ .name = "Lifecycle", .summary = "" },
     .{ .name = "watch", .summary = "Watch local files and update running services", .syntax = "[--no-up] [--quiet] [--prune] [SERVICE...]" },
     .{ .name = "up", .summary = "Create and start services", .syntax = "[OPTIONS] [SERVICE...]" },

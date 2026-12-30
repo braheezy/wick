@@ -411,7 +411,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .@"build-arg", .kind = .many, .handled = true },
             .{ .id = .builder, .handled = true },
-            .{ .id = .check, .kind = .boolean },
+            .{ .id = .check, .kind = .boolean, .handled = true },
             .{ .id = .compress, .kind = .boolean },
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
             .{ .id = .@"force-rm", .kind = .boolean },

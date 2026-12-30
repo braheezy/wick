@@ -17,6 +17,7 @@ pub const Options = struct {
     builder: ?Str = null,
     directory: Str = ".",
     print: bool = false,
+    check: bool = false,
     quiet: bool = false,
     progress_mode: ?Str = null,
     dry: bool = false,
@@ -44,6 +45,7 @@ pub const Options = struct {
                     self.progress_mode = token.value;
                 },
                 .print => self.print = true,
+                .check => self.check = eq(u8, arg, "true"),
                 .@"dry-run" => self.dry = true,
                 .@"with-dependencies" => self.dependencies = true,
                 .pull => self.pull = true,
@@ -169,6 +171,7 @@ pub fn document(arena: Allocator, project: Map, selection: Selection, opts: Opti
         try names.append(.{ .string = id });
         const build = service.object.get("build").?.object;
         var target: Map = .empty;
+        if (opts.check) try target.put(arena, "call", .{ .string = "lint" });
         if (build.get("secrets")) |grants| {
             const secrets = try @import("secrets.zig").descriptors(arena, project, grants);
             try target.put(arena, "secret", secrets);
@@ -284,6 +287,7 @@ pub const Solve = struct {
         const services = project.get("services").?.object;
         try @import("secrets.zig").preflight(project, &selection.selected, self.environ);
         const groups = Groups.init(services, selection);
+        if (self.opts.check and groups.linked) return error.UnsupportedLinkedBuildCheck;
         std.debug.assert(self.limit > 0 and groups.count > 0);
         if (!groups.linked or groups.count <= self.limit) {
             return self.invoke(bytes, !groups.linked, &.{});
@@ -306,16 +310,21 @@ pub const Solve = struct {
     fn invoke(self: Solve, bytes: Str, jobs_flag: bool, targets: []const Str) !void {
         const builder = @import("../builder/buildx.zig"){
             .eager = self.eager,
+            .check = self.opts.check,
             .environ = self.environ,
             .host = self.host,
             .builder = self.opts.builder,
             .directory = self.opts.directory,
         };
         var buf: [4]u8 = undefined;
-        const base = [_]Str{ "--load", "--file", "-" };
-        var argv: [base.len + 3 + model.services_max]Str = undefined;
+        const base = [_]Str{ "--file", "-" };
+        var argv: [base.len + 4 + model.services_max]Str = undefined;
         @memcpy(argv[0..base.len], &base);
         var count: usize = base.len;
+        if (!self.opts.check) {
+            argv[count] = "--load";
+            count += 1;
+        }
         if (self.opts.quiet) {
             argv[count] = "--quiet";
             count += 1;
@@ -417,4 +426,17 @@ test "two selected targets cannot overwrite the same canonical tag" {
     , .{ .fallback = "demo" })).object;
     const all = try Selection.explicit(project.get("services").?.object, .{});
     try std.testing.expectError(error.DuplicateBuildTag, document(arena, project, all, .{}));
+}
+
+test "build check boolean preserves selection and can be disabled" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var opts = Options{};
+    try opts.parse(arena, &.{ "api", "--check", "--with-dependencies" });
+    try std.testing.expect(opts.check and opts.dependencies);
+    try std.testing.expect(opts.names.contains("api"));
+    try opts.parse(arena, &.{"--check=false"});
+    try std.testing.expect(!opts.check);
+    try std.testing.expectError(error.Usage, opts.parse(arena, &.{"--check=invalid"}));
 }

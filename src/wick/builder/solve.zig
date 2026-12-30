@@ -14,6 +14,7 @@ const fmt = u.fmt;
 const eq = u.eq;
 const empty = V{ .object = .empty };
 const Solve = @This();
+check: bool = false,
 eager: ?*@import("../compose/eager.zig") = null,
 a: A,
 worker: Worker,
@@ -60,7 +61,7 @@ pub fn run(a: A, config: Buildx, cmd: profiles.Command, argv: []const Str, input
     const builder = try worker.select(cmd, preferred, argv);
     if (!building) return;
     const engine = std.mem.cutPrefix(u8, config.host, "unix://") orelse return error.ExpectedWickSocket;
-    var s = Solve{ .eager = config.eager, .a = a, .worker = worker, .opts = opts, .builder = builder, .engine = engine, .env = config.environ, .dir = config.directory };
+    var s = Solve{ .check = config.check, .eager = config.eager, .a = a, .worker = worker, .opts = opts, .builder = builder, .engine = engine, .env = config.environ, .dir = config.directory };
     try s.execute(targets);
     if (opts.@"metadata-file") |path| {
         const result = if (cmd == .build) u.get(s.results, "build") orelse return error.MissingResult else s.results;
@@ -77,6 +78,8 @@ fn execute(s: *Solve, targets: V) !void {
         const contexts = try u.map(u.get(item, "contexts") orelse empty);
         for (contexts.values()) |v| if (std.mem.cutPrefix(u8, try u.str(v), "target:")) |dep| try u.put(s.a, &needed, dep, .null);
     }
+    if (s.check and needed.object.count() != 0) return error.UnsupportedLinkedBuildCheck;
+    var failed = false;
     // The planner visits linked inputs first and rejects cycles before any solve.
     for (entries.keys(), entries.values(), 0..) |name, item, i| {
         const stage = try fmt(s.a, "{s}/{d}", .{ tmp, i });
@@ -98,11 +101,19 @@ fn execute(s: *Solve, targets: V) !void {
             if (task) |t| t.fail(err);
             return err;
         };
+        if (s.check) {
+            if (try @import("../buildkit/lint.zig").report(s.a, data)) {
+                if (task) |t| t.fail(error.BuildCheckFailed);
+                failed = true;
+                continue;
+            }
+        }
         if (task) |t| t.done();
         if (s.eager) |eager| eager.built(job.req.progress_name);
         try u.put(s.a, &s.results, name, data);
         if (layout) |path| try u.put(s.a, &s.layouts, name, .{ .string = path });
     }
+    if (failed) return error.BuildCheckFailed;
 }
 
 // Compose bake targets have a synthetic svc-<index>- prefix.
@@ -217,6 +228,10 @@ const Job = struct {
             const extra = @field(opts, key).items;
             for (try u.list(j.target, key)) |v| try j.provider(provider_kind, try spec(a, v));
             for (extra) |v| try j.provider(provider_kind, v);
+        }
+        if (s.check) {
+            try j.req.enableLint();
+            return @import("../buildkit/control.zig").solve(&j.req, s.worker.endpoint, s.builder);
         }
         const tar = try fmt(a, "{s}/image.tar", .{j.stage});
         const load = try j.outputs(tar);

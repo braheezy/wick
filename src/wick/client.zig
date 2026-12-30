@@ -634,6 +634,7 @@ test {
     _ = @import("buildkit/RegistryRetry.zig");
     _ = @import("buildkit/filter.zig");
     _ = @import("buildkit/request.zig");
+    _ = @import("buildkit/lint.zig");
     _ = @import("buildkit/session.zig");
     _ = @import("buildkit/content.zig");
     _ = @import("buildkit/proto.zig");

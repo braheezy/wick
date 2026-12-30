@@ -1519,6 +1519,7 @@ Dockerfiles for intermediate stages that should have no service.
 ```sh
 wick compose config --images
 wick compose build --print api
+wick compose build --check api
 wick compose --dry-run build api
 wick compose build --with-dependencies --build-arg MODE=test api
 wick compose up -d
@@ -1537,6 +1538,11 @@ wick compose up -d --no-build
   dependencies. `--pull` refreshes base images and `--no-cache` bypasses
   cached steps. Repeat `--build-arg KEY=VALUE` to override YAML values. A bare
   `--build-arg KEY` takes its value from the project environment.
+- `build --check` requests Dockerfile linting from BuildKit without running
+  build steps or exporting service images. Dockerfile warnings and errors fail
+  the command. Linked `service:` build contexts are currently unsupported in
+  check mode because Wick materializes their dependency images before a solve.
+  The worker must retain BuildKit build history for the lint result.
 - `up -d` uses local images and builds missing buildable services directly,
   including services with an explicit image. This is Wick's local-first
   policy. It skips context reads and Buildx entirely on a local hit. Use

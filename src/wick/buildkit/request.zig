@@ -25,6 +25,7 @@ exporters: std.ArrayList(Str) = .empty,
 cache: std.ArrayList(struct { import: bool, data: Str }) = .empty,
 imports: std.json.Array,
 quiet: bool = false,
+check: bool = false,
 progress_name: Str = "build",
 
 pub fn init(a: A, io: std.Io, env: std.process.Environ, directory: ?Str) Request {
@@ -164,6 +165,14 @@ pub fn cacheOption(r: *Request, import: bool, s: Str) !void {
     }
     try r.cache.append(r.a, .{ .import = import, .data = try f.encode(r.a, kind) });
 }
+// BuildKit v0.26.2 frontend/dockerui/requests.go: HandleSubrequest.
+pub fn enableLint(r: *Request) !void {
+    std.debug.assert(r.exporters.items.len == 0);
+    try r.opt("requestid", "frontend.lint");
+    try r.opt("frontend.caps", "moby.buildkit.frontend.subrequests");
+    r.check = true;
+}
+
 pub fn encode(r: *Request, ref: Str, session: Str) !Str {
     var out = p.Encode{ .a = r.a };
     try out.put(t.SolveRequest.Ref, ref);
@@ -195,4 +204,35 @@ test "SolveRequest references its session without encoding local paths or secret
     const exporter = try p.get(data, t.SolveRequest.Exporters);
     try std.testing.expectEqualStrings("docker", try p.get(exporter, t.Exporter.Type));
     try std.testing.expectEqualStrings("first,second", try p.get(try p.get(exporter, t.Exporter.Attrs), 18));
+}
+
+test "lint solve uses frontend subrequest without image exporters" {
+    var storage = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    var request = Request.init(a, std.testing.io, .empty, null);
+    try request.enableLint();
+    const data = try request.encode("ref", "session");
+    try std.testing.expect(request.check);
+    try std.testing.expectEqualStrings("", try p.get(data, t.SolveRequest.Exporters));
+    var rows = p.Decode{ .rest = data };
+    var found_request = false;
+    var found_capability = false;
+    while (try rows.next()) |row| {
+        if (row.tag != t.SolveRequest.FrontendAttrs) continue;
+        const key = try p.get(row.data, 10);
+        if (eq(u8, key, "requestid")) {
+            try std.testing.expectEqualStrings("frontend.lint", try p.get(row.data, 18));
+            found_request = true;
+        }
+        if (eq(u8, key, "frontend.caps")) {
+            try std.testing.expectEqualStrings(
+                "moby.buildkit.frontend.subrequests",
+                try p.get(row.data, 18),
+            );
+            found_capability = true;
+        }
+    }
+    try std.testing.expect(found_request);
+    try std.testing.expect(found_capability);
 }
