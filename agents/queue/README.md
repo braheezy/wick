@@ -23,9 +23,14 @@ independent of the global Codex configuration.
    worktree or accept the commit. Approvals run in click order. You can
    withdraw a waiting approval. Leave main clean and checked out while merging.
 4. The queue replays stale patches in the job worktree, regenerates tables
-   and reports, and runs `task compat:check` before fast-forwarding local main.
+   and reports, then fast-forwards local main without running the full suite.
    A source conflict stops that job. **Handle merge conflict** asks an agent
    to resolve it and returns the result for another review. Nothing is pushed.
+
+5. Click **Check main** after merging to run `task compat:check` on the clean
+   checkout. Expand the status for output. New approvals wait until the check
+   finishes, even if it fails. Results become stale when main moves and reset
+   on server restart.
 
 Use this only on a trusted, single-user machine. The loopback server checks
 the browser origin but has no login. Local processes can control it. Jobs

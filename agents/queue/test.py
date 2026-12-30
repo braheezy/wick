@@ -159,9 +159,29 @@ test ! -f ../fail
             self.accept(job)
         dirty.unlink()
         (self.queue.home / "fail").touch()
-        self.accept(job, "Review")
-        self.assertIn("compat:check", job["error"])
-        self.assertEqual(git(self.root, "rev-parse", "HEAD"), self.base)
+        self.accept(job)
+
+    def test_manual_check(self):
+        def check(expected):
+            with self.queue.lock:
+                self.queue.action(dict(action="check"))
+                with self.assertRaises(ValueError):
+                    self.queue.action(dict(action="check"))
+            for _ in range(100):
+                result = json.loads(self.queue.snapshot(""))["check"]
+                if result["state"] != "Running":
+                    break
+                time.sleep(.05)
+            self.assertEqual(result["state"], expected, result)
+            self.assertEqual(result["sha"], self.base)
+
+        fail = self.root.parent / "fail"
+        fail.touch()
+        check("Failed")
+        fail.unlink()
+        check("Passed")
+        git(self.root, "commit", "--allow-empty", "-m", "advance")
+        self.assertEqual(json.loads(self.queue.snapshot(""))["check"]["state"], "Stale")
 
 
 if __name__ == "__main__":

@@ -29,6 +29,17 @@ async function refresh() {
         $(key).value = next.config[key];
       }
     }
+    const check = next.check;
+    $("check").disabled = !check || check.state === "Running" ||
+      next.jobs.some(j => ["Accepted","Merging"].includes(j.state));
+    $("check").textContent = check?.state === "Running" ? "Checking…" : "Check main";
+    $("main").className = check?.state || "";
+    $("result").hidden = check?.state === "Unchecked";
+    $("status").textContent = check ? "Compatibility · " + check.state + " · " + (check.sha || "").slice(0,8)
+      : "Restart task compat:queue to enable manual checks and faster merges.";
+    $("status").className = check?.state === "Passed" ? "Merged" : check?.state || "";
+    const output = [check?.log,check?.error].filter(Boolean).join("\n");
+    if ($("checkLog").textContent !== output) $("checkLog").textContent = output;
     if (next.limit) $("limit").value = next.limit;
     if (!state || state.main !== next.main) {
       $("main").textContent = "main · " + next.main.slice(0, 8);
@@ -120,8 +131,8 @@ function render() {
     $("summary").replaceChildren(el("p",[s,job.title,job.model,job.effort].join(" · "),s),el("h2",job.subject || job.title));
     if (s !== "Merged") $("summary").append(el("code",job.path));
     if (job.notes) $("summary").append(el("p",job.notes));
-    if (s === "Accepted") $("summary").append(el("p","Waiting for the previous merge to finish."));
-    if (s === "Merging") $("summary").append(el("p","Checking compatibility against local main…"));
+    if (s === "Accepted") $("summary").append(el("p","Waiting for the current check or merge to finish."));
+    if (s === "Merging") $("summary").append(el("p","Merging into local main…"));
     if (job.error) $("summary").append(el("p",job.error,"error"));
     $("actions").replaceChildren();
     function button(label, fn, cls) {
@@ -197,6 +208,7 @@ $("cancel").onclick = async () => {
     }
   }
 };
+$("check").onclick = () => post("check");
 $("pause").onclick = () => state.limit ? start("",0) : start();
 $("send").onclick = () => post("retry",{feedback:$("feedback").value});
 for (const id of ["log","diff"]) $(id).onclick = () => {tab = id; render();};

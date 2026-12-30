@@ -8,8 +8,15 @@
 <script src="/app.js" defer></script>
 <header>
   <div class="row"><img src="/candle.svg" width="39" alt=""><h1>Wick <span>Compatibility queue</span></h1></div>
-  <code id="main">Connecting…</code>
+  <div class="row">
+    <code id="main">Connecting…</code>
+    <button id="check" disabled>Check main</button>
+  </div>
 </header>
+<details id="result" hidden>
+  <summary id="status" aria-live="polite"></summary>
+  <pre id="checkLog"></pre>
+</details>
 <section id="scores" aria-label="Coverage on main, including partial support"></section>
 <div class="toolbar row">
   <strong id="counts"></strong>

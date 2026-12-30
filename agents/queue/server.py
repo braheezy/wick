@@ -62,7 +62,7 @@ def inventory(root, sha):
 
 def clean_main(root):
     if git(root, "branch", "--show-current") != "main" or git(root, "status", "--porcelain"):
-        raise ValueError("Switch to main and commit or stash local changes before accepting.")
+        raise ValueError("Switch to main and commit or stash local changes before accepting or checking.")
     return git(root, "rev-parse", "HEAD")
 
 
@@ -80,6 +80,8 @@ class Queue:
         self.accepted = []
         self.processes = {}
         self.sha = None
+        self.check = dict(state="Unchecked")
+        self.check_log = self.home / "main-check.log"
         for job in self.jobs.values():
             job.setdefault("model", CONFIG["model"])
             job.setdefault("effort", CONFIG["effort"])
@@ -103,6 +105,14 @@ class Queue:
             used = {j["title"] for j in self.jobs.values() if j["state"] != "Skipped"}
             data = dict(main=sha, scores=self.scores, gaps=[g for g in self.gaps if g not in used],
                         limit=self.limit, cancelQueued=True, config=CONFIG, jobs=list(self.jobs.values()))
+            data["check"] = self.check.copy()
+            if self.check.get("sha"):
+                if self.check["sha"] != sha and self.check["state"] != "Running":
+                    data["check"]["state"] = "Stale"
+                if self.check_log.exists():
+                    with self.check_log.open("rb") as f:
+                        f.seek(max(0, f.seek(0, os.SEEK_END) - 24000))
+                        data["check"]["log"] = f.read().decode(errors="replace")
             if selected in self.jobs:
                 job = self.jobs[selected]
                 log = self.home / (selected + ".log")
@@ -118,6 +128,15 @@ class Queue:
     def action(self, req):
         with self.lock:
             action = req["action"]
+            if action == "check":
+                if self.check["state"] == "Running" or self.accepted or any(
+                        j["state"] == "Merging" for j in self.jobs.values()):
+                    raise ValueError("Wait for the current check or merges to finish.")
+                sha = clean_main(self.root)
+                self.check_log.write_bytes(b"")
+                self.check = dict(state="Running", sha=sha)
+                threading.Thread(target=self.check_main, args=(sha,)).start()
+                return
             if action == "cancelQueued":
                 for key in req["ids"]:
                     job = self.jobs.get(key)
@@ -159,6 +178,20 @@ class Queue:
                     raise ValueError("Job changed. Refresh before trying again.")
             self.schedule()
 
+    def check_main(self, sha):
+        try:
+            with self.check_log.open("ab") as log:
+                subprocess.run(["task", "compat:check"], cwd=self.root, stdout=log,
+                               stderr=log, check=True)
+            if clean_main(self.root) != sha:
+                raise ValueError("Main changed during the check.")
+            result = dict(state="Passed", sha=sha)
+        except Exception as e:
+            result = dict(state="Failed", sha=sha, error=str(e))
+        with self.lock:
+            self.check = result
+            self.schedule()
+
     def stop(self, job):
         job["cancelled"] = True
         p = self.processes.get(job["id"])
@@ -166,7 +199,7 @@ class Queue:
             os.killpg(p.pid, signal.SIGTERM)
 
     def schedule(self):
-        if self.accepted and not any(j["state"] == "Merging" for j in self.jobs.values()):
+        if self.accepted and self.check["state"] != "Running" and not any(j["state"] == "Merging" for j in self.jobs.values()):
             job = self.accepted.pop(0)
             job.update(state="Merging")
             threading.Thread(target=self.merge, args=(job,)).start()
@@ -294,14 +327,13 @@ and committing to the queue. Verify the combined behavior.\n"""
             base = clean_main(self.root)
             if git(tree, "rev-parse", "HEAD") != job["commit"] or git(tree, "status", "--porcelain"):
                 raise ValueError("Worktree changed after review.")
-            with (self.home / (job["id"] + ".log")).open("ab") as log:
-                if job["base"] != base:
+            if job["base"] != base:
+                with (self.home / (job["id"] + ".log")).open("ab") as log:
                     self.replay(job, tree, base, log)
-                subprocess.run(["task", "compat:check"], cwd=tree, stdout=log, stderr=log, check=True)
             if clean_main(self.root) != base or git(tree, "rev-parse", "HEAD^") != base:
-                raise ValueError("Main changed during checks. Accept again to retry.")
+                raise ValueError("Main changed during merge. Accept again to retry.")
             if git(tree, "rev-parse", "HEAD") != job["commit"] or git(tree, "status", "--porcelain"):
-                raise ValueError("Worktree changed during checks.")
+                raise ValueError("Worktree changed during merge.")
             git(self.root, "merge", "--ff-only", job["commit"])
         except Exception as e:
             self.finish(job, "Conflict" if job.get("conflict") else "Review", error=str(e))
