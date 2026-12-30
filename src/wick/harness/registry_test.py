@@ -40,8 +40,13 @@ class Engine(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if url.path.endswith("/images/create"):
             ref = parse_qs(url.query)["fromImage"][0]
-            auth = json.loads(base64.urlsafe_b64decode(self.headers["X-Registry-Auth"]))
-            self.server.seen.append((ref, auth))
+            header = self.headers.get("X-Registry-Auth")
+            auth = json.loads(base64.urlsafe_b64decode(header)) if header else None
+            platform = parse_qs(url.query).get("platform", [""])[0]
+            self.server.seen.append((ref, auth, platform))
+            if ref == "retry" and auth is None:
+                self.reply(401, b'{"message":"Authentication required"}')
+                return
             self.reply(200, b'{"status":"Digest: sha256:' + b"a" * 64 + b'"}\n')
         else:
             self.reply(404, b'{"message":"No such image"}')
@@ -56,16 +61,19 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
         server.seen = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
-        def pull(password, native=False):
+        def pull(password, native=False, platform=""):
             server.seen.clear()
             args = ["run", "--rm"] if native else ["pull"]
+            if platform:
+                args = ["image", "pull", "--platform=" + platform]
             result = subprocess.run([binary, *args, repository + ":ci"], env=env,
                                     capture_output=True, text=True, timeout=10)
             # Native run retries create after pull. The fake has no containers.
             assert native or result.returncode == 0, result.stderr
             assert len(server.seen) == 1, result.stderr
-            ref, auth = server.seen[0]
+            ref, auth, selected = server.seen[0]
             assert ref == repository
+            assert selected == platform
             if password:
                 assert auth["serveraddress"] == registry
                 assert auth["username"] == "fixture"
@@ -73,6 +81,31 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
                 assert password not in result.stdout + result.stderr
             else:
                 assert not auth.get("password")
+
+        def platform_pull(args, expected, environment=env, fail=False):
+            server.seen.clear()
+            result = subprocess.run([binary, *args], env=environment,
+                                    capture_output=True, text=True, timeout=10)
+            assert bool(result.returncode) == fail, result.stderr
+            assert [(ref, platform) for ref, _, platform in server.seen] == expected
+
+        platform_pull(["image", "pull", "--platform", "linux/arm64", "alpine"],
+                      [("alpine", "linux/arm64")])
+        platform_pull(["pull", "retry", "--platform=linux/arm64/v8"],
+                      [("retry", "linux/arm64/v8")] * 2)
+        assert server.seen[0][1] is None and server.seen[1][1] is not None
+        platform_pull(["image", "pull", "alpine"], [("alpine", "linux/arm64")],
+                      environment=dict(env, DOCKER_DEFAULT_PLATFORM="linux/arm64"))
+        platform_pull(["image", "pull", "--platform=linux/amd64", "alpine"], [], fail=True)
+        result = subprocess.run([binary, "image", "pull", "--platform=linux/amd64", "alpine"],
+                                env=dict(HOME=temp, PATH=env["PATH"]),
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode != 0 and "linux/arm64" in result.stderr, result.stderr
+        assert not (home / ".wick").exists()
+        platform_pull(["pull", "--platform=linux/amd64", "--platform=linux/arm64", "alpine"],
+                      [("alpine", "linux/arm64")])
+        platform_pull(["pull", "--platform=", "alpine"], [("alpine", "")],
+                      environment=dict(env, DOCKER_DEFAULT_PLATFORM="linux/amd64"))
 
         config = home / ".docker/config.json"
         config.parent.mkdir()
@@ -89,6 +122,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as temp:
         assert "other" in json.loads(config.read_text())["auths"]
         pull("dummy-pass")
         pull("dummy-pass", native=True)
+        pull("dummy-pass", platform="linux/arm64/v8")
         subprocess.run([binary, "logout", registry], env=env, check=True, timeout=10)
         pull(None)
         env["DOCKER_CONFIG"] = str(home / "alternate")

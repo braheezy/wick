@@ -298,12 +298,21 @@ fn parseId(id: Str) ![64]u8 {
 }
 
 pub fn pull(path: Str, image: Str, response: *Response, env: std.process.Environ) !void {
-    const ref = try @import("images/image.zig").Ref.parseName(image);
+    return pullPlatform(path, image, "", response, env);
+}
+
+pub fn pullPlatform(path: Str, image: Str, platform: Str, response: *Response, env: std.process.Environ) !void {
+    const images = @import("images/image.zig");
+    try images.validatePullPlatform(platform);
+    const ref = try images.Ref.parseName(image);
     var buf: [256]u8 = undefined;
-    const route = try std.fmt.bufPrint(&buf, "/images/create?fromImage={s}&tag={s}", .{ ref.name, ref.tag });
-    if (ref.gitlab()) return @import("runtime/docker.zig").pull(path, image, env);
+    const route = if (platform.len == 0)
+        try std.fmt.bufPrint(&buf, "/images/create?fromImage={s}&tag={s}", .{ ref.name, ref.tag })
+    else
+        try std.fmt.bufPrint(&buf, "/images/create?fromImage={s}&platform={s}&tag={s}", .{ ref.name, platform, ref.tag });
+    if (ref.gitlab()) return @import("runtime/docker.zig").pull(path, image, route, env);
     const fd = response.post(path, "", route, "", 200) catch |err| {
-        if (err == error.RegistryLoginRequired) return @import("runtime/docker.zig").pull(path, image, env);
+        if (err == error.RegistryLoginRequired) return @import("runtime/docker.zig").pull(path, image, route, env);
         return err;
     };
     defer _ = c.close(fd);

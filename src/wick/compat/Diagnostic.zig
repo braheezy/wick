@@ -92,6 +92,7 @@ pub fn isCompatibilityError(err: anyerror) bool {
 fn failure(out: *std.Io.Writer, err: anyerror) !void {
     const reason: ?Str = switch (err) {
         error.UnsupportedTmpfs => " supports only a private /tmp without mount options.",
+        error.UnsupportedPullPlatform => " supports only linux/arm64 and linux/arm64/v8 pulls.",
         error.InvalidReadOnly => " requires read_only to be true or false.",
         error.InvalidStdinOpen => " requires stdin_open to be true or false.",
         error.InvalidBuildRetries => " requires WICK_BUILD_RETRIES to be an integer from 0 to 5.",

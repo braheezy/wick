@@ -52,6 +52,13 @@ const Platform = struct {
         return self.variant == null or eq(self.variant.?, "v8");
     }
 };
+// Docker Engine API v1.52 ImageCreate. All accepted selectors use the
+// same Linux ARM64 manifest and config validation as an implicit pull.
+pub fn validatePullPlatform(value: Str) !void {
+    if (value.len == 0 or eq(value, "linux/arm64") or eq(value, "linux/arm64/v8")) return;
+    return error.UnsupportedPullPlatform;
+}
+
 pub const Descriptor = struct {
     mediaType: Str,
     digest: Str,

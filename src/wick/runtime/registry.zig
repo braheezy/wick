@@ -26,7 +26,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str) !void {
     const cmd = args[0];
     if (eq(u8, cmd, "context")) return cfg.context(env, args[1..]);
     if (eq(u8, cmd, "imagetools")) return @import("manifests.zig").run(cfg, args[1..]);
-    if (eq(u8, cmd, "pull")) return cfg.pull(path, args[1]);
+    if (eq(u8, cmd, "pull")) return cfg.pull(path, args[1], args[2]);
     return cfg.login(args[1..], eq(u8, cmd, "logout"));
 }
 pub fn load(a: A, io: std.Io, env: std.process.Environ) !Config {
@@ -168,7 +168,7 @@ pub fn encode(a: A, creds: Credentials) !Str {
     const enc = std.base64.standard.Encoder;
     return enc.encode(try a.alloc(u8, enc.calcSize(data.len)), data);
 }
-fn pull(cfg: Config, path: Str, image: Str) !void {
+fn pull(cfg: Config, path: Str, image: Str, route: Str) !void {
     const ref = try @import("../images/reference.zig").Ref.parseName(image);
     const server: Str = if (ref.gitlab()) "registry.gitlab.com" else hub;
     const creds = try cfg.credentials(server);
@@ -176,7 +176,6 @@ fn pull(cfg: Config, path: Str, image: Str) !void {
     const enc = std.base64.url_safe.Encoder;
     const header = enc.encode(try cfg.a.alloc(u8, enc.calcSize(data.len)), data);
     var r = client.Response{ .receive_timeout_s = 300 };
-    const route = try fmt(cfg.a, "/images/create?fromImage={s}&tag={s}", .{ ref.name, ref.tag });
     const fd = try r.openWith(path, "POST", route, "", 200, .{ .auth = header });
     defer _ = c.close(fd);
     try r.pullStream(fd, image);

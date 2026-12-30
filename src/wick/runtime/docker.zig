@@ -56,19 +56,18 @@ fn convert(a: A, args: []const [:0]const u8) ![]const Str {
 pub fn config(a: A, env: std.process.Environ, args: []const [:0]const u8) !void {
     return registry.run(a, env, "", try convert(a, args));
 }
-pub fn pull(path: Str, image: Str, env: std.process.Environ) !void {
+pub fn pull(path: Str, image: Str, route: Str, env: std.process.Environ) !void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    return registry.run(arena.allocator(), env, path, &.{ "pull", image });
+    return registry.run(arena.allocator(), env, path, &.{ "pull", image, route });
 }
 pub fn validateName(name: Str) !void {
     if (name.len == 0 or !std.ascii.isAlphanumeric(name[0])) return error.InvalidName;
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-' and ch != '_' and ch != '.') return error.InvalidName;
 }
 pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker.zig"), metadata: @import("../compat/docker.zig").ProcessMetadata) !void {
-    const host = env.getPosix("DOCKER_HOST") orelse try @import("local.zig").manage(a, env, .start);
-    if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
-    const path = host[7..];
+    if (invocation.target == .pull) return pullImages(a, env, invocation.args[1..]);
+    const path = try socketPath(a, env);
     const list = try convert(a, invocation.args);
     const r = try a.create(client.Response);
     r.* = .{};
@@ -76,20 +75,6 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
         .inspect, .info, .version, .@"container inspect", .@"image inspect", .@"network inspect", .@"volume inspect" => try @import("inspect.zig").run(a, path, r, list),
         .attach => std.process.exit(try @import("process.zig").attach(a, path, list[1..], r)),
         .run, .create, .exec => std.process.exit(try @import("process.zig").run(a, env, path, list, r, metadata)),
-        .pull => {
-            var count: usize = 0;
-            for (list[1..]) |image| {
-                if (eq(u8, image, "-q") or eq(u8, image, "--quiet")) continue;
-                if (std.mem.startsWith(u8, image, "-")) return error.InvalidPullOption;
-                const progress = @import("../progress/report.zig");
-                const task = if (progress.rich()) progress.start("image", image, 1) else null;
-                errdefer if (task) |t| t.fail(error.PullFailed);
-                try client.pull(path, image, r, env);
-                if (task) |t| t.done() else try client.writeAll(1, try fmt(a, "{s}\n", .{image}));
-                count += 1;
-            }
-            if (count == 0) return error.MissingImage;
-        },
         inline .ps, .images => |cmd| try status(cmd, a, path, invocation.args[1..]),
         .logs => try logs(a, path, list[1..], r),
         .start => {
@@ -99,6 +84,30 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
         },
         .stop, .restart, .pause, .unpause, .kill, .rm => try lifecycle(a, path, list, r),
         else => try @import("resources.zig").run(a, env, path, list, r),
+    }
+}
+
+fn socketPath(a: A, env: std.process.Environ) !Str {
+    const host = env.getPosix("DOCKER_HOST") orelse try @import("local.zig").manage(a, env, .start);
+    if (!std.mem.startsWith(u8, host, "unix:///")) return error.ExpectedWickSocket;
+    return host[7..];
+}
+
+fn pullImages(a: A, env: std.process.Environ, args: []const [:0]const u8) !void {
+    var images: std.ArrayList([:0]const u8) = .empty;
+    const options = try @import("../compat/parser.zig").Docker.parse(.pull, a, args, &images);
+    const platform = options.platform orelse env.getPosix("DOCKER_DEFAULT_PLATFORM") orelse "";
+    try @import("../images/image.zig").validatePullPlatform(platform);
+    if (images.items.len == 0) return error.MissingImage;
+    const path = try socketPath(a, env);
+    const response = try a.create(client.Response);
+    response.* = .{};
+    for (images.items) |image| {
+        const progress = @import("../progress/report.zig");
+        const task = if (progress.rich()) progress.start("image", image, 1) else null;
+        errdefer if (task) |t| t.fail(error.PullFailed);
+        try client.pullPlatform(path, image, platform, response, env);
+        if (task) |t| t.done() else try client.writeAll(1, try fmt(a, "{s}\n", .{image}));
     }
 }
 

@@ -886,8 +886,13 @@ pub fn pullImage(self: *Server, fd: i32, request: Request, anonymous: *@import("
     const store = self.image_store orelse
         return respond(fd, "501 Not Implemented", "{\"message\":\"No image store configured\"}");
     var decoded: [512]u8 = undefined;
-    const ref = @import("pull.zig").fromQuery(request.path, &decoded) catch
-        return respond(fd, "400 Bad Request", "{\"message\":\"Unsupported image reference\"}");
+    const ref = @import("pull.zig").fromQuery(request.path, &decoded) catch |err| {
+        const message = switch (err) {
+            error.UnsupportedPullPlatform => "{\"message\":\"Only linux/arm64 and linux/arm64/v8 pulls are supported\"}",
+            else => "{\"message\":\"Unsupported image reference\"}",
+        };
+        return respond(fd, "400 Bad Request", message);
+    };
     const auth = @import("images/auth.zig");
     var secret: [auth.basic_max]u8 = undefined;
     defer if (request.registry_auth.len != 0) @import("container/runtime_secrets.zig").wipe(&secret);

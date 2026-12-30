@@ -52,7 +52,7 @@ DOCKER = {
     "pause": "",
     "port": "",
     "ps": LIST + " last",
-    "pull": "quiet",
+    "pull": "platform quiet",
     "rename": "",
     "restart": "signal time timeout",
     "rm": "force",

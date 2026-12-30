@@ -578,7 +578,28 @@ pub fn decode(raw: Str, buffer: []u8) !Str {
 pub fn fromQuery(path: Str, buffer: []u8) !image.Ref {
     const prefix = "/images/create?fromImage=";
     if (!std.mem.startsWith(u8, path, prefix)) return error.InvalidReference;
-    return queryRef(path[prefix.len..], buffer);
+    const query = path[prefix.len..];
+    if (query.len > buffer.len) return error.InvalidReference;
+    // Split before decoding so escaped delimiters cannot introduce parameters.
+    var params = std.mem.splitScalar(u8, query, '&');
+    const name_encoded = params.first();
+    const name = try decode(name_encoded, buffer);
+    var tag: ?Str = null;
+    var platform: ?Str = null;
+    // percentDecodeInPlace can return a suffix of its input buffer.
+    var next = buffer[name_encoded.len..];
+    while (params.next()) |param| {
+        if (std.mem.startsWith(u8, param, "tag=") and tag == null) {
+            tag = try decode(param[4..], next);
+            next = next[param.len - 4 ..];
+        } else if (std.mem.startsWith(u8, param, "platform=") and platform == null) {
+            platform = try decode(param[9..], next);
+            next = next[param.len - 9 ..];
+        } else return error.InvalidReference;
+    }
+    const ref = try image.Ref.init(name, tag orelse return error.InvalidReference);
+    try image.validatePullPlatform(platform orelse "");
+    return ref;
 }
 
 pub fn queryRef(query: Str, buffer: []u8) !image.Ref {
@@ -608,12 +629,40 @@ test "Docker Hub pull query cannot select a different registry or inject paramet
         "x%2F..%2Fa&tag=latest",
         "alpine&tag=latest&tag=b",
         "alpine&tag=../a",
-        "alpine&tag=a&platform=amd64",
+        "alpine&tag=a&platform=linux/arm64&platform=linux/arm64",
+        "alpine&tag=a%26platform=linux/arm64",
+        "alpine%26platform=linux/arm64&tag=a",
         "alpine",
     }) |suffix| {
         var buf: [128]u8 = undefined;
         const query = try std.fmt.bufPrint(&buf, prefix ++ "{s}", .{suffix});
         try t.expectError(error.InvalidReference, fromQuery(query, &decoded));
+    }
+}
+
+test "pull selectors accept only the supported Linux ARM64 platform" {
+    const t = std.testing;
+    var decoded: [512]u8 = undefined;
+    const prefix = "/images/create?fromImage=docker.io%2Flibrary%2Falpine&";
+    var request: [128]u8 = undefined;
+    for ([_]Str{
+        "tag=latest&platform=linux/arm64",
+        "platform=linux%2Farm64%2Fv8&tag=latest",
+        "tag=latest&platform=",
+    }) |query| {
+        const path = try std.fmt.bufPrint(&request, "{s}{s}", .{ prefix, query });
+        const ref = try fromQuery(path, &decoded);
+        try t.expectEqualStrings("alpine", ref.name);
+        try t.expectEqualStrings("latest", ref.tag);
+    }
+    for ([_]Str{
+        "tag=latest&platform=linux/amd64",
+        "platform=linux/arm64/v9&tag=latest",
+        "platform=windows/arm64&tag=latest",
+        "platform=linux/arm64,linux/amd64&tag=latest",
+    }) |query| {
+        const path = try std.fmt.bufPrint(&request, "{s}{s}", .{ prefix, query });
+        try t.expectError(error.UnsupportedPullPlatform, fromQuery(path, &decoded));
     }
 }
 

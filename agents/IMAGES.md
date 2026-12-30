@@ -54,6 +54,12 @@ The second run included the metadata cache and revised layer preparation.
   prefixes, tags and SHA-256 selectors. Validate the requested root digest
   before selecting a Linux ARM64 manifest. A config digest identifies the
   Docker image. The selected manifest digest identifies a prepared base.
+- Docker CLI 29.10.2 `cli/command/image/pull.go` and Engine API v1.52
+  `ImageCreate` support explicit `--platform` pulls through `image pull`
+  and `pull`. Wick accepts `linux/arm64` and `linux/arm64/v8`, including
+  `DOCKER_DEFAULT_PLATFORM`. Other platform selectors are rejected before
+  registry access. Verify both clients with
+  `python3 -B src/wick/harness/image_pull_platform_test.py zig-out/bin/wick`.
 - Registry layers stream through a 64 KiB file buffer with SHA-256 into an
   atomic temporary file. A 64-entry per-registry cache recognizes verified
   files by digest, size check, inode, mtime and ctime. A cold preparation

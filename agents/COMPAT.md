@@ -756,15 +756,15 @@ None
 </details>
 
 <details>
-<summary>image pull — 1 of 4 flags accepted</summary>
+<summary>image pull — 2 of 4 flags accepted</summary>
 
 **Accepted**
 
-`--quiet`
+`--platform`, `--quiet`
 
 **Unsupported**
 
-`--all-tags`, `--disable-content-trust`, `--platform`
+`--all-tags`, `--disable-content-trust`
 
 </details>
 
@@ -968,15 +968,15 @@ None
 </details>
 
 <details>
-<summary>pull — 1 of 4 flags accepted</summary>
+<summary>pull — 2 of 4 flags accepted</summary>
 
 **Accepted**
 
-`--quiet`
+`--platform`, `--quiet`
 
 **Unsupported**
 
-`--all-tags`, `--disable-content-trust`, `--platform`
+`--all-tags`, `--disable-content-trust`
 
 </details>
 
