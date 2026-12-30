@@ -74,6 +74,7 @@ const Invocation = struct {
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
     check_consistency: bool = true,
+    resolve_paths: bool = true,
     output: Output = .json,
     output_path: Str = "",
     lock_digests: bool = false,
@@ -269,7 +270,11 @@ const Invocation = struct {
                 continue;
             }
             if (flag == .@"no-env-resolution") {
-                self.resolve_files = false;
+                self.resolve_files = !eq(u8, token.value, "true");
+                continue;
+            }
+            if (flag == .@"no-path-resolution") {
+                self.resolve_paths = !eq(u8, token.value, "true");
                 continue;
             }
             if (flag == .hash) {
@@ -539,6 +544,7 @@ pub fn run(
         .resolve_labels = (command == null and options.pull == null) or selection.mode == .startup,
         .resolve_files = options.resolve_files,
         .check_consistency = options.check_consistency,
+        .resolve_paths = options.resolve_paths,
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = options.project,

@@ -9,7 +9,7 @@ const Str = []const u8;
 pub fn normalize(
     vars: *Variables,
     service: *Map,
-    directory: Str,
+    directory: ?Str,
     resolve: bool,
 ) !void {
     const arena = vars.arena;
@@ -24,7 +24,7 @@ pub fn normalize(
         for (items) |item| {
             if (item != .string or item.string.len == 0 or std.mem.eql(u8, item.string, "-"))
                 return error.InvalidLabelFile;
-            const path = try std.fs.path.resolveAlloc(arena, &.{ directory, item.string });
+            const path = try @import("paths.zig").resolve(arena, directory, item.string);
             try paths.append(.{ .string = path });
             if (resolve) {
                 errdefer std.debug.print("label_file {f}: ", .{std.zig.fmtString(path)});

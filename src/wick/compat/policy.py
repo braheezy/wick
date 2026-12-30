@@ -11,7 +11,7 @@ EXCLUDED_FLAGS = set("""
 """.split())
 
 # src/wick/compose/model.zig, with include and extends handled before validation.
-# Config hash parity is offline evidence and does not establish runtime field support.
+# Config hash and --no-path-resolution parity are offline evidence and do not\n# establish runtime field support.
 PROJECT = {
     "partial": "services volumes networks secrets include name",
     "ignored": "version",

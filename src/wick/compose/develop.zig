@@ -78,7 +78,7 @@ fn hook(a: A, rule: *V, vars: *Variables) !void {
     try u.put(a, rule, "exec", item);
 }
 
-pub fn rebase(a: A, directory: Str, value: V) !void {
+pub fn rebase(a: A, directory: ?Str, value: V) !void {
     for (try u.list(value, "watch")) |*rule| {
         if (rule.* != .object) return error.InvalidWatchRule;
         const path = rule.object.getPtr("path") orelse return error.MissingWatchPath;
@@ -86,7 +86,7 @@ pub fn rebase(a: A, directory: Str, value: V) !void {
     }
 }
 
-pub fn normalize(a: A, directory: Str, value: *V, vars: *Variables, check_consistency: bool) !void {
+pub fn normalize(a: A, directory: ?Str, value: *V, vars: *Variables, check_consistency: bool) !void {
     if (value.* == .null) value.* = .{ .object = .empty };
     try validate(fields.Develop, value);
     const watch = value.object.getPtr("watch") orelse return;

@@ -13,6 +13,7 @@ const Allocator = std.mem.Allocator;
 vars: *@import("Variables.zig"),
 budget: *parser.Budget,
 remaining: usize,
+resolve_paths: bool = true,
 files: Map = .empty,
 external_tags: parser.Tags = .empty,
 active: [16]*Value = undefined,
@@ -69,7 +70,15 @@ fn resolve(self: *Resolver, doc: Document, service: *Value, depth: usize, diagno
     const parent = source.services.getPtr(key) orelse return error.UnknownExtendedService;
     try self.resolve(source, parent, depth + 1, diagnostic);
     var result = try parser.duplicate(self.vars.arena, self.budget, parent.*);
-    if (file != null) try rebase(self.vars.arena, source.directory, result.object);
+    if (file != null) {
+        const directory = try @import("paths.zig").rebaseDirectory(
+            self.vars.arena,
+            doc.directory,
+            source.directory,
+            self.resolve_paths,
+        );
+        try rebase(self.vars.arena, directory, result.object);
+    }
     const removed = service.object.orderedRemove("extends");
     std.debug.assert(removed);
     try merge.inherit(self.vars.arena, &result.object, service.object, doc.tags, diagnostic);
@@ -114,7 +123,7 @@ fn load(self: *Resolver, directory: Str, file: Str) !Document {
 }
 
 // Rebase only the inherited fields. Child paths still belong to the caller.
-// Absolute paths from deeper ancestors survive further inheritance unchanged.
+// Deeper ancestors retain paths relative to the importing document when requested.
 pub fn rebase(arena: Allocator, directory: Str, service: Map) !void {
     const local = @import("build_config.zig").local;
     if (service.get("develop")) |develop| {
@@ -152,7 +161,11 @@ pub fn rebase(arena: Allocator, directory: Str, service: Map) !void {
             const src = std.mem.sliceTo(item.string, ':');
             if (!std.mem.startsWith(u8, src, ".")) continue;
             const path = try std.fs.path.resolveAlloc(arena, &.{ directory, src });
-            item.string = try std.mem.concat(arena, u8, &.{ path, item.string[src.len..] });
+            if (std.fs.path.isAbsolute(path)) {
+                item.string = try std.mem.concat(arena, u8, &.{ path, item.string[src.len..] });
+            } else {
+                item.* = try @import("resources.zig").rebaseShortBind(arena, item.string, path);
+            }
         } else if (item.* == .object) {
             const kind = item.object.get("type") orelse return error.MissingMountField;
             if (!std.mem.eql(u8, try text(kind), "bind")) continue;

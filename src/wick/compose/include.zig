@@ -38,7 +38,7 @@ pub fn expand(
     // The parent wins over the first include, then the second, and so on.
     for (includes.array.items) |item| {
         const spec = try Spec.parse(vars.arena, directory, item);
-        var base = try self.load(resolver, spec);
+        var base = try self.load(resolver, spec, directory);
         try merge.apply(vars.arena, &base, project, tags, self.diagnostic);
         project = base;
     }
@@ -50,6 +50,7 @@ const Spec = struct {
     paths: []const Str = &.{},
     env: []const Str = &.{},
     directory: Str = "",
+    absolute_directory: bool = false,
 
     fn parse(arena: Allocator, parent: Str, item: Value) !Spec {
         var spec = Spec{};
@@ -61,7 +62,10 @@ const Spec = struct {
                 switch (field) {
                     .path => spec.paths = try pathsFor(arena, parent, value),
                     .env_file => spec.env = try pathsFor(arena, parent, value),
-                    .project_directory => spec.directory = try local(arena, parent, value),
+                    .project_directory => {
+                        spec.directory = try local(arena, parent, value);
+                        spec.absolute_directory = std.fs.path.isAbsolute(value.string);
+                    },
                 }
             },
             else => return error.InvalidInclude,
@@ -86,7 +90,7 @@ const Spec = struct {
     }
 };
 
-fn load(self: *Loader, parent: *Resolver, spec: Spec) !Map {
+fn load(self: *Loader, parent: *Resolver, spec: Spec, directory: Str) !Map {
     const vars = parent.vars;
     const arena = vars.arena;
     if (spec.paths.len > self.remaining) return error.TooManyIncludes;
@@ -100,7 +104,12 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec) !Map {
 
     // A new environment needs a fresh extends cache. YAML input, events,
     // interpolation and alias expansion stay bounded across the whole tree.
-    var resolver = Resolver{ .vars = vars, .budget = parent.budget, .remaining = parent.remaining };
+    var resolver = Resolver{
+        .vars = vars,
+        .budget = parent.budget,
+        .remaining = parent.remaining,
+        .resolve_paths = parent.resolve_paths,
+    };
     var project: Map = .empty;
     for (spec.paths, 0..) |path, i| {
         errdefer std.debug.print("{f}: ", .{std.zig.fmtString(path)});
@@ -128,7 +137,13 @@ fn load(self: *Loader, parent: *Resolver, spec: Spec) !Map {
     }
     if (resolver.external_tags.count() != 0) return error.UnsupportedTag;
     parent.remaining = resolver.remaining;
-    try prepare(vars, spec.directory, &project);
+    const base = try @import("paths.zig").rebaseDirectory(
+        arena,
+        directory,
+        spec.directory,
+        parent.resolve_paths or spec.absolute_directory,
+    );
+    try prepare(vars, base, &project);
     return project;
 }
 
@@ -192,6 +207,6 @@ test "include schema and shared file limits reject invalid projects before IO" {
     var resolver = Resolver{ .vars = &vars, .budget = &budget, .remaining = parser.bytes_max };
     try t.expectError(error.TooManyIncludes, loader.load(&resolver, .{
         .paths = &.{ "one.yml", "two.yml" },
-    }));
+    }, "/"));
     try t.expectEqual(0, vars.defaults.len);
 }

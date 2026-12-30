@@ -256,7 +256,7 @@ pub fn command(vars: *Variables, args: []const Str, files: []const Str, exec: bo
     return resolved;
 }
 
-pub fn service(vars: *Variables, service_map: *Map, directory: Str, resolve: bool) !void {
+pub fn service(vars: *Variables, service_map: *Map, directory: ?Str, resolve: bool) !void {
     const arena = vars.arena;
     const explicit = if (service_map.get("environment")) |v| try mapping(vars, v, false) else Map.empty;
     var merged: Map = .empty;
@@ -290,12 +290,12 @@ pub fn service(vars: *Variables, service_map: *Map, directory: Str, resolve: boo
                 else => return error.InvalidEnvFile,
             }
             if (path.len == 0 or eq(u8, path, "-")) return error.InvalidEnvFile;
-            const absolute = try std.fs.path.resolveAlloc(arena, &.{ directory, path });
+            const source = try @import("paths.zig").resolve(arena, directory, path);
             if (resolve) {
-                try read(vars, &merged, explicit, absolute, required, raw);
+                try read(vars, &merged, explicit, source, required, raw);
             } else {
                 var spec: Map = .empty;
-                try spec.put(arena, "path", .{ .string = absolute });
+                try spec.put(arena, "path", .{ .string = source });
                 if (raw) try spec.put(arena, "format", .{ .string = "raw" });
                 if (!required) try spec.put(arena, "required", .{ .bool = false });
                 try normalized.append(.{ .object = spec });

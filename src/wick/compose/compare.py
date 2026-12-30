@@ -663,8 +663,8 @@ def compare_extends(docker, wick, directory):
     nested.mkdir(parents=True)
     base = cwd / "compose.yaml"
 
-    def check(*args, invalid=False):
-        flags = [*args, "config", "--format", "json"]
+    def check(*args, invalid=False, config_flags=()):
+        flags = [*args, "config", "--format", "json", *config_flags]
         outputs = [invoke(cli, flags, cwd, invalid) for cli in (docker, wick)]
         if not invalid:
             a, b = [json.dumps(json.loads(s), sort_keys=True, indent=2) for s in outputs]
@@ -728,6 +728,7 @@ def compare_extends(docker, wick, directory):
 volumes: {data: {}}
 """)
     check()
+    check(config_flags=["--no-path-resolution"])
     for value in ("absent", "{service: app}", "{file: absent.yml, service: app}",
                   "{file: library/services.yml}", "{service: app, invalid: value}"):
         base.write_text("services: {app: {extends: " + value + "}}")
@@ -789,6 +790,8 @@ services:
 """)
     check()
     check("--no-env-resolution")
+    check("--no-path-resolution")
+    check("--no-path-resolution", "--no-env-resolution")
     (cwd / "first.env").write_text("WICK_TEST_LOCAL=first\n")
     (cwd / "last.env").write_text("WICK_TEST_LOCAL=last\n")
     (cwd / "override.yml").write_text("""services:
@@ -1027,6 +1030,68 @@ def compare_consistency(docker, wick, directory):
     print("Matched config consistency bypass, normalization, selectors and strict defaults")
 
 
+def compare_path_resolution(docker, wick, directory):
+    cwd = directory / "paths"
+    sub = cwd / "project"
+    sub.mkdir(parents=True)
+    for location, value in ((cwd, "cwd"), (sub, "project")):
+        (location / "service.env").write_text(f"VALUE={value}\n")
+        (location / "service.labels").write_text(f"source={value}\n")
+    project = sub / "compose.yaml"
+    project.write_text("""name: demo
+services:
+  app:
+    build:
+      context: ./src/../app
+      additional_contexts: {local: ./lib}
+    env_file: service.env
+    label_file: service.labels
+    volumes: ['./data:/data', '~/logs:/logs', '/tmp/data:/abs', 'cache:/cache']
+    secrets: [key]
+    develop: {watch: [{action: rebuild, path: ./src}]}
+  default: {build: {dockerfile: project.Dockerfile}}
+volumes: {cache: {}}
+secrets: {key: {file: ./key}}
+""")
+
+    def check(flags, invalid=False):
+        command = ["-f", "project/compose.yaml", "config", *flags]
+        result = [invoke(cli, command, cwd, invalid) for cli in (docker, wick)]
+        if "--format" in flags:
+            result = [json.loads(output) for output in result]
+        elif "--services" in flags:
+            result = [sorted(output.splitlines()) for output in result]
+        assert result[0] == result[1], (flags, result)
+        return result[0]
+
+    no_paths = ["--no-path-resolution"]
+    full = ["--format", "json"]
+    resolved = check(full)
+    relative = check(full + no_paths)
+    assert relative["services"]["app"]["environment"]["VALUE"] == "cwd"
+    assert resolved["services"]["app"]["environment"]["VALUE"] == "project"
+    assert relative["services"]["app"]["build"]["context"] == "./src/../app"
+    assert relative["services"]["default"]["build"]["context"] == "."
+    assert check(full + ["--no-path-resolution=false"]) == resolved
+    assert check(full + no_paths + ["--no-path-resolution=false"]) == resolved
+    assert check(full + no_paths + ["--no-env-resolution=false"]) == relative
+    for flags in (full + no_paths + ["--no-env-resolution"],
+                  no_paths + ["--hash", "*"], no_paths + ["--services"],
+                  no_paths + ["-q"]):
+        check(flags)
+    for cli in (docker, wick):
+        invoke(cli, ["-f", "project/compose.yaml", "config", *no_paths,
+                     "--format", "json", "-o", "result.json"], cwd)
+        assert json.loads((cwd / "result.json").read_text()) == relative
+        invoke(cli, ["-f", "project/compose.yaml", "config",
+                     "--no-path-resolution=invalid"], cwd, invalid=True)
+    (cwd / "service.env").unlink()
+    check(no_paths + ["-q"], invalid=True)
+    check(no_paths + ["-q", "--no-env-resolution"])
+    check(["-q"])
+    print("Matched config path resolution, cwd reads, selectors, hashes and output")
+
+
 def compare(wick, cwd):
     reference = os.environ.get("WICK_COMPOSE_REFERENCE")
     docker = [str(Path(reference).resolve())] if reference else ["docker", "compose"]
@@ -1076,6 +1141,9 @@ second'
             }.get(name, [])
         if name == "image-pull-policies":
             modes.append(["--format", "json", "--dry-run"])
+        if name in ("variables", "labels", "develop"):
+            modes.append(["--format", "json", "--no-path-resolution"])
+            modes.append(["--hash", "*", "--no-path-resolution"])
         if name in ("variables", "labels"):
             modes.append(["--format", "json", "--no-env-resolution"])
             modes.append(["--hash", "*", "--no-env-resolution"])
@@ -1291,6 +1359,7 @@ services:
     compare_output(docker, wick, cwd)
     compare_environment(docker, wick, cwd)
     compare_consistency(docker, wick, cwd)
+    compare_path_resolution(docker, wick, cwd)
     if destination := os.environ.get("WICK_COMPAT_RESULTS"):
         Path(destination).write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
     print(f"Matched {len(CASES)} projects across 6 config modes and {len(INVALID)} errors")

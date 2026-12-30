@@ -122,7 +122,9 @@
         "--volumes",
         "--networks",
         "-q",
-        "--hash *"
+        "--hash *",
+        "--format json --no-path-resolution",
+        "--hash * --no-path-resolution"
       ]
     },
     "explicit-files": {
@@ -266,6 +268,8 @@
         "--networks",
         "-q",
         "--hash *",
+        "--format json --no-path-resolution",
+        "--hash * --no-path-resolution",
         "--format json --no-env-resolution",
         "--hash * --no-env-resolution"
       ]
@@ -739,6 +743,8 @@
         "--networks",
         "-q",
         "--hash *",
+        "--format json --no-path-resolution",
+        "--hash * --no-path-resolution",
         "--format json --no-env-resolution",
         "--hash * --no-env-resolution"
       ]
@@ -804,5 +810,5 @@
     "watch-path",
     "watch-target"
   ],
-  "suite_sha256": "4e4579ef7c398e677ccf4316824d6763b3d1ed5ac6cb8801b70ec4380b483498"
+  "suite_sha256": "37a341804366df704a6f17f80e1650fae9f41738cd371236a91ad8b675015639"
 }

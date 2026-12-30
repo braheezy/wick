@@ -79,7 +79,7 @@ fn normalizeGrants(arena: Allocator, value: Value, service: bool) !void {
     }
 }
 
-pub fn normalize(arena: Allocator, project: *Map, directory: Str, check_consistency: bool) !void {
+pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, check_consistency: bool) !void {
     const definitions = project.get("secrets") orelse Value{ .object = .empty };
     if (definitions != .object) return error.ExpectedSecrets;
     for (definitions.object.keys(), definitions.object.values()) |key, *definition| {
@@ -95,7 +95,7 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, check_consiste
                     if (std.mem.eql(u8, file, "-") or std.mem.findAny(u8, file, "\r\n") != null) {
                         return error.InvalidSecretFile;
                     }
-                    v.* = .{ .string = try std.fs.path.resolveAlloc(arena, &.{ directory, file }) };
+                    v.* = .{ .string = try @import("paths.zig").resolve(arena, directory, file) };
                 },
                 .environment => {
                     const variable = try text(v.*);

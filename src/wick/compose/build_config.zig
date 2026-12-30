@@ -18,12 +18,12 @@ pub fn platform(v: Value) !void {
     if (!eq(u8, try text(v), "linux/arm64")) return error.UnsupportedPlatform;
 }
 
-pub fn local(arena: Allocator, directory: Str, value: Value) !Value {
+pub fn local(arena: Allocator, directory: ?Str, value: Value) !Value {
     const path = try text(value);
     if (path[0] == '~' or eq(u8, path, "-") or std.mem.findAny(u8, path, ":\r\n") != null) {
         return error.ExpectedLocalContext;
     }
-    return .{ .string = try std.fs.path.resolveAlloc(arena, &.{ directory, path }) };
+    return .{ .string = try @import("paths.zig").resolve(arena, directory, path) };
 }
 
 fn validateDockerfiles(fields: Map) !void {
@@ -32,7 +32,7 @@ fn validateDockerfiles(fields: Map) !void {
     }
 }
 
-pub fn normalize(arena: Allocator, directory: Str, value: Value, vars: *@import("Variables.zig"), check_consistency: bool) !Value {
+pub fn normalize(arena: Allocator, directory: ?Str, value: Value, vars: *@import("Variables.zig"), check_consistency: bool) !Value {
     var fields: Map = switch (value) {
         .string => .empty,
         .object => value.object,

@@ -7,7 +7,7 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.process.Environ, diagnostic: *@import("model.zig").Diagnostic, run: ?RunVolumes, check_consistency: bool) !void {
+pub fn normalize(arena: Allocator, project: *Map, directory: ?Str, host: ?std.process.Environ, diagnostic: *@import("model.zig").Diagnostic, run: ?RunVolumes, check_consistency: bool) !void {
     diagnostic.* = .{ .field = "volumes" };
     const declared = project.get("volumes") orelse Value{ .object = .empty };
     if (declared != .object) return error.InvalidVolumes;
@@ -39,7 +39,7 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.pro
             const bind = spec.bind;
             const kind: Str = if (bind) "bind" else "volume";
             const path = if (bind)
-                try bindSource(arena, directory, source, host)
+                if (directory) |dir| try bindSource(arena, dir, source, host) else source
             else
                 source;
             if (!bind and spec.source != null) {
@@ -137,6 +137,19 @@ fn mergeRunVolumes(arena: Allocator, project: Map, declared: Map, run: RunVolume
         }
     }
     try service.put(arena, "volumes", .{ .array = merged });
+}
+
+// Keep the mount type explicit when a relative inherited path loses its ./ prefix.
+pub fn rebaseShortBind(arena: Allocator, raw: Str, path: Str) !Value {
+    const spec = try Mount.short(raw);
+    if (!spec.bind) return error.InvalidVolumeSource;
+    var map: Map = .empty;
+    try map.put(arena, "type", .{ .string = "bind" });
+    try map.put(arena, "source", .{ .string = path });
+    try map.put(arena, "target", .{ .string = spec.target });
+    if (spec.ro) try map.put(arena, "read_only", .{ .string = "true" });
+    try map.put(arena, "bind", .{ .object = .empty });
+    return .{ .object = map };
 }
 
 pub fn mountTarget(arena: Allocator, value: Value) !Str {

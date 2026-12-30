@@ -143,6 +143,16 @@ configuration renderer supports JSON only. As in Docker Compose 5.8.1,
 `config --dry-run` performs normal configuration rendering and validation,
 including selectors and explicit output files, without contacting the engine.
 
+\`config --no-path-resolution\` keeps the supplied paths for supported bind
+mounts, build contexts, additional contexts, watch rules, secret sources and
+service env and label files. Compose 5.8.1 still rebases paths imported from
+\`extends\` and \`include\` against their declaring documents. Relative service
+env and label files are read from the invocation directory with this flag.
+Combine it with \`--no-env-resolution\` to retain env file descriptors, while
+label files are still read. Explicit \`--no-path-resolution=false\` restores
+normal project-relative resolution. Runtime commands retain normal path
+resolution. Unsupported Compose fields and YAML rendering limits still apply.
+
 `wick compose config --hash '*'` prints sorted service names and SHA-256
 hashes of the normalized service configuration. Supply a comma-separated
 list of active service names to limit output. Profiles and environment

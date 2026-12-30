@@ -16,6 +16,7 @@ const Options = struct {
     selection: ?*Selection = null,
     variables: ?*Variables = null,
     resolve_files: bool = true,
+    resolve_paths: bool = true,
     // Compose v5.8.1 config --no-consistency; compose-go v2.17.0 loader/validate.go.
     check_consistency: bool = true,
     resolve_labels: bool = true,
@@ -24,6 +25,10 @@ const Options = struct {
     override: ?Str = null,
     diagnostic: ?*Diagnostic = null,
     run_volumes: ?@import("resources.zig").RunVolumes = null,
+
+    fn pathDirectory(self: Options) ?Str {
+        return if (self.resolve_paths) self.directory else null;
+    }
 };
 
 pub const Diagnostic = @import("../compat/Diagnostic.zig").Location;
@@ -68,6 +73,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         .vars = vars,
         .budget = &budget,
         .remaining = bytes_left,
+        .resolve_paths = options.resolve_paths,
     };
     var loader = @import("include.zig"){ .diagnostic = diagnostic };
     var project: Map = .empty;
@@ -87,6 +93,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     const services = project.get("services") orelse return error.MissingServices;
     if (services != .object or services.object.count() == 0) return error.ExpectedServices;
     if (services.object.count() > services_max) return error.TooManyServices;
+    const path_directory = options.pathDirectory();
     var defaults: Selection = .{};
     const selection = options.selection orelse &defaults;
     for (services.object.keys(), services.object.values()) |key, *service| {
@@ -100,7 +107,7 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         if (service.* != .object) return error.ExpectedService;
         diagnostic.field = "profiles";
         try selection.register(arena, key, &service.object);
-        if (options.scope != .inspect) try normalizeService(arena, &service.object, diagnostic, options.directory, vars, options);
+        if (options.scope != .inspect) try normalizeService(arena, &service.object, diagnostic, path_directory, vars, options);
         diagnostic.* = .{};
     }
     const selected = try selection.select(arena, services.object);
@@ -122,24 +129,24 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
             try @import("labels.zig").normalize(
                 vars,
                 &service.object,
-                options.directory,
+                path_directory,
                 options.resolve_labels,
             );
         }
         if (service.object.contains("environment") or service.object.contains("env_file")) {
             diagnostic.field = if (service.object.contains("env_file")) "env_file" else "environment";
-            try @import("dotenv.zig").service(vars, &service.object, options.directory, options.resolve_files);
+            try @import("dotenv.zig").service(vars, &service.object, path_directory, options.resolve_files);
         }
         diagnostic.field = "networks";
         try @import("network.zig").collect(arena, &networks, declarations, name, service.object, options.check_consistency);
         diagnostic.* = .{};
     }
     try validateGraphs(selected, selection, options.check_consistency);
-    try @import("secrets.zig").normalize(arena, &project, options.directory, options.check_consistency);
+    try @import("secrets.zig").normalize(arena, &project, path_directory, options.check_consistency);
     try @import("resources.zig").normalize(
         arena,
         &project,
-        options.directory,
+        path_directory,
         vars.host,
         diagnostic,
         options.run_volumes,
@@ -227,7 +234,7 @@ fn normalizeService(
     arena: Allocator,
     service: *Map,
     diagnostic: *Diagnostic,
-    directory: Str,
+    directory: ?Str,
     vars: *Variables,
     options: Options,
 ) !void {
