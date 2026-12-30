@@ -185,6 +185,53 @@ fn createContext(cfg: Config, env: std.process.Environ, options: struct {
     try u.write(cfg.io, options.meta, data, false);
 }
 
+// Docker CLI v29.10.2 cli/command/context/inspect.go uses an array for
+// empty and json formats, and applies other templates to each context.
+fn inspectContexts(cfg: Config, current: Str, argv: []const Str) !void {
+    const a = cfg.a;
+    var args = u.Args{ .list = argv };
+    var names: std.ArrayList(Str) = .empty;
+    var pattern: Str = "";
+    while (args.list.len != 0) {
+        const arg = try args.next();
+        if (eq(u8, u.key(arg), "--format")) {
+            pattern = try args.value(arg);
+        } else {
+            try names.append(a, arg);
+        }
+    }
+    if (names.items.len == 0) try names.append(a, current);
+    const array = pattern.len == 0 or eq(u8, pattern, "json");
+    var output: std.Io.Writer.Allocating = .init(a);
+    const out = &output.writer;
+    if (array) try out.writeByte('[');
+    for (names.items, 0..) |name, index| {
+        const data = try cfg.contextData(name);
+        if (index != 0) try out.writeByte(if (array) ',' else '\n');
+        if (pattern.len == 0) {
+            try out.writeAll(data);
+        } else {
+            const value = try u.parse(a, data);
+            try @import("inspect.zig").render(out, value, pattern);
+        }
+    }
+    if (array) try out.writeByte(']');
+    try out.writeByte('\n');
+    try client.writeAll(1, output.written());
+}
+
+fn contextData(cfg: Config, name: Str) !Str {
+    try @import("docker.zig").validateName(name);
+    if (eq(u8, name, "default")) {
+        return u.json(cfg.a, .{
+            .Name = name,
+            .Endpoints = .{ .docker = .{ .Host = "unix:///var/run/docker.sock" } },
+        });
+    }
+    const meta = try fmt(cfg.a, "{s}/contexts/meta/{s}/meta.json", .{ cfg.root, &u.hash(name) });
+    return u.read(cfg.a, cfg.io, meta, limit);
+}
+
 fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
     const a = cfg.a;
     var args = u.Args{ .list = argv };
@@ -194,6 +241,7 @@ fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
     const current = if (active.len == 0) "default" else active;
     if (eq(u8, action, "show")) return u.line(a, current);
     if (u.is(action, "ls", "list")) return cfg.listContexts(base, current);
+    if (eq(u8, action, "inspect")) return cfg.inspectContexts(current, args.list);
     var host: ?Str = null;
     var from: ?Str = null;
     var description: Str = "";
@@ -229,9 +277,6 @@ fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
         if (!default) try u.cwd.access(cfg.io, meta, .{});
         try u.put(a, &cfg.doc, "currentContext", .{ .string = name });
         try cfg.save();
-    } else if (eq(u8, action, "inspect")) {
-        const data = if (default) try u.json(a, .{ .Name = name, .Endpoints = .{ .docker = .{ .Host = "unix:///var/run/docker.sock" } } }) else try u.read(a, cfg.io, meta, limit);
-        return u.line(a, try fmt(a, "[{s}]", .{data}));
     } else if (eq(u8, action, "rm") and !default and !eq(u8, current, name)) {
         try u.cwd.deleteFile(cfg.io, meta);
         u.cwd.deleteDir(cfg.io, folder) catch |err| switch (err) {

@@ -1489,7 +1489,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .format, .short = 'f' },
+            .{ .id = .format, .handled = true, .short = 'f' },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
         },
     },

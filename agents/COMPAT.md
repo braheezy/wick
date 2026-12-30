@@ -572,15 +572,15 @@ None
 </details>
 
 <details>
-<summary>context inspect — 0 of 1 flags accepted</summary>
+<summary>context inspect — 1 of 1 flags accepted</summary>
 
 **Accepted**
 
-None
+`--format`
 
 **Unsupported**
 
-`--format`
+None
 
 </details>
 

@@ -188,9 +188,38 @@ services:
                             env=env, capture_output=True, timeout=5)
     assert result.returncode and b"InvalidReleaseDigest" in result.stderr, result.stderr
     assert not disk.exists() and not Path(home, "cache.ext4.qemu-x86_64").exists()
-    run("context", "create", "ci")
+    run("context", "create", "ci", "--docker", "host=unix:///tmp/ci.sock",
+        "--description", "CI context")
     assert "ci" in run("context", "ls").splitlines()
+    inspect = ("context", "inspect")
+    name = "{{.Name}}"
+    host = "{{.Endpoints.docker.Host}}"
+    assert run(*inspect, "-f", name) == "default\n"
+    assert run(*inspect, "ci", "--format=" + host) == "unix:///tmp/ci.sock\n"
+    assert run(*inspect, "-f" + name, "ci") == "ci\n"
+    assert run(*inspect, "-f", host, "ci", "--format", name) == "ci\n"
+    assert run(*inspect, "ci", "default", "-f", name + " " + host) == (
+        "ci unix:///tmp/ci.sock\ndefault unix:///var/run/docker.sock\n")
+    assert run(*inspect, "ci", "-f", "{{.Metadata.Description}}") == "CI context\n"
+    raw = json.loads(run(*inspect, "ci"))
+    assert json.loads(run(*inspect, "ci", "--format=", "default"))[0:1] == raw
+    assert json.loads(run(*inspect, "ci", "--format=json")) == raw
+    assert json.loads(run(*inspect, "ci", "-f", "{{json .}}")) == raw[0]
+    assert [item["Name"] for item in json.loads(run(*inspect, "default", "ci", "-f", "json"))] == [
+        "default", "ci"]
+    run("context", "use", "ci")
+    assert run(*inspect, "--format", name) == "ci\n"
+    assert subprocess.check_output([wick, *inspect, "-f", name], cwd=home,
+                                   env=dict(env, DOCKER_CONTEXT="default"), text=True) == "default\n"
+    for flags in (("--format",), ("ci", "-f", "{{.Missing}}"),
+                  ("ci", "-f", "{{.Name"), ("missing", "-f", name),
+                  ("ci", "missing", "-f", name)):
+        result = subprocess.run([wick, *inspect, *flags], cwd=home, env=env,
+                                capture_output=True, timeout=5)
+        assert result.returncode and not result.stdout and result.stderr, result
+    run("context", "use", "default")
     run("context", "rm", "ci")
+    assert not Path(home, ".wick/docker.sock").exists()
     assert "ci" not in run("context", "ls").splitlines()
     # Context cloning uses Docker's hashed metadata store without an engine.
     def inspect_context(name):

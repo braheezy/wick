@@ -269,6 +269,23 @@ flag recognition.
 Compose plan shares the up table. Standalone watch preserves startup
 overrides, and Wick run retains its secret option.
 
+## Context inspect formatting
+
+`wick context inspect -f TEMPLATE` and `--format TEMPLATE` use the existing
+inspection renderer for field paths and JSON expressions. Docker CLI 29.10.2
+`cli/command/context/inspect.go` selects the current context when no name is
+supplied and renders templates once per named context in argument order.
+The special format `json` returns a compact JSON array. An empty format
+uses the usual inspection output.
+
+Formatting exposes Wick's existing context metadata. Docker's additional
+TLS material and storage fields are outside this support, as are general
+Go template control structures. Wick resolves nested fields from JSON,
+including `{{.Metadata.Description}}` and `{{json .Metadata}}`. Docker's
+context formatter has different behavior for those expressions. The offline
+CLI fixture checks formatting, selection, multiple targets and errors with
+a temporary Docker config.
+
 ## Run and create image policies
 
 Docker CLI 29.10.2 `cli/command/container/create.go` defines `--pull=missing`
