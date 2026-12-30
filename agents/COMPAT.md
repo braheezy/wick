@@ -190,15 +190,15 @@ None
 </details>
 
 <details>
-<summary>pull — 6 of 8 flags accepted</summary>
+<summary>pull — 7 of 8 flags accepted</summary>
 
 **Accepted**
 
-`--dry-run`, `--ignore-buildable`, `--ignore-pull-failures`, `--include-deps`, `--policy`, `--quiet`
+`--dry-run`, `--ignore-buildable`, `--ignore-pull-failures`, `--include-deps`, `--no-parallel`, `--policy`, `--quiet`
 
 **Unsupported**
 
-`--no-parallel`, `--parallel`
+`--parallel`
 
 </details>
 

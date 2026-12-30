@@ -1951,7 +1951,10 @@ health checks and application readiness are outside the timed interval.
 Without service arguments, `wick compose pull` and `wick compose up` pull
 distinct images concurrently. The default is four. Use `--parallel 2` to
 limit concurrency to two or `--parallel -1` for the maximum of eight.
-With explicit services, pulls run sequentially, including dependencies.
+Use `wick compose pull --no-parallel` to pull sequentially even when the
+global parallel limit is greater than one. `--no-parallel=false` restores
+the ordinary limit. With explicit services, pulls run sequentially,
+including dependencies.
 On pull failure Wick stops scheduling new pulls and waits for active requests
 before returning, unless `pull --ignore-pull-failures` was requested.
 During `up`, engines advertising `eager_images` can prepare verified image
