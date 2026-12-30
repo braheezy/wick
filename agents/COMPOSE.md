@@ -82,6 +82,12 @@ services:
 YAML
 ```
 
+`wick compose config --format json --output FILE` (or `-o FILE`) writes the
+normalized JSON to a host file relative to the current working directory,
+replacing existing content after successful configuration. Resource selectors
+and `--quiet` keep their usual behavior and do not write the file. Wick's
+configuration renderer supports JSON only.
+
 ## Startup previews
 
 `wick compose plan` reads the engine snapshot and previews startup. The

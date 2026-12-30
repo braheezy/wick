@@ -61,6 +61,7 @@ const Invocation = struct {
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
     output: Output = .json,
+    output_path: Str = "",
     preview: @import("preview.zig").Options = .{},
 
     fn parse(self: *Invocation, arena: Allocator, args: Args) !void {
@@ -215,6 +216,10 @@ const Invocation = struct {
             const flag = token.id orelse return error.Usage;
             if (flag == .@"no-env-resolution") {
                 self.resolve_files = false;
+                continue;
+            }
+            if (flag == .output) {
+                self.output_path = token.value;
                 continue;
             }
             if (selected) return error.Usage;
@@ -432,8 +437,7 @@ pub fn run(
         .profiles => for (selection.declared.keys()) |key| try out.print("{s}\n", .{key}),
         .json => {
             try vars.transform(&result, true);
-            try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, out);
-            try out.writeByte('\n');
+            try writeConfig(arena, result, options.output_path, out);
         },
         .volumes, .networks => {
             const resources = result.object.get(@tagName(options.output)) orelse return;
@@ -451,6 +455,22 @@ pub fn run(
         },
         .quiet => {},
     }
+}
+
+// Compose v5.8.1 cmd/compose/config.go writes only rendered projects to
+// the output path. Selectors and validation bypass this destination.
+fn writeConfig(arena: Allocator, result: std.json.Value, path: Str, out: *std.Io.Writer) !void {
+    var file_output: std.Io.Writer.Allocating = .init(arena);
+    const writer = if (path.len == 0) out else &file_output.writer;
+    try std.json.Stringify.value(result, .{ .whitespace = .indent_2 }, writer);
+    try writer.writeByte('\n');
+    if (path.len == 0) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = file_output.written(),
+        .flags = .{ .permissions = .fromMode(0o644) },
+    });
 }
 
 // Docker Compose 5.8.1 default file order. Explicit paths suppress discovery.

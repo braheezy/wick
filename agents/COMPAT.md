@@ -125,15 +125,15 @@ even when the group itself has no direct handler.
 </details>
 
 <details>
-<summary>config — 8 of 20 flags accepted</summary>
+<summary>config — 9 of 20 flags accepted</summary>
 
 **Accepted**
 
-`--format`, `--images`, `--networks`, `--no-env-resolution`, `--profiles`, `--quiet`, `--services`, `--volumes`
+`--format`, `--images`, `--networks`, `--no-env-resolution`, `--output`, `--profiles`, `--quiet`, `--services`, `--volumes`
 
 **Unsupported**
 
-`--dry-run`, `--environment`, `--hash`, `--lock-image-digests`, `--models`, `--no-consistency`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--output`, `--resolve-image-digests`, `--variables`
+`--dry-run`, `--environment`, `--hash`, `--lock-image-digests`, `--models`, `--no-consistency`, `--no-interpolate`, `--no-normalize`, `--no-path-resolution`, `--resolve-image-digests`, `--variables`
 
 </details>
 

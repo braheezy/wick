@@ -800,6 +800,52 @@ services:
     print("Matched nested includes, environment scope, path groups, resources and failures")
 
 
+def compare_output(docker, wick, directory):
+    cwd = directory / "output"
+    cwd.mkdir()
+    project = cwd / "compose.yaml"
+    project.write_text("name: demo\nservices: {app: {image: alpine}}\n")
+    destination = cwd / "rendered.json"
+    original = "existing content" * 100
+    expected = json.loads(invoke(docker, ["config", "--format", "json"], cwd))
+    for cli in (docker, wick):
+        stdout = invoke(cli, ["config", "--format", "json"], cwd)
+        for flags in (["--output", destination.name], ["-o", str(destination)],
+                      [f"--output={destination.name}"], [f"-o{destination.name}"]):
+            destination.write_text(original)
+            assert invoke(cli, ["config", *flags, "--format", "json"], cwd) == ""
+            assert destination.read_text() == stdout
+            assert json.loads(destination.read_text()) == expected
+        destination.unlink()
+        assert invoke(cli, ["config", "--format", "json", "-o", destination.name], cwd) == ""
+        assert json.loads(destination.read_text()) == expected
+        default = invoke(cli, ["config"], cwd)
+        assert invoke(cli, ["config", "-o", destination.name], cwd) == ""
+        assert destination.read_text() == default
+        destination.write_text(original)
+        assert invoke(cli, ["config", "--output=", "--format", "json"], cwd) == stdout
+        for selector in ("--services", "--images", "--profiles", "--networks", "--volumes", "-q"):
+            assert invoke(cli, ["config", selector, "-o", destination.name], cwd) == invoke(
+                cli, ["config", selector], cwd)
+            assert destination.read_text() == original
+        assert invoke(cli, ["config", "--format", "json", "-o", destination.name,
+                            "-o", "last.json"], cwd) == ""
+        assert destination.read_text() == original
+        assert json.loads((cwd / "last.json").read_text()) == expected
+        invoke(cli, ["config", "--format", "json", "-o", "missing/out.json"], cwd, invalid=True)
+        invoke(cli, ["config", "--format", "json", "-o", "."], cwd, invalid=True)
+        invoke(cli, ["config", "--output"], cwd, invalid=True)
+        assert invoke(cli, ["config", "--format", "json", "-o", "-"], cwd) == ""
+        assert json.loads((cwd / "-").read_text()) == expected
+    project.write_text("services: [")
+    for cli in (docker, wick):
+        invoke(cli, ["config", "--format", "json", "-o", destination.name], cwd, invalid=True)
+        assert destination.read_text() == original
+        absent = cwd / "absent.json"
+        invoke(cli, ["config", "--format", "json", "-o", absent.name], cwd, invalid=True)
+        assert not absent.exists()
+    print("Matched config output paths, overwrite, selectors and errors")
+
 def compare(wick, cwd):
     reference = os.environ.get("WICK_COMPOSE_REFERENCE")
     docker = [str(Path(reference).resolve())] if reference else ["docker", "compose"]
@@ -926,6 +972,7 @@ services:
     compare_layers(docker, wick, cwd)
     compare_extends(docker, wick, cwd)
     compare_include(docker, wick, cwd)
+    compare_output(docker, wick, cwd)
     if destination := os.environ.get("WICK_COMPAT_RESULTS"):
         Path(destination).write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
     print(f"Matched {len(CASES)} projects across 6 config modes and {len(INVALID)} errors")

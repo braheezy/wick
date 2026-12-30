@@ -463,7 +463,7 @@ pub const tables = [_]Table{
             .{ .id = .@"no-interpolate", .kind = .boolean },
             .{ .id = .@"no-normalize", .kind = .boolean },
             .{ .id = .@"no-path-resolution", .kind = .boolean },
-            .{ .id = .output, .short = 'o' },
+            .{ .id = .output, .handled = true, .short = 'o' },
             .{ .id = .profiles, .kind = .boolean, .handled = true },
             .{ .id = .quiet, .kind = .boolean, .handled = true, .short = 'q' },
             .{ .id = .@"resolve-image-digests", .kind = .boolean },
