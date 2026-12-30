@@ -37,6 +37,11 @@ the browser origin but has no login. Local processes can control it. Jobs
 use local Codex credentials and Git configuration. Git hooks and accepted
 build scripts run on the host. Don't put secrets in tasks or logs.
 
+**Handle merge conflict** uses one extra agent outside the feature limit.
+Resolution requests run in click order, even when the feature queue is
+paused. Cancel a waiting resolution individually. Completed fixes return
+to review. Restarting returns waiting requests to Conflict.
+
 **Pause queue** prevents new starts. **Cancel queued** moves waiting tasks to
 skipped history and restores pending revisions to their prior state. Active workers and approved merges
 continue. Closing the tab leaves the server running. Ctrl-C stops agents,

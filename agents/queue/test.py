@@ -104,11 +104,30 @@ test ! -f ../fail
         b = self.pair("left\nright")
         self.accept(b, "Conflict")
         self.assertEqual((self.root / "shared").read_text(), "left\n")
+        self.queue.action(dict(action="start", batch="pending", limit=0))
         self.queue.action(dict(action="retry", id=b["id"]))
         self.wait(b, "Review")
+        self.assertEqual(list(self.queue.jobs.values())[-1]["state"], "Queued")
         self.assertEqual((self.root / "shared").read_text(), "left\n")
         self.accept(b)
         self.assertEqual((self.root / "shared").read_text(), "resolved\n")
+
+    def test_dedicated_resolver(self):
+        q = self.queue
+        with patch.object(q, "work"):
+            q.action(dict(action="start", batch="feature\nfirst\nsecond\nnext", limit=1))
+            feature, a, b, pending = q.jobs.values()
+            for job in (b, a):
+                job.update(state="Conflict", conflict=True)
+                q.action(dict(action="retry", id=job["id"]))
+            self.assertEqual([j["state"] for j in q.jobs.values()],
+                             ["Working", "Waiting", "Working", "Queued"])
+            q.action(dict(action="cancelQueued", ids=[a["id"]]))
+            self.assertEqual(a["state"], "Waiting")
+            q.finish(feature, "Review")
+            self.assertEqual(pending["state"], "Working")
+            q.finish(b, "Review", conflict=False)
+            self.assertEqual(a["state"], "Working")
 
     def test_batch_settings(self):
         self.queue.action(dict(action="start", batch="one", limit=0))

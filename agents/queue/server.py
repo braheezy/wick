@@ -78,6 +78,7 @@ class Queue:
         self.jobs = json.loads(self.file.read_text()) if self.file.exists() else {}
         self.limit = 0
         self.accepted = []
+        self.resolutions = []
         self.processes = {}
         self.sha = None
         self.check = dict(state="Unchecked")
@@ -85,6 +86,8 @@ class Queue:
         for job in self.jobs.values():
             job.setdefault("model", CONFIG["model"])
             job.setdefault("effort", CONFIG["effort"])
+            if job["state"] in ("Waiting", "Queued") and job.get("conflict"):
+                job.update(state="Conflict")
             if job["state"] == "Accepted":
                 job.update(state="Review")
             if job["state"] in ("Working", "Merging"):
@@ -104,7 +107,7 @@ class Queue:
                 self.sha = sha
             used = {j["title"] for j in self.jobs.values() if j["state"] != "Skipped"}
             data = dict(main=sha, scores=self.scores, gaps=[g for g in self.gaps if g not in used],
-                        limit=self.limit, cancelQueued=True, config=CONFIG, jobs=list(self.jobs.values()))
+                        limit=self.limit, resolver=True, cancelQueued=True, config=CONFIG, jobs=list(self.jobs.values()))
             data["check"] = self.check.copy()
             if self.check.get("sha"):
                 if self.check["sha"] != sha and self.check["state"] != "Running":
@@ -169,7 +172,15 @@ class Queue:
                     self.accepted.remove(job)
                     job.update(state="Review")
                 elif action == "retry" and state in ("Failed", "Conflict", "Review"):
-                    job.update(state="Queued", retry_from=state, feedback=req.get("feedback", "")[:2000], error="")
+                    job.update(feedback=req.get("feedback", "")[:2000], error="")
+                    if job.get("conflict"):
+                        job.update(state="Waiting")
+                        self.resolutions.append(job)
+                    else:
+                        job.update(state="Queued", retry_from=state)
+                elif action == "withdraw" and state == "Waiting":
+                    self.resolutions.remove(job)
+                    job.update(state="Conflict")
                 elif action == "skip" and state in ("Queued", "Failed", "Conflict", "Review"):
                     job.update(state="Skipped")
                 elif action == "stop" and state == "Working":
@@ -203,7 +214,12 @@ class Queue:
             job = self.accepted.pop(0)
             job.update(state="Merging")
             threading.Thread(target=self.merge, args=(job,)).start()
-        slots = self.limit - sum(j["state"] == "Working" for j in self.jobs.values())
+        workers = [j for j in self.jobs.values() if j["state"] == "Working"]
+        if self.resolutions and not any(j.get("conflict") for j in workers):
+            job = self.resolutions.pop(0)
+            job.update(state="Working", cancelled=False)
+            threading.Thread(target=self.work, args=(job,)).start()
+        slots = self.limit - sum(not j.get("conflict") for j in workers)
         for job in self.jobs.values():
             if slots > 0 and job["state"] == "Queued":
                 job.update(state="Working", cancelled=False)
@@ -406,6 +422,9 @@ def serve(root, port):
                 for job in queue.accepted:
                     job.update(state="Review")
                 queue.accepted.clear()
+                for job in queue.resolutions:
+                    job.update(state="Conflict")
+                queue.resolutions.clear()
                 queue.save()
                 for job in queue.jobs.values():
                     if job["state"] == "Working":

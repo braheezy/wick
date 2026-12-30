@@ -96,11 +96,13 @@ function select(id) {
 }
 function render() {
   const jobs = active(), count = s => state.jobs.filter(j => j.state === s).length;
-  $("counts").textContent = [count("Working")+" running",count("Queued")+" queued",
+  const resolving = jobs.filter(j => displayStatus(j) === "Resolving").length;
+  $("counts").textContent = [(count("Working") - resolving)+" running",count("Queued")+" queued",
+    ...(resolving ? [resolving+" resolving"] : []),
     count("Review")+" to review",count("Merged")+" merged"].join("  ·  ");
   $("pause").hidden = !jobs.length;
   $("pause").textContent = state.limit ? "Pause queue" : "Resume queue";
-  $("pause").title = "Running agents continue. Pause prevents new starts.";
+  $("pause").title = "Pause prevents new feature starts. Conflict resolution continues.";
   $("cancel").hidden = !count("Queued");
   $("cancel").textContent = "Cancel queued (" + count("Queued") + ")";
   $("cancel").disabled = !state.cancelQueued && !!state.limit;
@@ -113,6 +115,11 @@ function render() {
     history.open = !!$("jobs").querySelector("details[open]");
     history.append(el("summary","History (" + (state.jobs.length - jobs.length) + ")"));
     $("jobs").replaceChildren();
+    const conflicts = el("div", "");
+    if (state.resolver && jobs.some(j => j.conflict)) {
+      conflicts.append(el("strong","Merge conflicts","Resolving"));
+      $("jobs").append(conflicts, el("strong","Feature queue"));
+    }
     if (!jobs.length) $("jobs").append(el("p","No pending work. Edit the suggested gaps or enter a failing workflow."));
     for (const j of state.jobs) {
       const b = el("button",j.title);
@@ -120,7 +127,9 @@ function render() {
       b.prepend(el("small", status + (j.commit ? " · "+j.commit.slice(0,8) : ""),status));
       b.setAttribute("aria-current",j.id === selected);
       b.onclick = () => select(j.id);
-      (jobs.includes(j) ? $("jobs") : history).append(b);
+      if (!jobs.includes(j)) history.append(b);
+      else if (state.resolver && j.conflict) conflicts.append(b);
+      else $("jobs").append(b);
     }
     if (history.childElementCount > 1) $("jobs").append(history);
   }
@@ -150,6 +159,10 @@ function render() {
     } else $("revise").hidden = true;
     if (s === "Failed" || s === "Conflict")
       button(job.conflict ? "Handle merge conflict" : "Retry agent", () => post("retry"),"primary");
+    if (s === "Waiting") {
+      $("summary").append(el("p","Waiting for the dedicated conflict agent."));
+      button("Cancel resolution", () => post("withdraw"));
+    }
     if (s === "Working") button("Stop agent", () => post("stop"));
     if (s === "Accepted") button("Withdraw approval", () => post("withdraw"));
     if (["Queued","Failed","Conflict","Review"].includes(s)) button("Skip", () => post("skip"));
