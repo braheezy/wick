@@ -239,6 +239,7 @@ fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
     const base = try fmt(a, "{s}/contexts/meta", .{cfg.root});
     const active = env.getPosix("DOCKER_CONTEXT") orelse (u.field(cfg.doc, "currentContext") catch "default");
     const current = if (active.len == 0) "default" else active;
+    if (eq(u8, action, "rm")) return cfg.removeContexts(env, base, args.list);
     if (eq(u8, action, "show")) return u.line(a, current);
     if (u.is(action, "ls", "list")) return cfg.listContexts(base, current);
     if (eq(u8, action, "inspect")) return cfg.inspectContexts(current, args.list);
@@ -277,14 +278,71 @@ fn context(cfg: *Config, env: std.process.Environ, argv: []const Str) !void {
         if (!default) try u.cwd.access(cfg.io, meta, .{});
         try u.put(a, &cfg.doc, "currentContext", .{ .string = name });
         try cfg.save();
-    } else if (eq(u8, action, "rm") and !default and !eq(u8, current, name)) {
-        try u.cwd.deleteFile(cfg.io, meta);
-        u.cwd.deleteDir(cfg.io, folder) catch |err| switch (err) {
-            error.DirNotEmpty, error.FileNotFound => {},
-            else => return err,
-        };
     } else return error.InvalidContext;
     try u.line(a, name);
+}
+
+// Docker CLI v29.10.2 cli/command/context/remove.go and cli/context/store/store.go.
+fn removeContexts(cfg: *Config, env: std.process.Environ, base: Str, argv: []const Str) !void {
+    var force = false;
+    var count: usize = 0;
+    for (argv) |arg| {
+        if (eq(u8, arg, "--force")) {
+            force = true;
+        } else if (eq(u8, arg, "--force=false")) {
+            force = false;
+        } else {
+            count += 1;
+        }
+    }
+    if (count == 0) return error.InvalidArguments;
+
+    // The pinned CLI resolves the current context once for the entire removal.
+    const host = env.getPosix("DOCKER_HOST") orelse "";
+    const override = env.getPosix("DOCKER_CONTEXT") orelse "";
+    const saved = u.field(cfg.doc, "currentContext") catch "";
+    const current = if (host.len != 0)
+        "default"
+    else if (override.len != 0)
+        override
+    else if (saved.len != 0)
+        saved
+    else
+        "default";
+    var failure: ?anyerror = null;
+    for (argv) |name| {
+        if (u.is(name, "--force", "--force=false")) continue;
+        cfg.removeContext(base, name, .{
+            .force = force,
+            .active = eq(u8, name, current),
+        }) catch |err| {
+            try client.writeAll(2, try fmt(cfg.a, "wick: context {s}: {t}\n", .{ name, err }));
+            failure = err;
+            continue;
+        };
+        try u.line(cfg.a, name);
+    }
+    if (failure) |err| return err;
+}
+
+fn removeContext(cfg: *Config, base: Str, name: Str, options: struct {
+    force: bool,
+    active: bool,
+}) !void {
+    if (eq(u8, name, "default")) return error.InvalidContext;
+    if (options.active) {
+        if (!options.force) return error.ContextInUse;
+        // Persist the fallback before removing a selected context.
+        _ = cfg.doc.object.orderedRemove("currentContext");
+        try cfg.save();
+    }
+    const hash = u.hash(name);
+    const metadata = try fmt(cfg.a, "{s}/{s}", .{ base, &hash });
+    const tls = try fmt(cfg.a, "{s}/contexts/tls/{s}", .{ cfg.root, &hash });
+    if (!options.force) try u.cwd.access(cfg.io, metadata, .{});
+    // The hashed paths also contain TLS material and auxiliary context files.
+    try u.cwd.deleteTree(cfg.io, metadata);
+    try u.cwd.deleteTree(cfg.io, tls);
 }
 
 fn helper(cfg: Config, server: Str, action: Str, input: Str) !?Str {

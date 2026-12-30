@@ -285,6 +285,66 @@ services:
     run("context", "use", "default")
     run("context", "rm", "source")
     assert inspect_context("copy") == dict(source, Name="copy")
+
+    # Force removal is local and follows the pinned Docker context store layout.
+    docker_config = Path(home, ".docker")
+    config_file = docker_config / "config.json"
+    config_file.write_text(json.dumps({"credsStore": "fixture", "custom": {"preserve": True}}))
+    run("context", "create", "active")
+    run("context", "create", "keep")
+    run("context", "use", "active")
+    active_hash = hashlib.sha256(b"active").hexdigest()
+    metadata = docker_config / "contexts" / "meta" / active_hash
+    tls = docker_config / "contexts" / "tls" / active_hash
+    tls.mkdir(parents=True)
+    (tls / "fixture.pem").write_text("fixture")
+    (metadata / "extra").write_text("fixture")
+    outside = Path(home, "outside")
+    outside.mkdir()
+    (outside / "preserve").write_text("fixture")
+    (tls / "link").symlink_to(outside, target_is_directory=True)
+
+    def context_rm(*args, extra_env=None):
+        return subprocess.run([wick, "context", "rm", *args], cwd=home,
+                              env=env | (extra_env or {}), capture_output=True,
+                              text=True, timeout=5)
+
+    for flags in ((), ("--force=false",), ("-f", "--force=false")):
+        denied = context_rm(*flags, "active")
+        assert denied.returncode and not denied.stdout, denied
+        assert (metadata / "meta.json").exists() and (tls / "fixture.pem").exists()
+        assert run("context", "show").strip() == "active"
+    assert context_rm("--force").returncode
+    assert run("context", "remove", "active", "-f") == "active\n"
+    assert not metadata.exists() and not tls.exists()
+    assert (outside / "preserve").read_text() == "fixture"
+    assert run("context", "show").strip() == "default"
+    assert json.loads(config_file.read_text()) == {
+        "credsStore": "fixture", "custom": {"preserve": True}
+    }
+    assert "keep" in run("context", "ls").splitlines()
+    assert context_rm("active", "-f=false").returncode
+    assert run("context", "rm", "--force=true", "active", "missing") == "active\nmissing\n"
+
+    run("context", "create", "other")
+    run("context", "use", "keep")
+    result = context_rm("--force", "default", "other")
+    assert result.returncode and result.stdout == "other\n", result
+    assert run("context", "show").strip() == "keep"
+    assert "other" not in run("context", "ls").splitlines()
+    run("context", "create", "rm-override")
+    result = context_rm("-f", "rm-override", extra_env={"DOCKER_CONTEXT": "rm-override"})
+    assert result.returncode == 0 and result.stdout == "rm-override\n", result
+    assert run("context", "show").strip() == "default"
+    assert run("context", "rm", "keep") == "keep\n"
+    # An explicit host takes precedence over the saved context for removal.
+    run("context", "create", "host-selected")
+    run("context", "use", "host-selected")
+    result = context_rm("--force=false", "-f", "host-selected",
+                        extra_env={"DOCKER_HOST": "unix:///fixture.sock"})
+    assert result.returncode == 0 and result.stdout == "host-selected\n", result
+    assert json.loads(config_file.read_text())["currentContext"] == "host-selected"
+    run("context", "use", "default")
     assert not Path(home, ".wick/docker.sock").exists()
     Path(home, "test.env").write_text("VALUE=test\n")
     Path(home, "docker-compose.yaml").write_text("""

@@ -598,15 +598,15 @@ None
 </details>
 
 <details>
-<summary>context rm — 0 of 1 flags accepted</summary>
+<summary>context rm — 1 of 1 flags accepted</summary>
 
 **Accepted**
 
-None
+`--force`
 
 **Unsupported**
 
-`--force`
+None
 
 </details>
 

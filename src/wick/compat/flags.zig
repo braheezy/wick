@@ -1510,7 +1510,7 @@ pub const tables = [_]Table{
         .interspersed = true,
         .children = &.{},
         .flags = &.{
-            .{ .id = .force, .kind = .boolean, .short = 'f' },
+            .{ .id = .force, .kind = .boolean, .handled = true, .allow_false = true, .short = 'f' },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
         },
     },
