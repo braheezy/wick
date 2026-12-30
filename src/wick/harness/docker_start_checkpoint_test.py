@@ -14,7 +14,10 @@ def exercise(wick, home, listener):
     env = dict(HOME=home, DOCKER_HOST=f'unix://{home}/sock')
     for args in (('start', '--checkpoint=saved', 'one', 'two'),
                  ('container', 'start', '--checkpoint=saved'),
-                 ('start', '--checkpoint-dir=custom', 'demo')):
+                 ('container', 'start', '--checkpoint=saved', '--checkpoint-dir=custom',
+                  'one', 'two'),
+                 ('start', '-a', '--checkpoint-dir=custom', 'one', 'two'),
+                 ('start', 'demo', '--checkpoint-dir')):
         result = subprocess.run([wick, *args], env=env, capture_output=True, timeout=5)
         assert result.returncode != 0, result
         assert not select.select([listener], [], [], 0)[0]
@@ -44,12 +47,41 @@ def exercise(wick, home, listener):
     detached(('start', '--checkpoint=missing', 'demo'),
              ['/v1.52/containers/demo/start?checkpoint=missing'], b'', b'400 Bad Request')
 
+    detached(('container', 'start', '--checkpoint=saved', 'demo',
+              '--checkpoint-dir', '/remote/a b&x=?/%+'),
+             ['/v1.52/containers/demo/start?checkpoint=saved'
+              '&checkpoint-dir=%2Fremote%2Fa%20b%26x%3D%3F%2F%25%2B'], b'')
+    detached(('start', '--checkpoint-dir=old', '--checkpoint-dir=new',
+              '--checkpoint=saved', 'demo'),
+             ['/v1.52/containers/demo/start?checkpoint=saved&checkpoint-dir=new'],
+             b'', b'304 Not Modified')
+    detached(('start', '--checkpoint=saved', '--checkpoint-dir=custom',
+              '--checkpoint-dir=', 'demo'),
+             ['/v1.52/containers/demo/start?checkpoint=saved'], b'')
+    detached(('start', '--checkpoint-dir=custom', 'one', 'two'),
+             ['/v1.52/containers/one/start', '/v1.52/containers/two/start'], b'one\ntwo\n')
+    detached(('start', '--checkpoint=saved', '--checkpoint-dir=custom',
+              '--checkpoint=', 'demo'),
+             ['/v1.52/containers/demo/start'], b'demo\n')
+    detached(('start', '--checkpoint=saved', '--checkpoint-dir=custom', 'demo'),
+             ['/v1.52/containers/demo/start?checkpoint=saved&checkpoint-dir=custom'],
+             b'', b'400 Bad Request')
+
     for args, action, status in (
             (('start', '-a', '--checkpoint=saved', 'demo'), '?checkpoint=saved',
              b'204 No Content'),
             (('container', 'start', '-i', 'demo', '--checkpoint=saved'), '?checkpoint=saved',
              b'400 Bad Request'),
-            (('start', '-a', '--checkpoint=', 'demo'), '', b'204 No Content')):
+            (('start', '-a', '--checkpoint=', 'demo'), '', b'204 No Content'),
+            (('container', 'start', '-a', '--checkpoint=saved', 'demo',
+              '--checkpoint-dir=/remote/a b&x'), '?checkpoint=saved&checkpoint-dir=%2Fremote%2Fa%20b%26x',
+             b'204 No Content'),
+            (('start', '-i', '--checkpoint-dir=first', 'demo', '--checkpoint-dir=last'),
+             '?checkpoint-dir=last', b'204 No Content'),
+            (('start', '-a', '--checkpoint-dir=custom', '--checkpoint-dir=', 'demo'),
+             '', b'204 No Content'),
+            (('container', 'start', '-i', '--checkpoint=saved', '--checkpoint-dir=custom',
+              'demo'), '?checkpoint=saved&checkpoint-dir=custom', b'400 Bad Request')):
         with subprocess.Popen([wick, *args],
                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
             try:

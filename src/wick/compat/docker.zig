@@ -37,6 +37,7 @@ pub const StartAttachment = struct {
     target: Str,
     interactive: bool,
     checkpoint: Str,
+    checkpoint_dir: Str,
 };
 
 // Docker CLI v29.10.2 container/opts.go validateAttach and parse.
@@ -265,7 +266,12 @@ fn startAttachment(arena: std.mem.Allocator, target: schema.Command, args: Args)
     if (checkpoint.len != 0 and names.items.len != 1) return error.ExpectedContainer;
     if (!interactive and !(options.attach orelse false)) return null;
     if (names.items.len != 1) return error.ExpectedContainer;
-    return .{ .target = names.items[0], .interactive = interactive, .checkpoint = checkpoint };
+    return .{
+        .target = names.items[0],
+        .interactive = interactive,
+        .checkpoint = checkpoint,
+        .checkpoint_dir = options.@"checkpoint-dir" orelse "",
+    };
 }
 
 fn collectKeyValue(
@@ -514,8 +520,22 @@ test "Docker checkpoint starts allow exactly one container and final flag wins" 
         "start", "--checkpoint=saved", "--checkpoint=", "first", "second",
     });
     try t.expect(normal.start_attachment == null);
-    try t.expectError(error.NotYetSupported, parse(a, &.{
-        "start", "--checkpoint-dir=custom", "demo",
+    const directory = try parse(a, &.{
+        "container",        "start",  "-a", "--checkpoint-dir=old", "demo",
+        "--checkpoint-dir", "custom",
+    });
+    try t.expectEqualStrings("", directory.start_attachment.?.checkpoint);
+    try t.expectEqualStrings("custom", directory.start_attachment.?.checkpoint_dir);
+    const cleared = try parse(a, &.{
+        "start", "-i", "--checkpoint-dir=custom", "demo", "--checkpoint-dir=",
+    });
+    try t.expectEqualStrings("", cleared.start_attachment.?.checkpoint_dir);
+    const multiple = try parse(a, &.{
+        "start", "--checkpoint-dir=custom", "first", "second",
+    });
+    try t.expect(multiple.start_attachment == null);
+    try t.expectError(error.ExpectedContainer, parse(a, &.{
+        "start", "--checkpoint-dir=custom", "--checkpoint=saved", "first", "second",
     }));
 }
 

@@ -9,7 +9,8 @@ groups are excluded. Docker build flags count when accepted by the Buildx build 
 Compose YAML counts each named property at its schema definition, including nested keys.
 Bake counts target attributes only. Ignored keys receive no credit.
 
-Docker start --checkpoint is CLI forwarding only. The managed engine rejects restoration.
+Docker start --checkpoint and --checkpoint-dir are CLI forwarding only.
+The managed engine rejects restoration.
 See [checkpoint start](CLI.md#docker-checkpoint-start).
 
 ## Deliberately unsupported features
@@ -515,15 +516,15 @@ None
 </details>
 
 <details>
-<summary>container start — 3 of 5 flags accepted</summary>
+<summary>container start — 4 of 5 flags accepted</summary>
 
 **Accepted**
 
-`--attach`, `--checkpoint`, `--interactive`
+`--attach`, `--checkpoint`, `--checkpoint-dir`, `--interactive`
 
 **Unsupported**
 
-`--checkpoint-dir`, `--detach-keys`
+`--detach-keys`
 
 </details>
 
@@ -1055,15 +1056,15 @@ None
 </details>
 
 <details>
-<summary>start — 3 of 5 flags accepted</summary>
+<summary>start — 4 of 5 flags accepted</summary>
 
 **Accepted**
 
-`--attach`, `--checkpoint`, `--interactive`
+`--attach`, `--checkpoint`, `--checkpoint-dir`, `--interactive`
 
 **Unsupported**
 
-`--checkpoint-dir`, `--detach-keys`
+`--detach-keys`
 
 </details>
 

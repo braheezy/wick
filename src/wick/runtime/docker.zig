@@ -168,9 +168,19 @@ fn removeContainers(a: A, path: Str, args: []const [:0]const u8, r: *client.Resp
 }
 
 // Docker CLI v29.10.2 container/start.go RunStart and Moby client ContainerStart.
-pub fn startAction(a: A, checkpoint: Str) !Str {
-    if (checkpoint.len == 0) return "/start";
-    return fmt(a, "/start?checkpoint={s}", .{try @import("util.zig").encode(a, checkpoint)});
+pub fn startAction(a: A, options: struct { checkpoint: Str, checkpoint_dir: Str }) !Str {
+    const encode = @import("util.zig").encode;
+    if (options.checkpoint.len == 0) {
+        if (options.checkpoint_dir.len == 0) return "/start";
+        return fmt(a, "/start?checkpoint-dir={s}", .{try encode(a, options.checkpoint_dir)});
+    }
+    const checkpoint = try encode(a, options.checkpoint);
+    if (options.checkpoint_dir.len == 0) {
+        return fmt(a, "/start?checkpoint={s}", .{checkpoint});
+    }
+    return fmt(a, "/start?checkpoint={s}&checkpoint-dir={s}", .{
+        checkpoint, try encode(a, options.checkpoint_dir),
+    });
 }
 
 fn startDetached(a: A, path: Str, args: []const [:0]const u8, r: *client.Response) !void {
@@ -178,7 +188,11 @@ fn startDetached(a: A, path: Str, args: []const [:0]const u8, r: *client.Respons
     const options = try @import("../compat/parser.zig").Docker.parse(.start, a, args, &names);
     if (names.items.len == 0) return error.MissingTarget;
     const checkpoint = options.checkpoint orelse "";
-    const action = try startAction(a, checkpoint);
+    const action = try startAction(a, .{
+        .checkpoint = checkpoint,
+        // Docker passes default start options when no checkpoint is requested.
+        .checkpoint_dir = if (checkpoint.len == 0) "" else options.@"checkpoint-dir" orelse "",
+    });
     for (names.items) |name| try validateName(name);
     for (names.items) |name| {
         const route = try fmt(a, "/containers/{s}{s}", .{ name, action });

@@ -1,1 +1,1 @@
-{"flags": ["attach", "checkpoint", "interactive"]}
+{"flags": ["attach", "checkpoint", "checkpoint-dir", "interactive"]}

@@ -1350,7 +1350,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .attach, .kind = .boolean, .handled = true, .short = 'a' },
             .{ .id = .checkpoint, .handled = true },
-            .{ .id = .@"checkpoint-dir" },
+            .{ .id = .@"checkpoint-dir", .handled = true },
             .{ .id = .@"detach-keys" },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .interactive, .kind = .boolean, .handled = true, .short = 'i' },
@@ -3159,7 +3159,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .attach, .kind = .boolean, .handled = true, .short = 'a' },
             .{ .id = .checkpoint, .handled = true },
-            .{ .id = .@"checkpoint-dir" },
+            .{ .id = .@"checkpoint-dir", .handled = true },
             .{ .id = .@"detach-keys" },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
             .{ .id = .interactive, .kind = .boolean, .handled = true, .short = 'i' },

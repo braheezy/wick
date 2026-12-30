@@ -415,11 +415,17 @@ forward the checkpoint name on the ContainerStart request, including
 attached starts. A nonempty checkpoint requires a single container.
 Detached checkpoint starts are silent on success, matching Docker CLI
 29.10.2 (`cli/command/container/start.go`). An empty checkpoint uses
-ordinary start semantics. Custom checkpoint directories remain unsupported.
+ordinary start semantics. Both start aliases accept `--checkpoint-dir`
+as a custom engine-side storage directory. Detached checkpoint starts
+forward it alongside the checkpoint name. Ordinary detached starts ignore
+the directory, including when starting multiple containers. Attached
+starts forward a nonempty directory even when the checkpoint name is empty.
+The CLI percent-encodes both query values and does not access the directory
+locally (Moby client v0.6.3, `container_start.go`).
 
 The Wick engine has no process checkpoint restoration backend. It rejects
 nonempty checkpoint requests before starting or changing the container.
-The flag is usable with a checkpoint-capable Engine API server over a
+The checkpoint flags are usable with a checkpoint-capable Engine API server over a
 Unix socket. Run
 `python3 -B src/wick/harness/docker_start_checkpoint_test.py zig-out/bin/wick`
 for socket-level request and cleanup checks.

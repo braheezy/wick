@@ -190,7 +190,10 @@ pub fn startAttached(a: A, path: Str, attachment: @import("../compat/docker.zig"
         .target = attachment.target,
         .interactive = attachment.interactive,
         .keys = "",
-    }, r, try @import("docker.zig").startAction(a, attachment.checkpoint));
+    }, r, try @import("docker.zig").startAction(a, .{
+        .checkpoint = attachment.checkpoint,
+        .checkpoint_dir = attachment.checkpoint_dir,
+    }));
 }
 
 fn attachContainer(

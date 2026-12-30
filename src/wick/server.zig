@@ -1156,6 +1156,7 @@ test "checkpoint start rejects restoration before lifecycle changes" {
     try t.expect(!checkpointRequested("/containers/demo/start?checkpoint="));
     try t.expect(!checkpointRequested("/containers/demo/start?checkpoint"));
     try t.expect(!checkpointRequested("/containers/demo/start?other=checkpoint"));
+    try t.expect(!checkpointRequested("/containers/demo/start?checkpoint-dir=custom"));
     try t.expect(checkpointRequested("/containers/demo/start?checkpoint=saved"));
     try t.expect(checkpointRequested("/containers/demo/start?x=1&%63heckpoint=saved"));
     try t.expect(checkpointRequested("/containers/demo/start?checkpoint=&checkpoint=saved"));
@@ -1171,7 +1172,7 @@ test "checkpoint start rejects restoration before lifecycle changes" {
         defer close(sockets[1]);
         try server.handle(sockets[0], .{
             .method = "POST",
-            .path = "/containers/demo/start?checkpoint=saved",
+            .path = "/containers/demo/start?checkpoint=saved&checkpoint-dir=%2Fcustom",
             .body = "",
         });
         try t.expectEqual(state, server.state);
