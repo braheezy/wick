@@ -7,7 +7,7 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.process.Environ, diagnostic: *@import("model.zig").Diagnostic) !void {
+pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.process.Environ, diagnostic: *@import("model.zig").Diagnostic, run: ?RunVolumes) !void {
     diagnostic.* = .{ .field = "volumes" };
     const declared = project.get("volumes") orelse Value{ .object = .empty };
     if (declared != .object) return error.InvalidVolumes;
@@ -64,6 +64,71 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.pro
     } else {
         _ = project.orderedRemove("volumes");
     }
+    if (run) |overrides| try mergeRunVolumes(arena, project.*, declared.object, overrides);
+}
+
+// Compose v5.8.1 cmd/compose/run.go runOptions.apply and
+// pkg/compose/create.go buildMount and fillBindMounts.
+pub fn runVolume(arena: Allocator, raw: Str, directory: Str, host: ?std.process.Environ) !Value {
+    const spec = try Mount.parse(arena, .{ .string = raw });
+    const mounts = @import("../container/mount.zig");
+    const source = spec.source orelse "";
+    if (spec.source != null and source.len == 0) return error.InvalidVolumeSource;
+    if (!spec.bind and spec.source != null) {
+        if (!validName(source)) return error.InvalidVolumeName;
+    }
+    try (mounts.Named{ .name = "project", .target = spec.target }).validate();
+    var map: Map = .empty;
+    try map.put(arena, "type", .{ .string = if (spec.bind) "bind" else "volume" });
+    try map.put(arena, "target", .{ .string = spec.target });
+    if (spec.source != null) {
+        const path = if (spec.bind) try bindSource(arena, directory, source, host) else source;
+        try map.put(arena, "source", .{ .string = path });
+        if (!spec.bind) try map.put(arena, "run_volume", .{ .bool = true });
+    }
+    if (spec.ro) try map.put(arena, "read_only", .{ .bool = true });
+    if (spec.bind) try map.put(arena, "bind", .{ .object = .empty });
+    return .{ .object = map };
+}
+
+pub const RunVolumes = struct { target: Str, mounts: []const Value };
+
+fn mergeRunVolumes(arena: Allocator, project: Map, declared: Map, run: RunVolumes) !void {
+    if (run.mounts.len == 0) return;
+    const services = project.get("services").?.object;
+    const service = &services.getPtr(run.target).?.object;
+    const mounts = @import("../container/mount.zig");
+    var merged = std.json.Array.init(arena);
+    if (service.get("volumes")) |prior| try merged.appendSlice(prior.array.items);
+    for (run.mounts) |raw| {
+        var item = raw;
+        if (item.object.contains("run_volume")) {
+            const source = item.object.get("source").?.string;
+            const name = project.get("name").?.string;
+            const resolved = if (declared.contains(source))
+                try std.fmt.allocPrint(arena, "{s}_{s}", .{ name, source })
+            else
+                source;
+            // Explicit names must never be mistaken for anonymous storage during --rm.
+            if (!mounts.validName(resolved) or mounts.anonymousName(resolved))
+                return error.InvalidVolumeName;
+            item.object = try raw.object.clone(arena);
+            item.object.getPtr("source").?.string = resolved;
+        }
+        const target = item.object.get("target").?.string;
+        if (service.contains("tmpfs") and
+            (eq(u8, target, "/tmp") or std.mem.startsWith(u8, target, "/tmp/")))
+            return error.ConflictingMounts;
+        for (merged.items) |*prior| {
+            if (!eq(u8, prior.object.get("target").?.string, target)) continue;
+            prior.* = item;
+            break;
+        } else {
+            if (merged.items.len == mounts.limit) return error.TooManyMounts;
+            try merged.append(item);
+        }
+    }
+    try service.put(arena, "volumes", .{ .array = merged });
 }
 
 pub fn mountTarget(arena: Allocator, value: Value) !Str {

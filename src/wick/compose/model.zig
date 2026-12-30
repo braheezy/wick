@@ -21,6 +21,7 @@ const Options = struct {
     directory: Str = "/",
     override: ?Str = null,
     diagnostic: ?*Diagnostic = null,
+    run_volumes: ?@import("resources.zig").RunVolumes = null,
 };
 
 pub const Diagnostic = @import("../compat/Diagnostic.zig").Location;
@@ -129,7 +130,14 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
     _ = try order(selected);
     if (selection.needsBuildGraph()) try @import("build_config.zig").validateGraph(selected);
     try @import("secrets.zig").normalize(arena, &project, options.directory);
-    try @import("resources.zig").normalize(arena, &project, options.directory, vars.host, diagnostic);
+    try @import("resources.zig").normalize(
+        arena,
+        &project,
+        options.directory,
+        vars.host,
+        diagnostic,
+        options.run_volumes,
+    );
     if (networks.count() != 0) try project.put(arena, "networks", .{ .object = networks });
     return .{ .object = project };
 }

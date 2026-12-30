@@ -39,6 +39,8 @@ pub const Options = struct {
     pull_policy: ?@import("startup_pull.zig").Policy = null,
     service_ports: bool = false,
     published_ports: ?std.json.Array = null,
+    volume_args: std.ArrayList(Str) = .empty,
+    run_volumes: std.ArrayList(std.json.Value) = .empty,
     cap_add: Capabilities = .{},
     cap_drop_all: bool = false,
     env: std.ArrayList(Str) = .empty,
@@ -131,6 +133,7 @@ pub const Options = struct {
                 },
                 .@"service-ports" => self.service_ports = true,
                 .publish => try self.appendPublishedPort(arena, value),
+                .volume => try self.appendVolume(arena, value),
                 .@"cap-add" => try self.cap_add.add(value),
                 .@"cap-drop" => {
                     if (!std.ascii.eqlIgnoreCase(value, "ALL")) return error.UnsupportedCapabilityDrop;
@@ -184,6 +187,23 @@ pub const Options = struct {
         const cmd = try arena.alloc(Str, args.len);
         for (cmd, args) |*dst, src| dst.* = src;
         self.argv = cmd;
+    }
+
+    fn appendVolume(self: *Options, arena: Allocator, value: Str) !void {
+        if (self.volume_args.items.len == @import("../container/mount.zig").limit)
+            return error.TooManyMounts;
+        try self.volume_args.append(arena, value);
+    }
+
+    pub fn resolveVolumes(self: *Options, arena: Allocator, directory: Str, host: ?std.process.Environ) !void {
+        for (self.volume_args.items) |raw| {
+            try self.run_volumes.append(arena, try @import("resources.zig").runVolume(
+                arena,
+                raw,
+                directory,
+                host,
+            ));
+        }
     }
 
     fn appendPublishedPort(self: *Options, arena: Allocator, value: Str) !void {

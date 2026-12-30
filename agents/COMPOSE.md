@@ -836,6 +836,16 @@ ExecInspect, ContainerAttach and ContainerWait.
   harness verifies process output, exit status, inspect and cleanup. Service port
   publications, replica count and health checks are omitted. Dependencies
   start first unless given `--no-deps` and remain available after exit.
+  Repeat `-v` or `--volume` to add or replace mounts by container destination.
+  Declared volume keys use the project volume name. Other named sources use
+  the engine volume name. Relative CLI bind sources resolve from the current
+  directory. Anonymous destinations receive temporary storage removed with
+  the one-off container. Short syntax supports `ro` and `rw`; existing bind
+  grants and the eight-mount limit apply, including up to eight CLI flags.
+  Engine names reserved for generated
+  anonymous volumes are rejected. Run `python3 -B
+  src/wick/harness/compose_run_volume_test.py zig-out/bin/wick` to exercise
+  the override and cleanup paths.
   SIGINT and SIGTERM during the attached run request forced removal using
   the temporary container ID.
 - Both commands propagate guest exit status and accept `-T`, `-w DIR` and

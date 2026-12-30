@@ -888,7 +888,7 @@ fn mount(arena: Allocator, in: Input, budget: *Budget) ![]const mounts.Mount {
                 return error.ProjectInUse;
             owns_export = true;
         } else if (!in.snapshot.volumes) return error.NoVolumeDisk;
-        const resolved = if (bind or source.len == 0)
+        const resolved = if (bind or source.len == 0 or m.contains("run_volume"))
             source
         else
             in.project.get("volumes").?.object.get(source).?.object.get("name").?.string;

@@ -7,5 +7,6 @@
 <p>Use repeated <code>-p HOST:TARGET</code> or <code>--publish HOST:TARGET</code> flags to assign fixed one-off port mappings, including explicit IPv4 loopback addresses and TCP or UDP suffixes. Use <code>-P</code> to retain the service mappings instead.</p>
 <p>Repeat <code>--cap-add NAME</code> to add reviewed Linux capabilities to this run, or use <code>--cap-drop ALL</code> to drop implicit image initialization privileges.</p>
 <p>Use <code>--no-recreate</code> to reuse existing dependency containers even when their configuration changes. Missing dependencies still start and the one-off container uses the current service configuration.</p>
+<p>Repeat <code>-v SOURCE:TARGET[:ro|rw]</code> or <code>--volume</code> to add or replace mounts by destination. Use an absolute target alone for anonymous storage. Relative bind sources resolve from the current directory.</p>
 <h2>Examples</h2>
 <pre>wick compose run --rm app ./test</pre>

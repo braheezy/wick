@@ -11,7 +11,7 @@ COMPOSE = {
     "ps": "all filter format quiet services status",
     "pull": "dry-run ignore-buildable ignore-pull-failures include-deps policy quiet",
     "restart": "dry-run timeout",
-    "run": "build cap-add cap-drop entrypoint env env-from-file label name no-deps no-recreate no-tty publish pull rm service-ports user workdir",
+    "run": "build cap-add cap-drop entrypoint env env-from-file label name no-deps no-recreate no-tty publish pull rm service-ports user volume workdir",
     "start": "dry-run",
     "stop": "dry-run timeout",
     "up": ("build detach dry-run force-recreate no-build no-deps no-recreate "

@@ -129,6 +129,14 @@ const Invocation = struct {
             (self.command == .build and (self.dry or self.builds.print));
     }
 
+    fn resolveRunVolumes(self: *Invocation, arena: Allocator, environ: std.process.Environ) !?@import("resources.zig").RunVolumes {
+        if (self.commands.volume_args.items.len == 0) return null;
+        const cwd = c.realpath(".", null) orelse return error.ProjectDirectory;
+        defer c.free(cwd);
+        try self.commands.resolveVolumes(arena, std.mem.span(cwd), environ);
+        return .{ .target = self.commands.target.?, .mounts = self.commands.run_volumes.items };
+    }
+
     fn resolveEnvironment(self: *Invocation, vars: *@import("Variables.zig"), op: plan.Command) !void {
         try self.commands.resolveEnvironment(vars, op);
         self.builds.arguments = try @import("dotenv.zig").mapping(
@@ -367,6 +375,7 @@ pub fn run(
     try options.parse(arena, args);
     try validateFilter(&options);
     if (try runWithoutProject(&options, environ, colors, out)) return;
+    const run_volumes = try options.resolveRunVolumes(arena, environ);
     const files = &options.files;
     const selection = &options.selection;
     const builds = &options.builds;
@@ -394,6 +403,7 @@ pub fn run(
         .directory = std.mem.span(absolute),
         .override = options.project,
         .diagnostic = &diagnostic.location,
+        .run_volumes = run_volumes,
     });
     const live = beginProgress(&options, result.object.get("name").?.string, environ, colors);
     defer if (live) report.finish();
@@ -741,6 +751,7 @@ fn checkFlag(command: @import("../compat/compose/flags.zig").Command, spec: @imp
         .workdir => "/tmp",
         .@"env-from-file" => "vars.env",
         .publish => "18080:80",
+        .volume => "data:/data",
         .@"cap-add" => "NET_BIND_SERVICE",
         .@"cap-drop" => "ALL",
         else => "1",
@@ -1186,4 +1197,91 @@ test "up wait timeout uses signed seconds and does not imply wait" {
         cmd = .{};
         try t.expectError(error.Usage, cmd.parse(storage.allocator(), args));
     }
+}
+
+test "Compose run volumes replace destinations only in the target and resolve engine names" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{
+        "run", "--rm",          "-vdata:/replace", "--volume=external:/replace:ro",
+        "-v",  "./src:/src:ro", "--volume",        "/scratch",
+        "-v",  "unused:/other", "app",             "echo",
+        "-v",  "guest",
+    });
+    try cmd.commands.resolveVolumes(arena, "/safe/caller", null);
+    try t.expectEqualStrings("-v", cmd.commands.argv[1]);
+    const project = try model.normalize(arena,
+        \\services:
+        \\  app: {image: alpine, depends_on: [side], volumes: ['data:/replace', 'data:/keep']}
+        \\  side: {image: alpine, volumes: ['data:/replace']}
+        \\volumes: {data: {}, unused: {}}
+    , .{
+        .fallback = "probe",
+        .directory = "/safe/project",
+        .run_volumes = .{ .target = "app", .mounts = cmd.commands.run_volumes.items },
+    });
+    const services = project.object.get("services").?.object;
+    try cmd.commands.override(arena, services);
+    const digest: [64]u8 = @splat('a');
+    var snapshot = wire.Snapshot{
+        .containers = &.{},
+        .images = &.{.{ .name = "alpine", .digest = &digest }},
+        .volumes = true,
+        .publish = false,
+        .multiple_mounts = true,
+        .live_paths = true,
+        .export_path = "/safe",
+        .writable = false,
+    };
+    const steps = try plan.reconcile(arena, project.object, snapshot, .run, .{}, "app");
+    const dependency = steps[0].request.?.mounts_list;
+    try t.expectEqualStrings("probe_data", dependency[0].Source);
+    const mounts = steps[steps.len - 2].request.?.mounts_list;
+    try t.expectEqual(5, mounts.len);
+    try t.expectEqualStrings("external", mounts[0].Source);
+    try t.expect(mounts[0].ReadOnly);
+    try t.expectEqualStrings("probe_data", mounts[1].Source);
+    try t.expectEqualStrings("/safe/caller/src", mounts[2].Source);
+    try t.expect(mounts[2].ReadOnly);
+    try t.expectEqualStrings("", mounts[3].Source);
+    try t.expectEqualStrings("probe_unused", mounts[4].Source);
+    try t.expect(steps[steps.len - 2].request.?.pending_mounts != null);
+    snapshot.export_path = "/safe/project";
+    try t.expectError(error.NoExport, plan.reconcile(arena, project.object, snapshot, .run, .{}, "app"));
+}
+
+test "Compose run volume rejects bad names, targets, modes and mount budgets" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    const resources = @import("resources.zig");
+    for ([_]struct { raw: Str, err: anyerror }{
+        .{ .raw = ":/data", .err = error.InvalidVolumeSource },
+        .{ .raw = "data:relative", .err = error.InvalidVolumeTarget },
+        .{ .raw = "data:/../data", .err = error.InvalidVolumeTarget },
+        .{ .raw = "data:/data:shared", .err = error.UnsupportedMountMode },
+        .{ .raw = "bad/name:/data", .err = error.InvalidVolumeName },
+    }) |bad| {
+        try t.expectError(bad.err, resources.runVolume(arena, bad.raw, "/safe", null));
+    }
+    const reserved = try resources.runVolume(arena, "anon01234567890123456789:/data", "/safe", null);
+    try t.expectError(error.InvalidVolumeName, model.normalize(arena, "services: {app: {image: alpine}}", .{
+        .fallback = "probe",
+        .run_volumes = .{ .target = "app", .mounts = &.{reserved} },
+    }));
+    const extra = try resources.runVolume(arena, "/extra", "/safe", null);
+    const many = "services: {app: {image: alpine, volumes: [/a, /b, /c, /d, /e, /f, /g, /h]}}";
+    try t.expectError(error.TooManyMounts, model.normalize(arena, many, .{
+        .fallback = "probe",
+        .run_volumes = .{ .target = "app", .mounts = &.{extra} },
+    }));
+    const tmp = try resources.runVolume(arena, "/tmp/sub", "/safe", null);
+    try t.expectError(error.ConflictingMounts, model.normalize(arena, "services: {app: {image: alpine, tmpfs: /tmp}}", .{
+        .fallback = "probe",
+        .run_volumes = .{ .target = "app", .mounts = &.{tmp} },
+    }));
 }

@@ -759,7 +759,7 @@ pub const tables = [_]Table{
             .{ .id = .tty, .kind = .boolean, .short = 't' },
             .{ .id = .@"use-aliases", .kind = .boolean },
             .{ .id = .user, .handled = true, .short = 'u' },
-            .{ .id = .volume, .kind = .many, .short = 'v' },
+            .{ .id = .volume, .kind = .many, .handled = true, .short = 'v' },
             .{ .id = .workdir, .handled = true, .short = 'w' },
         },
     },
