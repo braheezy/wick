@@ -108,6 +108,8 @@ alone does not establish engine support.
    `python3 src/wick/harness/docker_env_file_test.py zig-out/bin/wick`.
    Verify effective command inspection over the stock Docker CLI and native Wick with
    `python3 src/wick/harness/inspect_command_test.py zig-out/bin/wick`.
+   Verify optional container filesystem sizes and lifecycle accounting with
+   `python3 src/wick/harness/inspect_size_test.py zig-out/bin/wick`.
    Run `python3 src/wick/harness/copy_test.py zig-out/bin/wick`
    with a signed runtime to verify Docker cp for regular files and nested
    directories, numeric ownership with `--archive` (`-a`), source links with

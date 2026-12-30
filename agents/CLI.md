@@ -295,6 +295,18 @@ Run `python3 -B src/wick/harness/inspect_workdir_test.py zig-out/bin/wick`
 with a signed runtime to verify image inheritance, overrides and lifecycle
 behavior.
 
+Container inspect accepts `--size` (`-s`) and explicit false according
+to Docker CLI 29.10.2. Engine API v1.52 ContainerInspect includes
+`SizeRw` and `SizeRootFs` only when requested. Managed overlay roots
+measure logical file and symlink bytes, deduplicating hard links per tree.
+SizeRootFs adds the image tree and writable upper. Volume, bind and
+other runtime mounts are excluded. A cold created container may prepare
+its image tree before measuring. The bounded scan supports one million
+entries per tree and a depth below 64, and concurrent writes can change
+the measurement. Non-managed or discarded roots cannot be measured.
+Run `python3 -B src/wick/harness/inspect_size_test.py zig-out/bin/wick`
+with a signed managed runtime.
+
 ### Docker label files
 
 Docker run and create, including their container aliases, accept repeated

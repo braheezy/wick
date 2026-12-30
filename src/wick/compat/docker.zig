@@ -612,3 +612,16 @@ test "Docker create collects explicit streams before the image" {
     }
     try t.expectError(error.NotYetSupported, parse(a, &.{ "run", "-a", "stdout", "alpine" }));
 }
+
+test "container inspect size accepts the pinned boolean spellings" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]Text{ "--size", "-s", "--size=true" }) |flag| {
+        const invocation = try parse(arena.allocator(), &.{ "container", "inspect", "demo", flag });
+        try t.expectEqual(.@"container inspect", invocation.target);
+        try t.expectEqualStrings("--size", invocation.args[3]);
+    }
+    const disabled = try parse(arena.allocator(), &.{ "container", "inspect", "--size=false", "demo" });
+    try t.expectEqualStrings("--size=false", disabled.args[2]);
+}

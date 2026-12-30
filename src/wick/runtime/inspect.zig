@@ -60,12 +60,15 @@ pub fn render(out: *std.Io.Writer, value: Value, template: Str) !void {
     try out.writeAll(rest);
 }
 
-fn object(a: A, r: *client.Response, path: Str, kind: ?Kind, name: Str) !Str {
+fn object(a: A, r: *client.Response, path: Str, kind: ?Kind, name: Str, size: bool) !Str {
     if (name.len == 0 or name[0] == '-' or std.mem.indexOfAny(u8, name, "?#&%") != null) return error.InvalidName;
     for (std.enums.values(Kind)) |k| {
         if (kind != null and kind.? != k) continue;
         const suffix: Str = if (k == .container or k == .image) "/json" else "";
-        const route = try std.fmt.allocPrint(a, "/{s}s/{s}{s}", .{ @tagName(k), name, suffix });
+        const query = if (size and k == .container) "?size=1" else "";
+        const route = try std.fmt.allocPrint(a, "/{s}s/{s}{s}{s}", .{
+            @tagName(k), name, suffix, query,
+        });
         return r.request(path, "GET", route, 200) catch |err| {
             if (kind == null and r.status == 404) continue;
             return err;
@@ -78,6 +81,7 @@ pub fn run(a: A, path: Str, r: *client.Response, argv: []const Str) !void {
     var kind = std.meta.stringToEnum(Kind, argv[0]);
     const args = if (kind != null) argv[1..] else argv;
     var template: ?Str = null;
+    var size = false;
     var names: std.ArrayList(Str) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -85,6 +89,12 @@ pub fn run(a: A, path: Str, r: *client.Response, argv: []const Str) !void {
         if (!std.mem.startsWith(u8, arg, "-")) {
             try names.append(a, arg);
             continue;
+        }
+        if (kind == .container) {
+            if (eq(u8, arg, "--size") or eq(u8, arg, "--size=false")) {
+                size = eq(u8, arg, "--size");
+                continue;
+            }
         }
         const key = std.mem.sliceTo(arg, '=');
         const v = if (key.len < arg.len) arg[key.len + 1 ..] else blk: {
@@ -104,7 +114,7 @@ pub fn run(a: A, path: Str, r: *client.Response, argv: []const Str) !void {
         if (names.items.len == 0) return error.MissingTarget;
         if (template == null) try out.writeByte('[');
         for (names.items, 0..) |name, n| {
-            const data = try object(a, r, path, kind, name);
+            const data = try object(a, r, path, kind, name, size);
             if (n != 0) try out.writeByte(if (template == null) ',' else '\n');
             if (template) |pattern| {
                 try render(out, try std.json.parseFromSliceLeaky(Value, a, data, .{}), pattern);

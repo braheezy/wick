@@ -1,1 +1,1 @@
-{"flags": ["format"]}
+{"flags": ["format", "size"], "allow_false": ["size"]}

@@ -47,7 +47,20 @@ count: usize = 0,
 slot_index: u16 = 0,
 verbose: bool = false,
 grow_gib: u8 = 0,
-op: enum { idle, usage, grow, scan, create, mount, remove, initialize, snapshot, apply, archive } = .idle,
+op: enum {
+    idle,
+    usage,
+    grow,
+    scan,
+    create,
+    mount,
+    remove,
+    initialize,
+    snapshot,
+    apply,
+    archive,
+    inspect_size,
+} = .idle,
 copy: @import("../copy/Transaction.zig") = .{},
 fd: i32 = -1,
 pending: Name = .{},
@@ -230,6 +243,8 @@ pub fn command(self: *const Volumes, output: []u8) !usize {
     std.debug.assert(self.op != .idle);
     if (self.op == .grow) return (try std.fmt.bufPrint(output, "1 V G {d}\n", .{self.grow_gib})).len;
     if (self.op == .usage) return (try std.fmt.bufPrint(output, "1 V S\n", .{})).len;
+    if (self.op == .inspect_size)
+        return (try std.fmt.bufPrint(output, "1 V I {d}\n", .{self.slot_index})).len;
     if (self.op == .archive) return (try std.fmt.bufPrint(output, "1 V A {d}\n", .{self.slot_index})).len;
     if (self.op == .scan) {
         @memcpy(output[0..6], "1 V L\n");
@@ -288,30 +303,43 @@ fn scanReply(self: *Volumes, data: []const u8) !void {
     return;
 }
 
+fn replyQuery(self: *Volumes, server: *Server, data: []const u8) !void {
+    defer {
+        Server.close(self.fd);
+        self.fd = -1;
+        self.slot_index = 0;
+        self.op = .idle;
+    }
+    switch (self.op) {
+        .grow => {
+            if (std.mem.eql(u8, data, "+")) return Server.respond(self.fd, "200 OK", "{}");
+            return Server.respond(
+                self.fd,
+                "409 Conflict",
+                "{\"message\":\"cannot grow volume disk, shrinking is unsupported\"}",
+            );
+        },
+        .usage => {
+            const usage = @import("../images/disk_usage.zig");
+            const stats = usage.Disk.parse(data) catch null;
+            const path = if (self.verbose) "/system/df?verbose=1" else "/system/df";
+            usage.handle(server, server.image_store.?, self.fd, path, stats) catch {
+                Server.respond(self.fd, "500 Internal Server Error", "{}") catch return;
+            };
+        },
+        .inspect_size => {
+            @import("../engine/InspectSize.zig").finish(server, self.fd, data) catch |err| {
+                std.log.warn("size inspection response failed: {s}", .{@errorName(err)});
+            };
+        },
+        else => unreachable,
+    }
+}
+
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
     if (self.op == .idle) return error.UnexpectedVolumeReply;
-    if (self.op == .grow) {
-        defer {
-            Server.close(self.fd);
-            self.fd = -1;
-            self.op = .idle;
-        }
-        if (std.mem.eql(u8, data, "+")) return Server.respond(self.fd, "200 OK", "{}");
-        return Server.respond(self.fd, "409 Conflict", "{\"message\":\"cannot grow volume disk, shrinking is unsupported\"}");
-    }
-    if (self.op == .usage) {
-        defer {
-            Server.close(self.fd);
-            self.fd = -1;
-            self.op = .idle;
-        }
-        const usage = @import("../images/disk_usage.zig");
-        const stats = usage.Disk.parse(data) catch null;
-        usage.handle(server, server.image_store.?, self.fd, if (self.verbose) "/system/df?verbose=1" else "/system/df", stats) catch {
-            Server.respond(self.fd, "500 Internal Server Error", "{}") catch return;
-        };
-        return;
-    }
+    if (self.op == .grow or self.op == .usage or self.op == .inspect_size)
+        return self.replyQuery(server, data);
     if (self.op == .archive) {
         const moved = self.copy.finish(server, self.fd, std.mem.eql(u8, data, "+")) catch false;
         self.copy.clear();

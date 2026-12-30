@@ -400,15 +400,15 @@ None
 </details>
 
 <details>
-<summary>container inspect — 1 of 2 flags accepted</summary>
+<summary>container inspect — 2 of 2 flags accepted</summary>
 
 **Accepted**
 
-`--format`
+`--format`, `--size`
 
 **Unsupported**
 
-`--size`
+None
 
 </details>
 

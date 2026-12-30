@@ -987,6 +987,37 @@ const LaunchInput = struct {
     }
 };
 
+// Inspect the image tree and the private upper before any container mounts.
+pub fn inspectSize(
+    io: Io,
+    index: u16,
+    saved: ?*LaunchRecord,
+) !@import("../container/inspect_size.zig").Sizes {
+    if (!disk_roots) return error.UnsupportedRoot;
+    // SAFETY: LaunchInput.load returns only initialized bytes.
+    var prefix: launch.LaunchPrefix = undefined;
+    const input: LaunchInput = if (saved) |record| blk: {
+        if (record.len == 0 or record.len > record.bytes.len) return error.InvalidLength;
+        break :blk .{ .file = null, .data = record.bytes[0..record.len] };
+    } else try LaunchInput.load(io, index, null, &prefix);
+    defer if (input.file) |file| file.close(io);
+    var scratch: [131072]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+    const settings = try input.parse(fixed.allocator(), null);
+    const base = settings.base orelse return error.InvalidBase;
+    if (!base.overlay or base.index >= base_count or base.manifest.len != 64 or
+        base.diff_ids.len != settings.layers or settings.layers > 32) return error.InvalidBase;
+    if (saved == null) try ensureBase(io, base.index, settings, null);
+    const measure = @import("inspect_size.zig").measure;
+    const image_size = try measure(io, trees[base.index]);
+    const writable = if (saved != null) blk: {
+        var path: [64]u8 = undefined;
+        const upper = try std.fmt.bufPrint(&path, "{s}/upper", .{upper_paths[index]});
+        break :blk try measure(io, upper);
+    } else 0;
+    return .{ .writable = writable, .root = try std.math.add(u48, image_size, writable) };
+}
+
 pub fn run(io: Io, nat: bool, slot_index: u16, setup: ?i32, saved: ?*LaunchRecord) !noreturn {
     // SAFETY: load returns only initialized bytes from the file or the packet.
     var prefix: launch.LaunchPrefix = undefined;
@@ -1383,4 +1414,8 @@ test "PAX timestamps preserve the hard link header or explicit target" {
     try t.expectError(error.BadLink, linkAttributes(link ++ timestamp ++ link));
     try t.expectError(error.BadLink, linkAttributes(timestamp ++ "12 path=foo\n"));
     try t.expectError(error.BadLink, linkAttributes(timestamp ++ "99 mtime=0\n"));
+}
+
+test {
+    _ = @import("inspect_size.zig");
 }

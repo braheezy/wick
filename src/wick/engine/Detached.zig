@@ -470,7 +470,13 @@ const Networks = struct {
     }
 };
 
-fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8) !void {
+pub fn inspect(
+    self: *const Detached,
+    server: *const Server,
+    fd: i32,
+    id: []const u8,
+    sizes: ?@import("../container/inspect_size.zig").Sizes,
+) !void {
     var pid_buffer: ["container:".len + 64]u8 = undefined;
     const pid_mode: []const u8 = if (self.pid_peer) |peer|
         try std.fmt.bufPrint(&pid_buffer, "container:{s}", .{peer.id})
@@ -486,7 +492,7 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
     // The settings limit bounds argv, env and cwd together. Inspect emits
     // argv twice and the pre-encoded environment and directory once.
     var buffer: [
-        24576 + @import("../container/labels.zig").bytes_max + 5120 +
+        24576 + @import("../container/labels.zig").bytes_max + 5120 + 64 +
             @import("../container/Annotations.zig").bytes_max +
             2 * @import("../container/launch.zig").settings_max
     ]u8 = undefined;
@@ -573,7 +579,25 @@ fn inspect(self: *const Detached, server: *const Server, fd: i32, id: []const u8
             .ExitCode = server.exit_code,
         },
     }, .{}, &writer);
+    if (sizes) |size| {
+        std.debug.assert(writer.buffered()[writer.end - 1] == '}');
+        writer.end -= 1;
+        try writer.print(",\"SizeRw\":{d},\"SizeRootFs\":{d}}}", .{ size.writable, size.root });
+    }
     try Server.respond(fd, "200 OK", writer.buffered());
+}
+
+fn handleInspect(
+    self: *const Detached,
+    server: *Server,
+    fd: i32,
+    id: []const u8,
+    path: []const u8,
+) !void {
+    const size = @import("../container/inspect_size.zig").requested(path) catch
+        return Server.respond(fd, "400 Bad Request", "{\"message\":\"invalid size query\"}");
+    if (size) return @import("InspectSize.zig").start(server, fd);
+    return self.inspect(server, fd, id, null);
 }
 
 // Wick pool v1 P carries the last exit code while waiting, then + after
@@ -678,7 +702,7 @@ pub fn handle(
     const post = std.mem.eql(u8, request.method, "POST");
     const kill = std.mem.eql(u8, action, "/kill");
     if (get and std.mem.eql(u8, action, "/json")) {
-        try self.inspect(server, fd, id);
+        try self.handleInspect(server, fd, id, request.path);
     } else if (get and std.mem.eql(u8, action, "/logs")) {
         try self.logs.request(server, fd, request.path);
     } else if (get and std.mem.eql(u8, action, "/stats")) {

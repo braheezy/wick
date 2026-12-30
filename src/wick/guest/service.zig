@@ -1229,6 +1229,38 @@ const Pool = struct {
         return "1 V +\n";
     }
 
+    fn inspectSize(self: *Pool, frame: []const u8) ![]const u8 {
+        const index = try std.fmt.parseInt(u16, frame[6 .. frame.len - 1], 10);
+        if (index >= self.slots.len) return error.UnknownService;
+        const saved = if (self.slots[index]) |*live| blk: {
+            if (!live.service.saved.prepared) return error.NotReady;
+            break :blk live.service.saved;
+        } else if (self.stopped[index]) |old| old.saved else null;
+        // A cold image extraction can fail by exiting its caller. Isolate
+        // the measurement from PID 1 and return only a bounded reply.
+        // SAFETY: pipe2 initializes both descriptors on success.
+        var ends: [2]i32 = undefined;
+        if (linux.pipe2(&ends, .{ .CLOEXEC = true }) != 0) return error.PipeFailed;
+        defer close(ends[0]);
+        defer close(ends[1]);
+        const pid = linux.syscall5(.clone, @backingInt(linux.SIG.CHLD), 0, 0, 0, 0);
+        if (pid > std.math.maxInt(i32)) return error.CloneFailed;
+        if (pid == 0) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const sizes = @import("rootfs.zig").inspectSize(io, index, saved) catch
+                std.process.exit(1);
+            const reply = sizes.format(&self.disk_reply) catch std.process.exit(1);
+            if (linux.write(ends[1], reply.ptr, reply.len) != reply.len) std.process.exit(1);
+            std.process.exit(0);
+        }
+        var status: i32 = 0;
+        if (linux.wait4(@intCast(pid), &status, 0, null) != pid or status != 0)
+            return error.MeasureFailed;
+        const count = linux.read(ends[0], &self.disk_reply, self.disk_reply.len);
+        if (count != self.disk_reply.len) return error.MeasureFailed;
+        return self.disk_reply[0..count];
+    }
+
     fn mutate(self: *Pool, frame: []const u8) ![]const u8 {
         if (std.mem.startsWith(u8, frame, "1 V G ")) {
             if (frame.len < 8 or frame.len > 10) return "1 V !\n";
@@ -1239,6 +1271,7 @@ const Pool = struct {
         if (std.mem.eql(u8, frame, "1 V S\n")) return @import("../volumes/volume_guest.zig").usage(&self.disk_reply) catch "1 V !\n";
         if (std.mem.startsWith(u8, frame, "1 V P ")) return @import("../volumes/volume_guest.zig").prune(frame, &self.disk_reply) catch "1 V !\n";
         if (std.mem.startsWith(u8, frame, "1 V W ")) return self.checkpoint(frame);
+        if (std.mem.startsWith(u8, frame, "1 V I ")) return self.inspectSize(frame) catch "1 V !\n";
         if (std.mem.startsWith(u8, frame, "1 V A ")) {
             @import("../copy/guest.zig").run(self, frame) catch return "1 V !\n";
             return "1 V +\n";
@@ -1249,6 +1282,16 @@ const Pool = struct {
     fn mutationReady(self: *Pool) bool {
         if (self.mutation_len == 0) return false;
         const frame = self.mutation[0..self.mutation_len];
+        if (std.mem.startsWith(u8, frame, "1 V I ")) {
+            // Cold inspection can acquire a shared base lock. Finish all
+            // launch handshakes first so no extractor waits on PID 1.
+            for (self.slots) |*slot| {
+                if (slot.*) |*live| {
+                    if (live.polls[4].fd >= 0) return false;
+                }
+            }
+            return true;
+        }
         if (!std.mem.startsWith(u8, frame, "1 V A ")) return true;
         const slot = std.fmt.parseInt(u16, frame[6 .. frame.len - 1], 10) catch return true;
         if (slot >= self.slots.len) return true;

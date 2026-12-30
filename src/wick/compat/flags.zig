@@ -1119,7 +1119,7 @@ pub const tables = [_]Table{
         .flags = &.{
             .{ .id = .format, .handled = true, .short = 'f' },
             .{ .id = .help, .kind = .boolean, .short = 'h' },
-            .{ .id = .size, .kind = .boolean, .short = 's' },
+            .{ .id = .size, .kind = .boolean, .handled = true, .allow_false = true, .short = 's' },
         },
     },
     .{
