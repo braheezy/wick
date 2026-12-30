@@ -18,6 +18,7 @@ codes: [256]u8 = @splat(0),
 sent: usize = 0,
 staged: bool = false,
 inline_exec: protocol.InlineExec = .{},
+attached_output: bool = true,
 
 fn id(run: *const [64]u8, sequence: u64, buffer: *[64]u8) []const u8 {
     return std.fmt.bufPrint(buffer, "e{s}{x:0>16}", .{ run[17..], sequence }) catch unreachable;
@@ -59,6 +60,7 @@ pub fn create(self: *Exec, server: *Server, fd: i32, body: []const u8) !void {
     self.state = .created;
     errdefer self.finish(server, 125);
     self.inline_exec = protocol.InlineExec.pack(parsed.value);
+    self.attached_output = parsed.value.AttachStdout;
     if (self.inline_exec.len == 0) {
         const path = protocol.execPath(server.number, self.serial, server.index);
         const file = try server.image_stage.?.createFile(io, &path, .{
@@ -134,7 +136,8 @@ pub fn handle(
         .{ .ignore_unknown_fields = true },
     );
     defer start.deinit();
-    if (start.value.Tty != self.inline_exec.tty or start.value.Detach) return error.UnsupportedExec;
+    if (start.value.Tty != self.inline_exec.tty) return error.UnsupportedExec;
+    if (!start.value.Detach and !self.attached_output) return error.UnsupportedExec;
     if (start.value.Tty) {
         self.stream.mode = if (self.inline_exec.stdin) .interactive else .tty;
         if (start.value.ConsoleSize) |size| {
@@ -143,9 +146,14 @@ pub fn handle(
     }
     if (try server.awaitWorkspace(fd)) return;
     const headers = "HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/vnd.docker.";
-    try Server.send(fd, if (start.value.Tty) headers ++ "raw-stream\r\n\r\n" else headers ++ "multiplexed-stream\r\n\r\n");
+    if (start.value.Detach) {
+        try Server.respond(fd, "200 OK", "");
+    } else {
+        try Server.send(fd, if (start.value.Tty) headers ++ "raw-stream\r\n\r\n" else headers ++ "multiplexed-stream\r\n\r\n");
+        self.fd = fd;
+    }
+    self.inline_exec.detached = start.value.Detach;
     self.last_started = self.serial;
-    self.fd = fd;
     self.state = .running;
     self.pending = true;
 }
@@ -280,4 +288,36 @@ test "exec inspection expires exactly when the circular history slot is reused" 
     try t.expect(exec.lookup(&identity, oldest) == null);
     try t.expectEqual(257, exec.lookup(&identity, latest).?);
     try t.expectEqual(1, protocol.nextSerial(255));
+}
+
+// Verify detached start acknowledges without retaining a stream, then records exit.
+test "detached exec start returns HTTP 200 and retains the exit status" {
+    const t = std.testing;
+    const c = @import("c");
+    var server = Server{ .listener = -1, .state = .running };
+    const exec = &server.execution;
+    exec.* = .{ .state = .created, .sequence = 1, .serial = 1, .attached_output = false };
+    var pair: [2]i32 = @splat(-1);
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer Server.close(pair[0]);
+    defer Server.close(pair[1]);
+    var key: [64]u8 = @splat(0);
+    var route: [80]u8 = @splat(0);
+    const path = try std.fmt.bufPrint(&route, "/exec/{s}/start", .{id(&server.identity, 1, &key)});
+    try exec.handle(&server, pair[0], .{
+        .method = "POST",
+        .path = path,
+        .body = "{\"Detach\":true}",
+    }, path);
+    var response: [512]u8 = @splat(0);
+    const size = c.read(pair[1], &response, response.len);
+    try t.expect(size > 0);
+    const bytes = response[0..@intCast(size)];
+    try t.expect(std.mem.startsWith(u8, bytes, "HTTP/1.1 200 OK\r\n"));
+    try t.expect(std.mem.indexOf(u8, bytes, "Content-Length: 0\r\n") != null);
+    try t.expect(exec.state == .running and exec.pending and exec.inline_exec.detached);
+    try t.expectEqual(-1, exec.fd);
+    try exec.frame(&server, 'x', "01 23");
+    try t.expect(exec.state == .exited and !exec.awaiting_inspect);
+    try t.expectEqual(23, exec.codes[1]);
 }

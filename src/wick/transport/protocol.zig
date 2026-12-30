@@ -211,7 +211,7 @@ test "v2 correlates generations and bounds payloads" {
 }
 
 // The optional v1 J/M suffix contains space-prefixed printable arguments.
-// Nine fixed bytes plus the suffix must stay below the 25-byte start frame.
+// Nine fixed bytes plus the suffix (including optional D) fit in 25 bytes.
 pub const InlineExec = struct {
     const capacity = 15;
     bytes: [capacity]u8 = @splat(0),
@@ -220,6 +220,8 @@ pub const InlineExec = struct {
     // Pool v1 J/M suffix "+" selects staged JSON with a separate stdin pipe.
     // Inline argument lists always start with a space.
     stdin: bool = false,
+    // D before the J/M suffix discards exec output in the guest.
+    detached: bool = false,
     // J/M T and I stage terminal argv and carry rows/columns in hex.
     tty: bool = false,
     size: u32 = 24 << 16 | 80,
@@ -259,6 +261,13 @@ pub const InlineExec = struct {
     }
 
     pub fn decode(data: []const u8) !InlineExec {
+        const detached = data.len != 0 and data[0] == 'D';
+        var result = try decodeArgs(data[@intFromBool(detached)..]);
+        result.detached = detached;
+        return result;
+    }
+
+    fn decodeArgs(data: []const u8) !InlineExec {
         if (data.len == 9 and (data[0] == 'T' or data[0] == 'I')) {
             var bytes: [4]u8 = undefined;
             _ = std.fmt.hexToBytes(&bytes, data[1..]) catch return error.BadServiceCommand;
@@ -358,7 +367,7 @@ pub const ExecConfig = struct {
     pub fn validate(self: ExecConfig) !void {
         if (self.Cmd.len == 0 or self.Cmd.len > 32 or self.Cmd[0].len == 0 or
             self.Privileged or
-            self.Detach or !self.AttachStdout or !self.AttachStderr) return error.UnsupportedExec;
+            self.Detach or self.AttachStdout != self.AttachStderr) return error.UnsupportedExec;
         if (self.User.len != 0) _ = try @import("../container/identity.zig").execSpec(self.User);
         if (self.WorkingDir.len != 0 and self.WorkingDir[0] != '/') return error.InvalidDirectory;
         if (std.mem.indexOfScalar(u8, self.WorkingDir, 0) != null) return error.InvalidDirectory;
@@ -642,4 +651,23 @@ test "stop signal precedence, Linux numbers and lifecycle wire frames" {
     try t.expectEqual(15, (try Lifecycle.Command.parse("10")).sig);
     try t.expectError(error.BadServiceCommand, Lifecycle.Command.parse("10:2:3"));
     try t.expectError(error.UnsupportedSignal, Lifecycle.Command.parse("10:0"));
+}
+
+test "detached exec suffix preserves staged and inline command modes" {
+    const t = std.testing;
+    const inline_args = try InlineExec.decode("D echo ok");
+    try t.expect(inline_args.detached);
+    try t.expectEqualStrings(" echo ok", inline_args.suffix());
+    var args: InlineExec.Args = undefined;
+    try t.expectEqualStrings("ok", inline_args.unpack(&args).Cmd[1]);
+    const staged = try InlineExec.decode("D");
+    try t.expect(staged.detached and staged.len == 0);
+    const tty = try InlineExec.decode("DT00180050");
+    try t.expect(tty.detached and tty.tty and !tty.stdin);
+    try t.expectError(error.BadServiceCommand, InlineExec.decode("DD"));
+    try (ExecConfig{ .Cmd = &.{"true"} }).validate();
+    try t.expectError(error.UnsupportedExec, (ExecConfig{
+        .Cmd = &.{"true"},
+        .AttachStdout = true,
+    }).validate());
 }

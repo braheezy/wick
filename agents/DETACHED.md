@@ -998,3 +998,14 @@ The live `--pair` check holds a partial request open during Docker exec,
 fills all eight slots and checks overload and recovery. Substitute
 `--pair-idle` to test SIGINT during a partial request without a registry
 pull. Single-service sessions and the Linux agent still use poll.
+
+### Detached exec
+
+Docker CLI 29.10.2 `container exec --detach` (`-d`) uses the Engine v1.52
+`ContainerExec` request with no output attachments and `ExecStart` with
+`Detach: true`. Wick returns HTTP 200 without an upgraded socket. The guest
+continues running the exec, discards its output, and reports the exit status
+for `ExecInspect`. Detached output is separate from container logs. The
+existing one-exec-per-container limit also applies to detached commands.
+Run `python3 src/wick/harness/exec_detach_test.py zig-out/bin/wick` against
+an installed runtime to check this behavior and stopping with an exec active.

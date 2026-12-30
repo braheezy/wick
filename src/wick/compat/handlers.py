@@ -38,7 +38,7 @@ DOCKER = {
     "create": CREATE,
     "diff": "",
     "events": "",
-    "exec": PROCESS,
+    "exec": PROCESS + " detach",
     "export": "output",
     "history": "format",
     "images": LIST + " digests",

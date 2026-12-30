@@ -50,8 +50,10 @@ fn flag(o: *Options, key: Str, exec: bool) bool {
         o.tty = true;
     } else if (eq(u8, key, "--interactive")) {
         o.stdin = true;
-    } else if (!exec and eq(u8, key, "--detach")) {
+    } else if (eq(u8, key, "--detach")) {
         o.detach = true;
+    } else if (exec and eq(u8, key, "--detach=false")) {
+        o.detach = false;
     } else if (!exec and eq(u8, key, "--rm")) {
         o.remove = true;
     } else if (!exec and eq(u8, key, "--read-only")) {
@@ -61,7 +63,7 @@ fn flag(o: *Options, key: Str, exec: bool) bool {
     } else if (!exec and eq(u8, key, "--privileged")) {
         o.privileged = true;
     } else {
-        if (key.len < 2 or std.mem.indexOfNone(u8, key[1..], if (exec) "it" else "itd") != null) return false;
+        if (key.len < 2 or std.mem.indexOfNone(u8, key[1..], "itd") != null) return false;
         for (key[1..]) |ch| switch (ch) {
             't' => o.tty = true,
             'i' => o.stdin = true,
@@ -218,7 +220,7 @@ pub fn run(a: A, env: std.process.Environ, path: Str, args: []const Str, r: *cli
     o.opts.argv = args[i + 1 ..];
     if (exec) {
         try @import("docker.zig").validateName(target);
-        return stream.execute(a, path, r, target, o.opts, o.stdin, o.tty);
+        return stream.execute(a, path, r, target, o.opts, o.stdin, o.tty, o.detach);
     }
     if (o.name.len != 0) try @import("docker.zig").validateName(o.name);
     if (o.tty) {

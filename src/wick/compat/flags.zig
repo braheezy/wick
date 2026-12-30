@@ -1088,7 +1088,7 @@ pub const tables = [_]Table{
         .interspersed = false,
         .children = &.{},
         .flags = &.{
-            .{ .id = .detach, .kind = .boolean, .short = 'd' },
+            .{ .id = .detach, .kind = .boolean, .handled = true, .short = 'd' },
             .{ .id = .@"detach-keys" },
             .{ .id = .env, .kind = .many, .handled = true, .short = 'e' },
             .{ .id = .@"env-file", .kind = .many, .handled = true },
@@ -1695,7 +1695,7 @@ pub const tables = [_]Table{
         .interspersed = false,
         .children = &.{},
         .flags = &.{
-            .{ .id = .detach, .kind = .boolean, .short = 'd' },
+            .{ .id = .detach, .kind = .boolean, .handled = true, .short = 'd' },
             .{ .id = .@"detach-keys" },
             .{ .id = .env, .kind = .many, .handled = true, .short = 'e' },
             .{ .id = .@"env-file", .kind = .many, .handled = true },

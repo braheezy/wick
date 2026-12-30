@@ -380,3 +380,15 @@ test "Docker run collects only the last host cidfile flag" {
         "create", "--cidfile=other", "alpine",
     }));
 }
+
+test "Docker container exec normalizes detach and preserves guest flags" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const result = try parse(arena.allocator(), &.{
+        "container", "exec", "-d", "--detach=false", "app", "echo", "--detach",
+    });
+    const expected: Args = &.{ "exec", "--detach", "--detach=false", "app", "echo", "--detach" };
+    try t.expectEqual(expected.len, result.args.len);
+    for (expected, result.args) |left, right| try t.expectEqualStrings(left, right);
+}

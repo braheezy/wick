@@ -594,7 +594,9 @@ const Live = struct {
         }
         for (polls[5..7], "oe") |*pipe, kind| {
             if (pipe.revents == 0 or channel.blocked) continue;
-            if (self.pool != null and self.pool.?.pages != null) {
+            if (self.inline_exec.detached) {
+                try discardExecOutput(pipe, self.inline_exec.tty);
+            } else if (self.pool != null and self.pool.?.pages != null) {
                 try channel.drain(self.pool.?, self.slot_index, pipe, kind);
             } else try self.drain(pipe, kind, execution);
         }
@@ -609,6 +611,23 @@ const Live = struct {
         }
     }
 };
+
+// Drain without retaining bytes or using console credit for a detached exec.
+fn discardExecOutput(pipe: *linux.pollfd, tty: bool) !void {
+    // SAFETY: read writes into this buffer and no bytes are consumed.
+    var bytes: [4096]u8 = undefined;
+    const n = linux.read(pipe.fd, &bytes, bytes.len);
+    switch (linux.errno(n)) {
+        .SUCCESS => if (n == 0) {
+            pipe.fd = -1;
+        },
+        .AGAIN, .INTR => {},
+        .IO => if (tty) {
+            pipe.fd = -1;
+        } else return error.ServiceRead,
+        else => return error.ServiceRead,
+    }
+}
 
 fn close(fd: i32) void {
     if (linux.close(fd) != 0) std.process.exit(53);

@@ -1264,12 +1264,12 @@ const Commands = struct {
             const serial = self.exec.swap(0, .acquire);
             if (serial != 0) {
                 if (self.upload.len == 0)
-                    return try std.fmt.bufPrint(output, "1 J {c} {x:0>2}{s}\n", .{ id, serial, self.inline_exec.suffix() });
+                    return try std.fmt.bufPrint(output, "1 J {c} {x:0>2}{s}{s}\n", .{ id, serial, if (self.inline_exec.detached) "D" else "", self.inline_exec.suffix() });
                 const pages = self.pages.?;
                 std.debug.assert(self.upload.len <= @import("../workspace/disk_wire.zig").payload_max);
                 std.mem.writeInt(u32, pages[0..4], @intCast(self.upload.len), .little);
                 @memcpy(pages[4..][0..self.upload.len], self.upload);
-                return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}{s}\n", .{ id, serial, self.inline_exec.suffix() });
+                return try std.fmt.bufPrint(output, "1 M {c} {x:0>2}{s}{s}\n", .{ id, serial, if (self.inline_exec.detached) "D" else "", self.inline_exec.suffix() });
             }
         }
         if (self.exec_resize.load(.acquire) != 0) {
@@ -1480,6 +1480,9 @@ test "workspace pages are populated only when delivering a live exec" {
     commands.inline_exec = try @import("../transport/protocol.zig").InlineExec.decode(" echo ok");
     commands.exec.store(3, .release);
     try t.expectEqualStrings("1 M 1 03 echo ok\n", (try commands.take('1', &output)).?);
+    commands.inline_exec.detached = true;
+    commands.exec.store(4, .release);
+    try t.expectEqualStrings("1 M 1 04D echo ok\n", (try commands.take('1', &output)).?);
     try t.expect(try commands.take('1', &output) == null);
 }
 

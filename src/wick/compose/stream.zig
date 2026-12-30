@@ -212,25 +212,32 @@ pub fn duplex(fd: i32, decoder: *Decoder, tty: ?Terminal, stdin: bool, response:
 extern "c" fn isatty(fd: c_int) c_int;
 
 pub fn exec(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options) !u8 {
-    return execute(arena, path, response, id, opts, true, !opts.no_tty and isatty(0) == 1 and isatty(1) == 1);
+    return execute(arena, path, response, id, opts, true, !opts.no_tty and isatty(0) == 1 and isatty(1) == 1, false);
 }
 
-pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options, stdin: bool, tty: bool) !u8 {
+pub fn execute(arena: Allocator, path: Str, response: *client.Response, id: Str, opts: Options, stdin: bool, tty: bool, detached: bool) !u8 {
     const config = @import("../transport/protocol.zig").ExecConfig{
         .Cmd = opts.argv,
         .User = opts.user,
-        .AttachStdin = stdin,
+        .AttachStdin = stdin and !detached,
         .Tty = tty,
         .WorkingDir = opts.directory,
         .Env = opts.env.items,
-        .AttachStdout = true,
-        .AttachStderr = true,
+        .AttachStdout = !detached,
+        .AttachStderr = !detached,
     };
     try config.validate();
     const body = try std.json.Stringify.valueAlloc(arena, config, .{});
     const create = try std.fmt.allocPrint(arena, "/{s}/exec", .{id});
     const key = try client.createLocal(path, create, body, response);
     const start = try std.fmt.allocPrint(arena, "/exec/{s}/start", .{&key});
+    if (detached) {
+        const payload = try std.json.Stringify.valueAlloc(arena, .{ .Detach = true, .Tty = tty }, .{});
+        const fd = try response.open(path, "POST", start, payload, 200);
+        defer _ = c.close(fd);
+        try response.finish(fd);
+        return 0;
+    }
     const route_prefix = try std.fmt.allocPrint(arena, "/exec/{s}", .{&key});
     const term = if (tty) try Terminal.init(path, route_prefix, stdin) else null;
     defer if (term) |t| t.deinit();

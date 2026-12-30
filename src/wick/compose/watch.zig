@@ -283,6 +283,7 @@ fn afterSync(s: *Session, a: A, snapshot: wire.Snapshot, rebuilds: Map) !void {
                 rule.hook,
                 false,
                 false,
+                false,
             );
             if (code != 0) return error.WatchCommandFailed;
         }
