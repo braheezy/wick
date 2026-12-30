@@ -701,7 +701,7 @@ pub fn next(self: *HostLoop, server: *Server) !enum { guest, client } {
             // One volume mutation owns the guest channel. Leave overlapping
             // Compose requests in the bounded reader set until its last ACK.
             const available = switch (server.volume_store.op) {
-                .create, .mount, .remove, .usage, .inspect_size => false,
+                .create, .mount, .remove, .remove_wait, .usage, .inspect_size => false,
                 else => true,
             };
             if (if (available) self.ready.findFirstSet() else null) |i| {

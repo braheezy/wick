@@ -55,6 +55,7 @@ op: enum {
     create,
     mount,
     remove,
+    remove_wait,
     initialize,
     snapshot,
     apply,
@@ -200,6 +201,7 @@ const Create = struct {
 };
 
 pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, path: []const u8) !void {
+    if (self.op != .idle) return busy(fd);
     if (std.mem.eql(u8, req.method, "POST") and std.mem.eql(u8, path, "/volumes/prune"))
         return self.prune(server, fd, req);
     const get = std.mem.eql(u8, req.method, "GET");
@@ -238,12 +240,68 @@ pub fn handle(self: *Volumes, server: *Server, fd: i32, req: Server.Request, pat
     self.fd = fd;
 }
 
+// Engine v1.52 ContainerDelete(v). Use persisted labels, and retain volumes
+// referenced by any other container, including containers which never started.
+pub fn containerVolumes(self: *Volumes, target: *Server) !usize {
+    std.debug.assert(self.op == .idle);
+    var filter = labels.Query{ .count = 1 };
+    filter.predicates[0] = "com.docker.volume.anonymous";
+    var count: usize = 0;
+    volumes: for (self.names[0..self.count]) |*item| {
+        if (!target.detached.usesVolume(item.slice())) continue;
+        if (target.pool) |pool| {
+            for (pool.all()) |slot| {
+                if (slot == target or slot.state == .empty) continue;
+                if (slot.detached.usesVolume(item.slice())) continue :volumes;
+            }
+        }
+        if (!try filter.matches(item.tags, .{})) continue;
+        std.debug.assert(count < mounts.limit);
+        self.remaining[count] = try Name.init(item.slice());
+        count += 1;
+    }
+    return count;
+}
+
+pub fn removeContainerVolumes(self: *Volumes, count: usize, target: *Server, fd: i32) void {
+    std.debug.assert(self.op == .idle);
+    std.debug.assert(count > 0);
+    std.debug.assert(count <= mounts.limit);
+    std.debug.assert(self.fd < 0);
+    self.left = count - 1;
+    self.pending = self.remaining[self.left];
+    if (target.state == .running) {
+        std.debug.assert(target.detached.stop_fd == fd);
+        self.slot_index = target.index;
+        self.op = .remove_wait;
+    } else {
+        self.fd = fd;
+        self.op = .remove;
+    }
+}
+
+pub fn containerExited(self: *Volumes, target: *Server) void {
+    if (self.op != .remove_wait or self.slot_index != target.index) return;
+    std.debug.assert(target.detached.remove_on_exit);
+    std.debug.assert(self.fd < 0);
+    std.debug.assert(target.detached.stop_fd >= 0);
+    self.fd = target.detached.stop_fd;
+    target.detached.stop_fd = -1;
+    target.detached.grace = null;
+    self.slot_index = 0;
+    self.op = .remove;
+}
+
+pub fn ready(self: *const Volumes) bool {
+    return self.op != .idle and self.op != .remove_wait;
+}
+
 fn busy(fd: i32) !void {
     try Server.respond(fd, "409 Conflict", "{\"message\":\"volume or guest in use\"}");
 }
 
 pub fn command(self: *const Volumes, output: []u8) !usize {
-    std.debug.assert(self.op != .idle);
+    std.debug.assert(self.ready());
     if (self.op == .grow) return (try std.fmt.bufPrint(output, "1 V G {d}\n", .{self.grow_gib})).len;
     if (self.op == .usage) return (try std.fmt.bufPrint(output, "1 V S\n", .{})).len;
     if (self.op == .inspect_size)
@@ -340,7 +398,7 @@ fn replyQuery(self: *Volumes, server: *Server, data: []const u8) !void {
 }
 
 pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
-    if (self.op == .idle) return error.UnexpectedVolumeReply;
+    if (!self.ready()) return error.UnexpectedVolumeReply;
     if (self.list_size) |pending| {
         std.debug.assert(self.op == .inspect_size);
         const more = pending.reply(self.fd, data) catch |err| blk: {
@@ -421,6 +479,12 @@ pub fn reply(self: *Volumes, server: *Server, data: []const u8) !void {
         self.left -= 1;
         self.pending = self.remaining[self.left];
         try self.markAnonymous();
+        return;
+    }
+    if (self.op == .remove and self.left > 0 and std.mem.eql(u8, data, "+")) {
+        try self.forget(self.pending.slice());
+        self.left -= 1;
+        self.pending = self.remaining[self.left];
         return;
     }
     defer {
@@ -675,4 +739,56 @@ fn pruneReply(self: *Volumes, data: []const u8) !void {
     var writer = std.Io.Writer.fixed(&bytes);
     try std.json.Stringify.value(.{ .VolumesDeleted = names[0..self.prune_count], .SpaceReclaimed = self.reclaimed }, .{}, &writer);
     Server.respond(self.fd, "200 OK", writer.buffered()) catch return;
+}
+
+test "container volume removal selects attached anonymous volumes without other references" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .state = .created, .shutdown_fd = 0 };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &server, 2);
+    defer pool.deinit(t.allocator);
+    const catalog = &server.volume_store;
+    defer catalog.clear();
+    server.detached = try @import("../engine/Detached.zig").init(
+        "/containers/create?name=app",
+        "alpine",
+    );
+    const tags = "{\"com.docker.volume.anonymous\":\"\"}";
+    for ([_][]const u8{ "private", "second", "shared", "unrelated" }) |name| {
+        var item = try Name.init(name);
+        item.tags.json = try std.heap.smp_allocator.dupe(u8, tags);
+        try catalog.add(item);
+    }
+    const lookalike = "anon0123456789abcdefabcd";
+    try catalog.add(try Name.init(lookalike));
+    server.detached.setMounts(&.{
+        .{ .name = "private", .target = "/a" },
+        .{ .name = "private", .target = "/b" },
+        .{ .name = "second", .target = "/c" },
+        .{ .name = "shared", .target = "/d" },
+        .{ .name = lookalike, .target = "/e" },
+    });
+    const peer = pool.records[1];
+    peer.state = .created;
+    peer.detached.setMounts(&.{.{ .name = "shared", .target = "/data" }});
+    const count = try catalog.containerVolumes(&server);
+    try t.expectEqual(2, count);
+    try server.handle(-1, .{
+        .method = "DELETE",
+        .path = "/containers/app?v=true",
+        .body = "",
+    });
+    try t.expectEqual(.empty, server.state);
+    try t.expectEqual(.remove, catalog.op);
+    var frame: [32]u8 = undefined;
+    try t.expectEqualStrings("1 V D second\n", frame[0..try catalog.command(&frame)]);
+    try catalog.reply(&server, "+");
+    try t.expectEqual(4, catalog.count);
+    try t.expectEqualStrings("1 V D private\n", frame[0..try catalog.command(&frame)]);
+    try catalog.reply(&server, "+");
+    try t.expectEqual(.idle, catalog.op);
+    try t.expectEqual(3, catalog.count);
+    try t.expect(catalog.index("shared") != null);
+    try t.expect(catalog.index("unrelated") != null);
+    try t.expect(catalog.index(lookalike) != null);
 }

@@ -173,6 +173,20 @@ The [socket fixture](../src/wick/harness/docker_rm_link_test.py) compares
 native and stock Docker requests. The server unit test checks preservation
 of created, running and exited containers.
 
+### Container anonymous volume removal
+
+Docker CLI 29.10.2 `container/rm.go` sends `rm --volumes` (`-v`) as
+Engine API v1.52 `ContainerDelete?v=1`. The volume flag can be combined
+with `--force` and explicitly disabled. The engine removes attached local
+volumes carrying the persisted anonymous label after releasing the
+container. Other containers, including stopped containers, pin shared
+volumes. The response waits for the guest to acknowledge deletion.
+Anonymous mounts are currently allocated by native Compose. Direct Docker
+run and create still require named volume sources.
+The [socket regression](../src/wick/harness/docker_rm_link_test.py) checks
+wire parity. The [managed-engine regression](../src/wick/harness/docker_rm_volumes_test.py)
+checks actual volume retention and removal.
+
 ## Unsupported commands and flags
 
 The scanner records the canonical command path, the flag name and the

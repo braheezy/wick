@@ -485,15 +485,15 @@ None
 </details>
 
 <details>
-<summary>container rm — 2 of 3 flags accepted</summary>
+<summary>container rm — 3 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--force`, `--link`
+`--force`, `--link`, `--volumes`
 
 **Unsupported**
 
-`--volumes`
+None
 
 </details>
 
@@ -999,15 +999,15 @@ None
 </details>
 
 <details>
-<summary>rm — 2 of 3 flags accepted</summary>
+<summary>rm — 3 of 3 flags accepted</summary>
 
 **Accepted**
 
-`--force`, `--link`
+`--force`, `--link`, `--volumes`
 
 **Unsupported**
 
-`--volumes`
+None
 
 </details>
 

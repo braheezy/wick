@@ -145,15 +145,20 @@ fn removeContainers(a: A, path: Str, args: []const [:0]const u8, r: *client.Resp
             while (parts.next()) |part| try validateName(part);
         } else try validateName(name);
     }
-    const query: Str = if (link)
+    const base_query: Str = if (link)
         (if (force) "?force=1&link=1" else "?link=1")
     else if (force) "?force=1" else "";
+    const volumes = options.volumes orelse false;
+    const query = if (volumes)
+        try fmt(a, "{s}{s}v=1", .{ base_query, if (base_query.len == 0) "?" else "&" })
+    else
+        base_query;
     var rejected = false;
     for (names.items) |name| {
         const target = if (link) std.mem.cutPrefix(u8, name, "/") orelse name else name;
         const route = try fmt(a, "/containers/{s}{s}", .{ target, query });
         _ = r.request(path, "DELETE", route, 204) catch |err| {
-            if (!link or err != error.RequestRejected) return err;
+            if ((!link and !volumes) or err != error.RequestRejected) return err;
             rejected = true;
             continue;
         };

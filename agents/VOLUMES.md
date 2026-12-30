@@ -45,6 +45,8 @@ networks and dangling images. `-f` bypasses the prompt. `-a` expands
 image selection. Image cleanup cannot free this filesystem. For volumes:
 
 - `wick volume rm NAME` removes one unreferenced volume.
+- `wick container rm --volumes` removes the container and the attached,
+  previously marked anonymous volumes that no other container references.
 - `wick volume prune` and `wick system prune --volumes` remove unreferenced
   volumes marked anonymous. Older unmarked volumes are retained.
 - `wick volume prune -a` also permanently deletes unreferenced named

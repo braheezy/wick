@@ -1003,10 +1003,11 @@ fn waitReady(self: *Server, fd: i32, allow_unprobed: bool, details: bool) !void 
     return Detached.rejectHealth(fd, details, .{ .reason = .disabled });
 }
 
-// Engine v1.52 ContainerDelete has independent force and link query flags.
+// Engine v1.52 ContainerDelete has independent force, link and v query flags.
 const RemoveOptions = struct {
     force: ?bool = null,
     link: ?bool = null,
+    volumes: ?bool = null,
     unknown: bool = false,
 
     fn parse(path: []const u8) !RemoveOptions {
@@ -1022,7 +1023,13 @@ const RemoveOptions = struct {
             }
             @memcpy(key_buffer[0..key.len], key);
             const decoded = std.Uri.percentDecodeInPlace(key_buffer[0..key.len]);
-            const flag = if (std.mem.eql(u8, decoded, "link")) &result.link else if (std.mem.eql(u8, decoded, "force")) &result.force else {
+            const flag = if (std.mem.eql(u8, decoded, "link"))
+                &result.link
+            else if (std.mem.eql(u8, decoded, "force"))
+                &result.force
+            else if (std.mem.eql(u8, decoded, "v"))
+                &result.volumes
+            else {
                 result.unknown = true;
                 continue;
             };
@@ -1053,12 +1060,24 @@ fn removeContainer(self: *Server, fd: i32, request: Request) !void {
     // Wick has no legacy links. A container's primary name cannot be unlinked.
     if (options.link orelse false)
         return respond(fd, "409 Conflict", "{\"message\":\"cannot remove the default name of the container\"}");
-    if (self.state == .running and self.detached.enabled) {
-        return self.detached.removeRunning(fd, (options.force orelse false) and !options.unknown);
-    }
-    if (self.state == .exited or (self.serving() and self.state == .created)) {
-        try self.removeStopped();
-        return respond(fd, "204 No Content", "");
+    const running = self.state == .running and self.detached.enabled;
+    const force = (options.force orelse false) and !options.unknown;
+    const stopped = self.state == .exited or (self.serving() and self.state == .created);
+    if (running and !self.detached.canRemoveRunning(force))
+        return self.detached.removeRunning(fd, force);
+    if (running or stopped) {
+        const catalog = &self.primary().volume_store;
+        const count = if (options.volumes orelse false)
+            try self.removableVolumes(fd) orelse return
+        else
+            0;
+        if (running) {
+            try self.detached.removeRunning(fd, force);
+        } else try self.removeStopped();
+        if (count != 0) {
+            catalog.removeContainerVolumes(count, self, fd);
+        } else if (stopped) return respond(fd, "204 No Content", "");
+        return;
     }
     return unknownEndpoint(fd);
 }
@@ -1078,6 +1097,15 @@ fn checkpointRequested(path: []const u8) bool {
             return true;
     }
     return false;
+}
+
+fn removableVolumes(self: *Server, fd: i32) !?usize {
+    const catalog = &self.primary().volume_store;
+    if (catalog.op != .idle or (self.pool != null and self.pool.?.preparing() != null)) {
+        try respond(fd, "409 Conflict", "{\"message\":\"volume operation in progress\"}");
+        return null;
+    }
+    return try catalog.containerVolumes(self);
 }
 
 fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8, post: bool) !void {
@@ -1690,6 +1718,7 @@ pub fn exchange(context: *anyopaque, line: []const u8, output: []u8) !usize {
             },
             else => return error.BadGuestFrame,
         }
+        self.primary().volume_store.containerExited(self);
         try self.finish(self.exit_code);
         if (self.replay) try self.verify();
         if (self.automatic or self.detached.remove_on_exit) {
@@ -2568,7 +2597,7 @@ test "create annotations survive inspect and list then clear on slot reuse" {
     try t.expect(std.mem.find(u8, writer.buffered(), "\"Annotations\":{}") != null);
 }
 
-test "link removal requests preserve containers in every lifecycle state" {
+test "link and malformed removal requests preserve containers in every lifecycle state" {
     const t = std.testing;
     var server = Server{ .listener = -1, .shutdown_fd = 0 };
     server.detached = try Detached.init("/containers/create?name=app", "alpine");
@@ -2583,7 +2612,10 @@ test "link removal requests preserve containers in every lifecycle state" {
             "/containers/app?link=false&link=true",
             "/containers/app/alias?link=1",
             "/containers/app/wick-watch-file?link=1",
-        }, [_][]const u8{ "409", "409", "409", "400", "400", "404", "404" }) |path, status| {
+            "/containers/app?force=1&v=invalid",
+            "/containers/app?v=false&v=true",
+            "/containers/app?force=1&link=1&v=1",
+        }, [_][]const u8{ "409", "409", "409", "400", "400", "404", "404", "400", "400", "409" }) |path, status| {
             var pair: [2]i32 = undefined;
             try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
             defer close(pair[0]);
@@ -2604,7 +2636,7 @@ test "link removal requests preserve containers in every lifecycle state" {
     defer close(pair[1]);
     try server.handle(pair[0], .{
         .method = "DELETE",
-        .path = "/containers/app?link=false",
+        .path = "/containers/app?link=false&v=false",
         .body = "",
     });
     try t.expectEqual(.empty, server.state);

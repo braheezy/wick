@@ -185,12 +185,7 @@ fn waitDetached(self: *Session) !void {
                 if (try self.publishSlot(pool.records[i])) pending = true;
             }
             pool.dirty = .empty;
-            if (!self.volume_pending and server.volume_store.op != .idle) {
-                const len = try server.volume_store.command(&self.volume_command);
-                self.volume_pending = true;
-                self.volume_len.store(len, .release);
-                pending = true;
-            }
+            if (try self.publishVolume()) pending = true;
             if (!self.volume_pending and server.stopping and !pool.running()) {
                 self.pool_done.store(true, .release);
                 pending = true;
@@ -198,6 +193,15 @@ fn waitDetached(self: *Session) !void {
         } else pending = try self.publishSlot(server);
         if (pending) self.wake(self.context);
     }
+}
+
+fn publishVolume(self: *Session) !bool {
+    const catalog = &self.server.volume_store;
+    if (self.volume_pending or !catalog.ready()) return false;
+    const len = try catalog.command(&self.volume_command);
+    self.volume_pending = true;
+    self.volume_len.store(len, .release);
+    return true;
 }
 
 fn publishSlot(self: *Session, record: *Server) !bool {
@@ -392,19 +396,22 @@ fn process(self: *Session) !usize {
         if (server.drop_root) _ = try self.publishSlot(server);
         if (server.pool != null and size == 6 and std.mem.startsWith(u8, &self.response, "1 A "))
             self.response[1] = Server.slots.bank(server.index);
-        if (self.server.pool) |pool| {
-            if (!self.volume_pending and self.server.stopping and !pool.running()) {
-                self.server.drainExec();
-                @memcpy(self.response[0..7], "1 STOP\n");
-                return 7;
-            }
-        }
+        if (try self.afterSlotExchange()) return 7;
         if (size != 0) {
             if (index + 1 != self.count) return error.EarlyResponse;
             return size;
         }
     }
     return error.MissingResponse;
+}
+
+fn afterSlotExchange(self: *Session) !bool {
+    const pool = self.server.pool orelse return false;
+    _ = try self.publishVolume();
+    if (self.volume_pending or !self.server.stopping or pool.running()) return false;
+    self.server.drainExec();
+    @memcpy(self.response[0..7], "1 STOP\n");
+    return true;
 }
 
 pub fn poll(self: *Session) !?[]const u8 {
@@ -1746,4 +1753,74 @@ test "exec resize includes the serial and consumes the pending size once" {
     commands.exec_resize.store(0x07_001f_0061, .release);
     try std.testing.expectEqualStrings("1 W 1 07001f0061\n", (try commands.take('1', &out)).?);
     try std.testing.expect(try commands.take('1', &out) == null);
+}
+
+test "force remove with volumes waits for guest exit and volume acknowledgement" {
+    const t = std.testing;
+    const Harness = struct {
+        fn wake(_: *anyopaque) void {}
+        fn frame(session: *Session, line: []const u8) ![]const u8 {
+            @memcpy(session.frames[0][0..line.len], line);
+            session.lengths[0] = line.len;
+            return session.response[0..try session.process()];
+        }
+    };
+    var primary = Server{ .listener = -1, .volumes = true };
+    var pool: Server.Pool = undefined;
+    try pool.init(t.allocator, &primary, 2);
+    defer pool.deinit(t.allocator);
+    const catalog = &primary.volume_store;
+    defer catalog.clear();
+    catalog.begin();
+    const wire = @import("../volumes/volume_wire.zig");
+    const tags = "{\"com.docker.volume.anonymous\":\"\"}";
+    var offset: usize = 0;
+    while (offset < tags.len) : (offset += wire.chunk) {
+        var encoded: [24]u8 = undefined;
+        var message: [26]u8 = undefined;
+        const text = wire.encode(tags[offset..], &encoded);
+        try catalog.reply(&primary, try std.fmt.bufPrint(&message, "T {s}", .{text}));
+    }
+    try catalog.reply(&primary, "private");
+    try catalog.reply(&primary, "-");
+    const peer = pool.records[1];
+    peer.state = .running;
+    peer.number = '2';
+    peer.detached = try @import("Detached.zig").init("/containers/create?name=app", "alpine");
+    peer.detached.enabled = true;
+    peer.detached.setMounts(&.{.{ .name = "private", .target = "/data" }});
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer Server.close(pair[1]);
+    try primary.handle(pair[0], .{
+        .method = "DELETE",
+        .path = "/containers/app?force=1&v=1",
+        .body = "",
+    });
+    try t.expectEqual(.remove_wait, catalog.op);
+    try t.expectEqual(pair[0], peer.detached.stop_fd);
+    var session = Session{
+        .io = t.io,
+        .server = &primary,
+        .context = &primary,
+        .wake = Harness.wake,
+        .count = 1,
+        .notify = .{ 0, -1 },
+        .phase = .running,
+        .detached = true,
+    };
+    try t.expect(!try session.publishVolume());
+    try t.expectEqualStrings("1 A 2\n", try Harness.frame(&session, "1 X 2 137"));
+    try t.expectEqual(.empty, peer.state);
+    try t.expectEqual(-1, peer.detached.stop_fd);
+    try t.expectEqual(pair[0], catalog.fd);
+    var response: [512]u8 = undefined;
+    try t.expect(c.recv(pair[1], &response, response.len, c.MSG_DONTWAIT) < 0);
+    try t.expectEqualStrings("1 V D private\n", (try session.pollControl(true)).?);
+    try t.expectEqualStrings("1 A V\n", try Harness.frame(&session, "1 V +"));
+    const size = c.read(pair[1], &response, response.len);
+    try t.expect(size >= 12);
+    try t.expectEqualStrings("204", response[9..12]);
+    try t.expectEqual(0, catalog.count);
+    try t.expectEqual(.idle, catalog.op);
 }

@@ -1,1 +1,1 @@
-{"flags": ["force", "link"], "allow_false": ["link"]}
+{"flags": ["force", "link", "volumes"], "allow_false": ["link", "volumes"]}

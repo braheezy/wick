@@ -1,4 +1,4 @@
-"""Compare link removal routing with pinned Docker on a disposable socket."""
+"""Compare link and volume removal routing with pinned Docker on a disposable socket."""
 import http.server
 import os
 from pathlib import Path
@@ -74,6 +74,31 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
                             assert result.returncode != 0 and not result.stdout, result
                         else:
                             assert result.returncode == 0 and result.stdout.strip() == args[-1], result
+                for command in (("rm",), ("container", "rm"), ("container", "remove")):
+                    for args, query in (
+                        (("-v", "app"), {"v": ["1"]}),
+                        (("--volumes", "app"), {"v": ["1"]}),
+                        (("-fv", "app"), {"force": ["1"], "v": ["1"]}),
+                        (("--volumes=true", "app"), {"v": ["1"]}),
+                        (("--volumes", "--volumes=false", "app"), {}),
+                        (("--volumes=false", "--volumes", "app"), {"v": ["1"]}),
+                        (("-lv", "app"), {"link": ["1"], "v": ["1"]}),
+                    ):
+                        before = len(server.requests)
+                        result = subprocess.run([client, *command, *args], env=env,
+                                                capture_output=True, text=True, timeout=10)
+                        assert server.requests[before:] == [("app", query)], server.requests
+                        if "link" in query:
+                            assert result.returncode != 0 and not result.stdout, result
+                        else:
+                            assert result.returncode == 0 and result.stdout.strip() == "app", result
+                before = len(server.requests)
+                result = subprocess.run([client, "rm", "-v", "app", "other"], env=env,
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode == 0, result
+                assert sorted(result.stdout.splitlines()) == ["app", "other"], result
+                assert sorted(server.requests[before:]) == [("app", {"v": ["1"]}),
+                                                            ("other", {"v": ["1"]})]
                 before = len(server.requests)
                 result = subprocess.run([client, "rm", "--link", "app", "app/existing"],
                                         env=env, capture_output=True, text=True, timeout=10)
@@ -84,4 +109,4 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         finally:
             server.shutdown()
             thread.join()
-print("Verified Docker rm link wire routing and response handling")
+print("Verified Docker rm link and volume wire routing and response handling")

@@ -777,8 +777,12 @@ pub fn handle(
     return true;
 }
 
+pub fn canRemoveRunning(self: *const Detached, force: bool) bool {
+    return self.stop_fd < 0 and self.control_fd < 0 and force;
+}
+
 pub fn removeRunning(self: *Detached, fd: i32, force: bool) !void {
-    if (self.stop_fd < 0 and self.control_fd < 0 and force) {
+    if (self.canRemoveRunning(force)) {
         self.grace = 0;
         self.stop_fd = fd;
         self.remove_on_exit = true;
