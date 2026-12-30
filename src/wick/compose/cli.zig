@@ -31,7 +31,7 @@ const Scanner = @import("../compat/parser.zig").Compose;
 const Args = []const [:0]const u8;
 const Allocator = std.mem.Allocator;
 const report = @import("../progress/report.zig");
-const Output = enum { json, profiles, services, images, volumes, networks, quiet };
+const Output = enum { json, profiles, services, images, volumes, networks, quiet, environment };
 
 // Arguments and parsed strings borrow argv or the invocation arena.
 // Complete validation before project discovery, environment reads or I/O.
@@ -90,7 +90,7 @@ const Invocation = struct {
                 try self.pull.?.parse(arena, flags, &self.selection, self.diagnostic);
                 try self.setProgress(self.pull.?.progress_mode);
             },
-            .config => try self.config(flags),
+            .config => try self.config(arena, flags),
             .watch => {
                 self.watch.standalone = true;
                 self.watch.enabled = true;
@@ -162,7 +162,7 @@ const Invocation = struct {
             .images => .images,
             .volumes => .volumes,
             .networks => .networks,
-            .json, .quiet => .config,
+            .json, .quiet, .environment => .config,
         };
     }
 
@@ -227,11 +227,19 @@ const Invocation = struct {
         return error.Usage;
     }
 
-    fn config(self: *Invocation, flags: Args) !void {
+    fn config(self: *Invocation, arena: Allocator, flags: Args) !void {
         var selected = false;
+        var environment = false;
         var scanner = Scanner.init(.config, flags).reportTo(self.diagnostic);
         while (try scanner.next()) |token| {
-            const flag = token.id orelse return error.Usage;
+            const flag = token.id orelse {
+                try self.selection.targets.put(arena, token.value, .null);
+                continue;
+            };
+            if (flag == .environment) {
+                environment = eq(u8, token.value, "true");
+                continue;
+            }
             // Compose v5.8.1 cmd/compose/config.go renders config in dry-run mode.
             if (flag == .@"dry-run") continue;
             if (flag == .@"no-env-resolution") {
@@ -255,6 +263,12 @@ const Invocation = struct {
                 else => return error.NotYetSupported,
             };
         }
+        if (self.selection.targets.count() != 0) {
+            if (!environment) return error.Usage;
+            self.selection.mode = .startup;
+        }
+        // Resource selectors and quiet take precedence over environment output.
+        if (environment and self.output == .json) self.output = .environment;
         // Compose v5.8.1 cmd/compose/config.go loads resource lists without
         // resolving service env files.
         switch (self.output) {
@@ -415,6 +429,7 @@ pub fn run(
     defer c.free(absolute);
     const fallback = std.fs.path.basename(std.mem.span(absolute));
     var vars = @import("Variables.zig"){ .arena = arena, .host = environ };
+    try vars.resolveWorkingDirectory();
     try @import("dotenv.zig").project(&vars, std.mem.span(absolute), options.env_files.items);
     try selection.environment(arena, vars.lookup("COMPOSE_PROFILES") orelse "");
     var result = try model.normalizeFiles(arena, inputs, .{
@@ -477,11 +492,22 @@ pub fn run(
         }
         return execute.run(arena, result.object, execution, out);
     }
+    return renderConfig(arena, &options, &vars, &result, out);
+}
+
+fn renderConfig(
+    arena: Allocator,
+    options: *const Invocation,
+    vars: *@import("Variables.zig"),
+    result: *std.json.Value,
+    out: *std.Io.Writer,
+) !void {
+    const selection = &options.selection;
     switch (options.output) {
         .profiles => for (selection.declared.keys()) |key| try out.print("{s}\n", .{key}),
         .json => {
-            try vars.transform(&result, true);
-            try writeConfig(arena, result, options.output_path, out);
+            try vars.transform(result, true);
+            try writeConfig(arena, result.*, options.output_path, out);
         },
         .volumes, .networks => {
             const resources = result.object.get(@tagName(options.output)) orelse return;
@@ -497,6 +523,7 @@ pub fn run(
                 try out.print("{s}\n", .{text});
             }
         },
+        .environment => try vars.writeEnvironment(out),
         .quiet => {},
     }
 }

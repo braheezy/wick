@@ -855,6 +855,73 @@ def compare_output(docker, wick, directory):
         assert not absent.exists()
     print("Matched config output paths, dry-run, overwrite, selectors and errors")
 
+def compare_environment(docker, wick, directory):
+    cwd = directory / "environment"
+    cwd.mkdir()
+    project = cwd / "compose.yaml"
+    project.write_text("name: demo\nservices: {app: {image: alpine, env_file: service.env}}\n")
+    (cwd / "service.env").write_text("SERVICE_ONLY=private\n")
+    (cwd / ".env").write_text("Z=project\nEMPTY=\nVALUE='x=y $Z'\nUNUSED=yes\n")
+    (cwd / "first.env").write_text("Z=first\nORDER=first\n")
+    (cwd / "second.env").write_text("ORDER=second\nREF=$Z\n")
+    # Use only synthetic values so a failing assertion cannot disclose credentials.
+    env = {"PATH": os.environ["PATH"], "HOME": str(cwd), "PWD": str(cwd),
+           "DOCKER_HOST": "unix:///nonexistent", "Z": "host", "MULTI": "first\nsecond"}
+
+    if docker == ["docker", "compose"]:
+        env["DOCKER_CONFIG"] = os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))
+        env["DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND"] = "docker"
+
+    def check(args, flags, extra=None, invalid=False):
+        results = [subprocess.run([*cli, *args, "config", *flags], cwd=cwd,
+                                  env=env | (extra or {}), capture_output=True,
+                                  text=True, timeout=15) for cli in (docker, wick)]
+        if invalid:
+            assert all(r.returncode > 0 and not r.stdout for r in results), results
+        else:
+            assert all(r.returncode == 0 for r in results), results
+            if "--environment=false" in flags:
+                assert json.loads(results[0].stdout) == json.loads(results[1].stdout), results
+            else:
+                assert results[0].stdout == results[1].stdout, results
+            return results[0].stdout
+
+    output = check([], ["--environment"])
+    assert "COMPOSE_PROJECT_NAME=demo\n" in output
+    assert "Z=host\n" in output and "EMPTY=\n" in output
+    assert "VALUE=x=y $Z\n" in output and "UNUSED=yes\n" in output
+    assert "SERVICE_ONLY=" not in output
+    for flags in (["--environment=true"], ["--environment", "--format", "json"],
+                  ["--dry-run", "--environment"], ["--environment", "app"],
+                  ["--environment", "-o", "unused.txt"]):
+        assert check([], flags) == output
+    assert not (cwd / "unused.txt").exists()
+    assert check([], ["--environment", "--services"]) == "app\n"
+    assert check([], ["--environment", "-q"]) == ""
+    assert "COMPOSE_PROJECT_NAME=chosen\n" in check(["-p", "chosen"], ["--environment"])
+    explicit = check(["--env-file", "first.env", "--env-file", "second.env"], ["--environment"])
+    assert "ORDER=second\n" in explicit and "REF=host\n" in explicit
+    assert "UNUSED=" not in explicit
+    configured = check([], ["--environment"], {"COMPOSE_ENV_FILES": "first.env,second.env"})
+    assert "ORDER=second\n" in configured and "UNUSED=" not in configured
+    assert "UNUSED=" not in check([], ["--environment"], {"COMPOSE_DISABLE_ENV_FILE": "1"})
+    check([], ["--environment=false", "--format", "json"])
+    check([], ["--environment=invalid"], invalid=True)
+    check([], ["--environment", "unknown"], invalid=True)
+    (cwd / "service.env").unlink()
+    check([], ["--environment"], invalid=True)
+    assert check([], ["--environment", "--no-env-resolution"]) == output
+    project.write_text("services: [")
+    check([], ["--environment"], invalid=True)
+    project.write_text("name: demo\nservices: {app: {image: alpine, depends_on: [db]}, db: {image: alpine}}\n")
+    check([], ["--environment", "app"])
+    env.pop("PWD")
+    (cwd / ".env").write_text("PWD=ignored\nREF=$PWD\n")
+    output = check([], ["--environment"])
+    assert f"PWD={cwd.resolve()}\n" in output and f"REF={cwd.resolve()}\n" in output
+    print("Matched config environment, precedence, selection and errors")
+
+
 def compare(wick, cwd):
     reference = os.environ.get("WICK_COMPOSE_REFERENCE")
     docker = [str(Path(reference).resolve())] if reference else ["docker", "compose"]
@@ -996,6 +1063,7 @@ services:
     compare_extends(docker, wick, cwd)
     compare_include(docker, wick, cwd)
     compare_output(docker, wick, cwd)
+    compare_environment(docker, wick, cwd)
     if destination := os.environ.get("WICK_COMPAT_RESULTS"):
         Path(destination).write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
     print(f"Matched {len(CASES)} projects across 6 config modes and {len(INVALID)} errors")

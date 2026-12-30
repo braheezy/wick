@@ -1456,8 +1456,15 @@ expressions. Only explicitly requested values enter containers or builds.
 ```sh
 wick compose --env-file dev.env --env-file overrides.env config --format json
 wick compose config --no-env-resolution
+wick compose config --environment
 wick compose up -d
 ```
+
+`config --environment` prints sorted `KEY=value` lines from the project
+interpolation environment, including unused inputs and the resolved project
+name. The output can expose sensitive shell or project values. Service-only
+`env_file` values are excluded. It validates the project offline and accepts
+`--no-env-resolution` to skip service environment files.
 
 Interpolation applies to YAML values before normalization, including image
 tags, paths, commands and build arguments. Mapping keys stay literal. Use

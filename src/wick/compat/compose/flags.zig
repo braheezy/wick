@@ -452,7 +452,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
-            .{ .id = .environment, .kind = .boolean },
+            .{ .id = .environment, .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .format, .handled = true },
             .{ .id = .hash },
             .{ .id = .images, .kind = .boolean, .handled = true },
