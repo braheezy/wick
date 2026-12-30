@@ -1,1 +1,1 @@
-{"flags": ["dry-run", "env-file", "file", "parallel", "profile", "progress", "project-name"]}
+{"flags": ["dry-run", "env-file", "file", "parallel", "profile", "progress", "project-name"], "allow_false": ["dry-run"]}

@@ -180,7 +180,7 @@ const Invocation = struct {
         };
         switch (op) {
             .logs, .ps, .exec, .run => {
-                if (self.dry and op != .logs) return error.Usage;
+                if (self.dry and (op == .exec or op == .run)) return error.Usage;
                 try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
                 if (self.commands.build) self.builds.mode = .force;
                 // Compose v5.8.1 pkg/compose/run.go startDependencies:
@@ -211,7 +211,7 @@ const Invocation = struct {
             const value = token.value;
             switch (token.id orelse return value) {
                 .progress => try self.setProgress(token.value),
-                .@"dry-run" => self.dry = true,
+                .@"dry-run" => self.dry = eq(u8, value, "true"),
                 .profile => try self.selection.enabled.put(arena, value, .null),
                 .@"env-file" => try self.env_files.append(arena, value),
                 .parallel => {

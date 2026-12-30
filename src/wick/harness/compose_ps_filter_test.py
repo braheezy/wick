@@ -37,6 +37,9 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         assert set(compose("ps", "-q").splitlines()) == {app, db}
         compose("stop", "-t", "0", "db")
         assert compose("ps", "--filter", "status=exited", "-q") == db
+        assert compose("ps", "--dry-run", "--filter=status=exited", "-q") == db
+        assert compose("--dry-run", "ps", "-q", "app") == app
+        assert set(compose("ps", "-aq").splitlines()) == {app, db}
         assert compose("ps", "-a", "--filter=status=running", "-q") == app
         assert compose("ps", "--filter=status=exited", "--services") == "db"
         assert json.loads(compose("ps", "--filter=status=exited", "--format", "json"))["ID"] == db

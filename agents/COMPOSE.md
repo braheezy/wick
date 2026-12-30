@@ -801,6 +801,8 @@ ExecInspect, ContainerAttach and ContainerWait.
   `--status` for running, created or exited, `--services` for distinct
   service names or `-q` for IDs. `--filter status=STATE` includes matching
   stopped containers without `-a` and combines with `--status` by union.
+  `--dry-run` before or after `ps` queries the current snapshot and returns
+  the same listing as ordinary `ps`, matching Compose v5.8.1.
   Repeated `--filter` uses the last value. Other filter keys are unsupported.
   States are limited to the pool snapshot (created, running, exited and
   restarting). JSON emits one object per line with ID,

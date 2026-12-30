@@ -279,7 +279,7 @@ pub const tables = [_]Table{
             .{ .id = .@"all-resources", .kind = .boolean },
             .{ .id = .ansi },
             .{ .id = .compatibility, .kind = .boolean },
-            .{ .id = .@"dry-run", .kind = .boolean, .handled = true },
+            .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"env-file", .kind = .many, .handled = true },
             .{ .id = .file, .kind = .many, .handled = true, .short = 'f' },
             .{ .id = .@"insecure-registry", .kind = .many },
@@ -648,7 +648,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .all, .kind = .boolean, .handled = true, .short = 'a' },
-            .{ .id = .@"dry-run", .kind = .boolean },
+            .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .filter, .handled = true },
             .{ .id = .format, .handled = true },
             .{ .id = .@"no-trunc", .kind = .boolean },

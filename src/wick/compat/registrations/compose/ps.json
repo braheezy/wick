@@ -1,1 +1,1 @@
-{"flags": ["all", "filter", "format", "quiet", "services", "status"]}
+{"flags": ["all", "dry-run", "filter", "format", "quiet", "services", "status"], "allow_false": ["dry-run"]}
