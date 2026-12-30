@@ -908,6 +908,16 @@ ExecInspect, ContainerAttach and ContainerWait.
   detached lifecycle regression. The companion `compose_run_detach_wire_test.py`
   exercises create, start and failed-start cleanup through a disposable
   Engine API socket without a VM.
+- `run --dry-run` (or `--dry-run run`) previews the one-off startup using
+  the current engine snapshot. It accepts attached and detached requests,
+  including attached previews without `--rm`. It lists pulls, dependency
+  actions and one-off create/start actions without executing the command,
+  creating containers or preparing images. Forced refreshes and builds list
+  their actions and require a subsequent plan after the image changes.
+  Output uses Wick's action format. Explicit `--dry-run=false` restores
+  normal execution requirements. Run `python3 -B
+  src/wick/harness/compose_run_dry_run_test.py PATH_TO_WICK` to verify the
+  read-only requests against a disposable socket.
 - Attached exec and run propagate guest exit status and accept `-T`, `-w DIR` and
   repeated `-e KEY=VALUE` or `-e KEY` to inherit a shell or project value.
   One-off runs also accept `--env-from-file FILE`. Exec accepts piped stdin.

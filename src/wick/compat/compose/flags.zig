@@ -739,7 +739,7 @@ pub const tables = [_]Table{
             .{ .id = .@"cap-add", .kind = .many, .handled = true },
             .{ .id = .@"cap-drop", .kind = .many, .handled = true },
             .{ .id = .detach, .kind = .boolean, .handled = true, .allow_false = true, .short = 'd' },
-            .{ .id = .@"dry-run", .kind = .boolean },
+            .{ .id = .@"dry-run", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .entrypoint, .handled = true },
             .{ .id = .env, .kind = .many, .handled = true, .short = 'e' },
             .{ .id = .@"env-from-file", .kind = .many, .handled = true },

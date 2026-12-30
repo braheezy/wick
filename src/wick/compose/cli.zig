@@ -181,10 +181,9 @@ const Invocation = struct {
         };
         switch (op) {
             .logs, .ps, .exec, .run => {
-                if (self.dry and op == .run) return error.Usage;
-                if (op == .exec) self.commands.dry = self.dry;
+                if (op == .exec or op == .run) self.commands.dry = self.dry;
                 try self.commands.parse(arena, op, flags, &self.selection, self.diagnostic);
-                if (op == .exec) self.dry = self.commands.dry;
+                if (op == .exec or op == .run) self.dry = self.commands.dry;
                 if (self.commands.build) self.builds.mode = .force;
                 // Compose v5.8.1 pkg/compose/run.go startDependencies:
                 // only dependencies participate in recreation. The planner
@@ -822,6 +821,32 @@ test "Compose detached run accepts both spellings and preserves guest arguments"
     try t.expect(!cmd.commands.detach and cmd.commands.remove);
     cmd = .{};
     try t.expectError(error.Usage, cmd.parse(arena, &.{ "run", "--detach=false", "api" }));
+}
+
+test "Compose run dry-run follows inherited and local flag values before the service" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    for ([_]Args{
+        &.{ "--dry-run", "run", "api", "echo", "--dry-run=false" },
+        &.{ "run", "--dry-run", "api", "echo", "--dry-run=false" },
+        &.{ "--dry-run=false", "run", "--dry-run=true", "api", "echo", "--dry-run=false" },
+    }) |args| {
+        var cmd: Invocation = .{};
+        try cmd.parse(arena, args);
+        try t.expect(cmd.dry);
+        try t.expectEqualStrings("--dry-run=false", cmd.commands.argv[1]);
+    }
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "--dry-run", "run", "--dry-run=false", "--rm", "api" });
+    try t.expect(!cmd.dry);
+    cmd = .{};
+    try t.expectError(error.Usage, cmd.parse(arena, &.{ "run", "--dry-run=false", "api" }));
+    cmd = .{};
+    try t.expectError(error.Usage, cmd.parse(arena, &.{ "run", "--dry-run=invalid", "api" }));
+    cmd = .{};
+    try t.expectError(error.Usage, cmd.parse(arena, &.{ "run", "api", "--dry-run" }));
 }
 
 test "Compose distinguishes unsupported operations from malformed invocations" {

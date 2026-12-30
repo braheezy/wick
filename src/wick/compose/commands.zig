@@ -188,7 +188,7 @@ pub const Options = struct {
         target: Str,
         args: []const [:0]const u8,
     ) !void {
-        if (op == .run and !self.remove and !self.detach) return error.Usage;
+        if (op == .run and !self.dry and !self.remove and !self.detach) return error.Usage;
         if (op == .exec and args.len == 0) return error.Usage;
         if (self.labels.count() != 0) try @import("../container/labels.zig").validate(self.labels);
         try self.normalizePublishedPorts(arena);

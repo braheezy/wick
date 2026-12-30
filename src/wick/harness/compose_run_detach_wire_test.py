@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory(dir="/private/tmp") as home:
         try:
             for options, remove, failed in ((["--detach"], False, False),
                                             (["-d", "--rm"], True, False),
+                                            (["--dry-run=false", "-d"], False, False),
                                             (["-d"], False, True)):
                 server.requests = []
                 server.create = None

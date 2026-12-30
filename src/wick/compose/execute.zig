@@ -130,7 +130,7 @@ pub fn run(
     }
     if (options.command == .up) cached(snapshot);
     const cleanup = try Cleanup.collect(arena, &engine, project, steps, options);
-    if (temporary == null and options.dry) try describe(steps, out);
+    if (options.dry) try describe(steps, out);
     if (!options.dry) {
         const limits = options.limits(snapshot.parallelism);
         // Resolve every selected create before pulling, stopping or removing
@@ -313,7 +313,7 @@ fn prepareImages(
     if (!selection.any()) return false;
     const bytes = try bake.document(arena, startup.build_project, selection, options.builds);
     if (options.dry) {
-        if (startup.temporary == null) try selection.describe(build_services, out);
+        try selection.describe(build_services, out);
         try out.writeAll("replan after build\n");
         return true;
     }

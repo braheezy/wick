@@ -82,7 +82,7 @@ def exercise(wick, root, server):
         run([*flags, "-d", "--index", "2", "app", "echo", "--dry-run"], 0, writes)
         assert server.command == ["echo", "--dry-run"]
     for args in (["exec", "--dry-run=invalid", "app", "true"],
-                 ["exec", "--dry-run", "app"], ["--dry-run", "run", "--rm", "app"]):
+                 ["exec", "--dry-run", "app"]):
         run(args, 1, [])
 
 
