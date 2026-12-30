@@ -33,7 +33,7 @@ pub const Options = struct {
     wait_ready: bool = false,
     wait_timeout_s: u64 = 0,
     foreground: bool = false,
-    abort_on_exit: bool = false,
+    abort: @import("ExitEvents.zig").Mode = .none,
     timeout_s: ?u8 = null,
     selection: *const @import("profiles.zig").Selection,
     scales: @import("replicas.zig").Overrides,
@@ -397,6 +397,7 @@ fn foreground(
                 .service = entry.service,
                 .number = entry.number,
                 .abort_selected = targets.count() == 0 or targets.contains(entry.service),
+                .completed = entry.completed,
             };
         }
         abort_code = stream.follow(arena, engine.path, &engine.response, sources, .{
@@ -408,7 +409,7 @@ fn foreground(
         }, .{
             .since = since,
             .cancel = pipe[0],
-            .abort_on_exit = options.abort_on_exit,
+            .abort = options.abort,
         }) catch |err| switch (err) {
             error.Cancelled => null,
             else => return err,

@@ -52,6 +52,16 @@ Run `python3 -B src/wick/harness/compose_abort_on_exit_test.py PATH_TO_WICK`
 for the disposable socket regression, or add `--runtime` for the signed
 runtime test of startup, reuse, selective replacement and teardown.
 
+Compose 5.8.1's `up --abort-on-container-failure` uses the same selected
+service cascade and returns the first nonzero exit status. Successful
+exits leave peers running, and an entirely successful attached project
+returns zero when its log followers finish. Restarts remain observable
+until a failure occurs or the followers finish. This flag also accepts
+`=false` and conflicts with `--abort-on-container-exit`, `--detach` and
+`--wait`. Wick shares the event replay, dependency gate and watch limits
+above. Add `--failure` to the abort-on-exit harness to test failure-only
+cascades, successful jobs and replica selection.
+
 For interactive filtering, run `wick compose up --log-filter` or
 `wick compose logs -f --log-filter` in a terminal. Type `/?` to list services,
 `/db` to focus on db or `/` to show all services again. Press Enter after

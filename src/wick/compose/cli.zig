@@ -60,6 +60,7 @@ const Invocation = struct {
     wait_timeout_s: i64 = 0,
     foreground: bool = false,
     abort_on_exit: bool = false,
+    abort_on_failure: bool = false,
     progress: ?report.Mode = null,
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
@@ -321,7 +322,9 @@ const Invocation = struct {
                     if (!startup and op != .down) return error.Usage;
                     self.remove_orphans = true;
                 },
-                .@"abort-on-container-exit" => self.abort_on_exit = eq(u8, token.value, "true"),
+                .@"abort-on-container-exit", .@"abort-on-container-failure" => {
+                    self.setAbort(flag == .@"abort-on-container-failure", token.value);
+                },
                 .detach => {
                     if (detached) return error.Usage;
                     detached = true;
@@ -342,6 +345,15 @@ const Invocation = struct {
             }
         }
         try self.finishLifecycle(op, detached);
+    }
+
+    fn setAbort(self: *Invocation, failure_only: bool, value: Str) void {
+        const enabled = eq(u8, value, "true");
+        if (failure_only) {
+            self.abort_on_failure = enabled;
+        } else {
+            self.abort_on_exit = enabled;
+        }
     }
 
     fn setRecreate(self: *Invocation, force: bool) !void {
@@ -369,7 +381,8 @@ const Invocation = struct {
     }
 
     fn finishLifecycle(self: *Invocation, op: plan.Command, detached: bool) !void {
-        if (self.abort_on_exit) {
+        if (self.abort_on_exit and self.abort_on_failure) return error.Usage;
+        if (self.abort_on_exit or self.abort_on_failure) {
             if (detached or self.wait_ready) return error.Usage;
             if (self.watch.enabled) return error.NotYetSupported;
         }
@@ -481,7 +494,10 @@ pub fn run(
             .wait_ready = options.wait_ready,
             .wait_timeout_s = @intCast(@max(0, options.wait_timeout_s)),
             .foreground = options.foreground,
-            .abort_on_exit = options.abort_on_exit,
+            .abort = if (options.abort_on_exit) .exit else if (options.abort_on_failure)
+                .failure
+            else
+                .none,
             .timeout_s = options.timeout_s,
             .selection = selection,
             .scales = options.scales,
@@ -1605,4 +1621,38 @@ test "up abort on exit accepts booleans and rejects detached readiness modes" {
         cmd = .{};
         try t.expectError(error.Usage, cmd.parse(storage.allocator(), args));
     }
+}
+
+test "up abort on failure accepts booleans and rejects incompatible modes" {
+    const t = std.testing;
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const arena = storage.allocator();
+    var cmd: Invocation = .{};
+    try cmd.parse(arena, &.{ "up", "--abort-on-container-failure", "job" });
+    try t.expect(cmd.foreground and cmd.abort_on_failure);
+    cmd = .{};
+    try cmd.parse(arena, &.{ "up", "--abort-on-container-failure=true", "--dry-run" });
+    try t.expect(cmd.dry and cmd.abort_on_failure and !cmd.foreground);
+    cmd = .{};
+    try cmd.parse(arena, &.{ "up", "--abort-on-container-failure=false", "-d" });
+    try t.expect(!cmd.foreground and !cmd.abort_on_failure);
+    cmd = .{};
+    try cmd.parse(arena, &.{
+        "up", "--abort-on-container-exit=false", "--abort-on-container-failure",
+    });
+    try t.expect(cmd.abort_on_failure and !cmd.abort_on_exit);
+    for ([_]Args{
+        &.{ "up", "--abort-on-container-failure", "-d" },
+        &.{ "up", "--wait", "--abort-on-container-failure" },
+        &.{ "up", "--abort-on-container-failure=bad" },
+        &.{ "up", "--abort-on-container-failure", "--abort-on-container-exit" },
+    }) |args| {
+        cmd = .{};
+        try t.expectError(error.Usage, cmd.parse(arena, args));
+    }
+    cmd = .{};
+    try t.expectError(error.NotYetSupported, cmd.parse(arena, &.{
+        "up", "--abort-on-container-failure", "--watch",
+    }));
 }

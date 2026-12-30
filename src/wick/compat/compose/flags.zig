@@ -837,7 +837,7 @@ pub const tables = [_]Table{
         .children = &.{},
         .flags = &.{
             .{ .id = .@"abort-on-container-exit", .kind = .boolean, .handled = true, .allow_false = true },
-            .{ .id = .@"abort-on-container-failure", .kind = .boolean },
+            .{ .id = .@"abort-on-container-failure", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"always-recreate-deps", .kind = .boolean },
             .{ .id = .attach, .kind = .many },
             .{ .id = .@"attach-dependencies", .kind = .boolean },

@@ -80,12 +80,14 @@ fn drain(fds: []std.c.pollfd, decoders: []Decoder, filter: ?*Filter, events: ?*E
         // If all logs have closed, give the independent events stream time
         // to deliver its final exit notification before treating it as lost.
         const exited = if (events) |e| e.code != null else false;
-        const timeout_ms: i32 = if (exited) 0 else if (active == 0) 5000 else -1;
+        const finished = if (events) |e| active == 0 and e.allSucceeded() else false;
+        const timeout_ms: i32 = if (exited or finished) 0 else if (active == 0) 5000 else -1;
         const ready = std.c.poll(fds.ptr, @intCast(fds.len), timeout_ms);
         if (ready < 0) {
             if (std.c.errno(-1) == .INTR) continue;
             return error.PollFailed;
         }
+        if (ready == 0 and finished) return;
         if (ready == 0 and !exited) return error.MissingExitEvent;
         if (event_index > decoders.len and fds[decoders.len].revents != 0) return error.Cancelled;
         if (filter) |input| {
@@ -114,8 +116,9 @@ pub const LogSource = struct {
     service: Str,
     number: u16,
     abort_selected: bool = true,
+    completed: bool = false,
 };
-const Live = struct { since: u64, cancel: i32, abort_on_exit: bool = false };
+const Live = struct { since: u64, cancel: i32, abort: ExitEvents.Mode = .none };
 
 pub fn logs(arena: Allocator, path: Str, response: *client.Response, records: []const wire.Container, opts: Options) !void {
     const sources = try arena.alloc(LogSource, records.len);
@@ -140,7 +143,8 @@ pub fn follow(
     var filter = Filter{ .sources = sources };
     const input = if (opts.log_filter) &filter else null;
     if (sources.len == 0) return null;
-    const abort = if (live) |session| session.abort_on_exit else false;
+    const mode = if (live) |session| session.abort else .none;
+    const abort = mode != .none;
     if (abort) {
         // An explicitly selected service with zero replicas has no exit to observe.
         for (sources) |source| {
@@ -193,7 +197,7 @@ pub fn follow(
         }
         try decoder.feed(response.data[0..response.len]);
     }
-    var events = ExitEvents{ .sources = sources };
+    var events = ExitEvents{ .sources = sources, .mode = mode };
     const event_fd = if (abort)
         try events.open(path, response, live.?.since)
     else
