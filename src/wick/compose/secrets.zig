@@ -79,7 +79,7 @@ fn normalizeGrants(arena: Allocator, value: Value, service: bool) !void {
     }
 }
 
-pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
+pub fn normalize(arena: Allocator, project: *Map, directory: Str, check_consistency: bool) !void {
     const definitions = project.get("secrets") orelse Value{ .object = .empty };
     if (definitions != .object) return error.ExpectedSecrets;
     for (definitions.object.keys(), definitions.object.values()) |key, *definition| {
@@ -120,33 +120,43 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str) !void {
             try config.put(arena, "name", .{ .string = name });
         }
     }
-    var used: Map = .empty;
-    for (project.get("services").?.object.values()) |service| {
-        var inputs: [runtime.limit]sources.Source = undefined;
-        const selected = try runtimeSources(service.object, definitions.object, &inputs);
-        for (selected) |input| try input.entry.validate();
-        if (service.object.get("secrets")) |list| {
-            for (list.array.items) |grant| {
-                const key = grant.object.get("source").?.string;
-                try used.put(arena, key, definitions.object.get(key).?);
-            }
-        }
-        if (service.object.get("x-wick-secret-env")) |mapping| {
-            for (mapping.object.values()) |key| try used.put(arena, key.string, definitions.object.get(key.string).?);
-        }
-        const build = service.object.get("build") orelse continue;
-        const list = build.object.get("secrets") orelse continue;
-        for (list.array.items) |grant| {
-            const key = grant.object.get("source").?.string;
-            const definition = definitions.object.get(key) orelse return error.UndefinedBuildSecret;
-            try used.put(arena, key, definition);
-        }
-    }
+    const used = try usedSecrets(arena, project.*, definitions.object, check_consistency);
     if (used.count() != 0) {
         try project.put(arena, "secrets", .{ .object = used });
     } else {
         _ = project.orderedRemove("secrets");
     }
+}
+
+fn usedSecrets(arena: Allocator, project: Map, definitions: Map, check_consistency: bool) !Map {
+    var used: Map = .empty;
+    for (project.get("services").?.object.values()) |service| {
+        if (check_consistency or service.object.contains("x-wick-secret-env")) {
+            var inputs: [runtime.limit]sources.Source = undefined;
+            const selected = try runtimeSources(service.object, definitions, &inputs);
+            for (selected) |input| try input.entry.validate();
+        }
+        if (service.object.get("secrets")) |list| {
+            for (list.array.items) |grant| {
+                const key = grant.object.get("source").?.string;
+                if (definitions.get(key)) |definition| try used.put(arena, key, definition);
+            }
+        }
+        if (service.object.get("x-wick-secret-env")) |mapping| {
+            for (mapping.object.values()) |key| try used.put(arena, key.string, definitions.get(key.string).?);
+        }
+        const build = service.object.get("build") orelse continue;
+        const list = build.object.get("secrets") orelse continue;
+        for (list.array.items) |grant| {
+            const key = grant.object.get("source").?.string;
+            const definition = definitions.get(key) orelse {
+                if (check_consistency) return error.UndefinedBuildSecret;
+                continue;
+            };
+            try used.put(arena, key, definition);
+        }
+    }
+    return used;
 }
 
 // Buildx v0.39.1 util/buildflags/secrets.go, Secret JSON. Compose 5.8.1

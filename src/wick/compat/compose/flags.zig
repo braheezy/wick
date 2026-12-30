@@ -459,7 +459,7 @@ pub const tables = [_]Table{
             .{ .id = .@"lock-image-digests", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .models, .kind = .boolean },
             .{ .id = .networks, .kind = .boolean, .handled = true },
-            .{ .id = .@"no-consistency", .kind = .boolean },
+            .{ .id = .@"no-consistency", .kind = .boolean, .handled = true, .allow_false = true },
             .{ .id = .@"no-env-resolution", .kind = .boolean, .handled = true },
             .{ .id = .@"no-interpolate", .kind = .boolean },
             .{ .id = .@"no-normalize", .kind = .boolean },

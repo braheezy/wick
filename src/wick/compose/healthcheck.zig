@@ -65,7 +65,7 @@ fn format(arena: Allocator, value: u64) !Str {
     return arena.dupe(u8, out.buffered());
 }
 
-pub fn normalize(arena: Allocator, value: Value) !void {
+pub fn normalize(arena: Allocator, value: Value, check_consistency: bool) !void {
     if (value != .object) return error.InvalidHealthcheck;
     for (value.object.keys(), value.object.values()) |key, *field| {
         const option = std.meta.stringToEnum(Field, key) orelse
@@ -106,6 +106,13 @@ pub fn normalize(arena: Allocator, value: Value) !void {
         }
     }
     const cfg = try config(arena, value.object);
+    if (!check_consistency) {
+        if (cfg.Test) |args| {
+            const first = args[0];
+            if (!std.mem.eql(u8, first, "CMD") and !std.mem.eql(u8, first, "CMD-SHELL") and
+                !std.mem.eql(u8, first, "NONE")) return;
+        }
+    }
     _ = try health.Config.resolve(null, cfg);
 }
 

@@ -13,7 +13,7 @@ pub const Selection = struct {
     runtime: Map = .empty,
     // Borrow the merged service keys before profile and target selection.
     all_services: Map = .empty,
-    mode: enum { config, startup, build, pull, lifecycle } = .config,
+    mode: enum { config, config_target, startup, build, pull, lifecycle } = .config,
     dependencies: bool = true,
 
     pub fn needsBuildGraph(self: *const Selection) bool {
@@ -88,7 +88,9 @@ pub const Selection = struct {
             if (self.active(service.object)) try included.put(arena, key, .null);
         }
         if (self.mode == .startup and included.count() == 0) return error.NoServiceSelected;
-        if (self.mode == .startup or self.mode == .pull) try self.expand(arena, all, &included, false);
+        if (self.mode == .startup or self.mode == .pull or self.mode == .config_target) {
+            try self.expand(arena, all, &included, false);
+        }
         for (included.keys()) |key| try self.runtime.put(arena, key, .null);
         if (self.mode == .startup or self.mode == .build) try self.expand(arena, all, &included, true);
 

@@ -16,6 +16,8 @@ const Options = struct {
     selection: ?*Selection = null,
     variables: ?*Variables = null,
     resolve_files: bool = true,
+    // Compose v5.8.1 config --no-consistency; compose-go v2.17.0 loader/validate.go.
+    check_consistency: bool = true,
     resolve_labels: bool = true,
     fallback: Str,
     directory: Str = "/",
@@ -31,6 +33,7 @@ pub fn normalize(arena: Allocator, input: Str, options: Options) !Value {
 }
 
 pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !Value {
+    assertConsistencyScope(options);
     const parser = @import("parse.zig");
     const merge = @import("merge.zig");
     if (inputs.len == 0 or inputs.len > merge.files_max) return error.InvalidFileCount;
@@ -97,12 +100,16 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         if (service.* != .object) return error.ExpectedService;
         diagnostic.field = "profiles";
         try selection.register(arena, key, &service.object);
-        if (options.scope != .inspect) try normalizeService(arena, &service.object, diagnostic, options.directory, vars, options.scope);
+        if (options.scope != .inspect) try normalizeService(arena, &service.object, diagnostic, options.directory, vars, options);
         diagnostic.* = .{};
     }
     const selected = try selection.select(arena, services.object);
     project.getPtr("services").?.* = .{ .object = selected };
     switch (options.scope) {
+        .service_names => {
+            try validateServiceNames(selected);
+            return .{ .object = project };
+        },
         .inspect, .images, .pull => return .{ .object = project },
         else => {},
     }
@@ -124,12 +131,11 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
             try @import("dotenv.zig").service(vars, &service.object, options.directory, options.resolve_files);
         }
         diagnostic.field = "networks";
-        try @import("network.zig").collect(arena, &networks, declarations, name, service.object);
+        try @import("network.zig").collect(arena, &networks, declarations, name, service.object, options.check_consistency);
         diagnostic.* = .{};
     }
-    _ = try order(selected);
-    if (selection.needsBuildGraph()) try @import("build_config.zig").validateGraph(selected);
-    try @import("secrets.zig").normalize(arena, &project, options.directory);
+    try validateGraphs(selected, selection, options.check_consistency);
+    try @import("secrets.zig").normalize(arena, &project, options.directory, options.check_consistency);
     try @import("resources.zig").normalize(
         arena,
         &project,
@@ -137,9 +143,33 @@ pub fn normalizeFiles(arena: Allocator, inputs: []const Str, options: Options) !
         vars.host,
         diagnostic,
         options.run_volumes,
+        options.check_consistency,
     );
     if (networks.count() != 0) try project.put(arena, "networks", .{ .object = networks });
     return .{ .object = project };
+}
+
+fn assertConsistencyScope(options: Options) void {
+    if (options.check_consistency) return;
+    std.debug.assert(switch (options.scope) {
+        .config, .inspect, .service_names, .images, .volumes, .networks => true,
+        else => false,
+    });
+}
+
+fn validateServiceNames(services: Map) !void {
+    for (services.values()) |service| {
+        const deps = service.object.get("depends_on") orelse continue;
+        for (deps.object.keys()) |key| {
+            if (!services.contains(key)) return error.UndefinedDependency;
+        }
+    }
+}
+
+fn validateGraphs(selected: Map, selection: *const Selection, check_consistency: bool) !void {
+    if (!check_consistency) return;
+    _ = try order(selected);
+    if (selection.needsBuildGraph()) try @import("build_config.zig").validateGraph(selected);
 }
 
 fn projectFields(arena: Allocator, project: Map, diagnostic: *Diagnostic) !@import("network.zig").Definitions {
@@ -199,8 +229,9 @@ fn normalizeService(
     diagnostic: *Diagnostic,
     directory: Str,
     vars: *Variables,
-    scope: Scope,
+    options: Options,
 ) !void {
+    const scope = options.scope;
     // Compose spec 2109aa20513b6aa60c40c994b7b1496911734187, 11-extension.md.
     // Keep Wick's explicit secret grant extension for runtime validation.
     var index = service.count();
@@ -220,17 +251,16 @@ fn normalizeService(
             .secrets => try @import("secrets.zig").serviceGrants(arena, v.*),
             .build => {
                 if (scope != .pull and scope != .images)
-                    v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars);
+                    v.* = try @import("build_config.zig").normalize(arena, directory, v.*, vars, options.check_consistency);
             },
             .container_name => try @import("wire.zig").validateContainerName(try string(v.*)),
             .platform => try @import("build_config.zig").platform(v.*),
             .pull_policy => try pullPolicy(service, v),
-            .image => try validateImage(v.*),
+            .image => try validateImage(v.*, options.check_consistency),
             .command, .entrypoint => v.* = try @import("command.zig").normalize(arena, v.*),
             .extra_hosts => v.* = try @import("network.zig").normalize(arena, v.*),
             .networks => {
-                if (service.contains("network_mode")) return error.ConflictingNetworks;
-                v.* = try @import("network.zig").membership(arena, v.*);
+                v.* = try normalizeMembership(arena, service.*, v.*, options.check_consistency);
             },
             .network_mode, .cap_add, .cap_drop => try securityOption(field, v.*),
             .stdin_open, .read_only => {
@@ -243,19 +273,25 @@ fn normalizeService(
             .expose => try @import("resources.zig").expose(arena, v),
             .ports => try @import("resources.zig").ports(arena, v.*),
             .volumes, .tmpfs => {},
-            .develop => try @import("develop.zig").normalize(arena, directory, v, vars),
-            .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*),
+            .develop => try @import("develop.zig").normalize(arena, directory, v, vars, options.check_consistency),
+            .healthcheck => try @import("healthcheck.zig").normalize(arena, v.*, options.check_consistency),
             .stop_grace_period => v.* = .{ .string = try @import("lifecycle.zig").normalize(arena, try string(v.*)) },
             .depends_on => v.* = try dependencies(arena, v.*),
             .labels, .label_file, .profiles, .environment, .env_file, .scale, .mem_limit, .cpus, .pids_limit, .cgroup_parent => {},
             else => return error.UnsupportedServiceField,
         }
     }
-    try finishService(arena, service, diagnostic, scope);
+    try finishService(arena, service, diagnostic, options);
 }
 
-fn validateImage(value: Value) !void {
+fn normalizeMembership(arena: Allocator, service: Map, value: Value, check_consistency: bool) !Value {
+    if (check_consistency and service.contains("network_mode")) return error.ConflictingNetworks;
+    return @import("network.zig").membership(arena, value);
+}
+
+fn validateImage(value: Value, check_consistency: bool) !void {
     const image = try string(value);
+    if (image.len == 0 and !check_consistency) return;
     if (image.len == 0 or std.mem.findAny(u8, image, " \r\n\t") != null) return error.InvalidImage;
 }
 
@@ -284,7 +320,7 @@ fn securityOption(field: fields.Service, value: Value) !void {
     }
 }
 
-fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope: Scope) !void {
+fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, options: Options) !void {
     // Compose v5.8.1 config omits the writable default after merging overrides.
     if (service.get("read_only")) |value| {
         if (!value.bool) _ = service.orderedRemove("read_only");
@@ -302,14 +338,19 @@ fn finishService(arena: Allocator, service: *Map, diagnostic: *Diagnostic, scope
         try normalizePid(arena, service, pid.string);
     }
     diagnostic.field = "scale";
-    try @import("replicas.zig").normalize(service);
+    try @import("replicas.zig").normalize(service, options.check_consistency);
     try @import("limits.zig").normalize(arena, service, diagnostic);
-    if (service.contains("container_name") and @import("replicas.zig").count(service.*) > 1) {
+    if (options.check_consistency and service.contains("container_name") and @import("replicas.zig").count(service.*) > 1) {
         diagnostic.field = "container_name";
         return error.NamedServiceScale;
     }
     diagnostic.field = null;
-    if (scope.needsImage() and !service.contains("image") and !service.contains("build")) return error.MissingImage;
+    if (!options.check_consistency) {
+        if (service.get("image")) |image| {
+            if (image.string.len == 0) _ = service.orderedRemove("image");
+        }
+    }
+    if (options.check_consistency and options.scope.needsImage() and !service.contains("image") and !service.contains("build")) return error.MissingImage;
     if (!service.contains("command")) try service.put(arena, "command", .null);
     if (!service.contains("entrypoint")) try service.put(arena, "entrypoint", .null);
     if (!service.contains("network_mode") and !service.contains("networks")) {

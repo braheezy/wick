@@ -927,6 +927,95 @@ def compare_environment(docker, wick, directory):
     print("Matched config environment, precedence, selection and errors")
 
 
+def compare_consistency(docker, wick, directory):
+    cwd = directory / "consistency"
+    cwd.mkdir()
+    file = cwd / "compose.yaml"
+    cases = {
+        "missing-image": "services: {a: {}}",
+        "empty-image": 'services: {a: {image: ""}}',
+        "disabled-dependency": "services: {a: {image: alpine, depends_on: [b]}, b: {image: alpine, profiles: [dev]}}",
+        "missing-dependency": "services: {a: {image: alpine, depends_on: [missing]}}",
+        "cycle": "services: {a: {image: alpine, depends_on: [b]}, b: {image: alpine, depends_on: [a]}}",
+        "missing-resources": "services: {a: {image: alpine, networks: [net], volumes: [data:/data], secrets: [key]}}",
+        "build-reference": "services: {a: {build: {additional_contexts: [base=service:missing], secrets: [key]}}}",
+        "dockerfiles": "services: {a: {build: {dockerfile: Dockerfile, dockerfile_inline: FROM alpine}}}",
+        "named-scale": "services: {a: {image: alpine, scale: 2, container_name: app}}",
+        "negative-scale": "services: {a: {image: alpine, scale: -1}}",
+        "network-mode": "services: {a: {image: alpine, network_mode: host, networks: [default]}}",
+        "health-test": "services: {a: {image: alpine, healthcheck: {test: [BOGUS, x]}}}",
+        "watch-target": "services: {a: {image: alpine, develop: {watch: [{path: ., action: sync}]}}}",
+        "mount-conflict": "services: {a: {image: alpine, tmpfs: [/tmp], volumes: [{type: volume, source: data, target: /tmp}]}}\nvolumes: {data: {}}",
+    }
+    for label, source in cases.items():
+        file.write_text("name: demo\n" + source + "\n")
+        for cli in (docker, wick):
+            for flag in ([], ["--no-consistency=false"], ["--no-consistency", "--no-consistency=false"]):
+                invoke(cli, ["config", "-q", *flag], cwd, invalid=True)
+        for flag in ("--no-consistency", "--no-consistency=true"):
+            args = ["config", "--format", "json", flag]
+            expected, actual = [json.loads(invoke(cli, args, cwd).replace("/private/var/", "/var/"))
+                                for cli in (docker, wick)]
+            assert expected == actual, (label, args, expected, actual)
+            for cli in (docker, wick):
+                assert not invoke(cli, ["config", flag, "-q"], cwd)
+    file.write_text("name: demo\nservices: {a: {image: alpine, depends_on: [missing], networks: [net], volumes: [data:/data]}}")
+    for selector in ("--images", "--networks", "--volumes", "--profiles", "--hash=*"):
+        args = ["config", "--no-consistency", selector]
+        assert invoke(docker, args, cwd) == invoke(wick, args, cwd), args
+    for cli in (docker, wick):
+        invoke(cli, ["config", "--no-consistency", "--services"], cwd, invalid=True)
+        invoke(cli, ["config", "--no-consistency", "--format", "json", "a"], cwd, invalid=True)
+        invoke(cli, ["config", "--no-consistency=invalid"], cwd, invalid=True)
+        invoke(cli, ["up", "--no-consistency"], cwd, invalid=True)
+    file.write_text("name: demo\nservices: {a: {depends_on: [b]}, b: {depends_on: [a]}, c: {image: alpine}}")
+    args = ["config", "--no-consistency", "--format", "json", "a"]
+    assert json.loads(invoke(docker, args, cwd)) == json.loads(invoke(wick, args, cwd))
+    for cli in (docker, wick):
+        names = invoke(cli, ["config", "--no-consistency", "--services"], cwd)
+        assert sorted(names.splitlines()) == ["a", "b", "c"]
+    file.write_text("name: demo\nservices: {a: {image: alpine, networks: [net]}, b: {image: busybox, profiles: [dev]}}\nnetworks: {net: {}}")
+    for selector in ("--services", "--networks", "--volumes"):
+        args = ["config", "--no-consistency", selector, "missing"]
+        assert invoke(docker, args, cwd) == invoke(wick, args, cwd)
+    for selector in ("--images", "--profiles"):
+        args = ["config", "--no-consistency", selector, "b"]
+        assert invoke(docker, args, cwd) == invoke(wick, args, cwd)
+    file.write_text("name: demo\nservices: {a: {image: alpine@sha256:" + "a" * 64 + ", depends_on: [missing]}}")
+    args = ["config", "--no-consistency", "--lock-image-digests", "--format", "json"]
+    assert json.loads(invoke(docker, args, cwd)) == json.loads(invoke(wick, args, cwd))
+    args = ["config", "--no-consistency", "--environment"]
+    env = {"PATH": os.environ["PATH"], "HOME": str(cwd), "PWD": str(cwd),
+           "DOCKER_HOST": "unix:///nonexistent"}
+    if docker == ["docker", "compose"]:
+        env["DOCKER_CONFIG"] = os.environ.get("DOCKER_CONFIG", str(Path.home() / ".docker"))
+        env["DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND"] = "docker"
+    results = [subprocess.run([*cli, *args], cwd=cwd, env=env, capture_output=True,
+                              text=True, timeout=15) for cli in (docker, wick)]
+    assert all(result.returncode == 0 for result in results), results
+    assert results[0].stdout == results[1].stdout, results
+    file.write_text("name: demo\nservices: {a: {image: alpine}}")
+    for cli in (docker, wick):
+        baseline = invoke(cli, ["config", "--format", "json"], cwd)
+        for flags in (["--no-consistency"], ["--no-consistency=false"],
+                      ["--no-consistency=false", "--no-consistency=true"]):
+            assert invoke(cli, ["config", "--format", "json", *flags], cwd) == baseline
+    file.write_text("name: demo\nservices: {a: {env_file: [missing.env]}}")
+    args = ["config", "--no-consistency", "--no-env-resolution", "--format", "json"]
+    expected, actual = [json.loads(invoke(cli, args, cwd).replace("/private/var/", "/var/"))
+                        for cli in (docker, wick)]
+    assert expected == actual
+    for cli in (docker, wick):
+        invoke(cli, ["config", "--no-consistency", "-q"], cwd, invalid=True)
+        invoke(cli, [*args, "-o", "unchecked.json"], cwd)
+        assert json.loads((cwd / "unchecked.json").read_text().replace("/private/var/", "/var/")) == expected
+        (cwd / "unchecked.json").unlink()
+        file.write_text("services: [bad]")
+        invoke(cli, ["config", "--no-consistency", "-q"], cwd, invalid=True)
+        file.write_text("name: demo\nservices: {a: {env_file: [missing.env]}}")
+    print("Matched config consistency bypass, normalization, selectors and strict defaults")
+
+
 def compare(wick, cwd):
     reference = os.environ.get("WICK_COMPOSE_REFERENCE")
     docker = [str(Path(reference).resolve())] if reference else ["docker", "compose"]
@@ -1176,6 +1265,7 @@ services:
     compare_include(docker, wick, cwd)
     compare_output(docker, wick, cwd)
     compare_environment(docker, wick, cwd)
+    compare_consistency(docker, wick, cwd)
     if destination := os.environ.get("WICK_COMPAT_RESULTS"):
         Path(destination).write_text(json.dumps(evidence, sort_keys=True, indent=2) + "\n")
     print(f"Matched {len(CASES)} projects across 6 config modes and {len(INVALID)} errors")

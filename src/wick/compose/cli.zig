@@ -73,6 +73,7 @@ const Invocation = struct {
     progress: ?report.Mode = null,
     watch: @import("watch.zig").Options = .{},
     resolve_files: bool = true,
+    check_consistency: bool = true,
     output: Output = .json,
     output_path: Str = "",
     lock_digests: bool = false,
@@ -171,7 +172,8 @@ const Invocation = struct {
             .up, .run, .plan => .launch,
         };
         return switch (self.output) {
-            .services, .profiles => .inspect,
+            .services => if (self.check_consistency) .inspect else .service_names,
+            .profiles => if (self.selection.mode == .config_target) .service_names else .inspect,
             .images => .images,
             .volumes => .volumes,
             .networks => .networks,
@@ -260,6 +262,10 @@ const Invocation = struct {
             }
             // Compose v5.8.1 cmd/compose/config.go renders config in dry-run mode.
             if (flag == .@"dry-run") continue;
+            if (flag == .@"no-consistency") {
+                self.check_consistency = !eq(u8, token.value, "true");
+                continue;
+            }
             if (flag == .@"no-env-resolution") {
                 self.resolve_files = false;
                 continue;
@@ -298,9 +304,16 @@ const Invocation = struct {
             }
             self.selection.targets = .empty;
         }
+        if (!self.check_consistency) {
+            // Compose v5.8.1 config lists these resources before service selection.
+            switch (self.output) {
+                .services, .networks, .volumes => self.selection.targets = .empty,
+                else => {},
+            }
+        }
         if (self.selection.targets.count() != 0) {
-            if (!environment and !self.lock_digests) return error.Usage;
-            self.selection.mode = .startup;
+            if (!environment and !self.lock_digests and self.check_consistency) return error.Usage;
+            self.selection.mode = if (self.check_consistency) .startup else .config_target;
         }
         // Resource selectors and quiet take precedence over environment output.
         if (environment and self.output == .json) self.output = .environment;
@@ -509,6 +522,7 @@ pub fn run(
         .variables = &vars,
         .resolve_labels = (command == null and options.pull == null) or selection.mode == .startup,
         .resolve_files = options.resolve_files,
+        .check_consistency = options.check_consistency,
         .fallback = fallback,
         .directory = std.mem.span(absolute),
         .override = options.project,

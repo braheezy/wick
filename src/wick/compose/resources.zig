@@ -7,7 +7,7 @@ const Str = []const u8;
 const Allocator = std.mem.Allocator;
 const eq = std.mem.eql;
 
-pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.process.Environ, diagnostic: *@import("model.zig").Diagnostic, run: ?RunVolumes) !void {
+pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.process.Environ, diagnostic: *@import("model.zig").Diagnostic, run: ?RunVolumes, check_consistency: bool) !void {
     diagnostic.* = .{ .field = "volumes" };
     const declared = project.get("volumes") orelse Value{ .object = .empty };
     if (declared != .object) return error.InvalidVolumes;
@@ -29,10 +29,10 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.pro
             const spec = try Mount.parse(arena, item.*);
             const source = spec.source orelse "";
             const target = spec.target;
-            if (service.object.contains("tmpfs") and (eq(u8, target, "/tmp") or std.mem.startsWith(u8, target, "/tmp/")))
+            if (check_consistency and service.object.contains("tmpfs") and (eq(u8, target, "/tmp") or std.mem.startsWith(u8, target, "/tmp/")))
                 return error.ConflictingMounts;
             for (v.array.items[0..index]) |prior| {
-                if (eq(u8, prior.object.get("target").?.string, target)) return error.ConflictingMounts;
+                if (check_consistency and eq(u8, prior.object.get("target").?.string, target)) return error.ConflictingMounts;
             }
             if (!std.fs.path.isAbsolute(target)) return error.InvalidVolumeTarget;
             if (spec.source != null and source.len == 0) return error.InvalidVolumeSource;
@@ -42,12 +42,8 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.pro
                 try bindSource(arena, directory, source, host)
             else
                 source;
-            if (!bind and spec.source != null and !used.contains(source)) {
-                if (!declared.object.contains(source)) return error.UndefinedVolume;
-                const id = try std.fmt.allocPrint(arena, "{s}_{s}", .{ name, source });
-                var definition: Map = .empty;
-                try definition.put(arena, "name", .{ .string = id });
-                try used.put(arena, source, .{ .object = definition });
+            if (!bind and spec.source != null) {
+                try collectVolume(arena, &used, declared.object, name, source, check_consistency);
             }
             var map: Map = .empty;
             try map.put(arena, "type", .{ .string = kind });
@@ -65,6 +61,18 @@ pub fn normalize(arena: Allocator, project: *Map, directory: Str, host: ?std.pro
         _ = project.orderedRemove("volumes");
     }
     if (run) |overrides| try mergeRunVolumes(arena, project.*, declared.object, overrides);
+}
+
+fn collectVolume(arena: Allocator, used: *Map, declared: Map, name: Str, source: Str, check_consistency: bool) !void {
+    if (used.contains(source)) return;
+    if (!declared.contains(source)) {
+        if (check_consistency) return error.UndefinedVolume;
+        return;
+    }
+    const id = try std.fmt.allocPrint(arena, "{s}_{s}", .{ name, source });
+    var definition: Map = .empty;
+    try definition.put(arena, "name", .{ .string = id });
+    try used.put(arena, source, .{ .object = definition });
 }
 
 // Compose v5.8.1 cmd/compose/run.go runOptions.apply and

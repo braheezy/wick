@@ -1589,6 +1589,24 @@ name. The output can expose sensitive shell or project values. Service-only
 `env_file` values are excluded. It validates the project offline and accepts
 `--no-env-resolution` to skip service environment files.
 
+`wick compose config --no-consistency` renders incomplete projects for inspection.
+Compose 5.8.1 and compose-go v2.17.0 (`loader/validate.go`) skip checks for
+missing images and references, dependency cycles, mutually exclusive build and
+network settings, replica consistency, healthcheck keywords, watch targets, and
+mount conflicts. Wick follows this behavior for supported model fields, preserves
+references in service output without inventing resource definitions, and continues
+to parse, interpolate, merge, and normalize the project. The flag accepts explicit
+`true` and `false`; the last occurrence takes effect. It works with `--format json`,
+`-q`, `-o`, `--no-env-resolution`, resource and environment selectors, `--hash`, and
+`--lock-image-digests`. Service-name listing and selected service dependency
+expansion still require referenced services to exist.
+
+Wick retains its existing field, type, path, and resource limits. Raw output,
+interpolation and normalization bypasses, ordinary positional config selection
+without the flag, and unsupported model fields remain separate compatibility gaps.
+The flag applies only to the offline config loader. Container operations retain
+their existing validation and command scopes.
+
 Interpolation applies to YAML values before normalization, including image
 tags, paths, commands and build arguments. Mapping keys stay literal. Use
 list form for variable names that need substitution. Both `$NAME` and

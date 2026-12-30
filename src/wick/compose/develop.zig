@@ -86,7 +86,7 @@ pub fn rebase(a: A, directory: Str, value: V) !void {
     }
 }
 
-pub fn normalize(a: A, directory: Str, value: *V, vars: *Variables) !void {
+pub fn normalize(a: A, directory: Str, value: *V, vars: *Variables, check_consistency: bool) !void {
     if (value.* == .null) value.* = .{ .object = .empty };
     try validate(fields.Develop, value);
     const watch = value.object.getPtr("watch") orelse return;
@@ -97,8 +97,8 @@ pub fn normalize(a: A, directory: Str, value: *V, vars: *Variables) !void {
         const raw = try u.field(rule.*, "action");
         const action = std.meta.stringToEnum(Action, raw) orelse return error.InvalidWatchAction;
         if (u.get(rule.*, "target")) |target| {
-            if ((try u.str(target)).len == 0) return error.MissingWatchTarget;
-        } else if (syncs(action)) return error.MissingWatchTarget;
+            if ((try u.str(target)).len == 0 and check_consistency) return error.MissingWatchTarget;
+        } else if (check_consistency and syncs(action)) return error.MissingWatchTarget;
         try patterns(a, rule, "ignore");
         try patterns(a, rule, "include");
         try flag(rule, "initial_sync");

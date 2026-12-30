@@ -26,16 +26,20 @@ pub fn local(arena: Allocator, directory: Str, value: Value) !Value {
     return .{ .string = try std.fs.path.resolveAlloc(arena, &.{ directory, path }) };
 }
 
-pub fn normalize(arena: Allocator, directory: Str, value: Value, vars: *@import("Variables.zig")) !Value {
+fn validateDockerfiles(fields: Map) !void {
+    if (fields.contains("dockerfile") and fields.contains("dockerfile_inline")) {
+        return error.ConflictingDockerfiles;
+    }
+}
+
+pub fn normalize(arena: Allocator, directory: Str, value: Value, vars: *@import("Variables.zig"), check_consistency: bool) !Value {
     var fields: Map = switch (value) {
         .string => .empty,
         .object => value.object,
         else => return error.ExpectedBuild,
     };
     if (value == .string) try fields.put(arena, "context", value);
-    if (fields.contains("dockerfile") and fields.contains("dockerfile_inline")) {
-        return error.ConflictingDockerfiles;
-    }
+    if (check_consistency) try validateDockerfiles(fields);
     if (!fields.contains("context")) try fields.put(arena, "context", .{ .string = "." });
     if (!fields.contains("dockerfile") and !fields.contains("dockerfile_inline")) {
         try fields.put(arena, "dockerfile", .{ .string = "Dockerfile" });

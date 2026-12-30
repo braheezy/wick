@@ -78,11 +78,16 @@ fn definition(arena: Allocator, project: Str, key: Str, spec: Declaration) !Valu
     return .{ .object = config };
 }
 
-pub fn collect(arena: Allocator, used: *Map, definitions: Definitions, project: Str, service: Map) !void {
+pub fn collect(arena: Allocator, used: *Map, definitions: Definitions, project: Str, service: Map, check_consistency: bool) !void {
+    if (service.contains("network_mode")) return;
     const memberships = service.get("networks") orelse return;
     for (memberships.object.keys()) |key| {
         if (used.contains(key)) continue;
-        const spec = definitions.get(key) orelse if (std.mem.eql(u8, key, "default")) Declaration{} else return error.UndefinedNetwork;
+        const spec = definitions.get(key) orelse blk: {
+            if (std.mem.eql(u8, key, "default")) break :blk Declaration{};
+            if (check_consistency) return error.UndefinedNetwork;
+            continue;
+        };
         try used.put(arena, key, try definition(arena, project, key, spec));
     }
 }

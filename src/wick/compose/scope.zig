@@ -9,6 +9,7 @@ pub const Scope = enum {
     launch,
     config,
     inspect,
+    service_names,
     lifecycle,
     remove_volumes,
     remove_images,
@@ -49,6 +50,7 @@ pub const Scope = enum {
         return switch (self) {
             .launch, .config => unreachable,
             .inspect => false,
+            .service_names => field == .depends_on or field == .pid,
             .lifecycle, .remove_volumes, .remove_images, .remove_images_volumes => field == .depends_on or field == .stop_grace_period or field == .pid or
                 (self.removesVolumes() and field == .volumes) or
                 (self.removesImages() and field == .image),

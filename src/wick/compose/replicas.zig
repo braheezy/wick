@@ -13,10 +13,13 @@ fn parse(raw: Str) !u16 {
     return n;
 }
 
-pub fn normalize(service: *Map) !void {
+pub fn normalize(service: *Map, check_consistency: bool) !void {
     if (service.getPtr("scale")) |value| {
         if (value.* != .string) return error.InvalidReplicaCount;
-        const n = try parse(value.string);
+        const n = if (check_consistency)
+            try parse(value.string)
+        else
+            std.fmt.parseInt(i32, value.string, 10) catch return error.InvalidReplicaCount;
         value.* = .{ .integer = n };
     }
 }
