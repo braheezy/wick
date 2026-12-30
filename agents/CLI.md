@@ -152,6 +152,18 @@ Buildx commands and Wick extensions. Docker and Compose have separate roots.
 The matrix tracks parser acceptance of at least one form per flag. Value
 constraints, combinations and end-to-end behavior require separate tests.
 
+### Container link removal
+
+Docker CLI 29.10.2 `container/rm.go` and Engine API v1.52 `ContainerDelete`
+route `rm --link` (`-l`) as a link-only removal request. Wick forwards the
+flag and keeps it independent of `--force`. The engine returns a conflict
+for a primary container name and a missing endpoint for a legacy alias.
+Legacy link creation is unsupported, so there are no link records to remove.
+Explicit `--link=false` follows normal container removal semantics.
+The [socket fixture](../src/wick/harness/docker_rm_link_test.py) compares
+native and stock Docker requests. The server unit test checks preservation
+of created, running and exited containers.
+
 ## Unsupported commands and flags
 
 The scanner records the canonical command path, the flag name and the

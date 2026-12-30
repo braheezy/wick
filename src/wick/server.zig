@@ -994,8 +994,75 @@ fn waitReady(self: *Server, fd: i32, allow_unprobed: bool, details: bool) !void 
     return Detached.rejectHealth(fd, details, .{ .reason = .disabled });
 }
 
+// Engine v1.52 ContainerDelete has independent force and link query flags.
+const RemoveOptions = struct {
+    force: ?bool = null,
+    link: ?bool = null,
+    unknown: bool = false,
+
+    fn parse(path: []const u8) !RemoveOptions {
+        var result: RemoveOptions = .{};
+        const at = std.mem.indexOfScalar(u8, path, '?') orelse return result;
+        var parts = std.mem.splitScalar(u8, path[at + 1 ..], '&');
+        while (parts.next()) |part| {
+            const key = std.mem.sliceTo(part, '=');
+            var key_buffer: [15]u8 = undefined;
+            if (key.len > key_buffer.len) {
+                result.unknown = true;
+                continue;
+            }
+            @memcpy(key_buffer[0..key.len], key);
+            const decoded = std.Uri.percentDecodeInPlace(key_buffer[0..key.len]);
+            const flag = if (std.mem.eql(u8, decoded, "link")) &result.link else if (std.mem.eql(u8, decoded, "force")) &result.force else {
+                result.unknown = true;
+                continue;
+            };
+            if (flag.* != null or key.len == part.len) return error.InvalidRemoveQuery;
+            const value = part[key.len + 1 ..];
+            var value_buffer: [15]u8 = undefined;
+            if (value.len > value_buffer.len) return error.InvalidRemoveQuery;
+            @memcpy(value_buffer[0..value.len], value);
+            flag.* = try removeBool(std.Uri.percentDecodeInPlace(value_buffer[0..value.len]));
+        }
+        return result;
+    }
+};
+
+fn removeBool(value: []const u8) !bool {
+    for ([_][]const u8{ "1", "true", "True", "TRUE", "t", "T" }) |word| {
+        if (std.mem.eql(u8, value, word)) return true;
+    }
+    for ([_][]const u8{ "0", "false", "False", "FALSE", "f", "F" }) |word| {
+        if (std.mem.eql(u8, value, word)) return false;
+    }
+    return error.InvalidRemoveQuery;
+}
+
+fn removeContainer(self: *Server, fd: i32, request: Request) !void {
+    const options = RemoveOptions.parse(request.path) catch
+        return respond(fd, "400 Bad Request", "{\"message\":\"invalid removal query\"}");
+    // Wick has no legacy links. A container's primary name cannot be unlinked.
+    if (options.link orelse false)
+        return respond(fd, "409 Conflict", "{\"message\":\"cannot remove the default name of the container\"}");
+    if (self.state == .running and self.detached.enabled) {
+        return self.detached.removeRunning(fd, (options.force orelse false) and !options.unknown);
+    }
+    if (self.state == .exited or (self.serving() and self.state == .created)) {
+        try self.removeStopped();
+        return respond(fd, "204 No Content", "");
+    }
+    return unknownEndpoint(fd);
+}
+
 fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8, post: bool) !void {
     std.debug.assert(self.state != .empty);
+    if (std.mem.eql(u8, request.method, "DELETE")) {
+        if (action.len == 0) return self.removeContainer(fd, request);
+        // A legacy alias can have the same spelling as a Wick action.
+        const options = RemoveOptions.parse(request.path) catch
+            return respond(fd, "400 Bad Request", "{\"message\":\"invalid removal query\"}");
+        if (options.link orelse false) return unknownEndpoint(fd);
+    }
     if (@import("copy/Transaction.zig").matches(action, request.method)) {
         return @import("copy/Transaction.zig").start(self, fd, request);
     }
@@ -1018,24 +1085,12 @@ fn handleContainer(self: *Server, fd: i32, request: Request, action: []const u8,
     if (lifecycle and try self.detached.handle(self, fd, request, &self.identity, action)) {
         return;
     }
-    if (self.serving() and self.state == .created and action.len == 0 and
-        std.mem.eql(u8, request.method, "DELETE"))
-    {
-        try self.removeStopped();
-        return respond(fd, "204 No Content", "");
-    }
     if (post and std.mem.eql(u8, action, "/attach") and self.canAttach()) {
         return self.attachClient(fd, request);
     }
     if (post and std.mem.eql(u8, action, "/wait")) return self.registerWait(fd, request.path);
     if ((starting and self.state == .created) or resume_root)
         return self.startContainer(fd, resume_root, request.extract);
-    if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
-        self.state == .exited)
-    {
-        try self.removeStopped();
-        return respond(fd, "204 No Content", "");
-    }
     return unknownEndpoint(fd);
 }
 
@@ -2416,4 +2471,57 @@ test "create annotations survive inspect and list then clear on slot reuse" {
     writer = std.Io.Writer.fixed(&bytes);
     try server.detached.writeEntry(&server, &writer);
     try t.expect(std.mem.find(u8, writer.buffered(), "\"Annotations\":{}") != null);
+}
+
+test "link removal requests preserve containers in every lifecycle state" {
+    const t = std.testing;
+    var server = Server{ .listener = -1, .shutdown_fd = 0 };
+    server.detached = try Detached.init("/containers/create?name=app", "alpine");
+    server.detached.enabled = true;
+    for ([_]@TypeOf(server.state){ .created, .running, .exited }) |state| {
+        server.state = state;
+        for ([_][]const u8{
+            "/containers/app?link=1",
+            "/containers/app?force=true&link=true",
+            "/containers/app?%6cink=%31&force=1",
+            "/containers/app?link=invalid",
+            "/containers/app?link=false&link=true",
+            "/containers/app/alias?link=1",
+            "/containers/app/wick-watch-file?link=1",
+        }, [_][]const u8{ "409", "409", "409", "400", "400", "404", "404" }) |path, status| {
+            var pair: [2]i32 = undefined;
+            try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+            defer close(pair[0]);
+            defer close(pair[1]);
+            try server.handle(pair[0], .{ .method = "DELETE", .path = path, .body = "" });
+            var response: [512]u8 = undefined;
+            const len = c.read(pair[1], &response, response.len);
+            try t.expect(len >= 12);
+            try t.expectEqualStrings(status, response[9..12]);
+            try t.expectEqual(state, server.state);
+            try t.expectEqual(-1, server.detached.stop_fd);
+            try t.expect(!server.detached.remove_on_exit);
+        }
+    }
+    var pair: [2]i32 = undefined;
+    try t.expectEqual(0, c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair));
+    defer close(pair[0]);
+    defer close(pair[1]);
+    try server.handle(pair[0], .{
+        .method = "DELETE",
+        .path = "/containers/app?link=false",
+        .body = "",
+    });
+    try t.expectEqual(.empty, server.state);
+
+    server.detached = try Detached.init("/containers/create?name=app", "alpine");
+    server.detached.enabled = true;
+    server.state = .running;
+    try server.handle(pair[0], .{
+        .method = "DELETE",
+        .path = "/containers/app?link=0&force=1",
+        .body = "",
+    });
+    try t.expectEqual(pair[0], server.detached.stop_fd);
+    try t.expect(server.detached.remove_on_exit);
 }

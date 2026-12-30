@@ -101,7 +101,8 @@ pub fn run(a: A, env: std.process.Environ, invocation: @import("../compat/docker
                 std.process.exit(try @import("process.zig").startAttached(a, path, attachment, r));
             try lifecycle(a, path, list, r);
         },
-        .stop, .restart, .pause, .unpause, .kill, .rm => try lifecycle(a, path, list, r),
+        .rm => try removeContainers(a, path, invocation.args[1..], r),
+        .stop, .restart, .pause, .unpause, .kill => try lifecycle(a, path, list, r),
         else => try @import("resources.zig").run(a, env, path, list, r),
     }
 }
@@ -130,6 +131,37 @@ fn pullImages(a: A, env: std.process.Environ, args: []const [:0]const u8) !void 
     }
 }
 
+// Docker CLI v29.10.2 container/rm.go and Engine v1.52 ContainerDelete.
+fn removeContainers(a: A, path: Str, args: []const [:0]const u8, r: *client.Response) !void {
+    var names: std.ArrayList([:0]const u8) = .empty;
+    const options = try @import("../compat/parser.zig").Docker.parse(.rm, a, args, &names);
+    if (names.items.len == 0) return error.MissingTarget;
+    const link = options.link orelse false;
+    const force = options.force orelse false;
+    for (names.items) |name| {
+        if (link) {
+            const alias = std.mem.cutPrefix(u8, name, "/") orelse name;
+            var parts = std.mem.splitScalar(u8, alias, '/');
+            while (parts.next()) |part| try validateName(part);
+        } else try validateName(name);
+    }
+    const query: Str = if (link)
+        (if (force) "?force=1&link=1" else "?link=1")
+    else if (force) "?force=1" else "";
+    var rejected = false;
+    for (names.items) |name| {
+        const target = if (link) std.mem.cutPrefix(u8, name, "/") orelse name else name;
+        const route = try fmt(a, "/containers/{s}{s}", .{ target, query });
+        _ = r.request(path, "DELETE", route, 204) catch |err| {
+            if (!link or err != error.RequestRejected) return err;
+            rejected = true;
+            continue;
+        };
+        try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
+    }
+    if (rejected) return error.RequestRejected;
+}
+
 fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     var query: Str = "";
     var signal: ?Str = null;
@@ -137,11 +169,6 @@ fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (eq(u8, arg, "-f") or eq(u8, arg, "--force")) {
-            if (!eq(u8, args[0], "rm")) return error.InvalidOption;
-            query = "?force=1";
-            continue;
-        }
         if (eq(u8, arg, "-s") or eq(u8, arg, "--signal")) {
             i += 1;
             if (i == args.len) return error.MissingValue;
@@ -160,10 +187,9 @@ fn lifecycle(a: A, path: Str, args: []const Str, r: *client.Response) !void {
     }
     if (names.items.len == 0) return error.MissingTarget;
     if (signal) |value| query = try fmt(a, "{s}{c}signal={s}", .{ query, @as(u8, if (query.len == 0) '?' else '&'), value });
-    const rm = eq(u8, args[0], "rm");
     for (names.items) |name| {
-        const route = try fmt(a, "/containers/{s}{s}{s}{s}", .{ name, if (rm) "" else "/", if (rm) "" else args[0], query });
-        _ = try r.request(path, if (rm) "DELETE" else "POST", route, 204);
+        const route = try fmt(a, "/containers/{s}/{s}{s}", .{ name, args[0], query });
+        _ = try r.request(path, "POST", route, 204);
         try client.writeAll(1, try fmt(a, "{s}\n", .{name}));
     }
 }

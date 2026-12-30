@@ -753,18 +753,16 @@ pub fn handle(
         self.control = if (kill) sig else if (restart) Lifecycle.restart + options.seconds else if (thaw) Lifecycle.unpause else Lifecycle.pause;
         self.pending_control = true;
         self.control_fd = fd;
-    } else if (std.mem.eql(u8, request.method, "DELETE") and action.len == 0 and
-        server.state == .running)
-    {
-        const query = std.mem.indexOfScalar(u8, request.path, '?') orelse request.path.len;
-        const flags = request.path[query..];
-        if (self.stop_fd < 0 and self.control_fd < 0 and (std.mem.eql(u8, flags, "?force=1") or std.mem.eql(u8, flags, "?force=true"))) {
-            self.grace = 0;
-            self.stop_fd = fd;
-            self.remove_on_exit = true;
-        } else try Server.respond(fd, "409 Conflict", "{\"message\":\"container is running\"}");
     } else return false;
     return true;
+}
+
+pub fn removeRunning(self: *Detached, fd: i32, force: bool) !void {
+    if (self.stop_fd < 0 and self.control_fd < 0 and force) {
+        self.grace = 0;
+        self.stop_fd = fd;
+        self.remove_on_exit = true;
+    } else try Server.respond(fd, "409 Conflict", "{\"message\":\"container is running\"}");
 }
 
 pub fn completeStop(self: *Detached) void {
